@@ -105,6 +105,18 @@ Each row records a `cost_source`:
 - `unknown` — no price is known. The cost is zero, not free; the UI shows the
   provenance so an unpriced model is visible.
 
+Claude Code's `total_cost_usd` is a running total, not a turn's cost: it covers
+every turn the CLI process has run, and from Claude Code 2.1.280 a `--resume`
+restores the session's earlier total too. rein records only what the total grew
+by since the previous result (t3code #44311). The adapter remembers each
+session's last total while the daemon runs, so a session resumed after its idle
+process ended still counts only the new turn. When the growth is unknown (the
+first turn of a session resumed after a daemon restart, a fork, a rewind, or a total that went down),
+the turn reports no cost and is priced from its tokens with the price table, so
+spend is never counted twice. Claude Code turns recorded before this fix (rein
+2.7.0 and earlier) show more than they cost after the first turn of each
+process; those ledger rows are left as they were.
+
 Prices are per million tokens and split plain input, output, cached read and
 cached creation. Unknown models are deliberately unpriced rather than silently
 assigned a default.

@@ -293,6 +293,9 @@ pub struct ClaudeStreamParser {
     api_retry: Option<ApiRetry>,
     /// This turn's assistant frame reported `authentication_failed`.
     auth_failed: bool,
+    /// The CLI's running cost total, so each turn reports only its own
+    /// share (t3code #44311).
+    cost: super::cost::CostLedger,
 }
 
 /// The CLI may retry an assistant failure. Even an undated limit is
@@ -430,7 +433,23 @@ impl ClaudeStreamParser {
             stray_lines: 0,
             api_retry: None,
             auth_failed: false,
+            cost: super::cost::CostLedger::fresh(),
         }
+    }
+
+    /// Tells the parser its process resumed a session, with that session's
+    /// cost total at its last result when rein still knows it (in
+    /// micro-dollars). Without it, the first turn's cost is left to the
+    /// meter's price table: a resumed CLI's total includes the restored
+    /// session's earlier turns.
+    pub(crate) fn resume_cost_from(&mut self, anchor: Option<u64>) {
+        self.cost = super::cost::CostLedger::resumed(anchor);
+    }
+
+    /// The CLI's cost total at its last result, in micro-dollars, for the
+    /// next process that resumes this session.
+    pub(crate) fn cost_anchor(&self) -> Option<u64> {
+        self.cost.anchor()
     }
 
     /// Tells the parser the permission mode rein switched the CLI to.
@@ -765,6 +784,9 @@ impl ClaudeStreamParser {
         let mut events = Vec::new();
         match frame.subtype.as_str() {
             "init" => {
+                if let Some(version) = frame.claude_code_version.as_deref() {
+                    self.cost.note_cli_version(version);
+                }
                 if !self.started
                     && let Some(session_id) = self.session_id.clone()
                 {
@@ -1497,13 +1519,17 @@ impl ClaudeStreamParser {
                 .subtype
                 .as_deref()
                 .is_some_and(|subtype| subtype.starts_with("error"));
+        // `total_cost_usd` is the process's running total; this turn cost
+        // what it added. An unknown share is 0, which the meter prices from
+        // the turn's tokens.
+        let cost_micros = self.cost.turn_cost(frame.total_cost_usd).unwrap_or(0);
         let usage = frame
             .usage
             .as_ref()
-            .map(|raw| map_usage(raw, frame.total_cost_usd, frame.duration_ms))
+            .map(|raw| map_usage(raw, cost_micros, frame.duration_ms))
             .unwrap_or_else(|| Usage {
                 duration_ms: frame.duration_ms,
-                cost_micros: cost_micros(frame.total_cost_usd),
+                cost_micros,
                 ..Usage::default()
             });
 
@@ -1561,7 +1587,7 @@ impl ClaudeStreamParser {
             num_turns: frame.num_turns,
             duration_ms: frame.duration_ms,
             duration_api_ms: frame.duration_api_ms,
-            cost_micros: cost_micros(frame.total_cost_usd),
+            cost_micros,
             is_error,
             stop_reason: frame.stop_reason,
             subtype: frame.subtype,
@@ -1702,7 +1728,7 @@ fn output_preview(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn map_usage(raw: &UsageRaw, total_cost_usd: Option<f64>, duration_ms: u64) -> Usage {
+fn map_usage(raw: &UsageRaw, cost_micros: u64, duration_ms: u64) -> Usage {
     let cache_read = raw.cache_read_input_tokens;
     let cache_creation = raw.cache_creation_input_tokens;
     Usage {
@@ -1715,17 +1741,10 @@ fn map_usage(raw: &UsageRaw, total_cost_usd: Option<f64>, duration_ms: u64) -> U
         output_tokens: raw.output_tokens,
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_creation,
-        cost_micros: cost_micros(total_cost_usd),
+        cost_micros,
         duration_ms,
         ..Usage::default()
     }
-}
-
-fn cost_micros(total_cost_usd: Option<f64>) -> u64 {
-    total_cost_usd
-        .filter(|cost| cost.is_finite() && *cost > 0.0)
-        .map(|cost| (cost * 1_000_000.0).round() as u64)
-        .unwrap_or(0)
 }
 
 fn epoch_value_to_utc(value: &Value) -> Option<DateTime<Utc>> {
@@ -2035,6 +2054,10 @@ struct SystemFrame {
     /// On `api_retry`: the CLI's name for the error.
     #[serde(default)]
     error: Option<Value>,
+    /// On `init`: the CLI's version, which says whether a resume restored
+    /// the session's cost total.
+    #[serde(default)]
+    claude_code_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3215,3 +3238,6 @@ mod tests {
 
 #[cfg(test)]
 mod reliability_tests;
+
+#[cfg(test)]
+mod cost_tests;

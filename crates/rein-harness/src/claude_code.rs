@@ -86,6 +86,12 @@ use crate::{
 };
 
 mod background;
+mod cost;
+// Every test here drives a fake `sh` CLI.
+#[cfg(all(test, unix))]
+mod cost_session_tests;
+#[cfg(test)]
+mod env_tests;
 mod goal;
 mod limit;
 mod private_files;
@@ -174,17 +180,38 @@ const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// would report a setting the session never took.
 const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Environment variables a nested Claude Code must not inherit.
+/// Environment variables a Claude Code session exports to what it launches,
+/// which no agent rein starts may inherit (t3code #29169).
 ///
-/// A daemon started from a Claude Code session would otherwise make the child
-/// believe it is part of that terminal session (T3 Code's `ClaudeHome`).
-const SCRUBBED_ENV: &[&str] = &[
+/// People start `reind`, or the desktop app, from inside Claude Code. A
+/// `claude` spawned with these acts as part of that terminal session: it
+/// takes its session id, its messaging socket and token, its task list and
+/// its effort. rein sets the values it wants itself; a variable the person
+/// names in a session's own environment still applies.
+pub const CLAUDE_PARENT_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
     "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    // Claude Code 2.1.352 also exports these to its tools' processes.
+    "CLAUDE_CODE_TASK_LIST_ID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    // An Electron host (an editor's terminal) would make a Node CLI run as
+    // plain Node.
     "ELECTRON_RUN_AS_NODE",
 ];
+
+/// Environment variables a nested Claude Code must not inherit.
+const SCRUBBED_ENV: &[&str] = CLAUDE_PARENT_ENV;
 
 const REIN_ONLY_ENV: &[&str] = &[
     ENV_MCP_AUTH_TOKEN,
@@ -207,6 +234,9 @@ const PERMISSION_MODES: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeCodeHarness {
     install: Option<HarnessInstall>,
+    /// Each session's cost total at its last result, for the process that
+    /// resumes it (t3code #44311).
+    cost_anchors: cost::CostAnchors,
 }
 
 impl ClaudeCodeHarness {
@@ -222,7 +252,29 @@ impl ClaudeCodeHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
+            cost_anchors: cost::CostAnchors::default(),
         }
+    }
+
+    /// The parser for a process `spec` starts, primed with what rein knows of
+    /// the session's cost total.
+    ///
+    /// A new session's total starts at zero. A plain resume continues the
+    /// session's total (Claude Code 2.1.280 and later), so it starts from the
+    /// anchor the session's previous process left. A fork or a truncating
+    /// resume copies a session whose restored total rein cannot know, so its
+    /// first turn is priced from its tokens.
+    fn cost_parser(&self, spec: &SessionSpec) -> ClaudeStreamParser {
+        let mut parser = ClaudeStreamParser::new();
+        if let Some(resume_id) = spec.resume_id.as_deref().filter(|id| !id.is_empty()) {
+            let continues_in_place = !spec.native_fork && spec.rewind.is_none();
+            parser.resume_cost_from(
+                continues_in_place
+                    .then(|| self.cost_anchors.get(resume_id))
+                    .flatten(),
+            );
+        }
+        parser
     }
 }
 
@@ -454,6 +506,8 @@ impl Harness for ClaudeCodeHarness {
         };
         spawn_stdout_reader(
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
+            self.cost_parser(&spec),
+            self.cost_anchors.clone(),
             shared.clone(),
             interrupt_requested.clone(),
             events_tx.clone(),
@@ -1266,8 +1320,11 @@ async fn send_auto_answer(stdin: &mpsc::WeakSender<Vec<u8>>, answer: &serde_json
     sender.send_timeout(bytes, CONTROL_TIMEOUT).await.is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
+    mut parser: ClaudeStreamParser,
+    cost_anchors: cost::CostAnchors,
     shared: Arc<Mutex<SharedState>>,
     interrupt_requested: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
@@ -1275,7 +1332,7 @@ fn spawn_stdout_reader(
     close: SessionClose,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut parser = ClaudeStreamParser::new();
+        let mut cost_anchor = parser.cost_anchor();
         let mut prompts_seen = 0u64;
         let mut carry = InterruptCarry::default();
         let mut reinterrupts = 0u64;
@@ -1388,6 +1445,14 @@ fn spawn_stdout_reader(
                 }
                 state.cli_mode = parser.permission_mode().map(str::to_string);
                 state.session_id = parser.session_id().map(str::to_string);
+                // A result moved the session's cost total: the next process
+                // that resumes this session counts from here.
+                if parser.cost_anchor() != cost_anchor {
+                    cost_anchor = parser.cost_anchor();
+                    if let (Some(session_id), Some(anchor)) = (parser.session_id(), cost_anchor) {
+                        cost_anchors.set(session_id, anchor);
+                    }
+                }
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
                 state.state = parser.agent_state();
