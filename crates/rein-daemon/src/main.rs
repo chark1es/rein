@@ -13,6 +13,10 @@ fn main() -> anyhow::Result<()> {
     // themselves through the environment; read them once and keep them from
     // the harnesses (ADR-095). SAFETY: no other thread exists yet.
     unsafe { rein_daemon::host_update::capture_launch_env() };
+    // An operator's one-time pairing secret is read once and removed, so no
+    // agent, terminal or dev server inherits it. SAFETY: no other thread
+    // exists yet.
+    unsafe { rein_daemon::daemon::capture_pairing_psk() };
     // The launch agent starts reind with launchd's bare environment; add the
     // login shell's PATH and friends (ADR-220). SAFETY: no other thread
     // exists yet.

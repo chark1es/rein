@@ -3230,7 +3230,13 @@ case "$*" in
         echo update >> "$dir/calls"
         GIT_TEMPLATE_DIR="$dir/template" git "$@"
         status=$?
-        admin=$(git -C "$2/sub" rev-parse --absolute-git-dir) || exit 1
+        # The worktree is the argument after `-C`, wherever rein's own
+        # leading `-c` config puts it.
+        prev=; for arg in "$@"; do
+            if test "$prev" = -C; then work=$arg; break; fi
+            prev=$arg
+        done
+        admin=$(git -C "$work/sub" rev-parse --absolute-git-dir) || exit 1
         if test -f "$admin/index.lock"; then
             mv "$admin/index.lock" "$dir/released"
         fi

@@ -50,6 +50,12 @@ impl RendererState {
     pub fn set_boot_url(&self, url: tauri::Url) {
         *lock(&self.boot_url) = Some(url);
     }
+
+    /// The URL `daemon::bootstrap` loaded, once it has (the navigation
+    /// guard returns there too).
+    pub fn boot_url(&self) -> Option<tauri::Url> {
+        lock(&self.boot_url).clone()
+    }
 }
 
 /// The recovering page on the same origin as `boot`, with no query: the
