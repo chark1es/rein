@@ -1307,7 +1307,7 @@ fn repo_name(url: &str) -> Option<String> {
 }
 
 async fn git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), ProtoError> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(crate::worktrees::git::program());
     command
         .args(args)
         .current_dir(cwd)
@@ -1344,7 +1344,7 @@ async fn git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), ProtoEr
 
 /// Runs git and returns its standard output.
 async fn git_output(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, ProtoError> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(crate::worktrees::git::program());
     command
         .args(args)
         .current_dir(cwd)
