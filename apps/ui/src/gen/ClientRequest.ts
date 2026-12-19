@@ -706,7 +706,11 @@ rows: number | null,
  * and applies its own single-owner rule. While one such viewer is
  * attached the terminal keeps that legacy rule.
  */
-reply_positions_v2: boolean, } | { "type": "terminal_shells", 
+reply_positions_v2: boolean, 
+/**
+ * Accept binary snapshot parts for large attaches and resyncs (ADR-192).
+ */
+snapshot_parts?: boolean, } | { "type": "terminal_shells", 
 /**
  * Host to inspect; must be this daemon's host.
  */

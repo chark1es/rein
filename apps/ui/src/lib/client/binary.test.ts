@@ -80,6 +80,15 @@ describe("binary frames", () => {
     kind[3] = 99;
     expect(decodeBinaryFrame(kind)).toBeNull();
   });
+
+  it("decodes a snapshot part, the kind the daemon numbers 10", () => {
+    expect(BinaryKind.PtySnapshotPart).toBe(10);
+    const frame = decodeBinaryFrame(
+      encodeBinaryFrame({ kind: BinaryKind.PtySnapshotPart, streamId: 2, seq: 7, payload }),
+    );
+    expect(frame?.kind).toBe(BinaryKind.PtySnapshotPart);
+    expect(frame?.seq).toBe(7);
+  });
 });
 
 describe("classifyFrame", () => {

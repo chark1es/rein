@@ -14611,6 +14611,57 @@ config with the hub's bearer token stayed in the shared temp folder when a daemo
 - Instructions files (`rein-claude-instructions-*`) are not swept: the CLI may read them again
   during a long session. They hold memory text, not credentials.
 
+## ADR-192: Bound terminal snapshots and order output per viewer
+
+**Status:** Accepted
+
+A terminal snapshot can hold 8 MiB of ANSI, while a paired connection closes
+on an application frame over 512 KiB. The attach reply was safe, because JSON
+text is split into frames, but the binary resync a lagging viewer gets was
+sent whole and could close the paired session with every thread on it.
+
+- A resync snapshot never exceeds one binary frame for a viewer that cannot
+  take parts: it keeps the newest lines that fit the connection's frame limit,
+  less the binary header. Loopback viewers keep the 8 MiB limit.
+- A viewer opts in with `snapshot_parts` on `terminal_attach`. A snapshot over
+  one frame then goes as binary kind 10 (`pty_snapshot_part`), every part at
+  the snapshot's stream and sequence, each payload starting with the byte
+  offset and the total size as little-endian u32. The viewer joins contiguous
+  parts (at most 8 MiB), resets the terminal once and acknowledges the
+  sequence. The snapshot holds the whole credit window until that ack, so a
+  viewer that keeps lagging cannot queue one large replay after another. On
+  attach the reply sets `snapshot_follows` and keeps the captured `start_seq`.
+  The daemon queues all promised parts before handling another request on
+  that connection. Otherwise a second view could replace the first viewer
+  mid-transfer, even with an inline reply only the second view receives.
+  While waiting, the client ignores queued output and older snapshots. It
+  can also finish with a newer multipart snapshot starting at offset zero
+  if another view replaces the transfer on a daemon that allows overlap.
+  Older clients keep the inline snapshot. Older daemons ignore the opt-in.
+- Snapshots copy the grid and its sequence under the screen lock and render
+  outside it, on a blocking thread, so the PTY reader is not stalled. The
+  tradeoff is memory: each copy is the whole grid, about 5,000 lines × columns
+  × ~24 bytes a cell, so roughly 19 MB at 160 columns and over 100 MB at the
+  1,000-column maximum, for each attach or resync in flight. One copy under
+  the lock is still far cheaper than rendering there. If that peak matters,
+  a later change can copy only the rows the byte budget can use.
+- A session emits a read at once when nothing is held and nothing was emitted
+  for 2 ms, so a keystroke echo or a prompt never waits (on Windows a timed
+  wait rounds up to the ~16 ms timer tick). Output that keeps coming is
+  batched until 2 ms after the first held byte or 64 KiB, and emitted at once
+  when a read carries a cursor-position query. Batching happens once,
+  at the source, so all viewers share one chunk sequence and the query
+  positions of ADR-007 keep their meaning. The credit window stays eight
+  chunks and 64 KiB, so no client change is needed; larger chunks already
+  carry far more per round trip than single ConPTY reads did. The end of the
+  stream and the exit publication emit what is held first.
+- After registering a viewer, the daemon reads the published exit before
+  copying the grid. If the process exits during the render, only the ordered
+  notice reports it. The notice is queued on each viewer with the last output
+  sequence. The viewer sends it after that output and waits for an outbound
+  slot like any frame, so a full queue cannot drop it. The UI waits for all
+  parts of the history before showing the exit line or enabling input.
+
 ## ADR-194: Git that stops cleanly, explains locks, and talks to remotes safely
 
 **Status:** Accepted (2026-12-17). Extends ADR-099 (child process trees), ADR-125 (bounded helper

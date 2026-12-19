@@ -215,6 +215,11 @@ All notable changes to rein are recorded here. The format follows
   rein's tools to connect before the first request. rein prefers a private folder for the MCP
   config and removes day-old copies you own. On Windows, an administrator-owned folder no
   longer blocks startup, and cleanup skips files owned by a group.
+- **Busy terminals keep their connection.** A large terminal history can no longer disconnect
+  a paired phone or computer when it catches up. The previous screen stays visible
+  while history loads, and an interrupted transfer starts again on reconnect.
+  Two views of the same terminal can reconnect together without one freezing.
+  Small bursts of output travel together, and the exit message follows the last line.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
   where the shell is when the connection returns, sized to your window again. If the terminal
