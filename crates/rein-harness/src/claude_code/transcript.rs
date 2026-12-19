@@ -76,6 +76,12 @@ fn config_home(spec: &SessionSpec) -> Option<PathBuf> {
 /// empty only when every copy of it is empty; any message, or any copy that
 /// cannot be read, leaves the resume to the CLI.
 pub(super) fn is_empty_in(config: &Path, session_id: &str) -> bool {
+    is_empty_within(config, session_id, MAX_PROJECTS)
+}
+
+/// [`is_empty_in`] reading at most `max_projects` project folders: a home
+/// with more is left to the CLI, as a copy past the cap could hold messages.
+fn is_empty_within(config: &Path, session_id: &str, max_projects: usize) -> bool {
     if !safe_id(session_id) {
         return false;
     }
@@ -84,7 +90,10 @@ pub(super) fn is_empty_in(config: &Path, session_id: &str) -> bool {
     };
     let file = format!("{session_id}.jsonl");
     let mut found = false;
-    for project in projects.take(MAX_PROJECTS) {
+    for (index, project) in projects.enumerate() {
+        if index == max_projects {
+            return false;
+        }
         let Ok(project) = project else {
             return false;
         };
@@ -193,6 +202,18 @@ mod tests {
         write(config.path(), "-old", "sess-1", &[METADATA, USER]);
         write(config.path(), "-new", "sess-1", &[METADATA]);
         assert!(!is_empty_in(config.path(), "sess-1"));
+    }
+
+    /// A home with more project folders than one lookup reads is left to the
+    /// CLI, even when every folder it read holds only an empty copy.
+    #[test]
+    fn a_home_past_the_cap_is_left_to_the_cli() {
+        let config = tempfile::tempdir().expect("tempdir");
+        write(config.path(), "-a", "sess-1", &[METADATA]);
+        write(config.path(), "-b", "sess-1", &[METADATA]);
+        assert!(is_empty_within(config.path(), "sess-1", 2));
+        write(config.path(), "-c", "sess-1", &[METADATA]);
+        assert!(!is_empty_within(config.path(), "sess-1", 2));
     }
 
     /// A missing transcript is the CLI's to judge, not an empty one.

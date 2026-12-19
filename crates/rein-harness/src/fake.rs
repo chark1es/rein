@@ -399,10 +399,14 @@ pub struct FakeHarness {
     /// then answers the first prompt with [`HarnessEvent::ResumeGone`] and a
     /// failed result and exits, the way Claude Code's error result does.
     resume_gone_result: Option<String>,
+    /// A test-only message: a resumed session answers its first prompt, then
+    /// answers the next one with [`HarnessEvent::ResumeGone`] and a failed
+    /// result, which no real dead `--resume` does (ADR-200).
+    late_resume_gone: Option<String>,
     /// A test-only message: the first prompt any session of this harness gets
     /// is refused with [`HarnessEvent::NativeHistoryRejected`], the way Codex
     /// refuses a thread whose encrypted history it cannot verify.
-    history_rejection: Option<(String, Arc<AtomicBool>)>,
+    history_rejection: Option<(String, Arc<AtomicBool>, TurnStatus)>,
     /// A test-only message: a startup asked to fork a native session starts
     /// and then dies before it reports a new session, the way a provider that
     /// cannot find the source conversation fails after the spawn.
@@ -1056,6 +1060,7 @@ impl Default for FakeHarness {
             resume_gone: None,
             resume_gone_after_start: None,
             resume_gone_result: None,
+            late_resume_gone: None,
             history_rejection: None,
             native_fork_death: None,
             native_fork_failure_result: None,
@@ -1538,10 +1543,27 @@ impl FakeHarness {
         self
     }
 
+    /// A resumed session answers its first prompt, then reports
+    /// [`HarnessEvent::ResumeGone`] and a failed result for the next.
+    pub fn with_late_resume_gone(mut self, message: impl Into<String>) -> Self {
+        self.late_resume_gone = Some(message.into());
+        self
+    }
+
     /// The first prompt this harness gets is refused with
     /// [`HarnessEvent::NativeHistoryRejected`] and a failed turn.
-    pub fn with_history_rejection(mut self, message: impl Into<String>) -> Self {
-        self.history_rejection = Some((message.into(), Arc::new(AtomicBool::new(false))));
+    pub fn with_history_rejection(self, message: impl Into<String>) -> Self {
+        self.with_history_rejection_ending(message, TurnStatus::Failed)
+    }
+
+    /// Like [`Self::with_history_rejection`], with the refused turn ending
+    /// `status` (a person who stopped it sees it interrupted).
+    pub fn with_history_rejection_ending(
+        mut self,
+        message: impl Into<String>,
+        status: TurnStatus,
+    ) -> Self {
+        self.history_rejection = Some((message.into(), Arc::new(AtomicBool::new(false)), status));
         self
     }
 
@@ -2387,6 +2409,10 @@ impl Harness for FakeHarness {
             .resume_gone_result
             .clone()
             .filter(|_| spec.resume_id.is_some() && !spec.native_fork);
+        let late_resume_gone = self
+            .late_resume_gone
+            .clone()
+            .filter(|_| spec.resume_id.is_some() && !spec.native_fork);
         let mut output_gate = None;
         let gone_on_start = self
             .resume_gone_after_start
@@ -2593,6 +2619,7 @@ impl Harness for FakeHarness {
             deferred_fork,
             deferred_fork_failure,
             deferred_resume_gone,
+            late_resume_gone,
             history_rejection: self.history_rejection.clone(),
             output_gate,
             echoed_env: self.agent_env.as_ref().map(|configured| {
@@ -2734,8 +2761,10 @@ pub struct FakeSession {
     /// A resumed session's first prompt is answered with the conversation
     /// gone and a failed result, after which its stream ends.
     deferred_resume_gone: Option<String>,
+    /// A resumed session's second prompt is answered that way instead.
+    late_resume_gone: Option<String>,
     /// The harness-wide history rejection, and whether a prompt spent it.
-    history_rejection: Option<(String, Arc<AtomicBool>)>,
+    history_rejection: Option<(String, Arc<AtomicBool>, TurnStatus)>,
     /// Holds a turn's output until the startup's session report goes out.
     ///
     /// A provider that has not reported the session it is preparing cannot show
@@ -2969,7 +2998,12 @@ impl HarnessSession for FakeSession {
             });
             return Ok(());
         }
-        if let Some(message) = self.deferred_resume_gone.take() {
+        let late = if self.has_answered {
+            self.late_resume_gone.take()
+        } else {
+            None
+        };
+        if let Some(message) = self.deferred_resume_gone.take().or(late) {
             // Like the fork failure above: the answer arrives after the daemon
             // accepted the prompt, and the process exits behind it.
             let sender = self.sender.take();
@@ -2998,9 +3032,10 @@ impl HarnessSession for FakeSession {
             });
             return Ok(());
         }
-        if let Some((message, spent)) = &self.history_rejection
+        if let Some((message, spent, status)) = &self.history_rejection
             && !spent.swap(true, Ordering::SeqCst)
         {
+            let status = *status;
             self.emit(HarnessEvent::NativeHistoryRejected {
                 message: message.clone(),
             });
@@ -3009,7 +3044,7 @@ impl HarnessSession for FakeSession {
                 retryable: true,
             });
             self.emit(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
+                status,
                 usage: Usage::default(),
             });
             return Ok(());

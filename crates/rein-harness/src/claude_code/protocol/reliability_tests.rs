@@ -323,6 +323,7 @@ fn an_errors_only_result_shows_its_first_real_error() {
 #[test]
 fn a_result_for_a_gone_conversation_reports_it_first() {
     let mut parser = turn_parser();
+    parser.resume_cost_from(None);
     let events = parser.push_line(
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 3f1c-dead"]}"#,
     );
@@ -333,6 +334,55 @@ fn a_result_for_a_gone_conversation_reports_it_first() {
         other => panic!("expected ResumeGone first, got {other:?}"),
     }
     assert_eq!(statuses(&events), [TurnStatus::Failed]);
+}
+
+const GONE_RESULT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 3f1c-dead"]}"#;
+
+fn gone(events: &[HarnessEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, HarnessEvent::ResumeGone { .. }))
+}
+
+/// Only a dead `--resume` is refused that way: the same words from a process
+/// that did not resume, or from a resumed one that already answered a turn
+/// or streamed a reply, never send a turn again on a fresh session.
+#[test]
+fn a_gone_conversation_is_only_read_at_the_start_of_a_resume() {
+    let mut fresh = turn_parser();
+    assert!(!gone(&fresh.push_line(GONE_RESULT)), "not a resume");
+
+    let mut after_turn = turn_parser();
+    after_turn.resume_cost_from(None);
+    after_turn.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
+    after_turn.note_prompt_sent();
+    assert!(
+        !gone(&after_turn.push_line(GONE_RESULT)),
+        "a turn completed"
+    );
+
+    let mut streamed = turn_parser();
+    streamed.resume_cost_from(None);
+    streamed.push_line(
+        r#"{"type":"stream_event","event":{"type":"message_start"},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    let delta = streamed.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Looking."}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    assert!(
+        delta
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::TextDelta { .. })),
+        "{delta:?}"
+    );
+    assert!(!gone(&streamed.push_line(GONE_RESULT)), "a reply streamed");
+
+    let mut replied = turn_parser();
+    replied.resume_cost_from(None);
+    replied.push_line(
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#,
+    );
+    assert!(!gone(&replied.push_line(GONE_RESULT)), "a reply arrived");
 }
 
 /// Any other failed result says nothing about the conversation.

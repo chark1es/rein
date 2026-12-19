@@ -296,6 +296,12 @@ pub struct ClaudeStreamParser {
     /// The CLI's running cost total, so each turn reports only its own
     /// share (t3code #44311).
     cost: super::cost::CostLedger,
+    /// This process was started with `--resume` (set with its cost anchor).
+    resumed: bool,
+    /// This process already completed a turn or streamed assistant output:
+    /// a "conversation not found" after that is not a dead `--resume`, so
+    /// it never reads as [`HarnessEvent::ResumeGone`] (ADR-200).
+    answered: bool,
 }
 
 /// The CLI may retry an assistant failure. Even an undated limit is
@@ -434,6 +440,8 @@ impl ClaudeStreamParser {
             api_retry: None,
             auth_failed: false,
             cost: super::cost::CostLedger::fresh(),
+            resumed: false,
+            answered: false,
         }
     }
 
@@ -444,6 +452,7 @@ impl ClaudeStreamParser {
     /// session's earlier turns.
     pub(crate) fn resume_cost_from(&mut self, anchor: Option<u64>) {
         self.cost = super::cost::CostLedger::resumed(anchor);
+        self.resumed = true;
     }
 
     /// The CLI's cost total at its last result, in micro-dollars, for the
@@ -1136,6 +1145,7 @@ impl ClaudeStreamParser {
                                 && !text.is_empty()
                             {
                                 self.partial_text = true;
+                                self.answered = true;
                                 self.state = AgentState::Thinking;
                                 events.push(HarnessEvent::TextDelta { text });
                             }
@@ -1167,6 +1177,9 @@ impl ClaudeStreamParser {
         let synthetic = frame.message.model.as_deref() == Some("<synthetic>")
             || api_error.is_some()
             || matches!(frame.api_error_status, Some(400..=599));
+        if !synthetic {
+            self.answered = true;
+        }
         if !synthetic && let Some(uuid) = frame.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
             self.last_assistant_uuid = Some(uuid.to_string());
         }
@@ -1538,7 +1551,12 @@ impl ClaudeStreamParser {
         // error result naming the session (t3code #37610). It is reported
         // ahead of the failure, so the daemon continues the turn on a fresh
         // session with the thread's history instead of failing it (ADR-200).
+        // Only a resumed process that has not answered yet can be refused
+        // that way: the same words later in a live session would otherwise
+        // send a turn the model already ran a second time.
         if is_error
+            && self.resumed
+            && !self.answered
             && let Some(gone) = frame
                 .errors
                 .iter()
@@ -1648,6 +1666,7 @@ impl ClaudeStreamParser {
         });
 
         // The next user message starts a new turn.
+        self.answered = true;
         self.limit_seen = false;
         self.limit_reset = None;
         self.error_seen = false;

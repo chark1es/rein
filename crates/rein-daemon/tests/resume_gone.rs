@@ -320,3 +320,89 @@ async fn a_rejected_saved_history_starts_the_next_turn_fresh() {
     assert_eq!(seen[1].resume_id, None, "the next turn started fresh");
     manager.shutdown().await;
 }
+
+/// A refused saved history retires its session however the turn ends: a
+/// turn the person stopped ends interrupted, and the next one still starts
+/// fresh with the history instead of prompting the refused conversation.
+#[tokio::test]
+async fn a_rejected_history_is_retired_when_its_turn_ends_interrupted() {
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (fake, starts) = FakeHarness::new()
+        .with_history_rejection_ending("invalid_encrypted_content", TurnStatus::Interrupted)
+        .with_session_starts();
+    let (manager, thread) =
+        thread_with_a_stored_session(&journal, workspace.path(), HarnessKind::Codex, fake).await;
+    let mut events = manager.subscribe();
+    let refused = manager
+        .send_message(&thread, "now write the tests".into(), Vec::new())
+        .await
+        .expect("send");
+    let settled = wait_for_turn(&mut events, &refused.turn_id).await;
+    assert_eq!(settled.status, TurnStatus::Interrupted);
+    let meta = stored_meta(&journal, &thread).await;
+    assert_eq!(meta.resume_id, None, "the refused id is dropped durably");
+
+    let next = manager
+        .send_message(&thread, "try again".into(), Vec::new())
+        .await
+        .expect("send");
+    let settled = wait_for_turn(&mut events, &next.turn_id).await;
+    assert_eq!(settled.status, TurnStatus::Completed, "{:?}", settled.rows);
+    assert!(
+        settled.reply.contains(HANDOFF_HEADER),
+        "the fresh session carried the history: {}",
+        settled.reply
+    );
+    let seen = starts.get();
+    assert_eq!(seen.len(), 2, "the refused session was retired: {seen:?}");
+    assert_eq!(seen[1].resume_id, None, "the next turn started fresh");
+    manager.shutdown().await;
+}
+
+/// "Conversation gone" from a session that already completed a turn is no
+/// dead resume: the turn the provider may have run is never sent again, and
+/// the stored session is kept.
+#[tokio::test]
+async fn a_conversation_gone_after_a_completed_turn_is_not_retried() {
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (fake, starts) = FakeHarness::new()
+        .with_late_resume_gone("No conversation found with session ID: live")
+        .with_session_starts();
+    let (manager, thread) =
+        thread_with_a_stored_session(&journal, workspace.path(), HarnessKind::ClaudeCode, fake)
+            .await;
+    let mut events = manager.subscribe();
+    let answered = manager
+        .send_message(&thread, "now write the tests".into(), Vec::new())
+        .await
+        .expect("send");
+    let settled = wait_for_turn(&mut events, &answered.turn_id).await;
+    assert_eq!(settled.status, TurnStatus::Completed, "{:?}", settled.rows);
+    let stored = stored_meta(&journal, &thread).await.resume_id;
+    assert!(stored.is_some());
+
+    let late = manager
+        .send_message(&thread, "and the docs".into(), Vec::new())
+        .await
+        .expect("send");
+    let settled = wait_for_turn(&mut events, &late.turn_id).await;
+    assert_eq!(settled.status, TurnStatus::Failed, "{:?}", settled.rows);
+    assert!(
+        !settled.reply.contains(HANDOFF_HEADER),
+        "the turn was not sent again with the history: {}",
+        settled.reply
+    );
+    assert!(
+        !settled
+            .rows
+            .iter()
+            .any(|row| row.contains("no longer had this thread's saved conversation")),
+        "{:?}",
+        settled.rows
+    );
+    assert_eq!(starts.get().len(), 1, "no fresh session took the turn");
+    assert_eq!(stored_meta(&journal, &thread).await.resume_id, stored);
+    manager.shutdown().await;
+}

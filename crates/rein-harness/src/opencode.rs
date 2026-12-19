@@ -1181,7 +1181,10 @@ async fn handshake(
     let session_id = match spec.resume_id.as_deref().filter(|id| !id.is_empty()) {
         Some(resume_id) => {
             let response = http
-                .get(format!("{base_url}/api/session/{resume_id}"))
+                .get(format!(
+                    "{base_url}/api/session/{}",
+                    path_segment(resume_id)
+                ))
                 .basic_auth("opencode", Some(password))
                 .timeout(REQUEST_TIMEOUT)
                 .send()
@@ -1298,6 +1301,23 @@ async fn handshake(
 /// Reads OpenCode's model catalogue for `directory` and hands the parser
 /// each model's context window. A failed read leaves the windows unknown;
 /// the daemon then falls back to what it learned or the proxy catalogue.
+/// `id` as one URL path segment. A stored id is not ours to trust: a `/`,
+/// `?`, `#` or dot segment in it would name another resource, whose 404 would
+/// then read as the conversation being gone. Only letters, digits, `-`, `_`
+/// and `~` stay as they are; every other byte, the dot included, is
+/// percent-encoded.
+fn path_segment(id: &str) -> String {
+    let mut encoded = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 async fn read_model_windows(
     http: reqwest::Client,
     base_url: String,
@@ -1819,6 +1839,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// A stored id is looked up as one path segment, whatever it holds.
+    #[test]
+    fn a_resume_id_is_one_path_segment() {
+        assert_eq!(super::path_segment("ses_01J-abc~"), "ses_01J-abc~");
+        assert_eq!(super::path_segment("../x?y#z"), "%2E%2E%2Fx%3Fy%23z");
+        assert_eq!(super::path_segment(".."), "%2E%2E");
+        assert_eq!(super::path_segment("é"), "%C3%A9");
+    }
+
     use std::collections::BTreeMap;
 
     use rein_protocol::AttachmentId;

@@ -1819,6 +1819,15 @@ impl SwitchSnapshot {
     }
 }
 
+/// The resume one startup asked for: its generation, the native id, and the
+/// switch it belongs to.
+#[derive(Clone, Debug)]
+struct ResumedWith {
+    generation: u64,
+    resume_id: String,
+    switch_generation: u64,
+}
+
 struct ThreadRecord {
     /// The machine-wide Labs switch for file restore, shared with the manager.
     file_rewind: Arc<AtomicBool>,
@@ -1873,6 +1882,10 @@ struct ThreadRecord {
     /// could not start (a bad `--resume` exits before its init event), which is
     /// what lets an imported thread fall back to its handoff.
     started_generation: Option<u64>,
+    /// The native id the latest startup asked its harness to resume, so a
+    /// refusal clears only that id, never one a later session or switch
+    /// recorded since (ADR-200).
+    resumed_with: Option<ResumedWith>,
     /// The live session that already holds a native fork's copied history.
     ///
     /// A copy confirmed only by the fork's first output never named a session
@@ -9001,6 +9014,7 @@ impl ThreadManager {
             native_memory: None,
             skip_native_memory: false,
             started_generation: None,
+            resumed_with: None,
             handoff_satisfied_by: None,
             history_rejected: None,
             pump: None,
@@ -9356,6 +9370,7 @@ impl ThreadManager {
             native_memory: None,
             skip_native_memory: false,
             started_generation: None,
+            resumed_with: None,
             handoff_satisfied_by: None,
             history_rejected: None,
             pump: None,
@@ -9937,6 +9952,7 @@ impl ThreadManager {
             native_memory: None,
             skip_native_memory: false,
             started_generation: None,
+            resumed_with: None,
             handoff_satisfied_by: None,
             history_rejected: None,
             pump: None,
@@ -17139,6 +17155,20 @@ impl Inner {
         redactor.redact_family_value(&scope, value)
     }
 
+    /// `text` from a provider, fit for a log line: scrubbed of the values the
+    /// thread family's transcript hides and of anything credential-shaped.
+    /// Without a redactor nothing of it is logged.
+    fn scrub_for_log(&self, record: &ThreadRecord, text: &str) -> String {
+        let Some(redactor) = self.redactor.get() else {
+            return "[not shown]".into();
+        };
+        let scope = self.family_root(
+            &record.meta.thread_id,
+            record.meta.parent_thread_id.as_ref(),
+        );
+        redactor.redact(&redactor.redact_transcript_text(&scope, text))
+    }
+
     /// See [`ThreadManager::scrubbed_native_transcript`].
     async fn scrubbed_native_transcript(
         &self,
@@ -18162,10 +18192,28 @@ impl Inner {
     /// The next turn then starts a fresh session with the thread's history
     /// instead of resuming the same dead id and failing the same way. The
     /// cleared id is written before anything else can start a session.
-    async fn forget_gone_resume(&self, handle: &ThreadHandle) {
+    ///
+    /// Only the id `generation`'s startup resumed is cleared, and only while
+    /// the row is still the switch that startup ran under: an id a newer
+    /// session or a provider switch recorded since is valid and stays. A
+    /// session of this generation that reported an id of its own before the
+    /// refusal counts as the refused one.
+    async fn forget_gone_resume(&self, handle: &ThreadHandle, generation: u64) {
         let (thread_id, switch_generation) = {
             let mut record = handle.lock().await;
-            if record.meta.resume_id.is_none() {
+            let Some(resumed) = record
+                .resumed_with
+                .clone()
+                .filter(|resumed| resumed.generation == generation)
+            else {
+                return;
+            };
+            let Some(current) = record.meta.resume_id.as_deref() else {
+                return;
+            };
+            let refused =
+                current == resumed.resume_id || record.started_generation == Some(generation);
+            if !refused || record.meta.switch_generation != resumed.switch_generation {
                 return;
             }
             record.meta.resume_id = None;
@@ -18177,7 +18225,7 @@ impl Inner {
             if let Some(forked) = record.meta.forked_from.as_mut() {
                 forked.native_fork = false;
             }
-            (record.meta.thread_id.clone(), record.meta.switch_generation)
+            (record.meta.thread_id.clone(), resumed.switch_generation)
         };
         if let Err(error) = self
             .journal
@@ -18728,6 +18776,7 @@ impl Inner {
                 native_memory: None,
                 skip_native_memory: false,
                 started_generation: None,
+                resumed_with: None,
                 handoff_satisfied_by: None,
                 history_rejected: None,
                 pump: None,
@@ -20075,6 +20124,11 @@ impl Inner {
                 record.meta.resume_id = resume_id;
             }
             let resume_id = record.meta.resume_id.clone();
+            record.resumed_with = resume_id.clone().map(|resume_id| ResumedWith {
+                generation,
+                resume_id,
+                switch_generation: record.meta.switch_generation,
+            });
             // A turn sent with a ceiling starts its session at the stricter of
             // the thread's mode and that ceiling. `session_settings` records
             // what the session really runs, so the next uncapped turn notices
@@ -20330,7 +20384,7 @@ impl Inner {
                 if reason == HandoffReason::ResumeGone {
                     // No retry ran for this turn (a Stop took it), but the
                     // dead id must not fail the next send too.
-                    self.forget_gone_resume(&handle).await;
+                    self.forget_gone_resume(&handle, generation).await;
                 }
                 let hint = reason
                     .always_applies()
@@ -22723,6 +22777,10 @@ impl Inner {
         // A provider may retry an error itself. Only its failed completion
         // confirms an overflow, after any final usage and background reports.
         let mut overflow: Option<(Arc<TurnDispatch>, String, bool)> = None;
+        // Whether this generation's session already completed a turn. A
+        // "conversation gone" after that cannot be a dead resume, whose
+        // prompt never reached a conversation (ADR-200).
+        let mut completed_turn = false;
         let mut closing = self.closing.subscribe();
         loop {
             // Text gathered in this iteration, applied even when the manager
@@ -22991,6 +23049,7 @@ impl Inner {
                 HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProviderTurnCompleted { .. }
             ) {
                 completion_waited = false;
+                completed_turn = true;
             }
             let mut record = handle.lock().await;
             // A pump serves exactly one session generation. Once the thread has
@@ -23162,6 +23221,17 @@ impl Inner {
             // and on every later send that would resume the same id. The
             // adapter reports this ahead of the failure it explains, so the
             // failed completion or exit behind it is never applied.
+            if matches!(&event, HarnessEvent::ResumeGone { .. }) && completed_turn {
+                // Only a startup's refusal moves a turn: this session already
+                // answered, so a turn sent again could run twice. The failure
+                // behind it is applied as it is.
+                tracing::warn!(
+                    thread_id = %record.meta.thread_id,
+                    generation,
+                    "ignored a gone conversation reported after a completed turn"
+                );
+                continue;
+            }
             if matches!(&event, HarnessEvent::ResumeGone { .. }) {
                 tracing::warn!(
                     thread_id = %record.meta.thread_id,
@@ -23185,7 +23255,7 @@ impl Inner {
                     // No turn of rein's to carry over: the next one starts
                     // fresh. The session's own end settles whatever is left.
                     drop(record);
-                    self.forget_gone_resume(&handle).await;
+                    self.forget_gone_resume(&handle, generation).await;
                     continue;
                 };
                 record.take_transport_report(&dispatch.turn_id);
@@ -23205,12 +23275,12 @@ impl Inner {
                         return;
                     }
                     HandoffRetry::Stopped => {
-                        self.forget_gone_resume(&handle).await;
+                        self.forget_gone_resume(&handle, generation).await;
                         self.finish_stopped_retry(&handle, generation).await;
                         return;
                     }
                     HandoffRetry::Declined => {
-                        self.forget_gone_resume(&handle).await;
+                        self.forget_gone_resume(&handle, generation).await;
                         continue;
                     }
                 }
@@ -24360,7 +24430,16 @@ impl Inner {
                 }
                 // Handled before this match: it never reaches here.
                 HarnessEvent::ResumeGone { .. } => {}
-                HarnessEvent::NativeHistoryRejected { .. } => {
+                HarnessEvent::NativeHistoryRejected { message } => {
+                    // The row shows a fixed explanation; the provider's own
+                    // words are kept for debugging, scrubbed like its
+                    // transcript.
+                    tracing::debug!(
+                        %thread_id,
+                        generation,
+                        detail = %self.scrub_for_log(&record, &message),
+                        "the provider refused this conversation's saved history"
+                    );
                     // The provider refused this conversation's saved history,
                     // and would refuse it on every later turn (ADR-200). The
                     // native id is dropped now, durably, so neither a restart
@@ -33424,6 +33503,171 @@ mod tests {
         assert_eq!(record.state.settled_at, Some(created));
         drop(record);
         second.shutdown().await;
+    }
+
+    /// Forgetting a gone conversation clears only the id that startup was
+    /// refused, and only under the switch it ran: an id a newer session or a
+    /// provider switch recorded since stays, in memory and on disk.
+    #[tokio::test]
+    async fn forgetting_a_gone_conversation_keeps_a_newer_id() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+                .await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        wait_for_idle(&manager, &created.thread_id).await;
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        let stored = || async {
+            journal
+                .list_threads()
+                .await
+                .expect("threads")
+                .into_iter()
+                .find(|meta| meta.thread_id == created.thread_id)
+                .expect("stored thread")
+                .resume_id
+        };
+        let live = stored().await.expect("the first turn stored its session");
+        const REFUSED: u64 = 9_999;
+        let switch_generation = {
+            let mut record = handle.lock().await;
+            record.resumed_with = Some(ResumedWith {
+                generation: REFUSED,
+                resume_id: "refused".into(),
+                switch_generation: record.meta.switch_generation,
+            });
+            record.meta.switch_generation
+        };
+
+        // A newer session reported its own id after the refused start.
+        manager.inner.forget_gone_resume(&handle, REFUSED).await;
+        assert_eq!(
+            handle.lock().await.meta.resume_id.as_deref(),
+            Some(live.as_str())
+        );
+        assert_eq!(stored().await.as_deref(), Some(live.as_str()));
+
+        // A provider switch moved the row on since that start.
+        {
+            let mut record = handle.lock().await;
+            record.meta.resume_id = Some("refused".into());
+            record.meta.switch_generation = switch_generation + 1;
+        }
+        manager.inner.forget_gone_resume(&handle, REFUSED).await;
+        assert_eq!(
+            handle.lock().await.meta.resume_id.as_deref(),
+            Some("refused")
+        );
+
+        // Another generation's refusal is not this one's.
+        handle.lock().await.meta.switch_generation = switch_generation;
+        manager.inner.forget_gone_resume(&handle, REFUSED + 1).await;
+        assert_eq!(
+            handle.lock().await.meta.resume_id.as_deref(),
+            Some("refused")
+        );
+
+        // The refused id, under its own switch, is dropped durably.
+        manager.inner.forget_gone_resume(&handle, REFUSED).await;
+        assert_eq!(handle.lock().await.meta.resume_id, None);
+        assert_eq!(stored().await, None);
+        manager.shutdown().await;
+    }
+
+    /// A Stop that wins the race with the retry for a gone conversation
+    /// (ADR-200) still drops the dead id durably: the turn ends interrupted,
+    /// no fresh session runs the stopped prompt, and the next send does not
+    /// resume the same id again. Covers the refusal at start and the one in
+    /// the prompt's result.
+    #[tokio::test]
+    async fn a_stop_inside_the_gone_conversation_retry_still_forgets_the_id() {
+        for at_start in [true, false] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let journal: Arc<dyn Journal> =
+                Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+            let host = HostId::new("host_test");
+            let first = open_test_manager_with_journal(
+                FakeHarness::new(),
+                host.clone(),
+                Arc::clone(&journal),
+            )
+            .await;
+            let mut events = first.subscribe();
+            let created = first
+                .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+                .await
+                .expect("create");
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+            wait_for_idle(&first, &created.thread_id).await;
+            first.shutdown().await;
+
+            let message = "No conversation found with session ID: dead";
+            let harness = if at_start {
+                FakeHarness::new().with_resume_gone(message)
+            } else {
+                FakeHarness::new().with_resume_gone_result(message)
+            };
+            let (harness, gate) = harness.with_start_gate();
+            let (harness, sessions) = harness.with_session_count();
+            let manager =
+                open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+            let mut events = manager.subscribe();
+            let request = manager
+                .send_message(&created.thread_id, "carry on".into(), Vec::new())
+                .await
+                .expect("send");
+            let handle = manager
+                .inner
+                .handle(&created.thread_id)
+                .await
+                .expect("handle");
+            let dispatch = {
+                let record = handle.lock().await;
+                record
+                    .dispatch_for(&request.turn_id)
+                    .expect("the turn's dispatch")
+            };
+            let pause = Arc::new(RecoverPause::default());
+            dispatch.pause_recovery_at(Arc::clone(&pause));
+            gate.release();
+            pause.inspected.notified().await;
+            let _ = dispatch.stop();
+            pause.resume.notify_one();
+
+            let (turn, status) =
+                tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                    .await
+                    .expect("the stopped turn settled");
+            assert_eq!(turn, request.turn_id);
+            assert_eq!(status, TurnStatus::Interrupted, "at start: {at_start}");
+            assert_eq!(sessions.get(), 1, "no fresh session ran the stopped prompt");
+            let stored = journal
+                .list_threads()
+                .await
+                .expect("threads")
+                .into_iter()
+                .find(|meta| meta.thread_id == created.thread_id)
+                .expect("stored thread");
+            assert_eq!(stored.resume_id, None, "the gone id is dropped durably");
+            assert!(stored.handoff_pending, "the next turn owes the history");
+            assert!(
+                handle.lock().await.active.is_none(),
+                "the stopped turn ended instead of staying Working"
+            );
+            manager.shutdown().await;
+        }
     }
 
     /// A Stop inside the imported-resume retry settles the turn instead of

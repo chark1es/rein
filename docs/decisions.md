@@ -15005,7 +15005,8 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
    conversation may still be there.
    - Claude Code: `No conversation found with session ID` on stderr when the CLI exits having written
      nothing on stdout (the supervisor waits up to 500 ms for stderr to drain), or as the start of a
-     failed result's `errors[]` entry. The event goes out ahead of the exit or the failed
+     failed result's `errors[]` entry, only from a resumed process that has not yet completed a
+     turn or streamed assistant output. The event goes out ahead of the exit or the failed
      completion it explains.
    - Claude Code, before the spawn: the transcript `<config>/projects/*/<id>.jsonl` exists, in every
      project folder it is found in, and holds no `user` or `assistant` line. `<config>` is the
@@ -15016,16 +15017,21 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
      `thread/unarchive` and one more open; a failed unarchive returns the original refusal.
    - ACP (Antigravity and generic agents): a JSON-RPC error answer to `session/load` or
      `session/resume`, except `-32000` (authentication required).
-   - OpenCode: `404` from `GET /api/session/{id}`.
+   - OpenCode: `404` from `GET /api/session/{id}`, with the stored id percent-encoded as one path
+     segment so it cannot name another resource.
 2. **The daemon treats it like a spent native origin.** At start, `fall_back_to_handoff` takes a
    `HandoffReason` (`NativeOrigin`, `ResumeUnconfirmed`, `ResumeGone`); the last two apply on any
    thread. In the pump, `HarnessEvent::ResumeGone` retries the active turn at once (unless a Stop
    took it or it is a provider-started turn) and shuts the refused session down, so the failed
-   completion or exit behind it is never applied. Either way `retry_with_handoff` clears
+   completion or exit behind it is never applied. The pump acts on it only while its session has
+   completed no turn: after one, the same words cannot be a dead resume, and the failure behind
+   them is applied as reported instead of sending a turn the provider may have run again. Either way `retry_with_handoff` clears
    `resume_id` and the fingerprint, sets `handoff_pending`, spends any import or fork origin,
    persists that before the retry, and runs the same turn once on a fresh session whose prompt
    carries the handoff. When no retry can run (a Stop won the race, no turn of rein's), the dead id
-   is still dropped durably, so the next send starts fresh instead of failing the same way.
+   is still dropped durably, so the next send starts fresh instead of failing the same way. Only
+   the id that startup resumed is dropped, under the provider switch it ran: an id a newer session
+   or a switch recorded since stays.
 3. **The person is told, quietly.** A successful retry journals one `Event::Error` row with no hint
    and `retryable: false`, the same shape ADR-199 uses for notices: "The agent no longer had this
    thread's saved conversation, so rein continued in a new session with the conversation so far."
@@ -15035,7 +15041,8 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
    `HarnessEvent::NativeHistoryRejected` ahead of the failure, whose row now says to send again for
    a fresh session. The daemon clears `resume_id` durably, sets `handoff_pending`, stops adopting the
    live session's id, and detaches that session when its turn settles. The turn is not retried:
-   it reached the provider, and t3code also recovers on the next send.
+   it reached the provider, and t3code also recovers on the next send. The provider's own text is
+   logged at debug level, scrubbed like the transcript.
 
 **Consequences.**
 
