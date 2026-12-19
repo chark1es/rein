@@ -117,6 +117,8 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   scripts and frames inside a page, and a site name that points at a private address is taken at
   its word (ADR-148).
 - The lock over an agent's page lives in the page: a page can lift it for itself.
+- A thread in a WSL distro reaches its `localhost` through a forward, like another computer's
+  (ADR-205); its other addresses are this computer's.
 - A form on another computer's page that posts straight to one of the thread's other `localhost`
   ports is not resent through the tunnel (only links and redirects are): the tab says so, and you
   open that port from the address bar.

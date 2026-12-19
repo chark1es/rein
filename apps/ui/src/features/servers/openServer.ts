@@ -1,10 +1,14 @@
 /**
  * How a dev server's page opens on this device (ADR-158).
  *
- * - The same computer (the plain loopback connection): `http://localhost:<port>/`.
- * - Another computer, from the desktop or phone app: through a local forward
- *   in the shell, `http://127.0.0.1:<local port>/`, which carries the page's
- *   connections through preview tunnels.
+ * - A daemon whose `localhost` is this device's (the plain loopback
+ *   connection): `http://localhost:<port>/`.
+ * - Another computer, or a WSL distro with a loopback of its own (ADR-205),
+ *   from the desktop or phone app: through a local forward in the shell,
+ *   which carries the page's connections through preview tunnels. The forward
+ *   takes the server's own port when nothing here serves it, and keeps the
+ *   port it got for its `thread|port` while the app runs, so the page keeps
+ *   its origin (and its storage) when the forward is made again.
  * - The hosted web app and the browser build have no shell to listen on a
  *   port, so they say where the page can be opened instead.
  * - Demo mode shows a demo page.
@@ -37,12 +41,16 @@ export type OpenPlan =
 export function openPlan({
   view,
   sameComputer,
+  sharesLoopback = sameComputer,
   demo,
   hosted,
   bridge,
 }: {
   view: Pick<LocalServersView, "tunnel" | "discovery">;
+  /** The daemon runs on this device (a WSL distro does). */
   sameComputer: boolean;
+  /** `localhost` here is the daemon's `localhost`; by default, `sameComputer`. */
+  sharesLoopback?: boolean;
   demo: boolean;
   hosted: boolean;
   bridge: ForwardBridge | null;
@@ -50,7 +58,12 @@ export function openPlan({
   if (view.discovery === "off_by_environment") return { kind: "blocked", reason: "discoveryOff" };
   if (view.discovery === "unsupported") return { kind: "blocked", reason: "unsupportedOs" };
   if (demo) return { kind: "demo" };
-  if (sameComputer) return { kind: "local" };
+  if (sharesLoopback) return { kind: "local" };
+  // The same computer behind its own loopback (WSL): the tunnel when it can,
+  // else this device's localhost relay, as before ADR-205.
+  if (sameComputer) {
+    return view.tunnel === "available" && bridge ? { kind: "tunnel", bridge } : { kind: "local" };
+  }
   if (hosted) return { kind: "blocked", reason: "hosted" };
   if (view.tunnel === "turned_off") return { kind: "blocked", reason: "turnedOff" };
   if (view.tunnel === "not_permitted") return { kind: "blocked", reason: "notPermitted" };
@@ -63,6 +76,7 @@ export function planFor(client: ReinClient, view: LocalServersView): OpenPlan {
   return openPlan({
     view,
     sameComputer: client.sameComputer,
+    sharesLoopback: client.sharesLoopback,
     demo: client.isMock,
     hosted: isHostedWeb(),
     bridge: shellForwardBridge(),
@@ -107,6 +121,11 @@ type Forward = {
 
 type ClientForwards = {
   open: Map<string, Forward>;
+  /**
+   * The local port each `thread|port` forward last had, asked for again when
+   * it is made again, so its page keeps its origin (ADR-205).
+   */
+  ports: Map<string, number>;
   /** Views showing each `thread|port` page; outlives the forward behind it. */
   uses: Map<string, number>;
   /** Unsubscribes from the client's stop and tunnel-close events. */
@@ -139,6 +158,7 @@ function forwardsOf(client: ReinClient): ClientForwards {
   });
   entry = {
     open: new Map(),
+    ports: new Map(),
     uses: new Map(),
     off: () => {
       offStop();
@@ -242,14 +262,21 @@ export async function serverPreview(
             bridge: plan.bridge,
             threadId,
             port: server.port,
+            prefer: entry.ports.get(id) ?? server.port,
             onRefused: () => startGrace(client, created),
+            // The OS took the shell's listener: the next Open makes a new
+            // one, on the same port when it can.
+            onLost: () => stopForward(client, created),
           }),
         };
         forward = created;
         entry.open.set(id, created);
         created.release = holdServers(client, threadId, (view) => heard(client, created, view));
         // A forward that failed to start is not kept for the next Open.
-        created.started.catch(() => stopForward(client, created));
+        created.started.then(
+          (started) => entry.ports.set(id, started.localPort),
+          () => stopForward(client, created),
+        );
       }
       if (where === "browser") {
         forward.external = true;
@@ -260,7 +287,7 @@ export async function serverPreview(
         scheduleRetire(client, forward);
       }
       const started = await forward.started;
-      return { port: server.port, url: `http://127.0.0.1:${started.localPort}/`, via: "tunnel" };
+      return { port: server.port, url: `${started.origin}/`, via: "tunnel" };
     }
   }
 }
