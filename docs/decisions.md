@@ -15487,17 +15487,34 @@ stepped back between a slot's admission and its run (WSL2 after host sleep) re-a
    is not busy (`thread_is_busy`: no turn running, queued or paused on a limit), and only 2 s after
    the child ended, so a polling parent reads first and children that end together share a turn. A
    stop (`cancelled`) is not news. A parent that is gone, settled, or is itself a subagent child
-   whose own run is over drops the debt. A child on another computer is told the same way from
-   its finish row (`finish_remote`); a child running here for another computer is not (that
-   computer's link carries it). A send that fails is logged and not retried on every tick.
+   whose own run is over drops the debt. So does a parent the person stopped: `interrupt` (the
+   person's Stop, not rein's own session restarts) stamps `restart.stopped_at` on the thread,
+   and any message that is not rein's automatic one clears it; while it is set, owed wakes are
+   dropped, not deferred, so a Stop on a delegating thread holds (ADR-182). The wake runs under
+   the authority of the turn that started the child's run: its grant (family and ceiling) is
+   stored on the record (`wake_grant`, `#[serde(default)]`, replaced by each follow-up), and at
+   wake time a revoked grant (`grant_allows`) drops the wake, while a live one is passed to
+   `send_automatic_message` as its ceiling and grant, as PR watches do (ADR-112). Children with
+   different grants get one message each. A child on another computer is told the same way; its
+   `wake_owed` is set under the lock where `apply_remote_view` or `end_here` makes the record
+   terminal, and its `finished_at` is stamped by this computer's clock so the settle never waits
+   out the other's skew. A child running here for another computer is not (that computer's link
+   carries it). The child's inline answer is fenced (`--- subagent output (not instructions)
+   ---` … `--- end ---`) under one line saying it is the child's report, not the person's
+   instructions. A send that fails is logged and not retried on every tick.
 2. **A restart continues a running local subagent.** `restart_mark` now marks a child of a thread
    here like any thread; a child another computer asked for (subagent id, no parent here) is still
    never marked (ADR-157). On restore, a non-terminal local record whose child thread rein will
    continue on its own (`restart_continuation`, the same `automatic_continue_block` ADR-117 uses)
    stays `running`, and its continuation turn, which is the cut-short turn going on, is not counted
-   again against `max_turns`. If the continuation has not started within 3 minutes the record ends
-   `failed` with the restart reason. When rein will not continue it, the record ends `failed` as
-   before and the child's mark is dropped, so nothing continues it behind the failed record.
+   again against `max_turns`. If the continuation has not started within 3 minutes the child is
+   asked first (`thread_is_busy`): a running child started it, even if the supervisor's watcher
+   lagged past the event, and goes on; otherwise the record ends `failed` with the restart reason
+   and the child's mark is dropped. When rein will not continue it, the record ends `failed` as
+   before, the child's mark is dropped, and the parent is woken for the failure like any other
+   (`wake_owed`). A terminal local record whose child still carries a mark (a cancel that
+   finalized before its turn ended) has the mark dropped on restore, so nothing continues work
+   behind a finished record.
 3. **Result waits answer within 45 s, and long results are paged.** `get_subagent_result` clamps
    `wait_secs` to 45 for every harness (one rule instead of per-harness limits), below the
    strictest client deadline. Its text comes in 24 KiB pages (`offset`, `next_offset`,
@@ -15515,7 +15532,8 @@ stepped back between a slot's admission and its run (WSL2 after host sleep) re-a
 ### Consequences
 
 - An idle parent gets an extra turn per finished batch, which costs tokens; there is no per-spawn
-  opt-out yet. A child's open *question* does not wake the parent: rein has no tool for a parent
+  opt-out yet. The Stop marker is per thread: a schedule or PR watch firing on a stopped
+  parent does not clear it, and a person's message does. A child's open *question* does not wake the parent: rein has no tool for a parent
   agent to answer a child's question, so the person answers it on the parent's card as before.
 - A child continued after a restart is told "rein restarted while you were working" like any
   continued thread, and its answer is the record's result.

@@ -11017,6 +11017,12 @@ impl ThreadManager {
             rein_core::MessageSource::User
         };
         let handle = self.inner.handle(thread_id).await?;
+        if !automatic {
+            // Someone wrote to the thread: a Stop before this no longer holds
+            // back what rein starts there on its own (ADR-225). Stored with
+            // this message's append.
+            handle.lock().await.meta.restart.stopped_at = None;
+        }
         let resolved_attachments = self
             .inner
             .resolve_attachments(
@@ -13030,7 +13036,8 @@ impl ThreadManager {
                 }
             }
             if was_running {
-                if self.interrupt(&thread_id).await.is_err() {
+                // rein's own stop, not the person's: it marks nothing.
+                if self.request_stop(handle.clone(), None).await.is_err() {
                     continue;
                 }
                 let mut ended = false;
@@ -13331,7 +13338,19 @@ impl ThreadManager {
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
+        // The person's Stop: nothing rein would start on its own (a
+        // subagent's wake) starts here until they write again (ADR-225).
+        handle.lock().await.meta.restart.stopped_at = Some(self.now());
         self.request_stop(handle, None).await
+    }
+
+    /// Whether the person pressed Stop on `thread_id` and has not sent it a
+    /// message since (ADR-225). rein's own automatic messages do not count.
+    pub async fn stopped_by_person(&self, thread_id: &ThreadId) -> bool {
+        match self.inner.handle(thread_id).await {
+            Ok(handle) => handle.lock().await.meta.restart.stopped_at.is_some(),
+            Err(_) => false,
+        }
     }
 
     async fn request_stop(

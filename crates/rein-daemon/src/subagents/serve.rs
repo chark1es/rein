@@ -1093,6 +1093,7 @@ impl Inner {
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
+                    wake_grant: None,
                 },
             );
         }
@@ -1581,6 +1582,7 @@ mod tests {
                 run_from: None,
                 wake_owed: false,
                 continuing_until: None,
+                wake_grant: None,
             },
         );
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());

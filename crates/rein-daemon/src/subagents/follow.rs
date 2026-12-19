@@ -540,6 +540,7 @@ impl Inner {
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
+                    wake_grant: admission.grant.clone(),
                 },
             );
         }
@@ -772,6 +773,7 @@ impl Inner {
             // A rollback below puts the earlier record back, flag and all.
             record.cancel_requested = false;
             record.sent_family = authority.grant.as_ref().map(|grant| grant.family.clone());
+            record.wake_grant = authority.grant.clone();
             (record.view.host.clone(), name, previous)
         };
         // As for a spawn: a revoke now is seen here, or when that computer
@@ -977,6 +979,8 @@ impl Inner {
                 record.view.result = Some(result);
                 record.cancel_requested = state == SubagentState::Cancelled;
                 record.stop_owed = owed;
+                // Owed with the terminal state, as in `apply_remote_view`.
+                record.wake_owed = record.origin.is_none() && super::owes_wake(state);
                 true
             }
         };
@@ -1048,7 +1052,17 @@ impl Inner {
                 view.started_at = reported.started_at;
                 view.finished_at = reported.finished_at;
                 view.result = reported.result;
-                (view.clone(), view.is_terminal(), false)
+                let finished = view.is_terminal();
+                if finished {
+                    // Stamped by this computer's clock: the wake's settle
+                    // must not wait out the other computer's skew.
+                    view.finished_at = Some(Utc::now());
+                    // Owed under the same lock that makes it terminal, so a
+                    // result read and the wake never both deliver (ADR-225).
+                    record.wake_owed =
+                        record.origin.is_none() && super::owes_wake(record.view.state);
+                }
+                (record.view.clone(), finished, false)
             }
         };
         self.persist_id(id.as_str()).await;
@@ -1096,16 +1110,12 @@ impl Inner {
     /// its hands come down.
     async fn finish_remote(&self, id: &SubagentId) {
         let view = {
-            let mut records = self.records.lock().await;
-            let Some(record) = records.get_mut(id.as_str()) else {
+            let records = self.records.lock().await;
+            let Some(record) = records.get(id.as_str()) else {
                 return;
             };
-            // Its idle parent here is told, as for a child on this computer
-            // (ADR-225).
-            record.wake_owed = record.origin.is_none() && super::owes_wake(record.view.state);
             record.view.clone()
         };
-        self.persist_id(id.as_str()).await;
         let parent = view.parent_thread_id.clone();
         if !descendants_active(&view) {
             let _ = self.threads.sync_remote_approvals(&parent, id, &[]).await;
@@ -1743,6 +1753,7 @@ mod tests {
                 run_from: None,
                 wake_owed: false,
                 continuing_until: None,
+                wake_grant: None,
             },
         );
         id

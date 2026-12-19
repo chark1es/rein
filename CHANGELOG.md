@@ -89,7 +89,8 @@ All notable changes to rein are recorded here. The format follows
 - **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
   child finishes while its parent thread is idle, rein sends the parent one message with the
   result, which starts its next turn, as T3 Code does; a result the parent already read is not
-  sent again (ADR-225).
+  sent again. Pressing Stop on the parent holds these messages until you write to it again, and
+  the parent's turn keeps the permission limit of the agent that started the child (ADR-225).
 - **Updating rein no longer fails running subagents.** A daemon restart continues a running
   subagent's child like any other thread, and the subagent finishes normally (ADR-225).
 - **OpenCode parents no longer time out waiting for a subagent.** `get_subagent_result` answers

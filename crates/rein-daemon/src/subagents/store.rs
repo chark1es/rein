@@ -59,6 +59,11 @@ pub struct StoredRecord {
     /// an upgrade never wakes a parent for a result from before it.
     #[serde(default)]
     pub wake_owed: bool,
+    /// The outside grant the turn that started the current run carried, when
+    /// one did: the parent's wake runs under it, and not at all once it is
+    /// revoked (ADR-225).
+    #[serde(default)]
+    pub wake_grant: Option<rein_protocol::WorkGrant>,
 }
 
 impl StoredRecord {
@@ -234,6 +239,7 @@ mod tests {
                 run_since_ms: None,
                 run_from_seq: None,
                 wake_owed: false,
+                wake_grant: None,
             })
             .await
             .expect("upsert");

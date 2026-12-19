@@ -337,6 +337,11 @@ pub struct RestartRecord {
     /// Stop keeps the queue paused across daemon restarts (ADR-182).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_held: bool,
+    /// When the person last pressed Stop on the thread, until they next send
+    /// it a message: rein starts nothing there on its own meanwhile, so a
+    /// subagent's news that comes due then is dropped (ADR-225).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<DateTime<Utc>>,
     /// The turn a restart cut short, while it waits to continue.
     ///
     /// Cleared in the append that starts the thread's next turn, whichever
