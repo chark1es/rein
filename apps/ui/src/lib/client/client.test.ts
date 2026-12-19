@@ -26,6 +26,7 @@ import {
   CREDENTIALS_CHANGED_EVENT,
   chunkText,
   LONG_BACKGROUND_MS,
+  NETWORK_CHANGED_EVENT,
   ReinClient,
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
@@ -2899,6 +2900,25 @@ describe("recovery (ADR-092)", () => {
     } finally {
       Reflect.deleteProperty(globalThis, "window");
       Reflect.deleteProperty(globalThis, "document");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials when the Android shell says a network block lifted (ADR-221)", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      client.stop();
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
       vi.useRealTimers();
     }
   });

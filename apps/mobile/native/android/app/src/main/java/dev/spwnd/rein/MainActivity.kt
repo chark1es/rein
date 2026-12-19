@@ -1,5 +1,9 @@
 package dev.spwnd.rein
 
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -17,10 +21,54 @@ import androidx.activity.enableEdgeToEdge
  */
 class MainActivity : TauriActivity() {
   private var reinWebView: WebView? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    // Reopened from Recents after Android killed the app: the intent is the
+    // one that first opened it, often an alert's thread link. Replace it with
+    // a plain launch before Tauri and its deep-link plugin read it, so the app
+    // opens home instead of that old thread (ADR-221).
+    if (ActivityRules.replaysOldIntent(intent?.flags ?: 0)) {
+      intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    watchNetwork()
+  }
+
+  /**
+   * Wakes the app's connections when the default network changes or a
+   * background block on it lifts (ADR-221). Android WebView's own `online`
+   * event misses a lifted Doze, standby or Data Saver block.
+   */
+  private fun watchNetwork() {
+    val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    val wake = NetworkWake()
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        if (wake.available(network)) dispatchNetworkChanged()
+      }
+
+      override fun onLost(network: Network) {
+        wake.lost()
+      }
+
+      override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+        if (wake.blockedChanged(blocked)) dispatchNetworkChanged()
+      }
+    }
+    try {
+      manager.registerDefaultNetworkCallback(callback)
+      networkCallback = callback
+    } catch (ignored: RuntimeException) {
+      // Too many callbacks or a missing permission: the WebView's own events remain.
+    }
+  }
+
+  /** Tells the shared UI's client, which treats it like the browser's `online`. */
+  private fun dispatchNetworkChanged() {
+    val view = reinWebView ?: return
+    view.post { view.evaluateJavascript(NETWORK_CHANGED_SCRIPT, null) }
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -71,8 +119,20 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    networkCallback?.let { callback ->
+      try {
+        (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+          ?.unregisterNetworkCallback(callback)
+      } catch (ignored: RuntimeException) {
+        // Already gone.
+      }
+    }
+    networkCallback = null
     reinWebView = null
     ReinPushState.foreground = false
     super.onDestroy()
   }
 }
+
+/** `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`. */
+private const val NETWORK_CHANGED_SCRIPT = "window.dispatchEvent(new Event('rein-network-changed'));"
