@@ -100,9 +100,20 @@ describe("stored trays", () => {
     expect(parseStoredTray(raw("yes"))?.items[0]?.blob).toEqual(blob);
   });
 
-  it("keep only a reference once a file is committed", () => {
+  it("keep a committed file's small bytes beside its reference, to upload after a sweep", () => {
     const committed = { ...ref(), data: "AAAA" };
-    expect(boundTrayItems([committed])).toEqual([ref()]);
+    expect(boundTrayItems([committed])).toEqual([committed]);
+    expect(parseStoredTray(JSON.stringify({ updatedAt: 1, items: [committed] }))?.items).toEqual([
+      committed,
+    ]);
+  });
+
+  it("give the byte budget to files not committed yet first", () => {
+    const committed = { ...ref("kept.png", 700 * 1024), data: "x".repeat(10) };
+    const pending = bytes("pending.png", 600 * 1024);
+    const kept = boundTrayItems([committed, pending]);
+    // The committed file keeps its reference; the pending one its bytes.
+    expect(kept).toEqual([ref("kept.png", 700 * 1024), pending]);
   });
 
   it("drop the bytes of files over the per-file and per-tray caps", () => {
@@ -159,6 +170,17 @@ describe("the attachment store", () => {
     storage.quota = 10;
     store.write(tray, [first, bytes("third.png", 600)]);
     expect(store.read(tray)?.items).toEqual([first]);
+  });
+
+  it("gives up a committed file's spare bytes first on a full quota, keeping its reference", () => {
+    const storage = new MemoryStorage();
+    const store = createAttachmentStore(storage);
+    const tray = threadTrayKey("host_a", "th_1");
+    const committed = { ...ref("done.png", 600), data: "y".repeat(800) };
+    const pending = bytes("pending.png", 600);
+    storage.quota = 1_600;
+    store.write(tray, [committed, pending]);
+    expect(store.read(tray)?.items).toEqual([ref("done.png", 600), pending]);
   });
 
   it("never brings back a sent file when the quota refuses the tray after the send", () => {

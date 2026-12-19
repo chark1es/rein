@@ -178,10 +178,20 @@ function trayOf(task: DraftTask): string | null {
 /** What one task leaves in storage, or null when it cannot outlive the page. */
 function storedItem(task: DraftTask): StoredAttachment | null {
   if (task.invalid) return null;
+  // A committed file keeps its small bytes too, to upload again after the
+  // daemon's sweep (`persistence.ts`).
+  const bytes = task.data ? { data: task.data } : {};
   if (task.restored) {
     const { id, name, mime, size } = task.restored;
     const thumbnail = task.thumbnail === undefined ? {} : { thumbnail: task.thumbnail };
-    return { key: task.key, name, mime, size, blob: { id, name, mime, size, ...thumbnail } };
+    return {
+      key: task.key,
+      name,
+      mime,
+      size,
+      blob: { id, name, mime, size, ...thumbnail },
+      ...bytes,
+    };
   }
   const snapshot = task.uploader.getSnapshot();
   if (snapshot.phase === "cancelled") return null;
@@ -193,7 +203,7 @@ function storedItem(task: DraftTask): StoredAttachment | null {
   };
   if (snapshot.phase === "done" && snapshot.blob) {
     const { id, name, mime, size, has_thumbnail } = snapshot.blob;
-    return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail } };
+    return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail }, ...bytes };
   }
   return task.data ? { ...base, data: task.data } : null;
 }
@@ -344,9 +354,11 @@ function needsCheck(task: DraftTask, now: number): boolean {
 
 /**
  * Asks the daemon whether it still holds a committed file. A file it swept
- * turns into a "not attached" chip; a check that cannot get an answer
- * (a timeout) lets the send go ahead, since the daemon refuses a missing
- * file then with its own message.
+ * goes up again when this device still has its bytes (the file itself this
+ * session, or the small copy a reload kept); the check then waits for that
+ * upload, so a send carries it. Without the bytes the chip turns into "not
+ * attached". A check that cannot get an answer (a timeout) lets the send go
+ * ahead, since the daemon refuses a missing file then with its own message.
  */
 function check(task: DraftTask): Promise<void> {
   const id = committedId(task);
@@ -354,9 +366,10 @@ function check(task: DraftTask): Promise<void> {
   if (task.checking) return task.checking;
   const name = task.restored?.name ?? task.file.name;
   task.checking = blobExists(getClient(), id)
-    .then((exists) => {
+    .then(async (exists) => {
       task.checkedAt = Date.now();
       if (exists) return;
+      if (await uploadAgain(task)) return;
       task.invalid = {
         kind: "error",
         message: i18n.t("composer:attachments.errors.gone", { name }),
@@ -372,6 +385,39 @@ function check(task: DraftTask): Promise<void> {
       notifyTrays();
     });
   return task.checking;
+}
+
+/**
+ * Uploads a swept file again from the bytes this device has, in place: the
+ * same chip, the same item id. False when there are no bytes. Resolves once
+ * the upload settled; a failed one shows on the chip with Retry.
+ */
+async function uploadAgain(task: DraftTask): Promise<boolean> {
+  let file: File | null = null;
+  if (!task.restored && task.file.size > 0) {
+    file = task.file;
+  } else if (task.data) {
+    const bytes = base64ToBytes(task.data);
+    const expected = task.restored?.size ?? task.file.size;
+    if (bytes && bytes.byteLength === expected) {
+      const buffer = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(buffer).set(bytes);
+      file = new File([buffer], task.restored?.name ?? task.file.name, {
+        type: task.restored?.mime ?? task.file.type,
+      });
+    }
+  }
+  if (!file) return false;
+  delete task.restored;
+  task.file = file;
+  task.uploader = new AttachmentUploader(getClient(), file);
+  watchUpload(task);
+  // A new array for the tray, so a mounted composer follows the new upload.
+  const tray = trayOf(task);
+  if (tray !== null) putTray(tray, [...(draftsByThread.get(tray) ?? [])]);
+  notifyTrays();
+  await task.uploader.start();
+  return true;
 }
 
 /** The attachment a committed task sends. */
@@ -565,7 +611,10 @@ function hydrate(key: string): void {
   for (const item of stored.items) {
     if (item.blob) {
       const { thumbnail, ...blob } = item.blob;
-      tasks.push(restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key));
+      const task = restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key);
+      // Kept to upload again if the daemon swept the file meanwhile.
+      if (item.data) task.data = item.data;
+      tasks.push(task);
       continue;
     }
     if (!item.data) continue;
