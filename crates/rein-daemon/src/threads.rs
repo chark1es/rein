@@ -7996,6 +7996,18 @@ impl ThreadManager {
         gate
     }
 
+    /// Whether the thread has a live harness session (tests). A busy thread
+    /// may still be starting one: `create_thread` releases the record before
+    /// its session startup claims it, so a reader waiting on the record sees
+    /// the turn first.
+    #[cfg(test)]
+    pub(crate) async fn session_is_live(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        matches!(handle.lock().await.session, SessionSlot::Live { .. })
+    }
+
     /// Notifies the returned signal when the next thread list starts reading
     /// summaries (ADR-204 tests).
     #[cfg(test)]
