@@ -14747,6 +14747,81 @@ xcrun shim.
   retry `git worktree add`/checkout on locks (owned by the worktree-removal work); a global cap on
   concurrent git processes (t3code's permits) now that SIGTERM-first makes one safe.
 
+## ADR-196: A dead session leaves nothing open, and a panic cannot leave a turn running
+
+**Status:** Accepted (2026-12-17). Extends ADR-151 (open waits), ADR-156 (native subagents stopped
+with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, #54073, #37325,
+#39734, #15048 and #6538.
+
+**Problem.** Four things could outlive the session or turn that owned them:
+
+1. An approval or question whose session died, was detached or was retired stayed in
+   `pending_approvals`. It could never be answered, yet the idle reaper counted the thread as busy,
+   rewind refused with "an approval is waiting", auto-settle saw a raised hand and a harness switch
+   counted it. Only a cooperative `ApprovalWithdrawn` or a harness switch removed it.
+2. A tool call still running when its turn ended (the agent was killed mid-command, a transport
+   died, the daemon restarted) stayed `running` in the journal, on every client and in MCP
+   `thread_read` for good.
+3. A panic in a pump, a startup, a delivery or the queue's advance ended only that task. The turn
+   stayed active and the slot stayed live: the thread read Working, sends queued behind it, and Stop
+   wrote an interrupt nothing read. The panic itself went to stderr, outside the log.
+4. The two rewind-fallback notices (and the import's publish) broadcast outside `emit_lock`. Clients
+   keep one global watermark, so a row published ahead of an earlier one made every client drop the
+   earlier one, which could be a `TurnCompleted`.
+
+**Decision.**
+
+1. **Approvals leave with their session.** When a generation leaves the slot (`clear_session`,
+   which `detach_session` and `retire_injected_session` use, and `mark_session_dying`), every
+   approval no current session can answer is dropped. `settle_turn_locked` drops the main agent's
+   approvals owned by `WaitOwner::Turn(settled turn)` and, for those the live session raised, sends
+   a refusal from a task (like t3code #54073). ACP and Antigravity cancel only that request,
+   since a rejection may select `reject_always`. Claude, Codex and OpenCode get Deny because a
+   cancellation can abandon the session's next turn. A harness subagent's request
+   (`native_subagent` set, ADR-155) stays up until its session leaves the slot. A Claude background
+   subagent can keep running and waiting for its answer after the main turn completes.
+   Dropped ids wait in `ThreadRecord::dropped_approvals`,
+   and `commit_emit` writes them as the same `ApprovalResolved` / `QuestionAnswered { automatic }`
+   rows the harness switch builds (now one helper, `approval_resolutions`), at the front of the next
+   append. When no settlement follows, an idle restart, stream end or panic publishes the
+   resolutions immediately. A failed append keeps the ids for the next tick or event to retry.
+   A failed answer rechecks the session and owning turn under the record lock before restoring
+   the card. Mirrored and remote approvals (`forward` or `remote` set) keep their own lifecycle.
+2. **Tool calls end with their turn.** `ActiveTurn::tools` keeps each running call's last
+   scrubbed wire report. Settlement scrubs it again so both old and new masks apply.
+   `settle_turn_locked` closes the ones still open as `Failed`, `completed_at` now, with the output
+   so far followed by "Stopped when the turn ended.", in the settlement's own append before
+   `TurnCompleted`. The restart path rebuilds the interrupted turn's open calls from the journal and
+   closes them the same way. A closed call's id is remembered with the session generation that ran
+   it (bounded, memory only), and the pump drops that session's later updates for it, so nothing
+   reopens a call or starts a stray card on the next turn. The UI's `turn_completed` fold shows a
+   call still running as failed (an older daemon's rows), and a late `running` row on an ended turn
+   never brings back a spinner. No protocol change: `Failed` already exists.
+3. **Guarded tasks.** `Inner::spawn_guarded(handle, scope, label, future)` runs the pump, the
+   startup, a delivery and the queue's advance under `catch_unwind`. On a panic it logs the task, then
+   under the record lock detaches the session the task owned (the pump's generation, the delivery's
+   session, the generation the startup claimed, recorded through a task-local, or the live session
+   for the advance) and, when nothing is left to finish the turn, settles it `Failed` with "rein hit
+   an internal error; send again to retry" (retryable). A pump reading a dead session's exit report
+   never fails the turn a fresh session runs. `reind` installs a process-wide panic hook that writes
+   the panic through `tracing` with its location and a short summary of its text: the first line,
+   at most 120 characters, and for std's string slicing panics only the part before the quoted
+   string, so a panic cannot copy a payload into the log. With `RUST_BACKTRACE` set it logs the
+   backtrace the replaced default hook would have printed.
+4. **One publish lane.** Both rewind fallbacks go through `Inner::publish_rewind_fallback`, which
+   holds `emit_lock` across its append and broadcast; the import holds it through its publish. In
+   debug builds `broadcast` asserts that sequence numbers only increase.
+
+**Consequences.**
+
+- A session that dies no longer keeps a thread from being idle-reaped, rewound or auto-settled.
+- A late, real result for a call rein already closed is dropped. The turn has ended; the transcript
+  says the call stopped when it did.
+- A panic in one of these tasks costs the turn it carried, not the thread. A panic elsewhere (a
+  request handler, the tick) is logged but not recovered here.
+- The recovery also releases a native fork's copy gate the panicked generation held, so the
+  source thread is not held until the copy's deadline.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
