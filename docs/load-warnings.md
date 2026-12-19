@@ -21,6 +21,12 @@ the daemon and other apps.
 These are ceilings. Other programs can still use that room and more. CPU limits apply
 over scheduling intervals, so brief spikes are possible.
 
+When a computer or container gains or loses memory or CPUs, rein updates its budgets at the
+next launch or within a minute. It ignores memory changes smaller than 1/64. On Windows and
+on Linux with cgroup delegation, rein updates the limits for running workloads too. On Linux
+without delegation, the sampler uses the new budget, but running builds keep the CPU affinity
+they received at launch. The new affinity and default worker counts apply to new launches.
+
 The same budget follows a harness's commands, builds, test runners, browser workers such
 as Playwright, and their descendants. A delegated agent running as a separate session on
 the same host shares its top-level thread's budget. Local CLI title generation
@@ -52,9 +58,18 @@ a failed command. An interrupted program can leave partial output or lose unsave
 - **Linux** uses [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) in a private
   delegated unit with CPU, memory and `cgroup.kill`. The packaged systemd user unit
   requests `Delegate=cpu memory`. Existing installations need the updated unit and
-  a service restart. The daemon stays in a separate control group. Rein respects
-  inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim at 90% of each
-  memory budget and disables workload swap where supported. File cache can count.
+  a service restart. It also sets `OOMPolicy=continue`: when the kernel kills an agent at its
+  memory budget, only that process goes. With `OOMPolicy=stop`, systemd stops the whole unit,
+  which ends every session and terminal on that computer. Recent systemd already defaults a
+  delegated unit like rein's to `continue`, so most older installs need nothing. When the new
+  daemon starts under a unit whose effective policy is something else (an older systemd, or a
+  `DefaultOOMPolicy=` set that way), it adds a drop-in
+  (`reind.service.d/50-rein-oom-policy.conf`), unless the unit's `[Service]` section sets an
+  `OOMPolicy` itself. A drop-in overrides the unit file, so if you later want another policy,
+  delete that drop-in when you set it (or set it in a drop-in that sorts after `50-`).
+  `reind service uninstall` removes the drop-in. The daemon stays in a separate control
+  group. Rein respects inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim
+  at 90% of each memory budget and disables workload swap where supported. File cache can count.
   A session restart kills its old workload group. The service manager cleans up the
   unit after a crash.
 - **macOS and Linux without delegation** use a best-effort fallback. Rein lowers
@@ -191,7 +206,13 @@ true and a Stop could not reach it; they come back when it reconnects.
 
 ## Platforms
 
-- **Linux:** everything above. Memory is the kernel's `MemAvailable`.
+- **Linux:** everything above. Memory is the kernel's `MemAvailable`. In a container or a service
+  with limits (`docker --memory --cpus`, `MemoryMax=`, `CPUQuota=`), memory and CPU are rein's
+  own. The total is the smaller of the computer's memory and the limit. Memory warnings and
+  the decision to start new work use the same available memory reading with different thresholds.
+  CPU capacity is the smaller of the number of CPUs rein can run on and its quota, including
+  fractions of a CPU. With a cgroup v2 quota, rein checks both the group's CPU usage and the
+  host's idle time. With a v1 CPU controller, the idle check uses the host's idle time alone.
 - **macOS:** memory follows the system's own memory-pressure level (normal, warning, critical)
   instead of a figure, so the notice says no amount. Disk space, load and the agents named work
   as on Linux; the process list comes from `ps`.
