@@ -56,6 +56,52 @@ const TURN_TEXT_LIMIT: usize = 16 * 1024;
 /// short bound lets that report (status, stderr, any rate-limit reset) reach
 /// the row without holding a dead turn open.
 const DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
+/// How long a send waits to learn where the agent's own turn log stands
+/// (ADR-213). Past it the turn runs without that check.
+const OUTCOME_MARK_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long a settled `end_turn` waits for the agent's own turn log before
+/// it is reported as the agent answered it (ADR-213).
+const OUTCOME_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// An adapter's read-only view of the agent's own record of a turn (ADR-213).
+///
+/// Antigravity answers `session/prompt` with `end_turn` even when the turn
+/// died upstream (a network drop, a 502, a quota error); the real outcome is
+/// only in its conversation log. Every method fails open: a log that cannot be
+/// read leaves the turn exactly as the agent reported it.
+#[async_trait]
+pub(crate) trait TurnOutcomeLog: Send + Sync {
+    /// Where the log stands before a prompt, or `None` when it cannot be read.
+    async fn mark(&self) -> Option<i64>;
+    /// What the log says about the steps written after `mark`.
+    async fn outcome(&self, mark: i64) -> LoggedOutcome;
+}
+
+/// What an agent's own turn log says about a turn it ended with `end_turn`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoggedOutcome {
+    /// The log could not be read, or says nothing about this turn.
+    Unknown,
+    /// The model answered this turn and nothing failed after it.
+    Answered,
+    /// The turn stopped on a provider usage limit.
+    Limited {
+        /// What the provider said, cut short.
+        message: String,
+        /// When the limit resets, when the log says.
+        reset_at: Option<DateTime<Utc>>,
+    },
+    /// The turn failed upstream.
+    Failed {
+        /// What to tell the person.
+        message: String,
+        /// Whether sending the same turn again can work.
+        retryable: bool,
+        /// The provider refused the saved history; the next turn must start a
+        /// fresh session (ADR-200).
+        history_rejected: bool,
+    },
+}
 
 /// The ACP facts an adapter supplies.
 ///
@@ -167,6 +213,8 @@ pub(crate) struct AcpSession {
     /// What the agent advertised when the session opened.
     info: AcpSessionInfo,
     policy: AcpSessionPolicy,
+    /// The agent's own turn log, when the adapter can read it (ADR-213).
+    outcome_log: Option<Arc<dyn TurnOutcomeLog>>,
 }
 
 /// A started shared ACP session.
@@ -186,6 +234,16 @@ impl StartedAcpSession {
             self.session.native_steer =
                 crate::opencode::parse_semver(version).is_some_and(|v| v >= (1, 5, 0));
         }
+    }
+
+    /// The agent's id for this session.
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session.session_id
+    }
+
+    /// Checks every `end_turn` against the agent's own turn log (ADR-213).
+    pub(crate) fn watch_turn_outcome(&mut self, log: Arc<dyn TurnOutcomeLog>) {
+        self.session.outcome_log = Some(log);
     }
 
     /// The live session.
@@ -488,6 +546,7 @@ impl AcpSession {
                 closed: false,
                 info: session,
                 policy,
+                outcome_log: None,
             },
         })
     }
@@ -894,8 +953,21 @@ impl HarnessSession for AcpSession {
             shared.turn_text.clear();
             shared.tool_labels.clear();
             shared.reply_expected = !input.text.trim_start().starts_with('/');
+            shared.log_answered = false;
             shared.state = AgentState::Thinking;
         }
+
+        // Where the agent's own log stands before this prompt, so the turn's
+        // end can be checked against the steps this prompt adds (ADR-213). A
+        // slow or unreadable log only skips the check.
+        let outcome_log = match self.outcome_log.clone() {
+            Some(log) => tokio::time::timeout(OUTCOME_MARK_TIMEOUT, log.mark())
+                .await
+                .ok()
+                .flatten()
+                .map(|mark| (log, mark)),
+            None => None,
+        };
 
         let client = self.client.clone();
         let session_id = self.session_id.clone();
@@ -1020,11 +1092,38 @@ impl HarnessSession for AcpSession {
                     let mut usage = usage_from_acp(&prompt.usage, duration_ms);
                     usage.merge(&previous);
                     let turn_text = lock(&shared).turn_text.clone();
-                    let limit = policy.limit(&turn_text);
+                    let mut limit = policy.limit(&turn_text);
+                    // A completed `end_turn` can hide a turn that died upstream;
+                    // the agent's own log says (ADR-213).
+                    let logged = match outcome_log {
+                        Some((log, mark)) if !interrupted && prompt.completed() => {
+                            tokio::time::timeout(OUTCOME_READ_TIMEOUT, log.outcome(mark))
+                                .await
+                                .unwrap_or(LoggedOutcome::Unknown)
+                        }
+                        _ => LoggedOutcome::Unknown,
+                    };
+                    let mut logged_failure = None;
+                    match logged {
+                        LoggedOutcome::Unknown => {}
+                        LoggedOutcome::Answered => lock(&shared).log_answered = true,
+                        LoggedOutcome::Limited { message, reset_at } => {
+                            if limit.is_none() {
+                                limit = Some(LimitSignal { reset_at, message });
+                            }
+                        }
+                        LoggedOutcome::Failed {
+                            message,
+                            retryable,
+                            history_rejected,
+                        } => logged_failure = Some((message, retryable, history_rejected)),
+                    }
                     let status = if interrupted {
                         TurnStatus::Interrupted
-                    } else if prompt.completed() {
+                    } else if prompt.completed() && logged_failure.is_none() {
                         TurnStatus::Completed
+                    } else if prompt.completed() {
+                        TurnStatus::Failed
                     } else if prompt.token_limited() {
                         TurnStatus::TokenLimit
                     } else if prompt.turn_limited() {
@@ -1058,7 +1157,14 @@ impl HarnessSession for AcpSession {
                             usage: usage.clone(),
                         });
                     }
-                    if status == TurnStatus::Failed {
+                    if let Some((message, retryable, history_rejected)) = logged_failure {
+                        if history_rejected {
+                            settled.push(HarnessEvent::NativeHistoryRejected {
+                                message: message.clone(),
+                            });
+                        }
+                        settled.push(HarnessEvent::Error { message, retryable });
+                    } else if status == TurnStatus::Failed {
                         let message = if prompt.stop_reason.trim().is_empty() {
                             "the agent ended the turn without a stop reason".to_owned()
                         } else {
@@ -1366,6 +1472,9 @@ struct AcpShared {
     /// Whether the running turn's prompt asks for a reply. A slash command
     /// can legitimately finish without one.
     reply_expected: bool,
+    /// The agent's own log shows the model answered the running turn, so an
+    /// empty stream is not a lost reply (ADR-213).
+    log_answered: bool,
     last_turn: Option<TurnReport>,
 }
 
@@ -1450,6 +1559,7 @@ impl AcpShared {
             pending: HashMap::new(),
             turn_text: String::new(),
             reply_expected: true,
+            log_answered: false,
             last_turn: None,
         }
     }
@@ -1662,7 +1772,10 @@ fn fail_empty_reply(events: &mut Vec<HarnessEvent>, message: &str, shared: &Arc<
     };
     {
         let mut shared = lock(shared);
-        if !shared.reply_expected || shared.state == AgentState::RateLimited {
+        // The agent's own log shows the model answered: the reply was real,
+        // only nothing of it was streamed (ADR-213).
+        if !shared.reply_expected || shared.state == AgentState::RateLimited || shared.log_answered
+        {
             return;
         }
         shared.state = AgentState::Error;

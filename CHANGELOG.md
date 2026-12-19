@@ -392,6 +392,13 @@ All notable changes to rein are recorded here. The format follows
   ends the real server instead of leaving it running. Long results from rein's own tools are cut
   with a note instead of being refused by Claude Code, and an agent that works for more than a day
   keeps its rein tools. See [docs/mcp.md](docs/mcp.md) (ADR-224).
+- **An Antigravity turn that failed inside agy shows as failed, with the real reason.** agy says a
+  turn finished even when it died on a network drop, a 502, a quota error or an account that needs
+  verifying, so a half-written reply looked complete. rein now reads agy's own record of the turn
+  when it ends: a quota error becomes a usage limit with its reset time (and resumes on its own), a
+  network drop or server error is a failure you can retry, and a conversation the model no longer
+  accepts continues on a fresh session with the thread's history. If agy's record can't be read,
+  rein behaves as before. See [docs/acp.md](docs/acp.md#antigravity-failures) (ADR-213).
 
 ## 2.7.0 — 2026-12-15
 
