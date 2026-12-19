@@ -536,6 +536,16 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         secrets: bool,
+        /// Whether `fs_delete` honours `base_etag` and refuses symlinked
+        /// paths (ADR-222). An older daemon omits it and deletes whatever
+        /// the path holds, so a client never sends a revert's delete to it.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        guarded_delete: bool,
+        /// Revert verifies a checkpoint and refuses linked writes and deletes.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        guarded_revert: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -2537,9 +2547,14 @@ mod tests {
                 project_config,
                 machine_appearance,
                 appearance,
+                guarded_delete,
+                guarded_revert,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and ignores a delete's `base_etag` (ADR-222).
+                assert!(!guarded_delete);
+                assert!(!guarded_revert);
                 // ... and reads no rein.json (ADR-147).
                 assert!(!project_config);
                 // ... and keeps no computer colour (ADR-150).

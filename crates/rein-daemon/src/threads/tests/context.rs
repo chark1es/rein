@@ -95,6 +95,45 @@ async fn context_overflow_retries_the_same_turn_once_with_history() {
     }
 }
 
+/// Every dispatched turn opens its snapshot manifest before the prompt
+/// leaves, with the File rewind Labs switch off too, so Revert can write back
+/// a pre-turn first observation (ADR-222). A recovered retry is the same turn:
+/// it keeps the original start, never a later one.
+#[tokio::test]
+async fn a_dispatched_turn_opens_its_manifest_and_a_recovered_retry_keeps_its_start() {
+    let host = HostId::new("host_snapshots");
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (harness, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let store = Arc::new(crate::fs::SnapshotStore::new(data.path()).unwrap());
+    manager.set_snapshot_store(Arc::clone(&store));
+    manager.set_file_rewind_enabled(false);
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), "my request"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    let opened = store
+        .turn_opened_at(&created.thread_id, &created.turn_id)
+        .expect("the turn opened its manifest at dispatch with Labs off");
+
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(wait_until(|| prompts.get().len() == 2).await);
+    assert_eq!(
+        store.turn_opened_at(&created.thread_id, &created.turn_id),
+        Some(opened),
+        "the recovered retry keeps the original start"
+    );
+    injector.emit(completion(TurnStatus::Completed));
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn context_overflow_respects_capacity_and_background_tasks() {
     for busy in [true, false] {

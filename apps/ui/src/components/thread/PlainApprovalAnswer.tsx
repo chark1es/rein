@@ -1,0 +1,105 @@
+import { useTranslation } from "react-i18next";
+
+import {
+  approvalPromptText,
+  useApprovalAskerLine,
+  useApprovalPlaceText,
+  useApprovalUnreachable,
+} from "@/features/subagents/subagentStore";
+import type { ThreadSummary } from "@/gen";
+import { respondApproval } from "@/lib/store/appStore";
+import type { ApprovalItem } from "@/lib/store/projection";
+
+import { PlainQuestionFields, RetryRow } from "./lazyAnswers";
+import { useQuestionDraft } from "./questionDraft";
+
+/**
+ * The phone approval sheet's stand-in when its code did not load or it
+ * failed to draw. It ships with the thread view, not the sheet's chunk, so a
+ * pending approval can always be answered: the request as text, a plain form
+ * for a question, and the same decisions the sheet offers, plus Retry.
+ */
+export function PlainApprovalAnswer({
+  thread,
+  approval,
+  retry,
+  onDone,
+}: {
+  thread: ThreadSummary;
+  approval: ApprovalItem;
+  retry: () => void;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation("thread");
+  const place = useApprovalPlaceText(thread, approval, thread.thread_id);
+  const asker = useApprovalAskerLine(thread.thread_id, approval);
+  const unreachable = useApprovalUnreachable(thread.thread_id, approval);
+  const draft = useQuestionDraft(approval);
+  const answer = (decision: "approve" | "deny", optionId?: string) => {
+    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    onDone();
+  };
+  const isQuestion = approval.approvalKind === "question";
+  const isPlan = approval.approvalKind === "plan";
+  return (
+    <div className="flex flex-col gap-3 wrap-anywhere" data-plain-approval>
+      <div>
+        {asker ? <div data-approval-asker>{asker}</div> : null}
+        <div>
+          {place.harness} · {place.host}
+        </div>
+        {place.workspace ? (
+          <div className="q-mono">
+            {t("approval.phone.folder")} · {place.workspace}
+          </div>
+        ) : null}
+        {unreachable ? <div>{unreachable}</div> : null}
+      </div>
+      {isQuestion ? (
+        <PlainQuestionFields
+          draft={draft}
+          disabled={false}
+          onSend={(optionId) => answer("approve", optionId)}
+          retry={retry}
+        />
+      ) : (
+        <>
+          <RetryRow retry={retry} />
+          <div
+            className={isPlan ? "q-ask-plan" : "q-cmd q-ph-sheet-cmd"}
+            style={{ whiteSpace: "pre-wrap" }}
+          >
+            {approvalPromptText(approval)}
+          </div>
+        </>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        <button type="button" className="q-btn secondary" onClick={() => answer("deny")}>
+          {isQuestion
+            ? t("approval.skip")
+            : isPlan
+              ? t("approval.keepPlanning")
+              : t("approval.deny")}
+        </button>
+        {isQuestion && draft.oneTap ? null : (
+          <button
+            type="button"
+            className="q-btn primary"
+            disabled={isQuestion && !draft.complete}
+            onClick={() => {
+              if (!isQuestion) return answer("approve");
+              const optionId = draft.optionId();
+              if (optionId !== null) answer("approve", optionId);
+            }}
+          >
+            {isQuestion
+              ? t("approval.sendAnswer")
+              : isPlan
+                ? t("approval.approvePlan")
+                : t("approval.approve")}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

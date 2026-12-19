@@ -21609,23 +21609,40 @@ impl Inner {
         // sent while the switch was off has no checkpoint and can only rewind
         // its conversation. A recovery may already have changed files. Preserve
         // the original pre-turn checkpoint across the retry.
+        //
+        // Every turn (Labs or not) first opens its snapshot manifest, stamped
+        // before the prompt leaves, so a later first observation of a file
+        // whose mtime predates it can be written back by Revert (ADR-222).
         if !dispatch.recovered.load(Ordering::SeqCst)
-            && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
-            let checkpoint = {
+            let (workspace, thread, linked) = {
                 let record = handle.lock().await;
-                record.linked_worktree.then(|| {
-                    (
-                        std::path::PathBuf::from(&record.meta.workspace_path),
-                        record.meta.thread_id.clone(),
-                    )
-                })
+                (
+                    std::path::PathBuf::from(&record.meta.workspace_path),
+                    record.meta.thread_id.clone(),
+                    record.linked_worktree,
+                )
             };
+            // Inline, not on the blocking pool: it is a few small syscalls,
+            // and a yield here, on every turn, lets a session that reports
+            // before its prompt is written (a limit on start) be handled
+            // before the claim below, which leaves the turn unsettled.
+            if let Err(error) = store.open_turn(&workspace, &thread, &dispatch.turn_id) {
+                tracing::debug!(%error, "could not open the turn's snapshot manifest");
+            }
+            let checkpoint = (linked && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst))
+                .then_some((workspace, thread));
             if let Some((workspace, thread)) = checkpoint {
                 let turn = dispatch.turn_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    match crate::worktrees::git::checkpoint_commit(&workspace) {
+                    // Pin the same root for Git and the recorded checkpoint,
+                    // even if a project alias is retargeted while Git runs.
+                    let Ok(workspace) = workspace.canonicalize() else {
+                        return;
+                    };
+                    let git_root = crate::worktrees::git::norm(&workspace);
+                    match crate::worktrees::git::checkpoint_commit(&git_root) {
                         Ok(Some(checkpoint)) => {
                             let _ = store.record_checkpoint(
                                 &workspace,
@@ -23552,9 +23569,9 @@ impl Inner {
                         tool_call: tool_call.clone(),
                     });
                     // IDE mode's "diff vs agent changes": the first time a turn
-                    // reports a file tool, capture the bytes it is about to
-                    // change. The first observation wins, so the diff base is
-                    // the pre-turn state even after several edits.
+                    // reports a file tool, resolve its paths against the
+                    // checkpoint off the async worker. A first observation
+                    // without a checkpoint is only a display fallback.
                     if tool_call.status == ToolCallStatus::Running
                         && let Some(store) = self.snapshots.get()
                     {
@@ -23569,19 +23586,21 @@ impl Inner {
                         paths.dedup();
                         if !paths.is_empty() {
                             let workspace = std::path::PathBuf::from(&record.meta.workspace_path);
-                            match store.capture(
-                                &workspace,
-                                &record.meta.thread_id,
-                                &turn_id,
-                                &paths,
-                            ) {
+                            let store = Arc::clone(store);
+                            let thread = record.meta.thread_id.clone();
+                            let turn = turn_id.clone();
+                            let captured = tokio::task::spawn_blocking(move || {
+                                store.capture(&workspace, &thread, &turn, &paths)
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err(crate::fs::FsError::Io(error.to_string())));
+                            match captured {
                                 Ok(0) => {}
                                 Ok(count) => tracing::info!(
                                     thread_id = %thread_id,
                                     %turn_id,
                                     count,
-                                    ?paths,
-                                    "captured pre-turn file snapshots"
+                                    "captured turn file snapshots"
                                 ),
                                 Err(error) => tracing::warn!(
                                     thread_id = %thread_id,
@@ -56744,6 +56763,7 @@ mod tests {
                 removed: 1,
                 before_etag: None,
                 after_etag: Some("etag".into()),
+                baseline: None,
             }],
             complete: false,
             note: None,

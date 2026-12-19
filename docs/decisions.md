@@ -14832,6 +14832,85 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 - The recovery also releases a native fork's copy gate the panicked generation held, so the
   source thread is not held until the copy's deadline.
 
+## ADR-198: OpenCode's event stream reconnects quietly and catches up from OpenCode's state
+
+**Status:** Accepted (2026-12-19). Extends ADR-005 (the OpenCode adapter) and ADR-156 (OpenCode
+subagents). Ports t3code #39134, #30201, #46643, #17922, #9585 and the v2 adapter's rule that
+only `session.execution.*` ends a turn.
+
+**Problem.** OpenCode's `GET /api/event` does not replay, so every event sent while the stream was
+down was gone, and nothing read them back:
+
+1. A `session.execution.*` end sent in the gap left the turn Working until force stop. A
+   `permission.asked` in the gap was never shown, so OpenCode waited forever.
+2. Every reconnect sent `HarnessEvent::Error`, so a harmless resubscribe marked the turn failed,
+   raised a hand and made goals read the turn as failed, even when it then completed.
+3. The subscribe request had no deadline and the open stream no silence bound. A server that
+   accepted the connection and never answered, or a half-open stream, left the session with no
+   events and no reconnect.
+4. `session.step.failed` and `session.compaction.failed` ended the turn, though OpenCode retries a
+   failed step or carries on after a compaction. The real end was then ignored. A Stop, which fails
+   the running step first, showed as a failure.
+5. The SSE splitter rescanned its whole buffer for each chunk, which is quadratic in the size of one
+   event.
+6. Several servers booting at once lost OpenCode's SQLite lock and failed the thread.
+7. A prompt that never reached the server was reported as possibly delivered.
+8. `opencode models` and `opencode debug config` were read through a pipe, which the Bun-built
+   CLI cuts at 64 KB.
+
+**Decision.**
+
+1. **The stream task (`opencode/stream.rs`).** The subscribe request must answer its headers in
+   10 s. An open stream with no bytes for 45 s is stuck (OpenCode 2 sends a heartbeat every
+   10–15 s). Both reconnect, after 0.5 s, doubling to 4 s while subscriptions fail.
+2. **Quiet reconnects.** A failed subscription is logged. An `Error` is sent only for a 4xx other
+   than 408/429 (not retryable) or the fifth failure in a row (retryable), and then once per
+   outage. A server that exits is still reported by the supervisor.
+3. **Catch up after every subscription.** The first one too: a session is handed over after
+   10 s even without a stream, and a turn sent meanwhile can start and end unseen. The stream
+   subscribes first, then reads beside it:
+   `GET /api/session/active`; for an open turn whose session is not running, the newest `idle`
+   message in `GET /api/session/{id}/message?order=desc&limit=50` (`outcome` succeeded, failed or
+   interrupted, with `error`); and `GET /api/session/{id}/permission` for the session and each
+   live subagent (the items have `permission.asked`'s shape). The end is replayed through the
+   parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
+   handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
+   first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
+   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   OpenAPI document, and t3code reads the same endpoints from 2.0.
+4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
+   prompt's send time, or the `session.execution.started` time. An idle session with no such end is
+   read up to three times, a second apart, then left open. The reads happen outside the locks. What
+   they find is applied under the parser and tracker locks against the turn generation it was read
+   for, so a live end that wins the race makes the catch-up a no-op. Every
+   `session.execution.started` is a new generation, even inside an open turn, so an end read
+   before a new execution started cannot settle it. An approval is raised only if its id was never
+   raised before, on the live stream as in the catch-up. One is withdrawn only if it was open before the list was read,
+   is still open, and is not listed. A failed read changes nothing.
+5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
+   started execution whose end never arrived triggers the same catch-up after a short wait. Idle
+   carries no outcome, and it may arrive before the end.
+6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
+   compaction keeps its error and is logged. An `execution.failed` without an error reports the
+   kept one.
+7. **Linear splitting.** `SseLines` searches only bytes after its last search and drains once per
+   chunk.
+8. **Startup retry.** A server that exits during startup with `database is locked` or `SQLITE_BUSY`
+   in its drained stderr is started again on a fresh port, up to three times, 250 ms plus up to
+   250 ms jitter apart. `READY_TIMEOUT` is 30 s. The session is handed over only after the stream
+   delivered its first line (bounded at 10 s).
+9. **Send.** A connect error or a 4xx on the prompt POST is `NotSent`. Any other failure is
+   `Transport` (unclear).
+10. **Probe through a file.** The two probe commands write to an anonymous temporary file (capped
+    at 32 MiB) instead of a pipe. Exactly 64 KB of output is logged as suspect.
+
+The touched-path list is capped at 512, as for ACP.
+
+**Not covered.** A steer receipt (`session.inbox.delivered` or `.cancelled`) lost in a gap still
+holds its turn's end until Stop. Stream text lost partway through a reply is not backfilled, because
+only a turn that streamed no text gets the saved reply. A lost `form` (question) is not re-listed:
+rein does not show OpenCode forms yet.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -14992,6 +15071,100 @@ made the shell's logging panic.
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
 
+## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
+
+**Status:** Accepted (2026-12-17).
+
+### Context
+
+The Changes panel's Revert computed its target from whatever comparison was on screen. With
+"vs HEAD", a file an earlier turn created read as new and was deleted, and a modified file got
+HEAD's bytes, discarding every uncommitted change rather than one turn's. `fs_delete` carried no
+etag, so a delete also took edits made after the list loaded. Separately, a render error anywhere
+outside the thread pane unmounted the whole app (a blank window), the phone confirmed a
+downloaded interface right after its first frame, and the thread view's lazily loaded parts
+(math, a question's answer fields, a plan) had no fallback when their chunk did not arrive.
+t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084, #52925).
+
+### Decision
+
+1. **The complete pre-turn checkpoint decides what Revert can do.** “vs HEAD” changes
+   only the view. A tool observation identifies a path and can supply a display diff. A shell
+   command may already have changed the file by then. Only a successful lookup in the complete
+   Git checkpoint taken before dispatch establishes `baseline: "absent"`; `"present"` also
+   comes from a pre-turn observation (see the amendment below).
+   Capture binds the tree and its ignored paths to the canonical workspace root. We check the
+   root again on list, diff and mutation, and reject case and Unicode aliases. Ignored paths,
+   failed lookups, oversized or lost blobs and legacy manifests yield `"unavailable"`.
+   Without positive proof of absence the daemon refuses a Revert delete. A null etag alone
+   proves nothing. File rewind currently records checkpoints for linked worktrees with the
+   Labs switch on, so only those turns can revert a file the turn created.
+   - **Writes without a checkpoint (amended 2026-12-18).** Every dispatched turn, Labs or not,
+     first opens its snapshot manifest (`turn_opened`, stamped before the prompt leaves). A first
+     tool observation of an existing file whose mtime is at least two seconds older than that
+     stamp is `pre_turn`, and `review_entries` keeps that flag only for a manifest opened at
+     dispatch, bound to the same canonical root, thread and turn, and for a path with no alias.
+     Such an entry reports `baseline: "present"` and Revert may **write** its bytes back (never
+     delete) through the same direct path, link refusal, reviewed-text match and `FileVersion`
+     etag check as a checkpoint write. A manifest the first observation created (older daemons,
+     provider-started turns), a file first seen after the turn changed it, and a missing file
+     stay `"unavailable"`. An mtime a tool preserved (`cp -p`, `tar`) can make a mid-turn
+     observation look pre-turn. The write still puts back only the text the diff showed and is
+     refused if the file changed since the list loaded, so it cannot remove anything the person
+     did not review.
+   - **The panel offers only what Revert can do.** A file qualifies with `"present"` and a
+     `before_etag`, or with `"absent"` while it still exists. Other rows keep a disabled
+     (`aria-disabled`) Revert button whose tooltip says why (no pre-turn copy, or an update is
+     needed), a note under the list counts them, and Revert all is disabled when nothing
+     qualifies. The confirmation's plan and count hold only qualifying files.
+   - Empty dispatch markers take no slot in the per-thread snapshot retention.
+2. **Revert checks the plan and the current file.** A loaded list belongs to one client,
+   workspace, thread and surviving turn. Opening confirmation freezes that computer's
+   `MachineRef`, turn, paths and displayed etags. Every request uses that client, even if
+   focus moves. Losing the client or rewinding away the turn stops further mutations.
+   Confirming discards later edits already shown in the list, including the person's own.
+   - The optional `revert` field on `fs_write` and `fs_delete` identifies the turn. The
+     client requires `hello.guarded_revert` for both and `hello.guarded_delete` for etag
+     deletes. It asks for an upgrade if support is missing. The daemon verifies the
+     checkpoint and refuses redirected components, including Windows reparse points.
+   - Writes restore the original blob after matching the reviewed text and current etag.
+     Restoring a missing file uses exclusive creation; a path that reappeared is the same
+     conflict as an etag mismatch. On Windows only name-surrogate reparse points (symlinks,
+     junctions, mount points) count as links, so Cloud Files placeholders and deduplicated files
+     are not refused; a reparse tag std cannot read fails the metadata call and so refuses. A delete streams the hash from an
+     open handle and checks file identity, size and modification time before and after
+     moving it to trash. A mismatch is restored without overwriting a concurrent save,
+     or kept in trash with the recovery location reported.
+3. **Diffs load only for a view that draws them**, at most four at a time: all files for the
+   desktop stream, one for the phone sheet, none for other tabs or the IDE.
+4. **Render errors are contained per region.** `AppErrorBoundary` wraps the shell (plain markup
+   through the module `i18n`, no store hooks: Try again, Reload, Copy details).
+   `RegionBoundary` wraps the sidebar, right panel, main view (reset by route), each dialog,
+   the banners and the phone panel sheet; overlays fall back to nothing plus a toast. Message
+   blocks get a `BlockBoundary` that shows the block's text; lazily loaded thread parts use
+   `lazyChunk` + `ChunkBoundary` with plain fallbacks (Markdown for math, one field per
+   question with its choices by id and a Send for a one-tap question, the plan's text) and Retry
+   without a page reload; the subagent hover card and MCP App frame use the same. The phone's
+   approval sheet has a plain answer form from the thread chunk, shown if the sheet's code does not
+   load or it fails to draw. The form shows who asked, the computer and folder, and scrolls
+   inside the phone sheet. Failed dialogs close and reset on the next opening. A hidden region's toast shows at most once a minute per region. Copy details
+   confirms in place, or shows the details as selectable text without a clipboard. Every app,
+   region, overlay or thread-screen catch is logged and counted in `renderHealth`.
+5. **The phone confirms an OTA bundle after a quiet period.** `ota_mark_healthy` waits for the
+   thread chunk and then five seconds with no app or region catch (amends ADR-120).
+6. Lookup tables keyed by file extensions, URL segments or daemon ids use own-property checks.
+
+### Consequences
+
+- A turn-2 revert of a file turn 1 created restores turn 1's bytes; deleting needs the turn that
+  created it. A stale panel gets a clear "changed after the list loaded" refusal instead of
+  silently losing edits.
+- A region failure can hide a bug in a test, so each catch is logged with `console.error`.
+- Older clients can still send ordinary file-tree mutations. Update both sides for these
+  Revert protections.
+- The in-app "use the built-in interface" action on the phone needs a shell command and is left
+  as a follow-up (a restart already rolls back a bundle on probation).
+
 ## ADR-224: The MCP hub recovers crashed and forgetful servers, stops tools for real, and keeps a working agent's token
 
 **Status:** Accepted (2026-12-18). Extends ADR-006 (the hub), ADR-046 (session tokens), ADR-125
@@ -15057,6 +15230,7 @@ it was minted even while its agent kept using it.
 - A server that ignores SIGTERM takes up to 2 s longer to stop.
 - A turn that runs for more than a day without calling any rein tool can still lose its token; a
   timer that re-touches during a long turn is a follow-up.
+
 
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 

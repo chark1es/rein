@@ -8914,6 +8914,7 @@ mod tests {
                 removed: 1,
                 before_etag: None,
                 after_etag: Some("etag".into()),
+                baseline: None,
             }],
             complete: false,
             note: None,

@@ -43,7 +43,9 @@ const PROVIDER_NAMES: Record<string, string> = {
 };
 
 function providerName(provider: string): string {
-  const known = PROVIDER_NAMES[provider.toLowerCase()];
+  const key = provider.toLowerCase();
+  // Own keys only: a provider id is daemon data, not a trusted key.
+  const known = Object.hasOwn(PROVIDER_NAMES, key) ? PROVIDER_NAMES[key] : undefined;
   if (known) return known;
   return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : provider;
 }

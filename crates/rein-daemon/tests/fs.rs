@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rein_daemon::fs::{FsError, FsService};
-use rein_protocol::{DiffAgainst, FsCreateKind, FsFileContent, ThreadId, TurnId};
+use rein_protocol::{DiffAgainst, DiffBaseline, FsCreateKind, FsFileContent, ThreadId, TurnId};
 
 /// A temporary workspace plus daemon data directory.
 struct Fixture {
@@ -553,7 +553,7 @@ fn creates_deletes_and_restores_round_trip() {
     assert_eq!(entry.path, "src/new.rs");
     let deleted = fixture
         .service
-        .delete(fixture.workspace(), "src/new.rs", None)
+        .delete(fixture.workspace(), "src/new.rs", None, None)
         .expect("delete");
     assert!(!fixture.workspace.join("src/new.rs").exists());
     fixture
@@ -565,6 +565,455 @@ fn creates_deletes_and_restores_round_trip() {
     let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
     assert!(audit.contains("\"action\":\"delete\""), "{audit}");
     assert!(audit.contains("\"action\":\"restore\""), "{audit}");
+}
+
+/// Reads a file's etag the way the review panel learns it: from the daemon.
+fn etag_of(fixture: &Fixture, rel: &str) -> String {
+    fixture
+        .service
+        .read(fixture.workspace(), rel)
+        .expect("read")
+        .etag
+        .expect("etag")
+}
+
+#[test]
+fn a_delete_with_a_stale_etag_is_refused_and_keeps_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("src/new.rs", "written by turn 1\n");
+    let shown = etag_of(&fixture, "src/new.rs");
+    // A later turn (or the person) edits the file after the review was shown.
+    fixture.write("src/new.rs", "written by turn 1\nand edited later\n");
+
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "src/new.rs", Some(&shown), None)
+        .expect_err("a stale etag must not delete");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("src/new.rs")).expect("file"),
+        "written by turn 1\nand edited later\n",
+    );
+    let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
+    assert!(audit.contains("\"action\":\"delete-conflict\""), "{audit}");
+}
+
+#[test]
+fn a_delete_with_the_shown_etag_moves_the_file_to_the_trash() {
+    let fixture = Fixture::new();
+    fixture.write("src/new.rs", "written by the turn\n");
+    let shown = etag_of(&fixture, "src/new.rs");
+    let deleted = fixture
+        .service
+        .delete(fixture.workspace(), "src/new.rs", Some(&shown), None)
+        .expect("the shown bytes may be deleted");
+    assert!(!fixture.workspace.join("src/new.rs").exists());
+    // Still reversible.
+    fixture
+        .service
+        .restore(fixture.workspace(), &deleted.trash_id, None)
+        .expect("restore");
+    assert!(fixture.workspace.join("src/new.rs").exists());
+}
+
+#[test]
+fn a_delete_with_an_etag_refuses_a_directory() {
+    let fixture = Fixture::new();
+    fixture.write("src/inner/a.rs", "a\n");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "src/inner", Some("any"), None)
+        .expect_err("a directory has no etag to match");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("src/inner/a.rs").exists());
+}
+
+fn checkpoint(fixture: &Fixture, thread: &ThreadId, turn: &TurnId, ignored: &[String]) {
+    git(&fixture.workspace, &["add", "-A"]);
+    let output = Command::new("git")
+        .current_dir(&fixture.workspace)
+        .arg("write-tree")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    fixture
+        .service
+        .snapshots()
+        .record_checkpoint(
+            &fixture.workspace,
+            thread,
+            turn,
+            String::from_utf8_lossy(&output.stdout).trim(),
+            ignored,
+        )
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_beats_mid_turn_absence_case_alias_and_ignored_paths() {
+    let fixture = Fixture::new();
+    fixture.write("foo.ts", "original");
+    fixture.write(".gitignore", "ignored/\n");
+    fixture.write("ignored/keep", "ignored");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_check");
+    let turn = TurnId::new("turn_check");
+    checkpoint(&fixture, &thread, &turn, &["ignored/".into()]);
+    fs::rename(
+        fixture.workspace.join("foo.ts"),
+        fixture.workspace.join("aside"),
+    )
+    .unwrap();
+    let store = fixture.service.snapshots();
+    store
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["foo.ts".into(), "ignored/keep".into()],
+        )
+        .unwrap();
+    fixture.write("foo.ts", "mid");
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["Foo.ts".into()])
+        .unwrap();
+    fixture.write("Foo.ts", "after");
+    fixture.write("ignored/keep", "changed");
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    assert!(
+        changes
+            .files
+            .iter()
+            .all(|f| f.baseline != Some(DiffBaseline::Absent))
+    );
+    let diff = fixture
+        .service
+        .diff(
+            fixture.workspace(),
+            "foo.ts",
+            &DiffAgainst::AgentTurn {
+                thread_id: thread,
+                turn_id: turn,
+            },
+        )
+        .unwrap();
+    assert_eq!(diff.before.as_deref(), Some("original"));
+    assert_eq!(
+        changes
+            .files
+            .iter()
+            .find(|f| f.path == "ignored/keep")
+            .unwrap()
+            .baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
+
+#[test]
+fn no_checkpoint_or_failed_resolution_never_proves_creation() {
+    let fixture = Fixture::new();
+    fixture.write("file", "bytes");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_legacy");
+    let turn = TurnId::new("turn_legacy");
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["new".into()])
+        .unwrap();
+    fixture.write("new", "bytes");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+    let turn = TurnId::new("turn_error");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["file/child".into()])
+        .unwrap();
+    fs::rename(
+        fixture.workspace.join("file"),
+        fixture.workspace.join("elsewhere"),
+    )
+    .unwrap();
+    fixture.write("file/child", "keep");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
+
+#[test]
+fn checkpoint_root_is_canonical_even_for_a_project_alias() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "original");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_alias");
+    let turn = TurnId::new("turn_alias");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    #[cfg(unix)]
+    let root = {
+        let link = fixture.dir.path().join("alias");
+        std::os::unix::fs::symlink(&fixture.workspace, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let root = PathBuf::from(fixture.workspace().trim_start_matches(r"\\?\"));
+    let store = fixture.service.snapshots();
+    store
+        .capture(&root, &thread, &turn, &["tracked".into()])
+        .unwrap();
+    fixture.write("tracked", "edited");
+    assert_eq!(
+        store.turn_changes(&root, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Present)
+    );
+}
+
+/// Two turns of one thread: turn 1 creates `foo.ts` (never committed), turn 2
+/// edits it. Returns the thread and both turn ids.
+fn two_turn_fixture(fixture: &Fixture) -> (ThreadId, TurnId, TurnId) {
+    fixture.write("README.md", "committed\n");
+    git_repo(fixture);
+    let thread = ThreadId::new("th_two_turns");
+    let first = TurnId::new("turn_1");
+    let second = TurnId::new("turn_2");
+    let snapshots = fixture.service.snapshots();
+    checkpoint(fixture, &thread, &first, &[]);
+    snapshots
+        .capture(&fixture.workspace, &thread, &first, &["foo.ts".to_owned()])
+        .expect("capture turn 1");
+    fixture.write("foo.ts", "turn 1\n");
+    checkpoint(fixture, &thread, &second, &[]);
+    snapshots
+        .capture(&fixture.workspace, &thread, &second, &["foo.ts".to_owned()])
+        .expect("capture turn 2");
+    fixture.write("foo.ts", "turn 1\nturn 2\n");
+    (thread, first, second)
+}
+
+#[test]
+fn reverting_turn_two_restores_turn_ones_file_not_nothing() {
+    // The revert source is the turn: the state before turn 2 has turn 1's
+    // file in it. HEAD has no such file, which is why a revert must never
+    // compute its target from the "vs HEAD" view (it would delete the file).
+    let fixture = Fixture::new();
+    let (thread, _first, second) = two_turn_fixture(&fixture);
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &second)
+        .expect("turn 2 changes");
+    let file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "foo.ts")
+        .expect("foo.ts in turn 2");
+    assert!(file.before_etag.is_some(), "turn 2 did not create foo.ts");
+    let turn = fixture
+        .service
+        .diff(
+            fixture.workspace(),
+            "foo.ts",
+            &DiffAgainst::AgentTurn {
+                thread_id: thread.clone(),
+                turn_id: second.clone(),
+            },
+        )
+        .expect("turn diff");
+    assert_eq!(turn.before.as_deref(), Some("turn 1\n"));
+    let head = fixture
+        .service
+        .diff(fixture.workspace(), "foo.ts", &DiffAgainst::Head)
+        .expect("head diff");
+    assert_eq!(head.before, None, "HEAD has never seen foo.ts");
+
+    // The revert the panel sends: the pre-turn bytes over the shown etag.
+    let written = fixture
+        .service
+        .write(
+            fixture.workspace(),
+            "foo.ts",
+            turn.before.as_deref().expect("pre-turn text"),
+            file.after_etag.as_deref(),
+            None,
+        )
+        .expect("revert turn 2");
+    assert!(written.conflict.is_none(), "{written:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("foo.ts")).expect("file"),
+        "turn 1\n",
+    );
+}
+
+#[test]
+fn reverting_turn_one_deletes_only_the_bytes_it_was_shown() {
+    let fixture = Fixture::new();
+    let (thread, first, _second) = two_turn_fixture(&fixture);
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &first)
+        .expect("turn 1 changes");
+    let file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "foo.ts")
+        .expect("foo.ts in turn 1");
+    assert!(file.before_etag.is_none(), "turn 1 created foo.ts");
+    let shown = file.after_etag.clone().expect("foo.ts exists");
+
+    // Someone edits it after the review loaded: the delete is refused.
+    fixture.write("foo.ts", "turn 1\nturn 2\nmine\n");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "foo.ts", Some(&shown), None)
+        .expect_err("changed since it was shown");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("foo.ts").exists());
+
+    // Reloaded, the review shows the new bytes, and deleting those works.
+    let reloaded = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &first)
+        .expect("reload");
+    let current = reloaded.files[0].after_etag.clone().expect("etag");
+    fixture
+        .service
+        .delete(fixture.workspace(), "foo.ts", Some(&current), None)
+        .expect("delete what was shown");
+    assert!(!fixture.workspace.join("foo.ts").exists());
+}
+
+/// More than the snapshot store keeps (8 MiB) and more than `fs_read`
+/// hashes (2 MiB), so neither side can learn its etag the cheap way.
+fn oversized_text() -> String {
+    "0123456789abcdef\n".repeat(9 * 1024 * 1024 / 17 + 1)
+}
+
+#[test]
+fn a_turn_list_only_calls_a_recorded_absence_a_creation() {
+    // An existing file too large to snapshot has a null `before_etag` just
+    // like a file the turn created. Only `baseline` tells them apart, and a
+    // revert deletes only on `absent`.
+    let fixture = Fixture::new();
+    let big = oversized_text();
+    fixture.write("data/big.txt", &big);
+    let thread = ThreadId::new("th_oversized");
+    let turn = TurnId::new("turn_1");
+    git_repo(&fixture);
+    checkpoint(&fixture, &thread, &turn, &[]);
+    fixture
+        .service
+        .snapshots()
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["data/big.txt".to_owned(), "src/new.rs".to_owned()],
+        )
+        .expect("capture");
+    // The turn creates one file and appends to the big one.
+    fixture.write("src/new.rs", "created\n");
+    fixture.write("data/big.txt", &format!("{big}one more\n"));
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .expect("changes");
+    let big_file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "data/big.txt")
+        .expect("big file listed");
+    assert_eq!(big_file.before_etag, None, "too large to snapshot");
+    assert_eq!(big_file.baseline, Some(DiffBaseline::Unavailable));
+    let created = changes
+        .files
+        .iter()
+        .find(|file| file.path == "src/new.rs")
+        .expect("new file listed");
+    assert_eq!(created.before_etag, None);
+    assert_eq!(created.baseline, Some(DiffBaseline::Absent));
+}
+
+#[test]
+fn a_guarded_delete_checks_a_file_too_large_to_read() {
+    // `fs_read` gives no etag above 2 MiB; the daemon's own check still
+    // hashes the whole file (streamed), so a stale etag is refused and the
+    // shown one deletes.
+    let fixture = Fixture::new();
+    let big = oversized_text();
+    fixture.write("gen/out.txt", &big);
+    let read = fixture
+        .service
+        .read(fixture.workspace(), "gen/out.txt")
+        .expect("read");
+    assert_eq!(read.etag, None, "fs_read cannot hash a file this large");
+    let shown = blake3::hash(big.as_bytes()).to_hex().to_string();
+
+    fixture.write("gen/out.txt", &format!("{big}edited\n"));
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "gen/out.txt", Some(&shown), None)
+        .expect_err("changed since shown");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("gen/out.txt").exists());
+
+    fixture.write("gen/out.txt", &big);
+    fixture
+        .service
+        .delete(fixture.workspace(), "gen/out.txt", Some(&shown), None)
+        .expect("the shown bytes delete");
+    assert!(!fixture.workspace.join("gen/out.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guarded_delete_never_follows_a_link_to_the_file_behind_it() {
+    let fixture = Fixture::new();
+    fixture.write("keep.txt", "the person's file\n");
+    fixture.write("real/inner.txt", "inside a linked folder\n");
+    // A turn creates a link to an existing file, and a linked folder.
+    std::os::unix::fs::symlink(
+        fixture.workspace.join("keep.txt"),
+        fixture.workspace.join("link.txt"),
+    )
+    .expect("file link");
+    std::os::unix::fs::symlink(
+        fixture.workspace.join("real"),
+        fixture.workspace.join("alias"),
+    )
+    .expect("folder link");
+    // The list and a read hash the target, so the shown etag matches it.
+    let shown = etag_of(&fixture, "link.txt");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "link.txt", Some(&shown), None)
+        .expect_err("a link is refused");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("keep.txt")).expect("target survives"),
+        "the person's file\n",
+    );
+    assert!(
+        fixture
+            .workspace
+            .join("link.txt")
+            .symlink_metadata()
+            .is_ok()
+    );
+
+    let shown = etag_of(&fixture, "alias/inner.txt");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "alias/inner.txt", Some(&shown), None)
+        .expect_err("a path through a linked folder is refused");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("real/inner.txt").exists());
+    let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
+    assert!(audit.contains("symlink"), "{audit}");
 }
 
 #[test]
@@ -895,4 +1344,415 @@ fn saving_a_file_deleted_mid_edit_reports_a_conflict_instead_of_recreating_it() 
         .write(fixture.workspace(), "gone.md", "mine\n", None, Some("test"))
         .expect("retry");
     assert!(retry.conflict.is_none());
+}
+
+#[test]
+fn daemon_rechecks_the_checkpoint_on_revert_writes_and_deletes() {
+    let fixture = Fixture::new();
+    let (thread, first, second) = two_turn_fixture(&fixture);
+    let created = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: first,
+    };
+    let edited = DiffAgainst::AgentTurn {
+        thread_id: thread,
+        turn_id: second,
+    };
+    let path = "foo.ts";
+    let shown = etag_of(&fixture, path);
+    let service = &fixture.service;
+    assert!(
+        service
+            .delete_checked(fixture.workspace(), path, Some(&shown), None, Some(&edited))
+            .is_err()
+    );
+    assert!(
+        service
+            .write_checked(
+                fixture.workspace(),
+                path,
+                "wrong",
+                Some(&shown),
+                None,
+                Some(&edited)
+            )
+            .is_err()
+    );
+    service
+        .write_checked(
+            fixture.workspace(),
+            path,
+            "turn 1\n",
+            Some(&shown),
+            None,
+            Some(&edited),
+        )
+        .unwrap();
+    let current = etag_of(&fixture, path);
+    service
+        .delete_checked(
+            fixture.workspace(),
+            path,
+            Some(&current),
+            None,
+            Some(&created),
+        )
+        .unwrap();
+    service
+        .write_checked(
+            fixture.workspace(),
+            path,
+            "turn 1\n",
+            None,
+            None,
+            Some(&edited),
+        )
+        .unwrap();
+    assert_eq!(etag_of(&fixture, path), current);
+}
+
+#[test]
+fn revert_writes_refuse_linked_files_folders_and_junctions() {
+    let fixture = Fixture::new();
+    fixture.write("keep", "untouched");
+    fixture.write("real/file", "untouched");
+    let root = &fixture.workspace;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("keep"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("folder")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            Command::new("cmd")
+                .current_dir(root)
+                .args(["/C", "mklink", "/J", "folder", "real"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // File symlinks need Developer Mode or elevation. A junction does not.
+        let _ = std::os::windows::fs::symlink_file(root.join("keep"), root.join("link"));
+    }
+    let against = DiffAgainst::AgentTurn {
+        thread_id: ThreadId::new("th"),
+        turn_id: TurnId::new("turn"),
+    };
+    for path in ["link", "folder/file", "folder/new"] {
+        if path == "link" && !root.join(path).exists() {
+            continue;
+        }
+        let error = fixture
+            .service
+            .write_checked(
+                fixture.workspace(),
+                path,
+                "old",
+                Some(&etag_of(&fixture, "keep")),
+                None,
+                Some(&against),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("is a link"), "{error}");
+    }
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"untouched");
+    assert_eq!(fs::read(root.join("real/file")).unwrap(), b"untouched");
+    assert!(!root.join("real/new").exists());
+}
+
+#[test]
+fn losing_checkpoint_proof_invalidates_a_previously_listed_delete() {
+    let fixture = Fixture::new();
+    let (thread, first, _) = two_turn_fixture(&fixture);
+    let store = fixture.service.snapshots();
+    let changes = store.turn_changes(&fixture.workspace, &thread, &first);
+    let file = &changes.files[0];
+    assert_eq!(file.baseline, Some(DiffBaseline::Absent));
+    let manifest = fixture
+        .data
+        .join("snapshots")
+        .join(thread.as_str())
+        .join(first.as_str())
+        .join("manifest.json");
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let against = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: first.clone(),
+    };
+    for key in [
+        "checkpoint_prefix",
+        "ignored",
+        "checkpoint",
+        "checkpoint_complete",
+        "authoritative",
+    ] {
+        let mut legacy = original.clone();
+        let fields = if key == "authoritative" {
+            &mut legacy["files"]["foo.ts"]
+        } else {
+            &mut legacy
+        };
+        assert!(fields.as_object_mut().unwrap().remove(key).is_some());
+        fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            store
+                .turn_changes(&fixture.workspace, &thread, &first)
+                .files[0]
+                .baseline,
+            Some(DiffBaseline::Unavailable)
+        );
+        fixture
+            .service
+            .delete_checked(
+                fixture.workspace(),
+                "foo.ts",
+                file.after_etag.as_deref(),
+                None,
+                Some(&against),
+            )
+            .expect_err("stale absence proof");
+        assert!(fixture.workspace.join("foo.ts").is_file());
+    }
+}
+
+#[test]
+fn a_single_case_alias_of_a_checkpoint_file_cannot_prove_absence() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", "original");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_case");
+    let turn = TurnId::new("turn_case");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["A.txt".into()])
+        .unwrap();
+    fixture.write("A.txt", "edited");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
+
+/// Backdates a file so it predates a turn opened afterwards.
+fn backdate(fixture: &Fixture, rel: &str) {
+    fs::File::options()
+        .write(true)
+        .open(fixture.workspace.join(rel))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+}
+
+#[test]
+fn without_a_checkpoint_revert_writes_back_a_pre_turn_observation_but_never_deletes() {
+    // The default setup: no Labs file rewind, no linked worktree, so no
+    // checkpoint. The turn is opened at dispatch, then tools name files.
+    let fixture = Fixture::new();
+    fixture.write("edited.ts", "before\n");
+    fixture.write("late.ts", "untouched\n");
+    backdate(&fixture, "edited.ts");
+    let thread = ThreadId::new("th_default");
+    let turn = TurnId::new("turn_default");
+    let store = fixture.service.snapshots();
+    store.open_turn(&fixture.workspace, &thread, &turn).unwrap();
+    // A shell step rewrites late.ts before any tool names it: its first
+    // observation postdates the turn's start, so it holds mid-turn bytes.
+    fixture.write("late.ts", "mid-turn\n");
+    store
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["edited.ts".into(), "late.ts".into(), "created.ts".into()],
+        )
+        .unwrap();
+    fixture.write("edited.ts", "after\n");
+    fixture.write("late.ts", "after\n");
+    fixture.write("created.ts", "new\n");
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    let baseline = |path: &str| {
+        changes
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap()
+            .baseline
+    };
+    assert_eq!(baseline("edited.ts"), Some(DiffBaseline::Present));
+    assert_eq!(baseline("late.ts"), Some(DiffBaseline::Unavailable));
+    assert_eq!(baseline("created.ts"), Some(DiffBaseline::Unavailable));
+    let against = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: turn.clone(),
+    };
+    let diff = fixture
+        .service
+        .diff(fixture.workspace(), "edited.ts", &against)
+        .unwrap();
+    assert_eq!(diff.before.as_deref(), Some("before\n"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+
+    let service = &fixture.service;
+    // A stale etag is a conflict and leaves the file alone.
+    let stale = service
+        .write_checked(
+            fixture.workspace(),
+            "edited.ts",
+            "before\n",
+            Some("stale"),
+            None,
+            Some(&against),
+        )
+        .unwrap_err();
+    assert!(matches!(stale, FsError::Conflict(_)), "{stale:?}");
+    // Only the text the diff shows can be written back.
+    let shown = etag_of(&fixture, "edited.ts");
+    assert!(
+        service
+            .write_checked(
+                fixture.workspace(),
+                "edited.ts",
+                "other\n",
+                Some(&shown),
+                None,
+                Some(&against),
+            )
+            .is_err()
+    );
+    service
+        .write_checked(
+            fixture.workspace(),
+            "edited.ts",
+            "before\n",
+            Some(&shown),
+            None,
+            Some(&against),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("edited.ts")).unwrap(),
+        "before\n"
+    );
+
+    // A first observation made after the turn changed the file is not
+    // writable, even with its own bytes.
+    let late = etag_of(&fixture, "late.ts");
+    assert!(matches!(
+        service.write_checked(
+            fixture.workspace(),
+            "late.ts",
+            "mid-turn\n",
+            Some(&late),
+            None,
+            Some(&against),
+        ),
+        Err(FsError::Conflict(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("late.ts")).unwrap(),
+        "after\n"
+    );
+
+    // Without a checkpoint nothing proves the turn created a file.
+    let created = etag_of(&fixture, "created.ts");
+    assert!(matches!(
+        service.delete_checked(
+            fixture.workspace(),
+            "created.ts",
+            Some(&created),
+            None,
+            Some(&against),
+        ),
+        Err(FsError::Conflict(_))
+    ));
+    assert!(fixture.workspace.join("created.ts").exists());
+}
+
+#[test]
+fn a_manifest_the_first_observation_opened_proves_nothing_about_the_turn() {
+    // An older daemon, or a provider-started turn, has no dispatch marker:
+    // the manifest's time is the first tool call's, which may be mid-turn.
+    let fixture = Fixture::new();
+    fixture.write("edited.ts", "before\n");
+    backdate(&fixture, "edited.ts");
+    let thread = ThreadId::new("th_unopened");
+    let turn = TurnId::new("turn_unopened");
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["edited.ts".into()])
+        .unwrap();
+    fixture.write("edited.ts", "after\n");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+    let shown = etag_of(&fixture, "edited.ts");
+    assert!(
+        fixture
+            .service
+            .write_checked(
+                fixture.workspace(),
+                "edited.ts",
+                "before\n",
+                Some(&shown),
+                None,
+                Some(&DiffAgainst::AgentTurn {
+                    thread_id: thread,
+                    turn_id: turn,
+                }),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn restoring_a_deleted_file_that_has_reappeared_is_a_conflict() {
+    let fixture = Fixture::new();
+    fixture.write("gone.ts", "before\n");
+    backdate(&fixture, "gone.ts");
+    let thread = ThreadId::new("th_reappear");
+    let turn = TurnId::new("turn_reappear");
+    let store = fixture.service.snapshots();
+    store.open_turn(&fixture.workspace, &thread, &turn).unwrap();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["gone.ts".into()])
+        .unwrap();
+    fs::remove_file(fixture.workspace.join("gone.ts")).unwrap();
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    assert_eq!(changes.files[0].after_etag, None);
+    assert_eq!(changes.files[0].baseline, Some(DiffBaseline::Present));
+    // Something else creates the path after the list was shown.
+    fixture.write("gone.ts", "someone else's\n");
+    let error = fixture
+        .service
+        .write_checked(
+            fixture.workspace(),
+            "gone.ts",
+            "before\n",
+            None,
+            None,
+            Some(&DiffAgainst::AgentTurn {
+                thread_id: thread,
+                turn_id: turn,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, FsError::Conflict(message) if message.contains("changed")),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("gone.ts")).unwrap(),
+        "someone else's\n"
+    );
 }

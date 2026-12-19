@@ -202,7 +202,8 @@
       "folder": "文件夹",
       "asked": "请求时间",
       "alwaysAllow": "在此对话中始终允许"
-    }
+    },
+    "plainForm": "完整表单未能加载。你仍可以在这里回答。"
   },
   "guest": {
     "requests": "访客请求",
@@ -316,7 +317,12 @@
       "allTitle_other": "还原 {{count, number}} 个文件？",
       "fileBody": "该文件会恢复到此回合之前的状态。此操作无法在这里撤消。",
       "allBody_other": "此范围内的全部 {{count, number}} 个文件都会恢复到回合之前的状态。此操作无法在这里撤消。",
-      "confirm": "还原"
+      "confirm": "还原",
+      "fileDeletes": "此文件是本回合创建的，还原会删除它。",
+      "allDeletes_other": "其中 {{count, number}} 个是本回合创建的，会被删除。",
+      "headNote": "与 HEAD 比较只改变显示方式：还原仍会把每个文件恢复到此回合之前的状态。",
+      "keepsLater": "列表加载后又发生变化的文件不会被改动。",
+      "discardsLater": "这也会丢弃此后对这些文件所做、且已出现在此列表中的所有编辑，包括之后回合的编辑和你自己的编辑。"
     },
     "reverted_other": "已还原 {{count, number}} 个文件。",
     "revertedSome": "已还原 {{done, number}}/{{total, number}} 个文件。",
@@ -327,7 +333,11 @@
       "binary": "无法在这里还原二进制文件。",
       "notDeleted": "守护进程没有删除该文件。",
       "notWritten": "守护进程没有写入该文件。",
-      "conflict": "差异加载后文件发生了变化。请重新加载后再试。"
+      "conflict": "差异加载后文件发生了变化。请重新加载后再试。",
+      "alreadyGone": "该文件已经不存在。",
+      "noSnapshot": "rein 没有保存此文件在本回合之前的状态，因此未作改动。",
+      "stalePlan": "电脑已断开连接或此回合已被移除。请重新打开更改并选择回合。",
+      "unknownBase": "那台电脑上的 rein 版本太旧，无法判断此回合是否创建了该文件，因此未作改动。请在那台电脑上更新 rein 后再还原。"
     },
     "card": {
       "changed_other": "更改了 {{count, number}} 个文件",
@@ -347,6 +357,14 @@
       "desktopOnly": "文件和 IDE 仅在桌面端提供。",
       "tabs": "更改、预览和子智能体",
       "close": "关闭更改和子智能体"
+    },
+    "cannotRevert": {
+      "update": "请更新这台电脑上的 rein，才能在此还原文件。",
+      "noCopy": "rein 没有此文件在本回合之前的副本，因此无法还原。回合新建的文件只有在 rein 工作树中开启 Labs › “从此处编辑”时回退文件后才能还原。",
+      "none": "无法还原这些文件：rein 没有它们在本回合之前的副本。rein 在回合改动之前看到过的已有文件可以还原。回合新建的文件需要在 rein 工作树中开启 Labs › “从此处编辑”时回退文件。",
+      "some_other": "有 {{count, number}} 个文件无法在此还原：rein 没有它们在本回合之前的副本，因此其“还原”按钮已停用。",
+      "updateAll": "这台电脑上的 rein 版本较旧，因此“还原”已停用。请更新这台电脑上的 rein，才能在此还原文件。",
+      "updateSome_other": "另有 {{count, number}} 个文件需要先更新这台电脑上的 rein 才能还原。"
     }
   },
   "subagents": {

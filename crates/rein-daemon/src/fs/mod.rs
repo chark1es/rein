@@ -20,8 +20,10 @@
 //! LSP, debuggers and extensions are explicitly out of scope (ADR-013): this is
 //! "look at and lightly edit the file the agent touched".
 
+mod checkpoint;
 pub mod git;
 pub mod git_diff;
+mod guard;
 pub mod line_count;
 pub mod paths;
 pub mod search;
@@ -35,7 +37,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
@@ -512,6 +514,47 @@ impl FsService {
         }
     }
 
+    fn revert_base(
+        &self,
+        root: &Path,
+        rel: &str,
+        against: &DiffAgainst,
+    ) -> Result<Option<Vec<u8>>, FsError> {
+        guard::direct(root, rel)?;
+        let unavailable = || {
+            FsError::Conflict(
+                "The pre-turn checkpoint is unavailable for this file. Check the file manually."
+                    .into(),
+            )
+        };
+        let DiffAgainst::AgentTurn { thread_id, turn_id } = against else {
+            return Err(unavailable());
+        };
+        let entry = self
+            .snapshots
+            .review_entries(root, thread_id, turn_id)
+            .into_iter()
+            .find(|entry| entry.path == rel)
+            .ok_or_else(unavailable)?;
+        // Only the checkpoint can prove absence (the one fact that allows a
+        // delete). Restorable bytes may also come from a pre-turn first
+        // observation: the write is etag-guarded and puts back the diff's text.
+        if entry.proves_absence() {
+            return Ok(None);
+        }
+        if !entry.restorable() {
+            return Err(unavailable());
+        }
+        let (Some(blob), Some(etag)) = (entry.blob, entry.etag) else {
+            return Err(unavailable());
+        };
+        self.snapshots
+            .read_blob(&blob)
+            .filter(|bytes| text::etag(bytes) == etag)
+            .map(Some)
+            .ok_or_else(unavailable)
+    }
+
     /// Writes one file when `base_etag` still matches the bytes on disk.
     ///
     /// A mismatch is not an error: the result carries a conflict payload with
@@ -524,6 +567,19 @@ impl FsService {
         base_etag: Option<&str>,
         device: Option<&str>,
     ) -> Result<FsWriteResult, FsError> {
+        self.write_checked(workspace, rel, content, base_etag, device, None)
+    }
+
+    /// Applies the optional Revert guards before changing a reviewed path.
+    pub fn write_checked(
+        &self,
+        workspace: &str,
+        rel: &str,
+        content: &str,
+        base_etag: Option<&str>,
+        device: Option<&str>,
+        revert: Option<&DiffAgainst>,
+    ) -> Result<FsWriteResult, FsError> {
         let root = self.workspace(workspace)?;
         if content.len() > MAX_WRITE_BYTES {
             return Err(FsError::TooLarge(format!(
@@ -533,9 +589,51 @@ impl FsService {
             )));
         }
 
-        let target = resolve_inside(&root, rel, ResolveMode::Create)?;
+        let target = if revert.is_some() {
+            guard::direct(&root, rel)?;
+            let direct = root.join(normalize_relative(rel)?);
+            let resolved = resolve_inside(&root, rel, ResolveMode::Create)?;
+            if checkpoint::identity(&relative_of(&root, &direct))
+                != checkpoint::identity(&relative_of(&root, &resolved))
+            {
+                return Err(FsError::Conflict(
+                    "The path was redirected. Check its target.".into(),
+                ));
+            }
+            direct
+        } else {
+            resolve_inside(&root, rel, ResolveMode::Create)?
+        };
         let rel_path = relative_of(&root, &target);
-        let existing = fs::read(&target).ok();
+        if let Some(against) = revert {
+            let bytes = self
+                .revert_base(&root, rel, against)?
+                .ok_or_else(|| FsError::Conflict("No checkpoint file to restore.".into()))?;
+            if text::decode(&bytes).is_none_or(|decoded| decoded.text != content) {
+                return Err(FsError::Conflict(
+                    "The requested text differs from the checkpoint.".into(),
+                ));
+            }
+            let changed = || FsError::Conflict("The file changed. Reload and try again.".into());
+            let version = base_etag
+                .map(|expected| {
+                    guard::FileVersion::hash(&target, expected, || {}).ok_or_else(changed)
+                })
+                .transpose()?;
+            atomic_write(&target, &bytes, base_etag.is_none(), || {
+                guard::direct(&root, rel)?;
+                if version.is_some_and(|version| !version.matches(&target)) {
+                    return Err(changed());
+                }
+                Ok(())
+            })?;
+            return self.written(&root, &target, rel_path, &bytes, device);
+        }
+        let existing = match fs::read(&target) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(FsError::Io(error.to_string())),
+        };
         let current_etag = existing.as_deref().map(text::etag);
         let current_encoding = existing
             .as_deref()
@@ -607,10 +705,21 @@ impl FsService {
 
         let encoding = current_encoding.as_deref().unwrap_or("utf-8");
         let bytes = text::encode(content, encoding);
-        atomic_write(&target, &bytes)?;
-        let etag = text::etag(&bytes);
-        let metadata = fs::metadata(&target).map_err(|error| FsError::Io(error.to_string()))?;
-        let _ = self.audit(device, "write", &root, &rel_path, "ok");
+        atomic_write(&target, &bytes, base_etag.is_none(), || Ok(()))?;
+        self.written(&root, &target, rel_path, &bytes, device)
+    }
+
+    fn written(
+        &self,
+        root: &Path,
+        target: &Path,
+        rel_path: String,
+        bytes: &[u8],
+        device: Option<&str>,
+    ) -> Result<FsWriteResult, FsError> {
+        let etag = text::etag(bytes);
+        let metadata = fs::metadata(target).map_err(|error| FsError::Io(error.to_string()))?;
+        let _ = self.audit(device, "write", root, &rel_path, "ok");
         Ok(FsWriteResult {
             path: rel_path,
             etag,
@@ -673,20 +782,74 @@ impl FsService {
     }
 
     /// Moves a path into the daemon's trash directory.
+    ///
+    /// With `base_etag`, the path must still be a file holding exactly the
+    /// bytes the caller saw; anything else is a `Conflict` and nothing moves.
+    /// A revert uses this so it never trashes edits made after the review
+    /// was shown (an earlier turn's, a later turn's or the person's own).
     pub fn delete(
         &self,
         workspace: &str,
         rel: &str,
+        base_etag: Option<&str>,
         device: Option<&str>,
     ) -> Result<FsDeleteResult, FsError> {
+        self.delete_checked(workspace, rel, base_etag, device, None)
+    }
+
+    /// Applies the optional Revert guards before changing a reviewed path.
+    pub fn delete_checked(
+        &self,
+        workspace: &str,
+        rel: &str,
+        base_etag: Option<&str>,
+        device: Option<&str>,
+        revert: Option<&DiffAgainst>,
+    ) -> Result<FsDeleteResult, FsError> {
         let root = self.workspace(workspace)?;
-        let target = resolve_inside(&root, rel, ResolveMode::Existing)?;
+        if base_etag.is_some()
+            && let Err(error) = guard::direct(&root, rel)
+        {
+            let _ = self.audit(device, "delete-conflict", &root, rel, "symlink");
+            return Err(error);
+        }
+        if let Some(against) = revert
+            && (base_etag.is_none() || self.revert_base(&root, rel, against)?.is_some())
+        {
+            return Err(FsError::Conflict(
+                "This checkpoint does not authorize deletion.".into(),
+            ));
+        }
+        let resolved = resolve_inside(&root, rel, ResolveMode::Existing)?;
+        let target = if base_etag.is_some() {
+            let direct = root.join(normalize_relative(rel)?);
+            if checkpoint::identity(&relative_of(&root, &direct))
+                != checkpoint::identity(&relative_of(&root, &resolved))
+            {
+                return Err(FsError::Conflict(
+                    "The path was redirected. Check its target.".into(),
+                ));
+            }
+            direct
+        } else {
+            resolved
+        };
         if target == root {
             return Err(FsError::Forbidden(
                 "cannot delete the workspace root".into(),
             ));
         }
-        let result = self.trash.move_to_trash(&root, &target)?;
+        let version = base_etag
+            .map(|expected| {
+                guard::FileVersion::hash(&target, expected, || {}).ok_or_else(|| {
+                    let _ = self.audit(device, "delete-conflict", &root, rel, "conflict");
+                    FsError::Conflict(format!(
+                        "{rel:?} changed after it was shown. Reload and try again."
+                    ))
+                })
+            })
+            .transpose()?;
+        let result = self.trash.move_checked(&root, &target, version.as_ref())?;
         let _ = self.audit(device, "delete", &root, &result.path, "trashed");
         Ok(result)
     }
@@ -816,7 +979,11 @@ impl FsService {
             }
             DiffAgainst::AgentTurn { thread_id, turn_id } => {
                 let working = working_side(path.as_deref());
-                let entry = self.snapshots.entry(thread_id, turn_id, &rel_path);
+                let entry = self
+                    .snapshots
+                    .review_entries(&root, thread_id, turn_id)
+                    .into_iter()
+                    .find(|entry| entry.path == rel_path);
                 // A missing snapshot is not an addition: the turn may have
                 // found the file in any state, so the baseline is unknown.
                 let (before, note, baseline) = match entry {
@@ -826,25 +993,33 @@ impl FsService {
                             .as_deref()
                             .and_then(|blob| self.snapshots.read_blob(blob));
                         match bytes {
-                            Some(bytes) => (Some(bytes), None, DiffBaseline::Present),
+                            // The checkpoint's bytes, or a first observation
+                            // of a file untouched since the turn opened.
+                            Some(bytes) if entry.restorable() => {
+                                (Some(bytes), None, DiffBaseline::Present)
+                            }
+                            Some(bytes) => (
+                                Some(bytes),
+                                Some("Only a tool observation is available.".into()),
+                                DiffBaseline::Unavailable,
+                            ),
                             None => (
                                 None,
-                                Some("The pre-turn snapshot of this file could not be read.".into()),
+                                Some(
+                                    "The pre-turn snapshot of this file could not be read.".into(),
+                                ),
                                 DiffBaseline::Unavailable,
                             ),
                         }
                     }
-                    Some(_) => (
+                    Some(entry) if entry.proves_absence() => (
                         None,
                         Some("The file did not exist when this turn started.".into()),
                         DiffBaseline::Absent,
                     ),
-                    None => (
+                    _ => (
                         None,
-                        Some(
-                            "No pre-turn snapshot for this file. The daemon records snapshots when a turn's file tools first report the path."
-                                .into(),
-                        ),
+                        Some("No reliable pre-turn checkpoint for this file.".into()),
                         DiffBaseline::Unavailable,
                     ),
                 };
@@ -1289,31 +1464,39 @@ fn kibibytes(bytes: u64) -> String {
     format!("{} KiB", bytes.div_ceil(1024))
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), FsError> {
+fn atomic_write(
+    target: &Path,
+    bytes: &[u8],
+    create_only: bool,
+    check: impl FnOnce() -> Result<(), FsError>,
+) -> Result<(), FsError> {
     let parent = target
         .parent()
         .ok_or_else(|| FsError::Invalid("file has no parent directory".into()))?;
-    fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-    let temp = parent.join(format!(
-        ".rein-{}.tmp",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or_default()
-    ));
-    fs::write(&temp, bytes).map_err(|error| FsError::Io(error.to_string()))?;
+    let io = |error: std::io::Error| FsError::Io(error.to_string());
+    fs::create_dir_all(parent).map_err(io)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+    temp.write_all(bytes).map_err(io)?;
     #[cfg(unix)]
-    if let Ok(metadata) = fs::metadata(target) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(
-            &temp,
-            fs::Permissions::from_mode(metadata.permissions().mode()),
-        );
+    if !create_only {
+        let permissions = fs::metadata(target).map_err(io)?.permissions();
+        temp.as_file().set_permissions(permissions).map_err(io)?;
     }
-    fs::rename(&temp, target).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        FsError::Io(error.to_string())
-    })
+    check()?;
+    if create_only {
+        // Something appeared at the path since it was shown as missing: the
+        // same conflict as an etag mismatch, never a raw OS error.
+        temp.persist_noclobber(target).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                FsError::Conflict("The file changed. Reload and try again.".into())
+            } else {
+                io(error.error)
+            }
+        })?;
+    } else {
+        temp.persist(target).map_err(|error| io(error.error))?;
+    }
+    Ok(())
 }
 
 fn to_utc(value: SystemTime) -> DateTime<Utc> {
@@ -1439,6 +1622,26 @@ fn earlier_side(
         }
     }
     Ok(EarlierSide::absent())
+}
+
+/// The first component of `rel` under `root` that is a symlink (or, on
+/// Windows, a junction), as a workspace-relative path; `None` when the path
+/// names its target directly.
+fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
+    let relative = normalize_relative(rel)?;
+    let mut walked = root.to_path_buf();
+    for component in relative.components() {
+        walked.push(component);
+        let is_link = match fs::symlink_metadata(&walked) {
+            Ok(meta) => guard::linked(&meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(FsError::Io(error.to_string())),
+        };
+        if is_link {
+            return Ok(Some(relative_of(root, &walked)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -14,7 +14,6 @@ import {
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import {
   ThreadLoadClockProvider,
@@ -28,6 +27,7 @@ import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { RegionBoundary } from "./ErrorBoundaries";
 
 /*
  * Screens that pull in a large library load the first time they open, not at
@@ -634,27 +634,29 @@ export function ThreadExtrasDialogs() {
     close();
   };
   return (
-    <PaneLoadBoundary
-      retry={threadExtras.retry}
-      failed={(retry, retrying) => (
-        <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
-          <ModalLoadFailed retry={retry} retrying={retrying} />
-        </PendingModalFrame>
-      )}
-    >
-      {(attempt) => (
-        <Suspense
-          key={attempt}
-          fallback={
-            <PendingModalFrame title={title} onClose={close} opener={opener}>
-              <DialogArriving />
-            </PendingModalFrame>
-          }
-        >
-          <threadExtras.current />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
+    <RegionBoundary region="thread-extras-dialog" fallback="hidden" onFail={close}>
+      <PaneLoadBoundary
+        retry={threadExtras.retry}
+        failed={(retry, retrying) => (
+          <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
+            <ModalLoadFailed retry={retry} retrying={retrying} />
+          </PendingModalFrame>
+        )}
+      >
+        {(attempt) => (
+          <Suspense
+            key={attempt}
+            fallback={
+              <PendingModalFrame title={title} onClose={close} opener={opener}>
+                <DialogArriving />
+              </PendingModalFrame>
+            }
+          >
+            <threadExtras.current />
+          </Suspense>
+        )}
+      </PaneLoadBoundary>
+    </RegionBoundary>
   );
 }
 
@@ -675,27 +677,29 @@ export function ProjectConfigReviewDialog() {
     closeReview();
   };
   return (
-    <PaneLoadBoundary
-      retry={projectConfigReview.retry}
-      failed={(retry, retrying) => (
-        <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
-          <ModalLoadFailed retry={retry} retrying={retrying} />
-        </PendingModalFrame>
-      )}
-    >
-      {(attempt) => (
-        <Suspense
-          key={attempt}
-          fallback={
-            <PendingModalFrame title={title} onClose={closeReview} opener={opener}>
-              <DialogArriving />
-            </PendingModalFrame>
-          }
-        >
-          <projectConfigReview.current />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
+    <RegionBoundary region="project-review-dialog" fallback="hidden" onFail={closeReview}>
+      <PaneLoadBoundary
+        retry={projectConfigReview.retry}
+        failed={(retry, retrying) => (
+          <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
+            <ModalLoadFailed retry={retry} retrying={retrying} />
+          </PendingModalFrame>
+        )}
+      >
+        {(attempt) => (
+          <Suspense
+            key={attempt}
+            fallback={
+              <PendingModalFrame title={title} onClose={closeReview} opener={opener}>
+                <DialogArriving />
+              </PendingModalFrame>
+            }
+          >
+            <projectConfigReview.current />
+          </Suspense>
+        )}
+      </PaneLoadBoundary>
+    </RegionBoundary>
   );
 }
 

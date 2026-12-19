@@ -232,7 +232,9 @@ describe("math in replies", () => {
     expect(source).not.toMatch(
       /from "katex"|from "\.\/MathMarkdownBlock"|from "@\/lib\/math\/(markdownMath|copy)"/,
     );
-    expect(source).toMatch(/lazy\(\(\) => import\("\.\/MathMarkdownBlock"\)\)/);
+    // Loaded through `lazyChunk`, so a chunk that does not arrive falls back
+    // to plain Markdown and the next block asks again (ADR-222).
+    expect(source).toMatch(/lazyChunk\(\(\) => import\("\.\/MathMarkdownBlock"\)/);
     // The scanner's chunk never names KaTeX; only its own nested chunk does,
     // so math turned off never loads it.
     const block = readFileSync(

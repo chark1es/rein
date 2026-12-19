@@ -171,7 +171,12 @@ export function PendingModalFrame({
             <XIcon className="size-4" aria-hidden="true" />
           </button>
         </div>
-        <div className={cn("flex flex-col gap-3 px-5 pt-1 pb-5", isPhone && "px-4 pb-4")}>
+        <div
+          className={cn(
+            "flex flex-col gap-3 px-5 pt-1 pb-5",
+            isPhone && "min-h-0 overflow-y-auto overscroll-contain px-4 pb-4",
+          )}
+        >
           <FrameDismiss value={dismiss}>{children}</FrameDismiss>
         </div>
       </div>
