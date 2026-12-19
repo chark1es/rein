@@ -37,6 +37,7 @@ mod legacy;
 mod lifecycle;
 mod log_file;
 mod main_view;
+mod navigation_guard;
 mod platform;
 mod port_forward;
 mod preview;
@@ -184,6 +185,8 @@ pub fn run() {
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
+        // The main view never leaves the app's own origin (navigation_guard).
+        .plugin(navigation_guard::plugin())
         // No click handler injected into pages: it would run in every
         // webview, browser tabs too, and cancel their `target="_blank"` links
         // before asking for a permission tabs lack (ADR-148). The main view
