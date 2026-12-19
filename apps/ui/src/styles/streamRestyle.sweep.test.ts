@@ -33,7 +33,9 @@ const BUDGET_PER_BLOCK = 5;
 async function restyledPerBlock(page: Page): Promise<number> {
   const cdp = await page.context().newCDPSession(page);
   const events: Array<{ name: string; ph: string; args?: { elementCount?: number } }> = [];
-  cdp.on("Tracing.dataCollected", ({ value }) => events.push(...(value as typeof events)));
+  cdp.on("Tracing.dataCollected", ({ value }) =>
+    events.push(...(value as unknown as typeof events)),
+  );
   const done = new Promise<void>((resolve) => cdp.once("Tracing.tracingComplete", () => resolve()));
   await cdp.send("Tracing.start", {
     categories: "devtools.timeline",

@@ -58,6 +58,15 @@ otherwise load it lazily (see below).
   that close every block; finished blocks render once. Code in the block still being written is
   highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row
   scrolled back into view is coloured at once.
+- **A new block restyles only itself.** No stylesheet puts a `:has()` on the app's root
+  (`.q-app`, `body`, `html`): Chromium (the Windows and Android webviews, the web app in Chrome)
+  re-checks such a root on every insertion and, not knowing which rule changed, restyles every
+  element any `:has()` rule names further right, so each streamed block used to restyle the
+  sidebar rows and every button in the thread. AppShell marks the open sidebar and the panel
+  beside the thread (`.q-app[data-sidebar="open"]`, `[data-panel="beside"]`) and WindowControls a
+  headerless pane, and the chrome rules read those. `styles/hasScope.test.ts` keeps root `:has()`
+  out, and `styles/streamRestyle.sweep.test.ts` appends blocks to a reply in Chromium and fails if
+  each restyles more than 5 elements.
 - **Large screens, dialogs and non-startup translations load on first use.** Everything not needed
   to paint the app shell and thread list is split out of the startup bundle
   (`components/shell/lazyPanes.tsx`, `components/shell/lazyDialogs.tsx`,

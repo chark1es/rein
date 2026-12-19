@@ -9055,14 +9055,12 @@ html.q-scanning #root {
    rule; a headerless pane gets the top strip below. lightsRoom.sweep.test.ts
    renders every screen in Chromium, sidebar open and collapsed, and checks
    that no control's box meets the room. AppShell marks an open sidebar
-   (`data-sidebar`); the collapsed rail sits right before the pane host. No
+   (`data-sidebar`); the collapsed rail sits right before the pane host
+   (`.q-side-rail + .q-pane-host`, after `.q-pane-host` below). No
    `:has()` on `.q-app`: it would restyle much of the app on every insertion
    in the thread (WP32, styles/streamRestyle.sweep.test.ts). */
 [data-chrome="inset"]:not([data-fullscreen]) .q-app:not([data-sidebar="open"]) {
   --q-lights-l: var(--chrome-inset-w);
-}
-[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail + .q-pane-host {
-  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
 }
 [data-chrome="inset"]:not([data-fullscreen])
   .q-app:not([data-sidebar="open"])
@@ -9190,6 +9188,11 @@ html.q-scanning #root {
   flex: 1;
   min-width: 0;
   min-height: 0;
+}
+/* With the sidebar collapsed to its rail, the room left beside the 48px
+   rail (--q-lights-l above). */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail + .q-pane-host {
+  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
 }
 .q-pane-strip {
   display: none;

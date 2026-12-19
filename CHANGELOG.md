@@ -505,6 +505,13 @@ All notable changes to rein are recorded here. The format follows
   network drop or server error is a failure you can retry, and a conversation the model no longer
   accepts continues on a fresh session with the thread's history. If agy's record can't be read,
   rein behaves as before. See [docs/acp.md](docs/acp.md#antigravity-failures) (ADR-213).
+- **A streamed reply no longer restyles much of the window on each new block.** Two chrome
+  rules asked the window's root whether the sidebar or right panel was open (`.q-app:has(…)`), so
+  every paragraph, list item or code block an agent added made the browser restyle each sidebar
+  row's title and time, every button and every tooltip trigger in the thread, more as the thread
+  grew. The app now marks those states itself, and a new block restyles only itself (about 2
+  elements instead of 24 on desktop and 28 on a phone in a short thread, measured in Chromium). The
+  window looks the same.
 
 ## 2.7.0 — 2026-12-15
 
