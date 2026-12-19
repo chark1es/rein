@@ -3,6 +3,11 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
+import {
+  HEALTHY_AFTER_MS,
+  resetRenderHealthForTests,
+  waitForQuietRender,
+} from "@/lib/renderHealth";
 import { getState, store } from "@/lib/store/appStore";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 import { ThreadErrorBoundary } from "./ThreadErrorBoundary";
@@ -32,6 +37,32 @@ afterEach(() => {
 });
 
 describe("ThreadErrorBoundary", () => {
+  it("fails the phone's OTA probation when a thread cannot be drawn", async () => {
+    stubPhoneLayout(true);
+    seed();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    resetRenderHealthForTests();
+    vi.useFakeTimers();
+    try {
+      // Probation is running when the restored thread route fails to draw.
+      const quiet = waitForQuietRender(HEALTHY_AFTER_MS);
+      const settled = quiet.then(
+        () => "healthy",
+        () => "rejected",
+      );
+      render(
+        <ThreadErrorBoundary threadId="thread_1">
+          <Pane label="thread one" />
+        </ThreadErrorBoundary>,
+      );
+      await vi.advanceTimersByTimeAsync(HEALTHY_AFTER_MS + 100);
+      expect(await settled).toBe("rejected");
+    } finally {
+      vi.useRealTimers();
+      resetRenderHealthForTests();
+    }
+  });
+
   for (const phone of [true, false]) {
     it(`keeps the header and offers a retry when the screen fails to draw (${phone ? "phone" : "desktop"})`, async () => {
       stubPhoneLayout(phone);

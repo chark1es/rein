@@ -585,6 +585,9 @@ describe("HTML preview document", () => {
     expect(previewMimeType("a/b.PNG")).toBe("image/png");
     expect(previewMimeType("a/b.woff2")).toBe("font/woff2");
     expect(previewMimeType("a/b.bin")).toBe("application/octet-stream");
+    // Prototype keys are not extensions.
+    expect(previewMimeType("a/b.constructor")).toBe("application/octet-stream");
+    expect(previewMimeType("a/b.__proto__")).toBe("application/octet-stream");
     expect(PREVIEW_MAX_TOTAL_BYTES).toBe(10 * 1024 * 1024);
   });
 });

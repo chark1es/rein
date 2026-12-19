@@ -77,5 +77,18 @@
   "paneLoadFailed": {
     "title": "Esta pantalla no se cargó",
     "body": "No se pudo obtener su código. Puede que no tengas conexión o que rein se haya actualizado después de abrir esta ventana. Reintentar la vuelve a cargar y, si hace falta, recarga rein."
+  },
+  "crash": {
+    "appTitle": "rein tuvo un problema",
+    "appBody": "Algo en esta pantalla no se pudo dibujar. Tus hilos y borradores están a salvo: vuelve a intentarlo o recarga rein.",
+    "regionTitle": "Esta parte no se mostró",
+    "regionBody": "El resto de rein sigue funcionando.",
+    "tryAgain": "Volver a intentar",
+    "reload": "Recargar",
+    "copyDetails": "Copiar detalles",
+    "copied": "Detalles copiados",
+    "hidden": "Una parte de rein no se pudo dibujar y se cerró.",
+    "partLoadFailed": "Esta parte no se cargó.",
+    "copyManual": "Aquí no se puede copiar. Selecciona el texto de abajo para copiarlo."
   }
 }

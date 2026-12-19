@@ -64,7 +64,12 @@ export function parseRoute(pathname: string): Route {
       ? { kind: "placeholder", surface: "settings", path: `/settings/${section}` }
       : { ...SETTINGS_ROUTE };
   }
-  return { kind: "placeholder", surface: SURFACES[key] ?? "rein", path };
+  // Own keys only: `/constructor` must not read `Object.prototype`.
+  return {
+    kind: "placeholder",
+    surface: (Object.hasOwn(SURFACES, key) && SURFACES[key]) || "rein",
+    path,
+  };
 }
 
 export function routePath(route: Route): string {
