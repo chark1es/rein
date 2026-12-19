@@ -1313,13 +1313,9 @@ async fn clearing_claudes_goal_mid_turn_reaches_claude_once_before_the_queue() {
         prompts.get()
     );
     // The fake's gate never completes a turn after a Stop, so the clear's
-    // turn is stopped to let B run.
-    wait_for_turn(&setup.manager, &setup.thread_id).await;
-    setup
-        .manager
-        .interrupt(&setup.thread_id)
-        .await
-        .expect("stop the clear's turn");
+    // turn is stopped and the person resumes B explicitly.
+    stop_running_turn(&mut setup).await;
+    resume_held_front(&setup, "B follow-up").await;
     wait_for_prompts(&prompts, before + 2).await;
     assert_eq!(prompts.get()[before + 1], "B follow-up");
     gate.release();
@@ -1784,10 +1780,9 @@ async fn stopping_a_limited_goal_cancels_its_armed_resume_across_a_restart() {
 ///
 /// GPT P1 (round 4): that waiting clear reaches Claude before anything else
 /// starts on the thread. Resume now delivers the clear and then the resume
-/// prompt. A new goal set before the reset starts the clear first and its own
-/// prompt right after it, so stopping the clear's turn never sends the old
-/// clear after the new goal: the new goal stays active in rein and is the
-/// last goal command Claude heard.
+/// prompt. A new goal set before the reset starts the clear first. If the
+/// person stops that clear and resumes with Send now, the new goal stays
+/// active in rein and is the last goal command Claude heard.
 #[tokio::test]
 async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed() {
     #[derive(Debug, Clone, Copy)]
@@ -1966,15 +1961,8 @@ async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed()
                     .await
                     .expect("set the new goal");
                 wait_for_prompts(&prompts, before + 1).await;
-                setup
-                    .manager
-                    .interrupt(&setup.thread_id)
-                    .await
-                    .expect("stop");
-                assert_eq!(
-                    next_turn_status(&mut setup.events).await,
-                    TurnStatus::Interrupted
-                );
+                stop_running_turn(&mut setup).await;
+                resume_held_front(&setup, "/goal ship v2").await;
                 wait_for_prompts(&prompts, before + 2).await;
                 assert_eq!(
                     prompts.get()[before..],
@@ -2224,6 +2212,34 @@ async fn stop_running_turn(setup: &mut Setup) {
     );
 }
 
+/// A user Stop holds even a replacement goal's queued prompt. Check the
+/// order before Send now, which could otherwise hide an ordering error.
+async fn resume_held_front(setup: &Setup, expected: &str) {
+    let summary = setup
+        .manager
+        .thread_summary(&setup.thread_id)
+        .await
+        .unwrap();
+    assert!(summary.active_turn_id.is_none());
+    assert!(summary.turn_controls.unwrap().queue_held);
+    let page = setup
+        .manager
+        .thread_queue(&setup.thread_id, 0)
+        .await
+        .unwrap();
+    let first = page.queued.first().expect("held queue");
+    assert_eq!(first.text, expected);
+    setup
+        .manager
+        .queue_message(
+            &setup.thread_id,
+            &first.message_id,
+            QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .expect("resume the held queue");
+}
+
 /// GPT's round 5 setup: Claude's goal stopped (blocked), then a message ran
 /// into a usage limit with a resume armed and, when `follow_up`, "B
 /// follow-up" queued behind it. Clearing the stopped goal then leaves
@@ -2388,8 +2404,10 @@ async fn a_moved_follow_up_and_a_new_goal_never_run_ahead_of_a_waiting_clear() {
     wait_for_prompts(&prompts, before + 1).await;
     assert_eq!(prompts.get()[before], "/goal clear");
     stop_running_turn(&mut setup).await;
+    resume_held_front(&setup, "/goal ship v2").await;
     wait_for_prompts(&prompts, before + 2).await;
     stop_running_turn(&mut setup).await;
+    resume_held_front(&setup, "B follow-up").await;
     assert_eq!(
         next_turn_status(&mut setup.events).await,
         TurnStatus::Completed

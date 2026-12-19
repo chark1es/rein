@@ -1345,6 +1345,7 @@ mod tests {
             queue_revision: 0,
             active_turn_id: None,
             steer: true,
+            turn_controls: None,
             forked_from: None,
             rewind: rein_protocol::RewindMethod::Unsupported,
             file_rewind: false,

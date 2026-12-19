@@ -14438,6 +14438,110 @@ into a WSL computer were not translated.
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
 
+## ADR-182: Stop holds the queue and steering follows the observed turn
+
+**Status:** Accepted (2026-12-17). Extends ADR-093 and ADR-157.
+
+**Problem.** A slow prompt or settings call could hold the session lock through Stop.
+The next queued message could then start as soon as the interrupted turn ended.
+Clients also offered Steer before the first prompt arrived and retried a definite
+refusal as if the connection had dropped.
+
+### Decision
+
+- A live session supplies a separate interrupt handle. A short lock orders cancellation
+  against starting another prompt on that session. Stop marks the dispatch immediately,
+  drops unwritten input and holds the queue across restarts. Repeated requests are safe.
+  After ten seconds without a terminal event, offer Force stop for that turn alone.
+  Reuse the process identity check and history handoff. Wait for actual exit or completion.
+- Keep the wire boolean for older clients. Optional turn controls carry readiness, the
+  delivery method, the promoted row id, and the stop and queue states. Publish readiness
+  when the first write is accepted. The daemon checks the observed turn again before
+  delivery. A computer's own state supplies that id even when another computer has focus.
+- Keep order within ordinary replies and within steers. A steer can pass a reply that
+  is waiting for a receipt. A definite provider refusal restores the message at the
+  front. An ambiguous write keeps the existing uncertain claim and requires a decision
+  from the person. Permission checks still apply at delivery.
+- Keep a local row until its matching queue page arrives. Keep a claimed queue row
+  visible during admission and hide a promoted row as soon as its turn appears.
+  Send now on an idle thread releases the hold. Automatic stops retain their existing policy.
+
+### Consequences
+
+A person can stop work without losing follow-ups. Older daemons lack readiness and
+stop progress, so clients fall back to the existing turn and capability fields.
+
+## ADR-183: Choose steering from the live harness
+
+**Status:** Accepted (2026-12-17). Extends ADR-182.
+
+**Problem.** Only Codex had an attributed mid-turn write. A successful pipe write by
+itself cannot establish which Claude prompt produced a result. OpenCode can report
+idle while admitting a follow-up. ACP does not promise concurrent prompt handling.
+
+### Decision
+
+- Codex keeps `turn/steer` with the expected turn id. Clear the live id on completion.
+- Claude Code from 2.1.352, the version checked with a local stream-json fixture, takes
+  a user frame with its own UUID and `priority: "next"`. Slash commands wait for
+  their own turn.
+- OpenCode from 2.3.1 uses v2 prompt delivery with `delivery: "steer"` and a message
+  id.
+- **Receipts come later (Claude Code, OpenCode).** These providers read a steer only at a
+  tool or step boundary, or after the turn's result, which can be minutes away (T3's
+  `heldResult`, `markSteersAccepted`, `requeueUnreadSteers` and OpenCode v2 `heldEnd`).
+  So `steer_tagged` returns `SteerWrite::Pending` once the transport took the message: the
+  stdin frame is queued, or the POST got a 2xx answer. It does not wait for the receipt,
+  and the daemon releases the session lock before the answer, so approvals and Stop never
+  wait behind a steer. The steer stays pending in the adapter:
+  - While any steer is pending, a completed result (`result`, `session.execution.succeeded`)
+    is held, not published as the turn's end.
+  - **Read.** Claude reports `command_lifecycle started`, replays the uuid, or sends a
+    result that names it. OpenCode reports `session.inbox.delivered`. The adapter sends
+    `SteerReceipt { accepted: true }` ahead of anything it affects. The daemon then
+    journals the steer as a user row of the running turn, where the agent read it. A held
+    result's usage carries into the steer's own result, and only that result ends the turn.
+    A steer Claude starts after the held result continues rein's turn.
+  - **Declined.** Claude reports `cancelled`, `discarded` or `refused`, or OpenCode
+    reports `session.inbox.cancelled`. The turn can also end interrupted or failed with
+    the steer still unread, which includes a Stop. A Stop after the held result declines
+    the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
+    end it releases. The daemon puts the message back at the queue front as an ordinary
+    row, never as **May have been delivered**: the model never read it. Under a Stop's
+    hold it waits there.
+  - An echo of a steer, read or declined, is never counted as one of rein's waiting
+    prompts. Before this, a late echo could settle the next promoted prompt's turn. An
+    echo of a declined steer opens nothing, so if Claude runs it anyway it shows as a turn
+    Claude started by itself.
+  - Until the receipt, the claim stays durably `sending` and is shown as the steering row
+    in the queue. `MessageAccepted.steer_pending` marks it, so a client does not read it as
+    a fallback.
+- **No receipt and no end.** If the provider process dies, the adapter declines every
+  unread steer when its stream closes. Whatever settles the turn also requeues any steer
+  still waiting, at the queue front. Neither provider persists an unread queued steer, so a
+  new session would not have it. Claude reports `started` before the model reads the
+  message, so the only window where it could have been read is a crash between those two
+  steps, which the next turn would show. A daemon restart is different: it keeps the
+  durable `sending` claim, which becomes **May have been delivered**, because the daemon
+  cannot tell what the provider read.
+- Antigravity ACP from 1.5.0 accepts another `session/prompt`. Drain the replies in
+  request order and finish only at the last boundary. Decline steering during a
+  pending ACP permission request.
+- For generic ACP, Antigravity's stream transport and older supported CLIs, commit
+  the message first in the queue, cancel the observed turn and start a fresh turn
+  on settlement. That row starts even while a user Stop holds the queue: the person
+  asked for it now. The rows the Stop held stay held, and a later Stop cancels the
+  restart's claim to go first. Queue-only sessions can report no steering. Never infer
+  concurrent input from ACP cancellation support.
+- A queue row's declined steer is answered with `QueueUpdated.steer_declined`, not a
+  conflict error whose English text a client would have to match.
+
+### Consequences
+
+The version gates are conservative. No adapter allows a fixed time for a receipt. A
+receipt that arrives after its turn settled changes nothing. A write that fails after it
+may have landed (a lost OpenCode reply, a Codex `turn/steer` timeout) still shows
+**May have been delivered**, and a late reply never causes automatic resubmission.
 ## ADR-191: The Claude adapter reads gateway frames leniently and always answers the CLI
 
 **Status:** Accepted (2026-12-17). Extends ADR-023 (malformed vendor frames never panic a
@@ -14659,3 +14763,59 @@ made the shell's logging panic.
 - An existing launch agent gets `REIN_LOGIN_SHELL_ENV` the next time `reind service install`
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
+
+## ADR-230: A pairing link opened from outside the app only offers a computer
+
+**Status:** Accepted. Amends ADR-083 (links landed on Add a computer but a direct link was taken
+on at once) and the release-build daemon-link rule in docs/mobile.md.
+
+A `rein://` link can come from any web page, chat, email or app. Before this, a direct
+`rein://pair?e=&d=&p=` link that cold-started the phone was stored straight away and replaced the
+rein-connect machine in use (warm, it was adopted with no question), a rein-connect
+`rein://pair?c=&m=` link started a claim on its own (and, signed out, switched the shown relay to
+the link's), and a release build stored a `rein://connect?daemon=&token=` link, which took over
+the moment no other computer was set up. Whoever made the link could then receive the person's
+prompts, pasted secrets and attachments: the "a broken link replaces nothing" check does not help,
+because an attacker mints a valid link for their own daemon. t3code closed the same class in
+#26318 (pairing deep links can no longer target a saved environment): a link only opens the
+pairing form.
+
+- **A link is an offer.** `lib/platform/mobile.ts` classifies and checks every pairing link,
+  cold or warm (a direct link through `readDirectLink`, so a broken one is refused with its reason
+  and never offered), then hands it to `lib/platform/linkOffer.ts`, an in-memory, one-slot store.
+  Nothing is stored, claimed or replaced. Add a computer shows the offer at the top
+  (`LinkOfferCard`): the address (and the name the link gives itself, labelled as coming from the
+  link), or the rein-connect server and machine; whether the computer is new, already paired, or
+  takes the place of the directly paired computer (named); that rein-connect computers stay
+  connected; for a relay link, that sign-in comes first or that the link names another server than
+  the one in use. A relay link's `m=` is shown as the account's own name only when the account has
+  that machine; otherwise the card is titled by the server and the id is a labelled row ("Machine
+  in the link"). **Connect** / **Pair** takes the offer once (a second tap does nothing) and goes
+  through `applyAddInput`, the same hand-off as a scanned QR; **Don't connect** forgets it.
+- **The same checks as the claim.** A relay link goes through `parseConnectPairing` (now in
+  `lib/platform/pairingUrl.ts`, so the phone's start does not load the remote store) and its expiry
+  before it is offered: a missing or truncated `k=` or a passed `e=` is refused with no card.
+- **No yes on old facts.** A direct offer records the key of the direct computer in use when it was
+  made (`directComputerInUse`: a pairing stored but not dialed, then one pending its first
+  handshake, then the pin). The yes measures it again; if it changed, the card is redrawn with the
+  new facts and a line saying so, and waits for a fresh yes. Storing another direct pairing from
+  Add a computer drops the offer outright.
+- **A first launch keeps its offer.** Boot restores a stored daemon address onto the URL in place
+  (`history.replaceState`) before React mounts, instead of reloading, so an offer made from a
+  launch link (already marked delivered) is not lost to the reload.
+- **Only while the person is looking.** An offer that arrives while `document.visibilityState` is
+  `hidden` waits and is shown (and Add a computer opened) on the next `visibilitychange` to
+  visible. The newest link replaces an older offer.
+- **Release builds refuse daemon links.** `rein://connect?daemon=&token=` is the emulator script's
+  launch of a debug APK; only debug builds (`DEV_CONNECT`) take it, as only they show the URL
+  form. A release build says why and stores nothing, so it cannot take over later either. A bearer
+  token in a link also leaks through link history and share sheets.
+- **In-app input is already a choice.** A QR scanned or a link pasted inside Add a computer is used
+  straight away, as before; the offer only guards links that arrive from outside.
+- The `rein-connect-pair` and `rein-direct-pair` window events and the pending connect-pair slot
+  (`pending.ts`) are gone: no path acts on a link without the card.
+
+Not covered: a browser page opened with `?pair=` (the daemon-served page stores it at boot; the
+hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
+not kept across a restart, and a launch link already delivered is not offered again
+(`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.

@@ -34,6 +34,7 @@
     "inbox": "收件箱",
     "panels": "更改和子智能体",
     "stop": "停止",
+    "stopping": "正在停止…",
     "menu": {
       "rename": "重命名…",
       "fork": "从最新回合分叉",

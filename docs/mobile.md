@@ -226,6 +226,26 @@ pairing and any token as they were. A direct link has one gate, `readDirectLink`
 `lib/platform/mobile.ts`, for cold and warm links, scans and pastes alike, and storing a direct
 pairing takes only the value it returns.
 
+A pairing link opened from outside the app (a tapped link in a browser, chat or email, or the
+system camera) never pairs, claims or switches anything by itself (ADR-230). The app opens **Add a
+computer** with a card at the top that names the computer and where it is: the address of a direct
+link (and the name the link gives itself, which whoever made the link chose), or the rein-connect
+server of a relay link. A relay link's computer goes by its name only when it is already on your
+account; otherwise the card is titled by the server and shows the id the link gives under
+"Machine in the link". It says whether the computer is new, is the one you already paired, or takes
+the place of the computer you paired by link (or one still being paired), and that your
+rein-connect computers stay connected. For a relay link it says when you will have to sign in first
+or when the link names another rein-connect server than yours. Nothing changes until you tap
+**Connect** or **Pair**, which goes through the same steps as a scanned QR; **Don't connect**
+forgets the link. If the computer you use changed after the card appeared (you paired another one
+meanwhile), the tap does not act: the card is redrawn with the new facts and waits for a fresh tap,
+and pairing another computer by link from Add a computer drops the card. A link that arrives while
+the app is hidden (the phone locked or rein in the background) waits until you are looking at the
+app. A link that cannot be used is reported and never offered: a direct link the decoder refuses,
+and a relay link with a missing or damaged key or a time that has passed.
+A QR you scan, or a link you paste, inside Add a computer is already your choice, so it is used
+straight away as before.
+
 A claim always opens the code check (`/pairing`) once, even for a computer of the signed-in
 account: a QR or typed code is a pairing, and the host shows its half of the code (ADR-097). Only a
 tap on a computer the account vouches for (`account_trusted`) skips it. Its **Back** only leaves: the code stays pending,
@@ -263,7 +283,7 @@ screen only in debug builds: `bun run dev`, and the debug APKs `scripts/mobile-a
 makes with `VITE_REIN_DEV_CONNECT=1`. Release builds never show it and refuse a daemon link
 pasted or scanned there.
 
-The emulator workflow still launches with a deep link, which every build accepts:
+The emulator workflow launches its debug APK with a deep link, which only debug builds accept:
 
 ```text
 rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>&launch=<time>
@@ -291,12 +311,10 @@ process therefore never retries a burned direct-pairing secret or puts back a co
 has since replaced. A link delivered while the app runs (`rein-deep-link`) is a fresh choice: it is
 always acted on, even one seen before, and recorded so the next start does not act on it again.
 
-In a release build, a computer in use (a rein-connect machine or a direct pairing) keeps
-precedence over a daemon link, so a link another app opens cannot move the phone. The daemon is
-stored and is used only once the phone has neither: disconnecting a rein-connect machine lets it
-through, but a stored direct pairing keeps precedence, and a release build has no way to forget
-one, so there the link stays unused. In a debug build the link is the
-emulator script's launch, so like **Connect by URL** it replaces both.
+A release build refuses a daemon link, cold or warm, and says why: any page or app could open one,
+and a bearer token in a link also leaks through link history and share sheets (ADR-230). Nothing
+is stored, so it can never take over later either. In a debug build the link is the emulator
+script's launch, so like **Connect by URL** it replaces every other computer.
 
 The token is not kept in the URL: the adapter writes it to the platform secret store (Android
 Keystore / iOS Keychain behind `secret_*`) and rewrites the URL with only the non-secret
@@ -335,7 +353,8 @@ The app restarts signed in as **Demo reviewer** (`demo@example.com`) with one on
 (`atlas`), one project (`demo-app`) and five sample threads. Sending a message gets a streamed
 sample reply. Any spelling of the URL works (`https://demo.example.com/`, any case);
 `example.com` is reserved by IANA, so it can never be a real relay. A `rein://pair` link that
-names that relay, or `?connect=demo.example.com` in a browser, starts the demo too.
+names that relay starts the demo too once you tap **Pair** on its card, as does
+`?connect=demo.example.com` in a browser.
 
 A **Demo mode** strip stays at the top of every screen. **Exit demo** (or **Sign out** in
 Settings → Account & relay) restarts the app where it was before: the relay URL that was in

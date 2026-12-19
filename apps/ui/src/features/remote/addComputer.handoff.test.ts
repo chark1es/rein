@@ -53,7 +53,7 @@ import {
   FRAGMENT_DIRECT_LINK,
   TRUNCATED_DIRECT_LINK,
 } from "@/test/directPairingWasm";
-import { applyAddInput, watchDirectPairLinks } from "./addComputer";
+import { applyAddInput } from "./addComputer";
 
 const PIN = JSON.stringify({ daemon: "ab".repeat(32) });
 
@@ -133,24 +133,6 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
     expect(peekSecret("rein.secure.pin")).toBe(PIN);
     expect(window.location.pathname).toBe("/add");
-  });
-
-  it("takes a warm direct link through the same hand-off, and says why one fails", async () => {
-    const stop = watchDirectPairLinks();
-    try {
-      window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: TRUNCATED_DIRECT_LINK }));
-      const { lastToast } = await import("@/test/toasts");
-      await vi.waitFor(() =>
-        expect(lastToast()).toMatchObject({ title: "Couldn't use that link" }),
-      );
-      expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
-
-      window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: DIRECT }));
-      await vi.waitFor(() => expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT));
-      expect(remote.restartOnOwnWayIn).toHaveBeenCalledOnce();
-    } finally {
-      stop();
-    }
   });
 });
 
