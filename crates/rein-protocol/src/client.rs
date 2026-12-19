@@ -2944,6 +2944,13 @@ pub enum ClientRequest {
         /// Save the values, or decline.
         answer: crate::SecretAnswer,
     },
+    /// Asks whether the daemon is there, answered with
+    /// [`crate::ResponseBody::Ack`] (ADR-204).
+    ///
+    /// The daemon answers it from the connection's read loop, ahead of
+    /// whatever request is running, so a slow request never makes a live
+    /// link look dead. Sent only to a daemon whose hello reports `ping`.
+    Ping,
 }
 
 impl ClientRequest {
@@ -2955,6 +2962,7 @@ impl ClientRequest {
         use crate::connect::PairScope::{Admin, Approve, Files, Terminal, View};
         match self {
             Self::Hello { .. }
+            | Self::Ping
             | Self::ListHosts
             | Self::ListThreads { .. }
             | Self::SearchThreads { .. }
@@ -3446,6 +3454,7 @@ mod tests {
         let thread = || ThreadId::new("th_1");
         let cases: Vec<(ClientRequest, crate::connect::PairScope)> = vec![
             (ClientRequest::ListHosts, View),
+            (ClientRequest::Ping, View),
             // Reading what each agent needs is a view; installing software
             // and signing an agent in to an account are the owner's (ADR-116).
             (ClientRequest::GetHarnessSetup, View),

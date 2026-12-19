@@ -303,7 +303,9 @@ Computers in the background check their connection once a minute instead of ever
 each one costs a sixth of the idle traffic of the computer in front. Each computer sends this
 device the live text of only the threads you have open on it, so one you are not reading sends
 just each turn's start and end and its thread list changes, never the words. A quick reconnect to
-a computer that has not restarted keeps its thread list instead of reading it again.
+a computer that has not restarted keeps its thread list instead of reading it again. When the list
+is read again, threads that did not change keep what is on screen, so nothing redraws, and a thread
+that changed while the list was on its way keeps its newer state.
 
 Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and cold-start
 `ListThreads` into a single round trip on top of the 1-RTT plain `Noise_IK` handshake (using
