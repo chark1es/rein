@@ -601,6 +601,95 @@ describe("saving a live view", () => {
     expect(saveHost).toHaveBeenCalledTimes(2);
   });
 
+  it("leaves a running turn's log out of the timed save, and writes it once the turn ends", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const saveLogs = vi.spyOn(cache, "saveLogs");
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    const running = { ...turn("u2"), status: "running" as const };
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), running], 52) },
+    });
+    // A reply streams: the log changes on every flush, for many saves.
+    for (let index = 0; index < 4; index += 1) {
+      app.store.setState({
+        ...app.getState(),
+        logs: { t1: savedLog([turn("u1"), { ...running, items: [] }], 53 + index) },
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+    }
+    expect(saveLogs).not.toHaveBeenCalled();
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+
+    // The turn ends: the next save writes it.
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), turn("u2")], 60) },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(60);
+  });
+
+  it("still writes a running turn's log once its last write is a minute old", async () => {
+    // A desktop quit or a crash runs no save handler, and a turn may never
+    // report its end: the minute bounds what the saved copy misses.
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const saveLogs = vi.spyOn(cache, "saveLogs");
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    const running = { ...turn("u2"), status: "running" as const };
+    const stream = async (seq: number, wait: number) => {
+      app.store.setState({
+        ...app.getState(),
+        logs: { t1: savedLog([turn("u1"), { ...running, items: [] }], seq) },
+      });
+      await vi.advanceTimersByTimeAsync(wait);
+      await flush();
+    };
+    // Four timed saves within the minute write nothing.
+    for (let index = 0; index < 4; index += 1) await stream(52 + index, 5_000);
+    expect(saveLogs).not.toHaveBeenCalled();
+
+    // Past the minute, the next timed save writes it once.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await stream(60, 5_000);
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(60);
+
+    // And the minute starts over from that write.
+    await stream(61, 5_000);
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes a running turn's log when the connection is rebuilt", async () => {
+    // Putting the app away, switching computers and rebuilding the
+    // connection share this full save; only the timed one waits.
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), { ...turn("u2"), status: "running" }], 52) },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+
+    app.restartConnection();
+    await flush();
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(52);
+  });
+
   it("saves nothing for a daemon without an identity", async () => {
     vi.useFakeTimers();
     const cache = new ThreadCache(memoryBackend());
@@ -1173,11 +1262,16 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(await cache.loadLog("journal:jrn_a", "w0")).toBeNull();
 
     app.openThread("w0");
-    // A change to the log after the open is saved like any opened thread's.
+    // A change to the log after the open is saved like any opened thread's
+    // (once its turn ends: a running turn waits for that).
     live(app, { seq: 50, event: started("w0", "u9") } as EventEnvelope);
+    live(app, {
+      seq: 51,
+      event: { type: "turn_completed", thread_id: "w0", turn_id: "u9", status: "completed" },
+    } as EventEnvelope);
     await vi.advanceTimersByTimeAsync(5_000);
     await flush();
-    expect((await cache.loadLog("journal:jrn_a", "w0"))?.nextSeq).toBe(50);
+    expect((await cache.loadLog("journal:jrn_a", "w0"))?.nextSeq).toBe(51);
   });
 
   it("follows a page's next_seq past the last event it carried", async () => {
@@ -1231,6 +1325,28 @@ describe("following only the threads on this device (ADR-114)", () => {
     app.setQuery("x");
     await flush();
     expect(sent("watch_threads")).toHaveLength(before);
+  });
+
+  it("works the followed set out again only when the held logs change", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+
+    // Store changes that leave the logs alone (typing a search, a summary
+    // update) reuse the set worked out for that logs map.
+    const built = app.followedSetStats.built;
+    for (let index = 0; index < 20; index += 1) app.setQuery(`q${index}`);
+    app.store.setState({ ...app.getState(), threads: { ...app.getState().threads } });
+    expect(app.followedSetStats.built).toBe(built);
+
+    // A log let go of is a new logs map: worked out once more, and sent.
+    app.store.setState({ ...app.getState(), logs: {} });
+    expect(app.followedSetStats.built).toBe(built + 1);
+    await flush();
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: [] });
   });
 
   it("asks nothing of a daemon that does not filter", async () => {
