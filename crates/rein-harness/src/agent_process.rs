@@ -117,6 +117,178 @@ fn format_adjustment(value: i32, out: &mut [u8; 8]) -> usize {
     count
 }
 
+/// A watcher in the agent's process group that ends the group when the
+/// daemon dies (ADR-021, Unix).
+///
+/// The daemon holds the only write end of a pipe whose read end is the
+/// watcher's stdin. The watcher is a tiny `/bin/sh` started into the agent's
+/// process group as its sibling, so the agent itself starts exactly as asked
+/// (its pid, argv, pipes and a missing binary's spawn error are unchanged).
+///
+/// - **The agent ends normally:** [`Liveness`] is dropped with the agent's
+///   [`Child`] and writes one line first, so the watcher reads it and exits
+///   without signalling anything.
+/// - **The daemon dies** (a crash, `SIGKILL`, an abort): the kernel closes the
+///   write end with nothing written, the watcher's `read` sees end of file,
+///   and it sends `TERM` to the whole group, then `KILL` 5 s later. It ignores
+///   `TERM`, `INT` and `HUP` itself so a Stop's interrupt or the group `TERM`
+///   cannot end it early.
+///
+/// `PATH` is only `/usr/bin:/bin`, so a hung directory on the person's `PATH`
+/// (an NFS or autofs mount) cannot stall `sleep` before the `KILL`.
+#[cfg(unix)]
+pub(crate) struct Liveness {
+    write: Option<std::os::fd::OwnedFd>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    watcher: Option<u32>,
+}
+
+#[cfg(unix)]
+const WATCHER_SCRIPT: &str =
+    "trap '' TERM INT HUP\nif read -r _; then exit 0; fi\nkill -TERM 0\nsleep 5\nkill -KILL 0\n";
+
+#[cfg(unix)]
+impl Liveness {
+    /// Starts a watcher in process group `group`. A watcher that cannot start
+    /// (the agent already exited, `/bin/sh` is missing) leaves the agent
+    /// running unwatched, as before: the startup sweep still covers it.
+    fn watch(group: u32) -> Self {
+        let unwatched = Self {
+            write: None,
+            watcher: None,
+        };
+        let Ok(group) = i32::try_from(group) else {
+            return unwatched;
+        };
+        if group <= 1 {
+            return unwatched;
+        }
+        let (read, write) = match cloexec_pipe() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                tracing::warn!(%error, "could not create the agent liveness pipe");
+                return unwatched;
+            }
+        };
+        let mut command = std::process::Command::new("/bin/sh");
+        {
+            use std::os::unix::process::CommandExt as _;
+            command
+                .arg("-c")
+                .arg(WATCHER_SCRIPT)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir("/")
+                .stdin(std::process::Stdio::from(read))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(group);
+        }
+        // Tokio reaps a dropped child in the background, so the handle is not
+        // kept: the watcher exits on its own once it reads the line.
+        match tokio::process::Command::from(command).spawn() {
+            Ok(child) => Self {
+                watcher: child.id(),
+                write: Some(write),
+            },
+            Err(error) => {
+                tracing::debug!(%error, "agent liveness watcher not started");
+                unwatched
+            }
+        }
+    }
+
+    /// Tells the watcher the daemon is still here and it may go.
+    fn disarm(&mut self) {
+        if let Some(write) = self.write.take() {
+            use std::io::Write as _;
+            // One byte into an empty pipe never blocks. A watcher that already
+            // went makes this fail with EPIPE, which changes nothing.
+            let _ = std::fs::File::from(write).write_all(b"\n");
+        }
+    }
+
+    /// Closes the write end without the line: what the kernel does when the
+    /// daemon dies.
+    #[cfg(test)]
+    fn sever(&mut self) {
+        self.write.take();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Liveness {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+/// A pipe whose two ends close on exec, so no other process the daemon
+/// starts inherits the write end and keeps a dead daemon's watchers waiting.
+#[cfg(unix)]
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd as _;
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        // SAFETY: a two-element out array, as pipe2 requires.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        // SAFETY: a two-element out array, as pipe requires.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: a descriptor the call above just returned.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+    // SAFETY: two fresh descriptors this function owns from here.
+    Ok(unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+/// Where the daemon writes down each agent it starts, so the next daemon can
+/// end the ones a crash left running (ADR-202, Unix). The daemon installs
+/// one at startup with [`set_ledger`]; without one nothing is written.
+pub trait Ledger: Send + Sync {
+    /// Records `pid`, the leader of its own process group, launched with the
+    /// environment marker `marker`. Returns a key for [`Ledger::remove`], or
+    /// `None` when nothing was recorded.
+    fn record(&self, pid: u32, marker: &str) -> Option<u64>;
+    /// Forgets an agent once it has been ended or reaped.
+    fn remove(&self, key: u64);
+}
+
+static LEDGER: std::sync::OnceLock<std::sync::Arc<dyn Ledger>> = std::sync::OnceLock::new();
+
+/// Installs the process-wide agent ledger. Returns `false` when one was
+/// already installed (the first stays).
+pub fn set_ledger(ledger: std::sync::Arc<dyn Ledger>) -> bool {
+    LEDGER.set(ledger).is_ok()
+}
+
+/// One agent's ledger entry: removed when the agent's [`Child`] goes.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct LedgerEntry {
+    ledger: std::sync::Arc<dyn Ledger>,
+    key: u64,
+}
+
+impl Drop for LedgerEntry {
+    fn drop(&mut self) {
+        self.ledger.remove(self.key);
+    }
+}
+
 tokio::task_local! {
     static FAMILY: String;
 }
@@ -131,13 +303,36 @@ pub async fn in_family<F: std::future::Future>(id: String, start: F) -> F::Outpu
 pub struct Child {
     child: tokio::process::Child,
     tree: Option<std::sync::Arc<rein_resources::Tree>>,
+    /// Dropped after the agent is ended: it lets the watcher go quietly.
+    /// Held only for its `Drop`.
+    #[cfg(unix)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    liveness: Liveness,
+    /// Dropped last: the agent is forgotten only once it has been ended.
+    /// Held only for its `Drop`.
+    #[allow(dead_code)]
+    ledger: Option<LedgerEntry>,
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
         // End the tree before kill_on_drop can orphan the leader's children.
         if let Some(tree) = self.tree.take() {
+            #[cfg(not(unix))]
             tree.end();
+            #[cfg(unix)]
+            if let Some(scan) = tree.end_and_take_scan() {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    // A crash while the scan is pending still needs the ledger.
+                    let entry = self.ledger.take();
+                    runtime.spawn_blocking(move || {
+                        scan();
+                        drop(entry);
+                    });
+                } else {
+                    scan();
+                }
+            }
         }
     }
 }
@@ -169,7 +364,15 @@ impl Child {
         let result = self.child.wait().await;
         if let Some(tree) = self.tree.take() {
             tree.failure();
+            #[cfg(not(unix))]
             tree.end();
+            #[cfg(unix)]
+            if let Some(scan) = tree.end_and_take_scan()
+                && let Err(error) = tokio::task::spawn_blocking(scan).await
+            {
+                // The agent's exit was already collected; report it anyway.
+                tracing::warn!(%error, "the search for an agent's detached jobs did not finish");
+            }
         }
         result
     }
@@ -190,10 +393,22 @@ fn spawn_with_family(
     fallback: Option<&str>,
 ) -> std::io::Result<Child> {
     as_agent(&mut command);
+    // Every process this launch starts inherits the marker, so a job that
+    // leaves its tree can still be found and ended (ADR-202).
+    #[cfg(unix)]
+    let marker = {
+        let marker = format!("{:032x}", rand::random::<u128>());
+        command.env(rein_resources::launch::ENV, &marker);
+        marker
+    };
     let tree = match FAMILY.try_with(|id| rein_resources::Tree::prepare(id)) {
         Ok(tree) => Some(tree?),
         Err(_) => fallback.map(rein_resources::Tree::prepare).transpose()?,
     };
+    #[cfg(unix)]
+    if let Some(tree) = &tree {
+        tree.mark_launch(&marker);
+    }
     if let Some(tree) = &tree {
         for key in ["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"] {
             if std::env::var_os(key).is_none() && !command.get_envs().any(|(k, _)| k == key) {
@@ -220,6 +435,20 @@ fn spawn_with_family(
     let child = command
         .spawn()
         .inspect_err(|error| tracing::warn!(%error, "agent process launch failed"))?;
+    // The agent leads its own group (its pid is the group id), so the
+    // watcher joins that group as soon as the agent exists.
+    #[cfg(unix)]
+    let liveness = Liveness::watch(child.id().unwrap_or(0));
+    #[cfg(unix)]
+    let ledger = LEDGER.get().and_then(|ledger| {
+        let key = ledger.record(child.id()?, &marker)?;
+        Some(LedgerEntry {
+            ledger: std::sync::Arc::clone(ledger),
+            key,
+        })
+    });
+    #[cfg(not(unix))]
+    let ledger = None;
     if let Some(tree) = &tree {
         let pid = child
             .id()
@@ -229,7 +458,13 @@ fn spawn_with_family(
         #[cfg(unix)]
         tree.attach(pid, false)?;
     }
-    Ok(Child { child, tree })
+    Ok(Child {
+        child,
+        tree,
+        #[cfg(unix)]
+        liveness,
+        ledger,
+    })
 }
 
 #[cfg(test)]
@@ -264,6 +499,172 @@ mod tests {
         let mut child = spawn_auxiliary(command).unwrap();
         assert!(child.workload().upgrade().is_some());
         assert_eq!(child.wait().await.unwrap().code(), Some(17));
+    }
+
+    /// Whether `pid` is gone or only a zombie (a killed orphan is reaped by
+    /// init a moment later) within `limit`.
+    #[cfg(unix)]
+    pub(crate) fn gone_within(pid: i32, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            // SAFETY: signal 0 only checks that the process exists.
+            let exists = unsafe { libc::kill(pid, 0) } == 0;
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| stat.contains(") Z "));
+            if !exists || zombie {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Starts `script` as an agent; returns it and the first line it prints
+    /// (a background job's pid).
+    #[cfg(unix)]
+    async fn agent_with_job(script: &str) -> (Child, i32) {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped());
+        let mut child = spawn(command).expect("sh");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(stdout), &mut line)
+            .await
+            .expect("job pid");
+        (child, line.trim().parse().expect("pid"))
+    }
+
+    /// The daemon dies (its end of the pipe closes with nothing written):
+    /// the agent's whole group is gone within 10 s, even a leader and a job
+    /// that both ignore `TERM`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_group_ends_within_ten_seconds_when_the_daemon_dies() {
+        let (mut child, job) = agent_with_job("trap '' TERM; sleep 600 & echo $!; wait").await;
+        assert!(child.liveness.watcher.is_some(), "no watcher started");
+        let severed = std::time::Instant::now();
+        child.liveness.sever();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.child.wait())
+            .await
+            .expect("the agent still runs 10 s after the daemon died")
+            .expect("wait");
+        assert!(!status.success());
+        let left = std::time::Duration::from_secs(10).saturating_sub(severed.elapsed());
+        assert!(
+            gone_within(job, left + std::time::Duration::from_millis(500)),
+            "the agent's job outlived the daemon"
+        );
+    }
+
+    /// The agent ends normally: the watcher goes quietly and signals nothing,
+    /// so a job the agent left in its group is not touched by it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disarmed_watcher_exits_and_leaves_the_group_alone() {
+        let (mut child, job) = agent_with_job("sleep 600 & echo $!; wait").await;
+        let watcher = i32::try_from(child.liveness.watcher.expect("watcher")).expect("pid");
+        child.liveness.disarm();
+        assert!(
+            gone_within(watcher, std::time::Duration::from_secs(5)),
+            "the watcher kept running after it was told the daemon lives"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(job, 0) } == 0;
+        let group = i32::try_from(child.id().expect("pid")).expect("pid");
+        // SAFETY: the test's own agent group.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        assert!(alive, "a disarmed watcher signalled the group");
+    }
+
+    /// Every agent launch carries its own random marker, which its tools
+    /// inherit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_launch_carries_its_own_marker() {
+        async fn marker() -> String {
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", r#"sh -c 'printf %s "$REIN_AGENT_LAUNCH"'"#])
+                .stdout(std::process::Stdio::piped());
+            let child = spawn(command).expect("sh");
+            let mut child = child;
+            let mut text = String::new();
+            tokio::io::AsyncReadExt::read_to_string(
+                &mut child.stdout.take().expect("stdout"),
+                &mut text,
+            )
+            .await
+            .expect("read");
+            assert!(child.wait().await.expect("wait").success());
+            text
+        }
+        let (first, second) = (marker().await, marker().await);
+        assert_eq!(first.len(), 32, "{first:?}");
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    /// The daemon's ledger hears of each agent with its marker, and forgets
+    /// it once the agent's handle goes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ledger_records_an_agent_until_its_handle_goes() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<(u64, u32, String, bool)>>);
+        impl Ledger for Recorder {
+            fn record(&self, pid: u32, marker: &str) -> Option<u64> {
+                let mut rows = self.0.lock().unwrap();
+                let key = rows.len() as u64;
+                rows.push((key, pid, marker.to_owned(), true));
+                Some(key)
+            }
+            fn remove(&self, key: u64) {
+                self.0.lock().unwrap()[key as usize].3 = false;
+            }
+        }
+        let recorder = std::sync::Arc::new(Recorder::default());
+        assert!(set_ledger(recorder.clone()), "a ledger was already set");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"printf %s "$REIN_AGENT_LAUNCH"; sleep 30"#])
+            .stdout(std::process::Stdio::piped());
+        let mut child = spawn(command).expect("sh");
+        let pid = child.id().expect("pid");
+        let mut marker = vec![0u8; 32];
+        tokio::io::AsyncReadExt::read_exact(&mut child.stdout.take().expect("stdout"), &mut marker)
+            .await
+            .expect("marker");
+        let row = |pid| {
+            recorder
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|row| row.1 == pid)
+                .cloned()
+                .expect("recorded")
+        };
+        let recorded = row(pid);
+        assert_eq!(recorded.2.as_bytes(), marker.as_slice());
+        assert!(recorded.3, "removed while the agent runs");
+        drop(child);
+        assert!(!row(pid).3, "still recorded after the agent went");
+    }
+
+    /// The watcher starts beside the agent, never as a wrapper around it, so
+    /// a missing binary stays a spawn error rather than a shell's exit 127.
+    #[tokio::test]
+    async fn a_missing_agent_binary_is_still_a_spawn_error() {
+        let command = std::process::Command::new("/nonexistent/rein-test-agent");
+        match spawn(command) {
+            Ok(_) => panic!("a missing binary started"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     }
 
     #[test]

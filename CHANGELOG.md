@@ -255,6 +255,13 @@ All notable changes to rein are recorded here. The format follows
   the desktop does.
 - **Mouse clicks reach older terminal programs.** Programs such as htop and mc that use the classic
   mouse encoding now get every click and wheel turn.
+- **Agents stop when the daemon dies.** If rein crashes, is killed or is force-quit with the
+  desktop app on macOS or Linux, the agents it started normally stop within seconds. Before
+  continuing their conversations, rein checks for leftover agents and detached jobs. It keeps
+  records for retry when it cannot verify ownership, list processes or confirm a process
+  exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
+  [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
+  ADR-202).
 
 ## 2.7.0 — 2026-12-15
 

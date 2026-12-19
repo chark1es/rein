@@ -37,6 +37,8 @@ pub fn install_tls_crypto_provider() {
 
 pub mod account_limits;
 pub mod acp_agents;
+#[cfg(unix)]
+pub(crate) mod agent_ledger;
 pub mod alerts;
 pub mod auth;
 pub mod blobs;

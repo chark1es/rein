@@ -31,7 +31,6 @@ use crate::remote::{
 use crate::schedules::ScheduleService;
 use crate::server::{self, AppState};
 use crate::subagents::{SubagentManager, SubagentOptions, SubagentProvider};
-use crate::supervisor::ProcessSupervisor;
 use crate::terminal::{FileAudit, TerminalManager};
 use crate::threads::{McpSessionProvider, ThreadManager, ThreadManagerOptions};
 
@@ -168,7 +167,9 @@ pub struct DaemonBuilder {
     extra_harnesses: Vec<Arc<dyn Harness>>,
     journal: Option<Arc<dyn Journal>>,
     options: ThreadManagerOptions,
-    supervisor: Arc<ProcessSupervisor>,
+    /// Only serve records the agents it starts and ends the ones a crashed
+    /// predecessor left running (ADR-202); tests share one process.
+    agent_ledger: bool,
     secure: Option<Arc<SecureService>>,
     mcp: Option<Arc<McpService>>,
     mcp_gate: Option<Arc<dyn rein_mcp::sharing::ConfirmationGate>>,
@@ -219,7 +220,7 @@ impl DaemonBuilder {
             extra_harnesses: Vec::new(),
             journal: None,
             options: ThreadManagerOptions::default(),
-            supervisor: Arc::new(ProcessSupervisor::new()),
+            agent_ledger: false,
             secure: None,
             mcp: None,
             mcp_gate: None,
@@ -377,12 +378,6 @@ impl DaemonBuilder {
         self
     }
 
-    /// Replaces the process supervisor (diagnostics and tests).
-    pub fn with_supervisor(mut self, supervisor: Arc<ProcessSupervisor>) -> Self {
-        self.supervisor = supervisor;
-        self
-    }
-
     /// Overrides subagent policy (nesting depth, default budgets, tick).
     pub fn with_subagent_options(mut self, options: SubagentOptions) -> Self {
         self.subagent_options = options;
@@ -397,6 +392,19 @@ impl DaemonBuilder {
         // second process on the same directory must not adopt or clear what
         // the first one owns.
         let data_lock = DataDirLock::acquire(&self.config.data_dir)?;
+        // Agents a crashed predecessor left running end here, before any
+        // thread is restored or a cut-short turn continues in the same native
+        // session (ADR-117, ADR-202). From here on each agent is recorded.
+        #[cfg(unix)]
+        if self.agent_ledger {
+            let data_dir = self.config.data_dir.clone();
+            tokio::task::spawn_blocking(move || crate::agent_ledger::start(&data_dir))
+                .await
+                .map_err(|error| anyhow::anyhow!("sweep the agent process ledger: {error}"))?;
+        }
+        // Windows: each agent's job object already ends with the daemon.
+        #[cfg(not(unix))]
+        let _ = self.agent_ledger;
         // A restart in place waits for a slow start (a migration) from here
         // while this process lives (ADR-161).
         crate::host_update::in_place::announce_started();
@@ -1278,7 +1286,6 @@ impl DaemonBuilder {
             outside,
             relay_dialer,
             alerts,
-            supervisor: self.supervisor,
             proxy,
             meter,
             network_access_enabled,
@@ -1330,7 +1337,6 @@ pub struct Daemon {
     relay_dialer: Arc<crate::remote::RelayDialer>,
     /// Publishes phone alerts while the setting is on (ADR-051).
     alerts: Arc<crate::alerts::AgentAlertService>,
-    supervisor: Arc<ProcessSupervisor>,
     proxy: Arc<rein_proxy::ProxyService>,
     meter: Arc<rein_meter::MeterHub>,
     harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
@@ -1868,7 +1874,6 @@ impl Daemon {
             mcp: self.mcp,
             outside: self.outside,
             guest: self.guest,
-            supervisor: self.supervisor,
             data_dir: self.config.data_dir,
             remote_tasks,
         })
@@ -1897,7 +1902,6 @@ pub struct BoundDaemon {
     mcp: Arc<McpService>,
     outside: Arc<crate::mcp_server::OutsideAgents>,
     guest: Arc<crate::guest::GuestService>,
-    supervisor: Arc<ProcessSupervisor>,
     data_dir: PathBuf,
     remote_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1991,7 +1995,6 @@ impl BoundDaemon {
             mcp,
             outside: _,
             guest: _guest,
-            supervisor,
             data_dir,
             remote_tasks,
         } = self;
@@ -2078,7 +2081,6 @@ impl BoundDaemon {
         let in_use = manager.workspace_paths().await;
         worktree_creator.shutdown(&in_use).await;
         terminals.shutdown().await;
-        supervisor.shutdown().await;
         let _ = clones_stopped.await;
         let _ = refresh_settled.await;
         // Release the data folder only after every service has stopped.
@@ -2517,6 +2519,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     }
     // The one place a daemon manages the person's own skill folders.
     let mut builder = DaemonBuilder::new(config).with_skills_home(SkillsHome::User);
+    builder.agent_ledger = true;
     builder.proxy_files = dirs::home_dir().map(|home| {
         rein_proxy::HarnessFiles::new(
             &home,
@@ -2747,6 +2750,53 @@ impl crate::host_load::AgentSource for ManagerAgents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn build_sweeps_the_agent_ledger_before_journal_restore() {
+        // Installing the ledger is process-wide. Isolate it from other tests.
+        const DATA: &str = "REIN_AGENT_LEDGER_TEST_DATA";
+        if let Some(data) = std::env::var_os(DATA) {
+            let config = Config::with_data_dir(data);
+            let blocked = config.event_db_path().is_dir();
+            let mut builder = DaemonBuilder::new(config)
+                .without_title_agents()
+                .with_catalog(Arc::new(StaticHarnessCatalog::new()));
+            builder.agent_ledger = true;
+            let result = builder.build().await;
+            if blocked {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("open event journal")
+                );
+            } else {
+                result.expect("build");
+            }
+            return;
+        }
+
+        for block_restore in [true, false] {
+            let data = tempfile::tempdir().unwrap();
+            let path = crate::agent_ledger::tests::leave_dead_owner_ledger(data.path());
+            if block_restore {
+                // If the hook moves below journal open this run will leave the ledger behind.
+                std::fs::create_dir(Config::with_data_dir(data.path()).event_db_path()).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon::tests::build_sweeps_the_agent_ledger_before_journal_restore",
+                ])
+                .env(DATA, data.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!path.exists());
+        }
+    }
 
     #[test]
     fn a_stop_signal_wins_over_an_update_restart() {

@@ -458,6 +458,60 @@ pub(super) fn initial_capacity() -> io::Result<Limits> {
     Ok(probe().limits)
 }
 
+/// Empty cgroups can be removed even while the old watcher is sleeping.
+/// Only a populated subtree needs a signal. Check the *existing* control
+/// group before creating it or moving this daemon into it.
+#[cfg(target_os = "linux")]
+fn clear_previous(
+    workloads: &std::path::Path,
+    control: &std::path::Path,
+    wait: std::time::Duration,
+) -> io::Result<()> {
+    match remove_groups(workloads) {
+        Ok(()) => return Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY)) => {}
+        Err(error) => return Err(error),
+    }
+
+    // A dead daemon's sibling watcher and its sleep inherit rein-control.
+    // Give them time to finish TERM/KILL before falling back to sampling.
+    let deadline = std::time::Instant::now() + wait;
+    while !fs::read_to_string(control.join("cgroup.procs"))?
+        .trim()
+        .is_empty()
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "processes from an earlier run still sit in rein-control",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fs::write(workloads.join("cgroup.kill"), "1")?;
+    // A killed task takes a moment to leave its group.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match remove_groups(workloads) {
+            Ok(()) => return Ok(()),
+            Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Removes a cgroup and its child groups, deepest first. A cgroup's control
+/// files go with its directory; only directories are removed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remove_groups(group: &std::path::Path) -> io::Result<()> {
+    for entry in fs::read_dir(group)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_groups(&entry.path())?;
+        }
+    }
+    fs::remove_dir(group)
+}
+
 fn number(path: PathBuf) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -537,19 +591,18 @@ impl Group {
             return Err(io::Error::other("shared cgroup"));
         }
         let control = parent.join("rein-control");
+        let workloads = parent.join("rein-workloads");
+        if workloads.try_exists()? {
+            clear_previous(&workloads, &control, std::time::Duration::from_secs(7)).inspect_err(
+                |error| {
+                    tracing::error!(target: "rein_daemon::resources", %error,
+                        "cannot reclaim the previous workload cgroup, falling back to sampling");
+                },
+            )?;
+        }
         fs::create_dir_all(&control)?;
         fs::write(control.join("cgroup.procs"), "0")?;
         fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
-        let workloads = parent.join("rein-workloads");
-        // A previous daemon may have exited before dropping the device
-        // group. rmdir can only remove an empty cgroup. Never kill or
-        // migrate unknown occupants to reclaim the path.
-        if workloads.exists() {
-            fs::remove_dir(&workloads).inspect_err(|error| {
-                tracing::error!(target: "rein_daemon::resources", %error,
-                    "cannot reclaim the previous workload cgroup, falling back to sampling");
-            })?;
-        }
         Self::create(workloads, Some(budget.device))
     }
 
@@ -772,6 +825,74 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         (tree, child, line.trim().parse().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reclaim_needs_an_existing_readable_empty_control_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("rein-control");
+        let members = control.join("cgroup.procs");
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir(&workloads).unwrap();
+        let kill = workloads.join("cgroup.kill");
+        fs::write(&kill, "").unwrap();
+        let attempt = || clear_previous(&workloads, &control, std::time::Duration::ZERO);
+        assert!(attempt().is_err());
+        assert!(!control.exists());
+        fs::create_dir_all(&members).unwrap(); // EISDIR even when running as root
+        assert!(attempt().is_err());
+        fs::remove_dir(&members).unwrap();
+        fs::write(&members, "1234\n").unwrap();
+        assert!(attempt().is_err());
+        assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+        fs::write(&members, "").unwrap();
+        // Unlike cgroupfs the fixture's control file survives rmdir.
+        assert!(attempt().is_err());
+        assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_can_reclaim_while_the_previous_watcher_is_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("rein-control");
+        fs::create_dir(&control).unwrap();
+        let members = control.join("cgroup.procs");
+        fs::write(&members, "1234\n").unwrap();
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir_all(workloads.join("1/2")).unwrap();
+        // Empty directories need no signal or wait.
+        clear_previous(&workloads, &control, std::time::Duration::ZERO).unwrap();
+        fs::create_dir(&workloads).unwrap();
+        let kill = workloads.join("cgroup.kill");
+        fs::write(&kill, "").unwrap();
+        let watcher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+            fs::write(members, "").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fs::read_to_string(&kill).unwrap() != "1" {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::remove_file(kill).unwrap();
+        });
+        clear_previous(&workloads, &control, std::time::Duration::from_secs(5)).unwrap();
+        watcher.join().unwrap();
+        assert!(!workloads.exists());
+    }
+
+    /// The family and leaf groups a dead daemon left are removed deepest
+    /// first, so the device group can be made again.
+    #[test]
+    fn a_left_behind_group_tree_is_removed_deepest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir_all(workloads.join("1").join("2")).unwrap();
+        fs::create_dir_all(workloads.join("3")).unwrap();
+        remove_groups(&workloads).unwrap();
+        assert!(!workloads.exists());
     }
 
     #[test]
