@@ -170,6 +170,86 @@ pub fn init_tracing(log_level: &str) {
         .try_init();
 }
 
+/// How much of a panic's text the log keeps, in characters.
+const PANIC_TEXT_CHARS: usize = 120;
+
+/// Writes every panic through `tracing`, with where it happened (ADR-196).
+///
+/// The default hook prints to stderr, outside the log's filter and format.
+/// A task that carries a thread catches its own panic and ends the turn; this
+/// is what puts the panic itself in the log. Only a short summary of the text
+/// is kept: std's string slicing panics quote the string they sliced, and the
+/// log must not carry a payload. With `RUST_BACKTRACE` set, the backtrace the
+/// replaced default hook would have printed is logged too.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let text = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("a panic without a message");
+        let location = info.location().map_or_else(
+            || "an unknown location".to_owned(),
+            |location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            },
+        );
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("unnamed");
+        let panic = panic_summary(text);
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            tracing::error!(%location, thread, %panic, %backtrace, "rein panicked");
+        } else {
+            tracing::error!(%location, thread, %panic, "rein panicked");
+        }
+    }));
+}
+
+/// What the log keeps of a panic's text: its first line, without the quoted
+/// string of a std slicing panic, cut to [`PANIC_TEXT_CHARS`] characters on a
+/// character boundary.
+fn panic_summary(text: &str) -> String {
+    let mut lines = text.lines();
+    let line = lines.next().unwrap_or_default();
+    let mut cut_short = lines.next().is_some();
+    // `byte index 9 is not a char boundary; it is inside 'é' (bytes 8..10) of
+    // `…``, `byte index 9 is out of bounds of `…``, `begin <= end (4 <= 2)
+    // when slicing `…``: everything from the quote on is the sliced string,
+    // and the character named after "it is" is part of it too. Newer
+    // toolchains say `end byte index 1 is not a char boundary; it is inside
+    // 'é' (bytes 0..2 of string)` and no longer quote the string.
+    let line = if line.contains("byte index ") || line.starts_with("begin <= end") {
+        let end = ["; it is ", " of `", " when slicing `", "`"]
+            .iter()
+            .filter_map(|marker| line.find(marker))
+            .min()
+            .unwrap_or(line.len());
+        cut_short |= end < line.len();
+        &line[..end]
+    } else {
+        line
+    };
+    let line = match line.char_indices().nth(PANIC_TEXT_CHARS) {
+        Some((end, _)) => {
+            cut_short = true;
+            &line[..end]
+        }
+        None => line,
+    };
+    if cut_short {
+        format!("{line}…")
+    } else {
+        line.to_owned()
+    }
+}
+
 /// Runs one CLI command.
 pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
     match command {
@@ -1099,5 +1179,58 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         task.abort();
+    }
+
+    #[test]
+    fn a_long_panic_text_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(500);
+        let cut = super::panic_summary(&long);
+        assert_eq!(cut.chars().count(), super::PANIC_TEXT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(super::panic_summary("short"), "short");
+        assert_eq!(super::panic_summary("first\nsecond"), "first…");
+    }
+
+    /// std's string slicing panics quote the string they sliced: none of it
+    /// reaches the log.
+    #[test]
+    fn a_slicing_panic_keeps_none_of_the_sliced_string() {
+        let secret = ["hunter", "2-payload"].concat();
+        let text = format!("é{secret}");
+        // std's own wording for each, as older toolchains wrote it.
+        let quoted = format!("`{text}; it is quoted`");
+        for prefix in [
+            "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of ",
+            "byte index 99 is out of bounds of ",
+            "begin <= end (4 <= 2) when slicing ",
+        ] {
+            let summary = super::panic_summary(&format!("{prefix}{quoted}"));
+            assert!(!summary.contains("hunter"), "{summary}");
+            assert!(!summary.contains('é'), "{summary}");
+            assert!(summary.ends_with('…'), "{summary}");
+        }
+        // And whatever this toolchain says: not a char boundary, out of
+        // bounds, and begin after end.
+        for (begin, end) in [(0, 1), (0, 99), (4, 2)] {
+            let caught = std::panic::catch_unwind(|| {
+                std::hint::black_box(&text[begin..end]);
+            });
+            let payload = caught.expect_err("the slice panics");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .expect("a message");
+            // Older toolchains quote the whole string; newer ones only name
+            // the character the index fell inside. Neither reaches the log.
+            let summary = super::panic_summary(&message);
+            assert!(!summary.contains("hunter"), "{message} -> {summary}");
+            assert!(!summary.contains('é'), "{message} -> {summary}");
+            assert!(!summary.is_empty(), "{message}");
+        }
     }
 }

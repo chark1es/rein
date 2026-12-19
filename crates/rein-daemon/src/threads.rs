@@ -643,6 +643,7 @@ mod context;
 mod extras;
 mod goals;
 mod groups;
+mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
@@ -1103,6 +1104,9 @@ struct Inner {
     options: ThreadManagerOptions,
     events: broadcast::Sender<WireEvent>,
     emit_lock: Arc<Mutex<()>>,
+    /// The highest sequence number published, to check the publish order.
+    #[cfg(debug_assertions)]
+    last_broadcast_seq: AtomicU64,
     /// Serialises rewinds: one durable edit at a time, and a restore never
     /// races another restore in the same checkout.
     rewind_lock: Arc<Mutex<()>>,
@@ -1896,6 +1900,15 @@ struct ThreadRecord {
     native_scrubs: native_scrub::NativeScrubs,
     /// Their final `stopped` records, written with the record's next append.
     native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
+    /// Approvals and questions whose session left the slot or whose turn
+    /// settled (ADR-196): nothing can answer them any more. Each is resolved
+    /// on every client by the record's next append, and stays here until an
+    /// append that carries it succeeds.
+    dropped_approvals: Vec<(String, ApprovalKind)>,
+    /// Tool calls a settlement closed, by the session generation that ran
+    /// them (ADR-196): a late update from that session is not allowed to
+    /// reopen them. Memory only, and bounded.
+    closed_tools: HashSet<(u64, String)>,
     /// The grant another computer vouched for the work that started this
     /// thread here (ADR-157), held for the thread's whole life in this
     /// daemon: every turn on it (the person's, a queued one, one the
@@ -2156,8 +2169,9 @@ struct ActiveTurn {
     seen_tools: HashSet<String>,
     usage: Usage,
     meter: TurnMeter,
-    /// Tool call id -> whether the call is currently counted as running.
-    tools: HashMap<String, bool>,
+    /// The last scrubbed wire report for each running call, by tool call id.
+    /// Settlement closes these when the turn ends before they do (ADR-196).
+    tools: HashMap<String, rein_protocol::ToolCall>,
     /// Whether the provider did anything observable for this prompt.
     ///
     /// `tools` only holds the calls that are *still running*, so a completed
@@ -3661,6 +3675,24 @@ struct PendingApproval {
     subagent_id: Option<SubagentId>,
 }
 
+impl PendingApproval {
+    /// Mirrored and remote requests follow their own session's lifecycle.
+    fn session_expired(&self, current: Option<u64>) -> bool {
+        self.forward.is_none() && self.remote.is_none() && current != Some(self.generation)
+    }
+
+    /// Only a main agent's own hand expires with the turn that raised it.
+    fn owning_turn(&self) -> Option<&TurnId> {
+        if self.forward.is_some() || self.remote.is_some() || self.native_subagent.is_some() {
+            return None;
+        }
+        match &self.owner {
+            WaitOwner::Turn(turn) => turn.as_ref(),
+            WaitOwner::Subagent(_) | WaitOwner::RemoteSubagent(_) => None,
+        }
+    }
+}
+
 /// What a hand shows another computer (ADR-157): its prompt, answers,
 /// questions and the harness subagent that asked. Made once, scrubbed, when
 /// the hand is raised (see [`Inner::shown_hand`]), so a later export never
@@ -4687,17 +4719,95 @@ impl ThreadRecord {
         let dropped: Vec<(String, ApprovalKind)> = self
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| {
-                pending.forward.is_none()
-                    && pending.remote.is_none()
-                    && !current.is_some_and(|generation| pending.generation == generation)
-            })
+            .filter(|(_, pending)| pending.session_expired(current))
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         for (approval_id, _) in &dropped {
             self.pending_approvals.remove(approval_id);
         }
         dropped
+    }
+
+    /// Drops every approval no session can answer any more and resolves
+    /// each with the record's next append (ADR-196). Called when a session
+    /// leaves the slot: it died, was detached or was retired.
+    fn drop_unanswerable_approvals(&mut self) {
+        let dropped = self.drop_stale_approvals();
+        self.dropped_approvals.extend(dropped);
+    }
+
+    /// Drops the approvals the main agent raised during `turn_id`: the turn
+    /// is over, so the card must come down (ADR-196).
+    ///
+    /// A hand one of the harness's own subagents raised (ADR-155) stays: that
+    /// subagent can still be running on the live session after the main turn
+    /// ends, and it is waiting for the answer. Its card goes when the session
+    /// leaves the slot. A hand mirrored from, or answered on, another computer
+    /// keeps its own lifecycle too.
+    ///
+    /// Returns the harness's own ids of the dropped requests the live session
+    /// raised, so the caller can refuse them there: an agent still blocked on
+    /// one would otherwise wait for an answer nothing can send any more.
+    fn drop_turn_approvals(&mut self, turn_id: &TurnId) -> Vec<String> {
+        let live = self.session.generation();
+        let mut refuse = Vec::new();
+        let dropped: Vec<(String, ApprovalKind)> = self
+            .pending_approvals
+            .iter()
+            .filter(|(_, pending)| pending.owning_turn() == Some(turn_id))
+            .map(|(approval_id, pending)| {
+                if live == Some(pending.generation) {
+                    refuse.push(pending.provider_id.clone());
+                }
+                (approval_id.clone(), pending.kind)
+            })
+            .collect();
+        for (approval_id, _) in &dropped {
+            self.pending_approvals.remove(approval_id);
+        }
+        self.dropped_approvals.extend(dropped);
+        refuse
+    }
+
+    /// Closes the calls the active turn still shows running, as stopped
+    /// (ADR-196), and returns their final rows for the settlement's append.
+    /// The live session's late updates for them are ignored from now on.
+    fn close_open_tools(&mut self, now: DateTime<Utc>) -> Vec<Event> {
+        let thread_id = self.meta.thread_id.clone();
+        let generation = self.session.generation();
+        let Some(active) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        let mut open: Vec<rein_protocol::ToolCall> =
+            active.tools.drain().map(|(_, call)| call).collect();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        open.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.tool_call_id.cmp(&b.tool_call_id))
+        });
+        let turn_id = active.turn_id.clone();
+        for _ in &open {
+            active.meter.tool_finished(now);
+        }
+        if let Some(generation) = generation {
+            if self.closed_tools.len() + open.len() > CLOSED_TOOLS_KEPT {
+                self.closed_tools.clear();
+            }
+            for call in &open {
+                self.closed_tools
+                    .insert((generation, call.tool_call_id.clone()));
+            }
+        }
+        open.into_iter()
+            .map(|call| Event::ToolCall {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                tool_call: stopped_tool_call(call, now),
+            })
+            .collect()
     }
 
     /// Everything a harness switch is about to replace.
@@ -5586,10 +5696,12 @@ impl ThreadRecord {
             // `handoff_pending` now belongs to the next startup.
             self.handoff_satisfied_by = None;
         }
-        match std::mem::replace(&mut self.session, SessionSlot::None) {
+        let session = match std::mem::replace(&mut self.session, SessionSlot::None) {
             SessionSlot::Live { session, .. } => Some(session),
             SessionSlot::None | SessionSlot::Starting(_) => None,
-        }
+        };
+        self.drop_unanswerable_approvals();
+        session
     }
 
     /// Detaches the live session for `generation` because its transport is
@@ -5638,6 +5750,7 @@ impl ThreadRecord {
                 applied_reset: applied_limit_reset,
             },
         );
+        self.drop_unanswerable_approvals();
         self.pump = None;
         self.advertised_efforts = None;
         self.controls_version = 0;
@@ -6446,6 +6559,58 @@ struct JournaledWaits {
     approvals: Vec<String>,
 }
 
+/// How many closed tool calls a record remembers before it forgets them all.
+const CLOSED_TOOLS_KEPT: usize = 512;
+
+/// What a tool call a settlement stopped says about it (ADR-196).
+const TOOL_STOPPED_NOTE: &str = "Stopped when the turn ended.";
+
+/// `call` as it ends when its turn ended first: failed, finished now, with
+/// whatever it printed so far and a note saying why.
+fn stopped_tool_call(
+    mut call: rein_protocol::ToolCall,
+    now: DateTime<Utc>,
+) -> rein_protocol::ToolCall {
+    call.status = ToolCallStatus::Failed;
+    call.completed_at = Some(now);
+    call.output = Some(match call.output.take() {
+        Some(output) if !output.trim().is_empty() => {
+            format!("{}\n\n{TOOL_STOPPED_NOTE}", output.trim_end())
+        }
+        _ => TOOL_STOPPED_NOTE.to_owned(),
+    });
+    call
+}
+
+/// The rows that take down approvals nobody can answer any more: a
+/// question is answered automatically, anything else resolved, and every
+/// client is told the cue is gone.
+fn approval_resolutions(
+    thread_id: &ThreadId,
+    dropped: &[(String, ApprovalKind)],
+    now: DateTime<Utc>,
+) -> (Vec<ThreadEvent>, Vec<Event>) {
+    let mut domain = Vec::with_capacity(dropped.len());
+    let mut wire = Vec::with_capacity(dropped.len());
+    for (approval_id, kind) in dropped {
+        domain.push(if *kind == ApprovalKind::Question {
+            ThreadEvent::QuestionAnswered {
+                at: now,
+                automatic: true,
+            }
+        } else {
+            ThreadEvent::ApprovalResolved { at: now }
+        });
+        wire.push(Event::ApprovalResolved {
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.clone(),
+            option_id: None,
+            by_device: None,
+        });
+    }
+    (domain, wire)
+}
+
 /// Whose wait an open hand on a thread is (ADR-151).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitOwner {
@@ -6632,6 +6797,8 @@ impl ThreadManager {
             gather_window: std::sync::Mutex::new(None),
             append_failure: std::sync::Mutex::new(None),
             emit_lock: Arc::new(Mutex::new(())),
+            #[cfg(debug_assertions)]
+            last_broadcast_seq: AtomicU64::new(0),
             threads: Mutex::new(HashMap::new()),
             session_processes: std::sync::Mutex::new(HashMap::new()),
             family_parents: std::sync::Mutex::new(HashMap::new()),
@@ -8811,6 +8978,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            dropped_approvals: Vec::new(),
+            closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
@@ -9163,6 +9332,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            dropped_approvals: Vec::new(),
+            closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
@@ -9225,16 +9396,18 @@ impl ThreadManager {
             path: claim_path,
             imported_at: now,
         };
-        let seqs = {
-            // Serialise with every other append so the sequence numbers this
-            // import publishes are the gap-free next ones.
-            let _guard = self.inner.emit_lock.lock().await;
-            self.inner
-                .journal
-                .commit_thread_import(&claim, &meta, &import_domain, &wire)
-                .await
-                .map_err(|error| ManagerError::Internal(error.to_string()))?
-        };
+        // Serialise with every other append so the sequence numbers this
+        // import publishes are the gap-free next ones, and hold the lane until
+        // they are published: a later append broadcast first would make every
+        // client drop these rows. Nothing waits on this lane while holding the
+        // thread map, so taking the map under it cannot deadlock.
+        let _guard = self.inner.emit_lock.lock().await;
+        let seqs = self
+            .inner
+            .journal
+            .commit_thread_import(&claim, &meta, &import_domain, &wire)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let Some(seqs) = seqs else {
             return Ok(false);
         };
@@ -9739,6 +9912,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            dropped_approvals: Vec::new(),
+            closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
@@ -12870,7 +13045,9 @@ impl ThreadManager {
                 // also have claimed a turn on it since the inspection, and that
                 // turn now owns the session: the restart waits for its next
                 // session start instead.
-                record.detach_restart_session(generation)
+                let detached = record.detach_restart_session(generation);
+                self.inner.flush_dropped_approvals(&mut record).await;
+                detached
             };
             let Some(session) = detached else {
                 continue;
@@ -13648,24 +13825,34 @@ impl ThreadManager {
         };
 
         match response {
-            None => {
+            None | Some(Err(_)) => {
+                // While we held the cue outside the map, its session or
+                // turn could have ended. Recheck under the same lock as
+                // both cleanup paths before offering another attempt.
                 let mut record = handle.lock().await;
-                record
-                    .pending_approvals
-                    .insert(approval_id.to_owned(), pending);
+                let expired = pending.session_expired(record.session.generation())
+                    || pending
+                        .owning_turn()
+                        .is_some_and(|turn_id| record.dispatch_for(turn_id).is_none());
+                if expired {
+                    record
+                        .dropped_approvals
+                        .push((approval_id.to_owned(), pending.kind));
+                    self.inner.flush_dropped_approvals(&mut record).await;
+                } else {
+                    record
+                        .pending_approvals
+                        .insert(approval_id.to_owned(), pending);
+                }
+                if let Some(Err(error)) = response {
+                    return Err(ManagerError::Internal(error.to_string()));
+                }
                 Err(ManagerError::Refused {
                     message: format!(
                         "the harness session on {target_thread} that asked {approval_id} is gone"
                     ),
                     hint: Some("Ask the agent again when it is running.".into()),
                 })
-            }
-            Some(Err(error)) => {
-                let mut record = handle.lock().await;
-                record
-                    .pending_approvals
-                    .insert(approval_id.to_owned(), pending);
-                Err(ManagerError::Internal(error.to_string()))
             }
             Some(Ok(())) => {
                 let mut target_record = target.lock().await;
@@ -14501,24 +14688,7 @@ impl ThreadManager {
             // phone sheet is left up waiting for an answer that cannot come.
             let dropped_approvals = record.drop_stale_approvals();
             if !dropped_approvals.is_empty() {
-                let mut domain = Vec::new();
-                let mut wire = Vec::new();
-                for (approval_id, kind) in dropped_approvals {
-                    domain.push(if kind == ApprovalKind::Question {
-                        ThreadEvent::QuestionAnswered {
-                            at: now,
-                            automatic: true,
-                        }
-                    } else {
-                        ThreadEvent::ApprovalResolved { at: now }
-                    });
-                    wire.push(Event::ApprovalResolved {
-                        thread_id: thread_id.clone(),
-                        approval_id,
-                        option_id: None,
-                        by_device: None,
-                    });
-                }
+                let (domain, wire) = approval_resolutions(thread_id, &dropped_approvals, now);
                 if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
                     tracing::warn!(
                         %error,
@@ -16237,10 +16407,10 @@ impl ThreadManager {
                 // background task the turn left running too): their stopped
                 // records are written now, or the journal would leave them
                 // working for the next start and every reader.
-                if !record.native_orphans.is_empty()
+                if (!record.native_orphans.is_empty() || !record.dropped_approvals.is_empty())
                     && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
                 {
-                    tracing::warn!(%thread_id, %error, "could not record subagents a stop ended");
+                    tracing::warn!(%thread_id, %error, "could not record session cleanup during shutdown");
                 }
                 (thread_id, sessions)
             };
@@ -17399,6 +17569,19 @@ impl Inner {
                 .collect();
             wire.splice(0..0, orphans);
         }
+        // Approvals no session can answer any more are resolved first, so
+        // the hand comes down with this append (ADR-196). They are cleared
+        // only once it is durable: a refused write leaves them for the next.
+        let flushed_approvals = record.dropped_approvals.len();
+        if flushed_approvals > 0 {
+            let (resolved_domain, resolved_wire) = approval_resolutions(
+                &record.meta.thread_id,
+                &record.dropped_approvals,
+                self.now(),
+            );
+            domain.splice(0..0, resolved_domain);
+            wire.splice(0..0, resolved_wire);
+        }
         if let Some(redactor) = self.redactor.get() {
             let scope = self.family_root(
                 &record.meta.thread_id,
@@ -17407,6 +17590,23 @@ impl Inner {
             redactor.redact_transcript(&scope, &mut wire);
             if redactor.masks(&scope) {
                 self.note_secret_family(&scope).await;
+            }
+        }
+        // Keep exactly the running report the client sees. Its mask may
+        // expire before settlement republishes it as stopped, at which
+        // point the same redaction above also applies any new masks.
+        if let Some(active) = record.active.as_mut() {
+            for event in &wire {
+                if let Event::ToolCall {
+                    turn_id, tool_call, ..
+                } = event
+                    && turn_id == &active.turn_id
+                    && tool_call.status == ToolCallStatus::Running
+                {
+                    active
+                        .tools
+                        .insert(tool_call.tool_call_id.clone(), tool_call.clone());
+                }
             }
         }
         // A send's receipt belongs to this append only, written or not.
@@ -17524,6 +17724,7 @@ impl Inner {
         let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
         commit().await?;
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
+        record.dropped_approvals.drain(..flushed_approvals);
         record.last_signature = Some(SummarySignature::of(&summary));
         // Anything an event changed (a snooze, say) is looked at again by the
         // next tick before the thread can be quiet.
@@ -17545,6 +17746,17 @@ impl Inner {
     ) -> Result<(ThreadSummary, u64), ManagerError> {
         self.commit_emit(record, domain, wire, None, None, || async { Ok(()) })
             .await
+    }
+
+    /// A detach without a settlement or another append must still take
+    /// down the cards on every client. A failed append keeps the ids for
+    /// the next tick or event to retry.
+    async fn flush_dropped_approvals(&self, record: &mut ThreadRecord) {
+        if !record.dropped_approvals.is_empty()
+            && let Err(error) = self.emit(record, Vec::new(), Vec::new()).await
+        {
+            tracing::warn!(%error, "could not record dropped approvals");
+        }
     }
 
     /// [`Self::emit`] for a message a provider has not accepted yet.
@@ -17869,7 +18081,38 @@ impl Inner {
         }
     }
 
+    /// Journals and publishes that a planned native rewind fell back to a
+    /// handoff, wherever the person is.
+    ///
+    /// It holds the one publish lane like every other append: a row appended
+    /// outside it could reach a client before an earlier row still waiting to
+    /// be published, and the client would then drop that earlier row for good.
+    async fn publish_rewind_fallback(&self, thread_id: &ThreadId) {
+        let wire = vec![Event::RewindFellBack {
+            thread_id: thread_id.clone(),
+            at: self.now(),
+        }];
+        let _guard = self.emit_lock.lock().await;
+        match self.journal.append_wire(thread_id, &wire).await {
+            Ok(seqs) => self.broadcast(thread_id, &wire, &seqs),
+            Err(error) => {
+                tracing::warn!(%error, "could not record a rewind fallback");
+            }
+        }
+    }
+
     fn broadcast(&self, thread_id: &ThreadId, wire: &[Event], seqs: &[u64]) {
+        // Clients drop any row at or below the last one they saw, so a row
+        // published after a later one is lost to them: every publish holds
+        // `emit_lock` from its append to here.
+        #[cfg(debug_assertions)]
+        for seq in seqs {
+            let last = self.last_broadcast_seq.fetch_max(*seq, Ordering::SeqCst);
+            debug_assert!(
+                *seq > last,
+                "rows were published out of order: {seq} after {last}"
+            );
+        }
         for (event, seq) in wire.iter().zip(seqs.iter()) {
             let _ = self.events.send(WireEvent {
                 seq: *seq,
@@ -18077,6 +18320,41 @@ impl Inner {
                     open.approvals.retain(|open| open != &approval_id);
                 }
                 _ => {}
+            }
+        }
+        open
+    }
+
+    /// The tool calls of `turn_id` whose last journaled row still says
+    /// running, in the order they started (ADR-196).
+    async fn open_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Vec<rein_protocol::ToolCall> {
+        let events = match self.journal.read_wire_since(thread_id, 0).await {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(%error, "could not read a thread's tool calls for a restart");
+                return Vec::new();
+            }
+        };
+        let mut open: Vec<rein_protocol::ToolCall> = Vec::new();
+        for wire in events {
+            let Event::ToolCall {
+                turn_id: owner,
+                tool_call,
+                ..
+            } = wire.event
+            else {
+                continue;
+            };
+            if &owner != turn_id {
+                continue;
+            }
+            open.retain(|call| call.tool_call_id != tool_call.tool_call_id);
+            if tool_call.status == ToolCallStatus::Running {
+                open.push(tool_call);
             }
         }
         open
@@ -18370,6 +18648,8 @@ impl Inner {
                 native_live: HashMap::new(),
                 native_scrubs: Default::default(),
                 native_orphans: Vec::new(),
+                dropped_approvals: Vec::new(),
+                closed_tools: HashSet::new(),
                 peer_bound: None,
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
@@ -18603,6 +18883,14 @@ impl Inner {
                     retryable: true,
                 }];
                 if let Some(turn_id) = interrupted {
+                    // The calls it left running ended with the old daemon's
+                    // agents: they are stopped with the turn (ADR-196).
+                    let open = self.open_tool_calls(&record.meta.thread_id, &turn_id).await;
+                    wire.extend(open.into_iter().map(|call| Event::ToolCall {
+                        thread_id: record.meta.thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        tool_call: stopped_tool_call(call, now),
+                    }));
                     domain.push(ThreadEvent::TurnCompleted {
                         status: TurnStatus::Interrupted,
                         at: now,
@@ -18751,6 +19039,16 @@ impl Inner {
             domain: mut extra_domain,
             error,
         } = end;
+        // Nothing the turn left open outlives it (ADR-196): its own approvals
+        // are resolved and its running tool calls stopped, in this same
+        // append, before its completion.
+        let refused = record.drop_turn_approvals(turn_id);
+        if !refused.is_empty()
+            && let Some(session) = record.live_session().cloned()
+        {
+            refuse_dropped_approvals(record.meta.thread_id.clone(), session, refused);
+        }
+        wire.extend(record.close_open_tools(now));
         let mut domain = Vec::new();
         // A transport death noted while the turn ran is part of the turn's one
         // row: merged into the settlement's own transport failure, published on
@@ -19198,9 +19496,11 @@ impl Inner {
                 // past the UI's own deadline would report a failure for work
                 // that is recorded and will run anyway.
                 let thread_id = thread_id.clone();
-                tokio::spawn(async move {
+                let scope = guarded::GuardScope::Session(Arc::clone(&session));
+                let task = handle.clone();
+                self.spawn_guarded(handle, scope, "prompt delivery", async move {
                     this.wait_for_fork_copy(&thread_id).await;
-                    this.deliver(handle, dispatch, session).await;
+                    this.deliver(task, dispatch, session).await;
                 });
             }
             // No session yet, or one is still starting: that startup waits for
@@ -19217,9 +19517,15 @@ impl Inner {
     /// agents for one thread.
     fn spawn_session(self: &Arc<Self>, handle: ThreadHandle) {
         let inner = Arc::clone(self);
-        tokio::spawn(async move {
-            inner.start_session(handle).await;
-        });
+        let task = handle.clone();
+        self.spawn_guarded(
+            handle,
+            guarded::GuardScope::startup(),
+            "session startup",
+            async move {
+                inner.start_session(task).await;
+            },
+        );
     }
 
     /// Claims the thread's one startup slot before anything slow is awaited.
@@ -19468,6 +19774,8 @@ impl Inner {
         let Some(generation) = self.claim_startup(&handle).await else {
             return;
         };
+        // A panic from here on ends this claim's session and turn (ADR-196).
+        guarded::note_startup_claim(generation);
         // An idle session the daemon just ended may still be exiting. Its
         // replacement resumes the same provider conversation, so it waits
         // (bounded) until the old process is gone (ADR-123).
@@ -20141,19 +20449,24 @@ impl Inner {
             // The agent's 1Password values stay held, and scrubbed from its
             // transcript, for as long as its session's events flow.
             let held_values = held_values.take();
-            record.pump = Some(tokio::spawn(async move {
-                let _held_values = held_values;
-                inner
-                    .run_pump(
-                        pump_handle,
-                        generation,
-                        pump_session,
-                        health,
-                        stream,
-                        fork_confirmation,
-                    )
-                    .await;
-            }));
+            record.pump = Some(self.spawn_guarded(
+                handle.clone(),
+                guarded::GuardScope::Generation(generation),
+                "pump",
+                async move {
+                    let _held_values = held_values;
+                    inner
+                        .run_pump(
+                            pump_handle,
+                            generation,
+                            pump_session,
+                            health,
+                            stream,
+                            fork_confirmation,
+                        )
+                        .await;
+                },
+            ));
         }
 
         // Claim the turn this startup carried: a Stop that won during startup
@@ -20473,16 +20786,7 @@ impl Inner {
             if let Err(error) = self.journal.upsert_thread(&meta).await {
                 tracing::warn!(%error, "could not record a rewound conversation's fallback");
             }
-            let wire = vec![Event::RewindFellBack {
-                thread_id: meta.thread_id.clone(),
-                at: self.now(),
-            }];
-            match self.journal.append_wire(&meta.thread_id, &wire).await {
-                Ok(seqs) => self.broadcast(&meta.thread_id, &wire, &seqs),
-                Err(error) => {
-                    tracing::warn!(%error, "could not record a rewind fallback");
-                }
-            }
+            self.publish_rewind_fallback(&meta.thread_id).await;
         }
         if let Some(generation) = generation {
             self.release_fork_copy(&thread_id, generation).await;
@@ -21182,11 +21486,12 @@ impl Inner {
     /// fail write -> advance queue -> deliver".
     fn spawn_advance(self: &Arc<Self>, handle: ThreadHandle) {
         let this = Arc::clone(self);
+        let task = handle.clone();
         let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
             Box::pin(async move {
-                this.advance_queue(handle).await;
+                this.advance_queue(task).await;
             });
-        tokio::spawn(future);
+        self.spawn_guarded(handle, guarded::GuardScope::Thread, "queue advance", future);
     }
 
     /// Writes a turn's prompt on the session that is attached now.
@@ -22258,10 +22563,11 @@ impl Inner {
         // the dispatch and the session after the wait, so a turn that changed
         // meanwhile is not written.
         let this = Arc::clone(self);
-        let handle = handle.clone();
-        tokio::spawn(async move {
+        let task = handle.clone();
+        let scope = guarded::GuardScope::Session(Arc::clone(&session));
+        self.spawn_guarded(handle.clone(), scope, "prompt delivery", async move {
             this.wait_for_fork_copy(&thread_id).await;
-            this.deliver(handle, dispatch, session).await;
+            this.deliver(task, dispatch, session).await;
         });
     }
 
@@ -22608,6 +22914,27 @@ impl Inner {
                 );
                 drop(record);
                 break;
+            }
+            // A test makes this pump panic here, to prove the turn it carried
+            // still ends (ADR-196).
+            #[cfg(test)]
+            if matches!(&event, HarnessEvent::TextDelta { text } if text == guarded::TEST_PANIC_MARKER)
+            {
+                panic!("a test asked the pump to panic");
+            }
+            // A call its turn's settlement already closed stays closed: a late
+            // update from the same session must not put a running card back on
+            // a turn that ended, or start one on the next turn (ADR-196).
+            if let HarnessEvent::ToolCall { tool_call } = &event
+                && record
+                    .closed_tools
+                    .contains(&(generation, tool_call.tool_call_id.clone()))
+            {
+                tracing::debug!(
+                    thread_id = %record.meta.thread_id,
+                    "dropped a late update for a tool call its turn already closed"
+                );
+                continue;
             }
             // A result of a turn the provider started by itself settles only
             // that turn (ADR-078). When it ran inside a turn of rein's, whose
@@ -23216,9 +23543,8 @@ impl Inner {
                         }
                         match tool_call.status {
                             ToolCallStatus::Running => {
-                                if active.tools.insert(tool_call.tool_call_id.clone(), true)
-                                    != Some(true)
-                                {
+                                // commit_emit stores the report after redaction.
+                                if !active.tools.contains_key(&tool_call.tool_call_id) {
                                     active.meter.tool_started(now);
                                 }
                             }
@@ -24230,6 +24556,9 @@ impl Inner {
                 tracing::error!(%error, "failed to record a transport failure");
             }
         }
+        if !has_turn {
+            self.flush_dropped_approvals(record).await;
+        }
         (settled, record.active.is_some())
     }
 
@@ -24328,16 +24657,7 @@ impl Inner {
             // The dialog planned a native rewind; the provider refused the
             // boundary. Say so wherever the person is, and keep the news in the
             // journal so a client that reloads still folds it.
-            let wire = vec![Event::RewindFellBack {
-                thread_id: thread_id.clone(),
-                at: self.now(),
-            }];
-            match self.journal.append_wire(&thread_id, &wire).await {
-                Ok(seqs) => self.broadcast(&thread_id, &wire, &seqs),
-                Err(error) => {
-                    tracing::warn!(%error, "could not record a rewind fallback");
-                }
-            }
+            self.publish_rewind_fallback(&thread_id).await;
         }
         // The next claim builds the one handoff for this prompt. Doing it here
         // too would wrap a prompt the claim is already wrapping: the delivery
@@ -26344,6 +26664,8 @@ impl Inner {
             }
             let mut record = handle.lock().await;
             let now = self.now();
+            // A summary-only tick cannot carry approval resolutions.
+            self.flush_dropped_approvals(&mut record).await;
             if std::mem::take(&mut record.goal_restart_check)
                 && self.settle_goal_after_restart(&mut record, now)
                 && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
@@ -26525,6 +26847,42 @@ fn check_order_key(key: &str) -> Result<(), ManagerError> {
 
 fn user_item_id(turn_id: &TurnId) -> String {
     format!("item_user_{}", turn_suffix(turn_id))
+}
+
+/// Refuses, on the live session, the requests a settled turn left open
+/// (ADR-196, like t3code #54073).
+///
+/// The card already came down with the settlement, so release an agent
+/// still waiting on it without affecting future turns. The answer is sent
+/// from a task because the caller holds the record lock, and a Stop takes the
+/// session lock before the record lock. A request the agent no longer waits
+/// for is refused by the adapter, which is fine.
+fn refuse_dropped_approvals(
+    thread_id: ThreadId,
+    session: SharedSession,
+    provider_ids: Vec<String>,
+) {
+    tokio::spawn(async move {
+        let mut session = session.lock().await;
+        let decision = match session.kind() {
+            // ACP cancellation is scoped to the request. Deny can select
+            // reject_always and change the user's future permissions.
+            HarnessKind::Acp | HarnessKind::Antigravity => ApprovalDecision::Cancel,
+            // A cancel here could interrupt the next turn.
+            HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Opencode => {
+                ApprovalDecision::Deny
+            }
+        };
+        for provider_id in provider_ids {
+            if let Err(error) = session.respond_approval(&provider_id, decision, None).await {
+                tracing::debug!(
+                    thread = %thread_id,
+                    %error,
+                    "a settled turn's approval was not refused on its session"
+                );
+            }
+        }
+    });
 }
 
 /// A fresh client-facing id for one approval cue.
@@ -27146,6 +27504,7 @@ mod tests {
     mod peer_grants;
     mod restart_resume;
     mod secrets;
+    mod session_cleanup;
     mod suggestions;
     mod write_path;
 
@@ -42913,9 +43272,11 @@ mod tests {
         .expect("the promoted turn completed");
         assert_eq!(turn, promoted);
         assert_eq!(status, TurnStatus::Completed);
+        // The last "tool" is the settlement closing the call the turn left
+        // running (ADR-196), published before the completion.
         assert_eq!(
             order,
-            vec!["text", "tool", "plan", "text"],
+            vec!["text", "tool", "plan", "text", "tool"],
             "the accepted write did not release the held output in the adapter's order"
         );
         assert_eq!(text, "held words", "the held text was lost or reordered");
@@ -43203,9 +43564,17 @@ mod tests {
         );
         pause.resume.notify_one();
 
+        // The hold keeps more tool rows than the live feed buffers, and the
+        // settlement adds a closing row for each call still running (ADR-196):
+        // this receiver may lag past them. Only the completion matters here,
+        // and it is the newest row, so a lag is skipped over.
         let (turn, status) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let wire = next_event(&mut events).await;
+                let wire = match events.recv().await {
+                    Ok(wire) => wire,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("the feed closed"),
+                };
                 if let Event::TurnCompleted {
                     turn_id, status, ..
                 } = wire.event
@@ -43502,7 +43871,10 @@ mod tests {
             let mut record = handle.lock().await;
             let active = record.active.as_mut().expect("the promoted turn");
             active.text.push_str("half work");
-            active.tools.insert("tool-1".into(), true);
+            active.tools.insert(
+                "tool-1".into(),
+                session_cleanup::running_tool("tool-1", Utc::now()),
+            );
             active.saw_work = true;
         }
         assert!(
@@ -43637,7 +44009,10 @@ mod tests {
             let mut record = handle.lock().await;
             let active = record.active.as_mut().expect("the promoted turn");
             active.text.push_str("half an answer");
-            active.tools.insert("tool-1".into(), true);
+            active.tools.insert(
+                "tool-1".into(),
+                session_cleanup::running_tool("tool-1", Utc::now()),
+            );
             active.saw_work = true;
         }
         // The session detaches under the claimed turn, so its failed write takes

@@ -14,8 +14,8 @@ use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::server::Outbound;
 use rein_daemon::terminal::{
-    EXITED_TERMINAL_GRACE, OpenSpec, QueryReply, SHELLS_TTL, ShellDetector, TerminalManager,
-    TracingAudit, UNVIEWED_TERMINAL_GRACE, Viewer, run_viewer,
+    EXITED_TERMINAL_GRACE, OUTPUT_RING_CAPACITY, OpenSpec, QueryReply, SHELLS_TTL, ShellDetector,
+    TerminalManager, TracingAudit, UNVIEWED_TERMINAL_GRACE, Viewer, run_viewer,
 };
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
@@ -287,6 +287,7 @@ impl Client {
                 cols: Some(cols),
                 rows: Some(rows),
                 reply_positions_v2,
+                snapshot_parts: None,
             })
             .await
             .expect("attach terminal")
@@ -295,6 +296,7 @@ impl Client {
                 terminal,
                 snapshot,
                 start_seq,
+                snapshot_follows: false,
             } => {
                 self.attached = Some(terminal.terminal_id.clone());
                 AttachedView {
@@ -895,7 +897,7 @@ async fn slow_viewer_resyncs_from_a_snapshot() {
         .attach(
             &terminal.terminal_id,
             viewer_id,
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             true,
@@ -910,8 +912,18 @@ async fn slow_viewer_resyncs_from_a_snapshot() {
         start_seq,
     ));
 
-    // Let the PTY outrun the blocked viewer.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Let the PTY outrun the blocked viewer: once more chunks than the ring
+    // holds were emitted, the viewer's next receive reports the lag. Output
+    // is batched into chunks of up to 64 KiB, so wait for the sequence
+    // rather than for a fixed time.
+    let wrapped = start_seq + OUTPUT_RING_CAPACITY as u64 + 8;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while attached.session.last_seq() < wrapped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the PTY outruns the ring");
     manager
         .ack(&terminal.terminal_id, viewer_id, u64::MAX)
         .expect("ack");
@@ -1192,7 +1204,7 @@ fn attach_viewer_declaring(
         .attach(
             &terminal.terminal_id,
             viewer_id,
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             reply_positions_v2,
@@ -2621,7 +2633,7 @@ async fn terminals_nobody_views_are_closed_after_their_grace() {
         .attach(
             &viewed.terminal_id,
             manager.next_viewer_id(),
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             true,

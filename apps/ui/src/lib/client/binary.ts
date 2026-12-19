@@ -34,6 +34,12 @@ export const BinaryKind = {
    * answers with an empty one carrying the `seq` it drew (ADR-153).
    */
   DeviceFrame: 9,
+  /**
+   * One slice of a large terminal snapshot, sent only to a viewer that asked
+   * for `snapshot_parts`. The payload starts with the slice's byte offset and
+   * the snapshot's total size as little-endian u32s (ADR-192).
+   */
+  PtySnapshotPart: 10,
 } as const;
 
 export type BinaryKindValue = (typeof BinaryKind)[keyof typeof BinaryKind];
@@ -128,7 +134,7 @@ export function decodeBinaryFrame(input: ArrayBuffer | Uint8Array): BinaryFrame 
   if (bytes[0] !== BINARY_MAGIC[0] || bytes[1] !== BINARY_MAGIC[1]) return null;
   if (bytes[2] !== 1) return null;
   const kind = bytes[3];
-  if (kind === undefined || kind < 1 || kind > 9) return null;
+  if (kind === undefined || kind < 1 || kind > 10) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const streamId = view.getUint32(4, true);
   const low = view.getUint32(8, true);
@@ -166,6 +172,72 @@ export function classifyFrame(frame: BinaryFrame, streamId: number): IncomingFra
     };
   }
   return { kind: "unknown" };
+}
+
+/** Largest snapshot the daemon sends, and so the most a viewer will join. */
+export const SNAPSHOT_PARTS_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Bytes before the data in a `PtySnapshotPart` payload. */
+const SNAPSHOT_PART_HEADER_LEN = 8;
+
+/**
+ * Joins the `PtySnapshotPart` frames of one snapshot (ADR-192).
+ *
+ * Parts arrive in order on one ordered socket, all at the snapshot's sequence.
+ * A gap or a different total invalidates a transfer. Another viewer can
+ * replace it with a newer snapshot starting at offset zero. Ignore stale
+ * parts and orphaned tails so they cannot interrupt that replacement.
+ * Only a complete snapshot is returned, so the terminal resets once.
+ */
+export class SnapshotAssembler {
+  private seq = -1;
+  private total = 0;
+  private filled = 0;
+  private buffer: Uint8Array | null = null;
+
+  /** Adds one part; returns the whole snapshot once its last byte arrived. */
+  accept(frame: BinaryFrame): Uint8Array | null {
+    const payload = frame.payload;
+    if (payload.length < SNAPSHOT_PART_HEADER_LEN) {
+      this.clear();
+      return null;
+    }
+    const view = new DataView(payload.buffer, payload.byteOffset, SNAPSHOT_PART_HEADER_LEN);
+    const offset = view.getUint32(0, true);
+    if (frame.seq < this.seq || (frame.seq !== this.seq && offset !== 0)) return null;
+    const total = view.getUint32(4, true);
+    const data = payload.subarray(SNAPSHOT_PART_HEADER_LEN);
+    const continues =
+      this.buffer !== null &&
+      frame.seq === this.seq &&
+      total === this.total &&
+      offset === this.filled;
+    if (!continues) {
+      this.clear();
+      if (offset !== 0 || total > SNAPSHOT_PARTS_MAX_BYTES) return null;
+      this.seq = frame.seq;
+      this.total = total;
+      this.buffer = new Uint8Array(total);
+    }
+    const buffer = this.buffer;
+    if (!buffer || this.filled + data.length > this.total) {
+      this.clear();
+      return null;
+    }
+    buffer.set(data, this.filled);
+    this.filled += data.length;
+    if (this.filled < this.total) return null;
+    this.clear();
+    return buffer;
+  }
+
+  /** Forgets a partly joined snapshot. */
+  clear(): void {
+    this.seq = -1;
+    this.total = 0;
+    this.filled = 0;
+    this.buffer = null;
+  }
 }
 
 /**

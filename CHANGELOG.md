@@ -150,6 +150,17 @@ All notable changes to rein are recorded here. The format follows
   while the computer confirms delivery. See [Follow-ups](docs/composer.md#follow-ups-the-queue-and-the-outbox).
 - The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
   terminal or a full disk (ADR-220).
+- **A dead agent no longer leaves cards and spinners behind.** When an agent's process dies, is
+  restarted or is detached, its approval and question cards come down on every device instead of
+  waiting for an answer that cannot arrive, so the thread can be rewound and its next session ended
+  when idle. A turn that ends takes its own open cards with it (the agent is told no, so it is not
+  left waiting; a Claude background subagent's card stays up while it runs), and tool calls the turn
+  still showed as running are shown stopped, after a daemon restart too; a late update never brings
+  the spinner back. Stopped tools keep masked values hidden even after the mask expires.
+  Ending a turn never selects “always reject” for an ACP permission. If rein itself hits an
+  internal error while running a turn, the turn ends as failed with a note to send again, instead
+  of showing Working for good. Live events can no longer reach a client out of order after a
+  rewind falls back to a handoff or a conversation is imported (ADR-196).
 - **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
   within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
   dual-boot PC keeping local time, could stay offline for good. The daemon now learns
@@ -241,6 +252,11 @@ All notable changes to rein are recorded here. The format follows
   rein's tools to connect before the first request. rein prefers a private folder for the MCP
   config and removes day-old copies you own. On Windows, an administrator-owned folder no
   longer blocks startup, and cleanup skips files owned by a group.
+- **Busy terminals keep their connection.** A large terminal history can no longer disconnect
+  a paired phone or computer when it catches up. The previous screen stays visible
+  while history loads, and an interrupted transfer starts again on reconnect.
+  Two views of the same terminal can reconnect together without one freezing.
+  Small bursts of output travel together, and the exit message follows the last line.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
   where the shell is when the connection returns, sized to your window again. If the terminal
