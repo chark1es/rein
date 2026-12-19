@@ -90,6 +90,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A turn that finishes while its window is hidden stays unread.** The open thread (or side chat)
+  was marked read on every device even when its window was minimised, behind another app, in a
+  background browser tab or on a phone that was put away, so the Unread dot never showed. It is now
+  marked read only while the window is shown and focused, and the moment you come back to it.
+- **A failed load of the connection module no longer blocks every later connect.** If the web app
+  or a phone lost the network while loading it, every connect after that failed until the page was
+  reloaded; the next connect now loads it again.
 - **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
   child finishes while its parent thread is idle, rein sends the parent one message with the
   result, which starts its next turn, as T3 Code does; a result the parent already read is not
