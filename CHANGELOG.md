@@ -49,6 +49,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Streaming replies cost a fraction of the main thread.** In a long agentic turn, a streamed token
+  redraws only the reply it lands in, not every earlier reply and tool call, and the agent's state
+  changes redraw only the running turn. The typing effect steps at most 30 times a second instead
+  of on every display frame (120 a second on a ProMotion screen), and a big open block shows as it
+  arrives. Splitting a reply into blocks resumes where it stopped, and the thinking orbs repaint
+  together from one 24 fps clock. Long code blocks are highlighted in idle batches, and past 1,500
+  lines or 200 KB stay plain. The look is unchanged.
+
 - Reopening rein with a saved ticket now starts cleanly even if the previous connection
   is still open. When a computer's journal changes, old approval requests from a previous
   subscription no longer appear as new notifications.
@@ -89,6 +97,12 @@ All notable changes to rein are recorded here. The format follows
   asks you to answer or dismiss the request.
 
 ### Fixed
+
+- **A reply with thousands of `]` no longer freezes the app.** The Markdown parser looked back over
+  the whole reply for each `]`, so 32,000 of them took over 13 seconds and froze the thread each
+  time it opened; it is patched to parse them in linear time, and a huge or bracket-heavy block
+  shows as plain text. A finished turn's change card no longer fetches its diff again each time
+  the agent's state changes.
 
 - **A turn that finishes while its window is hidden stays unread.** The open thread (or side chat)
   was marked read on every device even when its window was minimised, behind another app, in a
