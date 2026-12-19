@@ -21,6 +21,7 @@ import { CaptureSettings } from "@/features/capture/CaptureSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
+import { InstructionsSettings } from "@/features/instructions/InstructionsSettings";
 import { MemorySettingsForm } from "@/features/memory/MemorySettings";
 import {
   agentAlertsAvailabilityText,
@@ -1124,6 +1125,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,
+  instructions: InstructionsSettings,
   memory: MemorySettingsForm,
   secrets: SecretsSettings,
 };
@@ -1145,6 +1147,7 @@ export const SCOPED_SECTIONS: ReadonlySet<string> = new Set([
   "source-control",
   "schedules",
   "forges",
+  "instructions",
   "memory",
   "secrets",
   "access",

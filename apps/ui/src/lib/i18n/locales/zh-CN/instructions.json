@@ -1,0 +1,102 @@
+{
+  "title": "指令",
+  "lead": "这台电脑上的每个代理在每个工具中都会收到的长期指令。项目指令优先于所有项目的指令。",
+  "tabs": {
+    "layers": "你的指令",
+    "effective": "实际提示词"
+  },
+  "global": {
+    "title": "所有项目",
+    "hint": "发送给这台电脑上的每个对话。",
+    "placeholder": "例如：回答简短一些。添加依赖前先问我。"
+  },
+  "project": {
+    "title": "单个项目",
+    "hint": "在你的所有项目指令之后，发送给这个项目中的对话。",
+    "pick": "项目",
+    "empty": "添加一个项目后即可为它编写指令。",
+    "placeholder": "例如：使用 pnpm。说完成之前先运行测试。",
+    "inherit": "在这里不使用我的所有项目指令",
+    "inheritHint": "这个项目中的对话只会收到下面的指令。"
+  },
+  "editor": {
+    "bytes": "{{used}} / {{limit}} 字节",
+    "tooLarge": "太长了。请缩短到 {{limit}} 字节以内。",
+    "save": "保存",
+    "saved": "指令已保存",
+    "discard": "放弃更改",
+    "history": "历史",
+    "historyEmpty": "没有更早的版本。",
+    "historyEntry": "版本 {{revision}} · {{when}}",
+    "historyEmptyText": "（空）",
+    "historyUse": "使用此版本",
+    "openEditor": "在我的编辑器中打开",
+    "editing": "正在你的编辑器中编辑。先在那里保存文件，再在这里应用。",
+    "apply": "应用",
+    "stopEditing": "停止编辑",
+    "loadFailed": "无法读取这些指令。"
+  },
+  "stale": {
+    "title": "已在别处更改",
+    "body": "你打开这些指令后，另一个窗口或设备保存了它们。你的文字仍保留在这里。",
+    "load": "载入已保存的版本",
+    "overwrite": "改为保存我的版本"
+  },
+  "refused": {
+    "layer_too_large": "太长了：{{bytes}} 字节，上限为 {{limit}}。",
+    "total_too_large": "加上你的所有项目指令共 {{bytes}} 字节，上限为 {{limit}}。",
+    "secret": "这里似乎包含{{kind}}。rein 不会把凭据发送给代理，请删除后再保存。",
+    "project_unresolved": "rein 无法判断这个文件夹属于哪个项目。"
+  },
+  "secret": {
+    "api_key": "API 密钥或访问令牌",
+    "authorization_header": "Authorization 标头",
+    "private_key": "私钥",
+    "jwt": "JSON Web Token",
+    "secret_assignment": "密码或密钥",
+    "url_credentials": "带密码的 URL",
+    "random_token": "看起来随机的令牌"
+  },
+  "unsupported": "{{computer}} 运行的是旧版 rein，无法保存指令。",
+  "effective": {
+    "lead": "新会话按顺序收到的内容：工具自身的提示词和文件，然后是你的指令，最后是 rein 的规则。",
+    "harness": "工具",
+    "project": "项目",
+    "noProject": "无项目",
+    "base": "{{harness}} 基础提示词",
+    "baseHint": "由 {{harness}} 管理",
+    "files": "{{harness}} 还会加载",
+    "filesNone": "这个项目中没有仓库指令文件。",
+    "size": "{{bytes}} 字节 · 约 {{tokens}} 个令牌",
+    "show": "显示文本",
+    "hide": "隐藏文本",
+    "source": {
+      "global": "你的指令：所有项目",
+      "project": "你的指令：{{project}}",
+      "core": "rein 规则（锁定）"
+    },
+    "state": {
+      "included": "已发送",
+      "empty": "空",
+      "not_inherited": "此项目中已关闭",
+      "dropped_for_budget": "已省略：超过模型上下文的 5%",
+      "dropped_secret": "已省略：看起来像凭据"
+    },
+    "channel": {
+      "system_prompt": "附加到 {{harness}} 的系统提示词",
+      "first_message": "随每个会话的第一条消息发送"
+    }
+  },
+  "thread": {
+    "label": "指令",
+    "current": "指令已是最新",
+    "pending": "更新将随你的下一条消息发送",
+    "currentBody": "这个对话已有你当前的指令。",
+    "pendingBody": "你的指令已更改。rein 会随你的下一条消息发送它们，代理将遵循新指令。",
+    "view": "查看已发送的指令",
+    "hide": "隐藏已发送的指令",
+    "nothingSent": "这个对话还没有发送过任何内容。",
+    "notKept": "rein 已不再保留该文本。已发送的内容会保留 30 天。",
+    "edit": "编辑指令"
+  }
+}

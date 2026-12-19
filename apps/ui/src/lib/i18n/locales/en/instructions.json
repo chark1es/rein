@@ -1,0 +1,102 @@
+{
+  "title": "Instructions",
+  "lead": "Standing instructions every agent on this computer gets, in every harness. Project instructions win over all-projects ones.",
+  "tabs": {
+    "layers": "Your instructions",
+    "effective": "Effective prompt"
+  },
+  "global": {
+    "title": "All projects",
+    "hint": "Sent to every thread on this computer.",
+    "placeholder": "For example: Answer briefly. Ask before adding a dependency."
+  },
+  "project": {
+    "title": "One project",
+    "hint": "Sent to threads in this project, after your all-projects instructions.",
+    "pick": "Project",
+    "empty": "Add a project to write instructions for it.",
+    "placeholder": "For example: Use pnpm. Run the tests before you say you're done.",
+    "inherit": "Don't use my all-projects instructions here",
+    "inheritHint": "Threads in this project get only the instructions below."
+  },
+  "editor": {
+    "bytes": "{{used}} of {{limit}} bytes",
+    "tooLarge": "Too long. Shorten it to {{limit}} bytes.",
+    "save": "Save",
+    "saved": "Instructions saved",
+    "discard": "Discard changes",
+    "history": "History",
+    "historyEmpty": "No earlier versions.",
+    "historyEntry": "Version {{revision}} · {{when}}",
+    "historyEmptyText": "(empty)",
+    "historyUse": "Use this version",
+    "openEditor": "Open in my editor",
+    "editing": "Editing in your editor. Save the file there, then apply it here.",
+    "apply": "Apply",
+    "stopEditing": "Stop editing",
+    "loadFailed": "These instructions could not be read."
+  },
+  "stale": {
+    "title": "Changed somewhere else",
+    "body": "These instructions were saved from another window or device after you opened them. Your text is still here.",
+    "load": "Load the saved version",
+    "overwrite": "Save mine instead"
+  },
+  "refused": {
+    "layer_too_large": "Too long: {{bytes}} bytes, and the limit is {{limit}}.",
+    "total_too_large": "With your all-projects instructions this comes to {{bytes}} bytes, and the limit is {{limit}}.",
+    "secret": "This looks like it contains {{kind}}. rein doesn't send credentials to agents, so remove it and save again.",
+    "project_unresolved": "rein couldn't tell which project this folder belongs to."
+  },
+  "secret": {
+    "api_key": "an API key or access token",
+    "authorization_header": "an Authorization header",
+    "private_key": "a private key",
+    "jwt": "a JSON Web Token",
+    "secret_assignment": "a password or secret",
+    "url_credentials": "a URL with a password",
+    "random_token": "a random-looking token"
+  },
+  "unsupported": "{{computer}} runs an older rein that can't keep instructions.",
+  "effective": {
+    "lead": "What a new session gets, in order: the harness's own prompt and files, then your instructions, then rein's rules.",
+    "harness": "Harness",
+    "project": "Project",
+    "noProject": "No project",
+    "base": "{{harness}} base prompt",
+    "baseHint": "Managed by {{harness}}",
+    "files": "Also loaded by {{harness}}",
+    "filesNone": "No repository instruction files in this project.",
+    "size": "{{bytes}} bytes · about {{tokens}} tokens",
+    "show": "Show text",
+    "hide": "Hide text",
+    "source": {
+      "global": "Your instructions: all projects",
+      "project": "Your instructions: {{project}}",
+      "core": "rein rules (locked)"
+    },
+    "state": {
+      "included": "Sent",
+      "empty": "Empty",
+      "not_inherited": "Turned off for this project",
+      "dropped_for_budget": "Left out: over 5% of the model's context",
+      "dropped_secret": "Left out: looks like a credential"
+    },
+    "channel": {
+      "system_prompt": "Appended to {{harness}}'s system prompt",
+      "first_message": "Sent with the first message of each session"
+    }
+  },
+  "thread": {
+    "label": "Instructions",
+    "current": "Instructions current",
+    "pending": "Update goes with your next message",
+    "currentBody": "This conversation has your current instructions.",
+    "pendingBody": "Your instructions changed. rein sends them with your next message, and the agent follows the new ones.",
+    "view": "View instructions sent",
+    "hide": "Hide instructions sent",
+    "nothingSent": "Nothing has been sent in this conversation yet.",
+    "notKept": "rein no longer keeps that text. It keeps what it sent for 30 days.",
+    "edit": "Edit instructions"
+  }
+}

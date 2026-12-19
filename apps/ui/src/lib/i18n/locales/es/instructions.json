@@ -1,0 +1,102 @@
+{
+  "title": "Instrucciones",
+  "lead": "Instrucciones permanentes que recibe cada agente de este equipo, en cada herramienta. Las de un proyecto prevalecen sobre las de todos los proyectos.",
+  "tabs": {
+    "layers": "Tus instrucciones",
+    "effective": "Prompt efectivo"
+  },
+  "global": {
+    "title": "Todos los proyectos",
+    "hint": "Se envían a cada hilo de este equipo.",
+    "placeholder": "Por ejemplo: responde de forma breve. Pregunta antes de añadir una dependencia."
+  },
+  "project": {
+    "title": "Un proyecto",
+    "hint": "Se envían a los hilos de este proyecto, después de tus instrucciones para todos los proyectos.",
+    "pick": "Proyecto",
+    "empty": "Añade un proyecto para escribir instrucciones para él.",
+    "placeholder": "Por ejemplo: usa pnpm. Ejecuta las pruebas antes de decir que has terminado.",
+    "inherit": "No usar aquí mis instrucciones para todos los proyectos",
+    "inheritHint": "Los hilos de este proyecto solo reciben las instrucciones de abajo."
+  },
+  "editor": {
+    "bytes": "{{used}} de {{limit}} bytes",
+    "tooLarge": "Demasiado largo. Acórtalo a {{limit}} bytes.",
+    "save": "Guardar",
+    "saved": "Instrucciones guardadas",
+    "discard": "Descartar cambios",
+    "history": "Historial",
+    "historyEmpty": "No hay versiones anteriores.",
+    "historyEntry": "Versión {{revision}} · {{when}}",
+    "historyEmptyText": "(vacío)",
+    "historyUse": "Usar esta versión",
+    "openEditor": "Abrir en mi editor",
+    "editing": "Editando en tu editor. Guarda el archivo allí y luego aplícalo aquí.",
+    "apply": "Aplicar",
+    "stopEditing": "Dejar de editar",
+    "loadFailed": "No se pudieron leer estas instrucciones."
+  },
+  "stale": {
+    "title": "Cambiado en otro sitio",
+    "body": "Estas instrucciones se guardaron desde otra ventana u otro dispositivo después de que las abrieras. Tu texto sigue aquí.",
+    "load": "Cargar la versión guardada",
+    "overwrite": "Guardar la mía en su lugar"
+  },
+  "refused": {
+    "layer_too_large": "Demasiado largo: {{bytes}} bytes, y el límite es {{limit}}.",
+    "total_too_large": "Con tus instrucciones para todos los proyectos suma {{bytes}} bytes, y el límite es {{limit}}.",
+    "secret": "Parece que contiene {{kind}}. rein no envía credenciales a los agentes, así que quítalo y vuelve a guardar.",
+    "project_unresolved": "rein no pudo saber a qué proyecto pertenece esta carpeta."
+  },
+  "secret": {
+    "api_key": "una clave de API o un token de acceso",
+    "authorization_header": "un encabezado Authorization",
+    "private_key": "una clave privada",
+    "jwt": "un JSON Web Token",
+    "secret_assignment": "una contraseña o un secreto",
+    "url_credentials": "una URL con contraseña",
+    "random_token": "un token de aspecto aleatorio"
+  },
+  "unsupported": "{{computer}} usa una versión antigua de rein que no puede guardar instrucciones.",
+  "effective": {
+    "lead": "Lo que recibe una sesión nueva, en orden: el prompt y los archivos propios de la herramienta, luego tus instrucciones y al final las reglas de rein.",
+    "harness": "Herramienta",
+    "project": "Proyecto",
+    "noProject": "Sin proyecto",
+    "base": "Prompt base de {{harness}}",
+    "baseHint": "Lo gestiona {{harness}}",
+    "files": "{{harness}} también carga",
+    "filesNone": "Este proyecto no tiene archivos de instrucciones del repositorio.",
+    "size": "{{bytes}} bytes · unos {{tokens}} tokens",
+    "show": "Mostrar texto",
+    "hide": "Ocultar texto",
+    "source": {
+      "global": "Tus instrucciones: todos los proyectos",
+      "project": "Tus instrucciones: {{project}}",
+      "core": "Reglas de rein (fijas)"
+    },
+    "state": {
+      "included": "Enviado",
+      "empty": "Vacío",
+      "not_inherited": "Desactivado en este proyecto",
+      "dropped_for_budget": "Omitido: más del 5 % del contexto del modelo",
+      "dropped_secret": "Omitido: parece una credencial"
+    },
+    "channel": {
+      "system_prompt": "Se añade al prompt del sistema de {{harness}}",
+      "first_message": "Se envía con el primer mensaje de cada sesión"
+    }
+  },
+  "thread": {
+    "label": "Instrucciones",
+    "current": "Instrucciones al día",
+    "pending": "La actualización irá con tu próximo mensaje",
+    "currentBody": "Esta conversación tiene tus instrucciones actuales.",
+    "pendingBody": "Tus instrucciones cambiaron. rein las envía con tu próximo mensaje y el agente sigue las nuevas.",
+    "view": "Ver instrucciones enviadas",
+    "hide": "Ocultar instrucciones enviadas",
+    "nothingSent": "Todavía no se ha enviado nada en esta conversación.",
+    "notKept": "rein ya no guarda ese texto. Guarda lo enviado durante 30 días.",
+    "edit": "Editar instrucciones"
+  }
+}

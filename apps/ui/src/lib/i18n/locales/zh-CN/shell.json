@@ -377,6 +377,10 @@
       "message": "请先选择一个要比较的提交。",
       "hint": "从来源选择器中选择一个提交。"
     },
+    "instructionsUnsupported": {
+      "message": "这台电脑无法保存指令。",
+      "hint": "请更新那台电脑上的 rein，让它的代理使用你的指令。"
+    },
     "memoryUnsupported": {
       "message": "此守护进程没有记忆功能。",
       "hint": "请更新该机器上的 rein，以使用跨代理共享的记忆。"

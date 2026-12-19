@@ -1,0 +1,315 @@
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import type {
+  InstructionLayer,
+  InstructionLayerRef,
+  InstructionRefusal,
+  InstructionRevision,
+} from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { formatDateTime, formatNumber } from "@/lib/i18n";
+import { pushToast } from "@/lib/toast";
+import { cn } from "@/lib/utils";
+
+import {
+  externalEditor,
+  firstLine,
+  LAYER_MAX_BYTES,
+  layerBytes,
+  layerHistory,
+  readLayer,
+  saveLayer,
+} from "./store";
+
+/**
+ * One instruction layer's editor: the text, its size against the limit,
+ * Save with the revision it started from, a stale-save callout, history and
+ * (on the desktop) "Open in my editor".
+ */
+export function LayerEditor({
+  client,
+  layer,
+  project,
+  label,
+  placeholder,
+  editable,
+}: {
+  client: ReinClient;
+  layer: InstructionLayerRef;
+  /** A project layer, which has the inherit switch. */
+  project: boolean;
+  label: string;
+  placeholder: string;
+  editable: boolean;
+}) {
+  const { t } = useTranslation(["instructions", "common"]);
+  const [stored, setStored] = useState<InstructionLayer | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [inherit, setInherit] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [stale, setStale] = useState<InstructionLayer | null>(null);
+  const [refusal, setRefusal] = useState<InstructionRefusal | null>(null);
+  const [history, setHistory] = useState<InstructionRevision[] | null>(null);
+  const [editingPath, setEditingPath] = useState<string | null>(null);
+  const layerKey = JSON.stringify(layer);
+
+  const adopt = useCallback((next: InstructionLayer) => {
+    setStored(next);
+    setDraft(next.body);
+    setInherit(next.inherit_global);
+    setStale(null);
+    setRefusal(null);
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `layerKey` names the layer
+  useEffect(() => {
+    let live = true;
+    setStored(null);
+    setHistory(null);
+    setLoadError(null);
+    readLayer(client, layer)
+      .then((next) => live && adopt(next))
+      .catch((error) => live && setLoadError(errorWords(toProtoError(error)).message));
+    return () => {
+      live = false;
+    };
+  }, [client, layerKey, adopt]);
+
+  const bytes = layerBytes(draft);
+  const over = bytes > LAYER_MAX_BYTES;
+  const changed =
+    stored !== null &&
+    (draft.trim() !== stored.body || (project && inherit !== stored.inherit_global));
+
+  const save = async (baseRevision: number) => {
+    setSaving(true);
+    setRefusal(null);
+    try {
+      const outcome = await saveLayer(client, layer, draft, project ? inherit : null, baseRevision);
+      if (outcome.outcome === "saved") {
+        adopt(outcome.layer);
+        setHistory(null);
+        pushToast({ title: t("editor.saved"), variant: "success" });
+      } else if (outcome.outcome === "stale") {
+        setStale(outcome.current);
+      } else {
+        setRefusal(outcome.refusal);
+      }
+    } catch (error) {
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleHistory = async () => {
+    if (history) {
+      setHistory(null);
+      return;
+    }
+    try {
+      setHistory(await layerHistory(client, layer));
+    } catch (error) {
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+    }
+  };
+
+  const editor = externalEditor();
+  const openInEditor = async () => {
+    if (!editor) return;
+    try {
+      setEditingPath(await editor.open(draft));
+    } catch (error) {
+      pushToast({ title: String(error), variant: "error" });
+    }
+  };
+  const applyFromEditor = async () => {
+    if (!editor || !editingPath) return;
+    try {
+      setDraft(await editor.read(editingPath));
+    } catch (error) {
+      pushToast({ title: String(error), variant: "error" });
+    }
+  };
+  const stopEditing = () => {
+    if (editor && editingPath) void editor.close(editingPath).catch(() => undefined);
+    setEditingPath(null);
+  };
+
+  if (loadError) return <p className="q-ins-note err">{loadError}</p>;
+  const disabled = !editable || stored === null || saving;
+
+  return (
+    <div className="q-ins-editor">
+      {project ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("project.inherit")}</div>
+            <div className="s">{t("project.inheritHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={!inherit}
+              aria-label={t("project.inherit")}
+              disabled={disabled}
+              onCheckedChange={() => setInherit(!inherit)}
+            />
+          </div>
+        </div>
+      ) : null}
+      <Textarea
+        aria-label={label}
+        placeholder={placeholder}
+        value={draft}
+        disabled={disabled}
+        rows={7}
+        spellCheck={false}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+      />
+      <div className="q-ins-meta">
+        <span className={cn("count", over && "over")}>
+          {t("editor.bytes", {
+            used: formatNumber(bytes),
+            limit: formatNumber(LAYER_MAX_BYTES),
+          })}
+        </span>
+        <span className="grow" />
+        {editor ? (
+          editingPath ? (
+            <>
+              <Button size="sm" variant="ghost" onClick={stopEditing}>
+                {t("editor.stopEditing")}
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => void applyFromEditor()}>
+                {t("editor.apply")}
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => void openInEditor()}
+            >
+              {t("editor.openEditor")}
+            </Button>
+          )
+        ) : null}
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={stored === null}
+          aria-expanded={history !== null}
+          onClick={() => void toggleHistory()}
+        >
+          {t("editor.history")}
+        </Button>
+        {changed ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={saving}
+            onClick={() => stored && adopt(stored)}
+          >
+            {t("editor.discard")}
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          disabled={disabled || !changed || over}
+          aria-busy={saving || undefined}
+          onClick={() => stored && void save(stored.revision)}
+        >
+          {t("editor.save")}
+        </Button>
+      </div>
+      {editingPath ? <p className="q-ins-note">{t("editor.editing")}</p> : null}
+      {over ? (
+        <p className="q-ins-note err">
+          {t("editor.tooLarge", { limit: formatNumber(LAYER_MAX_BYTES) })}
+        </p>
+      ) : null}
+      {refusal ? (
+        <p className="q-ins-note err" role="alert">
+          <RefusalText refusal={refusal} />
+        </p>
+      ) : null}
+      {stale ? (
+        <div className="q-ins-callout" role="alert">
+          <span className="ttl">{t("stale.title")}</span>
+          <span>{t("stale.body")}</span>
+          <div className="acts">
+            <Button size="sm" variant="secondary" onClick={() => adopt(stale)}>
+              {t("stale.load")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={saving}
+              onClick={() => void save(stale.revision)}
+            >
+              {t("stale.overwrite")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {history ? (
+        history.length === 0 ? (
+          <p className="q-ins-note">{t("editor.historyEmpty")}</p>
+        ) : (
+          <ul className="q-ins-history">
+            {history.map((revision) => (
+              <li key={revision.revision}>
+                <div className="txt">
+                  <div className="when">
+                    {t("editor.historyEntry", {
+                      revision: formatNumber(revision.revision),
+                      when: formatDateTime(revision.at),
+                    })}
+                  </div>
+                  <div className="first">
+                    {firstLine(revision.body) || t("editor.historyEmptyText")}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={disabled}
+                  onClick={() => {
+                    setDraft(revision.body);
+                    if (project) setInherit(revision.inherit_global);
+                  }}
+                >
+                  {t("editor.historyUse")}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )
+      ) : null}
+    </div>
+  );
+}
+
+/** Why a save was refused, naming a secret's kind and never its value. */
+export function RefusalText({ refusal }: { refusal: InstructionRefusal }) {
+  const { t } = useTranslation("instructions");
+  switch (refusal.reason) {
+    case "layer_too_large":
+    case "total_too_large":
+      return t(`refused.${refusal.reason}`, {
+        bytes: formatNumber(refusal.bytes),
+        limit: formatNumber(refusal.limit),
+      });
+    case "secret":
+      return t("refused.secret", { kind: t(`secret.${refusal.kind}`) });
+    case "project_unresolved":
+      return t("refused.project_unresolved");
+  }
+}
