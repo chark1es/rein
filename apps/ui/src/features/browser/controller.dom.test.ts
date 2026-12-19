@@ -250,6 +250,8 @@ function view(ports: number[]): LocalServersView {
   };
 }
 
+const OPEN_POLICY: NavPolicy = { any_loopback: true, loopback_ports: [], private: true };
+
 const REMOTE_ONLY = (forward: number | null): NavPolicy => ({
   any_loopback: false,
   loopback_ports: forward === null ? [] : [forward],
@@ -528,6 +530,66 @@ describe("a thread in a WSL distro", () => {
       url: "http://127.0.0.1:54001/",
       policy: REMOTE_ONLY(54001),
     });
+  });
+
+  it("a person's tab uses the relay while the distro's discovery is off", async () => {
+    servers.view = { ...view([5173]), discovery: "off_by_environment" };
+    servers.plan = { kind: "blocked", reason: "discoveryOff" };
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173");
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([
+      expect.objectContaining({ url: "http://localhost:5173/", policy: OPEN_POLICY }),
+    ]);
+  });
+
+  it("an agent's tab is refused while the distro's discovery is off", async () => {
+    servers.view = { ...view([5173]), discovery: "off_by_environment" };
+    servers.plan = { kind: "blocked", reason: "discoveryOff" };
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173", { owner: "agent" });
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([]);
+    expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "discoveryOff", port: 5173 });
+  });
+
+  it("a person's tab uses the relay when the server list never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      servers.view = null;
+      const { bridge, calls } = fakeBridge();
+      setBrowserBridgeForTests(bridge);
+      openTab("t1", "localhost:5173");
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.runAllTimersAsync();
+      expect(servers.preview).not.toHaveBeenCalled();
+      expect(calls.open).toEqual([
+        expect.objectContaining({ url: "http://localhost:5173/", policy: OPEN_POLICY }),
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an agent's tab is refused when the server list never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      servers.view = null;
+      const { bridge, calls } = fakeBridge();
+      setBrowserBridgeForTests(bridge);
+      openTab("t1", "localhost:5173", { owner: "agent" });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.runAllTimersAsync();
+      expect(servers.preview).not.toHaveBeenCalled();
+      expect(calls.open).toEqual([]);
+      expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "noList", port: 5173 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends a listed page's link to an unlisted port through the relay", async () => {
