@@ -475,16 +475,31 @@ pub(crate) fn git_command() -> Command {
     command
 }
 
+/// Config for every [`read_command`]: a repository's own `core.fsmonitor`
+/// is a command git runs on each `status` and `diff`, so opening a folder
+/// unpacked from an archive or a shared drive would run whatever its
+/// `.git/config` names (t3code #1873). Neither setting changes what git
+/// reports, only how it finds out, so reads still agree with the terminal.
+const READ_CONFIG: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+];
+
 /// A plain read-only `git` for the editor and review features, which must
 /// agree with what the person's own terminal shows: no forced safety config
 /// or C locale, just an empty stdin (ADR-099), no prompt, and no optional
 /// locks, so a status never takes `index.lock` from the person's own git.
+/// The one config it forces ([`READ_CONFIG`]) keeps the repository from
+/// running its own filesystem-monitor command.
 pub(crate) fn read_command(dir: &Path) -> Command {
     let mut command = Command::new(program());
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
+        .args(READ_CONFIG)
         .arg("-C")
         .arg(dir);
     command
@@ -4193,5 +4208,77 @@ pub(crate) mod network_unix_tests {
             Some(".git/config.lock")
         );
         assert_eq!(calls(held.path()).len(), 1 + LOCK_RETRIES as usize);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_command_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = git_command()
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn reads_never_run_the_repositorys_fsmonitor_command() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let marker = scratch.path().join("ran");
+        let hook = scratch.path().join("monitor.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        git(
+            &repo,
+            &["config", "core.fsmonitor", &hook.display().to_string()],
+        );
+        std::fs::write(repo.join("a.txt"), "a\nb\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "n\n").unwrap();
+
+        for args in [
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"][..],
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                "HEAD",
+                "--",
+            ][..],
+            &["diff", "--numstat", "-z", "HEAD", "--"][..],
+            &["ls-files", "--others", "--exclude-standard", "-z"][..],
+        ] {
+            let out = run_command(read_command(&repo).args(args), Duration::from_secs(30))
+                .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
+            assert!(!out.is_empty(), "git {args:?} still reports the change");
+            assert!(
+                !marker.exists(),
+                "git {args:?} ran the repository's core.fsmonitor command"
+            );
+        }
     }
 }
