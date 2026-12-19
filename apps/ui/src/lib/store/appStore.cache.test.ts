@@ -1414,3 +1414,149 @@ describe("following only the threads on this device (ADR-114)", () => {
     expect(after).toContain("w26");
   });
 });
+
+describe("kept logs by size, and memory pressure (WP39)", () => {
+  /** Lists `count` threads, `w0`…, whose logs are all the same size. */
+  function listMany(count: number): string[] {
+    const ids = Array.from({ length: count }, (_, index) => `w${index}`);
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: [summary("t1", "Live one"), ...ids.map((id) => summary(id))],
+    }));
+    return ids;
+  }
+
+  afterEach(async () => {
+    (await import("./appStore")).setKeptLogsBudgetForTests(null);
+  });
+
+  it("drops the least recently opened logs once together they pass the budget", async () => {
+    const ids = listMany(6);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    app.openThread("w0");
+    await flush();
+    const one = app.logBytes(app.getState().logs.w0 as ThreadLog);
+    expect(one).toBeGreaterThan(0);
+    // Room for three logs: far fewer than the count cap allows.
+    app.setKeptLogsBudgetForTests(one * 3);
+
+    for (const id of ids.slice(1)) {
+      app.openThread(id);
+      await flush();
+    }
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w3", "w4", "w5"]);
+    expect([...app.openedThreadsForTests()]).toEqual(["w3", "w4", "w5"]);
+
+    // A dropped thread is read again when it is opened.
+    fake.request.mockClear();
+    app.openThread("w0");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w0", "w4", "w5"]);
+  });
+
+  it("never drops the thread on screen or one that needs the person for size", async () => {
+    const ids = listMany(4);
+    const needsYou = { ...summary("w1"), needs_attention: true } as ThreadSummary;
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: ids.map((id) => (id === "w1" ? needsYou : summary(id))),
+    }));
+    fake.answers.set("get_thread", (body) => {
+      const threadId = String(body.thread_id);
+      const answer = page(threadId, [{ seq: 41, event: started(threadId, "u2") }], 41);
+      return threadId === "w1" ? { ...answer, summary: needsYou } : answer;
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    app.setKeptLogsBudgetForTests(1);
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+    }
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w1", "w3"]);
+  });
+
+  it("drops read-ahead logs before opened ones", async () => {
+    const ids = listMany(4);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    app.openThread("w0");
+    await flush();
+    app.openThread("w1");
+    await flush();
+    const one = app.logBytes(app.getState().logs.w0 as ThreadLog);
+    app.setKeptLogsBudgetForTests(one * 3);
+    app.prefetchThread("w2");
+    await flush();
+    app.prefetchThread("w3");
+    await flush();
+    // The newest read-ahead went over: the oldest read-ahead goes first.
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w0", "w1", "w3"]);
+    expect([...app.warmThreadsForTests()]).toEqual(["w3"]);
+    expect(ids).toHaveLength(4);
+  });
+
+  it("lets go of every log it can read again when the system is short of memory", async () => {
+    const ids = listMany(5);
+    fake.answers.set("get_thread", (body) => {
+      const threadId = String(body.thread_id);
+      const events: Array<{ seq: number; event: Event }> = [
+        { seq: 41, event: started(threadId, "u2") },
+      ];
+      // w1 waits on an approval: dropping it would hide a card the person must see.
+      if (threadId === "w1") {
+        events.push({
+          seq: 42,
+          event: {
+            type: "approval_requested",
+            thread_id: threadId,
+            turn_id: "u2",
+            approval_id: "appr_w1",
+            subagent_id: null,
+            kind: "command",
+            prompt: "Go on?",
+            options: [{ id: "yes", label: "Yes" }],
+          } as Event,
+        });
+      }
+      return page(threadId, events, events.length + 40);
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    for (const id of ids.slice(0, 4)) {
+      app.openThread(id);
+      await flush();
+    }
+    app.prefetchThread("w4");
+    await flush();
+    // A computer in the back keeps a log that can be read again and one
+    // with a message still on its way.
+    const plain = savedLog([turn("u1")], 3);
+    const sending = {
+      ...savedLog([turn("u1")], 3),
+      pending: [{ id: "p1" }],
+    } as unknown as ThreadLog;
+    app.store.setState({
+      ...app.getState(),
+      elsewhere: { m_2: { ...app.emptySlice(), logs: { b1: plain, b2: sending } } },
+    });
+
+    app.releaseKeptLogs();
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w1", "w3"]);
+    expect([...app.openedThreadsForTests()]).toEqual(["w1", "w3"]);
+    expect([...app.warmThreadsForTests()]).toEqual([]);
+    expect(Object.keys(app.getState().elsewhere.m_2?.logs ?? {})).toEqual(["b2"]);
+
+    // A dropped thread opens again by reading it.
+    fake.request.mockClear();
+    app.openThread("w0");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+  });
+});
