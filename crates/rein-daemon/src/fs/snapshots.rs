@@ -1381,7 +1381,7 @@ fn install_id(data_dir: &Path) -> Result<String, FsError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(io(error)),
     };
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = hex::encode(rand::random::<[u8; 16]>());
     let mut staged = tempfile::Builder::new()
         .prefix(".install-")
         .suffix(".tmp")
