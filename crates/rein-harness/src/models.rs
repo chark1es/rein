@@ -158,12 +158,23 @@ impl ProbeChild {
         scrubbed: &[&str],
         env: &[(&str, &str)],
     ) -> std::io::Result<Self> {
+        Self::spawn_with_stdout(program, args, scrubbed, env, Stdio::piped())
+    }
+
+    /// [`Self::spawn`] with stdout sent to `stdout` instead of a pipe.
+    pub(crate) fn spawn_with_stdout(
+        program: &Path,
+        args: &[&str],
+        scrubbed: &[&str],
+        env: &[(&str, &str)],
+        stdout: Stdio,
+    ) -> std::io::Result<Self> {
         let mut command = command_for(program);
         command
             .args(args)
             .current_dir(probe_dir())
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped());
         for key in scrubbed {
             command.env_remove(key);
@@ -1140,37 +1151,59 @@ pub(crate) async fn probe_opencode(
 /// How long the best-effort `opencode debug config` read may take.
 const OPENCODE_CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most `opencode` subcommand output one probe reads.
+const OPENCODE_OUTPUT_CAP: u64 = 32 * 1024 * 1024;
+
 /// Runs one `opencode` subcommand to completion and returns its stdout,
 /// exit status and stderr.
+///
+/// stdout goes to an anonymous temporary file, not a pipe: the Bun-compiled
+/// `opencode` writes at most one 64 KB pipe buffer when its stdout is not a
+/// terminal (t3code #7807, #9585). `debug config` (every provider's model
+/// table) and a long `models` list pass that, and a cut list parses as
+/// fewer models with no error.
 async fn opencode_output(
     harness: HarnessKind,
     program: &Path,
     args: &[&str],
     scrubbed: &[&str],
 ) -> Result<(String, std::process::ExitStatus, String), HarnessError> {
-    let mut child = ProbeChild::spawn(program, args, scrubbed, &[])
-        .map_err(|error| spawn_error(harness, program, error))?;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let capture = tempfile::tempfile()
+        .map_err(|error| transport(harness, format!("could not capture the CLI: {error}")))?;
+    let stdout = capture
+        .try_clone()
+        .map_err(|error| transport(harness, format!("could not capture the CLI: {error}")))?;
+    let mut child =
+        ProbeChild::spawn_with_stdout(program, args, scrubbed, &[], Stdio::from(stdout))
+            .map_err(|error| spawn_error(harness, program, error))?;
     // Nothing is written; closing stdin keeps a prompt from waiting.
     drop(child.child.stdin.take());
-    let mut lines = child
-        .take_stdout()
-        .ok_or_else(|| transport(harness, "the CLI has no stdout"))?;
-    let mut output = String::new();
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|error| transport(harness, format!("could not read the CLI: {error}")))?
-    {
-        output.push_str(&line);
-        output.push('\n');
-    }
     let status = child
         .child
         .wait()
         .await
         .map_err(|error| transport(harness, format!("could not wait for the CLI: {error}")))?;
+    let mut capture = tokio::fs::File::from_std(capture);
+    let mut bytes = Vec::new();
+    capture
+        .seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(|error| transport(harness, format!("could not read the CLI: {error}")))?;
+    capture
+        .take(OPENCODE_OUTPUT_CAP)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| transport(harness, format!("could not read the CLI: {error}")))?;
+    if bytes.len() == 64 * 1024 {
+        tracing::warn!(
+            target: "rein_harness::models",
+            "`opencode` output is exactly 64 KB; it may have been cut short"
+        );
+    }
     let stderr = child.stderr().await;
-    Ok((output, status, stderr))
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), status, stderr))
 }
 
 /// The `model` OpenCode is configured to use, from `opencode debug config`.
@@ -1856,6 +1889,39 @@ mod tests {
         );
         let unknown = acp_models(&listed, None);
         assert!(defaults(&unknown).is_empty());
+    }
+
+    /// The Bun-compiled CLI cuts a piped stdout at 64 KB; this stand-in
+    /// does the same, so only a capture that is not a pipe sees every model
+    /// and the configured default at the end of the list.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_output_past_64_kb_is_read_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("opencode");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+list() { i=0; while [ $i -lt 8000 ]; do echo "prov/model-$i"; i=$((i+1)); done; }
+case "$1" in
+  models) if [ -p /dev/stdout ]; then list | head -c 65536; else list; fi ;;
+  debug) echo '[{"info":{"model":"prov/model-7999"}}]' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let models = probe_opencode(&script, &[]).await.unwrap();
+        assert_eq!(models.len(), 8000);
+        let last = models
+            .iter()
+            .find(|model| model.id == "prov/model-7999")
+            .expect("the last model listed");
+        assert!(
+            last.is_default,
+            "the default at the end is marked: {last:?}"
+        );
     }
 
     #[test]
