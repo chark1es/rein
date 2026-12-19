@@ -2094,6 +2094,7 @@ describe("ReinClient", () => {
                 turn_id: "turn_1",
                 seq: 9,
                 unrecorded: false,
+                steer_pending: false,
               });
               return true;
             }),

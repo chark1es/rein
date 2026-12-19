@@ -33,8 +33,7 @@
 //!
 //! # Interrupt and shutdown
 //!
-//! Interrupt is `turn/interrupt`. If the request cannot be delivered, the
-//! adapter falls back to `SIGINT` on the child's process group. Shutdown closes
+//! Interrupt writes a turn-scoped `turn/interrupt` request. Shutdown closes
 //! stdin, sends `SIGTERM` to the process group, waits five seconds, then
 //! `SIGKILL`s the group (ADR-021).
 
@@ -422,6 +421,7 @@ struct SharedState {
     last_turn: Option<TurnReport>,
     touched_paths: Vec<String>,
     turn_id: Option<String>,
+    starting: bool,
     /// Provider turn ids, oldest first.
     ///
     /// `thread/revert` names one of these, and `thread/resume` reports the
@@ -445,6 +445,7 @@ impl SharedState {
             last_turn: None,
             touched_paths: Vec::new(),
             turn_id: None,
+            starting: false,
             turns: Vec::new(),
             child_turns: HashMap::new(),
             answered_approvals: Vec::new(),
@@ -682,6 +683,9 @@ impl CodexSession {
         let budget = match method {
             "config/read" => CONFIG_READ_TIMEOUT,
             "model/list" => MODEL_LIST_TIMEOUT,
+            // A steer that Codex does not take quickly falls back to the
+            // queue instead of holding the session for the full budget.
+            "turn/steer" => std::time::Duration::from_secs(8),
             _ => REQUEST_TIMEOUT,
         };
         // Include waiting for space in a stalled writer in the deadline.
@@ -743,10 +747,6 @@ impl CodexSession {
             harness: self.kind,
             message: "codex writer task has exited".into(),
         })
-    }
-
-    fn mark_state(&self, state: AgentState) {
-        lock(&self.shared).state = state;
     }
 }
 
@@ -979,8 +979,11 @@ impl HarnessSession for CodexSession {
         let names_effort = params.get("effort").is_some();
         // Mark the turn open before asking: Codex can die right after it
         // acknowledges, and the exit report must then see a turn in flight.
+        // `starting` lets a Stop pressed meanwhile wait for the turn id.
         let before = {
             let mut shared = lock(&self.shared);
+            self.interrupt_requested.store(false, Ordering::SeqCst);
+            shared.starting = true;
             shared.exit_limit = ExitLimit::Detect;
             std::mem::replace(&mut shared.state, AgentState::Thinking)
         };
@@ -988,6 +991,7 @@ impl HarnessSession for CodexSession {
             Ok(result) => result,
             Err(error) => {
                 let mut shared = lock(&self.shared);
+                shared.starting = false;
                 shared.exit_limit = ExitLimit::Ignore;
                 if shared.state == AgentState::Thinking {
                     shared.state = before;
@@ -1000,12 +1004,22 @@ impl HarnessSession for CodexSession {
         }
 
         if let Some(turn_id) = result["turn"]["id"].as_str() {
-            let mut shared = lock(&self.shared);
-            shared.turn_id = Some(turn_id.to_string());
-            shared.turns.push(turn_id.to_string());
+            let owed = {
+                let mut shared = lock(&self.shared);
+                shared.turns.push(turn_id.to_string());
+                if shared.starting {
+                    shared.starting = false;
+                    shared.turn_id = Some(turn_id.to_string());
+                    shared.state = AgentState::Thinking;
+                    self.interrupt_requested.load(Ordering::SeqCst)
+                } else {
+                    false
+                }
+            };
+            if owed {
+                self.interrupt().await?;
+            }
         }
-        self.interrupt_requested.store(false, Ordering::SeqCst);
-        self.mark_state(AgentState::Thinking);
         Ok(())
     }
 
@@ -1041,34 +1055,32 @@ impl HarnessSession for CodexSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
-            return Err(HarnessError::Transport {
-                harness: self.kind,
-                message: "session is shut down".into(),
-            });
-        }
-
-        self.interrupt_requested.store(true, Ordering::SeqCst);
-        let (thread_id, turn_id) = {
-            let shared = lock(&self.shared);
-            (shared.session_id.clone(), shared.turn_id.clone())
-        };
-        let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id) else {
-            return Ok(());
-        };
-
-        if self
-            .request(
-                "turn/interrupt",
-                json!({ "threadId": thread_id, "turnId": turn_id }),
-            )
-            .await
-            .is_err()
-        {
-            signal_group(self.pid, GroupSignal::Interrupt);
-        }
-        Ok(())
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+        let sender = self.stdin_tx.as_ref()?.downgrade();
+        let shared = self.shared.clone();
+        let interrupt_requested = self.interrupt_requested.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let shared = shared.clone();
+            let interrupt_requested = interrupt_requested.clone();
+            let sender = sender.upgrade();
+            async move {
+                let Some(sender) = sender else { return Ok(()) };
+                let (thread, turn) = {
+                    let state = lock(&shared);
+                    let (Some(thread), Some(turn)) = (&state.session_id, &state.turn_id) else {
+                        // A turn/start may still be in flight. Its response or started
+                        // notification will supply the target.
+                        if state.starting {
+                            interrupt_requested.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(());
+                    };
+                    interrupt_requested.store(true, Ordering::SeqCst);
+                    (thread.clone(), turn.clone())
+                };
+                send_interrupt(&sender, &thread, &turn).await
+            }
+        }))
     }
 
     async fn respond_approval(
@@ -1501,7 +1513,7 @@ fn spawn_stdout_reader(
                         events
                     }
                 };
-                {
+                let owed = {
                     let mut state = lock(&shared);
                     if let Some(session_id) = parser.session_id() {
                         state.session_id = Some(session_id.to_string());
@@ -1509,8 +1521,22 @@ fn spawn_stdout_reader(
                     if let Some(model) = parser.model() {
                         state.model = Some(model.to_string());
                     }
-                    if let Some(turn_id) = parser.turn_id() {
-                        state.turn_id = Some(turn_id.to_string());
+                    let mut owed = None;
+                    if events
+                        .iter()
+                        .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                    {
+                        state.turn_id = None;
+                        state.starting = false;
+                    } else if let Some(turn_id) = parser.turn_id() {
+                        if state.starting && interrupt_requested.load(Ordering::SeqCst) {
+                            owed = state
+                                .session_id
+                                .clone()
+                                .map(|thread| (thread, turn_id.to_owned()));
+                        }
+                        state.starting = false;
+                        state.turn_id = Some(turn_id.to_owned());
                     }
                     state.state = parser.agent_state();
                     for event in &events {
@@ -1532,6 +1558,10 @@ fn spawn_stdout_reader(
                     }
                     state.touched_paths = parser.touched_paths().to_vec();
                     state.last_turn = parser.last_turn().cloned();
+                    owed
+                };
+                if let Some((thread, turn)) = owed {
+                    let _ = send_interrupt(&stdin_tx, &thread, &turn).await;
                 }
                 forget_finished_turn_approvals(&approvals, &events);
                 forget_withdrawn_approvals(&approvals, &events);
@@ -1676,6 +1706,25 @@ fn spawn_stdin_writer(
             }
         }
     })
+}
+
+// Stop does not wait on the request map. The turn/completed notification
+// confirms it. A stale turn id can never signal the entire app-server.
+async fn send_interrupt(
+    sender: &mpsc::Sender<Vec<u8>>,
+    thread: &str,
+    turn: &str,
+) -> Result<(), HarnessError> {
+    let bytes = encode_frame(
+        json!({"id":format!("rein-stop-{}",rand::random::<u64>()),"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}),
+    )?;
+    sender
+        .send(bytes)
+        .await
+        .map_err(|_| HarnessError::Transport {
+            harness: HarnessKind::Codex,
+            message: "Codex interrupt writer closed".into(),
+        })
 }
 
 fn encode_frame(frame: Value) -> Result<Vec<u8>, HarnessError> {
@@ -2634,6 +2683,10 @@ done
             }
         }
         assert!(completed, "the fake turn completed");
+        tokio::time::timeout(std::time::Duration::from_millis(250), session.interrupt())
+            .await
+            .expect("a late Stop has no target")
+            .unwrap();
         let frames = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()

@@ -86,6 +86,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Stop, Steer and Queue** now show what happens to your follow-ups. Stop holds queued
+  messages and offers Force stop if the agent does not respond. Steer waits for the first
+  prompt to reach the harness and puts declined messages first. A steer that Claude Code or
+  OpenCode reads at its next step stays in the queue until then. Queued replies stay visible
+  while the computer confirms delivery. See [Follow-ups](docs/composer.md#follow-ups-the-queue-and-the-outbox).
 - The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
   terminal or a full disk (ADR-220).
 - **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
