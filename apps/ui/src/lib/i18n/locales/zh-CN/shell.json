@@ -640,7 +640,9 @@
     "badDirectLinkHosted": "该配对链接不完整或已损坏。请改为用此账户让这台电脑登录 rein-connect，它会自动出现在这里。",
     "daemonLinkHosted": "守护进程链接仅在调试版本中可用。请改为用此账户让这台电脑登录 rein-connect。",
     "enterUrl": "请输入守护进程 URL。",
-    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
+    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。",
+    "daemonLinkRepeated": "该链接多次指定了守护进程地址或访问令牌，因此未被使用。",
+    "daemonLinkBadAddress": "该链接中的守护进程地址不是此浏览器可用的 ws:// 或 wss:// 地址，因此未被使用。"
   },
   "appearanceReset": {
     "title": "外观已重置",

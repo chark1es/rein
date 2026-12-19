@@ -26,6 +26,7 @@ import {
   legacyKey,
   OLDEST_KEYCHAIN_SERVICE,
 } from "@/lib/legacy";
+import type { BootDaemonLink } from "./daemonLink";
 import { hostedRefusesPairing, hostedRefusesSavedPairing, isHostedWeb } from "./hosted";
 
 const SERVICE = "rein";
@@ -128,6 +129,12 @@ let webKey: Promise<CryptoKey | null | undefined> | null = null;
  * (ADR-230).
  */
 let bootPairing: string | null = null;
+/**
+ * The `?daemon=` and `?token=` values a browser tab was opened with, taken
+ * off the address bar and never stored here: `preparePlatform` measures them
+ * against what the tab uses and only offers a change (ADR-232).
+ */
+let bootDaemonLink: BootDaemonLink | null = null;
 
 function internals(): TauriInternals | null {
   if (typeof window === "undefined") return null;
@@ -141,6 +148,16 @@ export function secretShell(): SecretShell {
   const shell = internals();
   if (!shell) return "web";
   return /Android|iPhone|iPad|iPod/i.test(window.navigator.userAgent) ? "mobile" : "desktop";
+}
+
+/**
+ * Whether this page's own address may choose its daemon: true in the desktop
+ * and phone shells, whose boot URL the shell itself writes (ADR-220) on an
+ * origin no outside page can open. False in a browser tab, which anything
+ * can link to: there `?daemon=` and `?token=` are only offered (ADR-232).
+ */
+export function addressBarIsTrusted(): boolean {
+  return secretShell() !== "web";
 }
 
 /**
@@ -330,6 +347,7 @@ export function resetSecretStoreForTests(): void {
   webKey = null;
   legacyTimeoutMs = LEGACY_DB_TIMEOUT_MS;
   bootPairing = null;
+  bootDaemonLink = null;
 }
 
 /**
@@ -343,6 +361,20 @@ export function takeBootPairing(): string | null {
   const raw = bootPairing;
   bootPairing = null;
   return raw;
+}
+
+/**
+ * The `?daemon=` / `?token=` a browser tab was opened with, once, or null.
+ * Boot stripped both from the address bar and stored neither: any page can
+ * link here with its own daemon. The caller measures them against what the
+ * tab uses (`readBrowserDaemonLink`) and offers a change; only the person's
+ * yes stores it (ADR-232). Always null in the desktop and phone shells and
+ * the hosted web app.
+ */
+export function takeBootDaemonLink(): BootDaemonLink | null {
+  const link = bootDaemonLink;
+  bootDaemonLink = null;
+  return link;
 }
 
 /**
@@ -411,31 +443,48 @@ async function loadAll(): Promise<void> {
 const SPLIT_PAIRING_FIELDS = ["e", "a", "d", "p", "l", "c", "m", "k"] as const;
 
 /**
- * Moves secrets that arrived in the address bar into the store and strips them.
+ * Moves secrets that arrived in the address bar out of it.
  *
- * `?token=` is the local-daemon bootstrap and `?pair=` carries a one-time
- * pairing URI (PSK included). Both are read once and removed from the visible
- * URL so they cannot leak through history, screenshots or a copied link
- * (ADR-038). The token is persisted. A `?pair=` is not: it is held in memory
- * for `preparePlatform`, which offers it on Add a computer and stores nothing
- * before the person's yes (`takeBootPairing`, ADR-230). The hosted web app
- * (ADR-098) also drops `?token=` and `?daemon=` unread.
+ * `?token=` and `?daemon=` are the plaintext local-daemon bootstrap and
+ * `?pair=` carries a one-time pairing URI (PSK included). Secrets are read
+ * once and removed from the visible URL so they cannot leak through history,
+ * screenshots or a copied link (ADR-038).
+ *
+ * - In the desktop and phone shells the shell wrote the URL itself (ADR-220):
+ *   the token is persisted and `?daemon=` stays, as boot reads it there.
+ * - In a browser tab anything can link here, so neither is stored or kept:
+ *   both are held in memory for `preparePlatform`, which offers a change on
+ *   Add a computer and stores nothing before the person's yes
+ *   (`takeBootDaemonLink`, ADR-232). A `?pair=` in the same link wins: a
+ *   pairing link carries no daemon token, so the two are never offered
+ *   together.
+ * - The hosted web app (ADR-098) drops both unread.
+ *
+ * A `?pair=` is never stored: it is held in memory for `preparePlatform`,
+ * which offers it on Add a computer and stores nothing before the person's
+ * yes (`takeBootPairing`, ADR-230).
  */
 async function ingestBootSecrets(): Promise<void> {
   if (typeof window === "undefined") return;
   try {
     const url = new URL(window.location.href);
     let changed = false;
-    if (isHostedWeb()) {
-      // The plaintext local-daemon bootstrap has no meaning on the relay's
-      // page: its `?token=` and `?daemon=` are dropped unread (ADR-098).
-      for (const name of ["token", "daemon"]) {
-        if (url.searchParams.has(name)) {
-          url.searchParams.delete(name);
-          changed = true;
+    if (!addressBarIsTrusted()) {
+      // A browser tab: the address bar never chooses the daemon. Every
+      // value is taken off it (duplicates too); the hosted web app drops
+      // them unread (ADR-098), any other tab only offers them (ADR-232).
+      const daemons = url.searchParams.getAll("daemon");
+      const tokens = url.searchParams.getAll("token");
+      if (daemons.length > 0 || tokens.length > 0) {
+        url.searchParams.delete("daemon");
+        url.searchParams.delete("token");
+        changed = true;
+        if (!isHostedWeb() && !url.searchParams.has("pair")) {
+          bootDaemonLink = { daemons, tokens };
         }
       }
     }
+    // Only a shell's own boot URL still has a `?token=` here (ADR-220).
     const token = url.searchParams.get("token");
     if (token) {
       memory.set(TOKEN_KEY, token);

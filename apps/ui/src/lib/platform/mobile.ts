@@ -45,6 +45,7 @@ import {
 } from "@/lib/store/appStore";
 import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
+import { readBrowserDaemonLink } from "./daemonLink";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink, recordAnsweredLaunchLinks } from "./linkOffer";
@@ -61,7 +62,14 @@ import {
 import { rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
-import { getSecret, peekSecret, prepareSecrets, setSecret, takeBootPairing } from "./secrets";
+import {
+  getSecret,
+  peekSecret,
+  prepareSecrets,
+  setSecret,
+  takeBootDaemonLink,
+  takeBootPairing,
+} from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
 const TOKEN_KEY = "rein.token";
@@ -458,6 +466,29 @@ async function offerBootPairing(): Promise<void> {
 }
 
 /**
+ * Offers the `?daemon=` / `?token=` a browser tab was opened with (ADR-232).
+ * Any web page, chat or email can link to the tab with its own daemon, so
+ * the address bar never chooses it: a link that changes nothing is simply
+ * gone from the address bar, any other is offered on Add a computer and
+ * stored only on the person's yes. A link that names a value twice or a
+ * daemon that cannot be dialed makes no offer, and the shell says why once.
+ * The desktop and phone shells and the hosted web app never get here
+ * (`takeBootDaemonLink` is null there).
+ */
+function offerBootDaemonLink(): void {
+  const link = takeBootDaemonLink();
+  if (link === null) return;
+  // Demo mode (ADR-069) dials no daemon at all.
+  if (isDemoMode()) return;
+  try {
+    const decision = readBrowserDaemonLink(link);
+    if (decision.kind === "daemon") offerPairingLink(decision);
+  } catch (error) {
+    launchFailures.push(error);
+  }
+}
+
+/**
  * The debug daemon pairing among the launch links, or null once a direct or
  * rein-connect link was offered. A broken one is reported, not hidden.
  *
@@ -600,6 +631,7 @@ export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
   if (isMobileShell) recordAnsweredLaunchLinks();
   await offerBootPairing();
+  offerBootDaemonLink();
   if (!isMobileShell) return;
   watchDeepLinks();
   // Android keeps the page running once the app is put away; iOS suspends it.

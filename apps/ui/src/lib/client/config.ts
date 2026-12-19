@@ -2,15 +2,17 @@ import { DEMO_SCENARIO, isDemoMode } from "@/features/demo/demoMode";
 import { readActiveRemote } from "@/features/remote/active";
 import { createRemoteTransportFactory } from "@/features/remote/remoteTransport";
 import { createWslPrimaryClient } from "@/features/wsl/wslClient";
+import { browserDaemon, DEFAULT_WS_URL } from "@/lib/platform/daemonLink";
 import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
-import { peekSecret } from "@/lib/platform/secrets";
+import { addressBarIsTrusted, peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
 import { clientProto, ReinRequestError } from "./errors";
 import type { MockComputer } from "./mockComputer";
 import { createSecureTransportFactory, hasStoredSecurity } from "./secure";
 import type { ClientOptions, Transport, TransportFactory } from "./types";
 
-export const DEFAULT_WS_URL = "ws://127.0.0.1:47800/ws";
+export { DEFAULT_WS_URL };
+
 const TOKEN_KEY = "rein.token";
 const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 
@@ -100,14 +102,18 @@ export function readBootConfig(): BootConfig {
   // address bar: any web page can link here with one for its own computer,
   // so boot only offers it (ADR-230). The hosted web app (ADR-098) has no
   // plaintext local-daemon mode either: it never takes a `?token=` or
-  // `?daemon=`, nor the token another page saved.
+  // `?daemon=`, nor the token another page saved. Any other browser tab
+  // never takes them from the address bar either: anything can link there,
+  // so they are only offered, and the daemon is the one the person said yes
+  // to (ADR-232). Only the desktop and phone shells, which write their own
+  // boot URL (ADR-220), read them from it.
   const hosted = isHostedWeb();
+  const shellAddress = !hosted && addressBarIsTrusted();
   const stored = peekSecret(PAIRING_URI_KEY);
   const pairing = stored !== null && !hostedRefusesPairing(stored) ? stored : null;
   const active = readActiveRemote();
-  const token = hosted ? null : (peekSecret(TOKEN_KEY) ?? params.get("token"));
-  const daemonUrl = hosted ? null : readDaemonUrl(params.get("daemon"));
-  const wslPrimaryRaw = hosted ? null : params.get("wsl_primary")?.trim() || null;
+  const { token, daemonUrl } = localDaemon(params, hosted, shellAddress);
+  const wslPrimaryRaw = shellAddress ? params.get("wsl_primary")?.trim() || null : null;
   // An explicit shell-provided WSL-only primary over loopback wins over a
   // previously saved direct pairing while keeping that pairing intact in the
   // secret store so switching back restores it (ADR-179).
@@ -120,17 +126,17 @@ export function readBootConfig(): BootConfig {
   return {
     mock: MOCK_ALLOWED && params.get("mock") === "1",
     scenario: params.get("scenario") ?? "default",
-    // `preparePlatform()` moves a `?token=` bootstrap value into the platform
-    // secret store and strips it from the address bar before this runs. The
-    // query fallback keeps non-browser callers and tests working.
+    // In a shell, `preparePlatform()` moves the boot URL's `?token=` into
+    // the platform secret store and strips it before this runs; the query
+    // fallback covers a shell whose store could not be written.
     token,
     daemonUrl,
     theme:
       queryTheme === "light" || queryTheme === "dark" || queryTheme === "system"
         ? queryTheme
         : null,
-    // A pairing link or a previously pinned daemon selects Noise. Plain
-    // `?daemon=` stays on the loopback WebSocket for backwards compatibility.
+    // A pairing link or a previously pinned daemon selects Noise. A plain
+    // daemon address stays on its WebSocket for backwards compatibility.
     secure: localSecure || active !== null,
     pairing,
     relay: params.get("relay"),
@@ -139,6 +145,29 @@ export function readBootConfig(): BootConfig {
     localSecure,
     wslPrimary,
   };
+}
+
+/**
+ * The plaintext daemon this page dials and its token: none in the hosted web
+ * app (ADR-098); the shell's own boot URL in the desktop and phone shells
+ * (ADR-220); in any other browser tab the daemon the person said yes to, or
+ * the default, never the address bar (ADR-232). A null `daemonUrl` means
+ * the default.
+ */
+function localDaemon(
+  params: URLSearchParams,
+  hosted: boolean,
+  shellAddress: boolean,
+): { token: string | null; daemonUrl: string | null } {
+  if (hosted) return { token: null, daemonUrl: null };
+  if (shellAddress) {
+    return {
+      token: peekSecret(TOKEN_KEY) ?? params.get("token"),
+      daemonUrl: readDaemonUrl(params.get("daemon")),
+    };
+  }
+  const browser = browserDaemon();
+  return { token: browser.token, daemonUrl: browser.saved ? browser.daemon : null };
 }
 
 /**

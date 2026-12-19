@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { directComputerInUse } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
+import { acceptDaemonLink, type DaemonLinkOffer } from "@/lib/platform/daemonLink";
 import {
   currentLinkOffer,
   type DirectLinkOffer,
@@ -46,7 +47,8 @@ async function accept(offer: LinkOffer): Promise<void> {
   const taken = takeLinkOffer(offer);
   if (taken === null) return;
   try {
-    await applyAddInput({ kind: taken.kind, raw: taken.raw });
+    if (taken.kind === "daemon") await acceptDaemonLink(taken);
+    else await applyAddInput({ kind: taken.kind, raw: taken.raw });
   } catch (error) {
     pushToast({
       variant: "error",
@@ -71,6 +73,7 @@ function OfferCard({
   rows,
   relation,
   changed = false,
+  warning = null,
   action,
 }: {
   offer: LinkOffer;
@@ -78,6 +81,8 @@ function OfferCard({
   rows: Array<{ label: string; value: string }>;
   relation: string;
   changed?: boolean;
+  /** A risk the person must read before saying yes. */
+  warning?: string | null;
   action: string;
 }) {
   const { t } = useTranslation("pairing");
@@ -98,6 +103,11 @@ function OfferCard({
       {changed ? (
         <p className="q-ac-note-body" role="status">
           {t("add.offer.changed")}
+        </p>
+      ) : null}
+      {warning ? (
+        <p className="q-ac-note-body" role="alert">
+          {warning}
         </p>
       ) : null}
       <p className="q-ac-note-body">{relation}</p>
@@ -174,6 +184,36 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
 }
 
 /**
+ * A browser tab opened with `?daemon=` / `?token=` (ADR-232). The title and
+ * the address row name the daemon in full; plain `ws://` off this computer
+ * is called out, since anyone on the way can read it. The token is never
+ * shown, only whether the link brings one.
+ */
+function DaemonOffer({ offer }: { offer: DaemonLinkOffer }) {
+  const { t } = useTranslation("pairing");
+  const rows = [{ label: t("add.offer.address"), value: offer.daemon }];
+  const relation = offer.tokenOnly
+    ? t("add.offer.daemonTokenReplaces")
+    : offer.token === null
+      ? t("add.offer.daemonReplacesNoToken", { current: offer.current })
+      : t("add.offer.daemonReplaces", { current: offer.current });
+  return (
+    <OfferCard
+      offer={offer}
+      title={
+        offer.tokenOnly
+          ? t("add.offer.daemonTokenTitle", { host: offer.host })
+          : t("add.offer.daemonTitle", { host: offer.host })
+      }
+      rows={rows}
+      relation={relation}
+      warning={offer.plaintextRemote ? t("add.offer.daemonPlaintext", { host: offer.host }) : null}
+      action={t("add.offer.connect")}
+    />
+  );
+}
+
+/**
  * A pairing link opened from outside the app, waiting for a yes (ADR-230). It
  * names the computer and where it is, says whether it is new or takes the
  * place of one, and acts only on the person's tap. "Don't connect" forgets
@@ -182,5 +222,7 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
 export function LinkOfferCard() {
   const offer = useSyncExternalStore(subscribeLinkOffer, currentLinkOffer, currentLinkOffer);
   if (offer === null) return null;
-  return offer.kind === "direct" ? <DirectOffer offer={offer} /> : <ConnectOffer offer={offer} />;
+  if (offer.kind === "direct") return <DirectOffer offer={offer} />;
+  if (offer.kind === "daemon") return <DaemonOffer offer={offer} />;
+  return <ConnectOffer offer={offer} />;
 }

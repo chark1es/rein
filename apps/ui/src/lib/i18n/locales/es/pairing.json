@@ -175,7 +175,13 @@
       "connectTitleServer": "¿Vincular con un ordenador de {{server}}?",
       "machine": "Equipo en el enlace",
       "changed": "El ordenador que usas cambió después de abrir este enlace. Vuelve a leerlo antes de conectar.",
-      "dismiss": "No conectar"
+      "dismiss": "No conectar",
+      "daemonTitle": "¿Conectar con el daemon de {{host}}?",
+      "daemonTokenTitle": "¿Usar un nuevo token de acceso para {{host}}?",
+      "daemonReplaces": "Este navegador usa ahora {{current}}. El enlace trae su propio token de acceso; solo se guarda si te conectas.",
+      "daemonReplacesNoToken": "Este navegador usa ahora {{current}}. El enlace no trae token de acceso, así que ese daemon podría rechazar este navegador. Tu token guardado no se le envía.",
+      "daemonTokenReplaces": "Es el daemon que usa este navegador. El enlace trae otro token de acceso, que sustituye al guardado solo si te conectas.",
+      "daemonPlaintext": "{{host}} no está en este ordenador y el enlace usa ws://, que no está cifrado: cualquiera en la red intermedia puede leer lo que le envíes."
     }
   },
   "approve": {
