@@ -1447,11 +1447,15 @@ fn spawn_event_bridge(
         // Whether the running turn showed anything: reply text, a tool call, a
         // plan or a raised hand. Reset when a prompt starts.
         let mut replied = false;
+        // Whether the running turn already reported a usage limit, which says
+        // why it showed nothing.
+        let mut limited = false;
         while let Some(event) = events.recv().await {
             let mapped: Vec<HarnessEvent> = match event {
                 AcpEvent::PromptStarted { generation } => {
                     running = Some(generation);
                     replied = false;
+                    limited = false;
                     Vec::new()
                 }
                 // An option change describes the session, not a turn. The
@@ -1485,6 +1489,7 @@ fn spawn_event_bridge(
                 AcpEvent::Notification { params, .. } => policy
                     .limit(&params.to_string())
                     .map(|signal| {
+                        limited |= running.is_some();
                         vec![HarnessEvent::LimitHit {
                             reset_at: signal.reset_at,
                             auto_resume: signal.reset_at.is_some(),
@@ -1577,7 +1582,10 @@ fn spawn_event_bridge(
                         // Every update the turn wrote is behind us, so an empty
                         // turn is known to be empty here and not in the prompt
                         // task, which can run ahead of this bridge.
-                        if !replied && let Some(message) = policy.empty_reply_failure {
+                        if !replied
+                            && !limited
+                            && let Some(message) = policy.empty_reply_failure
+                        {
                             fail_empty_reply(&mut events, message, &shared);
                         }
                     }
@@ -1607,7 +1615,16 @@ fn is_reply(event: &HarnessEvent) -> bool {
 ///
 /// Only a completed turn is changed: a Stop, a limit or an agent-reported
 /// failure already says what happened. A slash command may finish silently.
+/// A limit read from the turn's own text (a thought, say) settles as
+/// "completed" with a `LimitHit` beside it; that turn keeps its limit row and
+/// its auto-resume, and is not called empty.
 fn fail_empty_reply(events: &mut Vec<HarnessEvent>, message: &str, shared: &Arc<Mutex<AcpShared>>) {
+    if events
+        .iter()
+        .any(|event| matches!(event, HarnessEvent::LimitHit { .. }))
+    {
+        return;
+    }
     let Some(index) = events.iter().position(|event| {
         matches!(
             event,
@@ -1621,7 +1638,7 @@ fn fail_empty_reply(events: &mut Vec<HarnessEvent>, message: &str, shared: &Arc<
     };
     {
         let mut shared = lock(shared);
-        if !shared.reply_expected {
+        if !shared.reply_expected || shared.state == AgentState::RateLimited {
             return;
         }
         shared.state = AgentState::Error;
@@ -1647,8 +1664,9 @@ pub(crate) enum HandshakeError {
     /// The agent does not speak ACP as it was launched: it rejected the `acp`
     /// subcommand or one of its flags with a usage error, or answered
     /// `initialize` with "method not found". Only this may justify another
-    /// transport.
-    Unavailable(HarnessError),
+    /// transport. The second field is the agent's own usage-error line, cut
+    /// short and redacted, when it printed one.
+    Unavailable(HarnessError, Option<String>),
     /// ACP is there and failed for a real reason (sign-in, quota, a timeout, a
     /// crash). The error carries the agent's own words.
     Failed(HarnessError),
@@ -1685,10 +1703,13 @@ pub(crate) async fn handshake(
     let stderr = exit
         .as_ref()
         .map_or_else(|| client.stderr_tail(), |report| report.stderr.clone());
-    let unavailable = match &error {
-        AcpError::Rpc { code, .. } => *code == METHOD_NOT_FOUND,
-        AcpError::Closed { .. } => is_usage_error(&stderr),
-        _ => false,
+    let (unavailable, said) = match &error {
+        AcpError::Rpc { code, .. } => (*code == METHOD_NOT_FOUND, None),
+        AcpError::Closed { .. } => match usage_error_line(&stderr, &policy.label) {
+            Some(line) => (true, crate::models::stderr_summary(line)),
+            None => (false, None),
+        },
+        _ => (false, None),
     };
     let detail = match &exit {
         Some(report) => merged_detail(
@@ -1709,36 +1730,98 @@ pub(crate) async fn handshake(
         other => other,
     };
     Err(if unavailable {
-        HandshakeError::Unavailable(mapped)
+        HandshakeError::Unavailable(mapped, said)
     } else {
         HandshakeError::Failed(mapped)
     })
 }
 
-/// Whether an agent's stderr is a command-line usage error: the words the
-/// common argument parsers print for an unknown subcommand or flag.
-fn is_usage_error(stderr: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "unrecognized subcommand",
-        "unrecognized command",
-        "unknown subcommand",
-        "unknown command",
-        "no such command",
-        "no such subcommand",
-        "invalid choice",
-        "unexpected argument",
-        "unrecognized arguments",
-        "unrecognized argument",
-        "unrecognized option",
-        "unknown argument",
-        "unknown option",
-        "unknown flag",
-        "flag provided but not defined",
-    ];
-    stderr.lines().any(|line| {
-        let line = line.trim().to_ascii_lowercase();
-        line.starts_with("usage:") || MARKERS.iter().any(|marker| line.contains(marker))
+/// The words the common argument parsers print for an unknown subcommand or
+/// flag.
+const USAGE_MARKERS: &[&str] = &[
+    "unrecognized subcommand",
+    "unrecognized command",
+    "unknown subcommand",
+    "unknown command",
+    "no such command",
+    "no such subcommand",
+    "invalid choice",
+    "unexpected argument",
+    "unrecognized arguments",
+    "unrecognized argument",
+    "unrecognized option",
+    "unknown argument",
+    "unknown option",
+    "unknown flag",
+    "flag provided but not defined",
+];
+
+/// The line that makes an agent's stderr a command-line usage error, if any:
+/// the first line with a parser's unknown-subcommand or unknown-flag wording,
+/// or else the first usage synopsis.
+///
+/// A synopsis must have a parser's shape, `usage: <program> …` (the agent's
+/// own name, `program`) or `usage: <word> [`/`<`/`{`/`-…`, so account-usage
+/// wording such as "Usage: 100% of your daily quota used" is not one. Cobra
+/// puts the synopsis on the line after a bare `Usage:`, and that is read the
+/// same way. A lone `error:` line is not enough to accept a looser synopsis:
+/// quota and sign-in failures print one too.
+///
+/// Only stderr is read. An agent that prints its usage text on stdout leaves
+/// an empty stderr and is classified as a real failure: the transport closed
+/// before `initialize`, with its exit status. The ACP reader skips stdout lines
+/// that are not frames without keeping them, since they can hold anything, so
+/// they cannot decide this; a failure is the safe side, as it never hides a
+/// real error behind the stream-json fallback.
+fn usage_error_line<'a>(stderr: &'a str, program: &str) -> Option<&'a str> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(line) = lines.iter().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        USAGE_MARKERS.iter().any(|marker| lower.contains(marker))
+    }) {
+        return Some(line);
+    }
+    lines.iter().enumerate().find_map(|(index, line)| {
+        let lower = line.to_ascii_lowercase();
+        let rest = lower.strip_prefix("usage:")?.trim();
+        let synopsis = if rest.is_empty() {
+            lines.get(index + 1)?.to_ascii_lowercase()
+        } else {
+            rest.to_owned()
+        };
+        is_synopsis(&synopsis, program).then_some(*line)
     })
+}
+
+/// Whether the text after `usage:` reads as a parser's synopsis.
+fn is_synopsis(synopsis: &str, program: &str) -> bool {
+    let mut words = synopsis.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let program = program.trim().to_ascii_lowercase();
+    if !program.is_empty() && name == program {
+        return true;
+    }
+    let program_like = name.chars().any(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    program_like
+        && words
+            .next()
+            .is_some_and(|next| next.starts_with(['[', '<', '{', '-']))
+}
+
+#[cfg(test)]
+fn is_usage_error(stderr: &str) -> bool {
+    usage_error_line(stderr, "agy").is_some()
 }
 
 /// Names what a prompt that never reached the agent's stdin left behind.
@@ -2361,6 +2444,11 @@ mod tests {
             "error: unexpected argument '--process-per-session' found",
             "flag provided but not defined: -sandbox",
             "Usage: agy [OPTIONS] [PROMPT]",
+            "Usage: agy acp [OPTIONS]",
+            "usage: /opt/agy/bin/agy.exe chat",
+            "usage: agy-cli [-h] {chat,acp} ...",
+            "Usage: fake-acp <COMMAND>",
+            "Usage:\n  agy [flags]",
         ] {
             assert!(is_usage_error(usage), "{usage}");
         }
@@ -2370,6 +2458,13 @@ mod tests {
             "API usage: 100% of the daily quota",
             "usage limit reached; resets at 3:00 PM",
             "Authentication required: run agy login",
+            "Usage: 100% of your daily quota used",
+            "usage: 95% of quota [resets in 2h]",
+            "Usage: daily limit reached",
+            "Usage limit: 100%",
+            "Error: quota exhausted\nUsage: 100% of your daily quota used",
+            "Usage: exceeded for today, try again later",
+            "Usage:\n  100% of your weekly quota",
         ] {
             assert!(!is_usage_error(other), "{other}");
         }
@@ -2398,7 +2493,7 @@ mod tests {
             let result = super::handshake(&client, &policy()).await;
             let _keep = agent.await.expect("agent");
             match (result, unavailable) {
-                (Err(HandshakeError::Unavailable(_)), true) => {}
+                (Err(HandshakeError::Unavailable(..)), true) => {}
                 (Err(HandshakeError::Failed(error)), false) => {
                     assert!(error.to_string().contains(message), "{error}");
                 }
@@ -2445,7 +2540,7 @@ mod tests {
             let result = super::handshake(&client, &policy()).await;
             drop(agent_read);
             match (result, unavailable) {
-                (Err(HandshakeError::Unavailable(_)), true) => {}
+                (Err(HandshakeError::Unavailable(..)), true) => {}
                 (Err(HandshakeError::Failed(error)), false) => {
                     assert!(error.to_string().contains("OSError"), "{error}");
                 }

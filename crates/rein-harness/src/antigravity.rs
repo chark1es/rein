@@ -119,8 +119,9 @@ enum AcpStart {
     /// The session is open (boxed: it is far larger than an error).
     Started(Box<StartedAcpSession>),
     /// This `agy` does not speak ACP as rein launches it (see
-    /// [`HandshakeError::Unavailable`]); the error says what it printed.
-    Unavailable(HarnessError),
+    /// [`HandshakeError::Unavailable`]); the error says what it printed, and
+    /// the line is agy's own usage-error line when it printed one.
+    Unavailable(HarnessError, Option<String>),
 }
 
 impl AntigravityHarness {
@@ -139,9 +140,9 @@ impl AntigravityHarness {
         let policy = antigravity_policy();
         match crate::acp::handshake(&client, &policy).await {
             Ok(()) => {}
-            Err(HandshakeError::Unavailable(error)) => {
+            Err(HandshakeError::Unavailable(error, said)) => {
                 client.kill();
-                return Ok(AcpStart::Unavailable(error));
+                return Ok(AcpStart::Unavailable(error, said));
             }
             Err(HandshakeError::Failed(error)) => {
                 client.kill();
@@ -161,19 +162,43 @@ impl AntigravityHarness {
     }
 }
 
+/// The first agy release with `agy acp` as rein launches it.
+const FIRST_ACP_VERSION: (u64, u64, u64) = (1, 5, 0);
+
 /// The notice a stream-json fallback session shows first, naming what the
-/// person loses.
-fn fallback_notice(install: &HarnessInstall, spec: &SessionSpec) -> String {
+/// person loses and what agy said (`said`, already cut short and redacted).
+///
+/// An agy older than [`FIRST_ACP_VERSION`] (or one whose version rein cannot
+/// read) is told to update. A newer one that still refused the launch most
+/// likely dropped or renamed a flag rein passes, and updating would not help.
+fn fallback_notice(install: &HarnessInstall, spec: &SessionSpec, said: Option<&str>) -> String {
     let mode = stream_mode(spec);
     let edits = if mode == "plan" {
         " This thread asks for approvals, so it runs in plan mode and Antigravity cannot change files."
     } else {
         ""
     };
+    let said = said
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| format!(" (agy said: {line})"))
+        .unwrap_or_default();
+    let has_acp = crate::opencode::parse_semver(&install.version)
+        .is_some_and(|version| version >= FIRST_ACP_VERSION);
+    let (why, fix) = if has_acp {
+        (
+            "rein's launch flags were rejected by agy",
+            "Report this so rein can match this agy's flags.",
+        )
+    } else {
+        (
+            "this agy cannot run Antigravity's ACP mode",
+            "Update agy to get them back.",
+        )
+    };
     format!(
-        "This agy ({}) cannot run Antigravity's ACP mode, so rein uses its limited stream mode: \
-         no approval requests, and model or mode changes wait for the next session.{edits} \
-         Update agy to get them back.",
+        "Agy ({}): {why}{said}, so rein uses its limited stream mode: no approval requests, \
+         and model or mode changes wait for the next session.{edits} {fix}",
         install.version
     )
 }
@@ -306,16 +331,16 @@ impl Harness for AntigravityHarness {
                     .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
             match self.acp_session(client, &install, &spec).await? {
                 AcpStart::Started(session) => return Ok(session.into_session()),
-                AcpStart::Unavailable(error) if transport == TransportPreference::Acp => {
+                AcpStart::Unavailable(error, _) if transport == TransportPreference::Acp => {
                     return Err(error);
                 }
-                AcpStart::Unavailable(error) => {
+                AcpStart::Unavailable(error, said) => {
                     tracing::warn!(
                         target: "rein_harness::antigravity",
                         %error,
                         "this agy has no ACP mode; falling back to stream-json"
                     );
-                    notice = Some(fallback_notice(&install, &spec));
+                    notice = Some(fallback_notice(&install, &spec, said.as_deref()));
                 }
             }
         }
@@ -1085,6 +1110,199 @@ mod tests {
         );
     }
 
+    fn tool_call() -> String {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-1",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "t-1",
+                "title": "Read README.md", "kind": "read", "status": "completed"}
+        }})
+        .to_string()
+    }
+
+    /// A turn that only ran a tool showed the person something: it completes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tool_call_only_turn_completes() {
+        let events = run_turn("read the readme", vec![tool_call()], "end_turn").await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ToolCall { .. })),
+            "{events:?}"
+        );
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+    }
+
+    /// A turn whose only output was a permission request completes too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_permission_only_turn_completes() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
+                "params": {"sessionId": "s-1",
+                    "toolCall": {"toolCallId": "t-1", "title": "Edit main.rs", "kind": "edit"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]}}),
+            )
+            .await;
+            let answer = next_frame(&mut reader).await;
+            assert_eq!(answer["id"], 900, "{answer}");
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}),
+            )
+            .await;
+            let mut rest = String::new();
+            let _ = reader.read_line(&mut rest).await;
+        });
+        let mut session = crate::acp::session_start(
+            &client,
+            &acp_spec(workspace.path()),
+            antigravity_policy(),
+            workspace.path(),
+        )
+        .await
+        .expect("start session")
+        .into_session();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "edit main.rs".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                if let HarnessEvent::ApprovalRequested { approval_id, .. } = &event {
+                    session
+                        .respond_approval(approval_id, rein_protocol::ApprovalDecision::Deny, None)
+                        .await
+                        .expect("answer the request");
+                }
+                let done = matches!(event, HarnessEvent::TurnCompleted { .. });
+                seen.push(event);
+                if done {
+                    return;
+                }
+            }
+            panic!("the event stream ended before the turn completed: {seen:?}");
+        })
+        .await
+        .expect("the turn completes");
+        assert_eq!(status_of(&seen), TurnStatus::Completed, "{seen:?}");
+        assert!(errors_of(&seen).is_empty(), "{seen:?}");
+        let _ = session.shutdown().await;
+        agent.abort();
+    }
+
+    /// A limit with nothing else to show keeps its limit row and is not
+    /// rewritten into "ended without a reply", whether agy wrote it as a
+    /// thought or as a notification of its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_empty_turn_that_hit_a_limit_is_not_called_empty() {
+        let thought = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-1",
+            "update": {"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "rate limit reached, resets at 3:00 PM"}}
+        }})
+        .to_string();
+        let notification = json!({"jsonrpc": "2.0", "method": "agy/status", "params": {
+            "message": "rate limit reached, resets at 3:00 PM"
+        }})
+        .to_string();
+        for frame in [thought, notification] {
+            let events = run_turn("hello", vec![frame.clone()], "end_turn").await;
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::LimitHit { .. })),
+                "{frame}: {events:?}"
+            );
+            assert_ne!(
+                status_of(&events),
+                TurnStatus::Failed,
+                "{frame}: {events:?}"
+            );
+            assert!(errors_of(&events).is_empty(), "{frame}: {events:?}");
+        }
+    }
+
+    /// An empty turn the person stopped stays a Stop, never "no reply".
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_empty_turn_ended_by_stop_stays_interrupted() {
+        let events = run_turn("hello", Vec::new(), "cancelled").await;
+        assert_eq!(status_of(&events), TurnStatus::Interrupted, "{events:?}");
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+    }
+
+    /// The fallback notice repeats agy's own usage line, and only tells an
+    /// agy older than the first ACP release to update.
+    #[test]
+    fn the_fallback_notice_names_agy_words_and_the_right_fix() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let spec = acp_spec(workspace.path());
+        let install = |version: &str| HarnessInstall {
+            path: PathBuf::from("/usr/local/bin/agy"),
+            version: version.into(),
+        };
+        let line = "error: unexpected argument '--sandbox' found";
+
+        let new = fallback_notice(&install("1.5.20"), &spec, Some(line));
+        assert!(new.contains("launch flags were rejected by agy"), "{new}");
+        assert!(new.contains(&format!("agy said: {line}")), "{new}");
+        assert!(!new.contains("Update agy"), "{new}");
+
+        let old = fallback_notice(&install("1.4.2"), &spec, Some(line));
+        assert!(old.contains("Update agy"), "{old}");
+        assert!(!old.contains("launch flags"), "{old}");
+
+        let unknown = fallback_notice(&install("unknown"), &spec, None);
+        assert!(unknown.contains("Update agy"), "{unknown}");
+        assert!(!unknown.contains("agy said"), "{unknown}");
+    }
+
+    /// The usage line in the notice is cut short and has its secrets removed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_usage_line_is_bounded_and_redacted() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client_write, agent_read) = tokio::io::duplex(64 * 1024);
+        let (agent_write, client_read) = tokio::io::duplex(64 * 1024);
+        let stderr = crate::acp::StderrRing::new();
+        stderr.push(&format!(
+            "error: unexpected argument '--api_key=sk-abcdefghijklmnopqrstuvwxyz0123' {}",
+            "x".repeat(600)
+        ));
+        let client = AcpClient::start_for_test_with_stderr(
+            AcpClientConfig::new("/usr/local/bin/agy", workspace.path()),
+            client_read,
+            client_write,
+            stderr,
+        );
+        drop(agent_write);
+        let result = crate::acp::handshake(&client, &antigravity_policy()).await;
+        drop(agent_read);
+        let Err(HandshakeError::Unavailable(_, Some(said))) = result else {
+            panic!("expected a usage error with agy's line, got {result:?}");
+        };
+        assert!(said.starts_with("error: unexpected argument"), "{said}");
+        assert!(!said.contains("sk-abcdef"), "{said}");
+        assert!(
+            said.chars().count() <= 201,
+            "{} chars",
+            said.chars().count()
+        );
+    }
+
     /// A fake `agy` that logs each launch's first argument beside itself.
     #[cfg(unix)]
     fn fake_agy(dir: &Path, acp_branch: &str) -> HarnessInstall {
@@ -1167,6 +1385,10 @@ exit 0"#,
         match first {
             HarnessEvent::Notice { message } => {
                 assert!(message.contains("limited stream mode"), "{message}");
+                assert!(
+                    message.contains("agy said: error: unrecognized subcommand 'acp'"),
+                    "agy's own words: {message}"
+                );
                 assert!(
                     message.contains("plan mode"),
                     "an approval thread is told: {message}"

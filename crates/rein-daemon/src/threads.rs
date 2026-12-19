@@ -2757,10 +2757,10 @@ const NO_SWITCH_GENERATION: u64 = u64::MAX;
 /// transport close/exit, an approval, a session-started report and a
 /// controls-changed notice are naturally rare and never counted or dropped
 /// (`is_held_lifecycle`). A diagnostic
-/// `HarnessEvent::Error` is *not* exempt: the ACP bridge makes one from every
-/// unparseable stdout line, so an agent that floods garbage while the write is
-/// held counts against this same bound instead of growing the hold without
-/// limit. It shares the content bound rather than getting a cap of its own, and
+/// `HarnessEvent::Error` is *not* exempt: the ACP bridge makes one per unbroken
+/// run of 64 unparseable stdout lines, so an agent that floods garbage while
+/// the write is held counts against this same bound instead of growing the
+/// hold without limit. It shares the content bound rather than getting a cap of its own, and
 /// the first few diagnostics are kept because the hold starts empty.
 const HELD_PROMOTED_EVENTS: usize = 1024;
 
