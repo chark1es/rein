@@ -490,7 +490,9 @@ fn revision_arg(arguments: &Value) -> Result<u32, ToolError> {
         .and_then(|revision| u32::try_from(revision).ok())
         .filter(|revision| *revision >= 1)
         .ok_or_else(|| {
-            ToolError::invalid("`revision` is required: the revision you read from memory_get or memory_search")
+            ToolError::invalid(
+                "`revision` is required: the revision you read from memory_get or memory_search",
+            )
         })
 }
 
@@ -691,7 +693,9 @@ fn write_result(write: AgentWrite, handles: &Handles) -> CallToolResult {
             json!({"outcome": "archived", "ref": handles.of(&memory)}),
         ),
         AgentWrite::Stale { current_revision } => structured(
-            format!("It changed since you read it (now revision {current_revision}); get it again."),
+            format!(
+                "It changed since you read it (now revision {current_revision}); get it again."
+            ),
             json!({
                 "outcome": "stale",
                 "current_revision": current_revision,
@@ -1125,7 +1129,12 @@ mod tests {
         assert!(!names.iter().any(|name| name == "memory_feedback"));
         assert_eq!(
             OUTSIDE_READ_TOOLS,
-            ["memory_search", "memory_get", "memory_list", "memory_context"]
+            [
+                "memory_search",
+                "memory_get",
+                "memory_list",
+                "memory_context"
+            ]
         );
         assert_eq!(OUTSIDE_WRITE_TOOLS, ["memory_remember"]);
     }
@@ -1155,7 +1164,10 @@ mod tests {
             .unwrap();
         let schema = serde_json::to_value(&remember.input_schema).unwrap();
         assert_eq!(schema["required"], json!(["title", "body", "kind"]));
-        assert_eq!(schema["properties"]["scope"]["enum"], json!(["project", "global"]));
+        assert_eq!(
+            schema["properties"]["scope"]["enum"],
+            json!(["project", "global"])
+        );
         assert_eq!(schema["additionalProperties"], json!(false));
     }
 }

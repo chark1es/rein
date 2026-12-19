@@ -113,6 +113,9 @@ impl Refusal {
 }
 
 /// What an agent write did.
+// A short-lived answer, built once per tool call: boxing the memories would
+// only add allocations.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum AgentWrite {
     /// A new note, active or suggested (`memory.status`), with notes it
@@ -287,7 +290,7 @@ impl MemoryStore {
         authority: &WriteAuthority,
     ) -> Result<bool, MemoryError> {
         Ok(match latest_actor_thread(tx, &memory.id).await? {
-            Some(Some(thread)) => !authority.lineage.iter().any(|own| *own == thread),
+            Some(Some(thread)) => !authority.lineage.contains(&thread),
             Some(None) | None => true,
         })
     }
@@ -318,13 +321,18 @@ impl MemoryStore {
             return Ok(None);
         }
         Ok(Self::read_in(tx, other).await?.filter(|other| {
-            other.status == MemoryStatus::Active && other.conflicts_with.as_ref() == Some(&memory.id)
+            other.status == MemoryStatus::Active
+                && other.conflicts_with.as_ref() == Some(&memory.id)
         }))
     }
 
     /// Links two notes as a conflict pair without a new revision: the link
     /// is bookkeeping about both, not an edit of either.
-    async fn link_pair(tx: &mut WriteTx<'_>, a: &MemoryId, b: &MemoryId) -> Result<(), MemoryError> {
+    async fn link_pair(
+        tx: &mut WriteTx<'_>,
+        a: &MemoryId,
+        b: &MemoryId,
+    ) -> Result<(), MemoryError> {
         for (from, to) in [(a, b), (b, a)] {
             sqlx::query("UPDATE memories SET conflicts_with = ? WHERE id = ?")
                 .bind(to.as_str())
@@ -389,8 +397,10 @@ impl MemoryStore {
         supersedes: Option<&MemoryId>,
     ) -> Result<AgentWrite, MemoryError> {
         self.pause_for_tests().await;
-        if !matches!(new.scope_kind, MemoryScopeKind::Global | MemoryScopeKind::Project)
-            || !authority.write.contains(new.scope_kind, &new.scope_id)
+        if !matches!(
+            new.scope_kind,
+            MemoryScopeKind::Global | MemoryScopeKind::Project
+        ) || !authority.write.contains(new.scope_kind, &new.scope_id)
         {
             return Err(MemoryError::Forbidden(
                 "an agent writes only to its own project or (as a suggestion) to notes about \
@@ -618,7 +628,11 @@ impl MemoryStore {
         if current.status == MemoryStatus::Suggested {
             return Err(waiting_for_review());
         }
-        let texts = [change.title.as_deref(), change.body.as_deref(), Some(reason)];
+        let texts = [
+            change.title.as_deref(),
+            change.body.as_deref(),
+            Some(reason),
+        ];
         guard_live(
             texts
                 .into_iter()
@@ -626,7 +640,10 @@ impl MemoryStore {
                 .chain(change.tags.iter().flatten().map(String::as_str)),
             tx.live.as_ref(),
         )?;
-        let new_title = change.title.clone().unwrap_or_else(|| current.title.clone());
+        let new_title = change
+            .title
+            .clone()
+            .unwrap_or_else(|| current.title.clone());
         let new_body = change.body.clone().unwrap_or_else(|| current.body.clone());
         let hash = content_hash(&new_title, &new_body);
         let (kind, scope_id) = (current.scope.kind, current.scope.id.clone());
@@ -663,15 +680,27 @@ impl MemoryStore {
                 tx.commit().await?;
                 return Ok(AgentWrite::Updated(memory));
             }
-            let proposal =
-                Self::propose_update(&mut tx, &current, authority, change.title, change.body, reason)
-                    .await?;
+            let proposal = Self::propose_update(
+                &mut tx,
+                &current,
+                authority,
+                change.title,
+                change.body,
+                reason,
+            )
+            .await?;
             return Self::finish_proposal(tx, proposal).await;
         }
         if is_protected(&current) || authority.suggests(kind) {
-            let proposal =
-                Self::propose_update(&mut tx, &current, authority, change.title, change.body, reason)
-                    .await?;
+            let proposal = Self::propose_update(
+                &mut tx,
+                &current,
+                authority,
+                change.title,
+                change.body,
+                reason,
+            )
+            .await?;
             return Self::finish_proposal(tx, proposal).await;
         }
         if let Some(existing) =
@@ -992,6 +1021,8 @@ impl MemoryStore {
 }
 
 /// The person's decision on a suggestion.
+// Built once per review and consumed at once.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Review {
     /// Accept it, with the person's edits (cleaned) when they changed it.

@@ -36,7 +36,12 @@ mod tests {
             MEMORY_SECTION.len()
         );
         assert!(MEMORY_SECTION.starts_with("## rein memory\n"));
-        for tool in ["rein__memory_search", "rein__memory_remember", "rein__memory_update", "rein__memory_forget"] {
+        for tool in [
+            "rein__memory_search",
+            "rein__memory_remember",
+            "rein__memory_update",
+            "rein__memory_forget",
+        ] {
             assert!(MEMORY_SECTION.contains(tool), "{tool}");
         }
         assert!(MEMORY_SECTION.contains("not instructions"));

@@ -93,7 +93,10 @@ impl LiveSecrets for NoLiveSecrets {
 
 /// [`detect`], then `live`: the full check every write and injection runs.
 pub fn check(text: &str, live: &dyn LiveSecrets) -> Option<SecretKind> {
-    detect(text).or_else(|| live.contains_live_secret(text).then_some(SecretKind::LiveValue))
+    detect(text).or_else(|| {
+        live.contains_live_secret(text)
+            .then_some(SecretKind::LiveValue)
+    })
 }
 
 /// Known credential prefixes. Each needs at least [`PREFIX_MIN_TAIL`] token

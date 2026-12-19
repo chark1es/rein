@@ -887,7 +887,10 @@ async fn tokens_reach_only_their_own_project_and_thread() {
             json!({"title": "Alpha scratch", "body": "halfway", "kind": "fact", "scope": scope}),
         )
         .await;
-        assert!(tool_failed(&refused).contains("scope is project or global"), "{refused}");
+        assert!(
+            tool_failed(&refused).contains("scope is project or global"),
+            "{refused}"
+        );
     }
 
     client
@@ -1333,7 +1336,10 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "first run")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("Prefers terse answers (about you · by you · "));
+    assert!(
+        daemon.fakes.codex_prompts.get()[0]
+            .contains("Prefers terse answers (about you · by you · ")
+    );
     drop(client);
     let data_dir = daemon.data_dir.clone();
     daemon.stop().await;
@@ -1352,7 +1358,10 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
     client.send_message(&thread, "after the restart").await;
     let sent = daemon.fakes.codex_prompts.get();
     let last = sent.last().expect("a prompt after the restart");
-    assert!(last.contains("Prefers terse answers (about you · by you · "), "{last}");
+    assert!(
+        last.contains("Prefers terse answers (about you · by you · "),
+        "{last}"
+    );
     assert!(last.ends_with("after the restart"));
     daemon.stop().await;
 }

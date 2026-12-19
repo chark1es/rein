@@ -289,7 +289,9 @@ mod tests {
     fn an_entry_carries_its_handle_and_optional_suffixes() {
         let note = memory("Commit titles use Conventional Commits", "feat: and fix:");
         let plain = entry(&note, MemoryTier::Core);
-        assert!(plain.starts_with("[core m7k2q9a] Commit titles use Conventional Commits (project · by you · "));
+        assert!(plain.starts_with(
+            "[core m7k2q9a] Commit titles use Conventional Commits (project · by you · "
+        ));
         let full = entry_with(
             &note,
             MemoryTier::Relevant,
@@ -302,10 +304,14 @@ mod tests {
         );
         let lines: Vec<&str> = full.lines().collect();
         assert!(lines[0].starts_with("[relevant m7k2q9] "));
-        assert!(lines[0].ends_with(
-            "(conflicts with m3fq2a) (may be out of date: a file it names is gone)"
-        ));
-        assert_eq!(lines.last().copied(), Some("  matched: terms: commit titles"));
+        assert!(
+            lines[0]
+                .ends_with("(conflicts with m3fq2a) (may be out of date: a file it names is gone)")
+        );
+        assert_eq!(
+            lines.last().copied(),
+            Some("  matched: terms: commit titles")
+        );
     }
 
     #[test]

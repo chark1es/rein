@@ -58,7 +58,10 @@ pub fn handles_for<'a>(ids: impl IntoIterator<Item = &'a MemoryId>) -> HashMap<M
     assign(ids, HANDLE_CHARS)
 }
 
-fn assign<'a>(ids: impl IntoIterator<Item = &'a MemoryId>, base: usize) -> HashMap<MemoryId, String> {
+fn assign<'a>(
+    ids: impl IntoIterator<Item = &'a MemoryId>,
+    base: usize,
+) -> HashMap<MemoryId, String> {
     let mut sorted: Vec<&MemoryId> = ids.into_iter().collect();
     sorted.sort();
     sorted.dedup();
@@ -160,7 +163,10 @@ mod tests {
             first,
             handle(&id("mem_0193ab4f-0000-7000-8000-000000000001"))
         );
-        assert_ne!(first, handle(&id("mem_0193ab4f-0000-7000-8000-000000000002")));
+        assert_ne!(
+            first,
+            handle(&id("mem_0193ab4f-0000-7000-8000-000000000002"))
+        );
     }
 
     /// Two ids whose 6-character handles collide, found by search so the
@@ -183,7 +189,7 @@ mod tests {
         // A collision in a 3-character space is quick to find; the rule is
         // the same at any base length.
         let (a, b) = colliding_pair();
-        let mut sorted = vec![a.clone(), b.clone()];
+        let mut sorted = [a.clone(), b.clone()];
         sorted.sort();
         let one = assign([&a, &b], 3);
         let two = assign([&b, &a], 3);
@@ -191,8 +197,14 @@ mod tests {
         assert_eq!(one[&sorted[0]].len(), 4, "the earlier id keeps its length");
         assert!(one[&sorted[1]].len() > 4, "the later id is lengthened");
         assert!(one[&sorted[1]].starts_with(&one[&sorted[0]]));
-        assert_eq!(resolve(&one[&sorted[0]], &one), Resolved::One(sorted[0].clone()));
-        assert_eq!(resolve(&one[&sorted[1]], &one), Resolved::One(sorted[1].clone()));
+        assert_eq!(
+            resolve(&one[&sorted[0]], &one),
+            Resolved::One(sorted[0].clone())
+        );
+        assert_eq!(
+            resolve(&one[&sorted[1]], &one),
+            Resolved::One(sorted[1].clone())
+        );
     }
 
     #[test]

@@ -35,7 +35,9 @@ use crate::search::FtsQuery;
 
 mod authorized;
 
-pub use authorized::{AgentChange, AgentWrite, ForgetAs, Refusal, Review, Reviewed, WriteAuthority};
+pub use authorized::{
+    AgentChange, AgentWrite, ForgetAs, Refusal, Review, Reviewed, WriteAuthority,
+};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -410,7 +412,11 @@ pub(crate) const COLUMNS: &str = "m.id, m.kind, m.scope_kind, m.scope_id, m.titl
 /// Who stands behind a row: the person for their own origins, an outside
 /// agent for a write with neither a harness nor a thread (only the outside
 /// surface writes those), an agent otherwise.
-fn author_of(origin: MemoryOrigin, harness: Option<HarnessKind>, thread: Option<&str>) -> MemoryAuthor {
+fn author_of(
+    origin: MemoryOrigin,
+    harness: Option<HarnessKind>,
+    thread: Option<&str>,
+) -> MemoryAuthor {
     if origin.is_from_person() {
         MemoryAuthor::Person
     } else if harness.is_none() && thread.is_none() {

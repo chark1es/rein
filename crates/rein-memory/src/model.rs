@@ -252,10 +252,16 @@ mod tests {
             "Run the integration suite with make check",
             "it needs docker running",
         );
-        let other = ("Commit titles use Conventional Commits", "feat: fix: chore:");
+        let other = (
+            "Commit titles use Conventional Commits",
+            "feat: fix: chore:",
+        );
         assert!(similarity(base, restated, 0.0) >= SIMILAR_REFUSE);
         let middle = similarity(base, related, 0.0);
-        assert!((SIMILAR_ADVISE..SIMILAR_REFUSE).contains(&middle), "{middle}");
+        assert!(
+            (SIMILAR_ADVISE..SIMILAR_REFUSE).contains(&middle),
+            "{middle}"
+        );
         assert!(similarity(base, other, 0.0) < SIMILAR_ADVISE);
     }
 

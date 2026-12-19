@@ -11,15 +11,14 @@ mod service;
 mod settings;
 pub mod tools;
 
+pub use external::TurnReader;
 pub use inject::{
     MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
 };
-pub use external::TurnReader;
 pub use rein_memory::store::AgentWrite;
 pub use scope::ProjectResolver;
 pub use service::{
     AGENT_WRITES_PER_HOUR, AgentContext, DB_FILE, MemoryEvent, MemoryService, OutsideContext,
-    RememberInput, UpdateInput,
-    memory_off, proto,
+    RememberInput, UpdateInput, memory_off, proto,
 };
 pub use settings::MemorySettingsStore;

@@ -49,8 +49,7 @@ pub enum ToolOrigin {
 }
 
 fn is_rein_namespace(server: &str) -> bool {
-    server == rein_mcp::HUB_SERVER_NAME
-        || server == rein_protocol::legacy::LEGACY_MCP_SERVER_NAME
+    server == rein_mcp::HUB_SERVER_NAME || server == rein_protocol::legacy::LEGACY_MCP_SERVER_NAME
 }
 
 /// Classifies a tool call by its name (every harness's spelling).
@@ -79,7 +78,10 @@ pub fn classify(tool: &ToolCall) -> ToolOrigin {
             return ToolOrigin::Local;
         }
     }
-    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     const EXTERNAL: &[&str] = &["websearch", "webfetch", "fetch", "search_web", "browse"];
     if EXTERNAL.contains(&compact.as_str())
         || compact.starts_with("web")
@@ -205,7 +207,11 @@ impl TurnReader {
 
     /// Follows `events` until the sender closes. Cited notes are marked used
     /// in `store` when their turn completes.
-    pub async fn run(self: Arc<Self>, mut events: broadcast::Receiver<WireEvent>, store: MemoryStore) {
+    pub async fn run(
+        self: Arc<Self>,
+        mut events: broadcast::Receiver<WireEvent>,
+        store: MemoryStore,
+    ) {
         loop {
             match events.recv().await {
                 Ok(wire) => {
@@ -308,7 +314,11 @@ impl TurnReader {
     }
 
     /// Remembers the handles `memory_search` returned to `thread`.
-    pub fn note_searched(&self, thread: &ThreadId, handles: impl IntoIterator<Item = (String, MemoryId)>) {
+    pub fn note_searched(
+        &self,
+        thread: &ThreadId,
+        handles: impl IntoIterator<Item = (String, MemoryId)>,
+    ) {
         let mut state = self.lock();
         let track = state.track(thread);
         for (handle, id) in handles {
@@ -398,10 +408,20 @@ mod tests {
 
     #[test]
     fn tools_are_classified_across_harness_spellings() {
-        for name in ["WebFetch", "WebSearch", "web_search", "webfetch", "browser_navigate"] {
+        for name in [
+            "WebFetch",
+            "WebSearch",
+            "web_search",
+            "webfetch",
+            "browser_navigate",
+        ] {
             assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
         }
-        for name in ["mcp__github__create_issue", "github__list", "mcp__context7__docs"] {
+        for name in [
+            "mcp__github__create_issue",
+            "github__list",
+            "mcp__context7__docs",
+        ] {
             assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
         }
         for name in [
@@ -436,7 +456,10 @@ mod tests {
             &thread,
             &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
         );
-        assert!(waiting.await.unwrap(), "the WebFetch before the call counts");
+        assert!(
+            waiting.await.unwrap(),
+            "the WebFetch before the call counts"
+        );
     }
 
     #[tokio::test]
@@ -460,7 +483,11 @@ mod tests {
         let turn = TurnId::new("tu_1");
         reader.observe(&thread, &started(&thread, &turn));
         let started_at = std::time::Instant::now();
-        assert!(reader.external(&thread, Some(&turn), Duration::from_millis(40)).await);
+        assert!(
+            reader
+                .external(&thread, Some(&turn), Duration::from_millis(40))
+                .await
+        );
         assert!(started_at.elapsed() >= Duration::from_millis(40));
         // A turn the reader never saw start is not known to be clean.
         let unseen = TurnId::new("tu_unseen");

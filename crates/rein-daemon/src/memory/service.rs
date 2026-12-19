@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rein_memory::project::{ProjectIdentity, Unresolved};
-use rein_memory::retrieve::{Ranked, assemble, search};
 use rein_core::secrets::LiveSecrets;
 use rein_memory::handles::Resolved;
+use rein_memory::project::{ProjectIdentity, Unresolved};
+use rein_memory::retrieve::{Ranked, assemble, search};
 use rein_memory::store::{
     AgentChange, AgentWrite, Change, DeleteScope, ForgetAs, InjectionRecord, NewMemory, Refusal,
     Review, WriteAuthority,
@@ -1581,7 +1581,11 @@ impl MemoryService {
     }
 
     /// What a reference names inside a caller's visible set.
-    pub async fn resolve_in(&self, access: &Access, reference: &str) -> Result<Resolved, MemoryError> {
+    pub async fn resolve_in(
+        &self,
+        access: &Access,
+        reference: &str,
+    ) -> Result<Resolved, MemoryError> {
         self.store.resolve_ref(reference, access).await
     }
 
@@ -1702,9 +1706,7 @@ impl MemoryService {
             ),
             AgentWrite::Proposed(memory) => (vec![memory.id.clone()], MemoryChangeReason::Created),
             AgentWrite::Updated(memory) => (vec![memory.id.clone()], MemoryChangeReason::Updated),
-            AgentWrite::Archived(memory) => {
-                (vec![memory.id.clone()], MemoryChangeReason::Archived)
-            }
+            AgentWrite::Archived(memory) => (vec![memory.id.clone()], MemoryChangeReason::Archived),
             AgentWrite::Duplicate(_)
             | AgentWrite::Similar(_)
             | AgentWrite::Stale { .. }
