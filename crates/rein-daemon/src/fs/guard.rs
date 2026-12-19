@@ -94,5 +94,7 @@ mod tests {
             Err(FsError::Conflict(_))
         ));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        // A refused delete leaves no trash entry behind.
+        assert_eq!(fs::read_dir(root.join("trash")).unwrap().count(), 0);
     }
 }

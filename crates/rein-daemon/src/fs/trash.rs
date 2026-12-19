@@ -72,26 +72,8 @@ impl TrashStore {
             ));
         }
 
-        let id = Uuid::now_v7().to_string();
-        let folder = self.root.join(&id);
-        fs::create_dir_all(&folder).map_err(|error| FsError::Io(error.to_string()))?;
-        let name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "entry".into());
-        let payload = folder.join("payload");
-
-        let meta = TrashMeta {
-            original_path: rel.clone(),
-            workspace: workspace.display().to_string(),
-            deleted_at: Utc::now(),
-            name,
-        };
-        let json =
-            serde_json::to_vec_pretty(&meta).map_err(|error| FsError::Io(error.to_string()))?;
-        fs::write(folder.join("meta.json"), json)
-            .map_err(|error| FsError::Io(error.to_string()))?;
-
+        // Refuse before creating anything, so a refused delete leaves no
+        // trash entry without a payload behind.
         if let Some(version) = version {
             super::guard::direct(workspace, &rel)?;
             if !version.matches(target) {
@@ -100,14 +82,47 @@ impl TrashStore {
                 )));
             }
         }
-        fs::rename(target, &payload).map_err(|error| FsError::Io(error.to_string()))?;
+
+        let id = Uuid::now_v7().to_string();
+        let folder = self.root.join(&id);
+        fs::create_dir_all(&folder).map_err(|error| FsError::Io(error.to_string()))?;
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "entry".into());
+        let payload = folder.join("payload");
+        let meta = TrashMeta {
+            original_path: rel.clone(),
+            workspace: workspace.display().to_string(),
+            deleted_at: Utc::now(),
+            name,
+        };
+        let json =
+            serde_json::to_vec_pretty(&meta).map_err(|error| FsError::Io(error.to_string()))?;
+        let meta_path = folder.join("meta.json");
+        // Drops an entry that holds no payload, so it never lists as restorable.
+        let discard = || {
+            let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_dir(&folder);
+        };
+        if let Err(error) = fs::write(&meta_path, json) {
+            discard();
+            return Err(FsError::Io(error.to_string()));
+        }
+
+        if let Err(error) = fs::rename(target, &payload) {
+            discard();
+            return Err(FsError::Io(error.to_string()));
+        }
         // Check the entry actually moved, covering even a swap between the
         // last metadata check and rename. A hard link never clobbers a save.
         if version.is_some_and(|version| !version.matches(&payload)) {
             if super::guard::direct(workspace, &rel).is_ok()
                 && fs::hard_link(&payload, target).is_ok()
             {
-                let _ = fs::remove_file(&payload);
+                if fs::remove_file(&payload).is_ok() {
+                    discard();
+                }
                 return Err(FsError::Conflict(format!(
                     "{rel:?} changed during deletion and was restored. Reload and try again."
                 )));
