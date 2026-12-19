@@ -93,6 +93,32 @@ All notable changes to rein are recorded here. The format follows
   stray log line on agy's output no longer marks a good turn failed, and a turn that ends with no
   reply at all (how agy reports a mid-turn network drop) is a retryable failure, not an empty
   "completed" turn. See [docs/acp.md](docs/acp.md#antigravity-failures).
+- **Revert in Changes checks the selected turn and computer, and only offers what it can undo.**
+  Even in the HEAD view, Revert puts back the state from before the selected turn.
+  - Modified files: it restores a file the turn changed when rein holds a copy from before the
+    turn. That is the case when the agent's tools first looked at the file before anything in the
+    turn had changed it. It writes back exactly the text the diff shows, and only while the file
+    still matches the list.
+  - Files the turn created: Revert deletes them only when a checkpoint proves they didn't exist
+    before. That needs Labs › Rewind files with Edit from here, in a rein worktree.
+  - Everything else: for a file a shell command changed before any tool looked at it, a new file
+    without that checkpoint, or a computer that needs an update, the file's Revert button is off
+    and says why. Revert all counts and changes only the files that qualify, and is off when none
+    do.
+  - It refuses linked paths (OneDrive and other cloud placeholders on Windows aren't links), files
+    changed after review, and a path that has reappeared since the list loaded.
+  - Confirmation warns that later edits already in the list will be lost. Diffs load a few at a
+    time while the view is open (ADR-222).
+- **One part failing to draw no longer blanks the whole app.** The sidebar, the right panel, the
+  main view, dialogs, banners and the phone's panel sheet each recover on their own with Try
+  again, and anything else shows Try again, Reload and Copy details instead of an empty window.
+  One message block that fails to draw shows as its text instead of taking the thread down. If
+  the code for math, a question's answer fields or a plan cannot be fetched, they show plain text
+  and fields (with each choice and a Send button), so a pending question can still be answered;
+  the phone's approval sheet falls back to a plain answer form too. A subagent's hover card or an
+  MCP App that cannot load leaves the thread drawing. A file named like `x.__proto__` no
+  longer crashes the editor. On the phone, a downloaded interface counts as working only after a
+  few seconds without such an error, so a broken one rolls back on the next start.
 - **A PR's checks never read as passed while CI is still running.** A check read that fails or
   is rate limited part-way now fails as a whole instead of showing what was left (often one green
   deploy status), so a PR watch no longer tells the agent "the required checks passed" early or

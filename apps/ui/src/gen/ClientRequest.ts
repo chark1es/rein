@@ -806,7 +806,12 @@ content: string,
 /**
  * Etag the edit was based on; `None` writes only when the file is new.
  */
-base_etag: string | null, } | { "type": "fs_create", 
+base_etag: string | null, 
+/**
+ * The selected turn for a checkpoint-backed Revert (ADR-222).
+ * Send only with hello.guarded_revert.
+ */
+revert?: DiffAgainst, } | { "type": "fs_create", 
 /**
  * Host that owns the filesystem.
  */
@@ -850,7 +855,19 @@ workspace: string,
 /**
  * Workspace-relative path.
  */
-path: string, } | { "type": "fs_restore", 
+path: string, 
+/**
+ * Etag of the file the person saw. When set, the daemon refuses with
+ * `conflict` unless the path is still a file with exactly these
+ * bytes, so a revert never trashes edits made after the review was
+ * shown. An older daemon ignores it and deletes unconditionally.
+ */
+base_etag?: string, 
+/**
+ * The selected turn for a checkpoint-backed Revert (ADR-222).
+ * Send only with hello.guarded_revert.
+ */
+revert?: DiffAgainst, } | { "type": "fs_restore", 
 /**
  * Host that owns the filesystem.
  */

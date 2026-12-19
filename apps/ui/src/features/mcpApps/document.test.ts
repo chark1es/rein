@@ -116,7 +116,8 @@ describe("its class names", () => {
 describe("the lazy boundary", () => {
   it("loads the frame only for a call that carries an app", () => {
     const slot = readFileSync(new URL("./McpAppSlot.tsx", import.meta.url), "utf8");
-    expect(slot).toMatch(/lazy\(\(\) => import\("\.\/McpAppFrame"\)\)/);
+    // A retryable lazy import (ADR-222): a failed fetch never sticks.
+    expect(slot).toMatch(/lazyChunk\(\(\) => import\("\.\/McpAppFrame"\)/);
     expect(slot).not.toMatch(/from "\.\/(McpAppFrame|bridge|document|api)"/);
     expect(slot).toMatch(/if \(!toolCall\.mcp_app\) return null;/);
   });

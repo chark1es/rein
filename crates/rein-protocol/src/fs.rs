@@ -440,6 +440,13 @@ pub struct FsTurnFile {
     pub before_etag: Option<String>,
     /// Current etag, when the file still exists.
     pub after_etag: Option<String>,
+    /// What the pre-turn snapshot knows about the file. Only `absent` proves
+    /// the turn created it: a null `before_etag` also covers a file that
+    /// existed but was too large to keep, which a revert must never delete.
+    /// An older daemon omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub baseline: Option<DiffBaseline>,
 }
 
 /// The files one agent turn touched, with line counts for the review list.
@@ -462,6 +469,32 @@ pub struct FsTurnChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_file_from_an_older_daemon_has_no_baseline_and_a_new_one_round_trips() {
+        let older: FsTurnFile = serde_json::from_value(serde_json::json!({
+            "path": "big.bin",
+            "added": 0,
+            "removed": 0,
+            "before_etag": null,
+            "after_etag": "e1",
+        }))
+        .unwrap();
+        assert_eq!(older.baseline, None);
+        let value = serde_json::to_value(&older).unwrap();
+        assert!(value.get("baseline").is_none(), "{value}");
+
+        let created = FsTurnFile {
+            baseline: Some(DiffBaseline::Absent),
+            ..older
+        };
+        let value = serde_json::to_value(&created).unwrap();
+        assert_eq!(value["baseline"], "absent");
+        assert_eq!(
+            serde_json::from_value::<FsTurnFile>(value).unwrap(),
+            created
+        );
+    }
 
     #[test]
     fn diff_against_is_tagged_and_stable() {
