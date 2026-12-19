@@ -183,11 +183,13 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             });
             let value = match self.http.post_json(&self.graphql, &body).await {
                 Ok(value) => value,
+                // Only before any thread data arrived: a REST fallback after
+                // that would drop the resolution flags already read.
                 Err(
                     ForgeError::Unauthorized { .. }
                     | ForgeError::Forbidden { .. }
                     | ForgeError::NotFound(_),
-                ) => return Ok(None),
+                ) if cursor.is_none() => return Ok(None),
                 Err(error) => return Err(error),
             };
             if let Some(error) = graphql_rate_limit(&value) {

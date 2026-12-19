@@ -833,6 +833,27 @@ async fn github_only_access_errors_allow_graphql_fallback() {
 }
 
 #[tokio::test]
+async fn github_access_error_on_a_later_thread_page_never_falls_back_to_rest() {
+    // Page one carries a resolved thread. Falling back to REST when page two
+    // answers 403 would report that thread unresolved.
+    let mut first = fixture(GH_THREADS);
+    first["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"] =
+        json!(true);
+    let server = github_comments_server(
+        ResponseTemplate::new(403).set_body_json(json!({"message": "Forbidden"})),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert!(github_comments(&server).await.is_err());
+}
+
+#[tokio::test]
 async fn github_another_workflows_same_named_cancellation_survives() {
     let mut runs = fixture(GH_RUNS_SUPERSEDED);
     runs["check_runs"][1]["name"] = json!("release-dry-run");
