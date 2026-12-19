@@ -2648,18 +2648,19 @@ pub(crate) fn resume_item_id(turn_id: &TurnId) -> String {
 }
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
-/// for a subagent's child thread: its parent hears that the child stopped and
-/// decides, so the child is never continued behind its back. That includes a
-/// child another computer asked for (ADR-157), which has a subagent id but no
-/// parent here: its run is never continued or resumed after a restart, and
-/// its record ends failed with the reason, which that computer sees.
+/// for a child another computer asked for (ADR-157), which has a subagent id
+/// but no parent here: its run is never continued or resumed after a restart,
+/// and its record ends failed with the reason, which that computer sees. A
+/// child of a thread here is continued like any thread, and its subagent
+/// record keeps running through it (ADR-225); when rein will not continue it,
+/// the supervisor drops the mark and ends the record failed.
 fn restart_mark(
     record: &ThreadRecord,
     turn_id: &TurnId,
     cause: crate::journal::RestartCause,
     at: DateTime<Utc>,
 ) -> Option<crate::journal::InterruptedTurn> {
-    if record.meta.parent_thread_id.is_some() || record.meta.subagent_id.is_some() {
+    if record.meta.parent_thread_id.is_none() && record.meta.subagent_id.is_some() {
         return None;
     }
     // A continuation that is itself cut short is the same work, one restart
@@ -12850,6 +12851,9 @@ impl ThreadManager {
                         }
                     }
                     record.note_queue_change();
+                    // The person's Steer reached the provider: they wrote
+                    // again, so their Stop holds nothing back now (ADR-225).
+                    record.meta.restart.stopped_at = None;
                     let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
                     return Ok(queue_update(thread_id, &record, seq));
                 }
@@ -12942,6 +12946,9 @@ impl ThreadManager {
             // may have queued the same row; it is delivered once, not twice.
             record.drop_queued_row(message_id);
             record.note_queue_change();
+            // The person's Steer is in the turn, whoever wrote the row: they
+            // wrote again, so their Stop holds nothing back now (ADR-225).
+            record.meta.restart.stopped_at = None;
             let mut domain = Vec::new();
             let released = self
                 .inner
@@ -13214,6 +13221,11 @@ impl ThreadManager {
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
         record.meta.restart.queue_held = false;
+        // Send now is the person writing again, whoever wrote the row: a Stop
+        // before it no longer holds back what rein starts here on its own
+        // (ADR-225). Part of this start's append; a failed one restores it
+        // with the snapshot.
+        record.meta.restart.stopped_at = None;
         // The dispatch gate (ADR-144): a command for the harness's own goal
         // still waiting starts first, and this message, now at the front of
         // the queue, runs right after it.
@@ -13463,7 +13475,8 @@ impl ThreadManager {
                 }
             }
             if was_running {
-                if self.interrupt(&thread_id).await.is_err() {
+                // rein's own stop, not the person's: it marks nothing.
+                if self.request_stop(handle.clone(), None).await.is_err() {
                     continue;
                 }
                 let mut ended = false;
@@ -13775,7 +13788,50 @@ impl ThreadManager {
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
+        // The person's Stop: nothing rein would start on its own (a
+        // subagent's wake) starts here until they write again (ADR-225).
+        // Marked before the stop, so a wake that comes due while it lands
+        // is held back too, and taken back if the Stop is refused.
+        let previous = handle
+            .lock()
+            .await
+            .meta
+            .restart
+            .stopped_at
+            .replace(self.now());
+        if let Err(error) = self.request_stop(handle.clone(), None).await {
+            handle.lock().await.meta.restart.stopped_at = previous;
+            return Err(error);
+        }
+        if previous.is_none() {
+            // Not every Stop writes the thread (one that lands while the
+            // turn is already stopping, say), and a restart must keep the
+            // mark.
+            let mut record = handle.lock().await;
+            if record.meta.restart.stopped_at.is_some()
+                && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%thread_id, %error, "a Stop's mark was not saved");
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the running turn for rein itself (a parent agent cancelling its
+    /// child, a subagent's limit, a spawn rolled back): unlike the person's
+    /// [`Self::interrupt`], it leaves no Stop mark on the thread (ADR-225).
+    pub(crate) async fn stop_for_rein(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
         self.request_stop(handle, None).await
+    }
+
+    /// Whether the person pressed Stop on `thread_id` and has not sent it a
+    /// message since (ADR-225). rein's own automatic messages do not count.
+    pub async fn stopped_by_person(&self, thread_id: &ThreadId) -> bool {
+        match self.inner.handle(thread_id).await {
+            Ok(handle) => handle.lock().await.meta.restart.stopped_at.is_some(),
+            Err(_) => false,
+        }
     }
 
     async fn request_stop(
@@ -14882,6 +14938,22 @@ impl ThreadManager {
                 Err(error)
             }
         }
+    }
+
+    /// The turn the last restart cut short on `thread_id`, and whether rein
+    /// continues it on its own (ADR-117). `None` without a mark. A subagent
+    /// whose child is continued keeps running through it (ADR-225).
+    pub async fn restart_continuation(&self, thread_id: &ThreadId) -> Option<(TurnId, bool)> {
+        let enabled = self
+            .thread_lifecycle_settings()
+            .await
+            .continue_after_restart;
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let mark = record.meta.restart.interrupted.as_ref()?;
+        let blocked =
+            automatic_continue_block(&record, enabled, &self.inner.options.settings, self.now());
+        Some((mark.turn_id.clone(), blocked.is_none()))
     }
 
     /// The person's **Continue** for a turn a restart cut short (ADR-117).
@@ -18210,8 +18282,25 @@ impl Inner {
         // A test can hold the write here, after the record changed and before
         // it is durable, to close a socket in that exact window.
         self.pause_append(&domain).await;
+        // A message the person wrote ends their Stop's hold on what rein
+        // starts here on its own (ADR-225), in the append that accepts it:
+        // a send that fails its checks or its write leaves the Stop standing.
+        let stop_mark = if domain.iter().any(|event| {
+            matches!(
+                event,
+                ThreadEvent::MessageReceived {
+                    source: rein_core::MessageSource::User,
+                    ..
+                }
+            )
+        }) {
+            record.meta.restart.stopped_at.take()
+        } else {
+            None
+        };
         let _guard = self.emit_lock.lock().await;
         if let Some(message) = self.take_append_failure() {
+            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
             return Err(ManagerError::Internal(message));
         }
         let appended = match (receipt, pending_item, steer_item) {
@@ -18239,8 +18328,17 @@ impl Inner {
             }
             (None, None, None) => self.journal.append(&record.meta, &domain, &wire).await,
         };
-        let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
-        commit().await?;
+        let seqs = match appended {
+            Ok(seqs) => seqs,
+            Err(error) => {
+                record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
+                return Err(ManagerError::Internal(error.to_string()));
+            }
+        };
+        if let Err(error) = commit().await {
+            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
+            return Err(error);
+        }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
         record.dropped_approvals.drain(..flushed_approvals);
         record.last_signature = Some(SummarySignature::of(&summary));
@@ -34322,6 +34420,50 @@ mod tests {
             "no summary of a failed create: {upserts:?}"
         );
         assert!(manager.inner.threads.lock().await.is_empty());
+        manager.shutdown().await;
+    }
+
+    /// ADR-225: the person's message ends their Stop's hold only in the append
+    /// that accepts it. A send whose write fails leaves the Stop standing; the
+    /// next send that lands clears it.
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_stop_mark_and_a_landed_one_clears_it() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let thread_id = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create")
+            .thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        manager.interrupt(&thread_id).await.expect("stop");
+        assert!(manager.stopped_by_person(&thread_id).await);
+
+        manager.fail_next_append("disk full");
+        assert!(
+            manager
+                .send_message(&thread_id, "carry on".into(), Vec::new())
+                .await
+                .is_err(),
+            "the send's write fails"
+        );
+        assert!(
+            manager.stopped_by_person(&thread_id).await,
+            "a send that never landed leaves the Stop standing"
+        );
+
+        manager
+            .send_message(&thread_id, "carry on".into(), Vec::new())
+            .await
+            .expect("send");
+        assert!(
+            !manager.stopped_by_person(&thread_id).await,
+            "a landed send ends the hold"
+        );
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         manager.shutdown().await;
     }
 

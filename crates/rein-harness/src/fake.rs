@@ -2602,7 +2602,8 @@ impl Harness for FakeHarness {
             write_gate: self.write_gate.clone(),
             completion_gate: self.completion_gate.clone(),
             completion_gate_first_send: self.completion_gate_first_send,
-            interrupted: Arc::new(AtomicBool::new(false)),
+            interrupted: Arc::new(AtomicUsize::new(0)),
+            sent: Arc::new(AtomicUsize::new(0)),
             shutdown_count: self.shutdown_count.clone(),
             stream_end_gate: self.stream_end_gate.clone(),
             trailing_completion_gate: self.trailing_completion_gate.clone(),
@@ -2722,9 +2723,12 @@ pub struct FakeSession {
     completion_gate: Option<Gate>,
     /// Whether that gate also holds the session's first send.
     completion_gate_first_send: bool,
-    /// Whether a Stop already ended the current turn, so a gated completion
-    /// must not publish a second one.
-    interrupted: Arc<AtomicBool>,
+    /// The send whose turn a Stop last ended (0 for none), so that turn's
+    /// gated completion does not publish a second end. A later turn's
+    /// completion still publishes.
+    interrupted: Arc<AtomicUsize>,
+    /// How many sends this session took, shared with its interrupt handle.
+    sent: Arc<AtomicUsize>,
     /// A shared count of shutdowns this session reported.
     shutdown_count: Option<ShutdownCount>,
     /// A test-controlled latch before the stream ends.
@@ -3050,6 +3054,7 @@ impl HarnessSession for FakeSession {
             return Ok(());
         }
         self.sends += 1;
+        self.sent.store(self.sends, Ordering::SeqCst);
         if let Some(sessions) = &self.native_sessions {
             // The provider names its turn before it does anything with the
             // prompt, so the daemon records the id with this turn.
@@ -3413,11 +3418,13 @@ impl HarnessSession for FakeSession {
         let interrupt_count = self.interrupt_count.clone();
         let interrupt_failures = self.interrupt_failures.clone();
         let interrupted = self.interrupted.clone();
+        let sent = self.sent.clone();
         Some(crate::InterruptHandle::new(move || {
             let sender = sender.as_ref().and_then(|sender| sender.upgrade());
             let interrupt_count = interrupt_count.clone();
             let interrupt_failures = interrupt_failures.clone();
             let interrupted = interrupted.clone();
+            let sent = sent.clone();
             async move {
                 if let Some(count) = &interrupt_count {
                     count.0.fetch_add(1, Ordering::SeqCst);
@@ -3442,7 +3449,7 @@ impl HarnessSession for FakeSession {
                     InterruptMode::Ignored => return Ok(()),
                     InterruptMode::Hangs => std::future::pending::<()>().await,
                 }
-                interrupted.store(true, Ordering::SeqCst);
+                interrupted.store(sent.load(Ordering::SeqCst), Ordering::SeqCst);
                 send_opt(
                     &sender,
                     HarnessEvent::TurnCompleted {
@@ -3622,9 +3629,10 @@ impl FakeSession {
                 let gate = gate.clone();
                 let sender = self.sender.clone();
                 let interrupted = Arc::clone(&self.interrupted);
+                let turn = self.sends;
                 tokio::spawn(async move {
                     gate.wait().await;
-                    if !interrupted.load(Ordering::SeqCst) {
+                    if interrupted.load(Ordering::SeqCst) < turn {
                         send_opt(&sender, event);
                     }
                 });

@@ -39,6 +39,8 @@ struct FakeAgents {
     stop_error: Mutex<Option<String>>,
     /// Keeps a stopped turn running until cleared.
     wedged: std::sync::atomic::AtomicBool,
+    /// The time limit each wait was given, in order.
+    timeouts: Mutex<Vec<Duration>>,
 }
 
 #[async_trait]
@@ -88,8 +90,9 @@ impl AgentHost for FakeAgents {
         &self,
         thread_id: &ThreadId,
         mut cancel: watch::Receiver<bool>,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> AgentEnd {
+        self.timeouts.lock().unwrap().push(timeout);
         if self.hold.load(std::sync::atomic::Ordering::Relaxed) {
             tokio::select! {
                 _ = self.release.notified() => {}
@@ -2131,5 +2134,85 @@ async fn a_failed_schedule_read_after_a_crash_never_fires_the_cancelled_resume()
             .expect("read stops")
             .is_empty(),
         "the settled stop is still saved"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_agent_step_keeps_its_deadline_across_a_restart() {
+    let h = Harness::new().await;
+    h.write(
+        "w",
+        &format!(
+            "version = 1\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{}\"\nprompt = \"go\"\ntimeout = \"30m\"\n",
+            project(&h)
+        ),
+    )
+    .await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let run = h.start("w", &[]).await;
+    h.until(&run, "the turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    let first_wait = async {
+        loop {
+            if let Some(first) = h.agents.timeouts.lock().unwrap().first().copied() {
+                return first;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let first = tokio::time::timeout(Duration::from_secs(5), first_wait)
+        .await
+        .expect("the first wait");
+    assert!(
+        first <= Duration::from_secs(30 * 60) && first >= Duration::from_secs(29 * 60),
+        "the first wait has the whole limit: {first:?}"
+    );
+
+    // The daemon comes back 20 minutes later (an update, say): the step has
+    // ten minutes left, not a fresh thirty.
+    let restarted = h
+        .service
+        .restarted_with_clock_for_tests(
+            h.dir.path(),
+            Arc::new(Ahead(chrono::Duration::minutes(20))),
+        )
+        .await;
+    restarted.start();
+    let resumed_wait = async {
+        loop {
+            if let Some(second) = h.agents.timeouts.lock().unwrap().get(1).copied() {
+                return second;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let resumed = tokio::time::timeout(Duration::from_secs(10), resumed_wait)
+        .await
+        .expect("the resumed wait");
+    assert!(
+        resumed <= Duration::from_secs(10 * 60) && resumed >= Duration::from_secs(9 * 60),
+        "the resumed step waits {resumed:?}"
+    );
+    h.agents.release.notify_waiters();
+    restarted.shutdown().await;
+}
+
+#[test]
+fn an_agent_step_past_its_deadline_has_no_time_left() {
+    let now = chrono::Utc::now();
+    let limit = Duration::from_secs(1800);
+    assert_eq!(super::remaining_time(limit, None, now), limit);
+    assert_eq!(
+        super::remaining_time(limit, Some(now - chrono::Duration::minutes(45)), now),
+        Duration::ZERO
+    );
+    // A wall clock that stepped back never stretches the limit.
+    assert_eq!(
+        super::remaining_time(limit, Some(now + chrono::Duration::minutes(5)), now),
+        limit
     );
 }

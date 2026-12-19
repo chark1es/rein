@@ -518,8 +518,9 @@ async fn a_turn_cut_short_again_and_again_stops_continuing_on_its_own() {
 }
 
 /// Each condition that must wait for the person's Continue keeps the
-/// automatic pass from sending anything, and a subagent's child thread is
-/// never marked at all: its parent decides (ADR-117).
+/// automatic pass from sending anything. A subagent's child of a thread here
+/// is marked like any thread (ADR-225); one another computer asked for never
+/// is (ADR-157).
 #[tokio::test]
 async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
     let stopped = cut_short(HarnessKind::Codex, true, false).await;
@@ -573,11 +574,17 @@ async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
         assert!(held.awaiting_person);
         record.state.pending_approval = false;
 
-        // A subagent's child is never marked.
+        // A subagent's child of a thread here is marked, so its record can
+        // keep running through the continuation (ADR-225).
         record.meta.parent_thread_id = Some(ThreadId::new("th_parent"));
+        record.meta.subagent_id = Some(SubagentId::new("sa_local"));
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now).is_some());
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Crashed, now).is_some());
+        // One another computer asked for has no parent here, and never is.
+        record.meta.parent_thread_id = None;
         assert!(restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now).is_none());
         assert!(restart_mark(&record, &mark.turn_id, RestartCause::Crashed, now).is_none());
-        record.meta.parent_thread_id = None;
+        record.meta.subagent_id = None;
 
         // Leave it waiting on an approval for the real pass below.
         if let Some(waiting) = record.meta.restart.interrupted.as_mut() {

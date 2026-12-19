@@ -75,6 +75,15 @@ pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 /// covers a system clock or time-zone change on a daemon with no tasks.
 const IDLE_WAKE: Duration = Duration::from_secs(3600);
 
+/// Longest single sleep of the runner, even with a slot armed further out.
+///
+/// Tokio's timer runs on the monotonic clock, which stops while Linux and
+/// macOS are suspended: a sleep armed for a slot 15 hours out still has 15
+/// awake hours to go after the lid opens. Sleeping in bounded slices and
+/// re-reading the wall clock after each one makes a slot that came due during
+/// a suspend fire within one slice of waking.
+const MAX_RUNNER_SLEEP: Duration = Duration::from_secs(60);
+
 /// First wait after a run that could not be recorded.
 const RETRY_BASE_SECS: i64 = 30;
 
@@ -801,10 +810,7 @@ impl ScheduleService {
                 service.run_due().await;
                 let now = inner.clock.now();
                 let next = service.next_due().await;
-                let wait = next
-                    .map(|at| (at - now).to_std().unwrap_or(Duration::ZERO))
-                    .unwrap_or(IDLE_WAKE)
-                    .max(Duration::from_millis(1));
+                let wait = runner_wait(now, next);
                 tokio::select! {
                     _ = inner.wake.notified() => {}
                     _ = tokio::time::sleep(wait) => {}
@@ -965,7 +971,7 @@ impl ScheduleService {
                 // backoff would leave the old slot armed, and every backoff
                 // would start another thread.
                 if !matches!(task.schedule, ScheduleSpec::Once { .. })
-                    && let Err(error) = self.advance(&task, self.inner.clock.now())
+                    && let Err(error) = self.advance(&task, self.inner.clock.now().max(expected))
                 {
                     return Err(AdmissionError::Uncomputable(error.to_string()));
                 }
@@ -1427,7 +1433,12 @@ impl ScheduleService {
                         task.once_consumed = task.once_consumed_slot.is_some();
                         task.next_run_at = None;
                     } else {
-                        match self.advance(&task, now) {
+                        // Counted from the slot when the wall clock stepped
+                        // back behind it since admission (WSL2 does after a
+                        // host sleep): `next_after` is strictly after, so it
+                        // can never hand back the slot that just fired.
+                        let after = run.scheduled_for.map_or(now, |slot| now.max(slot));
+                        match self.advance(&task, after) {
                             Ok(next) => task.next_run_at = next,
                             Err(error) => {
                                 return Err(self.defer(task, now, error.to_string()).await);
@@ -1950,6 +1961,20 @@ struct PendingWrite {
     /// Whether this run also pauses the task, as one write.
     pause: bool,
     due_at: DateTime<Utc>,
+}
+
+/// How long the runner sleeps before its next pass: until the next slot, but
+/// never longer than [`MAX_RUNNER_SLEEP`] while one is armed, so a suspend
+/// cannot push a slot back by its own length.
+fn runner_wait(now: DateTime<Utc>, next: Option<DateTime<Utc>>) -> Duration {
+    next.map(|at| {
+        (at - now)
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_RUNNER_SLEEP)
+    })
+    .unwrap_or(IDLE_WAKE)
+    .max(Duration::from_millis(1))
 }
 
 /// The wait before retrying a run whose recording failed.

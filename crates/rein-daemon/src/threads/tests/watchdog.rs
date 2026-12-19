@@ -210,6 +210,12 @@ async fn a_retry_then_silence_fails_the_turn_once_and_the_queue_moves() {
         )],
         "one row, the retry's words, not retryable"
     );
+    // The watchdog's stop is rein's, not the person's: it leaves no Stop
+    // mark, so a subagent finishing later still wakes this thread (ADR-225).
+    assert!(
+        !run.manager.stopped_by_person(&run.thread_id).await,
+        "a stalled turn's stop is not the person's Stop"
+    );
 
     // B runs to the end on a fresh session.
     let (_, b) = tokio::time::timeout(
@@ -238,6 +244,9 @@ async fn a_retry_then_silence_fails_the_turn_once_and_the_queue_moves() {
 #[tokio::test]
 async fn progress_after_a_retry_keeps_the_turn_alive() {
     let run = Stalling::start(FakeHarness::new()).await;
+    // A Stop mark standing on the thread (ADR-225) is the person's: a
+    // provider's retry, progress or output never ends it.
+    run.handle.lock().await.meta.restart.stopped_at = Some(run.clock.now());
     run.emit(retry(), |record| {
         record
             .active
@@ -245,6 +254,10 @@ async fn progress_after_a_retry_keeps_the_turn_alive() {
             .is_some_and(|active| active.window.retry_view().is_some())
     })
     .await;
+    assert!(
+        run.manager.stopped_by_person(&run.thread_id).await,
+        "a published retry keeps the Stop mark"
+    );
     run.after(chrono::Duration::minutes(10)).await;
     run.emit(
         HarnessEvent::TextDelta {
@@ -268,6 +281,10 @@ async fn progress_after_a_retry_keeps_the_turn_alive() {
     tokio::task::yield_now().await;
     run.after(chrono::Duration::minutes(10)).await;
     assert!(run.still_running().await);
+    assert!(
+        run.manager.stopped_by_person(&run.thread_id).await,
+        "retry, progress and output keep the Stop mark"
+    );
     run.gate.release();
 }
 

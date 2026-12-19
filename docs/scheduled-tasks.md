@@ -94,6 +94,15 @@ If the daemon was down at a due time, the task runs once when it starts, not
 once for every missed slot. Its next run is then computed from the current
 time, so a long outage does not produce a burst.
 
+A slot that comes due while the computer sleeps runs within a minute of it
+waking. The timer re-reads the clock at least once a minute rather than
+sleeping until the next slot, because on Linux and macOS a sleeping computer's
+timers stop, and a daily 09:00 task would otherwise run hours late.
+
+A clock that steps back after a slot was picked (WSL does after the Windows
+host sleeps) never runs that slot twice: the next slot is counted from
+whichever is later, the slot or the clock.
+
 A task whose previous run is still working, or whose slot is already being
 started, skips its slot and records the skip in the history. Admission is
 atomic: it rechecks that the task is still enabled, still due and not already

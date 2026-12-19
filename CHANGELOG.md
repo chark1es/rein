@@ -90,6 +90,21 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
+  child finishes while its parent thread is idle, rein sends the parent one message with the
+  result, which starts its next turn, as T3 Code does; a result the parent already read is not
+  sent again. After you press Stop on the parent, children that finish don't wake it until you
+  write to it again (a new message, or Send now or Steer on a queued one); those results are not
+  sent later. The parent's turn keeps the permission
+  limit of the agent that started the child (ADR-225).
+- **Updating rein no longer fails running subagents.** A daemon restart continues a running
+  subagent's child like any other thread, and the subagent finishes normally (ADR-225).
+- **OpenCode parents no longer time out waiting for a subagent.** `get_subagent_result` answers
+  within 45 seconds ("still running" when the child is slow), and a long result comes in pages.
+- **A scheduled task fires on time after the computer sleeps.** A slot that came due during sleep
+  runs within a minute of waking instead of hours later, and a clock that steps back (WSL after the
+  host sleeps) never runs a slot twice.
+- **A workflow agent step's time limit holds across restarts** instead of starting over each time.
 - **A turn whose agent goes silent ends instead of running forever.** When Claude Code, Codex,
   OpenCode or an ACP agent stops answering in the middle of a turn (a gateway that holds the
   request open, a retry that never comes back, an Antigravity prompt left unanswered), rein stops

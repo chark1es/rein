@@ -1022,6 +1022,71 @@ async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_ma
 /// A child sent to another computer with no model runs on that computer's
 /// own default, never on the parent's model: the two computers' catalogues
 /// for the same harness need not share a model.
+/// ADR-225: a child on another computer that finishes after its parent's
+/// turn ended wakes the parent here once, as a child on this computer does.
+#[tokio::test]
+async fn a_finished_remote_child_wakes_its_idle_parent_once() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let idle = || async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while b.manager.turn_in_flight(&parent).await {
+            assert!(tokio::time::Instant::now() < deadline, "never idle");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let wakes = || async {
+        b.manager
+            .get_thread(&parent, 0)
+            .await
+            .expect("parent")
+            .events
+            .into_iter()
+            .filter_map(|wire| match wire.event {
+                rein_protocol::Event::ItemCompleted {
+                    item: rein_protocol::Item::Message { text, .. },
+                    ..
+                } if text.starts_with("[rein] ") && text.contains("finished while this thread") => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    idle().await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "port it"))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let first = loop {
+        let found = wakes().await;
+        if let Some(first) = found.first() {
+            break first.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the parent was never told its remote child finished"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(first.contains(id.as_str()), "{first}");
+    assert!(first.contains("[completed]"), "{first}");
+    idle().await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(wakes().await.len(), 1, "one wake per result");
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
     let (codex, models) = FakeHarness::new()
