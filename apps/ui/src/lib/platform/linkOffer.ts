@@ -24,6 +24,7 @@
 
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
+import type { DaemonLinkOffer } from "./daemonLink";
 import { markDelivered } from "./deliveredLinks";
 
 /** The directly paired computer a direct offer would take the place of. */
@@ -50,6 +51,8 @@ export type DirectLinkOffer = {
 
 export type LinkOffer =
   | DirectLinkOffer
+  /** A browser tab's `?daemon=` / `?token=` link (ADR-230). */
+  | DaemonLinkOffer
   | {
       kind: "connect";
       raw: string;

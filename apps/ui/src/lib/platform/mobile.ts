@@ -45,6 +45,12 @@ import {
 } from "@/lib/store/appStore";
 import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
+import {
+  browserDaemon,
+  browserWayIn,
+  readBrowserDaemonLink,
+  saveBrowserDaemon,
+} from "./daemonLink";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink, recordAnsweredLaunchLinks } from "./linkOffer";
@@ -61,7 +67,15 @@ import {
 import { rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
-import { getSecret, peekSecret, prepareSecrets, setSecret, takeBootPairing } from "./secrets";
+import {
+  addressBarIsTrusted,
+  getSecret,
+  peekSecret,
+  prepareSecrets,
+  setSecret,
+  takeBootDaemonLink,
+  takeBootPairing,
+} from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
 const TOKEN_KEY = "rein.token";
@@ -227,12 +241,20 @@ export async function commitPairing(
   pairing: Pairing,
   { reload = false, beforeMount = false }: { reload?: boolean; beforeMount?: boolean } = {},
 ): Promise<void> {
-  const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
   const daemonChanged = url.searchParams.get("daemon") !== pairing.daemon;
 
-  await setSecret(TOKEN_KEY, pairing.token);
-  await setSecret(PAIRING_KEY, JSON.stringify(pairing));
+  let tokenChanged: boolean;
+  if (addressBarIsTrusted()) {
+    tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
+    await setSecret(TOKEN_KEY, pairing.token);
+    await setSecret(PAIRING_KEY, JSON.stringify(pairing));
+  } else {
+    // A browser tab (ADR-230): `rein.token` belongs to the default daemon
+    // only, so another daemon's token goes in its own record.
+    tokenChanged = browserDaemon().token !== pairing.token;
+    await saveBrowserDaemon(pairing.daemon, pairing.token);
+  }
   // Clean up anything a pre-ADR-038 build left behind, including the token
   // from a dev deep link that put it in the address bar.
   try {
@@ -458,6 +480,32 @@ async function offerBootPairing(): Promise<void> {
 }
 
 /**
+ * Offers the `?daemon=` / `?token=` a browser tab was opened with (ADR-230).
+ * Any web page, chat or email can link to the tab with its own daemon, so
+ * the address bar never chooses it: a link that changes nothing is simply
+ * gone from the address bar, any other is offered on Add a computer and
+ * stored only on the person's yes. A link that names a value twice or a
+ * daemon that cannot be dialed makes no offer, and the shell says why once.
+ * The desktop and phone shells and the hosted web app never get here
+ * (`takeBootDaemonLink` is null there).
+ */
+async function offerBootDaemonLink(): Promise<void> {
+  const link = takeBootDaemonLink();
+  if (link === null) return;
+  // Demo mode (ADR-069) dials no daemon at all.
+  if (isDemoMode()) return;
+  try {
+    // Measured against what boot really dials: a direct pairing or a
+    // rein-connect computer in front is named on the card, and gives way on
+    // a yes.
+    const decision = readBrowserDaemonLink(link, browserDaemon(await browserWayIn()));
+    if (decision.kind === "daemon") offerPairingLink(decision);
+  } catch (error) {
+    launchFailures.push(error);
+  }
+}
+
+/**
  * The debug daemon pairing among the launch links, or null once a direct or
  * rein-connect link was offered. A broken one is reported, not hidden.
  *
@@ -600,6 +648,7 @@ export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
   if (isMobileShell) recordAnsweredLaunchLinks();
   await offerBootPairing();
+  await offerBootDaemonLink();
   if (!isMobileShell) return;
   watchDeepLinks();
   // Android keeps the page running once the app is put away; iOS suspends it.

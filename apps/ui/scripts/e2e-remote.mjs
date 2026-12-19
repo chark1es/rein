@@ -38,6 +38,21 @@ const dockerCandidates = [
   "/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe",
 ].filter(Boolean);
 
+/**
+ * Opens the UI on the daemon at `url` (`?token=&daemon=`). A browser tab asks
+ * before a link chooses its daemon (ADR-230): the first visit in a browser
+ * profile answers that card, and the page starts again on the daemon; later
+ * visits with the same link change nothing and ask nothing.
+ */
+async function openDaemonUi(page, url, { firstVisit }) {
+  await page.goto(url);
+  if (!firstVisit) return;
+  await page.getByRole("heading", { name: /^Connect to the daemon at / }).waitFor();
+  await Promise.all([
+    page.waitForEvent("load"),
+    page.getByRole("button", { name: "Connect", exact: true }).click(),
+  ]);
+}
 function freePort() {
   return new Promise((resolvePort, reject) => {
     const server = createServer();
@@ -550,9 +565,11 @@ async function main() {
       socket.on("close", () => logs.push(`ws ${url} closed\n`));
     });
 
-    await page.goto(
+    await openDaemonUi(
+      page,
       `${uiOrigin}/?token=${encodeURIComponent(token)}` +
         `&daemon=${encodeURIComponent(`ws://127.0.0.1:${daemonPort}/ws`)}`,
+      { firstVisit: true },
     );
 
     // A thread created over the direct loopback path survives the switch to
@@ -609,7 +626,8 @@ async function main() {
     const loopbackUrl =
       `${uiOrigin}/?token=${encodeURIComponent(token)}` +
       `&daemon=${encodeURIComponent(`ws://127.0.0.1:${daemonPort}/ws`)}`;
-    await hostUi.goto(loopbackUrl);
+    // Same browser profile, same link: already saved, so nothing to answer.
+    await openDaemonUi(hostUi, loopbackUrl, { firstVisit: false });
     await hostUi.locator('[title="Hosts and connection"]').click();
     await hostUi
       .getByRole("menu", { name: "Hosts" })
@@ -712,9 +730,11 @@ async function main() {
     page = await fallbackContext.newPage();
     page.setDefaultTimeout(20_000);
     page.on("console", (message) => logs.push(`browser2: ${message.type()} ${message.text()}\n`));
-    await page.goto(
+    await openDaemonUi(
+      page,
       `${uiOrigin}/?token=${encodeURIComponent(token)}` +
         `&daemon=${encodeURIComponent(`ws://127.0.0.1:${daemonPort}/ws`)}`,
+      { firstVisit: true },
     );
     await page.locator('[title="Hosts and connection"]').click();
     await page.getByRole("menuitem", { name: /Sign in to rein-connect/ }).click();
@@ -761,9 +781,11 @@ async function main() {
     }
     const hostPage = await fallbackContext.newPage();
     hostPage.setDefaultTimeout(20_000);
-    await hostPage.goto(
+    await openDaemonUi(
+      hostPage,
       `${uiOrigin}/?token=${encodeURIComponent(token)}` +
         `&daemon=${encodeURIComponent(`ws://127.0.0.1:${daemonPort}/ws`)}`,
+      { firstVisit: false },
     );
     await hostPage.locator('[title="Hosts and connection"]').click();
     await hostPage

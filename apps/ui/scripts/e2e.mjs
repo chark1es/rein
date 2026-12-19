@@ -28,6 +28,21 @@ const cargoBin =
     ? join(homedir(), ".cargo", "bin", "cargo")
     : "cargo");
 
+/**
+ * Opens the UI on the daemon at `url` (`?token=&daemon=`). A browser tab asks
+ * before a link chooses its daemon (ADR-230): the first visit in a browser
+ * profile answers that card, and the page starts again on the daemon; later
+ * visits with the same link change nothing and ask nothing.
+ */
+async function openDaemonUi(page, url, { firstVisit }) {
+  await page.goto(url);
+  if (!firstVisit) return;
+  await page.getByRole("heading", { name: /^Connect to the daemon at / }).waitFor();
+  await Promise.all([
+    page.waitForEvent("load"),
+    page.getByRole("button", { name: "Connect", exact: true }).click(),
+  ]);
+}
 function freePort() {
   return new Promise((resolvePort, reject) => {
     const server = createServer();
@@ -217,7 +232,7 @@ async function main() {
     const url =
       `http://127.0.0.1:${uiPort}/?token=${encodeURIComponent(token)}` +
       `&daemon=${encodeURIComponent(`ws://127.0.0.1:${daemonPort}/ws`)}`;
-    await page.goto(url);
+    await openDaemonUi(page, url, { firstVisit: true });
 
     await page.getByRole("button", { name: "New thread" }).first().click();
     await page.locator("#new-thread-workspace").fill(workspace);
