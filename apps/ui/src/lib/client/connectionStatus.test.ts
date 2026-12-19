@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { APP_RESUMED_EVENT } from "./client";
+import { APP_RESUMED_EVENT, NETWORK_CHANGED_EVENT } from "./client";
 import {
   type ConnectionInput,
   diagnoseConnection,
@@ -242,6 +242,15 @@ describe("connection status model (ADR-092)", () => {
       new URL("../../../../mobile/src-tauri/src/lib.rs", import.meta.url),
       "utf8",
     );
-    expect(shell).toContain(`new Event('${APP_RESUMED_EVENT}')`);
+    expect(shell).toContain(`new CustomEvent('${APP_RESUMED_EVENT}'`);
+    // The Android activity's network wake (ADR-221).
+    const activity = readFileSync(
+      new URL(
+        "../../../../mobile/native/android/app/src/main/java/dev/spwnd/rein/MainActivity.kt",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(activity).toContain(`new Event('${NETWORK_CHANGED_EVENT}')`);
   });
 });
