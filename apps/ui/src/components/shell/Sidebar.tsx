@@ -100,9 +100,9 @@ import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
-import { absoluteTime, useFormat } from "@/lib/format";
+import { absoluteTime } from "@/lib/format";
 import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
-import { formatAge, formatNumber } from "@/lib/i18n";
+import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
@@ -138,7 +138,6 @@ const SKELETON_WIDTHS: Array<[string, string]> = [
 ];
 
 function ThreadRowSkeleton({ index = 0 }: { index?: number }) {
-  "use memo";
   const [title, meta] =
     SKELETON_WIDTHS[index % SKELETON_WIDTHS.length] ?? (["78%", "42%"] as const);
   return (
@@ -155,7 +154,6 @@ function ThreadRowSkeleton({ index = 0 }: { index?: number }) {
 }
 
 function FilterGroupSkeleton() {
-  "use memo";
   const { t } = useTranslation("sidebar");
   return (
     <LoadingState label={t("loadingProjects")} bodyClassName="q-side-skel">
@@ -218,12 +216,11 @@ function pathKind(transport: string): PathKind {
 }
 
 /** A round trip in milliseconds; "ms" reads the same in every language. */
-function latencyText(ms: number, number: (value: number) => string = formatNumber): string {
-  return `${number(Math.round(ms))} ms`;
+function latencyText(ms: number): string {
+  return `${formatNumber(Math.round(ms))} ms`;
 }
 
 function useSidebarConnection() {
-  "use memo";
   const status = useApp((state) => state.connection.status);
   const transport = useApp((state) => state.connection.transport);
   const latencyMs = useApp((state) => state.connection.latencyMs);
@@ -231,9 +228,6 @@ function useSidebarConnection() {
 }
 
 function useHostRows(): HostRow[] {
-  // Not compiled (ADR-215): the rows read `getState()` under a signature the
-  // React Compiler cannot see, and it would drop the signature from the key.
-  "use no memo";
   const hosts = useApp((state) => state.hosts);
   const connection = useSidebarConnection();
   const machines = useRemote((state) => state.machines);
@@ -374,13 +368,10 @@ function HostsMenuContent({
   /** Opens the rename dialog for the computer in use (ADR-141). */
   onRename: (target: RenameComputerTarget) => void;
 }) {
-  "use memo";
-  const format = useFormat();
   const { t } = useTranslation("sidebar");
   const user = useRemote((state) => state.user);
   const busy = useRemote((state) => state.busy);
   const stored = useRemote((state) => state.active);
-  const focus = useApp((state) => state.focus);
   const now = useNow();
   // No local daemon to fall back on: the phone and the hosted web app.
   const mobile = !hasLocalDaemon();
@@ -392,7 +383,7 @@ function HostsMenuContent({
   const inUse = rows.find((row) => row.active && !row.sub);
   const renameTarget: RenameComputerTarget | null = inUse
     ? {
-        key: inUse.key ?? (inUse.machineId === null ? focus : null),
+        key: inUse.key ?? (inUse.machineId === null ? getState().focus : null),
         machineId: inUse.machineId,
         name: inUse.name,
       }
@@ -466,7 +457,7 @@ function HostsMenuContent({
                 key={row.id}
                 label={row.name}
                 className={cn(row.sub && "ps-6", row.active && "bg-sel")}
-                title={format.list(row.harnesses, "conjunction", "narrow")}
+                title={formatList(row.harnesses, "conjunction", "narrow")}
                 aria-current={row.active ? "true" : undefined}
                 disabled={row.machineId !== null && busy !== null}
                 icon={
@@ -485,9 +476,7 @@ function HostsMenuContent({
                       {row.online
                         ? row.path
                           ? `${t(`hosts.path.${row.path}`)}${
-                              row.latencyMs !== null
-                                ? ` · ${latencyText(row.latencyMs, format.number)}`
-                                : ""
+                              row.latencyMs !== null ? ` · ${latencyText(row.latencyMs)}` : ""
                             }`
                           : t("hosts.online")
                         : row.lastSeen === null
@@ -620,7 +609,6 @@ function SidebarFooter({
   rows: HostRow[];
   connection: { status: string; latencyMs: number | null; transport: string };
 }) {
-  "use memo";
   const { t } = useTranslation("sidebar");
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
@@ -704,7 +692,6 @@ function OfflineNotice({
   remoteName: string | null;
   onReconnect: () => void;
 }) {
-  "use memo";
   const { t } = useTranslation("sidebar");
   return (
     <div className="q-banner q-side-banner">
@@ -742,7 +729,6 @@ function OfflineNotice({
 }
 
 function useNeedsYouCount(): number {
-  "use memo";
   // Every connected computer's threads (ADR-115).
   const threads = useInboxInput().threads;
   const approvals = useMcp((state) => state.approvals);
@@ -757,7 +743,6 @@ function useNeedsYouCount(): number {
 }
 
 function ThreadsSidebar() {
-  "use memo";
   const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
   const hosts = useApp((state) => state.hosts);
@@ -1006,7 +991,6 @@ function ThreadsSidebar() {
 }
 
 function SettingsSidebar() {
-  "use memo";
   const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
@@ -1135,17 +1119,10 @@ function SettingsSidebar() {
     if (accountSections[0]) go(settingsPath(accountSections[0].key));
   };
 
-  // The rows that open a group get its header. Worked out before the rows
-  // render: a variable the row callback reassigned would change after render,
-  // which the React Compiler refuses (ADR-215).
-  const groupStarts = new Set<string>();
-  let lastGroup: SettingsGroup | undefined;
-  for (const item of [...beforeAccount, ...accountSections]) {
-    if (item.group && item.group !== lastGroup) groupStarts.add(item.key);
-    lastGroup = item.group ?? lastGroup;
-  }
+  let group: SettingsGroup | undefined;
   const renderSection = (item: (typeof allSections)[number]) => {
-    const header = groupStarts.has(item.key) ? item.group : null;
+    const header = item.group && item.group !== group ? item.group : null;
+    group = item.group ?? group;
     return (
       <div key={item.key} style={{ display: "contents" }}>
         {header ? (
@@ -1336,7 +1313,6 @@ function SettingsSidebar() {
 
 /** Health as a glyph plus an accessible word, never colour alone (DESIGN rule 3). */
 export function McpHealthGlyph({ status }: { status: ReturnType<typeof serverStatus> }) {
-  "use memo";
   const common = { className: "q-icon s14", strokeWidth: 1.5, role: "img" } as const;
   const label = status.label;
   if (status.tone === "ok")
@@ -1367,7 +1343,6 @@ function unreachableHostLine(
 }
 
 export function Sidebar() {
-  "use memo";
   const route = useApp((state) => state.ui.route);
   const settingsMode = isSettingsRoute(route);
   return settingsMode ? <SettingsSidebar /> : <ThreadsSidebar />;
@@ -1392,7 +1367,6 @@ function countHeaderReveal(delta: 1 | -1): void {
 }
 
 function useHeaderRevealShown(): boolean {
-  "use memo";
   return useSyncExternalStore(
     subscribeHeaderReveals,
     () => headerReveals > 0,
@@ -1406,7 +1380,6 @@ function useHeaderRevealShown(): boolean {
  * (`rail`).
  */
 export function SidebarReveal({ variant = "header" }: { variant?: "header" | "rail" }) {
-  "use memo";
   const { t } = useTranslation("sidebar");
   const layout = useApp((state) => state.ui.layout);
   const needsYou = useNeedsYouCount();
@@ -1459,7 +1432,6 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
  * only come back through the shortcut or the command palette.
  */
 export function SidebarRail() {
-  "use memo";
   const open = useApp((state) => state.ui.layout.sidebarOpen);
   const headerShowsIt = useHeaderRevealShown();
   if (open || headerShowsIt) return null;

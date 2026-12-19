@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { ToolStats } from "@/gen";
-import { activeLocale, formatList, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
+import { activeLocale, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -124,8 +124,6 @@ export function useFormat() {
     () => ({
       locale,
       number: (value: number, options?: Intl.NumberFormatOptions) => formatNumber(value, options),
-      list: (items: readonly string[], type?: Intl.ListFormatType, style?: Intl.ListFormatStyle) =>
-        formatList(items, type, style),
       time: (iso: string) => absoluteTime(iso),
     }),
     [locale],

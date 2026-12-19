@@ -2,19 +2,31 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ThreadSummary } from "@/gen";
+import type { Event, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store, useApp } from "@/lib/store/appStore";
+import { applyEvent, getState, store, useApp } from "@/lib/store/appStore";
 import { createThreadLog, foldEvents } from "@/lib/store/projection";
 import { longThreadEvents } from "@/test/longThread";
 import { installPopupStubs } from "@/test/popups";
 import { Composer } from "./Composer";
+import { ThreadPane } from "./ThreadPane";
 import { ThreadStream } from "./ThreadStream";
 
 await ensureNamespaces(["composer", "ide"]);
 
-/** Renders of the composer's pickers, of the stream's turns and its message bodies. */
-const counts = vi.hoisted(() => ({ controls: 0, turns: 0, bodies: 0 }));
+/** Renders of the composer, its pickers, the stream's turns and its message bodies. */
+const counts = vi.hoisted(() => ({ composer: 0, controls: 0, turns: 0, bodies: 0 }));
+vi.mock("@/lib/chatSettings", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/chatSettings")>();
+  return {
+    ...actual,
+    // Read once by the composer as it renders.
+    useFollowUpBehavior: () => {
+      counts.composer += 1;
+      return actual.useFollowUpBehavior();
+    },
+  };
+});
 vi.mock("./ThreadControls", () => ({
   ThreadControls: () => {
     counts.controls += 1;
@@ -97,6 +109,20 @@ function Pane({ threadId }: { threadId: string }) {
   );
 }
 
+/** Thread "a" on an online computer, with `history` loaded and on screen. */
+function seed(history: ReturnType<typeof createThreadLog>) {
+  store.setState({
+    ...getState(),
+    connection: { ...getState().connection, status: "online" },
+    hosts: {
+      host_local: { host_id: "host_local", name: "atlas", online: true },
+    } as unknown as ReturnType<typeof getState>["hosts"],
+    threads: { a: summary("a") },
+    logs: { a: { ...history, loaded: true } },
+    ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
+  });
+}
+
 const initial = getState();
 beforeAll(installPopupStubs);
 afterEach(() => {
@@ -116,16 +142,7 @@ describe("typing render budget", () => {
       createThreadLog(),
       longThreadEvents("a", { turns: 3, deltasPerTurn: 4, toolsPerTurn: 1 }),
     );
-    store.setState({
-      ...getState(),
-      connection: { ...getState().connection, status: "online" },
-      hosts: {
-        host_local: { host_id: "host_local", name: "atlas", online: true },
-      } as unknown as ReturnType<typeof getState>["hosts"],
-      threads: { a: summary("a") },
-      logs: { a: { ...history, loaded: true } },
-      ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
-    });
+    seed(history);
     render(<Pane threadId="a" />);
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     expect(counts.controls).toBeGreaterThan(0);
@@ -146,4 +163,45 @@ describe("typing render budget", () => {
     expect(counts.turns).toBe(0);
     expect(counts.bodies).toBe(0);
   });
+
+  it("streams 20 tokens without redrawing the composer", () => {
+    const history = foldEvents(
+      createThreadLog(),
+      longThreadEvents("a", { turns: 2, deltasPerTurn: 2, toolsPerTurn: 0 }),
+    );
+    seed(history);
+    render(<ThreadPane threadId="a" />);
+    let seq = 1_000;
+    const deliver = (event: Event) => {
+      seq += 1;
+      store.setState(applyEvent(getState(), { seq, event, replayed: false }));
+    };
+    act(() => {
+      deliver({
+        type: "turn_started",
+        thread_id: "a",
+        turn_id: "turn_live",
+        started_at: "2026-11-20T10:00:00Z",
+      });
+      deliver(delta("turn_live", "Hello"));
+    });
+    expect(counts.controls).toBeGreaterThan(0);
+
+    counts.composer = 0;
+    counts.controls = 0;
+    counts.bodies = 0;
+    for (let index = 0; index < 20; index += 1) {
+      act(() => deliver(delta("turn_live", ` ${index}`)));
+    }
+    // The stream drew each token. The pane redraws for each (its log changed)
+    // but passes the composer the same summary, so the compiled pane keeps
+    // the composer's element and the composer is not drawn again.
+    expect(counts.bodies).toBeGreaterThanOrEqual(20);
+    expect(counts.composer).toBe(0);
+    expect(counts.controls).toBe(0);
+  });
 });
+
+function delta(turnId: string, text: string): Event {
+  return { type: "message_delta", thread_id: "a", turn_id: turnId, item_id: "live", text };
+}

@@ -64,7 +64,11 @@ function findChromium() {
       if (existsSync(candidate)) return candidate;
     }
   }
-  for (const candidate of ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]) {
+  for (const candidate of [
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ]) {
     if (existsSync(candidate)) return candidate;
   }
   throw new Error("No Chromium found; set REIN_CHROMIUM");
@@ -154,11 +158,15 @@ try {
     failed = true;
   }
   if (nodeGrowth > MAX_NODE_GROWTH) {
-    console.error(`DOM nodes grew by ${nodeGrowth} (allowed ${MAX_NODE_GROWTH}): thread views are kept.`);
+    console.error(
+      `DOM nodes grew by ${nodeGrowth} (allowed ${MAX_NODE_GROWTH}): thread views are kept.`,
+    );
     failed = true;
   }
   if (heapGrowth > MAX_HEAP_GROWTH) {
-    console.error(`JS heap grew by ${mb(heapGrowth)} (allowed ${mb(MAX_HEAP_GROWTH)}): thread views are kept.`);
+    console.error(
+      `JS heap grew by ${mb(heapGrowth)} (allowed ${mb(MAX_HEAP_GROWTH)}): thread views are kept.`,
+    );
     failed = true;
   }
 } finally {

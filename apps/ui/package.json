@@ -8,6 +8,7 @@
     "dev": "vite --port 1420",
     "build": "bun run scripts/build.mjs",
     "bundle:check": "node scripts/bundle-report.mjs",
+    "memory": "node scripts/memory-retention.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
     "lint:fix": "biome check --write .",

@@ -23,18 +23,15 @@ import { reactCompiler } from "../vite.config";
 const uiRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
- * Files compiled in full: the thread view, the composer and the sidebar, where
- * a keystroke or a streamed token lands. Widen it a file at a time: add
+ * Files compiled in full: the thread view and its composer, where a keystroke
+ * or a streamed token lands. They load with the thread view, so compiling
+ * them costs the startup bundle nothing. Widen it a file at a time: add
  * `"use memo"` to each component and hook, fix what this test reports, and
  * check the file reads nothing mutable during render (module-level maps,
  * `getState()`, `Date.now()`, a helper that reads a cache), which the
  * compiler would cache on the call's arguments.
  */
 const covered = [
-  "src/components/inbox/PhoneInbox.tsx",
-  "src/components/inbox/ThreadGroupBlock.tsx",
-  "src/components/inbox/ThreadSections.tsx",
-  "src/components/shell/Sidebar.tsx",
   "src/components/thread/Composer.tsx",
   "src/components/thread/ThreadControls.tsx",
   "src/components/thread/ThreadHeader.tsx",

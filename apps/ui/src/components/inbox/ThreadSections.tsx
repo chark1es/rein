@@ -19,9 +19,8 @@ import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import { useRowMachine } from "@/hooks/use-inbox-input";
-import { useFormat } from "@/lib/format";
 import { projectName } from "@/lib/grouping";
-import { i18n } from "@/lib/i18n";
+import { formatNumber, i18n } from "@/lib/i18n";
 import {
   type InboxPartition,
   inboxOrder,
@@ -141,7 +140,6 @@ function ThreadRowsView({
   className,
   drag,
 }: RowsProps) {
-  "use memo";
   const machineFor = useRowMachine();
   if (threads.length === 0) return null;
   return (
@@ -203,8 +201,6 @@ function ShelfHeading({
   /** A dragged thread would drop here (Settled); the heading takes the accent. */
   dropTarget?: boolean;
 }) {
-  "use memo";
-  const format = useFormat();
   const { t } = useTranslation("sidebar");
   const base = variant === "phone" ? "q-ph-shelf" : "q-shelf";
   return (
@@ -218,7 +214,7 @@ function ShelfHeading({
       {...(dropTarget ? { "data-drop-target": "" } : {})}
     >
       <span>{t(`sections.${section}`)}</span>
-      <span className={`${base}-ct q-num`}>{format.number(count)}</span>
+      <span className={`${base}-ct q-num`}>{formatNumber(count)}</span>
       <span className={`${base}-fill`} />
       <ChevronDownIcon
         className={variant === "phone" ? `${base}-chev q-icon` : `${base}-chev q-icon s14`}
@@ -235,7 +231,6 @@ function ShelfHeading({
  * accent when a drop would pin.
  */
 function DragBoundary({ view }: { view: DragView }) {
-  "use memo";
   const { t } = useTranslation("sidebar");
   if (!view.labels.pins) {
     return (
@@ -307,7 +302,6 @@ function ThreadSectionsView({
    */
   afterActive?: ReactNode;
 }) {
-  "use memo";
   const { t } = useTranslation("sidebar");
   const settings = useThreadSettings();
   const open = settings.openSections;
