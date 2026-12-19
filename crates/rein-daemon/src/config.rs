@@ -195,6 +195,16 @@ impl Config {
             .unwrap_or(std::time::Duration::from_secs(24 * 60 * 60))
     }
 
+    /// How long a running turn's provider may stay silent before rein ends
+    /// the turn as failed (ADR-201).
+    ///
+    /// Defaults to 15 minutes. `REIN_TURN_STALL_MINUTES` overrides it; `0`
+    /// turns the watchdog off. Time a tool runs or an approval waits never
+    /// counts.
+    pub fn turn_stall_window(&self) -> Option<std::time::Duration> {
+        stall_window(std::env::var(TURN_STALL_ENV).ok().as_deref())
+    }
+
     /// How often the attachment GC runs.
     pub fn blob_gc_interval(&self) -> std::time::Duration {
         std::env::var("REIN_BLOB_GC_SECS")
@@ -320,6 +330,33 @@ pub fn idle_session_timeout(value: Option<&str>) -> Option<std::time::Duration> 
     }
 }
 
+/// The environment variable that sets how many minutes a running turn's
+/// provider may stay silent before rein ends the turn (ADR-201). `0` turns the
+/// watchdog off.
+pub const TURN_STALL_ENV: &str = "REIN_TURN_STALL_MINUTES";
+
+/// The request window from [`TURN_STALL_ENV`]'s value.
+///
+/// Unset, empty or unreadable falls back to the default (with a warning for a
+/// value that is not a whole number of minutes); `0` turns the watchdog off.
+pub fn stall_window(value: Option<&str>) -> Option<std::time::Duration> {
+    let default = Some(crate::threads::DEFAULT_STALL_WINDOW);
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(minutes) => Some(std::time::Duration::from_secs(minutes.saturating_mul(60))),
+        Err(_) => {
+            tracing::warn!(
+                value,
+                "{TURN_STALL_ENV} is not a whole number of minutes; using the default"
+            );
+            default
+        }
+    }
+}
+
 /// Parses a listen address, accepting a bare port for convenience.
 pub fn parse_addr(value: &str) -> Result<SocketAddr> {
     let value = value.trim();
@@ -346,6 +383,20 @@ mod tests {
         assert_eq!(
             idle_session_timeout(Some(" 30 ")),
             Some(std::time::Duration::from_secs(30 * 60))
+        );
+    }
+
+    #[test]
+    fn stall_window_reads_minutes_and_zero_turns_it_off() {
+        let default = Some(crate::threads::DEFAULT_STALL_WINDOW);
+        assert_eq!(default, Some(std::time::Duration::from_secs(15 * 60)));
+        assert_eq!(stall_window(None), default);
+        assert_eq!(stall_window(Some("  ")), default);
+        assert_eq!(stall_window(Some("later")), default);
+        assert_eq!(stall_window(Some("0")), None);
+        assert_eq!(
+            stall_window(Some(" 40 ")),
+            Some(std::time::Duration::from_secs(40 * 60))
         );
     }
 

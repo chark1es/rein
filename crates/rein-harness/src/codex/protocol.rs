@@ -100,7 +100,6 @@ fn rejects_saved_history(error: &Value, message: &str) -> bool {
         })
 }
 
-
 /// The event a `willRetry` notice raises (ADR-201). Codex writes the count
 /// into its message ("Reconnecting... 2/5"), so it is read from there.
 fn retry_event(error: &Value) -> HarnessEvent {

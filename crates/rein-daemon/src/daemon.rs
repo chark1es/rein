@@ -505,6 +505,7 @@ impl DaemonBuilder {
         );
 
         let _ = terminals.threads.set(Arc::downgrade(&manager));
+        manager.set_stall_window(self.config.turn_stall_window());
 
         // Thread worktrees use this machine's location and branch prefix, and
         // are created by the daemon that owns the project.

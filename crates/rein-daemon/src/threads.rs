@@ -654,9 +654,11 @@ mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
+mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
 pub use native_tails::NativeTranscriptError;
+pub(crate) use watchdog::DEFAULT_STALL_WINDOW;
 
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
 /// test can exercise a checkout whose path cannot be carried as UTF-8 without
@@ -1200,6 +1202,10 @@ struct Inner {
     agent_killer: std::sync::OnceLock<Arc<dyn crate::host_load::kill::AgentKiller>>,
     /// A force stop's grace; [`FORCE_STOP_GRACE`] unless a test shortens it.
     force_stop_grace: std::sync::OnceLock<Duration>,
+    /// How long a running turn's provider may stay silent before the turn
+    /// fails (ADR-201); `None` turns the watchdog off. Unset means
+    /// [`watchdog::DEFAULT_STALL_WINDOW`].
+    stall_window: std::sync::OnceLock<Option<Duration>>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
     memory_boot: String,
@@ -2252,6 +2258,12 @@ struct ActiveTurn {
     /// The harness reported an error during this turn. The error is its own
     /// commit, before the turn ends, so the goal reads it here (ADR-144).
     failed: bool,
+    /// How long the provider has been silent, and its last retry notice
+    /// (ADR-201).
+    window: watchdog::RequestWindow,
+    /// The failure this turn settles with because its provider went silent
+    /// for the whole request window (ADR-201). Set once, by the tick.
+    stalled: Option<String>,
 }
 
 impl ActiveTurn {
@@ -4461,6 +4473,10 @@ impl ThreadRecord {
             queued_count: self.visible_queue_len(),
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
+            provider_retry: self
+                .active
+                .as_ref()
+                .and_then(|active| active.window.retry_view()),
             steer: self.steer_mode() != rein_protocol::SteerMode::None,
             turn_controls: Some(rein_protocol::TurnControls {
                 stopping: self
@@ -4987,6 +5003,8 @@ impl ThreadRecord {
             provider_inside: false,
             last_reply: String::new(),
             failed: false,
+            window: watchdog::RequestWindow::default(),
+            stalled: None,
         });
         self.last_turn_id = Some(turn_id);
         // The turn that starts now drives a held goal on (ADR-144).
@@ -6869,6 +6887,7 @@ impl ThreadManager {
             peer_confirmer: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
             force_stop_grace: std::sync::OnceLock::new(),
+            stall_window: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
             managed_root: std::sync::OnceLock::new(),
@@ -7000,6 +7019,13 @@ impl ThreadManager {
     /// the harness through a profile. Reads no secret.
     pub fn proxy_credential_label(&self, harness: HarnessKind) -> Option<String> {
         self.inner.proxy.get()?.credential_label(harness)
+    }
+
+    /// Sets how long a running turn's provider may stay silent before the
+    /// turn fails (ADR-201); `None` turns the watchdog off. Only the first
+    /// call counts.
+    pub fn set_stall_window(&self, window: Option<Duration>) {
+        let _ = self.inner.stall_window.set(window);
     }
 
     /// Installs the MCP endpoint/token provider. Called once by the daemon
@@ -19092,6 +19118,8 @@ impl Inner {
                     provider_inside: false,
                     last_reply: String::new(),
                     failed: false,
+                    window: watchdog::RequestWindow::default(),
+                    stalled: None,
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -19176,13 +19204,31 @@ impl Inner {
 
         let now = self.now();
         let TurnEnd {
-            status,
+            mut status,
             usage,
             changes,
             mut wire,
             domain: mut extra_domain,
-            error,
+            mut error,
         } = end;
+        // A turn the watchdog ended fails with the stall (ADR-201), whatever
+        // the provider reported for the interrupt or for the end of its
+        // process: that end was rein's own doing, and a parent, schedule or
+        // workflow waiting on the turn must hear that it failed.
+        let stall = record
+            .active
+            .as_ref()
+            .and_then(|active| active.stalled.clone());
+        if let Some(message) = stall {
+            status = TurnStatus::Failed;
+            error = Some(TurnError {
+                message,
+                hint: None,
+                retryable: false,
+                transport: false,
+            });
+            drop(record.take_transport_report(turn_id));
+        }
         // Nothing the turn left open outlives it (ADR-196): its own approvals
         // are resolved and its running tool calls stopped, in this same
         // append, before its completion.
@@ -19198,7 +19244,6 @@ impl Inner {
         // row: merged into the settlement's own transport failure, published on
         // its own when the settlement carries no failure, and kept separate
         // from an unrelated failure (which must never hide it).
-        let mut error = error;
         if let Some(report) = record.take_transport_report(turn_id) {
             match error.as_mut() {
                 Some(failure) if failure.transport => {
@@ -23081,6 +23126,22 @@ impl Inner {
                 );
                 continue;
             }
+            // Every event from the session is the running turn's proof of
+            // life or a retry notice, or neither (ADR-201). A retry and a
+            // reasoning heartbeat record nothing else; the retry is shown on
+            // the summary while it is the provider's last word.
+            let retry_shown = self.observe_request_window(&mut record, &event);
+            if matches!(
+                event,
+                HarnessEvent::Progress | HarnessEvent::ProviderRetry { .. }
+            ) {
+                if retry_shown
+                    && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+                {
+                    tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to publish a provider retry");
+                }
+                continue;
+            }
             // A result of a turn the provider started by itself settles only
             // that turn (ADR-078). When it ran inside a turn of rein's, whose
             // prompt waits behind it in the provider, that turn goes on.
@@ -24453,6 +24514,8 @@ impl Inner {
                         }
                     }
                 }
+                // Taken by the request window above (ADR-201).
+                HarnessEvent::Progress | HarnessEvent::ProviderRetry { .. } => {}
                 HarnessEvent::Notice { message } => {
                     // A notice describes the session, not a failure: it is its
                     // own row, and the turn keeps its outcome.
@@ -26145,6 +26208,15 @@ impl Inner {
         )
     }
 
+    /// The request window of a running turn (ADR-201), `None` when the
+    /// watchdog is off.
+    fn stall_window(&self) -> Option<Duration> {
+        self.stall_window
+            .get()
+            .copied()
+            .unwrap_or(Some(DEFAULT_STALL_WINDOW))
+    }
+
     /// A force stop's grace period.
     fn force_stop_grace(&self) -> Duration {
         self.force_stop_grace
@@ -26955,6 +27027,9 @@ impl Inner {
         // Held goals whose threads stopped waiting with nothing running
         // (ADR-144): each gets its next turn once this pass is done.
         let mut goals_due: Vec<ThreadId> = Vec::new();
+        // Turns whose provider went silent for the whole request window
+        // (ADR-201), ended once the pass releases every record.
+        let mut stalled: Vec<(ThreadId, TurnId)> = Vec::new();
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
@@ -26973,6 +27048,11 @@ impl Inner {
             }
             if self.held_goal_due(&mut record, now) {
                 goals_due.push(record.meta.thread_id.clone());
+            }
+            // Every running turn, quiet or not: silence is what this looks
+            // for (ADR-201).
+            if let Some(turn_id) = self.check_request_window(&mut record) {
+                stalled.push((record.meta.thread_id.clone(), turn_id));
             }
             if !after_restart && !slow_lane && record.is_quiet(now, epoch) {
                 #[cfg(test)]
@@ -27020,6 +27100,9 @@ impl Inner {
 
         for thread_id in settled {
             self.fire_settle_hooks(&thread_id, false).await;
+        }
+        for (thread_id, turn_id) in stalled {
+            self.end_stalled_turn(thread_id, turn_id);
         }
         self.spawn_held_goal_resumes(goals_due);
 
@@ -27806,6 +27889,7 @@ mod tests {
     mod secrets;
     mod session_cleanup;
     mod suggestions;
+    mod watchdog;
     mod write_path;
 
     use rein_harness::FakeHarness;

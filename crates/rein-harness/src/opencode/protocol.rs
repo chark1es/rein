@@ -1535,7 +1535,14 @@ mod tests {
             "id": "evt", "created": 1_000, "type": "session.retry.scheduled",
             "data": { "sessionID": "ses_1", "attempt": 3, "at": at, "error": { "message": "overloaded" } },
         }));
-        let [HarnessEvent::ProviderRetry { message, attempt, max_attempts, delay_ms }] = &events[..]
+        let [
+            HarnessEvent::ProviderRetry {
+                message,
+                attempt,
+                max_attempts,
+                delay_ms,
+            },
+        ] = &events[..]
         else {
             panic!("one retry: {events:?}");
         };
@@ -1552,7 +1559,11 @@ mod tests {
         assert!(
             matches!(
                 &events[..],
-                [HarnessEvent::ProviderRetry { attempt: Some(2), delay_ms: None, .. }]
+                [HarnessEvent::ProviderRetry {
+                    attempt: Some(2),
+                    delay_ms: None,
+                    ..
+                }]
             ),
             "{events:?}"
         );
