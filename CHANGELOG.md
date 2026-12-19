@@ -104,6 +104,17 @@ All notable changes to rein are recorded here. The format follows
   runs within a minute of waking instead of hours later, and a clock that steps back (WSL after the
   host sleeps) never runs a slot twice.
 - **A workflow agent step's time limit holds across restarts** instead of starting over each time.
+- **A busy computer no longer looks disconnected.** While a computer was answering a slow request (a
+  forge call, a long search), the app's connection check waited behind it and could drop a healthy
+  connection and reconnect. The computer now answers that check straight away, ahead of other work.
+- **A reloaded thread list never shows an older state.** A thread that finished while the list was
+  on its way could show Working until it changed again. The list now keeps anything newer the app
+  already has, and threads that did not change keep what is on screen, so a reconnect no longer
+  redraws every row. A list that arrives just after you switch computers now stays with the
+  computer it came from instead of showing on the one you switched to.
+- **A laptop is reachable again within seconds of waking.** After sleep, the computer's link to
+  rein-connect could look connected for up to 30 seconds while phones saw it offline. It now checks
+  the link as soon as it wakes and reconnects at once if the link does not answer.
 - **Changing a Claude thread's effort no longer kills its background agents.** The new effort is
   applied to the running Claude process, as a model change already was. When a change still needs a
   new session (clearing the effort, or a Claude Code that does not take it in place) while the

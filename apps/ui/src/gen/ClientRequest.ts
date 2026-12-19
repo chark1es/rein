@@ -2587,4 +2587,4 @@ request_id: string,
 /**
  * Save the values, or decline.
  */
-answer: SecretAnswer, };
+answer: SecretAnswer, } | { "type": "ping" };

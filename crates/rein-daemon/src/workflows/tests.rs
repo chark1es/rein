@@ -1496,7 +1496,11 @@ impl Managed {
             .run_id
     }
 
-    /// The step's thread, once its turn runs.
+    /// The step's thread, once its turn runs on a live harness session.
+    ///
+    /// Busy alone is not enough: the thread reports its turn as soon as its
+    /// first event is written, before the session startup has reached the
+    /// harness, and an event injected then has no session to go to.
     async fn running_thread(&self, run: &WorkflowRunId) -> ThreadId {
         let thread = wait_for(&self.service, run, "the step's thread", |detail| {
             detail.steps[0].thread_id.is_some()
@@ -1507,7 +1511,9 @@ impl Managed {
             .clone()
             .expect("thread");
         let busy = tokio::time::timeout(Duration::from_secs(5), async {
-            while !self.manager.thread_is_busy(&thread).await {
+            while !(self.manager.thread_is_busy(&thread).await
+                && self.manager.session_is_live(&thread).await)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

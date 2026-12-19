@@ -486,7 +486,7 @@ async fn a_guest_reads_the_thread_and_sends_a_request_the_owner_approves() {
         })
         .await;
     let pending = match response {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             threads
                 .into_iter()
                 .find(|thread| thread.thread_id == thread_id)

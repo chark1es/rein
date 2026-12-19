@@ -103,6 +103,8 @@ const fake = vi.hoisted(() => {
     return client;
   }
   const lists: Record<string, unknown[]> = {};
+  /** The journal head each computer's list names (ADR-204); none for an older daemon. */
+  const heads: Record<string, number> = {};
   const projects: Record<string, unknown[]> = {};
   const homes: Record<string, string> = {};
   /** One-off answers to `list_projects`, in order, before the usual one. */
@@ -110,7 +112,9 @@ const fake = vi.hoisted(() => {
   const answerFor =
     (name: string): Answer =>
     (body) => {
-      if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "list_threads") {
+        return { type: "threads", threads: lists[name] ?? [], head_seq: heads[name] };
+      }
       if (body.type === "set_machine_appearance") {
         return { type: "machine_appearance", appearance: body.appearance };
       }
@@ -133,7 +137,7 @@ const fake = vi.hoisted(() => {
       }
       return { type: "ok" };
     };
-  return { made, makeClient, lists, projects, homes, projectAnswers, answerFor };
+  return { made, makeClient, lists, heads, projects, homes, projectAnswers, answerFor };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -277,6 +281,7 @@ describe("every computer at once (ADR-115)", () => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/");
     fake.made.length = 0;
+    for (const name of Object.keys(fake.heads)) delete fake.heads[name];
     vi.resetModules();
     store = await import("./appStore");
     const { keepMachine, startConnection } = store;
@@ -567,6 +572,159 @@ describe("every computer at once (ADR-115)", () => {
     for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
     await settle();
     expect(store.getState().machines.local).toMatchObject({ colorSupported: false });
+  });
+
+  it("puts a front list that answers after another computer came to the front on its own computer", async () => {
+    const local = clientNamed("local");
+    let answer: (value: unknown) => void = () => undefined;
+    (local.request as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      (body: Body) =>
+        new Promise((resolve) => {
+          local.requests.push(body);
+          answer = resolve;
+        }),
+    );
+    const loading = store.loadThreads();
+    await settle();
+    expect(local.requests.at(-1)?.type).toBe("list_threads");
+
+    store.focusMachine(LAPTOP);
+    answer({ type: "threads", threads: [thread("t_late", "host_desk", "Desktop, late")] });
+    await loading;
+    await settle();
+
+    const state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.threads.t_late).toBeUndefined();
+    expect(state.threads.t_1?.title).toBe("On the laptop");
+    expect(state.elsewhere.local?.threads.t_late?.title).toBe("Desktop, late");
+    expect(state.elsewhere.local?.loadingThreads).toBe(false);
+  });
+
+  it("drops a front list's error once another computer is in front", async () => {
+    const local = clientNamed("local");
+    let fail: (error: unknown) => void = () => undefined;
+    (local.request as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const loading = store.loadThreads();
+    await settle();
+
+    store.focusMachine(LAPTOP);
+    fail(new Error("socket closed"));
+    await loading;
+    await settle();
+
+    expect(store.getState().threadsError).toBeNull();
+    expect(store.getState().threads.t_1?.title).toBe("On the laptop");
+  });
+
+  describe("a background computer's list (ADR-204)", () => {
+    function upsert(seq: number, summary: ThreadSummary): EventEnvelope {
+      return { seq, event: { type: "thread_upserted", ...summary } } as EventEnvelope;
+    }
+
+    function hello(name: string, info: ReadyInfo): void {
+      for (const listener of clientNamed(name).handlers.ready) listener(info);
+    }
+
+    it("keeps rows from events after its head and the objects of rows that did not change", async () => {
+      const laptop = clientNamed("laptop");
+      const before = store.getState().elsewhere[LAPTOP];
+      const unchanged = before?.threads.t_1;
+      expect(unchanged).toBeDefined();
+      // A turn finished at seq 30 and a thread started at seq 31, while the
+      // daemon read its list at head 20; one changed at seq 5 is left out.
+      const working = { ...thread("t_busy", "host_laptop"), agent_state: "thinking" };
+      const done = { ...working, agent_state: "idle", title: "finished" } as ThreadSummary;
+      for (const listener of laptop.handlers.event) {
+        listener(upsert(30, done));
+        listener(upsert(31, thread("t_new", "host_laptop")));
+        listener(upsert(5, thread("t_gone", "host_laptop")));
+      }
+      await settle();
+      fake.lists.laptop = [
+        thread("t_1", "host_laptop", "On the laptop"),
+        working as unknown as ThreadSummary,
+      ];
+      fake.heads.laptop = 20;
+
+      hello("laptop", ready("host_laptop", "m_laptop", false));
+      await settle();
+
+      const threads = store.getState().elsewhere[LAPTOP]?.threads ?? {};
+      expect(threads.t_busy?.agent_state).toBe("idle");
+      expect(threads.t_busy?.title).toBe("finished");
+      expect(threads.t_new).toBeDefined();
+      expect(threads.t_gone).toBeUndefined();
+      expect(threads.t_1).toBe(unchanged);
+    });
+
+    it("drops another journal's rows when the computer comes back with a new one (ADR-094)", async () => {
+      const laptop = clientNamed("laptop");
+      hello("laptop", { ...ready("host_laptop", "m_laptop", false), journalId: "jrn_a" });
+      await settle();
+      // Journal A had gone far: its rows carry seqs far above journal B's head.
+      for (const listener of laptop.handlers.event) {
+        listener(upsert(40_000, thread("t_old", "host_laptop", "From journal A")));
+      }
+      await settle();
+      expect(store.getState().elsewhere[LAPTOP]?.threads.t_old).toBeDefined();
+      fake.lists.laptop = [thread("t_fresh", "host_laptop")];
+      fake.heads.laptop = 50;
+
+      // The same machine, with its journal recreated.
+      hello("laptop", { ...ready("host_laptop", "m_laptop", false), journalId: "jrn_b" });
+      await settle();
+
+      const slice = store.getState().elsewhere[LAPTOP];
+      expect(slice?.threads.t_old).toBeUndefined();
+      expect(slice?.threads.t_1).toBeUndefined();
+      expect(slice?.threads.t_fresh).toBeDefined();
+      expect(slice?.threadSeqs.t_old).toBeUndefined();
+    });
+
+    it("drops a saved list from another journal once the computer's hello names a new one", async () => {
+      fake.lists.studio = [thread("t_fresh", "host_studio")];
+      fake.heads.studio = 50;
+      store.keepMachine(
+        STUDIO,
+        { name: "Studio" },
+        () => fake.makeClient("studio", fake.answerFor("studio")) as unknown as ReinClient,
+      );
+      // Its saved list, as `showSavedBackground` installs it, from journal A.
+      const state = store.getState();
+      const slice = state.elsewhere[STUDIO];
+      if (!slice) throw new Error("no studio slice");
+      store.store.setState({
+        ...state,
+        elsewhere: {
+          ...state.elsewhere,
+          [STUDIO]: {
+            ...slice,
+            threads: { t_old: thread("t_old", "host_studio", "From journal A") },
+            threadSeqs: { t_old: 40_000 },
+            loadingThreads: false,
+            lastSyncAt: 1,
+            savedData: { savedAt: 1, hostKey: "journal:jrn_a" },
+          },
+        },
+      });
+      const studio = clientNamed("studio");
+      for (const listener of studio.handlers.status) listener(online());
+
+      hello("studio", { ...ready("host_studio", "m_studio"), journalId: "jrn_b" });
+      await settle();
+
+      const shown = store.getState().elsewhere[STUDIO];
+      expect(shown?.threads.t_old).toBeUndefined();
+      expect(shown?.threads.t_fresh).toBeDefined();
+      expect(shown?.threadSeqs.t_old).toBeUndefined();
+      expect(shown?.savedData).toBeNull();
+    });
   });
 
   it("lists both computers' threads once each, even with the same id", () => {

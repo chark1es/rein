@@ -671,6 +671,15 @@ unknown codes leave it running, and a session whose queue is full loses that
 packet to the Noise retransmit instead of stalling the socket. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
+Those timers run on the monotonic clock, which stops while a laptop sleeps
+(Linux and macOS), so after a wake they act as though no time passed. Every
+2 s the connector compares how far the wall clock moved with how far the
+monotonic clock did. More than 5 s apart means the computer slept: it pings the
+relay at once, and if no frame at all arrives within 3 s it redials without a
+backoff. A relay that answers keeps its socket, so an NTP correction costs one
+ping. A backoff wait in progress when the computer slept is cut short the same
+way (ADR-204).
+
 The connector follows the stored session, so `reind login` after `serve`
 started brings it up within 5 s (at once when the daemon saved the session
 itself, for the desktop app) and `reind logout` takes it down. While it idles
@@ -832,6 +841,21 @@ the relay is reachable the same record is mirrored best-effort with
 local file is always the first write.
 
 ## Browser client
+
+A daemon whose `hello` reports `ping` answers `ClientRequest::Ping` from the
+connection's reader, ahead of the request it is running; every other request
+still runs one at a time in the order it arrived (ADR-204). The app's liveness
+probe and its latency figure use `ping` with such a daemon, so a slow forge
+call or search no longer makes a live link look dead. With an older daemon the
+probe asks `list_hosts`, which waits its turn, and the paragraph below applies.
+
+A `list_threads` answer names the journal head the daemon read before the
+summaries (`head_seq`). The app folds any events that arrived before the
+answer, then keeps each row it holds from an event above that head instead of
+the list's copy, keeps rows the list leaves out when they are that new (a
+thread started during the read), and keeps the existing object for every row
+whose values did not change. A reload that changed nothing leaves the thread
+map as it was, so nothing redraws.
 
 A slow daemon request can delay the app's liveness check. Before replacing the session the
 client checks the last packet the encryption engine accepted on the active path. While it is
