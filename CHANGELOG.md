@@ -90,6 +90,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A thread whose agent hits its usage limit as it starts no longer stays Working forever.** An
+  agent that is already out of quota can report the limit and end its turn before rein has written
+  the first prompt to it. The limit was applied but the turn's end was dropped, so the thread kept
+  spinning; it now ends failed with the limit shown, as when the report comes after the prompt.
 - **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
   (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
   shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for

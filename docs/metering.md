@@ -295,6 +295,16 @@ generation confirms the same reset, the pause keeps its attempt and jitter and
 transfers to that generation, so an older generation's delayed report cannot
 replace it later.
 
+An agent that is already out of quota can say so as it starts, before rein has
+written the first prompt to it, and end that turn failed right away. Output read
+before a prompt is written is normally a finished turn's late report and is
+dropped. A session started for this very turn has run no other, so its limit and
+its failed completion are this turn's: the completion waits for the prompt's
+write to be accepted and then ends the turn, whichever of the write and the
+report comes first. Before, a completion read in that window was dropped while
+the limit beside it was applied, and the thread stayed Working with nothing left
+to end it.
+
 A death between turns publishes one diagnostic row; it does not raise a failure,
 so a thread whose auto-resume just armed stays Scheduled (and a thread with no
 limit is not turned into an Error asking for attention by the agent's exit
