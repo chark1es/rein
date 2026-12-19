@@ -15736,7 +15736,7 @@ the stream's rows and the sidebar (ADR-114, WP20, WP21) but not these.
    nothing is memoised twice. Vitest uses the same plugin, so tests run the shipped code.
 2. **Stage one: the thread view.** `ThreadPane`, `ThreadHeader`, `Composer` and `ThreadControls`
    are compiled in full. They load in the lazy thread-view chunks, so the startup bundle is
-   unchanged (509.7 KB gzip before and after); the `ThreadPane` chunk grows from 32.6 to 42.7 KB
+   unchanged (509.9 KB gzip with and without the compiler); the `ThreadPane` chunk grows from 32.6 to 42.7 KB
    gzip and `ThreadHeader`'s from 9.4 to 13.1 KB. The sidebar and inbox (`Sidebar.tsx`,
    `ThreadSections`, `PhoneInbox`, `ThreadGroupBlock`) compile cleanly too, but they are in the
    startup bundle and would add about 10 KB gzip to it, past its 520 KB budget; they wait for a
