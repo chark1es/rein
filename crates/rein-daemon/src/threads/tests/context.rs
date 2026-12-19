@@ -143,6 +143,7 @@ async fn context_overflow_respects_capacity_and_background_tasks() {
             vec![HarnessEvent::BackgroundWork {
                 tasks: Vec::new(),
                 wakeup_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                crons: Vec::new(),
             }]
         } else {
             vec![HarnessEvent::ContextUsage {

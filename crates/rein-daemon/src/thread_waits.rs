@@ -19,11 +19,16 @@
 //! its deadline passes or the session ends; a harness wake-up shortly after
 //! it was due; a scheduled wake-up when it runs or is deleted. A thread can
 //! therefore never stay Waiting forever.
+//!
+//! Scheduled jobs the harness keeps in its process (Claude Code's
+//! `CronCreate` and `/loop`, ADR-228) are not waits: the thread is not
+//! Waiting on them. They only keep the session alive, so the idle reaper and
+//! a settle do not end it, for at most [`CRON_HOLD_CEILING`].
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
-use rein_harness::NativeBackgroundTask;
+use rein_harness::{NativeBackgroundTask, NativeCron};
 use rein_protocol::{ScheduleTaskId, ThreadWait, WaitTaskKind};
 
 /// How long a marked wait lasts when the agent names no deadline.
@@ -41,6 +46,10 @@ const WAKEUP_GRACE: Duration = Duration::minutes(2);
 /// lost (a crash between admission and the run), and must not keep the
 /// thread waiting on a time in the past.
 const SCHEDULED_WAKEUP_GRACE: Duration = Duration::minutes(5);
+/// The longest the harness's scheduled jobs keep an idle session alive,
+/// counted from the newest job (ADR-228). A forgotten `/loop` would
+/// otherwise pin a Claude process, and its memory, for days (ADR-123).
+pub const CRON_HOLD_CEILING: Duration = Duration::hours(24);
 
 /// The harness's own background work, as one session generation reported it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +57,20 @@ struct NativeWork {
     generation: u64,
     tasks: Vec<NativeBackgroundTask>,
     wakeup_at: Option<DateTime<Utc>>,
+    /// Scheduled jobs the process keeps (ADR-228).
+    crons: Vec<NativeCron>,
+    /// When the newest of `crons` was first reported.
+    crons_since: Option<DateTime<Utc>>,
+    /// The cron hold passed [`CRON_HOLD_CEILING`]: the jobs no longer keep
+    /// the session alive.
+    crons_expired: bool,
+}
+
+impl NativeWork {
+    /// Whether the scheduled jobs still keep the session alive.
+    fn crons_hold(&self) -> bool {
+        !self.crons.is_empty() && !self.crons_expired
+    }
 }
 
 /// A task the agent marked with `background_wait`.
@@ -84,11 +107,14 @@ impl ThreadWaits {
     /// Replaces the harness's own background work for `generation`.
     ///
     /// A marked task the harness no longer lists has finished: its mark ends.
+    /// A scheduled job not seen before starts the cron hold's ceiling again.
     pub fn set_native(
         &mut self,
         generation: u64,
         tasks: Vec<NativeBackgroundTask>,
         wakeup_at: Option<DateTime<Utc>>,
+        crons: Vec<NativeCron>,
+        now: DateTime<Utc>,
     ) {
         for (task_id, marked) in &mut self.marked {
             // A name the agent marked before the harness reported a task by
@@ -101,10 +127,28 @@ impl ThreadWaits {
         self.marked.retain(|task_id, marked| {
             !marked.native || tasks.iter().any(|task| &task.task_id == task_id)
         });
+        let known = self
+            .native
+            .as_ref()
+            .filter(|native| native.generation == generation);
+        let (crons_since, crons_expired) = if crons.is_empty() {
+            (None, false)
+        } else if crons.iter().all(|cron| {
+            known.is_some_and(|native| native.crons.iter().any(|seen| seen.job_id == cron.job_id))
+        }) {
+            known.map_or((Some(now), false), |native| {
+                (native.crons_since, native.crons_expired)
+            })
+        } else {
+            (Some(now), false)
+        };
         self.native = Some(NativeWork {
             generation,
             tasks,
             wakeup_at,
+            crons,
+            crons_since,
+            crons_expired,
         });
     }
 
@@ -116,14 +160,74 @@ impl ThreadWaits {
     }
 
     /// Whether anything here still needs the harness session `generation`
-    /// alive: background work or a wake-up it reported, or a task the agent
-    /// marked. The idle reaper (ADR-123) leaves such a session running.
+    /// alive: background work or a wake-up it reported, a task the agent
+    /// marked, or scheduled jobs it keeps (until [`Self::expire_crons`] finds
+    /// them past [`CRON_HOLD_CEILING`]). The idle reaper (ADR-123) and a
+    /// settle leave such a session running.
     pub fn holds_session(&self, generation: u64) -> bool {
         !self.marked.is_empty()
             || self.native.as_ref().is_some_and(|native| {
                 native.generation == generation
-                    && (!native.tasks.is_empty() || native.wakeup_at.is_some())
+                    && (!native.tasks.is_empty()
+                        || native.wakeup_at.is_some()
+                        || native.crons_hold())
             })
+    }
+
+    /// Drops one-time jobs well past due (they fire once and are gone) and
+    /// ends the cron hold once its newest job is [`CRON_HOLD_CEILING`] old.
+    /// The idle reaper and a settle call it before they judge a session.
+    pub fn expire_crons(&mut self, now: DateTime<Utc>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        native.crons.retain(|cron| {
+            cron.fires_at
+                .is_none_or(|fires_at| now <= fires_at + WAKEUP_GRACE)
+        });
+        if native.crons.is_empty() {
+            native.crons_since = None;
+            native.crons_expired = false;
+        } else if native
+            .crons_since
+            .is_some_and(|since| now >= since + CRON_HOLD_CEILING)
+        {
+            native.crons_expired = true;
+        }
+    }
+
+    /// Whether the session `generation` runs work the thread is Waiting on,
+    /// which ending the session would kill: a background agent, a task the
+    /// agent marked, or a wake-up (ADR-228).
+    ///
+    /// This is exactly what the person sees as Waiting and can release with
+    /// Stop. A plain background command or Monitor (as often a dev server)
+    /// does not count, nor do scheduled jobs: they are not shown as waits,
+    /// so nothing would tell the person what to wait for.
+    pub fn runs_waited_work(&self, generation: u64) -> bool {
+        self.native.as_ref().is_some_and(|native| {
+            native.generation == generation
+                && (native.wakeup_at.is_some()
+                    || native.tasks.iter().any(|task| {
+                        task.kind == WaitTaskKind::Agent || self.marked.contains_key(&task.task_id)
+                    }))
+        })
+    }
+
+    /// How many scheduled jobs the session `generation` keeps, held or not.
+    pub fn crons_of(&self, generation: u64) -> usize {
+        self.native
+            .as_ref()
+            .filter(|native| native.generation == generation)
+            .map_or(0, |native| native.crons.len())
+    }
+
+    /// Whether the session `generation` keeps scheduled jobs that the cron
+    /// hold no longer covers (the ceiling passed).
+    pub fn crons_past_ceiling(&self, generation: u64) -> bool {
+        self.native.as_ref().is_some_and(|native| {
+            native.generation == generation && !native.crons.is_empty() && native.crons_expired
+        })
     }
 
     /// Marks or clears tasks the agent waits on.
@@ -186,7 +290,8 @@ impl ThreadWaits {
     /// the harness's own work and wake-up (the harness keeps running them; a
     /// later change it reports holds the thread again). Returns whether
     /// anything was released. Scheduled wake-ups and subagents are not marks:
-    /// they end when deleted or stopped.
+    /// they end when deleted or stopped. The harness's scheduled jobs are not
+    /// waits either, so their session hold stays (ADR-228).
     pub fn release(&mut self) -> bool {
         let held = !self.marked.is_empty()
             || self
@@ -194,7 +299,15 @@ impl ThreadWaits {
                 .as_ref()
                 .is_some_and(|native| !native.tasks.is_empty() || native.wakeup_at.is_some());
         self.marked.clear();
-        self.native = None;
+        self.native = self
+            .native
+            .take()
+            .filter(|native| !native.crons.is_empty())
+            .map(|native| NativeWork {
+                tasks: Vec::new(),
+                wakeup_at: None,
+                ..native
+            });
         held
     }
 
@@ -217,6 +330,7 @@ impl ThreadWaits {
         {
             native.wakeup_at = None;
         }
+        self.expire_crons(now);
         let mut waits: Vec<ThreadWait> = pull_requests
             .iter()
             .map(|(repository, number)| ThreadWait::PullRequest {
@@ -330,6 +444,8 @@ mod tests {
                 task("b", WaitTaskKind::Command),
             ],
             None,
+            Vec::new(),
+            at(0),
         );
         let own = waits.own_waits(at(0), Some(1), &[], &[]);
         assert_eq!(own.len(), 1, "only the agent holds: {own:?}");
@@ -343,7 +459,13 @@ mod tests {
     #[test]
     fn a_harness_that_reports_tasks_refuses_an_unknown_id_without_a_label() {
         let mut waits = ThreadWaits::default();
-        waits.set_native(1, vec![task("b", WaitTaskKind::Command)], None);
+        waits.set_native(
+            1,
+            vec![task("b", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
         let outcome = waits.mark(&["nope".into()], true, None, at(30), Some(1), true);
         assert_eq!(outcome.unmatched, vec!["nope".to_string()]);
         assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
@@ -352,7 +474,7 @@ mod tests {
     #[test]
     fn work_rein_cannot_see_is_marked_with_a_label_on_any_harness() {
         let mut waits = ThreadWaits::default();
-        waits.set_native(1, Vec::new(), None);
+        waits.set_native(1, Vec::new(), None, Vec::new(), at(0));
         let outcome = waits.mark(
             &["deploy".into()],
             true,
@@ -374,7 +496,7 @@ mod tests {
         );
         // It is not the harness's, so a roster change does not end it, and a
         // replaced session does not either; its deadline does.
-        waits.set_native(2, Vec::new(), None);
+        waits.set_native(2, Vec::new(), None, Vec::new(), at(0));
         assert_eq!(waits.own_waits(at(0), Some(2), &[], &[]).len(), 1);
         assert!(waits.own_waits(at(31), Some(2), &[], &[]).is_empty());
     }
@@ -382,12 +504,24 @@ mod tests {
     #[test]
     fn a_finished_task_ends_its_mark() {
         let mut waits = ThreadWaits::default();
-        waits.set_native(1, vec![task("b", WaitTaskKind::Command)], None);
+        waits.set_native(
+            1,
+            vec![task("b", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
         waits.mark(&["b".into()], true, None, at(30), Some(1), true);
-        waits.set_native(1, Vec::new(), None);
+        waits.set_native(1, Vec::new(), None, Vec::new(), at(0));
         assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
         // Re-listing the same id later does not bring the old mark back.
-        waits.set_native(1, vec![task("b", WaitTaskKind::Command)], None);
+        waits.set_native(
+            1,
+            vec![task("b", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
         assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
     }
 
@@ -402,7 +536,7 @@ mod tests {
             None,
             false,
         );
-        waits.set_native(1, Vec::new(), Some(at(5)));
+        waits.set_native(1, Vec::new(), Some(at(5)), Vec::new(), at(0));
         assert_eq!(waits.own_waits(at(0), Some(1), &[], &[]).len(), 2);
         // The wake-up holds through its grace, the mark until its deadline.
         assert_eq!(waits.own_waits(at(6), Some(1), &[], &[]).len(), 2);
@@ -413,9 +547,21 @@ mod tests {
     #[test]
     fn a_replaced_session_holds_nothing() {
         let mut waits = ThreadWaits::default();
-        waits.set_native(1, vec![task("a", WaitTaskKind::Agent)], Some(at(5)));
+        waits.set_native(
+            1,
+            vec![task("a", WaitTaskKind::Agent)],
+            Some(at(5)),
+            Vec::new(),
+            at(0),
+        );
         assert!(waits.own_waits(at(0), Some(2), &[], &[]).is_empty());
-        waits.set_native(1, vec![task("a", WaitTaskKind::Agent)], None);
+        waits.set_native(
+            1,
+            vec![task("a", WaitTaskKind::Agent)],
+            None,
+            Vec::new(),
+            at(0),
+        );
         waits.mark(&["a".into()], true, None, at(30), Some(1), true);
         waits.mark(&["other".into()], true, None, at(30), Some(1), false);
         // The session was replaced: its own work and the mark on it hold
@@ -467,7 +613,7 @@ mod tests {
     #[test]
     fn a_marked_name_the_harness_later_reports_is_listed_once() {
         let mut waits = ThreadWaits::default();
-        waits.set_native(1, Vec::new(), None);
+        waits.set_native(1, Vec::new(), None, Vec::new(), at(0));
         waits.mark(
             &["b9".into()],
             true,
@@ -476,7 +622,13 @@ mod tests {
             Some(1),
             true,
         );
-        waits.set_native(1, vec![task("b9", WaitTaskKind::Command)], None);
+        waits.set_native(
+            1,
+            vec![task("b9", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
         let own = waits.own_waits(at(0), Some(1), &[], &[]);
         assert_eq!(own.len(), 1, "one wait, not two: {own:?}");
         assert!(matches!(
@@ -484,7 +636,7 @@ mod tests {
             ThreadWait::Task { task: WaitTaskKind::Command, label: Some(label), .. } if label == "the build"
         ));
         // It is the harness's task now: it ends when the harness says so.
-        waits.set_native(1, Vec::new(), None);
+        waits.set_native(1, Vec::new(), None, Vec::new(), at(0));
         assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
     }
 
@@ -503,5 +655,121 @@ mod tests {
             waits.own_waits(at(16), None, &[], &[(due, id)]).is_empty(),
             "a wake-up the scheduler lost does not keep the thread waiting"
         );
+    }
+
+    fn cron(id: &str, fires_at: Option<DateTime<Utc>>) -> NativeCron {
+        NativeCron {
+            job_id: id.into(),
+            fires_at,
+        }
+    }
+
+    #[test]
+    fn a_cron_job_holds_the_session_but_is_not_a_wait() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), None, vec![cron("j1", None)], at(0));
+        assert!(waits.holds_session(1), "the idle reaper keeps the session");
+        assert!(!waits.holds_session(2), "only for the session that has it");
+        assert!(
+            waits.own_waits(at(1), Some(1), &[], &[]).is_empty(),
+            "the thread is not Waiting on a cron"
+        );
+        assert!(
+            !waits.runs_waited_work(1),
+            "a settings change is not refused over a cron"
+        );
+        assert_eq!(waits.crons_of(1), 1);
+        // Claude reports the job gone (a CronDelete): the hold ends.
+        waits.set_native(1, Vec::new(), None, Vec::new(), at(2));
+        assert!(!waits.holds_session(1));
+    }
+
+    #[test]
+    fn the_cron_hold_ends_at_its_ceiling_and_a_new_job_starts_it_again() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), None, vec![cron("j1", None)], at(0));
+        let ceiling = CRON_HOLD_CEILING.num_minutes();
+        // The same job reported again later keeps its first time.
+        waits.set_native(1, Vec::new(), None, vec![cron("j1", None)], at(60));
+        waits.expire_crons(at(ceiling - 1));
+        assert!(waits.holds_session(1));
+        waits.expire_crons(at(ceiling));
+        assert!(
+            !waits.holds_session(1),
+            "a forgotten /loop does not pin it forever"
+        );
+        assert!(waits.crons_past_ceiling(1));
+        assert_eq!(
+            waits.crons_of(1),
+            1,
+            "the job is still known, for the notice"
+        );
+        // A new job is a new request from the person or the agent.
+        waits.set_native(
+            1,
+            Vec::new(),
+            None,
+            vec![cron("j1", None), cron("j2", None)],
+            at(ceiling + 5),
+        );
+        assert!(waits.holds_session(1));
+        assert!(!waits.crons_past_ceiling(1));
+    }
+
+    #[test]
+    fn a_one_time_job_holds_until_shortly_after_it_was_due() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), None, vec![cron("once", Some(at(30)))], at(0));
+        waits.expire_crons(at(31));
+        assert!(waits.holds_session(1), "within the grace it may still fire");
+        waits.expire_crons(at(33));
+        assert!(!waits.holds_session(1), "past it the job is spent");
+        assert_eq!(waits.crons_of(1), 0);
+    }
+
+    #[test]
+    fn stop_releases_the_waits_but_keeps_the_cron_hold() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(
+            1,
+            vec![task("a", WaitTaskKind::Agent)],
+            Some(at(5)),
+            vec![cron("j1", None)],
+            at(0),
+        );
+        assert!(waits.runs_waited_work(1));
+        assert!(waits.release(), "the agent and wake-up were released");
+        assert!(!waits.runs_waited_work(1));
+        assert!(
+            waits.holds_session(1),
+            "Stop is about waits; the scheduled job still keeps its session"
+        );
+        assert!(!waits.release(), "a cron alone is nothing Stop releases");
+    }
+
+    #[test]
+    fn only_work_shown_as_waiting_counts_as_waited_work() {
+        let mut waits = ThreadWaits::default();
+        // A dev server (a plain background command) is not waited work.
+        waits.set_native(
+            1,
+            vec![task("srv", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
+        assert!(!waits.runs_waited_work(1));
+        assert!(waits.holds_session(1), "it still keeps an idle session");
+        // Once the agent marks it, the thread waits on it.
+        waits.mark(&["srv".into()], true, None, at(60), Some(1), true);
+        assert!(waits.runs_waited_work(1));
+        assert!(
+            !waits.runs_waited_work(2),
+            "only for the session that runs it"
+        );
+        // A wake-up dies with the process too.
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), Some(at(5)), Vec::new(), at(0));
+        assert!(waits.runs_waited_work(1));
     }
 }
