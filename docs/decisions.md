@@ -14657,7 +14657,10 @@ swept before recovery (#22834) and a launch marker for jobs that detach (#49350)
   alone cannot establish exit. The agent must still match the recorded pid, start time, user
   and process group before `end_tree`. Independently, the sweep signals same-user jobs that
   started no earlier than the agent and carry its marker. It waits up to 3 s and keeps records
-  for failed or unconfirmed exits and incomplete process or environment scans.
+  for failed or unconfirmed exits and incomplete process or environment scans. An unreadable
+  candidate counts as gone only on ESRCH or when the kernel shows it can no longer run (a
+  zombie, or on Linux an exiting task with no memory map), because Linux hides a zombie's
+  environment while signal zero still reaches it.
 - **Marker.** Every Unix agent launch gets `REIN_AGENT_LAUNCH=<128 random bits>`. When a sampled
   (non-cgroup) launch ends, same-user processes started after its leader that carry the marker are
   ended too (`/proc/<pid>/environ`, macOS `KERN_PROCARGS2`), except one serving on a port (a
