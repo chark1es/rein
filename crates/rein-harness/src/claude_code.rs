@@ -851,6 +851,12 @@ impl ClaudeCodeSession {
     }
 }
 
+/// Whether Claude Code refused an `apply_flag_settings` effort for the value
+/// itself, which a fresh session would refuse too.
+fn effort_value_refused(message: &str) -> bool {
+    message.contains("unrecognized effortLevel") || message.contains("effortLevel must be")
+}
+
 impl ClaudeCodeSession {
     /// Writes one prompt, tagging the user frame with the turn's prompt id.
     /// The mode an approved plan hands back to: the thread's own, unless
@@ -1222,6 +1228,54 @@ impl HarnessSession for ClaudeCodeSession {
             "model": model,
         }))
         .await
+    }
+
+    /// Applies a reasoning effort to the live process (ADR-228).
+    ///
+    /// Effort used to be only the launch flag `--effort`, so every change
+    /// replaced the process and ended the background agents, commands and
+    /// Monitors running inside it. Claude Code takes it in place with the
+    /// `apply_flag_settings` control request (`settings.effortLevel`, checked
+    /// against 2.1.353), as T3 Code does through the SDK (t3code #19341).
+    ///
+    /// Clearing an effort is not sent: the launch flag stays in force on a
+    /// live process, so only a fresh one runs at the default. A CLI that
+    /// refuses the request for any reason but the value itself (an older CLI
+    /// without it, an effort pinned for the session) or does not answer has
+    /// the change applied by the next session instead.
+    async fn set_reasoning_effort(&mut self, effort: Option<&str>) -> Result<(), HarnessError> {
+        let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) else {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "clearing the reasoning effort on a live session".into(),
+            });
+        };
+        match self
+            .send_control_request(json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "effortLevel": effort },
+            }))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(HarnessError::Unsupported { feature, .. }) if effort_value_refused(&feature) => {
+                Err(HarnessError::Unsupported {
+                    harness: self.kind,
+                    feature,
+                })
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "rein_harness::claude",
+                    %error,
+                    "the live process did not take the effort; the next session applies it"
+                );
+                Err(HarnessError::Deferred {
+                    harness: self.kind,
+                    feature: format!("reasoning effort `{effort}`"),
+                })
+            }
+        }
     }
 
     async fn shutdown(&mut self) -> Result<(), HarnessError> {
@@ -2841,6 +2895,96 @@ done
             other => panic!("expected Transport, got {other:?}"),
         }
         assert_eq!(control_log(&log).len(), 1, "the switch was really sent");
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// Starts a session on a fake CLI answering every control request with
+    /// `reply`, and returns it with its control log.
+    #[cfg(unix)]
+    async fn effort_session(
+        workspace: &Path,
+        reply: &str,
+    ) -> (Box<dyn crate::HarnessSession>, PathBuf) {
+        let (install, log) = fake_cli(workspace, reply);
+        let harness = ClaudeCodeHarness::with_install(install);
+        let mut spec = spec(workspace);
+        spec.env_overrides
+            .insert("REIN_TEST_CONTROL_LOG".into(), log.display().to_string());
+        (
+            harness.start_session(spec).await.expect("start session"),
+            log,
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_effort_change_is_applied_to_the_live_process() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (mut session, log) = effort_session(
+            workspace.path(),
+            "      printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{}}}\\n' \"$rid\"",
+        )
+        .await;
+        session
+            .set_reasoning_effort(Some("xhigh"))
+            .await
+            .expect("the live process takes the effort");
+        let requests = control_log(&log);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["request"]["subtype"], "apply_flag_settings");
+        assert_eq!(requests[0]["request"]["settings"]["effortLevel"], "xhigh");
+
+        // Clearing the effort needs a fresh process; nothing is sent.
+        let error = session
+            .set_reasoning_effort(None)
+            .await
+            .expect_err("clearing is not applied in place");
+        assert!(
+            matches!(error, HarnessError::Unsupported { .. }),
+            "{error:?}"
+        );
+        assert_eq!(control_log(&log).len(), 1);
+        session.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_cli_without_flag_settings_defers_the_effort_to_the_next_session() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (mut session, log) = effort_session(
+            workspace.path(),
+            "      printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"%s\",\"error\":\"Unsupported control request subtype: apply_flag_settings\"}}\\n' \"$rid\"",
+        )
+        .await;
+        let error = session
+            .set_reasoning_effort(Some("high"))
+            .await
+            .expect_err("the CLI refused it");
+        assert!(
+            matches!(error, HarnessError::Deferred { .. }),
+            "a fresh session can still apply it: {error:?}"
+        );
+        assert_eq!(control_log(&log).len(), 1);
+        session.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_effort_the_cli_does_not_know_is_refused() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (mut session, _log) = effort_session(
+            workspace.path(),
+            "      printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"%s\",\"error\":\"apply_flag_settings: unrecognized effortLevel\"}}\\n' \"$rid\"",
+        )
+        .await;
+        let error = session
+            .set_reasoning_effort(Some("ultra"))
+            .await
+            .expect_err("the value itself was refused");
+        assert!(
+            matches!(error, HarnessError::Unsupported { .. }),
+            "{error:?}"
+        );
         session.shutdown().await.expect("shutdown");
     }
 
