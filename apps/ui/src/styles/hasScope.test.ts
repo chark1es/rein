@@ -2,13 +2,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
- * A `:has()` on the app's root (`.q-app`, `body`, `html`, `:root`) makes the
- * root a `:has()` subject for every element in the app: Blink re-checks it on
- * each insertion and, unable to tell which rule changed, restyles every
- * element any `:has()` rule's right-hand side names. A streamed reply inserts
- * many times a second, so that cost recurs for the whole turn (WP32,
- * streamRestyle.sweep.test.ts measures it). Mark the state with an attribute
- * from React instead (`.q-app[data-sidebar]`, `[data-panel]`).
+ * A `:has()` on the app's root (`.q-app`, the phone's `.q-ph`, `#root`,
+ * `body`, `html`, `:root`) makes the root a `:has()` subject for every element
+ * in the app: Blink re-checks it on each insertion and, unable to tell which
+ * rule changed, restyles every element any `:has()` rule's right-hand side
+ * names. A streamed reply inserts many times a second, so that cost recurs
+ * for the whole turn (WP32, streamRestyle.sweep.test.ts measures it). Mark
+ * the state with an attribute from React instead (`.q-app[data-sidebar]`,
+ * `[data-panel]`).
  */
 const dir = new URL("./", import.meta.url);
 const sheets = readdirSync(dir)
@@ -19,7 +20,8 @@ const sheets = readdirSync(dir)
   }));
 
 /** A root selector followed, in the same compound, by `:has(` or `:not(:has(`. */
-const ROOT_HAS = /(?:\.q-app(?![-\w])|(?<![-\w.#])(?:html|body)(?![-\w])|:root)[^\s{,>+~]*:has\(/g;
+const ROOT_HAS =
+  /(?:\.q-app(?![-\w])|\.q-ph(?![-\w])|#root(?![-\w])|(?<![-\w.#])(?:html|body)(?![-\w])|:root)[^\s{,>+~]*:has\(/g;
 
 describe("`:has()` scope", () => {
   it("never hangs a :has() on the app's root", () => {
@@ -36,6 +38,9 @@ describe("`:has()` scope", () => {
       ".q-app:not(:has(.q-side)) .x {",
       "body:has(dialog[open]) {",
       ":root:has(.x) {",
+      ".q-ph:has(.x) .y {",
+      ".q-app.q-ph:not(:has(.x)) .y {",
+      "#root:has(.x) {",
     ]) {
       expect(selector.match(ROOT_HAS), selector).not.toBeNull();
     }
@@ -43,6 +48,8 @@ describe("`:has()` scope", () => {
       ".q-app[data-sidebar] .x {",
       ".q-app-bar:has(.x) {",
       ".q-pane-host:has(> .q-main) {",
+      ".q-ph-bar:has(.x) {",
+      "#rooted:has(.x) {",
     ]) {
       expect(selector.match(ROOT_HAS), selector).toBeNull();
     }

@@ -218,4 +218,38 @@ describe("WindowControls", () => {
       app.remove();
     }
   });
+
+  it("never watches the pane's subtree, so streamed text never wakes it", async () => {
+    stubWindowsShell();
+    const app = document.createElement("div");
+    app.className = "q-app";
+    app.innerHTML =
+      '<div class="q-pane-host"><main class="q-main"><div class="q-page"></div></main></div>';
+    document.body.appendChild(app);
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    try {
+      render(<WindowControls />);
+      await act(async () => undefined);
+      // A pane swap re-targets the pane observer.
+      await act(async () => {
+        const thread = document.createElement("main");
+        thread.className = "q-main";
+        thread.innerHTML = '<header class="q-th-head"></header><div class="q-th-body"></div>';
+        app.querySelector(".q-main")?.replaceWith(thread);
+      });
+      const watched = observe.mock.calls.filter(
+        ([target]) =>
+          target === app.querySelector(".q-pane-host") || target === app.querySelector(".q-main"),
+      );
+      expect(watched.length).toBeGreaterThanOrEqual(2);
+      for (const [target, options] of observe.mock.calls) {
+        if (!app.contains(target as Node)) continue;
+        expect(options?.subtree, (target as Element).className).toBeFalsy();
+        expect(options?.characterData, (target as Element).className).toBeFalsy();
+      }
+    } finally {
+      observe.mockRestore();
+      app.remove();
+    }
+  });
 });

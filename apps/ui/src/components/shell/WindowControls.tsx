@@ -103,7 +103,7 @@ function Controls({ bridge, windows }: { bridge: WindowBridge; windows: boolean 
   const font = useMemo(() => windows && hasCaptionFont(), [windows]);
   const ref = useRef<HTMLDivElement | null>(null);
   // Over a headerless pane's empty strip the separator has nothing to set apart.
-  const bare = useBarePane();
+  useBarePane(ref);
   const snap = useMemo(
     () =>
       windows
@@ -177,7 +177,6 @@ function Controls({ bridge, windows }: { bridge: WindowBridge; windows: boolean 
       popover={supportsTopLayer() ? "manual" : undefined}
       data-no-drag
       data-inactive={active ? undefined : ""}
-      data-bare-pane={bare ? "" : undefined}
     >
       <span className="q-winctl-sep" aria-hidden="true" />
       <Tip label={t("window.minimize")}>
