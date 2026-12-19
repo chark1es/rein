@@ -738,6 +738,11 @@ impl McpHub {
         self.sessions.revoke_thread(thread_id)
     }
 
+    /// Keeps a thread's tokens alive: it just started a turn (ADR-224).
+    pub fn touch_thread(&self, thread_id: &rein_protocol::ThreadId) -> usize {
+        self.sessions.touch_thread(thread_id)
+    }
+
     /// Rebuilds the upstream manager from the registry and remote bindings.
     pub async fn reload(&self) {
         let records = match self.registry.list().await {
@@ -1744,13 +1749,15 @@ impl McpHub {
                 let provider = self
                     .provider(namespace, *index)
                     .ok_or_else(|| HubError::NotFound(namespace.clone()))?;
-                match provider.call_tool(&tool.tool, arguments, context).await {
-                    Ok(result) => Ok((result, None)),
-                    Err(error) if error.is_tool_error => {
-                        Ok((CallToolResult::error(error.message), None))
-                    }
+                let result = match provider.call_tool(&tool.tool, arguments, context).await {
+                    Ok(result) => Ok(result),
+                    Err(error) if error.is_tool_error => Ok(CallToolResult::error(error.message)),
                     Err(error) => Err(HubError::Tool(error)),
-                }
+                };
+                result.map(|mut result| {
+                    cap_provider_output(&mut result);
+                    (result, None)
+                })
             }
             ToolSource::Upstream(server) => self
                 .upstreams
@@ -2945,6 +2952,36 @@ fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> 
     }
 }
 
+/// The most a built-in `rein__` tool hands a client in one result (ADR-224).
+/// Claude Code refuses an MCP result over about 25,000 tokens, so a long
+/// subagent report or thread read became an error the agent could not read,
+/// and asking again returned the same error. 80 KiB stays under that.
+pub const PROVIDER_MAX_OUTPUT_BYTES: usize = 80 * 1024;
+
+/// Fits a built-in tool's result in [`PROVIDER_MAX_OUTPUT_BYTES`]. The
+/// structured copy usually repeats the text, so it goes first; the text is
+/// then cut with a note that says how to read the rest.
+fn cap_provider_output(result: &mut CallToolResult) {
+    let structured = result.structured_content.as_ref().map_or(0, |value| {
+        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    });
+    let text: usize = result
+        .content
+        .iter()
+        .map(crate::types::Content::size_bytes)
+        .sum();
+    if structured.saturating_add(text) <= PROVIDER_MAX_OUTPUT_BYTES {
+        return;
+    }
+    result.structured_content = None;
+    if result.cap_output(PROVIDER_MAX_OUTPUT_BYTES) {
+        result.content.push(crate::types::Content::text(
+            "[rein: this result was too long to send whole. Ask for less at a time \
+             (a smaller page, a later offset or a narrower question) to read the rest.]",
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2976,6 +3013,57 @@ mod tests {
             HostId::new("host_a"),
             Some(ThreadId::new("th_1")),
         )
+    }
+
+    /// Regression: built-in tool results had no size cap, so a long one
+    /// went to the harness whole and Claude Code refused it as too large.
+    #[tokio::test]
+    async fn a_long_built_in_tool_result_is_cut_with_a_note() {
+        let hub = hub().await;
+        let message = "é".repeat(PROVIDER_MAX_OUTPUT_BYTES);
+        let context = ToolCallContext::new(scope(), "rein", Duration::from_secs(30));
+        let result = hub
+            .call_tool(&scope(), "rein__echo", json!({"message": message}), &context)
+            .await
+            .unwrap();
+        let size: usize = result
+            .content
+            .iter()
+            .map(crate::types::Content::size_bytes)
+            .sum();
+        assert!(size <= PROVIDER_MAX_OUTPUT_BYTES + 512, "{size} bytes");
+        let text = result.text_output();
+        assert!(text.starts_with("éé"), "the start is kept");
+        assert!(text.contains("Ask for less at a time"), "and says how to read on");
+
+        // A short one is untouched.
+        let short = hub
+            .call_tool(&scope(), "rein__echo", json!({"message": "hi"}), &context)
+            .await
+            .unwrap();
+        assert_eq!(short.text_output(), "hi");
+    }
+
+    #[test]
+    fn a_long_structured_copy_is_left_out_first() {
+        let mut result = CallToolResult {
+            content: vec![crate::types::Content::text("summary")],
+            structured_content: Some(json!({"report": "x".repeat(PROVIDER_MAX_OUTPUT_BYTES)})),
+            is_error: false,
+            meta: None,
+        };
+        cap_provider_output(&mut result);
+        assert!(result.structured_content.is_none());
+        assert_eq!(result.text_output(), "summary", "the text fit, so no note");
+
+        let mut small = CallToolResult {
+            content: vec![crate::types::Content::text("summary")],
+            structured_content: Some(json!({"n": 1})),
+            is_error: false,
+            meta: None,
+        };
+        cap_provider_output(&mut small);
+        assert_eq!(small.structured_content, Some(json!({"n": 1})));
     }
 
     #[tokio::test]
