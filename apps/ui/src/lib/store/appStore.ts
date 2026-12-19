@@ -2531,7 +2531,7 @@ const watchedKeys = new WeakMap<ReinClient, string>();
  * never sent. A computer whose threads nobody has open follows none, and
  * streams summaries and the kinds always sent (ADR-115's idle cost).
  */
-function followedThreadIdsOf(app: ReinClient, state: AppState = getState()): string[] {
+function followedThreadIdsOf(app: ReinClient, state: AppState = getState()): FollowedSet {
   let logs: Record<ThreadId, ThreadLog> | undefined;
   if (app === client) {
     logs = state.logs;
@@ -2539,18 +2539,44 @@ function followedThreadIdsOf(app: ReinClient, state: AppState = getState()): str
     const key = clientKeys.get(app);
     if (key !== undefined && background.get(key)?.client === app) logs = state.elsewhere[key]?.logs;
   }
-  if (!logs) return [];
-  return Object.keys(logs)
-    .filter((id) => splitThreadId(id).machine === null)
-    .sort();
+  return logs ? followedSetOf(logs) : NO_FOLLOWED;
+}
+
+/** A computer's followed threads, sorted, and the same set as one comparable key. */
+type FollowedSet = { readonly ids: readonly string[]; readonly key: string };
+
+const NO_FOLLOWED: FollowedSet = { ids: [], key: "" };
+
+/**
+ * Each logs map's followed set, by the map's identity. `syncThreadWatch` asks
+ * on every store change; the logs map changes only when a log is added,
+ * dropped or folds an event, so the rest of the time the answer is a lookup
+ * instead of a filter, sort and join over every held log (ADR-114).
+ */
+const followedSets = new WeakMap<Record<ThreadId, ThreadLog>, FollowedSet>();
+
+/** How many followed sets were worked out; for tests. */
+export const followedSetStats = { built: 0 };
+
+function followedSetOf(logs: Record<ThreadId, ThreadLog>): FollowedSet {
+  let set = followedSets.get(logs);
+  if (!set) {
+    followedSetStats.built += 1;
+    const ids = Object.keys(logs)
+      .filter((id) => splitThreadId(id).machine === null)
+      .sort();
+    set = { ids, key: ids.join("\u0000") };
+    followedSets.set(logs, set);
+  }
+  return set;
 }
 
 /** Sends one connection its set when it changed and the connection is up. */
 function syncWatchOf(app: ReinClient, status: ConnectionStatus | undefined, state: AppState): void {
   if (!app.threadWatch || status !== "online") return;
-  const threadIds = followedThreadIdsOf(app, state);
-  const key = threadIds.join("\u0000");
+  const { ids, key } = followedThreadIdsOf(app, state);
   if (watchedKeys.get(app) === key) return;
+  const threadIds = [...ids];
   watchedKeys.set(app, key);
   void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
     // Not applied: the next change sends the set again.
@@ -2684,7 +2710,7 @@ function wireClient(app: ReinClient): void {
   // Every subscribe on this connection names the threads its own computer
   // follows, read at that moment, so a reconnect after sleep is not replayed
   // another thread's tokens (ADR-114), wherever the computer is by then.
-  app.followThreads(() => followedThreadIdsOf(app));
+  app.followThreads(() => followedThreadIdsOf(app).ids);
 
   // Pipeline the initial thread list in the same RTT as `hello` + `subscribe`
   // whenever this connection does not already hold a live list from the

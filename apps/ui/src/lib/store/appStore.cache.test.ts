@@ -1233,6 +1233,28 @@ describe("following only the threads on this device (ADR-114)", () => {
     expect(sent("watch_threads")).toHaveLength(before);
   });
 
+  it("works the followed set out again only when the held logs change", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+
+    // Store changes that leave the logs alone (typing a search, a summary
+    // update) reuse the set worked out for that logs map.
+    const built = app.followedSetStats.built;
+    for (let index = 0; index < 20; index += 1) app.setQuery(`q${index}`);
+    app.store.setState({ ...app.getState(), threads: { ...app.getState().threads } });
+    expect(app.followedSetStats.built).toBe(built);
+
+    // A log let go of is a new logs map: worked out once more, and sent.
+    app.store.setState({ ...app.getState(), logs: {} });
+    expect(app.followedSetStats.built).toBe(built + 1);
+    await flush();
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: [] });
+  });
+
   it("asks nothing of a daemon that does not filter", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready({ resumedFrom: null }));
