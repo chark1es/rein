@@ -2286,9 +2286,9 @@ async fn a_persons_stop_on_the_parent_drops_its_childrens_wakes() {
     }
 
     daemon.manager.interrupt(&parent).await.expect("stop");
-    // The fake ends its held turn once let go; the Stop is already recorded.
     parent_gate.release();
-    until_idle(&daemon, &parent).await;
+    // Stop does not stop the child, and the parent's turn holds its end while
+    // its child works: both end once the child finishes.
     child_gate.release();
     let view = daemon
         .subagents
@@ -2296,6 +2296,7 @@ async fn a_persons_stop_on_the_parent_drops_its_childrens_wakes() {
         .await
         .expect("record");
     assert_eq!(view.state, SubagentState::Completed);
+    until_idle(&daemon, &parent).await;
     tokio::time::sleep(PAST_THE_SETTLE).await;
     assert!(
         wake_messages(&daemon, &parent).await.is_empty(),
