@@ -90,7 +90,9 @@ describe("a link or alert tap that comes with a return to the app (WP39)", () =>
     };
     try {
       comeBack();
-      window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: ["rein://thread/th_warm"] }));
+      window.dispatchEvent(
+        new CustomEvent("rein-deep-link", { detail: ["rein://thread/th_warm"] }),
+      );
       tick();
       expect(applied).toBe(0);
       await vi.waitFor(() =>
