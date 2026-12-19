@@ -15104,13 +15104,21 @@ ADR-114 (ordering on one connection) and ADR-090/127 (relay connector). Ports t3
    is not done here: replies could then overtake a write that changed what they read.
 2. **`Threads { threads, head_seq }`.** The daemon reads the journal head, then the summaries.
    Each summary is read under its record's lock, which every append holds from the change to the
-   write, so every event at or below the head is in the list. The client first folds events
+   write, so every event at or below the head is in the list. A new thread (created, imported or
+   forked) is in the thread map, its record held, before its first append, so a list that read a
+   head past that append waits for the record and names the thread; one whose first append fails
+   is taken out again, and a list that already took its handle leaves it out. The client first folds events
    already queued (one at or below the head folded later would put an older row back), then
    keeps the row it holds for any thread whose `threadSeqs` entry is above the head, keeps rows
    the list leaves out when they are that new, and drops the rest. A listed row equal by value
    (nested `limit`, `usage`, waits and so on included) keeps the existing object, and a reload
    that changed nothing keeps the map's identity. Background computers' lists do the same with
-   their own `threadSeqs`. `head_seq` is optional: an older daemon's list is taken as it is.
+   their own `threadSeqs`. A background computer whose hello names another journal than the one
+   its rows (or its saved list) came from drops those rows and seqs first, as the front does in
+   `adoptLiveHost`: another journal's seqs mean nothing against the new head, and saved threads
+   never outlive their journal (ADR-094). A list reply that lands after the connection in front
+   changed goes to the computer it was asked of, never the one now in front. `head_seq` is
+   optional: an older daemon's list is taken as it is.
 3. **Host sleep detection in the relay link.** Every 2 s the link compares wall-clock elapsed
    with monotonic elapsed. More than 5 s apart means the computer was suspended: it pings at once
    and arms a 3 s deadline; any inbound frame clears it, otherwise the link ends as `Woke` and is
@@ -15127,7 +15135,14 @@ stops reading and pings wait too, as all frames did before. A list reload costs 
 comparison per row and redraws only rows that changed. An event at or below the head that is
 still in the daemon's forward queue when the reply is written can, rarely, arrive after it and
 put back a row one event older until the next upsert; closing that needs a per-row revision or a
-seq check in the fold and is left as a follow-up. Sleep detection costs one timer tick every
+seq check in the fold and is left as a follow-up. Pings no longer wait for the lane, so a lane
+that never finishes a handler (a wait that never resolves) keeps answering them and the client
+never replaces the session, where before a probe queued behind it could. This matches t3code,
+and it was already partly so: any inbound frame (an event, a transport control packet) counted as
+proof of life and kept such a session too. The follow-up is a daemon-side lane watchdog (a
+handler running far past any request's budget closes the connection, so the client resumes on a
+fresh lane); a client rule like "requests keep timing out while pings answer" cannot tell a
+stuck lane from a slow forge call and is not done. Sleep detection costs one timer tick every
 2 s; on Windows, where the monotonic clock keeps counting during sleep, it stays quiet and the
 existing timers fire on wake as before.
 

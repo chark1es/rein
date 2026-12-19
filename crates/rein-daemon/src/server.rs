@@ -4852,7 +4852,7 @@ mod tests {
 
     /// A daemon on a temporary data directory with one thread to append to.
     async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
-        use rein_protocol::{HarnessKind, HostId, RuntimeMode};
+        use rein_protocol::HostId;
 
         let data = tempfile::tempdir().expect("daemon dir");
         let config = crate::config::Config {
@@ -4877,28 +4877,35 @@ mod tests {
         let state = bound.app_state().clone();
         let thread = state
             .manager
-            .create_thread(crate::threads::NewThread {
-                thread_id: None,
-                parent_thread_id: None,
-                subagent_id: None,
-                host: HostId::new("host_replay_test"),
-                harness: HarnessKind::ClaudeCode,
-                agent_id: None,
-                workspace_path: data.path().display().to_string(),
-                model: "fake-model".into(),
-                prompt: "first".into(),
-                attachments: Vec::new(),
-                runtime_mode: RuntimeMode::ApprovalRequired,
-                reasoning_effort: None,
-                fast: false,
-                worktree: None,
-                start_from_origin: false,
-                chat: false,
-                start_id: None,
-            })
+            .create_thread(replay_thread(data.path(), "first"))
             .await
             .expect("create thread");
         (data, state, thread.thread_id)
+    }
+
+    /// A new thread on [`replay_fixture`]'s host.
+    fn replay_thread(workspace: &std::path::Path, prompt: &str) -> crate::threads::NewThread {
+        use rein_protocol::{HarnessKind, HostId, RuntimeMode};
+
+        crate::threads::NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: HostId::new("host_replay_test"),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: workspace.display().to_string(),
+            model: "fake-model".into(),
+            prompt: prompt.into(),
+            attachments: Vec::new(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        }
     }
 
     /// A socket in memory for [`handle_socket`]: the test writes client
@@ -5112,14 +5119,26 @@ mod tests {
 
     /// ADR-204: the list names the journal head it was read at, read before
     /// the summaries, so a client can keep rows from later events.
+    ///
+    /// A new thread's first append is held with its record locked. The list
+    /// reads the head, starts reading summaries and waits on that record; only
+    /// then is the append let through. Its summary is listed with the change,
+    /// and the head the list names is below the change's seq. Read the other
+    /// way round, the head would be read after the append and name it.
     #[tokio::test]
     async fn a_thread_list_names_the_journal_head_it_was_read_at() {
-        let (_data, state, thread) = replay_fixture().await;
+        let (data, state, thread) = replay_fixture().await;
         let (mut connection, _rx) = replay_connection(&state, 8);
-        // The fixture's turn may still be appending: the head the list names
-        // lies between the heads read around it.
-        let before = state.manager.journal_head().await.expect("head");
-        assert!(before > 0, "the fixture journaled its thread");
+        let pause = state.manager.pause_next_append();
+        let creating = tokio::spawn({
+            let manager = state.manager.clone();
+            let request = replay_thread(data.path(), "second");
+            async move { manager.create_thread(request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), pause.arrived())
+            .await
+            .expect("the append reached the gate");
+        let started = state.manager.notify_next_list();
         let text = serde_json::to_string(&ClientFrame {
             id: 5,
             body: ClientRequest::ListThreads {
@@ -5127,8 +5146,12 @@ mod tests {
             },
         })
         .expect("frame");
-        let reply = connection.handle_text(&text).await.expect("a reply");
-        let after = state.manager.journal_head().await.expect("head");
+        let (reply, ()) = tokio::join!(connection.handle_text(&text), async {
+            started.notified().await;
+            pause.release();
+        });
+        let reply = reply.expect("a reply");
+        let created = creating.await.expect("join").expect("create");
         match serde_json::from_str::<ServerFrame>(&reply).expect("frame") {
             ServerFrame::Response {
                 result: Ok(ResponseBody::Threads { threads, head_seq }),
@@ -5136,10 +5159,17 @@ mod tests {
             } => {
                 let head_seq = head_seq.expect("the list names its head");
                 assert!(
-                    (before..=after).contains(&head_seq),
-                    "{head_seq} outside {before}..={after}"
+                    head_seq < created.seq,
+                    "head {head_seq} read after the change at {}",
+                    created.seq
                 );
                 assert!(threads.iter().any(|summary| summary.thread_id == thread));
+                assert!(
+                    threads
+                        .iter()
+                        .any(|summary| summary.thread_id == created.thread_id),
+                    "the thread written after the head is listed"
+                );
             }
             other => panic!("unexpected frame: {other:?}"),
         }

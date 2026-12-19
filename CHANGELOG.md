@@ -92,7 +92,8 @@ All notable changes to rein are recorded here. The format follows
 - **A reloaded thread list never shows an older state.** A thread that finished while the list was
   on its way could show Working until it changed again. The list now keeps anything newer the app
   already has, and threads that did not change keep what is on screen, so a reconnect no longer
-  redraws every row.
+  redraws every row. A list that arrives just after you switch computers now stays with the
+  computer it came from instead of showing on the one you switched to.
 - **A laptop is reachable again within seconds of waking.** After sleep, the computer's link to
   rein-connect could look connected for up to 30 seconds while phones saw it offline. It now checks
   the link as soon as it wakes and reconnects at once if the link does not answer.

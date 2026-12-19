@@ -3040,6 +3040,16 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   // The front's list and marks are not this computer's, and are left alone.
   const previous = entry.ready;
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const previousHostKey =
+    previous === null ? null : hostKeyFor(previous.journalId ?? null, previous.daemonMachineId);
+  const savedHostKey = state.elsewhere[key]?.savedData?.hostKey ?? null;
+  // Rows and seqs held from another journal (or daemon) never outlive it
+  // (ADR-094): the list merge keeps rows whose seq is above the new head
+  // (ADR-204), and another journal's seqs mean nothing against it. The front
+  // does the same in `adoptLiveHost`.
+  const otherJournal =
+    (previous !== null && previousHostKey !== hostKey) ||
+    (savedHostKey !== null && savedHostKey !== hostKey);
   const keepList =
     info.resumedFrom !== null &&
     !info.snapshotRequired &&
@@ -3047,13 +3057,19 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     state.elsewhere[key]?.savedData === null &&
     previous !== null &&
     hostKey !== null &&
-    hostKeyFor(previous.journalId ?? null, previous.daemonMachineId) === hostKey &&
+    previousHostKey === hostKey &&
     info.daemonBootId !== null &&
     entry.listedBoot === info.daemonBootId;
   entry.ready = info;
   if (!keepList) {
     entry.listed = false;
     entry.listedBoot = null;
+  }
+  if (otherJournal) {
+    entry.opened = [];
+    entry.warm = [];
+    entry.reread = [];
+    patchBackground(app, dropSliceView);
   }
   patchBackground(app, (slice) => ({
     ...readyFields(state, info),
@@ -3076,6 +3092,31 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   noteMachineReady(key);
 }
 
+/**
+ * A background computer's copy emptied of another journal's threads, as
+ * `dropShownView` empties the front's: optimistic rows of starts still in
+ * flight stay.
+ */
+function dropSliceView(slice: MachineSlice): Partial<MachineSlice> {
+  const threads: Record<ThreadId, ThreadSummary> = {};
+  const logs: Record<ThreadId, ThreadLog> = {};
+  for (const pending of slice.pendingCreates) {
+    const optimistic = slice.threads[pending.tempId];
+    if (optimistic) threads[pending.tempId] = optimistic;
+    const log = slice.logs[pending.tempId];
+    if (log) logs[pending.tempId] = log;
+  }
+  return {
+    threads,
+    threadSeqs: {},
+    logs,
+    queues: {},
+    savedData: null,
+    lastSyncAt: null,
+    loadingThreads: true,
+  };
+}
+
 /** Reads a background computer's thread list into its copy. */
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
@@ -3088,30 +3129,47 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
         filter: defaultListThreadsFilter(),
       }));
     if (response.type !== "threads") return;
-    const entry = background.get(key);
-    if (!entry || entry.client !== app) return;
-    // As in `loadThreads` (ADR-204): earlier events first, then the list,
-    // keeping newer and unchanged rows.
-    flushEvents();
-    patchBackground(app, (slice) => ({
-      threads: mergeThreadList(
-        slice.threads,
-        slice.threadSeqs,
-        response.threads,
-        response.head_seq,
-      ),
-      loadingThreads: false,
-      threadsError: null,
-      lastSyncAt: Date.now(),
-      savedData: null,
-    }));
-    entry.listed = true;
-    // Read from the daemon run now live; otherwise the next resume reads it again.
-    entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
-    void saveBackgroundList(key, entry);
+    applyBackgroundList(app, response, forBoot);
   } catch (error) {
     patchBackground(app, () => ({ loadingThreads: false, threadsError: toProtoError(error) }));
   }
+}
+
+/**
+ * Puts a list `app` answered into its background copy, if `app` is still a
+ * computer kept in the background. `forBoot` is the daemon run it was asked
+ * of. Returns whether it was applied.
+ */
+function applyBackgroundList(
+  app: ReinClient,
+  response: ResponseOf<"list_threads">,
+  forBoot: string | null,
+): boolean {
+  if (response.type !== "threads") return false;
+  const key = clientKeys.get(app);
+  const entry = key === undefined ? undefined : background.get(key);
+  if (key === undefined || !entry || entry.client !== app) return false;
+  // As in `loadThreads` (ADR-204): earlier events first, then the list,
+  // keeping newer and unchanged rows.
+  flushEvents();
+  patchBackground(app, (slice) => ({
+    threads: mergeThreadList(
+      slice.threads,
+      slice.threadSeqs,
+      response.threads,
+      response.head_seq,
+      slice.pendingCreates.map((pending) => pending.tempId),
+    ),
+    loadingThreads: false,
+    threadsError: null,
+    lastSyncAt: Date.now(),
+    savedData: null,
+  }));
+  entry.listed = true;
+  // Read from the daemon run now live; otherwise the next resume reads it again.
+  entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
+  void saveBackgroundList(key, entry);
+  return true;
 }
 
 /**
@@ -4273,8 +4331,9 @@ export async function loadThreads(): Promise<void> {
   const forBoot = liveBootId;
   const state = getState();
   if (!state.loadingThreads) setState({ ...state, loadingThreads: true });
+  let target: ReinClient | null = null;
   try {
-    const target = getClient();
+    target = getClient();
     const prefetched = prefetchedLists.get(target);
     if (prefetched) prefetchedLists.delete(target);
     const response = await (prefetched ??
@@ -4283,6 +4342,13 @@ export async function loadThreads(): Promise<void> {
         filter: defaultListThreadsFilter(),
       }));
     if (response.type !== "threads") return;
+    // The connection in front changed during the read: the list is the
+    // computer it was asked of, never the one in front now. A computer moved
+    // to the back takes it into its own copy; one replaced or removed drops it.
+    if (target !== client) {
+      applyBackgroundList(target, response, forBoot);
+      return;
+    }
     // Events that arrived before the list are folded first: one at or below
     // its head would otherwise land after it and put an older row back.
     flushEvents();
@@ -4320,6 +4386,15 @@ export async function loadThreads(): Promise<void> {
       if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
     }
   } catch (error) {
+    if (target !== client) {
+      if (target) {
+        patchBackground(target, () => ({
+          loadingThreads: false,
+          threadsError: toProtoError(error),
+        }));
+      }
+      return;
+    }
     const current = getState();
     setState({
       ...current,

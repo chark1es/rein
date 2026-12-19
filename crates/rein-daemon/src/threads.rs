@@ -1365,6 +1365,12 @@ struct Inner {
     /// Pauses a fork between appending its copy and publishing its summary.
     #[cfg(test)]
     fork_publish_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
+    /// Pauses an import just before it commits its claim and thread.
+    #[cfg(test)]
+    import_commit_pause: std::sync::Mutex<Option<Arc<AppendPause>>>,
+    /// Told when the next thread list starts reading summaries (ADR-204).
+    #[cfg(test)]
+    list_started: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Pauses a move between reading the thread's family and closing its
     /// gates (ADR-112).
     #[cfg(test)]
@@ -1541,6 +1547,11 @@ impl AppendPause {
         }) {
             return;
         }
+        self.hold_once().await;
+    }
+
+    /// Holds the first caller, whatever it writes.
+    async fn hold_once(&self) {
         if self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -6885,6 +6896,10 @@ impl ThreadManager {
             #[cfg(test)]
             fork_publish_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
+            import_commit_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            list_started: std::sync::Mutex::new(None),
+            #[cfg(test)]
             move_family_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             side_chat_send_pause: std::sync::Mutex::new(None),
@@ -7817,6 +7832,35 @@ impl ThreadManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// Pauses the next import just before it commits (ADR-204 tests).
+    #[cfg(test)]
+    pub(crate) fn pause_next_import_commit(&self) -> Arc<AppendPause> {
+        let gate = Arc::new(AppendPause {
+            used: std::sync::atomic::AtomicBool::new(false),
+            arrived: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *self
+            .inner
+            .import_commit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Notifies the returned signal when the next thread list starts reading
+    /// summaries (ADR-204 tests).
+    #[cfg(test)]
+    pub(crate) fn notify_next_list(&self) -> Arc<tokio::sync::Notify> {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        *self
+            .inner
+            .list_started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&signal));
+        signal
     }
 
     /// Pauses the next file-restoring rewind after it reserved its workspace
@@ -9078,18 +9122,33 @@ impl ThreadManager {
         let handle: ThreadHandle = Arc::new(Mutex::new(record));
         let (summary, seq) = {
             let mut record = handle.lock().await;
+            // The handle is in the map before its first event is written, and
+            // that append holds the record: a list that read the journal head
+            // after the append waits here and names the thread (ADR-204 §2),
+            // and a Send that arrives the instant the summary is delivered
+            // finds it. Nothing holds the map while waiting on a record, so
+            // taking the map under the record cannot deadlock. A failed append
+            // takes the handle out again.
+            self.inner
+                .threads
+                .lock()
+                .await
+                .insert(thread_id.as_str().to_owned(), handle.clone());
             // The new thread's first message and its undelivered marker are one
             // commit: a thread whose row exists without either would be a
             // conversation with a turn nothing can ever deliver.
-            self.inner
+            match self
+                .inner
                 .emit_sent(&mut record, domain, wire, &item_id)
-                .await?
+                .await
+            {
+                Ok(sent) => sent,
+                Err(error) => {
+                    self.inner.remove_handle(&thread_id, &handle).await;
+                    return Err(error);
+                }
+            }
         };
-        self.inner
-            .threads
-            .lock()
-            .await
-            .insert(thread_id.as_str().to_owned(), handle.clone());
         if let Some(start_id) = start_id {
             self.inner
                 .start_index
@@ -9394,6 +9453,16 @@ impl ThreadManager {
         wire.push(Event::ThreadUpserted(summary));
         let meta = record.meta.clone();
         let handle: ThreadHandle = Arc::new(Mutex::new(record));
+        // As in `create_thread`: the handle is in the map, its record held,
+        // before the commit, so a list that read the head after the commit
+        // waits for it and names the thread (ADR-204 §2). The record is taken
+        // before the append lock, the order every other append uses.
+        let held = handle.lock().await;
+        self.inner
+            .threads
+            .lock()
+            .await
+            .insert(thread_id.as_str().to_owned(), Arc::clone(&handle));
         // The claim and the thread commit in one transaction: a conversation
         // is imported once even when two runs overlap, and a crash cannot
         // leave a claim without its thread.
@@ -9409,21 +9478,37 @@ impl ThreadManager {
         // client drop these rows. Nothing waits on this lane while holding the
         // thread map, so taking the map under it cannot deadlock.
         let _guard = self.inner.emit_lock.lock().await;
-        let seqs = self
+        #[cfg(test)]
+        {
+            let pause = self
+                .inner
+                .import_commit_pause
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(pause) = pause {
+                pause.hold_once().await;
+            }
+        }
+        let seqs = match self
             .inner
             .journal
             .commit_thread_import(&claim, &meta, &import_domain, &wire)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let Some(seqs) = seqs else {
-            return Ok(false);
+        {
+            Ok(Some(seqs)) => seqs,
+            // Another run claimed this source: no thread was written.
+            Ok(None) => {
+                self.inner.remove_handle(&thread_id, &handle).await;
+                return Ok(false);
+            }
+            Err(error) => {
+                self.inner.remove_handle(&thread_id, &handle).await;
+                return Err(ManagerError::Internal(error.to_string()));
+            }
         };
-        self.inner
-            .threads
-            .lock()
-            .await
-            .insert(thread_id.as_str().to_owned(), handle);
         self.inner.broadcast(&thread_id, &wire, &seqs);
+        drop(held);
         Ok(true)
     }
 
@@ -15751,6 +15836,16 @@ impl ThreadManager {
 
     /// Lists thread projections with the protocol filter applied.
     pub async fn list_threads(&self, filter: &ThreadFilter) -> Vec<ThreadSummary> {
+        #[cfg(test)]
+        if let Some(signal) = self
+            .inner
+            .list_started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            signal.notify_one();
+        }
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
             threads.values().cloned().collect()
@@ -15794,6 +15889,12 @@ impl ThreadManager {
             summaries.push(summary);
         }
 
+        // A thread whose first append failed while this list waited on it
+        // was taken out of the map again: it never existed (ADR-204 §2).
+        {
+            let threads = self.inner.threads.lock().await;
+            summaries.retain(|summary| threads.contains_key(summary.thread_id.as_str()));
+        }
         summaries.sort_by_key(|left| std::cmp::Reverse(left.last_activity));
         summaries
     }
@@ -17402,6 +17503,18 @@ impl Inner {
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
             tracing::warn!(%error, "could not take down a withdrawn subagent approval");
+        }
+    }
+
+    /// Takes a thread whose first append failed back out of the map. A list
+    /// that already took its handle leaves it out (ADR-204 §2).
+    async fn remove_handle(&self, thread_id: &ThreadId, handle: &ThreadHandle) {
+        let mut threads = self.threads.lock().await;
+        if threads
+            .get(thread_id.as_str())
+            .is_some_and(|held| Arc::ptr_eq(held, handle))
+        {
+            threads.remove(thread_id.as_str());
         }
     }
 
@@ -33170,6 +33283,130 @@ mod tests {
             [("only copy", true)],
             "the stopped ambiguous write is not the visible row the person decides on"
         );
+        manager.shutdown().await;
+    }
+
+    /// An imported conversation for the list tests (ADR-204).
+    fn list_test_import(
+        host: &HostId,
+        workspace: &std::path::Path,
+        key: &str,
+    ) -> NewImportedThread {
+        let at = DateTime::parse_from_rfc3339("2026-08-24T11:59:00Z")
+            .expect("time")
+            .with_timezone(&Utc);
+        NewImportedThread {
+            host: host.clone(),
+            harness: HarnessKind::ClaudeCode,
+            workspace_path: workspace.display().to_string(),
+            project_path: None,
+            model: "fake-model".into(),
+            title: "Imported".into(),
+            created_at: at,
+            last_active: at,
+            resume_id: Some(key.into()),
+            source: rein_protocol::ImportSource::ClaudeCode,
+            source_path: workspace.join(format!("{key}.jsonl")).display().to_string(),
+            source_key: format!("claude_code:{key}"),
+            messages: vec![ImportedThreadMessage {
+                role: MessageRole::User,
+                text: "an earlier request".into(),
+                at,
+            }],
+        }
+    }
+
+    /// ADR-204 §2: a list read while a new thread's first event is being
+    /// written names that thread. It used to go into the map only after the
+    /// append, so a list could read a head past its event and still miss it.
+    #[tokio::test]
+    async fn a_list_during_a_new_threads_first_append_names_it() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let pause = manager.pause_next_append();
+        let creating = tokio::spawn({
+            let manager = manager.clone();
+            let request = new_thread(host.clone(), workspace.path(), "first");
+            async move { manager.create_thread(request).await }
+        });
+        pause.arrived().await;
+
+        let started = manager.notify_next_list();
+        let filter = ThreadFilter::default();
+        let (listed, ()) = tokio::join!(manager.list_threads(&filter), async {
+            started.notified().await;
+            pause.release();
+        });
+        let created = creating.await.expect("join").expect("create");
+
+        let row = listed
+            .iter()
+            .find(|summary| summary.thread_id == created.thread_id)
+            .expect("the new thread is listed");
+        // Read after its first append, not before.
+        assert_eq!(row.title, created.summary.title);
+        manager.shutdown().await;
+    }
+
+    /// The same for an import: the list waits for its commit and names it.
+    #[tokio::test]
+    async fn a_list_during_an_imports_commit_names_it() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let pause = manager.pause_next_import_commit();
+        let importing = tokio::spawn({
+            let manager = manager.clone();
+            let request = list_test_import(&host, workspace.path(), "list-import");
+            async move { manager.import_thread(request).await }
+        });
+        pause.arrived().await;
+
+        let started = manager.notify_next_list();
+        let filter = ThreadFilter::default();
+        let (listed, ()) = tokio::join!(manager.list_threads(&filter), async {
+            started.notified().await;
+            pause.release();
+        });
+
+        assert!(importing.await.expect("join").expect("import"));
+        assert_eq!(listed.len(), 1, "the import is listed: {listed:?}");
+        assert_eq!(listed[0].title, "Imported");
+        manager.shutdown().await;
+    }
+
+    /// An import that lost its claim to another run wrote nothing: a list that
+    /// waited on it leaves it out, and the map no longer holds it.
+    #[tokio::test]
+    async fn an_import_that_lost_its_claim_is_never_listed() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        assert!(
+            manager
+                .import_thread(list_test_import(&host, workspace.path(), "claimed"))
+                .await
+                .expect("first import")
+        );
+        let pause = manager.pause_next_import_commit();
+        let importing = tokio::spawn({
+            let manager = manager.clone();
+            let request = list_test_import(&host, workspace.path(), "claimed");
+            async move { manager.import_thread(request).await }
+        });
+        pause.arrived().await;
+
+        let started = manager.notify_next_list();
+        let filter = ThreadFilter::default();
+        let (listed, ()) = tokio::join!(manager.list_threads(&filter), async {
+            started.notified().await;
+            pause.release();
+        });
+
+        assert!(!importing.await.expect("join").expect("second import"));
+        assert_eq!(listed.len(), 1, "only the first import: {listed:?}");
+        assert_eq!(manager.inner.threads.lock().await.len(), 1);
         manager.shutdown().await;
     }
 
