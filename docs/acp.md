@@ -171,10 +171,11 @@ transport, login behaviour and usage-limit parsing; a generic agent gets none of
   `acp` subcommand or its flags with a usage error, or answers `initialize` with "method not found".
   That session then starts with a notice in the thread naming what is missing (approval requests,
   in-place model and mode changes, and edits on an approval thread, which runs in plan mode) and
-  asking you to update agy. `REIN_AGY_TRANSPORT=acp` turns the fallback off; `stream-json` forces it.
+  what agy printed. It asks you to update an agy older than 1.5; on a newer one it says rein's launch
+  flags were rejected, since updating would not help. `REIN_AGY_TRANSPORT=acp` turns the fallback off; `stream-json` forces it.
 - **A turn that ends without a reply is a retryable failure.** agy ends a turn that died mid-way (a
   network drop, a 502, a quota error) with a plain `end_turn`. When a prompt gets no reply text, no
-  tool call, no plan and no approval request, the turn fails with "Antigravity ended the turn without
+  tool call, no plan, no approval request and no usage limit, the turn fails with "Antigravity ended the turn without
   a reply" and can be retried, instead of showing as completed with nothing in it. A slash command
   (a prompt starting with `/`) may finish silently and still completes. A generic ACP agent's empty
   turn completes as before.

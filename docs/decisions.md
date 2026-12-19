@@ -14936,14 +14936,19 @@ rein does not show OpenCode forms yet.
 1. **Classify the handshake.** `acp::handshake` runs `initialize` before `AcpSession::start`
    (which now reuses a reply it finds). The failure is `Unavailable` only when the agent answered
    `-32601` (method not found), or when the transport closed before a reply and the agent's stderr
-   (from the exit report, waited for up to 2 s) is a command-line usage error: a line starting
-   with `usage:` or the unknown-subcommand/flag wording of the common parsers. Everything else is
+   (from the exit report, waited for up to 2 s) is a command-line usage error: the
+   unknown-subcommand/flag wording of the common parsers, or a usage synopsis with a parser's shape
+   (`usage: <program> …` or `usage: <word> [`/`<`/`{`/`-…`), so account wording such as "Usage:
+   100% of your daily quota used" is not one. An agent that prints its usage only on stdout leaves
+   an empty stderr and is `Failed`: the reader never keeps stdout lines. Everything else is
    `Failed` and carries the agent's words (the error, plus the exit status and stderr when the
    process left). `auto` falls back to stream-json only on `Unavailable`; a forced `acp` transport
    never falls back; every other error, including a failed `session/new` or `session/load` and
    `ResumeUnconfirmed` (whose handoff the daemon already runs), is returned as is.
 2. **A fallback says so.** The stream-json session's event stream starts with a new
-   `HarnessEvent::Notice` naming what is missing and `ControlsChanged`. The daemon publishes a notice
+   `HarnessEvent::Notice` naming what is missing, agy's own usage line (redacted, at most 200
+   characters), and the fix: update agy when its version is below 1.5 or unreadable, otherwise
+   "rein's launch flags were rejected by agy". Then `ControlsChanged`. The daemon publishes a notice
    as an `Event::Error` row with no hint and `retryable: false`, and never marks the turn failed or
    raises `FailureRaised`. No protocol change: the row reuses the existing event.
 3. **Skip what is not a frame.** The ACP reader skips a line that is not JSON, or JSON with neither
@@ -14955,7 +14960,8 @@ rein does not show OpenCode forms yet.
    failure for a completed turn that showed nothing. The bridge decides at the turn's settlement,
    which the prompt task queues behind every frame the reader read, so it never races the turn's
    own updates. A turn showed something when it streamed non-blank reply text, a tool call or a plan,
-   or raised a permission request. Such an empty completed turn becomes `Failed`, preceded by a
+   or raised a permission request. A turn that reported a usage limit (from its text or a
+   notification) keeps its limit and is not empty. Any other empty completed turn becomes `Failed`, preceded by a
    retryable `Error` "Antigravity ended the turn without a reply"; `last_turn.is_error` and the agent
    state follow. A prompt starting with `/` is a slash command and may end silently. Only
    Antigravity sets the policy; generic ACP agents keep "completed".
