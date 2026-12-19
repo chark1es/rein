@@ -20,8 +20,10 @@
 //! under a per-manifest lock, so a crash never leaves half a manifest and two
 //! captures for one turn never drop each other's entries (ADR-223). A recorded
 //! checkpoint tree is kept alive in its repository by a ref,
-//! `refs/rein/checkpoints/<thread>/<turn>`, which the prune deletes with the
-//! turn, so `git gc` cannot remove a tree rein still offers to restore.
+//! `refs/rein/checkpoints/<install>/<thread>/<turn>`, which the prune deletes
+//! with the turn, so `git gc` cannot remove a tree rein still offers to
+//! restore. `<install>` is this data directory's own id: two daemons sharing a
+//! repository (Windows and WSL on one checkout) each sweep only their own.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -181,7 +183,13 @@ pub struct SnapshotStore {
     /// writers for one turn never drop each other's changes. Striped by the
     /// manifest's path: turns rarely share a stripe.
     manifest_locks: Arc<Vec<Mutex<()>>>,
+    /// This data directory's id, the namespace of its checkpoint refs (see
+    /// [`install_id`]).
+    install: Arc<str>,
 }
+
+/// The file in the data directory that holds [`SnapshotStore::install`].
+const INSTALL_ID_FILE: &str = "snapshot-install-id";
 
 /// How many stripes [`SnapshotStore::manifest_locks`] has.
 const MANIFEST_LOCKS: usize = 64;
@@ -244,10 +252,12 @@ impl SnapshotStore {
         fs::create_dir_all(&root).map_err(|error| FsError::Io(error.to_string()))?;
         fs::create_dir_all(data_dir.join("blobs"))
             .map_err(|error| FsError::Io(error.to_string()))?;
+        let install = install_id(data_dir)?;
         Ok(Self {
             root,
             blob_lock: Arc::new(Mutex::new(())),
             manifest_locks: Arc::new((0..MANIFEST_LOCKS).map(|_| Mutex::new(())).collect()),
+            install: install.into(),
         })
     }
 
@@ -327,7 +337,14 @@ impl SnapshotStore {
                     }
                     continue;
                 }
-                match fs::remove_dir_all(&path) {
+                // Under the turn's manifest lock, so a capture's
+                // read-change-write never straddles the removal: one that
+                // lands afterwards starts a fresh manifest of its own.
+                let removed = {
+                    let _lock = self.manifest_lock(&path.join("manifest.json"));
+                    fs::remove_dir_all(&path)
+                };
+                match removed {
                     Ok(()) => report.turns += 1,
                     Err(error) => {
                         tracing::debug!(%error, path = %path.display(), "a turn snapshot could not be removed");
@@ -350,8 +367,10 @@ impl SnapshotStore {
         report
     }
 
-    /// Deletes the checkpoint refs in one repository that no manifest still
-    /// stands behind: its turn was pruned, or its checkpoint was replaced.
+    /// Deletes this install's checkpoint refs in one repository that no
+    /// manifest still stands behind: its turn was pruned, or its checkpoint
+    /// was replaced. Refs outside this install's namespace (another daemon's
+    /// sharing the repository) are never listed, so never touched.
     ///
     /// A manifest is written before its ref, so a capture in progress is never
     /// mistaken for a stray one.
@@ -359,7 +378,7 @@ impl SnapshotStore {
         if !git_dir.is_dir() {
             return 0;
         }
-        let refs = match crate::worktrees::git::checkpoint_refs(git_dir) {
+        let refs = match crate::worktrees::git::checkpoint_refs(git_dir, &self.refs_prefix()) {
             Ok(refs) => refs,
             Err(error) => {
                 tracing::debug!(%error, "could not list a repository's checkpoint refs");
@@ -385,12 +404,13 @@ impl SnapshotStore {
     /// Whether a kept manifest records `object` under the ref `name`.
     fn stands_behind(&self, name: &str, object: &str) -> bool {
         let Some((thread, turn)) = name
-            .strip_prefix(CHECKPOINT_REFS)
+            .strip_prefix(&self.refs_prefix())
             .and_then(|rest| rest.split_once('/'))
         else {
             return false;
         };
-        if safe_component(thread).ok().as_deref() != Some(thread)
+        if turn.contains('/')
+            || safe_component(thread).ok().as_deref() != Some(thread)
             || safe_component(turn).ok().as_deref() != Some(turn)
         {
             return false;
@@ -455,7 +475,13 @@ impl SnapshotStore {
     /// Records the current bytes of `paths` for one turn.
     ///
     /// Paths already captured for the turn are left alone: the first
-    /// observation selects the path, the checkpoint supplies its base. Returns the number of new entries.
+    /// observation selects the path, the checkpoint supplies its base. Returns
+    /// the number of new entries.
+    ///
+    /// Files are read, and the checkpoint asked, without the manifest lock:
+    /// only the final reload, merge and write hold it, so a capture naming many
+    /// files never makes another writer for the turn wait on file reads or git
+    /// (ADR-223). An entry another capture recorded meanwhile wins.
     pub fn capture(
         &self,
         workspace: &Path,
@@ -468,10 +494,12 @@ impl SnapshotStore {
             .map_err(|error| FsError::Io(error.to_string()))?;
         let workspace = canonical.as_path();
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
-        let _lock = self.manifest_lock(&manifest_path);
-        let mut manifest = self.load_or_fresh(&manifest_path, workspace, thread_id, turn_id);
-        let mut added = 0;
-        let turn_started = manifest.turn_opened.then_some(manifest.captured_at);
+        // A damaged manifest is reported once, by the write below.
+        let seen = self.load_manifest(&manifest_path).unwrap_or_else(|| {
+            Manifest::fresh(workspace.display().to_string(), thread_id, turn_id)
+        });
+        let basis = CaptureBasis::of(&seen, workspace);
+        let mut observed: Vec<(String, SnapshotEntry, Option<SnapshotEntry>)> = Vec::new();
         for raw in paths {
             let Ok(relative) = normalize_relative(raw) else {
                 continue;
@@ -480,29 +508,63 @@ impl SnapshotStore {
                 continue;
             }
             let rel = relative_of(workspace, &workspace.join(&relative));
+            if seen.files.contains_key(&rel) || observed.iter().any(|(path, ..)| *path == rel) {
+                continue;
+            }
+            let entry = self.capture_one(workspace, &rel, basis.turn_started)?;
+            let based = match (&basis.checkpoint, entry.skipped) {
+                (Some((tree, prefix, ignored)), false) => {
+                    match checkpoint::lookup(
+                        workspace,
+                        tree,
+                        prefix,
+                        ignored,
+                        &rel,
+                        MAX_SNAPSHOT_BYTES,
+                    ) {
+                        Some(base) => {
+                            let mut based = entry.clone();
+                            based.authoritative = true;
+                            based.pre_turn = true;
+                            based.existed = base.is_some();
+                            based.size_bytes = base.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                            based.blob = base
+                                .as_deref()
+                                .map(|bytes| self.store_blob(bytes))
+                                .transpose()?;
+                            based.etag.clone_from(&based.blob);
+                            Some(based)
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            observed.push((rel, entry, based));
+        }
+        if observed.is_empty() {
+            return Ok(0);
+        }
+        let _lock = self.manifest_lock(&manifest_path);
+        let mut manifest = self.load_or_fresh(&manifest_path, workspace, thread_id, turn_id);
+        // The checkpoint or the turn's start may have changed since the files
+        // were read. An entry read against another basis keeps only what holds
+        // without it: no checkpoint base, and no pre-turn claim.
+        let current = CaptureBasis::of(&manifest, workspace);
+        let mut added = 0;
+        for (rel, mut entry, based) in observed {
             if manifest.files.contains_key(&rel) {
                 continue;
             }
-            let mut entry = self.capture_one(workspace, &rel, turn_started)?;
-            if !entry.skipped
-                && let Some(tree) = manifest.checkpoint.as_deref()
-                && let Some(prefix) = manifest.checkpoint_prefix.as_deref()
-                && let Some(ignored) = manifest.ignored.as_deref()
-                && manifest.checkpoint_complete
-                && Path::new(&manifest.workspace) == workspace
-                && let Some(base) =
-                    checkpoint::lookup(workspace, tree, prefix, ignored, &rel, MAX_SNAPSHOT_BYTES)
-            {
-                entry.authoritative = true;
-                entry.pre_turn = true;
-                entry.existed = base.is_some();
-                entry.size_bytes = base.as_ref().map_or(0, |bytes| bytes.len() as u64);
-                entry.blob = base
-                    .as_deref()
-                    .map(|bytes| self.store_blob(bytes))
-                    .transpose()?;
-                entry.etag.clone_from(&entry.blob);
-            }
+            let entry = match based {
+                Some(based) if current.checkpoint == basis.checkpoint => based,
+                _ => {
+                    if current.turn_started != basis.turn_started {
+                        entry.pre_turn = false;
+                    }
+                    entry
+                }
+            };
             manifest.files.insert(rel, entry);
             added += 1;
         }
@@ -752,23 +814,45 @@ impl SnapshotStore {
     /// the pre-turn bytes, which Revert may write back (never delete) without
     /// a checkpoint. An existing manifest is left alone: a recovered retry
     /// keeps its original start.
+    ///
+    /// The dispatch calls this inline on every turn, so it stays a few small
+    /// syscalls: no manifest lock, no flush. The marker is staged beside the
+    /// manifest and moved into place only if no manifest exists, so it never
+    /// replaces another writer's record. A marker a crash loses is fail-safe:
+    /// the turn's first observations then claim nothing about its start, and
+    /// their files read as unavailable.
     pub fn open_turn(
         &self,
         workspace: &Path,
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<(), FsError> {
+        let io = |error: std::io::Error| FsError::Io(error.to_string());
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
-        let _lock = self.manifest_lock(&manifest_path);
         if manifest_path.exists() {
             return Ok(());
         }
-        let root = workspace
-            .canonicalize()
-            .map_err(|error| FsError::Io(error.to_string()))?;
+        let root = workspace.canonicalize().map_err(io)?;
         let mut manifest = Manifest::fresh(root.display().to_string(), thread_id, turn_id);
         manifest.turn_opened = true;
-        self.save_manifest(&manifest_path, &manifest)
+        let json =
+            serde_json::to_vec_pretty(&manifest).map_err(|error| FsError::Io(error.to_string()))?;
+        let parent = manifest_path.parent().ok_or_else(|| {
+            FsError::Io(format!("{} has no parent folder", manifest_path.display()))
+        })?;
+        fs::create_dir_all(parent).map_err(io)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".manifest-")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .map_err(io)?;
+        staged.write_all(&json).map_err(io)?;
+        match staged.persist_noclobber(&manifest_path) {
+            Ok(_) => Ok(()),
+            // Another writer got there first: its record stands.
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(io(error.error)),
+        }
     }
 
     /// The turn's start, when its manifest was opened at dispatch.
@@ -800,7 +884,7 @@ impl SnapshotStore {
         let root = workspace
             .canonicalize()
             .map_err(|error| FsError::Io(error.to_string()))?;
-        let binding = CheckpointBinding::of(&root);
+        let binding = CheckpointBinding::of(&root, None);
         let reference =
             self.write_checkpoint(&root, thread_id, turn_id, commit, ignored, &binding)?;
         keep_checkpoint(&root, reference.as_deref(), commit);
@@ -841,7 +925,7 @@ impl SnapshotStore {
             .and_then(Path::to_str)
             .map(str::to_owned);
         let reference = match git_dir {
-            Some(_) => Some(checkpoint_ref(thread_id, turn_id)?),
+            Some(_) => Some(self.checkpoint_ref(thread_id, turn_id)?),
             None => None,
         };
         if git_dir.is_some() {
@@ -915,8 +999,10 @@ impl SnapshotStore {
                 return;
             };
             let git_root = crate::worktrees::git::norm(&root);
+            // Where the checkpoint sits does not depend on what it holds, so
+            // it is asked first, under the same deadline (ADR-223 §1).
+            let binding = CheckpointBinding::of(&root, Some(deadline));
             let captured = capture(&git_root, deadline);
-            let binding = matches!(captured, Ok(Some(_))).then(|| CheckpointBinding::of(&root));
             // Files read before this claim predate the prompt: the dispatch
             // sends it only after the claim or after abandoning the capture.
             let claimed = {
@@ -932,7 +1018,6 @@ impl SnapshotStore {
             let outcome = match captured {
                 _ if !claimed => CheckpointOutcome::TooSlow,
                 Ok(Some(checkpoint)) => {
-                    let binding = binding.unwrap_or_default();
                     match store.write_checkpoint(
                         &root,
                         &thread,
@@ -1141,6 +1226,23 @@ impl SnapshotStore {
         Ok(self.root.join(thread).join(turn).join("manifest.json"))
     }
 
+    /// Where this install's checkpoint refs live in a repository.
+    fn refs_prefix(&self) -> String {
+        format!("{CHECKPOINT_REFS}{}/", self.install)
+    }
+
+    /// The ref that keeps one turn's checkpoint tree alive. Its parts are this
+    /// install's id and the manifest's own folder names, which are always
+    /// valid ref components.
+    fn checkpoint_ref(&self, thread_id: &ThreadId, turn_id: &TurnId) -> Result<String, FsError> {
+        Ok(format!(
+            "{}{}/{}",
+            self.refs_prefix(),
+            safe_component(thread_id.as_str())?,
+            safe_component(turn_id.as_str())?
+        ))
+    }
+
     /// The lock for one manifest's read-change-write.
     fn manifest_lock(&self, path: &Path) -> MutexGuard<'_, ()> {
         use std::hash::{Hash, Hasher};
@@ -1254,17 +1356,90 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Where checkpoint refs live in a repository.
+/// Where checkpoint refs live in a repository; each install has its own
+/// folder below it.
 const CHECKPOINT_REFS: &str = "refs/rein/checkpoints/";
 
-/// The ref that keeps one turn's checkpoint tree alive. Its parts are the
-/// manifest's own folder names, which are always valid ref components.
-fn checkpoint_ref(thread_id: &ThreadId, turn_id: &TurnId) -> Result<String, FsError> {
-    Ok(format!(
-        "{CHECKPOINT_REFS}{}/{}",
-        safe_component(thread_id.as_str())?,
-        safe_component(turn_id.as_str())?
-    ))
+/// This data directory's id, created on first use and kept in
+/// [`INSTALL_ID_FILE`]: the namespace of its checkpoint refs, so a daemon with
+/// another data directory sharing a repository never prunes this one's refs.
+fn install_id(data_dir: &Path) -> Result<String, FsError> {
+    let io = |error: std::io::Error| FsError::Io(error.to_string());
+    let path = data_dir.join(INSTALL_ID_FILE);
+    let valid = |id: &str| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let replace = match fs::read_to_string(&path) {
+        Ok(id) if valid(id.trim()) => return Ok(id.trim().to_owned()),
+        Ok(_) => {
+            tracing::warn!("the snapshot install id was damaged and is replaced");
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io(error)),
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mut staged = tempfile::Builder::new()
+        .prefix(".install-")
+        .suffix(".tmp")
+        .tempfile_in(data_dir)
+        .map_err(io)?;
+    staged.write_all(id.as_bytes()).map_err(io)?;
+    staged.as_file().sync_all().map_err(io)?;
+    let persisted = if replace {
+        staged.persist(&path).map(drop)
+    } else {
+        staged.persist_noclobber(&path).map(drop)
+    };
+    match persisted {
+        Ok(()) => {
+            sync_dir(data_dir).map_err(io)?;
+            Ok(id)
+        }
+        // Another opener of this data directory wrote it first.
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let id = fs::read_to_string(&path).map_err(io)?;
+            let id = id.trim();
+            if valid(id) {
+                Ok(id.to_owned())
+            } else {
+                Err(FsError::Io("the snapshot install id cannot be read".into()))
+            }
+        }
+        Err(error) => Err(io(error.error)),
+    }
+}
+
+/// What a capture's entries were read against: the turn's start, and the
+/// checkpoint (tree, prefix, ignored listing) whose bases it may use.
+#[derive(PartialEq, Eq)]
+struct CaptureBasis {
+    turn_started: Option<DateTime<Utc>>,
+    checkpoint: Option<(String, String, Vec<String>)>,
+}
+
+impl CaptureBasis {
+    fn of(manifest: &Manifest, workspace: &Path) -> Self {
+        let checkpoint = match (
+            manifest.checkpoint.as_ref(),
+            manifest.checkpoint_prefix.as_ref(),
+            manifest.ignored.as_ref(),
+        ) {
+            (Some(tree), Some(prefix), Some(ignored))
+                if manifest.checkpoint_complete && Path::new(&manifest.workspace) == workspace =>
+            {
+                Some((tree.clone(), prefix.clone(), ignored.clone()))
+            }
+            _ => None,
+        };
+        Self {
+            turn_started: manifest.turn_opened.then_some(manifest.captured_at),
+            checkpoint,
+        }
+    }
 }
 
 /// Where a checkpoint sits in its repository, asked of git before the
@@ -1278,9 +1453,22 @@ struct CheckpointBinding {
 }
 
 impl CheckpointBinding {
-    fn of(root: &Path) -> Self {
+    /// Asks git where `root` sits. With a deadline, each git call is killed at
+    /// it at the latest, and a call past it answers nothing.
+    fn of(root: &Path, deadline: Option<std::time::Instant>) -> Self {
+        let limit = || {
+            let step = crate::worktrees::git::OBSERVATION_GIT_TIMEOUT;
+            match deadline {
+                None => Some(step),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    (!left.is_zero()).then(|| left.min(step))
+                }
+            }
+        };
         let git_root = crate::worktrees::git::norm(root);
-        let prefix = crate::worktrees::git::toplevel(&git_root)
+        let prefix = limit()
+            .and_then(|limit| crate::worktrees::git::toplevel_within(&git_root, limit))
             .and_then(|repo| repo.canonicalize().ok())
             .and_then(|repo| root.strip_prefix(repo).ok())
             .and_then(Path::to_str)
@@ -1291,11 +1479,8 @@ impl CheckpointBinding {
                     format!("{}/", prefix.replace('\\', "/"))
                 }
             });
-        let git_dir = crate::worktrees::git::common_dir(
-            &git_root,
-            crate::worktrees::git::OBSERVATION_GIT_TIMEOUT,
-        )
-        .ok();
+        let git_dir =
+            limit().and_then(|limit| crate::worktrees::git::common_dir(&git_root, limit).ok());
         Self { prefix, git_dir }
     }
 }
@@ -1876,12 +2061,13 @@ mod tests {
                 )
                 .unwrap();
         }
+        let prefix = store.refs_prefix();
         assert_eq!(
             git(
                 &repo,
                 &["for-each-ref", "--format=%(refname)", "refs/rein/"]
             ),
-            "refs/rein/checkpoints/th_1/turn_1\nrefs/rein/checkpoints/th_1/turn_2"
+            format!("{prefix}th_1/turn_1\n{prefix}th_1/turn_2")
         );
         // A later record replaced turn 2's checkpoint: its ref is stray.
         store
@@ -1895,8 +2081,125 @@ mod tests {
                 &repo,
                 &["for-each-ref", "--format=%(refname)", "refs/rein/"]
             ),
-            "refs/rein/checkpoints/th_1/turn_1"
+            format!("{prefix}th_1/turn_1")
         );
         assert!(store.checkpoint(&thread, &TurnId::new("turn_1")).is_some());
+    }
+
+    #[test]
+    fn two_installs_sharing_a_repository_prune_only_their_own_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "rein test"]);
+        fs::write(repo.join("tracked.txt"), "tracked\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixture"]);
+        let first = SnapshotStore::new(&dir.path().join("data_a")).unwrap();
+        let second = SnapshotStore::new(&dir.path().join("data_b")).unwrap();
+        assert_ne!(first.install, second.install);
+        // The id is kept with the data directory.
+        assert_eq!(
+            SnapshotStore::new(&dir.path().join("data_a"))
+                .unwrap()
+                .install,
+            first.install
+        );
+        let thread = ThreadId::new("th_1");
+        let turn = TurnId::new("turn_1");
+        let checkpoint = crate::worktrees::git::checkpoint_commit(&repo)
+            .unwrap()
+            .unwrap();
+        for store in [&first, &second] {
+            store
+                .record_checkpoint(&repo, &thread, &turn, &checkpoint.tree, &checkpoint.ignored)
+                .unwrap();
+        }
+        let refs = || {
+            git(
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/rein/"],
+            )
+        };
+        assert_eq!(refs().lines().count(), 2);
+        // Each prune keeps the other install's live ref.
+        assert_eq!(first.prune(SystemTime::now(), Retention::default()).refs, 0);
+        assert_eq!(
+            second.prune(SystemTime::now(), Retention::default()).refs,
+            0
+        );
+        assert_eq!(refs().lines().count(), 2);
+        // The first install's turn ages out: only its ref goes.
+        let report = first.prune(
+            SystemTime::now() + MAX_SNAPSHOT_AGE + std::time::Duration::from_secs(60),
+            Retention::default(),
+        );
+        assert_eq!(report.turns, 1);
+        assert_eq!(report.refs, 1);
+        assert_eq!(refs(), format!("{}th_1/turn_1", second.refs_prefix()));
+        assert!(second.checkpoint(&thread, &turn).is_some());
+    }
+
+    #[test]
+    fn open_turn_never_waits_on_a_held_manifest_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let thread = ThreadId::new("th_1");
+        let turn = TurnId::new("turn_1");
+        let manifest = store.manifest_path(&thread, &turn).unwrap();
+        // A capture holds this turn's stripe (as it does while it writes).
+        let held = store.manifest_lock(&manifest);
+        let (done, opened) = std::sync::mpsc::channel();
+        let worker = {
+            let (store, workspace, thread, turn) = (
+                store.clone(),
+                workspace.clone(),
+                thread.clone(),
+                turn.clone(),
+            );
+            std::thread::spawn(move || {
+                done.send(store.open_turn(&workspace, &thread, &turn))
+                    .unwrap();
+            })
+        };
+        opened
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("open_turn finished while the lock was held")
+            .unwrap();
+        drop(held);
+        worker.join().unwrap();
+        assert!(store.turn_opened_at(&thread, &turn).is_some());
+        // A second open, and one racing a manifest a capture wrote, leave
+        // the existing record alone.
+        let started = store.turn_opened_at(&thread, &turn);
+        store.open_turn(&workspace, &thread, &turn).unwrap();
+        assert_eq!(store.turn_opened_at(&thread, &turn), started);
+        let names: Vec<String> = fs::read_dir(manifest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["manifest.json"], "no staging file is left behind");
+    }
+
+    #[test]
+    fn open_turn_never_replaces_a_manifest_a_capture_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "a").unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let thread = ThreadId::new("th_1");
+        let turn = TurnId::new("turn_1");
+        store
+            .capture(&workspace, &thread, &turn, &["a.txt".into()])
+            .unwrap();
+        store.open_turn(&workspace, &thread, &turn).unwrap();
+        assert!(store.turn_opened_at(&thread, &turn).is_none());
+        assert_eq!(store.entries(&thread, &turn).len(), 1);
     }
 }

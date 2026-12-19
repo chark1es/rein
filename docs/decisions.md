@@ -15251,8 +15251,9 @@ captures for one turn could drop each other's entries. t3code fixed the same cla
 ### Decision
 
 1. **One budget for the capture.** The dispatch gives the checkpoint
-   `CHECKPOINT_BUDGET` (5 s, like t3code's baseline budget). Every git call the capture makes is
-   killed by that deadline at the latest. If it is not done, the prompt goes without a checkpoint,
+   `CHECKPOINT_BUDGET` (5 s, like t3code's baseline budget). Every git call the capture makes,
+   including the two that find the repository and the workspace's place in it (asked first, since
+   they do not depend on the tree), is killed by that deadline at the latest. If it is not done, the prompt goes without a checkpoint,
    and the turn's manifest records `CAPTURE_TOO_SLOW` so **Revert files too** names the reason. A
    capture that finishes after the dispatch gave up never records its tree: a gate decides who
    records, the capture (only if it claims the gate first, which means its files were read before
@@ -15275,16 +15276,27 @@ captures for one turn could drop each other's entries. t3code fixed the same cla
    (at most 2 checkouts at a time, one per checkout, 120 s each) to fill the cache, without
    recording anything, so the next message gets its checkpoint (t3code #54601).
 5. **A ref per checkpoint.** After the manifest is written, the tree is kept alive with
-   `refs/rein/checkpoints/<thread>/<turn>` in the repository's common git dir (shared by linked
-   worktrees). Refs may name a tree; history views skip it, and `refs/rein/` is never fetched or
-   pushed. The manifest records the ref and the common git dir. The daily prune deletes, in one
-   `update-ref --stdin` transaction per repository and only while each still names its tree, every
-   ref no kept manifest stands behind: its turn was pruned, or its checkpoint was replaced.
-   Manifest first and ref second means a capture in progress is never swept.
+   `refs/rein/checkpoints/<install>/<thread>/<turn>` in the repository's common git dir (shared by
+   linked worktrees). `<install>` is a random id kept in the data directory, so two daemons sharing
+   a repository (Windows and WSL reind on one `/mnt/c` checkout, ADR-179, or a dev daemon) each
+   list and sweep only their own folder. Refs may name a tree; history views skip it, and the
+   default fetch and push refspecs skip `refs/rein/`. `git push --mirror`, `git clone --mirror`
+   and `refs/*` refspecs do carry these refs, and with them the contents of untracked,
+   non-ignored files. The manifest records the ref and the common git dir. The daily prune
+   deletes, in one `update-ref --stdin` transaction per repository and only while each still names
+   its tree, every ref of this install no kept manifest stands behind: its turn was pruned, or its
+   checkpoint was replaced. Manifest first and ref second means a capture in progress is never
+   swept.
 6. **Manifests are written whole, under a lock.** A temporary file beside the manifest (owner-only),
    flushed and renamed over it, then the folder flushed. Each read-change-write holds a lock striped
-   by the manifest's path, so concurrent captures for one turn keep every entry. A manifest an
-   older daemon left damaged is named in the refusal instead of read as "never captured".
+   by the manifest's path, so concurrent captures for one turn keep every entry. A capture reads
+   its files and asks the checkpoint without the lock, then locks, reloads, adds the entries not
+   already there and writes; an entry read against a checkpoint or turn start that changed
+   meanwhile keeps neither claim. The dispatch's turn marker (`open_turn`, inline on every turn)
+   takes no lock and flushes nothing: it is staged and moved into place only if no manifest exists.
+   A marker a crash loses is fail-safe (the turn's first observations claim nothing about its
+   start). A manifest an older daemon left damaged is named in the refusal instead of read as
+   "never captured".
 
 ### Consequences
 

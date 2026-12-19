@@ -190,11 +190,16 @@ in batches, and only a failed batch of 64 files or fewer is retried one file at
 a time.
 
 Each checkpoint is kept in its repository under
-`refs/rein/checkpoints/<thread>/<turn>`, so `git gc` cannot delete a checkpoint
-rein still offers. These refs point at trees, not commits: `git log --all` and
-history views skip them, and they are never fetched or pushed. The daily prune
-deletes the ref together with its turn's snapshot, and removes any checkpoint
-ref whose turn no longer records that tree.
+`refs/rein/checkpoints/<install>/<thread>/<turn>`, so `git gc` cannot delete a
+checkpoint rein still offers. `<install>` is an id kept in rein's data
+directory, so two rein daemons sharing one checkout (Windows and WSL, or a dev
+daemon beside the installed one) never prune each other's refs. These refs
+point at trees, not commits: `git log --all` and history views skip them, and
+the default fetch and push refspecs skip `refs/rein/`. A `git push --mirror`,
+`git clone --mirror` or a `refs/*` refspec does carry them, and with them the
+contents of untracked files the checkpoint holds. The daily prune deletes the
+ref together with its turn's snapshot, and removes any of this install's
+checkpoint refs whose turn no longer records that tree.
 
 A turn's snapshot record is always written whole (a temporary file renamed over
 it), so a crash leaves the old record or the new one. A record an older rein

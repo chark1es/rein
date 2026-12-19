@@ -1685,6 +1685,15 @@ pub fn toplevel(workspace: &Path) -> Option<PathBuf> {
     observed_path(workspace, "--show-toplevel").map(|top| norm(&top))
 }
 
+/// [`toplevel`] with the git call killed after `limit`, for a caller under
+/// its own deadline.
+pub fn toplevel_within(workspace: &Path, limit: Duration) -> Option<PathBuf> {
+    run_path_with_timeout(workspace, ["rev-parse", "--show-toplevel"], limit)
+        .ok()
+        .filter(|top| !top.as_os_str().is_empty())
+        .map(|top| norm(&top))
+}
+
 /// Whether `workspace` is a linked worktree rather than a main checkout.
 ///
 /// The two directories are asked for separately so each path is read
@@ -2731,9 +2740,11 @@ fn hash_bytes(repo: &Path, bytes: &[u8], bound: Bound) -> Result<String, String>
 
 /// Points the ref `name` at a checkpoint tree in `repo`'s repository, so
 /// `git gc` keeps the tree and its blobs (ADR-223). Refs may name a tree;
-/// `git log --all` and the other history views skip one, and the namespace
-/// (`refs/rein/`) is outside branches, tags and remotes, so nothing is fetched
-/// or pushed with it. Linked worktrees share the repository's refs.
+/// `git log --all` and the other history views skip one. The namespace
+/// (`refs/rein/`) is outside branches, tags and remotes, so the default fetch
+/// and push refspecs skip it; `git push --mirror`, `git clone --mirror` and a
+/// `refs/*` refspec do carry it, and with it the contents of the untracked
+/// files the checkpoint holds. Linked worktrees share the repository's refs.
 pub(crate) fn keep_checkpoint_ref(repo: &Path, name: &str, tree: &str) -> Result<(), String> {
     if !is_object_id(tree) {
         return Err(format!("{tree:?} is not an object id"));
@@ -2741,14 +2752,21 @@ pub(crate) fn keep_checkpoint_ref(repo: &Path, name: &str, tree: &str) -> Result
     run_bytes_with_timeout(repo, ["update-ref", name, tree], OBSERVATION_GIT_TIMEOUT).map(drop)
 }
 
-/// The checkpoint refs in the repository whose common git directory is
+/// The checkpoint refs under `prefix` (one install's folder below
+/// `refs/rein/checkpoints/`) in the repository whose common git directory is
 /// `git_dir`, with the object each names.
-pub(crate) fn checkpoint_refs(git_dir: &Path) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn checkpoint_refs(
+    git_dir: &Path,
+    prefix: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if !prefix.starts_with("refs/rein/checkpoints/") || !prefix.ends_with('/') {
+        return Err(format!("{prefix:?} is not a checkpoint ref folder"));
+    }
     let mut command = git_command();
     command.arg("--git-dir").arg(git_dir).args([
         "for-each-ref",
         "--format=%(refname) %(objectname)",
-        "refs/rein/checkpoints/",
+        prefix,
     ]);
     let listed = run_command(&mut command, OBSERVATION_GIT_TIMEOUT)?;
     Ok(String::from_utf8_lossy(&listed)
@@ -5044,6 +5062,43 @@ mod checkpoint_capture_tests {
         assert_eq!(blob_cache().get(&repo).len(), 5);
     }
 
+    /// A rewrite that keeps the size and puts the old mtime back still moves
+    /// the inode change time, so the cache hashes the file again. Without the
+    /// change time (or inode) in the key, the stale blob would be reused.
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_rewrite_with_its_old_mtime_is_hashed_again() {
+        let (_dir, repo) = repo(1);
+        let path = repo.join("dir0/file0.txt");
+        settle();
+        let first = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert!(
+            blob_cache().get(&repo).get("dir0/file0.txt").is_some(),
+            "a settled file is remembered"
+        );
+        let modified = std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        std::fs::write(&path, "9\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(modified)
+            .expect("set mtime");
+        let meta = std::fs::metadata(&path).expect("meta");
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta.modified().expect("mtime"), modified);
+        let before = hash_spawns(&repo);
+        let second = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert!(hash_spawns(&repo) > before, "the rewritten file was hashed");
+        assert_ne!(first.tree, second.tree);
+        let changes = checkpoint_changes(&repo, &first.tree).expect("plan");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "dir0/file0.txt");
+    }
+
     #[test]
     fn a_file_written_in_the_racy_window_is_never_remembered() {
         let (_dir, repo) = repo(1);
@@ -5060,16 +5115,31 @@ mod checkpoint_capture_tests {
     fn checkpoint_refs_keep_a_tree_and_are_deleted_only_while_unchanged() {
         let (_dir, repo) = repo(1);
         let checkpoint = checkpoint_commit(&repo).expect("capture").expect("tree");
-        let name = "refs/rein/checkpoints/th_1/turn_1";
+        let prefix = "refs/rein/checkpoints/install_a/";
+        let name = "refs/rein/checkpoints/install_a/th_1/turn_1";
         keep_checkpoint_ref(&repo, name, &checkpoint.tree).expect("ref");
+        // Another install's ref is not listed under this one's folder.
+        keep_checkpoint_ref(
+            &repo,
+            "refs/rein/checkpoints/install_b/th_1/turn_1",
+            &checkpoint.tree,
+        )
+        .expect("ref");
         let git_dir = common_dir(&repo, OBSERVATION_GIT_TIMEOUT).expect("git dir");
-        let refs = checkpoint_refs(&git_dir).expect("refs");
+        let refs = checkpoint_refs(&git_dir, prefix).expect("refs");
         assert_eq!(refs, [(name.to_owned(), checkpoint.tree.clone())]);
+        assert!(checkpoint_refs(&git_dir, "refs/heads/").is_err());
         // A delete that names another object leaves the ref alone.
         let other = "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned();
         assert!(drop_checkpoint_refs(&git_dir, &[(name.to_owned(), other)]).is_err());
-        assert_eq!(checkpoint_refs(&git_dir).expect("refs").len(), 1);
+        assert_eq!(checkpoint_refs(&git_dir, prefix).expect("refs").len(), 1);
         drop_checkpoint_refs(&git_dir, &refs).expect("delete");
-        assert!(checkpoint_refs(&git_dir).expect("refs").is_empty());
+        assert!(checkpoint_refs(&git_dir, prefix).expect("refs").is_empty());
+        assert_eq!(
+            checkpoint_refs(&git_dir, "refs/rein/checkpoints/install_b/")
+                .expect("refs")
+                .len(),
+            1
+        );
     }
 }

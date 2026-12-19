@@ -328,7 +328,8 @@ All notable changes to rein are recorded here. The format follows
   the next message gets its checkpoint. A slow or failing git no longer starts one git process per
   file. Each checkpoint is kept in its repository under `refs/rein/checkpoints/` until rein's
   30-day retention removes it, so `git gc` can no longer delete a checkpoint you can still
-  rewind to. A turn's snapshot record is written whole, so a crash cannot leave half of one, and
+  rewind to. These refs are not fetched or pushed by default, but a `git push --mirror` or a
+  `refs/*` refspec sends them, untracked files included. A turn's snapshot record is written whole, so a crash cannot leave half of one, and
   two captures for one turn no longer drop each other's files. See
   [docs/rewind.md](docs/rewind.md#checkpoints-stay-quick) (ADR-223).
 
