@@ -11,8 +11,10 @@
 #![deny(missing_docs)]
 
 pub mod budget;
+pub mod handles;
 pub mod model;
 pub mod project;
+pub mod prompt;
 pub mod rank;
 pub mod render;
 pub mod retrieve;

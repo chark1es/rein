@@ -1,10 +1,16 @@
-//! Cross-harness memory (ADR-085 to ADR-088).
+//! Cross-harness memory (ADR-085 to ADR-088; model v2: ADR-240).
 //!
 //! rein remembers, not the agent: the daemon keeps short notes about the
 //! person, their projects and what worked, and hands the relevant ones to
 //! whichever harness runs the next turn. These types are the wire view of
 //! that store. The daemon decides every scope; a client or an agent never
 //! names another thread's or project's scope id to read it.
+//!
+//! Model v2 (ADR-240): two scopes a write can name, global ("About you") and
+//! project; four [`MemoryKind`]s; `local_only` instead of a machine scope;
+//! `accepted` when the person stood behind an agent's note; conflict pairs
+//! (`conflicts_with`) when two thread lineages disagree within a week. Thread
+//! and machine scopes remain readable only for rows written before it.
 //!
 //! Memory ships behind Settings → Labs → Memory, off by default. While it is
 //! off every request except the settings, stats, export and delete-all
@@ -55,7 +61,9 @@ impl std::fmt::Display for MemoryId {
     }
 }
 
-/// What kind of knowledge a memory holds.
+/// The phase-1 category, kept in storage only (ADR-240): it is written from
+/// [`MemoryKind`] so phase-1 code paths keep working, and it is no longer on
+/// the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryCategory {
@@ -105,17 +113,94 @@ impl MemoryCategory {
     }
 }
 
+/// What kind of knowledge a memory holds (ADR-240). It drives grouping and
+/// filters only, never rank or permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    /// How the person works.
+    Preference,
+    /// A project rule, including a command that works.
+    Convention,
+    /// Where things are, how they work, a decision and why.
+    Fact,
+    /// A failure's cause, a gotcha and its fix.
+    Lesson,
+}
+
+impl MemoryKind {
+    /// Every kind, in display order.
+    pub const ALL: [Self; 4] = [Self::Preference, Self::Convention, Self::Fact, Self::Lesson];
+
+    /// The stored name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Convention => "convention",
+            Self::Fact => "fact",
+            Self::Lesson => "lesson",
+        }
+    }
+
+    /// Parses a stored name.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "preference" => Self::Preference,
+            "convention" => Self::Convention,
+            "fact" => Self::Fact,
+            "lesson" => Self::Lesson,
+            _ => return None,
+        })
+    }
+
+    /// The phase-1 category written beside it: preference → personal,
+    /// convention and fact → project, lesson → experiential.
+    pub fn category(self) -> MemoryCategory {
+        match self {
+            Self::Preference => MemoryCategory::Personal,
+            Self::Convention | Self::Fact => MemoryCategory::Project,
+            Self::Lesson => MemoryCategory::Experiential,
+        }
+    }
+
+    /// The kind a phase-1 category became in the migration; `None` for
+    /// working memory (legacy thread rows).
+    pub fn from_category(category: MemoryCategory) -> Option<Self> {
+        match category {
+            MemoryCategory::Personal => Some(Self::Preference),
+            MemoryCategory::Project => Some(Self::Fact),
+            MemoryCategory::Experiential => Some(Self::Lesson),
+            MemoryCategory::Working => None,
+        }
+    }
+}
+
+/// Who stands behind a memory, as the synced record names it (ADR-240):
+/// derived from the stored origin and where the write came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAuthor {
+    /// The person wrote or asked for it.
+    Person,
+    /// An agent rein runs wrote it.
+    Agent,
+    /// An outside agent proposed it over OAuth.
+    Outside,
+}
+
 /// Where a memory is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryScopeKind {
-    /// Every thread on this daemon (the person's own notes).
+    /// Every session (the person's own notes, "About you").
     Global,
     /// Threads in one repository, on every worktree and clone of it.
     Project,
-    /// One thread (and its subagents, read-only).
+    /// Legacy (ADR-240): one thread's working memory, written before model
+    /// v2. Readable until it expires; nothing new is written here.
     Thread,
-    /// Threads on one machine.
+    /// Legacy (ADR-240): migrated to global + `local_only`. Kept so old
+    /// revision snapshots still parse.
     Machine,
 }
 
@@ -325,8 +410,13 @@ pub enum MemoryProposal {
 pub struct Memory {
     /// Stable id.
     pub id: MemoryId,
-    /// What kind of knowledge it is.
-    pub category: MemoryCategory,
+    /// The short handle derived from the id (`m` + 6 base32 characters),
+    /// never stored. Tools may lengthen it where two notes collide.
+    #[serde(default)]
+    pub handle: String,
+    /// What kind of knowledge it is; `None` only for a legacy thread note.
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
     /// Where it is visible.
     pub scope: MemoryScope,
     /// One-line title, at most 120 characters.
@@ -341,18 +431,46 @@ pub struct Memory {
     pub tags: Vec<String>,
     /// Who wrote it.
     pub origin: MemoryOrigin,
+    /// Who stands behind it: the person, an agent or an outside agent.
+    #[serde(default = "default_author")]
+    pub author: MemoryAuthor,
     /// Where it is in its life.
     pub status: MemoryStatus,
-    /// How far it can be trusted.
+    /// Frozen at its default (ADR-240): not ranked, synced or shown.
     pub verification: MemoryVerification,
-    /// 1 to 5; 3 is ordinary.
+    /// Frozen at 3 (ADR-240).
     pub importance: u8,
-    /// The person's boost, 0 to 10.
+    /// Frozen at 0 (ADR-240).
     pub priority: u8,
     /// Always offered to every turn that can see it.
     pub pinned: bool,
-    /// Never leaves this machine (sync, Phase 5).
+    /// The person accepted or edited this agent's note, so it may be core
+    /// memory and an agent may no longer change it on its own.
+    #[serde(default)]
+    pub accepted: bool,
+    /// Never leaves this computer (replaces the machine scope).
     pub local_only: bool,
+    /// The other side of an open conflict pair: two thread lineages wrote
+    /// different versions within a week (ADR-240).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub conflicts_with: Option<MemoryId>,
+    /// When it stopped being true (superseded or forgotten).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub valid_to: Option<DateTime<Utc>>,
+    /// The day an agent last relied on it (cited a searched handle, read it,
+    /// or tried to save it again).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// Written in a turn that read the web, a browser or another MCP server.
+    #[serde(default)]
+    pub external_ctx: bool,
+    /// When a path it names was last found missing (WP02 fills it).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub files_missing_at: Option<DateTime<Utc>>,
     /// When it stops being used, if ever.
     pub expires_at: Option<DateTime<Utc>>,
     /// The memory that replaced this one.
@@ -385,6 +503,10 @@ pub struct Memory {
     pub revision: u32,
 }
 
+fn default_author() -> MemoryAuthor {
+    MemoryAuthor::Agent
+}
+
 /// Which memories a list or search returns.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct MemoryFilter {
@@ -396,15 +518,24 @@ pub struct MemoryFilter {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_key: Option<String>,
-    /// Only these categories; all when empty.
+    /// Only these kinds; all when empty.
     #[serde(default)]
-    #[ts(optional, as = "Option<Vec<MemoryCategory>>")]
-    pub categories: Vec<MemoryCategory>,
+    #[ts(optional, as = "Option<Vec<MemoryKind>>")]
+    pub kinds: Vec<MemoryKind>,
+    /// Only memories these authors stand behind; all when empty.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<MemoryAuthor>>")]
+    pub authors: Vec<MemoryAuthor>,
+    /// Only memories that name a path found missing ("May be out of date").
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub out_of_date: bool,
     /// Only these statuses; active when empty.
     #[serde(default)]
     #[ts(optional, as = "Option<Vec<MemoryStatus>>")]
     pub statuses: Vec<MemoryStatus>,
-    /// Only memories that need the person's review (disputed).
+    /// Only what needs the person's review: proposed changes and deletes,
+    /// and both sides of every open conflict pair.
     #[serde(default)]
     #[ts(optional, as = "Option<bool>")]
     pub needs_review: bool,
@@ -435,11 +566,13 @@ pub struct MemoryDraft {
     /// Markdown body.
     pub body: String,
     /// What kind of knowledge it is.
-    pub category: MemoryCategory,
-    /// Where it is visible. `id` is ignored for `global`; for `project` it is
-    /// a project key from `MemorySettingsView::projects`; for `machine` it
-    /// must be this daemon's host. A thread scope names the thread.
+    pub kind: MemoryKind,
+    /// Where it is visible: global or one project.
     pub scope: MemoryScopeInput,
+    /// Keep it on this computer only (never synced).
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub local_only: bool,
     /// Free-form tags.
     #[serde(default)]
     #[ts(optional, as = "Option<Vec<String>>")]
@@ -448,10 +581,6 @@ pub struct MemoryDraft {
     #[serde(default)]
     #[ts(optional, as = "Option<bool>")]
     pub pinned: bool,
-    /// 1 to 5; 3 when absent.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub importance: Option<u8>,
 }
 
 /// A scope a client names when writing.
@@ -470,13 +599,6 @@ pub enum MemoryScopeInput {
         /// `prj_…` from `ListProjects`.
         project_id: String,
     },
-    /// One thread.
-    Thread {
-        /// The thread.
-        thread_id: ThreadId,
-    },
-    /// This daemon's machine.
-    Machine,
 }
 
 /// A change to one memory. Absent fields are kept.
@@ -490,26 +612,18 @@ pub struct MemoryPatch {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub body: Option<String>,
-    /// New category; must suit the memory's scope.
+    /// New kind.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub category: Option<MemoryCategory>,
+    pub kind: Option<MemoryKind>,
     /// New tags.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub tags: Option<Vec<String>>,
-    /// New importance, 1 to 5.
+    /// Keep it on this computer only, or let it sync.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub importance: Option<u8>,
-    /// New priority, 0 to 10.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub priority: Option<u8>,
-    /// Mark it verified (or back to unverified).
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub verification: Option<MemoryVerification>,
+    pub local_only: Option<bool>,
 }
 
 /// The person's answer to a suggestion.
@@ -743,7 +857,7 @@ pub struct MemoryStats {
     pub archived: u32,
     /// Superseded memories.
     pub superseded: u32,
-    /// Disputed memories that need review.
+    /// Proposals and open conflict pairs that need review.
     pub needs_review: u32,
     /// Bytes `memory.db` and its write-ahead log take on disk.
     #[ts(type = "number")]
@@ -975,6 +1089,18 @@ pub enum MemoryRequest {
         /// The answer.
         decision: MemoryReviewDecision,
     },
+    /// Stand behind an agent's active note: it may be core memory, and an
+    /// agent may no longer change it on its own.
+    Accept {
+        /// The memory.
+        id: MemoryId,
+    },
+    /// "Keep this one" on an open conflict pair: `keep` stays (accepted),
+    /// the other side is superseded by it.
+    ResolveConflict {
+        /// The side to keep.
+        keep: MemoryId,
+    },
     /// What memory did in one thread.
     Thread {
         /// The thread.
@@ -1049,6 +1175,8 @@ impl MemoryRequest {
             | Self::Restore { .. }
             | Self::Delete { .. }
             | Self::Review { .. }
+            | Self::Accept { .. }
+            | Self::ResolveConflict { .. }
             | Self::SetThreadDisabled { .. } => Approve,
             Self::SetSettings { .. }
             | Self::SetProjectExcluded { .. }
@@ -1061,6 +1189,42 @@ impl MemoryRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kinds_map_to_the_phase_one_categories_and_back() {
+        assert_eq!(MemoryKind::Preference.category(), MemoryCategory::Personal);
+        assert_eq!(MemoryKind::Convention.category(), MemoryCategory::Project);
+        assert_eq!(MemoryKind::Fact.category(), MemoryCategory::Project);
+        assert_eq!(MemoryKind::Lesson.category(), MemoryCategory::Experiential);
+        assert_eq!(
+            MemoryKind::from_category(MemoryCategory::Personal),
+            Some(MemoryKind::Preference)
+        );
+        assert_eq!(MemoryKind::from_category(MemoryCategory::Working), None);
+        for kind in MemoryKind::ALL {
+            assert_eq!(MemoryKind::parse(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn a_phase_one_snapshot_without_model_v2_fields_still_parses() {
+        let old = serde_json::json!({
+            "id": "mem_1", "category": "project",
+            "scope": {"kind": "machine", "id": "host"},
+            "title": "t", "body": "b", "details": null, "tags": [],
+            "origin": "agent_proposed", "status": "active", "verification": "unverified",
+            "importance": 3, "priority": 0, "pinned": false, "local_only": false,
+            "expires_at": null, "superseded_by": null, "proposal": null,
+            "source_harness": null, "source_thread_id": null, "source_turn_id": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "last_accessed_at": null, "injected_count": 0, "useful_count": 0,
+            "not_useful_count": 0, "revision": 1
+        });
+        let memory: Memory = serde_json::from_value(old).unwrap();
+        assert_eq!(memory.kind, None);
+        assert!(!memory.accepted);
+        assert_eq!(memory.scope.kind, MemoryScopeKind::Machine);
+    }
 
     #[test]
     fn categories_fit_only_their_scopes() {

@@ -183,8 +183,8 @@ pub use mcp_sync::{
     McpSyncStatus,
 };
 pub use memory::{
-    Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,
-    MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection, MemoryOrigin,
+    Memory, MemoryAuthor, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,
+    MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection, MemoryKind, MemoryOrigin,
     MemoryPage, MemoryPatch, MemoryProject, MemoryProposal, MemoryRequest, MemoryReviewDecision,
     MemoryRevision, MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings,
     MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView,
