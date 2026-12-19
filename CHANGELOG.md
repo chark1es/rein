@@ -90,6 +90,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Saving a memory no longer fails with "database is locked" right after another save was
+  refused.** A memory write that was turned down after it had started writing (for example
+  because its reason contained a credential) let go of the database a moment late, and a write
+  that came straight after could fail instead of waiting. Memory writes now take the database's
+  write lock when they start, so they wait their turn, also when another program such as a backup
+  has `memory.db` open.
 - **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
   Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up
   transcripts, a changed config folder, an agy update, a deleted session), rein continues the same
