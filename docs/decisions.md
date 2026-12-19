@@ -14832,6 +14832,81 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 - The recovery also releases a native fork's copy gate the panicked generation held, so the
   source thread is not held until the copy's deadline.
 
+## ADR-198: OpenCode's event stream reconnects quietly and catches up from OpenCode's state
+
+**Status:** Accepted (2026-12-19). Extends ADR-005 (the OpenCode adapter) and ADR-156 (OpenCode
+subagents). Ports t3code #39134, #30201, #46643, #17922, #9585 and the v2 adapter's rule that
+only `session.execution.*` ends a turn.
+
+**Problem.** OpenCode's `GET /api/event` does not replay, so every event sent while the stream was
+down was gone, and nothing read them back:
+
+1. A `session.execution.*` end sent in the gap left the turn Working until force stop. A
+   `permission.asked` in the gap was never shown, so OpenCode waited forever.
+2. Every reconnect sent `HarnessEvent::Error`, so a harmless resubscribe marked the turn failed,
+   raised a hand and made goals read the turn as failed, even when it then completed.
+3. The subscribe request had no deadline and the open stream no silence bound. A server that
+   accepted the connection and never answered, or a half-open stream, left the session with no
+   events and no reconnect.
+4. `session.step.failed` and `session.compaction.failed` ended the turn, though OpenCode retries a
+   failed step or carries on after a compaction. The real end was then ignored. A Stop, which fails
+   the running step first, showed as a failure.
+5. The SSE splitter rescanned its whole buffer for each chunk, which is quadratic in the size of one
+   event.
+6. Several servers booting at once lost OpenCode's SQLite lock and failed the thread.
+7. A prompt that never reached the server was reported as possibly delivered.
+8. `opencode models` and `opencode debug config` were read through a pipe, which the Bun-built
+   CLI cuts at 64 KB.
+
+**Decision.**
+
+1. **The stream task (`opencode/stream.rs`).** The subscribe request must answer its headers in
+   10 s. An open stream with no bytes for 45 s is stuck (OpenCode 2 sends a heartbeat every
+   10–15 s). Both reconnect, after 0.5 s, doubling to 4 s while subscriptions fail.
+2. **Quiet reconnects.** A failed subscription is logged. An `Error` is sent only for a 4xx other
+   than 408/429 (not retryable) or the fifth failure in a row (retryable), and then once per
+   outage. A server that exits is still reported by the supervisor.
+3. **Catch up after every resubscribe.** The stream subscribes first, then reads beside it:
+   `GET /api/session/active`; for an open turn whose session is not running, the newest `idle`
+   message in `GET /api/session/{id}/message?order=desc&limit=50` (`outcome` succeeded, failed or
+   interrupted, with `error`); and `GET /api/session/{id}/permission` for the session and each
+   live subagent (the items have `permission.asked`'s shape). The end is replayed through the
+   parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
+   handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
+   first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
+   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   OpenAPI document, and t3code reads the same endpoints from 2.0.
+4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
+   prompt's send time, or the `session.execution.started` time. An idle session with no such end is
+   read up to three times, a second apart, then left open. The reads happen outside the locks. What
+   they find is applied under the parser and tracker locks against the turn generation it was read
+   for, so a live end that wins the race makes the catch-up a no-op. An approval is raised only if
+   its id was never raised before. One is withdrawn only if it was open before the list was read,
+   is still open, and is not listed. A failed read changes nothing.
+5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
+   started execution whose end never arrived triggers the same catch-up after a short wait. Idle
+   carries no outcome, and it may arrive before the end.
+6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
+   compaction keeps its error and is logged. An `execution.failed` without an error reports the
+   kept one.
+7. **Linear splitting.** `SseLines` searches only bytes after its last search and drains once per
+   chunk.
+8. **Startup retry.** A server that exits during startup with `database is locked` or `SQLITE_BUSY`
+   in its drained stderr is started again on a fresh port, up to three times, 250 ms plus up to
+   250 ms jitter apart. `READY_TIMEOUT` is 30 s. The session is handed over only after the stream
+   delivered its first line (bounded at 10 s).
+9. **Send.** A connect error or a 4xx on the prompt POST is `NotSent`. Any other failure is
+   `Transport` (unclear).
+10. **Probe through a file.** The two probe commands write to an anonymous temporary file (capped
+    at 32 MiB) instead of a pipe. Exactly 64 KB of output is logged as suspect.
+
+The touched-path list is capped at 512, as for ACP.
+
+**Not covered.** A steer receipt (`session.inbox.delivered` or `.cancelled`) lost in a gap still
+holds its turn's end until Stop. Stream text lost partway through a reply is not backfilled, because
+only a turn that streamed no text gets the saved reply. A lost `form` (question) is not re-listed:
+rein does not show OpenCode forms yet.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18

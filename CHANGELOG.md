@@ -86,6 +86,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
+  stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
+  what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
+  recorded it, with its reply. Permission questions asked during the gap appear, and ones OpenCode
+  dropped are removed. Subagents catch up the same way. A stuck stream (no answer in 10 s, or no
+  heartbeat for 45 s) is reopened. A failed step or compaction that OpenCode retries no longer ends
+  the turn, and a Stop no longer shows as a failure. A prompt that never reached OpenCode is reported
+  as not sent, so it goes back in the queue. Threads that start together no longer fail on OpenCode's
+  "database is locked". Long model lists are no longer cut off at 64 KB, so no models go missing and
+  the default is marked again. See [docs/opencode.md](docs/opencode.md) (ADR-198).
 - **A PR's checks never read as passed while CI is still running.** A check read that fails or
   is rate limited part-way now fails as a whole instead of showing what was left (often one green
   deploy status), so a PR watch no longer tells the agent "the required checks passed" early or

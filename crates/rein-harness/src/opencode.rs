@@ -13,7 +13,8 @@
 //! reaped by the same watchdog as the other adapters (ADR-021). Session
 //! creation, prompts, model selection, permission replies and interrupts are
 //! HTTP calls; the event stream is consumed from `GET /api/event` as SSE and
-//! normalised by [`OpenCodeParser`].
+//! normalised by [`OpenCodeParser`]. The stream reconnects quietly and
+//! catches up from OpenCode's state after each reconnect (`stream`, ADR-198).
 //!
 //! # Why one server per session
 //!
