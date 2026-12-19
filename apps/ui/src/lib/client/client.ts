@@ -776,7 +776,9 @@ const WAKE_PROBE_MS = 3_000;
  * A page hidden at least this long counts as a resume from the background
  * when it is shown again: its socket may have died without a close, so the
  * transport races a replacement beside it (ADR-113). A shorter switch only
- * probes. The phone shell's own resume event always counts.
+ * probes. The phone shell's own resume event follows the same rule when it
+ * says how long the app was away (Android, ADR-221), and counts as long when
+ * it does not.
  */
 export const LONG_BACKGROUND_MS = 10_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
@@ -820,6 +822,18 @@ const GENERIC_CLOSE_KINDS = new Set([
 const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
 export const APP_RESUMED_EVENT = "rein-app-resumed";
+
+/**
+ * How long the app was away, as the shell's resume event says
+ * (`detail.pausedMs`), or null when it does not say: an older shell, iOS, or
+ * the launch's own resume (ADR-221).
+ */
+export function appPausedMs(event: Event): number | null {
+  const detail: unknown = (event as CustomEvent<unknown>).detail;
+  if (typeof detail !== "object" || detail === null) return null;
+  const paused = (detail as { pausedMs?: unknown }).pausedMs;
+  return typeof paused === "number" && Number.isFinite(paused) && paused >= 0 ? paused : null;
+}
 
 /**
  * Characters of one outgoing frame sent per chunk.
@@ -1056,8 +1070,17 @@ export class ReinClient {
   private readonly onWake = (): void => this.wake();
   /** A network change: the paths may be gone, re-dial them. */
   private readonly onNetworkWake = (): void => this.wake({ redial: true });
-  /** The phone app came back to the foreground (ADR-113). */
-  private readonly onAppResumed = (): void => this.wake({ redial: true, resume: true });
+  /**
+   * The phone app came back to the foreground (ADR-113). A short trip (the
+   * photo picker, a permission dialog, the sign-in browser) only probes, as
+   * a short page switch does; a long or unknown absence races a replacement
+   * socket beside each path (ADR-221).
+   */
+  private readonly onAppResumed = (event: Event): void => {
+    const away = appPausedMs(event);
+    if (away !== null && away < LONG_BACKGROUND_MS) this.wake();
+    else this.wake({ redial: true, resume: true });
+  };
   /** When the page was last hidden, for {@link LONG_BACKGROUND_MS}. */
   private hiddenAt: number | null = null;
   /**

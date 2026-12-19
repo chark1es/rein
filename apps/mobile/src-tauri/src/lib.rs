@@ -46,9 +46,25 @@ tauri::ios_plugin_binding!(init_plugin_rein_share);
 tauri::ios_plugin_binding!(init_plugin_rein_glance);
 
 /// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
-/// `apps/ui/src/lib/client/client.ts`).
+/// `apps/ui/src/lib/client/client.ts`), with how long the app was away.
+///
+/// `pausedMs` is null when the shell does not know: the launch's own resume,
+/// and every iOS resume, which iOS only sends after a real trip to the
+/// background, when it may already have suspended the sockets. The client
+/// then resumes in full, as it always did. A known short trip on Android (the
+/// photo picker, a permission dialog, the sign-in browser) only gets a cheap
+/// liveness check instead of a replacement dial to every computer (ADR-221).
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
-const APP_RESUMED_SCRIPT: &str = "window.dispatchEvent(new Event('rein-app-resumed'));";
+fn app_resumed_script(paused_ms: Option<u128>) -> String {
+    let paused = paused_ms.map_or_else(|| "null".to_string(), |ms| ms.to_string());
+    format!(
+        "window.dispatchEvent(new CustomEvent('rein-app-resumed', {{ detail: {{ pausedMs: {paused} }} }}));"
+    )
+}
+
+/// When the Android activity last paused, for the next resume's `pausedMs`.
+#[cfg(target_os = "android")]
+static PAUSED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// Upper bound for a logical secret key.
 const MAX_SECRET_KEY: usize = 256;
@@ -869,9 +885,24 @@ pub fn run() {
     // slept (ADR-092). A DOM event needs no Tauri JS package in the UI.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.on_window_event(|window, event| {
+        #[cfg(target_os = "android")]
+        if matches!(event, tauri::WindowEvent::Suspended) {
+            *PAUSED_AT
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(std::time::Instant::now());
+        }
         if matches!(event, tauri::WindowEvent::Resumed) {
+            // Only Android says how long it was away; see `app_resumed_script`.
+            #[cfg(target_os = "android")]
+            let paused = PAUSED_AT
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+                .map(|at| at.elapsed().as_millis());
+            #[cfg(not(target_os = "android"))]
+            let paused = None;
             if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                let _ = webview.eval(APP_RESUMED_SCRIPT);
+                let _ = webview.eval(app_resumed_script(paused));
             }
             // At most once an hour (ADR-120).
             spawn_automatic_ota_check(window.app_handle());
@@ -887,7 +918,7 @@ pub fn run() {
 mod tests {
     use super::{
         MAX_GLANCE_SNAPSHOT, MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue,
-        encode_glance, validate_share,
+        app_resumed_script, encode_glance, validate_share,
     };
 
     /// What `buildGlance` (apps/ui/src/features/notifications/glance.ts) sends.
@@ -908,6 +939,18 @@ mod tests {
             "rows": vec![row; rows],
             "words": { "empty": "Nothing running", "stale": "Not updated lately", "title": "rein" },
         })
+    }
+
+    #[test]
+    fn the_resume_event_says_how_long_the_app_was_away() {
+        assert_eq!(
+            app_resumed_script(Some(2_000)),
+            "window.dispatchEvent(new CustomEvent('rein-app-resumed', { detail: { pausedMs: 2000 } }));"
+        );
+        assert_eq!(
+            app_resumed_script(None),
+            "window.dispatchEvent(new CustomEvent('rein-app-resumed', { detail: { pausedMs: null } }));"
+        );
     }
 
     #[test]
