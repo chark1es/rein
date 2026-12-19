@@ -15434,14 +15434,15 @@ secret or a command could reach something the person never chose.
   too.
 - **Daemon git never runs `core.fsmonitor`.** Every daemon git passes
   `-c core.fsmonitor=false -c core.untrackedCache=false` from its constructor (`NO_MONITOR_CONFIG`
-  in `git_command`, which the tracker, Git actions, thread move and subagent worktrees all build
-  on, and in `read_command` for the editor's badges, status, `ls-files` and the review pane's
-  `diff --name-status`/`--numstat`; the memory crate's project probe passes it too), so the thread
-  Git status read on every focus, a commit-message input read and the review pane alike a folder unpacked from an archive with
-  `core.fsmonitor = ./x.sh` in its `.git/config` cannot run `x.sh` when rein merely shows it (t3code
-  #1873). Neither setting changes what git reports, so ADR-099's "agree with the terminal" holds;
-  very large repositories lose fsmonitor's speed-up in rein's badges, within the existing 30 s
-  limit; the tracker's safety reads (`SAFETY_CONFIG`) already forced it. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
+  in `git_command`, which the tracker, Git actions, thread move and subagent worktrees all build on,
+  and in `read_command` for the editor's badges, status, `ls-files` and the review pane's
+  `diff --name-status`/`--numstat`; the memory crate's project probe passes it too), so neither the
+  thread Git status (read on every focus), a commit-message input read nor the review pane can run
+  `x.sh` when a folder unpacked from an archive sets `core.fsmonitor = ./x.sh` in its `.git/config`
+  and rein merely shows it (t3code #1873). Neither setting changes what git reports, so ADR-099's
+  "agree with the terminal" holds; very large repositories lose fsmonitor's speed-up in rein's
+  badges, within the existing 30 s limit; the tracker's safety reads (`SAFETY_CONFIG`) already
+  forced it. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
   textconv, and output goes to a pipe, so `core.pager` is not involved; reads run no hooks. Clean
   and smudge filters (`filter.<x>.clean` with a `.gitattributes` entry) can still run during a
   status that re-reads a racily clean file: a follow-up.
@@ -15472,8 +15473,8 @@ secret or a command could reach something the person never chose.
   promotion leaves set) is read once, kept in memory for `secure_from_env`, and removed, so agents,
   terminals and dev servers started by the daemon no longer inherit it. This stops inheritance, not
   reading: the process's initial environment block (`/proc/<pid>/environ`, `ps eww`) still shows it
-  to a process of the same user, and the copy in memory lives for the process's lifetime. An in-place restart after a remote
-  update (ADR-161) hands it back to the restarted `reind` (and its watcher) alone, as it already
-  does the Windows launcher variable, so an operator's secret survives an update. An embedder that
-  never calls it keeps reading the variable as before. The terminal blocklist (WP17) stays as a
-  second layer.
+  to a process of the same user, and the copy in memory lives for the process's lifetime. An
+  in-place restart after a remote update (ADR-161) hands it back to the restarted `reind` (and its
+  watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
+  an update. An embedder that never calls it keeps reading the variable as before. The terminal
+  blocklist (WP17) stays as a second layer.

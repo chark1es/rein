@@ -62,8 +62,10 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// The app's own pages: its packaged origin (either form Tauri uses on
-/// Windows), the dev server in a debug build, and an empty page.
+/// The app's own pages: its packaged origin (`tauri://localhost`, and on
+/// Windows `http(s)://tauri.localhost`), the dev server in a debug build,
+/// and an empty page. Elsewhere `http://tauri.localhost` is whatever listens
+/// on loopback port 80, so it is not the app.
 fn is_app(url: &Url, dev: Option<&Url>) -> bool {
     if url.as_str() == "about:blank" {
         return true;
@@ -71,7 +73,7 @@ fn is_app(url: &Url, dev: Option<&Url>) -> bool {
     let host = url.host_str().map(str::to_ascii_lowercase);
     let packaged = match url.scheme() {
         "tauri" => host.as_deref() == Some("localhost"),
-        "http" | "https" => host.as_deref() == Some("tauri.localhost"),
+        "http" | "https" => cfg!(windows) && host.as_deref() == Some("tauri.localhost"),
         _ => false,
     };
     packaged || dev.is_some_and(|dev| same_origin(url, dev))
@@ -299,13 +301,22 @@ mod tests {
     #[test]
     fn the_app_and_the_dev_server_are_always_allowed() {
         for sees_frames in [false, true] {
+            let windows: &[&str] = if cfg!(windows) {
+                &[
+                    "http://tauri.localhost/",
+                    "https://tauri.localhost/recovering.html",
+                ]
+            } else {
+                &[]
+            };
             for raw in [
                 "tauri://localhost/",
                 "tauri://localhost/index.html?daemon=ws%3A%2F%2F127.0.0.1%3A1%2Fws",
-                "http://tauri.localhost/",
-                "https://tauri.localhost/recovering.html",
                 "about:blank",
-            ] {
+            ]
+            .iter()
+            .chain(windows)
+            {
                 assert!(allowed(&url(raw), None, sees_frames), "{raw}");
                 assert!(stays(&url(raw), None), "{raw}");
             }
@@ -373,6 +384,13 @@ mod tests {
         ] {
             assert!(!stays(&url(raw), Some(&dev())), "{raw}");
         }
+        // Off Windows, `tauri.localhost` over http(s) is a loopback server.
+        if !cfg!(windows) {
+            for raw in ["http://tauri.localhost/", "https://tauri.localhost/x"] {
+                assert!(!stays(&url(raw), Some(&dev())), "{raw}");
+                assert!(!allowed(&url(raw), Some(&dev()), false), "{raw}");
+            }
+        }
         // The dev server counts only when one is configured.
         assert!(!stays(&url("http://127.0.0.1:1420/"), None));
         assert!(stays(&url("http://127.0.0.1:1420/x"), Some(&dev())));
@@ -411,7 +429,7 @@ mod tests {
         let t0 = Instant::now();
         for raw in [
             "tauri://localhost/?daemon=ws%3A%2F%2F127.0.0.1%3A1%2Fws",
-            "http://tauri.localhost/",
+            app_origin().as_str(),
             "about:blank",
         ] {
             assert_eq!(on_started(&url(raw), None, Some(t0), t0), Action::Stay);
