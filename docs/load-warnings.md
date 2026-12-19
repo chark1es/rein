@@ -71,15 +71,19 @@ a failed command. An interrupted program can leave partial output or lose unsave
   group. Rein respects inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim
   at 90% of each memory budget and disables workload swap where supported. File cache can count.
   A session restart kills its old workload group. The service manager cleans up the
-  unit after a crash.
+  unit after a crash, and the next daemon ends and removes a workload group an earlier
+  run left behind (when no earlier daemon still runs in the unit) instead of falling back
+  to sampling.
 - **macOS and Linux without delegation** use a best-effort fallback. Rein lowers
   scheduling priority, samples process ancestry, CPU and resident bytes once a second,
   delays new sessions under pressure and stops the largest contributing launch on a
   memory overrun. Linux also restricts inherited CPU affinity to overlapping subsets
-  of a shared pool. macOS has no hard CPU cap here. Sampling can miss bursts and
-  processes that detach before observation. Shared pages can count more than once.
-  A crash can leave descendants on these hosts. The fallback cannot provide the
-  same guarantees as a kernel group.
+  of a shared pool. macOS has no hard CPU cap here. Sampling can miss bursts. A process
+  that detaches before the first sample is still found when the launch ends, by a
+  marker in its environment (`REIN_AGENT_LAUNCH`), unless it serves on a port or rein cannot check its sockets.
+  Shared pages can count more than once. The fallback cannot provide the same
+  guarantees as a kernel group. See [Agents stop when the daemon dies](#agents-stop-when-the-daemon-dies)
+  for crashes.
 - Harnesses get default Cargo, Rayon and Rust test worker counts based on available
   CPU and RAM when these settings are unset. Desktop-hosted browser tabs, separate browsers opened by the desktop,
   processes inside a WSL guest,
@@ -237,3 +241,31 @@ next message.
   them first.
 - If you set `OOMScoreAdjust=` on the service yourself, the daemon and its other processes take
   that score, and agents still start at 300 or more.
+
+## Agents stop when the daemon dies
+
+If the daemon crashes, is killed or is force-quit with the desktop app, the agents it started
+normally stop within seconds. When rein restarts, it also checks for leftover agents before
+resuming their conversations.
+
+- **Watcher (macOS and Linux).** Each agent's process group gets a tiny watcher that waits on a
+  pipe only the daemon holds. When the daemon dies, the pipe closes, and the watcher sends `TERM`
+  to the agent's group, then `KILL` 5 s later. When an agent ends normally, the daemon tells the
+  watcher first, and it exits without touching anything. The watcher only uses `/usr/bin` and
+  `/bin`, so a hung folder on your `PATH` cannot stall it.
+- **Ledger (macOS and Linux).** The daemon writes down each agent it starts in
+  `<data folder>/agent-processes/` (pid, start time, process group and its launch marker; one
+  owner-only file per daemon run) and takes it off once the agent has ended. When rein starts,
+  before it restores any thread or continues a turn a crash cut short, it ends the agents an
+  earlier run left running, and any process of yours that started after one of them and carries
+  its marker. It goes by the recorded start time, so a process that only reuses an old pid is
+  never touched, and it leaves a still-running daemon's agents alone. If rein cannot read the
+  record, confirm ownership, list processes or end a process, it keeps the record for the next
+  start. A process whose environment cannot be read is never ended. Some never become readable
+  while they run (browser and Electron renderers, `ssh-agent`), so once the agent is gone and
+  only such processes are left, the record is dropped after three starts.
+- **Windows** needs neither: an agent's Job Object is closed with the daemon, which ends every
+  process in it.
+- When a session ends normally, the marker search leaves a process that serves on a port alone
+  (a dev server you may still be previewing). It also leaves the process alone when it
+  cannot check all its sockets. After a crash rein also ends verified jobs serving on a port.

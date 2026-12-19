@@ -62,9 +62,9 @@ impl Affinity {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Process {
-    pid: u32,
+    pub(super) pid: u32,
     parent: u32,
-    start: u64,
+    pub(super) start: u64,
     pub bytes: u64,
     cpu_ms: u64,
 }
@@ -128,41 +128,84 @@ pub(super) fn process(_: u32) -> Option<Process> {
     None
 }
 
+/// The sampler can use a partial snapshot. Launch cleanup also needs to
+/// know whether every pid was enumerated so it can retry an incomplete scan.
 fn table() -> Vec<Process> {
-    #[cfg(target_os = "linux")]
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        return dir
-            .flatten()
-            .filter_map(|entry| process(entry.file_name().to_str()?.parse().ok()?))
-            .collect();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: first query the count, then pass the actual buffer size.
-        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if count > 0 {
-            let mut pids = vec![0u32; count as usize + 128];
-            let used = unsafe {
-                libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32)
-            };
-            return pids
-                .into_iter()
-                .take(used.max(0) as usize)
-                .filter_map(process)
-                .collect();
+    let mut processes = Vec::new();
+    visit_pids(|pid| processes.extend(process(pid)));
+    processes
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn visit_pids(mut visit: impl FnMut(u32)) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in dir {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
+            visit(pid);
         }
     }
-    Vec::new()
+    complete
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn visit_pids(mut visit: impl FnMut(u32)) -> bool {
+    // SAFETY: null buffer requests the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return false;
+    }
+    let mut pids = vec![0u32; count as usize + 128];
+    let Ok(bytes) = i32::try_from(size_of_val(pids.as_slice())) else {
+        return false;
+    };
+    // SAFETY: writable pid array and its exact byte length.
+    let used = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if used <= 0 {
+        return false;
+    }
+    let complete = (used as usize) < pids.len();
+    for pid in pids.into_iter().take(used as usize) {
+        visit(pid);
+    }
+    complete
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn visit_pids(_: impl FnMut(u32)) -> bool {
+    false
 }
 
 #[derive(Default)]
-pub(super) struct Tracked(HashMap<u32, Process>);
+pub(super) struct Tracked(HashMap<u32, Process>, Launch);
+
+/// The launch's environment marker and its leader's start time.
+#[derive(Default)]
+struct Launch {
+    marker: Option<String>,
+    since: Option<u64>,
+}
 
 impl Tracked {
     pub(super) fn start(&mut self, pid: u32) {
         if let Some(root) = process(pid) {
+            self.1.since = Some(root.start);
             self.0.insert(pid, root);
         }
+    }
+
+    pub(super) fn mark(&mut self, marker: &str) {
+        self.1.marker = Some(marker.to_owned());
     }
 
     fn update(&mut self, table: &[Process]) -> (u64, u64) {
@@ -203,7 +246,7 @@ impl Tracked {
         }
     }
 
-    pub(super) fn end(&mut self) {
+    pub(super) fn end(mut self) -> Option<impl FnOnce() + Send + 'static> {
         self.refresh();
         for p in self.0.values() {
             if p.pid > 1
@@ -216,7 +259,13 @@ impl Tracked {
                 }
             }
         }
-        self.0.clear();
+        // Return the expensive marker search separately. The caller can
+        // release the tree lock and schedule the scan on a blocking thread.
+        let marker = self.1.marker?;
+        let since = self.1.since?;
+        Some(move || {
+            super::launch::end_marked(&marker, since, super::launch::Listeners::Spare, None);
+        })
     }
 }
 
@@ -296,7 +345,7 @@ mod tests {
             cpu_ms: 1,
         };
         let root = p(2, 1, 7);
-        let mut tracked = Tracked(HashMap::from([(2, root)]));
+        let mut tracked = Tracked(HashMap::from([(2, root)]), Launch::default());
         assert_eq!(
             tracked
                 .update(&[p(4, 3, 10), root, p(3, 2, 8), p(1, 0, 1)])
@@ -305,5 +354,40 @@ mod tests {
         );
         assert_eq!(tracked.update(&[p(4, 1, 10), p(3, 1, 20)]).0, 10);
         assert_eq!(tracked.update(&[p(4, 1, 22)]).0, 0);
+    }
+
+    /// A job that left the leader's tree before the first sample was never
+    /// tracked, but it carries the launch's marker: ending the launch ends
+    /// it too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ending_a_launch_ends_a_job_that_left_before_the_first_sample() {
+        use std::process::Command;
+        let marker = format!(
+            "fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        let sleep = || {
+            Command::new("sleep")
+                .arg("30")
+                .env(super::super::launch::ENV, &marker)
+                .spawn()
+                .expect("sleep")
+        };
+        let mut leader = sleep();
+        let mut tracked = Tracked::default();
+        tracked.mark(&marker);
+        tracked.start(leader.id());
+        // Started after the leader and outside its tree.
+        let mut escaped = sleep();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let scan = tracked.end().expect("a separate marker scan");
+        assert!(escaped.try_wait().unwrap().is_none());
+        std::thread::spawn(scan).join().unwrap();
+        assert!(!leader.wait().expect("wait").success());
+        assert!(!escaped.wait().expect("wait").success());
     }
 }

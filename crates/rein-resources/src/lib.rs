@@ -8,6 +8,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod fallback;
+#[cfg(unix)]
+pub mod launch;
 pub mod process_job;
 #[cfg(unix)]
 mod unix;
@@ -347,15 +349,64 @@ impl Tree {
         Ok(())
     }
 
+    /// Name this launch's environment marker (`launch::ENV`), before it is
+    /// attached. Without a kernel group, ending the tree then also ends the
+    /// launch's processes that left it before the sampler saw them.
+    #[cfg(unix)]
+    pub fn mark_launch(&self, marker: &str) {
+        lock(&self.tracked).mark(marker);
+    }
+
     /// End the leaf promptly, even while a sampler has a reference.
     pub fn end(&self) {
+        #[cfg(windows)]
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.group.end();
-            #[cfg(unix)]
-            if self.group.sampled() {
-                lock(&self.tracked).end();
+        }
+        #[cfg(unix)]
+        if let Some(scan) = self.end_and_take_scan() {
+            scan();
+        }
+    }
+
+    /// End the leaf promptly and search for its detached jobs on a thread of
+    /// its own, for async callers that cannot wait for the search.
+    pub fn end_in_background(&self) {
+        #[cfg(windows)]
+        self.end();
+        #[cfg(unix)]
+        if let Some(scan) = self.end_and_take_scan() {
+            // Run it here if no thread can be started, rather than skip it.
+            let slot = Arc::new(Mutex::new(Some(scan)));
+            let theirs = Arc::clone(&slot);
+            let started = std::thread::Builder::new()
+                .name("rein-marker-scan".into())
+                .spawn(move || {
+                    if let Some(scan) = lock(&theirs).take() {
+                        scan();
+                    }
+                });
+            if started.is_err()
+                && let Some(scan) = lock(&slot).take()
+            {
+                scan();
             }
         }
+    }
+
+    /// End the tree immediately and return any remaining search for detached
+    /// jobs. Async callers must run this search on a blocking thread.
+    #[cfg(unix)]
+    pub fn end_and_take_scan(&self) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.group.end();
+        if !self.group.sampled() {
+            return None;
+        }
+        let tracked = std::mem::take(&mut *lock(&self.tracked));
+        tracked.end()
     }
 
     /// Diagnostic context for a single command. A long-lived harness may

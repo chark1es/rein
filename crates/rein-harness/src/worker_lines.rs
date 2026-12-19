@@ -55,7 +55,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
             // Once the frame boundary is lost no more replies can be
             // delivered. End only this launch so the session can restart.
             if let Some(tree) = self.workload.upgrade() {
-                tree.end();
+                tree.end_in_background();
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

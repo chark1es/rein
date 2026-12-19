@@ -78,12 +78,9 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Environment variables an agent process should not inherit from rein.
 ///
 /// Nested agent sessions can otherwise believe they were launched from
-/// another agent's terminal. The adapter adds harness-specific entries.
-const DEFAULT_SCRUBBED_ENV: &[&str] = &[
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_ENTRYPOINT",
-];
+/// another agent's terminal; any ACP agent may wrap Claude Code. The adapter
+/// adds harness-specific entries.
+const DEFAULT_SCRUBBED_ENV: &[&str] = crate::claude_code::CLAUDE_PARENT_ENV;
 
 /// How to spawn one ACP agent.
 #[derive(Clone, Debug)]

@@ -920,7 +920,7 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 
 /// Creates the files folder, or checks the one that is there, and makes it
 /// owner-only. A link or junction is refused, never followed.
-fn open_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn open_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }

@@ -927,8 +927,12 @@ impl TextGenerationService {
     ) -> Result<String, TextGenerationError> {
         let instruction = instruction.to_owned();
         let agents = self.agents.clone();
+        #[cfg(not(test))]
+        if harness == HarnessKind::ClaudeCode {
+            sweep_title_projects_once();
+        }
         let scratch = ScratchDir::create()?;
-        let cwd = scratch.0.path().to_path_buf();
+        let cwd = scratch.path().to_path_buf();
         // Discovery, the stdin write, the run and the cleanup share one
         // deadline: a CLI that hangs while probing its version cannot eat the
         // whole turn, and a timed-out child is killed when its future drops.
@@ -960,12 +964,7 @@ impl TextGenerationService {
         instruction: &str,
         payload: String,
     ) -> Result<String, TextGenerationError> {
-        let mut command = Command::new(program);
-        command
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        let mut command = agent_command(program, cwd);
         let stdin_payload = match harness {
             HarnessKind::ClaudeCode => {
                 // No tools, no slash commands, no MCP servers, and no user,
@@ -1207,24 +1206,150 @@ fn with_custom_instructions(mut instruction: String, custom: Option<&str>) -> St
     instruction
 }
 
-/// An empty directory for one CLI run under the system temp directory.
+/// A coding agent's one-shot run, before its arguments: in `cwd`, with piped
+/// stdio, and without the variables of a Claude Code session that may have
+/// launched the daemon (t3code #29169).
+fn agent_command(program: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for key in rein_harness::CLAUDE_PARENT_ENV {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// The empty folder a CLI run works in, under the system temp directory.
+///
+/// Every run shares one folder (t3code #44872): Claude Code makes a project
+/// folder under `~/.claude/projects` for each working directory it runs in,
+/// even with `--no-session-persistence`, so a new folder per run left one
+/// project behind for every title and commit message. Sharing is harmless:
+/// the run has no tools and writes nothing there.
 ///
 /// It is never created inside the daemon data directory: a coding agent's
-/// working directory must not sit beside `keys/` or the generator files.
-/// `TempDir` removes it when the job ends, including on a timeout, because
-/// ending the job drops this.
-struct ScratchDir(tempfile::TempDir);
+/// working directory must not sit beside `keys/` or the generator files. The
+/// shared folder is owner-only and refused when it is a link or someone
+/// else's; then the run gets a one-off folder, removed when the job ends
+/// (including on a timeout, because ending the job drops it).
+enum ScratchDir {
+    Shared(PathBuf),
+    OneOff(tempfile::TempDir),
+}
 
 impl ScratchDir {
     fn create() -> Result<Self, TextGenerationError> {
+        let shared = shared_scratch_dir();
+        match crate::secret_requests::open_private_dir(&shared) {
+            Ok(()) => return Ok(Self::Shared(shared)),
+            Err(error) => tracing::debug!(
+                %error,
+                "the shared text generation folder is not usable; using a one-off folder"
+            ),
+        }
         tempfile::Builder::new()
             .prefix("rein-title-")
             .tempdir()
-            .map(Self)
+            .map(Self::OneOff)
             .map_err(|error| {
                 TextGenerationError::Local(format!("create a title workspace: {error}"))
             })
     }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Shared(path) => path,
+            Self::OneOff(dir) => dir.path(),
+        }
+    }
+}
+
+/// Once per daemon, removes the empty Claude Code projects that one-off run
+/// folders left behind before runs shared one.
+#[cfg(not(test))]
+fn sweep_title_projects_once() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        drop(tokio::task::spawn_blocking(|| {
+            let Some(projects) = claude_projects_dir() else {
+                return;
+            };
+            let removed = sweep_title_projects(&projects);
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    "removed empty Claude projects that earlier title runs left"
+                );
+            }
+        }));
+    });
+}
+
+/// Where Claude Code keeps its per-folder projects.
+#[cfg(not(test))]
+fn claude_projects_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+        .map(|dir| dir.join("projects"))
+}
+
+/// Removes the projects Claude Code made for one-off `rein-title-XXXXXX` run
+/// folders (`-tmp-rein-title-XXXXXX/` holding an empty `memory/`), returning
+/// how many went. Only empty folders are removed, one level at a time and
+/// never through a link, so anything with content stays.
+fn sweep_title_projects(projects: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !is_title_project(&entry.file_name().to_string_lossy())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let project = entry.path();
+        let _ = std::fs::remove_dir(project.join("memory"));
+        if std::fs::remove_dir(&project).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Whether a project folder name is Claude Code's encoding of a one-off
+/// `rein-title-XXXXXX` run folder: the name ends in `rein-title-` and the
+/// six-character suffix `tempfile` adds, right after an encoded path separator.
+/// A real project such as `~/code/rein-title-gen` does not match.
+fn is_title_project(name: &str) -> bool {
+    const PREFIX: &str = "-rein-title-";
+    const SUFFIX_LEN: usize = 6;
+    let Some(start) = name.len().checked_sub(PREFIX.len() + SUFFIX_LEN) else {
+        return false;
+    };
+    let Some((prefix, suffix)) = name
+        .get(start..)
+        .and_then(|tail| tail.split_at_checked(PREFIX.len()))
+    else {
+        return false;
+    };
+    prefix == PREFIX && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The shared run folder's path. The system temp directory is shared by every
+/// account on Unix, so the name carries the user id.
+fn shared_scratch_dir() -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let name = format!("rein-text-generation-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let name = "rein-text-generation".to_owned();
+    std::env::temp_dir().join(name)
 }
 
 /// The exact untrusted content a title backend receives, delimited once.
@@ -2893,10 +3018,11 @@ mod tests {
     }
 
     #[test]
-    fn scratch_directories_live_under_the_system_temp_dir_and_are_removed() {
+    fn every_run_shares_one_private_folder_under_the_system_temp_dir() {
         let data = tempfile::tempdir().expect("data dir");
         let scratch = ScratchDir::create().expect("scratch");
-        let path = scratch.0.path().to_path_buf();
+        assert!(matches!(scratch, ScratchDir::Shared(_)));
+        let path = scratch.path().to_path_buf();
         assert!(
             path.starts_with(std::env::temp_dir()),
             "scratch lives in the system temp dir: {path:?}"
@@ -2906,11 +3032,106 @@ mod tests {
             "scratch is never beside keys/ in the data directory: {path:?}"
         );
         assert!(path.is_dir(), "the scratch directory exists");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "only its owner can use it");
+        }
         drop(scratch);
-        assert!(
-            !path.exists(),
-            "the scratch directory is removed afterwards"
+        // The next run gets the same folder, so Claude Code keeps one project
+        // for all of them instead of one per run.
+        let again = ScratchDir::create().expect("scratch");
+        assert_eq!(again.path(), path);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn the_sweep_removes_only_empty_projects_of_one_off_run_folders() {
+        let projects = tempfile::tempdir().expect("projects");
+        let root = projects.path();
+        // What a one-off run folder left: an empty `memory/`.
+        std::fs::create_dir_all(root.join("-tmp-rein-title-a1B2c3/memory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("-tmp-rein-title-d4E5f6")).expect("mkdir");
+        // One that holds a session is Claude's history, and stays.
+        std::fs::create_dir_all(root.join("-tmp-rein-title-Kp7q9z")).expect("mkdir");
+        std::fs::write(root.join("-tmp-rein-title-Kp7q9z/session.jsonl"), "{}").expect("write");
+        std::fs::create_dir_all(root.join("-tmp-rein-title-Nt0e5s/memory")).expect("mkdir");
+        std::fs::write(root.join("-tmp-rein-title-Nt0e5s/memory/MEMORY.md"), "x").expect("write");
+        // Someone's own projects are never looked at, even one whose path
+        // has `rein-title-` in it.
+        std::fs::create_dir_all(root.join("-home-me-code/memory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("-home-me-code-rein-title-gen/memory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("-home-me-rein-title-a1B2c3-app/memory")).expect("mkdir");
+
+        assert_eq!(sweep_title_projects(root), 2);
+        let mut left: Vec<String> = std::fs::read_dir(root)
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "-home-me-code",
+                "-home-me-code-rein-title-gen",
+                "-home-me-rein-title-a1B2c3-app",
+                "-tmp-rein-title-Kp7q9z",
+                "-tmp-rein-title-Nt0e5s"
+            ]
         );
+        assert!(
+            root.join("-tmp-rein-title-Nt0e5s/memory/MEMORY.md")
+                .is_file()
+        );
+        assert!(root.join("-home-me-code/memory").is_dir());
+        assert!(root.join("-home-me-code-rein-title-gen/memory").is_dir());
+        assert!(root.join("-home-me-rein-title-a1B2c3-app/memory").is_dir());
+        assert_eq!(sweep_title_projects(&root.join("missing")), 0);
+    }
+
+    #[test]
+    fn only_a_one_off_run_folders_encoded_name_counts_as_a_title_project() {
+        assert!(is_title_project("-tmp-rein-title-a1B2c3"));
+        assert!(is_title_project(
+            "C--Users-me-AppData-Local-Temp-rein-title-Zz09aB"
+        ));
+        // A real project whose path mentions the prefix.
+        assert!(!is_title_project("-home-me-code-rein-title-gen"));
+        assert!(!is_title_project("-home-me-code-rein-title-generator"));
+        assert!(!is_title_project("-home-me-rein-title-a1B2c3-app"));
+        // The suffix is exactly six letters or digits after a separator.
+        assert!(!is_title_project("-tmp-rein-title-a1B2c"));
+        assert!(!is_title_project("-tmp-rein-title-a1-2c3"));
+        assert!(!is_title_project("-tmp-xrein-title-a1B2c3"));
+        assert!(!is_title_project("rein-title-a1B2c3"));
+        assert!(!is_title_project("-tmp-rein-title-a1B2cé"));
+        assert!(!is_title_project(""));
+    }
+
+    #[test]
+    fn a_one_shot_run_drops_the_variables_of_a_claude_session_that_launched_rein() {
+        let command = agent_command(Path::new("/bin/claude"), Path::new("/tmp"));
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for name in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_HOST_SESSION_ID",
+            "CLAUDE_EFFORT",
+        ] {
+            assert!(removed.iter().any(|key| key == name), "{name}: {removed:?}");
+        }
     }
 
     #[tokio::test]
@@ -3220,6 +3441,31 @@ mod tests {
         assert!(
             !cwd.starts_with(dir.path().join("data")),
             "the agent's working directory is never inside the data directory: {cwd:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_titles_run_in_the_same_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = recording_agent(dir.path());
+        let service = TextGenerationService::open_in(&dir.path().join("data"), false)
+            .expect("open")
+            .with_file_keys()
+            .expect("file keys")
+            .without_detected_agents()
+            .with_agent_install(HarnessKind::ClaudeCode, &script);
+        let mut folders = Vec::new();
+        for prompt in ["Fix the build", "Write the docs"] {
+            service
+                .thread_title(prompt, "/tmp/repo", HarnessKind::ClaudeCode)
+                .await
+                .expect("title");
+            let cwd = std::fs::read_to_string(dir.path().join("cwd.txt")).expect("cwd");
+            folders.push(cwd.trim().to_owned());
+        }
+        assert_eq!(
+            folders[0], folders[1],
+            "Claude Code keeps one project for every title run"
         );
     }
 

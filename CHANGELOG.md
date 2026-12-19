@@ -112,6 +112,18 @@ All notable changes to rein are recorded here. The format follows
   MCP App that cannot load leaves the thread drawing. A file named like `x.__proto__` no
   longer crashes the editor. On the phone, a downloaded interface counts as working only after a
   few seconds without such an error, so a broken one rolls back on the next start.
+- **Claude Code threads show what they cost.** Claude Code reports a running total for its
+  process (and, from 2.1.280, for a resumed session), and rein added it up turn after turn, so a
+  thread's cost, the Usage page and the Usage Limits spend grew far past the real spend. Each turn
+  now counts only what it added; a turn whose share rein cannot know is priced from its tokens.
+  Turns recorded before this fix keep their old figures. See
+  [docs/metering.md](docs/metering.md#cost-provenance).
+- **Claude title and commit-message runs no longer fill `~/.claude/projects`.** Every run used
+  a new temp folder, and Claude Code kept an empty project for each. Runs now share one private
+  folder, and the empty projects earlier runs left are removed.
+- **Agents started from a daemon launched inside Claude Code no longer join that session.**
+  Claude, ACP and title runs drop the session id, messaging token, task list and effort a Claude
+  Code terminal exports.
 - **One agent killed for using too much memory no longer takes every session down with it.**
   On Linux and WSL, the kernel kills an agent that hits rein's memory budget. Where the service's
   OOM policy was `stop` (an older systemd, or a `DefaultOOMPolicy=` set that way), systemd
@@ -269,6 +281,13 @@ All notable changes to rein are recorded here. The format follows
   the desktop does.
 - **Mouse clicks reach older terminal programs.** Programs such as htop and mc that use the classic
   mouse encoding now get every click and wheel turn.
+- **Agents stop when the daemon dies.** If rein crashes, is killed or is force-quit with the
+  desktop app on macOS or Linux, the agents it started normally stop within seconds. Before
+  continuing their conversations, rein checks for leftover agents and detached jobs. It keeps
+  records for retry when it cannot verify ownership, list processes or confirm a process
+  exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
+  [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
+  ADR-202).
 
 ## 2.7.0 — 2026-12-15
 
