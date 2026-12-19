@@ -15,6 +15,8 @@ pub mod process_job;
 mod unix;
 #[cfg(unix)]
 use unix as platform;
+#[cfg(unix)]
+pub use unix::{CpuCapacity, CpuQuota, Memory, memory};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -22,7 +24,7 @@ use windows as platform;
 
 const MIB: u64 = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Limits {
     // Thousandths of one logical CPU, including fractional single-core hosts.
     cpu: u64,
@@ -82,9 +84,72 @@ struct Live {
 }
 
 struct Device {
-    budget: Budget,
+    /// Follows the machine: see [`Device::follow`].
+    budget: Mutex<Budget>,
+    /// A rewrite failed part way: some limits may already be the new ones,
+    /// so the next look rewrites them all even if the machine is back to
+    /// the size `budget` was built from.
+    stale: std::sync::atomic::AtomicBool,
     group: platform::Group,
     live: Mutex<Live>,
+}
+
+/// Whether the machine changed enough to rebuild the budget: any change in
+/// CPUs, or memory by more than 1/64 (a resize, not a few pages the kernel
+/// reserved or a Windows commit limit that grew with its page file).
+fn moved(old: Limits, new: Limits) -> bool {
+    old.cpu != new.cpu || old.bytes.abs_diff(new.bytes) > old.bytes / 64
+}
+
+/// How often the monitor re-reads the machine's memory and CPUs, in its
+/// one-second ticks.
+const FOLLOW_TICKS: u64 = 60;
+
+impl Device {
+    fn budget(&self) -> Budget {
+        *lock(&self.budget)
+    }
+
+    /// Rebuilds the budget when the machine's memory or CPUs changed since it
+    /// was computed (a VM or container resized live, Hyper-V dynamic memory,
+    /// a WSL restart with another size), and rewrites the device's and every
+    /// live family's limits to match. Stale limits either throttle agents
+    /// with memory free, or sit above what exists, so the kernel's own OOM
+    /// killer acts before rein's limit can.
+    ///
+    /// `host` is an error when any figure behind it could not be read: a
+    /// guess must never shrink a workload's limits, so the budget stays.
+    ///
+    /// Callers hold `live`, so one rewrite runs at a time. Only a complete
+    /// rewrite is recorded; a failed one marks the limits stale, and the next
+    /// look rewrites them whatever size the machine is then.
+    fn follow(&self, live: &Live, host: io::Result<Limits>) {
+        let Ok(host) = host else { return };
+        let old = self.budget();
+        if !moved(old.host, host) && !self.stale.load(Ordering::Acquire) {
+            return;
+        }
+        let new = Budget::new(host);
+        let mut result = self.group.set_limits(new.device, new.host);
+        for family in live.families.values().filter_map(Weak::upgrade) {
+            if let Err(error) = family.group.set_limits(new.family, new.device) {
+                result = Err(error);
+            }
+        }
+        match result {
+            Ok(()) => {
+                *lock(&self.budget) = new;
+                self.stale.store(false, Ordering::Release);
+                tracing::info!(target: "rein_daemon::resources",
+                    old = ?old.host, new = ?host, "workload budgets follow a change in memory or CPUs");
+            }
+            Err(error) => {
+                self.stale.store(true, Ordering::Release);
+                tracing::warn!(target: "rein_daemon::resources",
+                    %error, "could not apply new workload budgets; retrying later");
+            }
+        }
+    }
 }
 
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -105,7 +170,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn device() -> io::Result<&'static Device> {
     DEVICE
         .get_or_init(|| {
-            let budget = Budget::new(platform::capacity()?);
+            let budget = Budget::new(platform::initial_capacity()?);
             let group = platform::Group::device(budget)?;
             tracing::info!(target: "rein_daemon::resources",
                 ?budget,
@@ -116,7 +181,8 @@ fn device() -> io::Result<&'static Device> {
                 .name("rein-resources".into())
                 .spawn(monitor)?;
             Ok(Device {
-                budget,
+                budget: Mutex::new(budget),
+                stale: std::sync::atomic::AtomicBool::new(false),
                 group,
                 live: Mutex::default(),
             })
@@ -169,10 +235,11 @@ pub fn session_pressure() -> Pressure {
     let Some(Ok(device)) = DEVICE.get() else {
         return Pressure::default();
     };
+    let budget = device.budget();
     Pressure {
         cpu_busy: BUSY.load(Ordering::Acquire),
-        low_memory: device.group.pressure(device.budget)
-            || platform::available().is_some_and(|available| available < device.budget.margin()),
+        low_memory: device.group.pressure(budget)
+            || platform::available().is_some_and(|available| available < budget.margin()),
     }
 }
 
@@ -219,22 +286,24 @@ impl Tree {
         }
         live.families.retain(|_, family| family.strong_count() > 0);
         live.trees.retain(|tree| tree.strong_count() > 0);
+        device.follow(&live, platform::capacity());
+        let budget = device.budget();
         // CPU pressure delays new sessions only. In particular, keep a
         // terminal available to investigate or cancel a busy command.
-        if device.group.pressure(device.budget) {
+        if device.group.pressure(budget) {
             return Err(io::Error::other(
                 "Rein is near its memory budget. Close other workloads and retry",
             ));
         }
         if let Some(available) = platform::available() {
-            device.budget.admit(available)?;
+            budget.admit(available)?;
         }
         let family = match live.families.get(id).and_then(Weak::upgrade) {
             Some(existing) => existing,
             None => {
                 let family = Arc::new(Family {
                     id: id.to_owned(),
-                    group: device.group.family(device.budget)?,
+                    group: device.group.family(budget)?,
                 });
                 live.families.insert(id.to_owned(), Arc::downgrade(&family));
                 family
@@ -260,7 +329,7 @@ impl Tree {
     /// Bound build/test pools as well as enforcing the OS budgets. These
     /// hints reduce contention and peak allocations inside a throttled tree.
     pub fn workers(&self) -> usize {
-        let budget = device().expect("a prepared tree has a device").budget;
+        let budget = device().expect("a prepared tree has a device").budget();
         (budget.family.cpu / 1000)
             .min(budget.family.bytes / (1024 * MIB))
             .max(1) as usize
@@ -360,10 +429,14 @@ fn monitor() {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let Ok(device) = device() else { return };
+        ticks += 1;
         let trees = {
             let mut live = lock(&device.live);
             if live.closed {
                 return;
+            }
+            if ticks % FOLLOW_TICKS == 0 {
+                device.follow(&live, platform::capacity());
             }
             live.trees.retain(|weak| weak.strong_count() > 0);
             live.families.retain(|_, weak| weak.strong_count() > 0);
@@ -375,14 +448,13 @@ fn monitor() {
                 })
                 .collect::<Vec<_>>()
         };
-        ticks += 1;
         let report = ticks % 30 == 0;
         if report {
             platform::diagnostics(trees.len());
         }
         #[cfg(unix)]
         if device.group.sampled() {
-            sampler.sample(&trees, device.budget, report);
+            sampler.sample(&trees, device.budget(), report);
         }
         for tree in trees {
             tree.group.check(&tree);
@@ -422,6 +494,35 @@ mod tests {
             admission(false, false, Duration::from_secs(1)),
             Admission::Start
         );
+    }
+
+    #[test]
+    fn a_resize_moves_the_budget_but_a_few_pages_do_not() {
+        let host = Limits {
+            cpu: 4000,
+            bytes: 8192 * MIB,
+        };
+        assert!(!moved(host, host));
+        assert!(!moved(
+            host,
+            Limits {
+                bytes: host.bytes - 64 * MIB,
+                ..host
+            }
+        ));
+        for changed in [
+            Limits {
+                bytes: 16384 * MIB,
+                ..host
+            },
+            Limits {
+                bytes: 4096 * MIB,
+                ..host
+            },
+            Limits { cpu: 2000, ..host },
+        ] {
+            assert!(moved(host, changed), "{changed:?}");
+        }
     }
 
     #[test]

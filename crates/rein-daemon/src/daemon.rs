@@ -2588,6 +2588,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     tracing::info!(addr = %bound.local_addr(), "reind ready");
     // A restart in place hands over only once this daemon serves (ADR-161).
     stops.serving();
+    // A unit written by an older release lacks OOMPolicy=continue, so one
+    // agent killed at its memory cap would stop reind with it.
+    tokio::task::spawn_blocking(|| match crate::service::heal_systemd_oom_policy() {
+        Ok(crate::service::OomPolicyHeal::Healed) => {
+            tracing::info!("the reind unit now outlives an agent killed at its memory cap");
+        }
+        Ok(outcome) => tracing::debug!(?outcome, "reind unit OOM policy"),
+        Err(error) => tracing::warn!(%error, "could not set the reind unit's OOM policy"),
+    });
     let stop = Arc::clone(&restart);
     // A stop signal, even one that arrives while an update's restart is
     // already shutting the daemon down, means stop: never start the new
