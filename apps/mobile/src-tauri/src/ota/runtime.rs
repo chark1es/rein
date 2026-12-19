@@ -216,6 +216,9 @@ pub struct Ota {
     checking: AtomicBool,
     /// Set by `launch` when it rolled a bundle back.
     rolled_back: OnceLock<String>,
+    /// Whether the served bundle's page was already looked at by
+    /// [`Ota::note_page_served`], so every later page load skips the lock.
+    page_noted: AtomicBool,
 }
 
 impl Ota {
@@ -229,6 +232,7 @@ impl Ota {
             check_lock: Mutex::new(()),
             checking: AtomicBool::new(false),
             rolled_back: OnceLock::new(),
+            page_noted: AtomicBool::new(false),
         }
     }
 
@@ -272,9 +276,13 @@ impl Ota {
         let stored = fs::read(dirs.state_file())
             .ok()
             .map(|bytes| OtaState::from_json(&bytes, &fingerprint));
-        let launch = state::plan_launch(stored, &fingerprint, &self.config.embedded, &|id| {
-            dirs.has_bundle(id)
-        });
+        let launch = state::plan_launch(
+            stored,
+            &fingerprint,
+            &self.config.embedded,
+            &|id| dirs.has_bundle(id),
+            now_ms(),
+        );
         if let Some(id) = launch.rolled_back {
             let _ = self.rolled_back.set(id);
         }
@@ -339,14 +347,43 @@ impl Ota {
         }
     }
 
+    /// The page (`index.html`) of the served bundle was handed to the
+    /// WebView. For a bundle on probation that is the evidence a start that
+    /// never confirms was the bundle's doing (see `state::plan_launch`).
+    pub fn note_page_served(&self) {
+        if self.page_noted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let serving = self
+            .serving
+            .read()
+            .map_or(Source::Embedded, |serving| serving.0.clone());
+        if state.note_served(&serving)
+            && let Err(error) = persist(dirs, &state)
+        {
+            state.last_error = Some(error);
+        }
+    }
+
     /// Promotes the staged bundle now. The caller reloads the page; until it
     /// does, the running page may ask for a chunk the new bundle lacks.
-    pub fn apply_now(&self) -> Result<(), String> {
+    ///
+    /// An `automatic` apply (the interface's own, at a safe return to the
+    /// app) leaves a bundle with a strike staged until its cooldown is over;
+    /// the person tapping Restart tries it at once.
+    pub fn apply_now(&self, automatic: bool) -> Result<(), String> {
         let dirs = self
             .dirs
             .get()
             .ok_or_else(|| "interface updates are off in this build".to_string())?;
         let mut state = self.lock_state();
+        if automatic && state.retry_waits(now_ms()) {
+            return Err("the interface update will be tried again later".into());
+        }
         let embedded = self.config.embedded.clone();
         if !state.promote_pending(&embedded, &|id| dirs.has_bundle(id)) {
             persist(dirs, &state)?;
@@ -354,6 +391,8 @@ impl Ota {
         }
         let source = state.active.clone().map_or(Source::Embedded, Source::Ota);
         self.set_serving(dirs, source);
+        // The reload that follows serves the new bundle's page.
+        self.page_noted.store(false, Ordering::SeqCst);
         persist(dirs, &state)
     }
 
@@ -670,7 +709,16 @@ mod tests {
             fourth.status().active_id.as_deref(),
             Some("1900000000-cccccccccccc")
         );
-        // ... the app dies before drawing; the next start rolls back.
+        // ... the app is ended before its page is served: no strike.
+        let unserved = restart(&dir);
+        assert_eq!(
+            unserved.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        assert_eq!(unserved.status().rolled_back, None);
+        // ... its page is served and the app dies before drawing; the next
+        // start rolls back, but only for now.
+        unserved.note_page_served();
         let fifth = restart(&dir);
         assert_eq!(
             fifth.status().active_id.as_deref(),
@@ -681,8 +729,28 @@ mod tests {
             fifth.status().rolled_back.as_deref(),
             Some("1900000000-cccccccccccc")
         );
+        assert_eq!(
+            fifth.status().pending.map(|bundle| bundle.id),
+            Some("1900000000-cccccccccccc".to_string()),
+            "staged again for one more try"
+        );
+        // An automatic apply waits out the cooldown; Restart tries it now.
+        assert!(fifth.apply_now(true).is_err());
+        fifth.apply_now(false).expect("Restart applies");
+        assert_eq!(
+            fifth.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        // ... and it fails again after serving its page: blocked for good.
+        fifth.note_page_served();
+        let sixth = restart(&dir);
+        assert_eq!(
+            sixth.status().active_id.as_deref(),
+            Some("1800000000-bbbbbbbbbbbb")
+        );
+        assert_eq!(sixth.status().pending, None);
         // The blocked bundle is never downloaded again.
-        assert_eq!(fifth.check(&newer, false), Outcome::UpToDate);
+        assert_eq!(sixth.check(&newer, false), Outcome::UpToDate);
         assert!(
             !dir.join("ota/bundles/1900000000-cccccccccccc").exists(),
             "collected"
@@ -694,10 +762,10 @@ mod tests {
     fn apply_now_switches_the_served_folder() {
         let key = TestKey::generate();
         let (ota, dir) = ota_for(&key);
-        assert!(ota.apply_now().is_err(), "nothing staged");
+        assert!(ota.apply_now(false).is_err(), "nothing staged");
         let files = published(&key, "1800000000-bbbbbbbbbbbb", PAGE);
         assert_eq!(ota.check(&files, false), Outcome::Staged);
-        ota.apply_now().expect("applies");
+        ota.apply_now(true).expect("applies");
         assert!(ota.serving_dir().is_some());
         assert_eq!(ota.status().pending, None);
         fs::remove_dir_all(dir).ok();

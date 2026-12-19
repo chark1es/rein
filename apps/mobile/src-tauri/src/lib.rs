@@ -679,13 +679,18 @@ async fn ota_check(ota: tauri::State<'_, Arc<ota::Ota>>) -> Result<OtaCheckResul
 }
 
 /// "Restart to update": serves the staged interface now and reloads the page.
+///
+/// `automatic` is the interface applying an update on its own at a safe
+/// return to the app; it leaves an update that once failed to start staged
+/// until its cooldown is over. An interface without the argument is a tap.
 #[tauri::command]
 fn ota_apply_now(
     app: tauri::AppHandle,
     ota: tauri::State<'_, Arc<ota::Ota>>,
+    automatic: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Manager as _;
-    ota.apply_now()?;
+    ota.apply_now(automatic.unwrap_or(false))?;
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "the main window is gone".to_string())?;
