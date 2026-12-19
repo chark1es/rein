@@ -4641,6 +4641,19 @@ impl ThreadRecord {
         self.linked_worktree && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Retires a new thread whose first write failed or whose import lost
+    /// its claim, while its record is still held (ADR-204 §2). Its handle was
+    /// reachable before that write, so a tick or another reader may have
+    /// cloned it and be waiting on the record. Marked closed, with its
+    /// current summary taken as already published, such a reader publishes
+    /// nothing for a thread that never exists.
+    fn abandon_unwritten(&mut self, settings: &LifecycleSettings, now: DateTime<Utc>) {
+        let summary = self.summary(settings, now);
+        self.last_signature = Some(SummarySignature::of(&summary));
+        self.last_published = summary_print(&summary);
+        self.closed = true;
+    }
+
     /// The part of the summary the tick compares, worked out directly
     /// (ADR-124): the tick runs four times a second for every thread, and
     /// building the whole summary (titles, model lists, usage) only to
@@ -9279,6 +9292,7 @@ impl ThreadManager {
             {
                 Ok(sent) => sent,
                 Err(error) => {
+                    record.abandon_unwritten(&self.inner.options.settings, self.now());
                     self.inner.remove_handle(&thread_id, &handle).await;
                     return Err(error);
                 }
@@ -9594,7 +9608,7 @@ impl ThreadManager {
         // before the commit, so a list that read the head after the commit
         // waits for it and names the thread (ADR-204 §2). The record is taken
         // before the append lock, the order every other append uses.
-        let held = handle.lock().await;
+        let mut held = handle.lock().await;
         self.inner
             .threads
             .lock()
@@ -9636,10 +9650,12 @@ impl ThreadManager {
             Ok(Some(seqs)) => seqs,
             // Another run claimed this source: no thread was written.
             Ok(None) => {
+                held.abandon_unwritten(&self.inner.options.settings, self.now());
                 self.inner.remove_handle(&thread_id, &handle).await;
                 return Ok(false);
             }
             Err(error) => {
+                held.abandon_unwritten(&self.inner.options.settings, self.now());
                 self.inner.remove_handle(&thread_id, &handle).await;
                 return Err(ManagerError::Internal(error.to_string()));
             }
@@ -27281,6 +27297,11 @@ impl Inner {
                 return;
             }
             let mut record = handle.lock().await;
+            // A new thread whose first write failed (ADR-204 §2): the handle
+            // was cloned before it left the map, and there is nothing to show.
+            if record.closed {
+                continue;
+            }
             let now = self.now();
             // A summary-only tick cannot carry approval resolutions.
             self.flush_dropped_approvals(&mut record).await;
@@ -33895,6 +33916,119 @@ mod tests {
 
         assert!(!importing.await.expect("join").expect("second import"));
         assert_eq!(listed.len(), 1, "only the first import: {listed:?}");
+        assert_eq!(manager.inner.threads.lock().await.len(), 1);
+        manager.shutdown().await;
+    }
+
+    /// The one handle in the map not in `known`, and a tick that has cloned
+    /// it too (ADR-204 §2 tests): the map, the writer and this test hold the
+    /// other references.
+    async fn tick_holding_the_new_handle(
+        manager: &ThreadManager,
+        known: &[String],
+    ) -> (ThreadId, tokio::task::JoinHandle<()>) {
+        let (thread_id, handle) = {
+            let threads = manager.inner.threads.lock().await;
+            let mut new = threads.iter().filter(|(id, _)| !known.contains(id));
+            let (id, handle) = new.next().expect("the new thread");
+            assert!(new.next().is_none(), "one new thread in the map");
+            (ThreadId::new(id.clone()), Arc::clone(handle))
+        };
+        let held = Arc::strong_count(&handle);
+        let ticking = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.tick_now().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(&handle) <= held {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tick clones the handle");
+        (thread_id, ticking)
+    }
+
+    fn upserts_for(
+        events: &mut broadcast::Receiver<WireEvent>,
+        thread_id: &ThreadId,
+    ) -> Vec<WireEvent> {
+        let mut found = Vec::new();
+        while let Ok(wire) = events.try_recv() {
+            if &wire.thread_id == thread_id && matches!(wire.event, Event::ThreadUpserted(_)) {
+                found.push(wire);
+            }
+        }
+        found
+    }
+
+    /// ADR-204 §2: a tick that cloned a new thread's handle while its first
+    /// append was failing publishes nothing for that thread once it gets the
+    /// record. It used to see no published signature and journal a summary
+    /// of a thread that never exists.
+    #[tokio::test]
+    async fn a_tick_waiting_on_a_failed_create_publishes_nothing() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let pause = manager.pause_next_append();
+        manager.fail_next_append("disk full");
+        let creating = tokio::spawn({
+            let manager = manager.clone();
+            let request = new_thread(host.clone(), workspace.path(), "first");
+            async move { manager.create_thread(request).await }
+        });
+        pause.arrived().await;
+
+        let (thread_id, ticking) = tick_holding_the_new_handle(&manager, &[]).await;
+        pause.release();
+        assert!(creating.await.expect("join").is_err(), "the create fails");
+        ticking.await.expect("tick");
+
+        let upserts = upserts_for(&mut events, &thread_id);
+        assert!(
+            upserts.is_empty(),
+            "no summary of a failed create: {upserts:?}"
+        );
+        assert!(manager.inner.threads.lock().await.is_empty());
+        manager.shutdown().await;
+    }
+
+    /// The same for an import that lost its claim to an earlier run.
+    #[tokio::test]
+    async fn a_tick_waiting_on_a_lost_import_claim_publishes_nothing() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        assert!(
+            manager
+                .import_thread(list_test_import(&host, workspace.path(), "claimed"))
+                .await
+                .expect("first import")
+        );
+        let known: Vec<String> = manager.inner.threads.lock().await.keys().cloned().collect();
+        // Every summary the tick owes is published before the second import.
+        manager.tick_now().await;
+        let mut events = manager.subscribe();
+        let pause = manager.pause_next_import_commit();
+        let importing = tokio::spawn({
+            let manager = manager.clone();
+            let request = list_test_import(&host, workspace.path(), "claimed");
+            async move { manager.import_thread(request).await }
+        });
+        pause.arrived().await;
+
+        let (thread_id, ticking) = tick_holding_the_new_handle(&manager, &known).await;
+        pause.release();
+        assert!(!importing.await.expect("join").expect("second import"));
+        ticking.await.expect("tick");
+
+        let upserts = upserts_for(&mut events, &thread_id);
+        assert!(
+            upserts.is_empty(),
+            "no summary of a lost claim: {upserts:?}"
+        );
         assert_eq!(manager.inner.threads.lock().await.len(), 1);
         manager.shutdown().await;
     }

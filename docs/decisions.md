@@ -15272,10 +15272,12 @@ ADR-114 (ordering on one connection) and ADR-090/127 (relay connector). Ports t3
    is not done here: replies could then overtake a write that changed what they read.
 2. **`Threads { threads, head_seq }`.** The daemon reads the journal head, then the summaries.
    Each summary is read under its record's lock, which every append holds from the change to the
-   write, so every event at or below the head is in the list. A new thread (created, imported or
-   forked) is in the thread map, its record held, before its first append, so a list that read a
-   head past that append waits for the record and names the thread; one whose first append fails
-   is taken out again, and a list that already took its handle leaves it out. The client first folds events
+   write, so every event at or below the head is in the list. A created or imported thread is in
+   the thread map, its record held, before its first append (a fork holds the append lane
+   instead), so a list that read a head past that append waits for the record and names the
+   thread. One whose first append fails, or whose import lost its claim, is marked closed and
+   taken out again before its record is released: a list that already took its handle leaves it
+   out, and a tick that took it publishes nothing for it. The client first folds events
    already queued (one at or below the head folded later would put an older row back), then
    keeps the row it holds for any thread whose `threadSeqs` entry is above the head, keeps rows
    the list leaves out when they are that new, and drops the rest. A listed row equal by value
