@@ -17,12 +17,19 @@
 //! the answer that names its stream. A client that breaks the protocol (sends
 //! past its window, queues too many frames, sends after its EOF, or
 //! acknowledges bytes it was never sent) loses its tunnel.
+//!
+//! Server bytes, and the close that follows them, go to the connection's
+//! tunnel lane, a queue of their own the writer drains after the main one
+//! (ADR-205): a page load never sits in front of a thread's events, and it
+//! cannot fill the main queue, whose overflow drops the connection. Acks and
+//! the closes the daemon decides on its own stay on the main queue; each
+//! tunnel has at most one ack waiting there.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rein_protocol::{
     BinaryFrame, BinaryKind, ProtoError, ProtoErrorCode, ServerFrame, TUNNEL_CHUNK, TUNNEL_WINDOW,
@@ -47,6 +54,13 @@ pub(crate) const MAX_TUNNELS: usize = 64;
 /// bounds their bytes; this bounds their count, so empty or one-byte frames
 /// cannot pile up while the server does not read.
 pub(crate) const MAX_QUEUED_FRAMES: usize = 1024;
+
+/// How long a tunnel may carry no byte before a new tunnel may take its place
+/// when the connection is at [`MAX_TUNNELS`] (ADR-205). Browsers keep idle
+/// sockets open, and they would otherwise hold places for good. An idle tunnel
+/// is never closed while there is room: a dev server's quiet HMR socket ends
+/// in a page reload when it closes.
+pub(crate) const IDLE_RECLAIM: Duration = Duration::from_secs(5 * 60);
 
 /// The error a request gets while the setting is off.
 pub(crate) fn tunnel_off() -> ProtoError {
@@ -133,15 +147,62 @@ struct TunnelEntry {
     sent: Arc<AtomicU64>,
     /// The client's running total of server bytes it consumed.
     client_acked: watch::Sender<Option<u64>>,
+    /// When a byte last crossed, in milliseconds since [`Inner::epoch`].
+    active: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
-#[derive(Default)]
 struct Inner {
     next: u32,
     open: HashMap<u32, TunnelEntry>,
     /// Opens still checking or dialling; they count toward [`MAX_TUNNELS`].
     pending: usize,
+    /// What [`TunnelEntry::active`] counts from.
+    epoch: Instant,
+    /// [`IDLE_RECLAIM`], shorter in tests.
+    idle_reclaim: Duration,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            open: HashMap::new(),
+            pending: 0,
+            epoch: Instant::now(),
+            idle_reclaim: IDLE_RECLAIM,
+        }
+    }
+}
+
+impl Inner {
+    fn now(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The open tunnel idle the longest, if it has been idle long enough to
+    /// give its place to a new one.
+    fn reclaimable(&self) -> Option<u32> {
+        let now = self.now();
+        let limit = u64::try_from(self.idle_reclaim.as_millis()).unwrap_or(u64::MAX);
+        self.open
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    *id,
+                    now.saturating_sub(entry.active.load(Ordering::Relaxed)),
+                )
+            })
+            .filter(|(_, idle)| *idle >= limit)
+            .max_by_key(|(_, idle)| *idle)
+            .map(|(id, _)| id)
+    }
+}
+
+/// Marks a tunnel active now.
+fn touch(active: &AtomicU64, epoch: Instant) {
+    let now = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+    active.store(now, Ordering::Relaxed);
 }
 
 /// A place among a connection's tunnels, held while one opens.
@@ -159,7 +220,10 @@ impl Drop for Reservation {
 /// The tunnels one connection opened. Dropping it ends them all.
 pub(crate) struct ConnectionTunnels {
     inner: Arc<Mutex<Inner>>,
+    /// The connection's main queue: acks and the daemon's own closes.
     tx: mpsc::Sender<Outbound>,
+    /// The connection's tunnel lane: server bytes and the close after them.
+    lane: mpsc::Sender<Outbound>,
     /// Set once the connection's socket stops reading. The connection's
     /// writer may still be draining (and a pending open holds a sender of its
     /// queue), so a closed queue cannot be what tells an open to give up.
@@ -167,10 +231,17 @@ pub(crate) struct ConnectionTunnels {
 }
 
 impl ConnectionTunnels {
+    /// Tunnels whose bytes share the main queue, as before ADR-205.
+    #[cfg(test)]
     pub(crate) fn new(tx: mpsc::Sender<Outbound>) -> Self {
+        Self::with_lane(tx.clone(), tx)
+    }
+
+    pub(crate) fn with_lane(tx: mpsc::Sender<Outbound>, lane: mpsc::Sender<Outbound>) -> Self {
         Self {
             inner: Arc::default(),
             tx,
+            lane,
             gone: watch::channel(false).0,
         }
     }
@@ -193,6 +264,15 @@ impl ConnectionTunnels {
 
     fn reserve(&self) -> Result<Reservation, ProtoError> {
         let mut inner = self.lock();
+        if inner.open.len() + inner.pending >= MAX_TUNNELS {
+            // A tunnel idle for long gives its place up (ADR-205).
+            if let Some(idle) = inner.reclaimable() {
+                if let Some(entry) = inner.open.remove(&idle) {
+                    entry.task.abort();
+                    self.tell_closed(idle, TunnelCloseReason::Closed);
+                }
+            }
+        }
         if inner.open.len() + inner.pending >= MAX_TUNNELS {
             return Err(ProtoError::new(
                 ProtoErrorCode::RateLimited,
@@ -263,6 +343,7 @@ impl ConnectionTunnels {
         let mut inner = self.lock();
         inner.next = inner.next.wrapping_add(1).max(1);
         let stream_id = inner.next;
+        let active = Arc::new(AtomicU64::new(inner.now()));
         let task = tokio::spawn(run(
             stream_id,
             stream,
@@ -272,8 +353,13 @@ impl ConnectionTunnels {
                 sent: Arc::clone(&sent),
                 acks,
                 enabled,
+                active: Arc::clone(&active),
+                epoch: inner.epoch,
             },
-            self.tx.clone(),
+            Queues {
+                main: self.tx.clone(),
+                lane: self.lane.clone(),
+            },
             Arc::downgrade(&self.inner),
         ));
         inner.open.insert(
@@ -285,6 +371,7 @@ impl ConnectionTunnels {
                 written,
                 sent,
                 client_acked,
+                active,
                 task,
             },
         );
@@ -325,6 +412,7 @@ impl ConnectionTunnels {
     /// Client bytes for a tunnel's server; an empty payload is its EOF.
     pub(crate) fn data(&self, stream_id: u32, payload: Vec<u8>) -> Result<(), ProtoError> {
         let mut inner = self.lock();
+        let epoch = inner.epoch;
         let Some(entry) = inner.open.get_mut(&stream_id) else {
             return Err(ProtoError::new(
                 ProtoErrorCode::NotFound,
@@ -332,6 +420,7 @@ impl ConnectionTunnels {
                 "Open the preview again",
             ));
         };
+        touch(&entry.active, epoch);
         // Nothing may follow the client's EOF, not even a second one.
         let mut broken = entry.eof;
         entry.eof |= payload.is_empty();
@@ -374,6 +463,11 @@ impl ConnectionTunnels {
     }
 
     #[cfg(test)]
+    fn set_idle_reclaim(&self, after: Duration) {
+        self.lock().idle_reclaim = after;
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_count(&self) -> usize {
         self.lock().open.len()
     }
@@ -403,6 +497,14 @@ struct Pumps {
     sent: Arc<AtomicU64>,
     acks: watch::Receiver<Option<u64>>,
     enabled: watch::Receiver<bool>,
+    active: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+/// Where a tunnel's frames go (see the module docs).
+struct Queues {
+    main: mpsc::Sender<Outbound>,
+    lane: mpsc::Sender<Outbound>,
 }
 
 /// Why one direction stopped early.
@@ -416,7 +518,7 @@ async fn run(
     stream_id: u32,
     stream: TcpStream,
     pumps: Pumps,
-    tx: mpsc::Sender<Outbound>,
+    queues: Queues,
     tunnels: Weak<Mutex<Inner>>,
 ) {
     let Pumps {
@@ -425,11 +527,15 @@ async fn run(
         sent: sent_total,
         mut acks,
         mut enabled,
+        active,
+        epoch,
     } = pumps;
+    let Queues { main, lane } = queues;
     let (mut read, mut write) = stream.into_split();
 
     let to_client = {
-        let tx = tx.clone();
+        let lane = lane.clone();
+        let active = Arc::clone(&active);
         async move {
             // Nothing goes out before the client's first ack: it proves the
             // client has the stream id.
@@ -459,7 +565,8 @@ async fn run(
                 frame.payload = buffer[..read_bytes].to_vec();
                 // Counted before it goes, so an ack for it is never early.
                 sent_total.store(sent + read_bytes as u64, Ordering::SeqCst);
-                if tx.send(Outbound::Binary(frame.encode())).await.is_err() {
+                touch(&active, epoch);
+                if lane.send(Outbound::Binary(frame.encode())).await.is_err() {
                     return Err(Stop::ClientGone);
                 }
                 if read_bytes == 0 {
@@ -473,27 +580,44 @@ async fn run(
     };
 
     let to_server = {
-        let tx = tx.clone();
+        let main = main.clone();
         async move {
             let mut total: u64 = 0;
-            while let Some(chunk) = from_client.recv().await {
-                if chunk.is_empty() {
+            let mut acked: u64 = 0;
+            while let Some(mut chunk) = from_client.recv().await {
+                // Every chunk already waiting is written before one ack
+                // covers them all, so a burst costs the main queue one frame.
+                loop {
+                    if chunk.is_empty() {
+                        if total > acked {
+                            let frame = BinaryFrame::new(BinaryKind::TunnelAck, stream_id, total);
+                            if main.send(Outbound::Binary(frame.encode())).await.is_err() {
+                                return Err(Stop::ClientGone);
+                            }
+                        }
+                        write
+                            .shutdown()
+                            .await
+                            .map_err(|error| Stop::Failed(error.to_string()))?;
+                        return Ok(());
+                    }
                     write
-                        .shutdown()
+                        .write_all(&chunk)
                         .await
                         .map_err(|error| Stop::Failed(error.to_string()))?;
-                    return Ok(());
+                    total += chunk.len() as u64;
+                    written.store(total, Ordering::SeqCst);
+                    touch(&active, epoch);
+                    match from_client.try_recv() {
+                        Ok(next) => chunk = next,
+                        Err(_) => break,
+                    }
                 }
-                write
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|error| Stop::Failed(error.to_string()))?;
-                total += chunk.len() as u64;
-                written.store(total, Ordering::SeqCst);
                 let frame = BinaryFrame::new(BinaryKind::TunnelAck, stream_id, total);
-                if tx.send(Outbound::Binary(frame.encode())).await.is_err() {
+                if main.send(Outbound::Binary(frame.encode())).await.is_err() {
                     return Err(Stop::ClientGone);
                 }
+                acked = total;
             }
             // The entry was removed: the tunnel is closing.
             Ok(())
@@ -516,7 +640,9 @@ async fn run(
             .remove(&stream_id);
     }
     if let Some(reason) = reason {
-        let _ = tx
+        // On the lane, behind the server's last bytes, so the client never
+        // hears of the close before it has everything.
+        let _ = lane
             .send(Outbound::Text(closed_frame(stream_id, reason)))
             .await;
     }
@@ -1103,6 +1229,142 @@ mod tests {
             TunnelCloseReason::ProtocolError
         );
         assert_eq!(tunnels.open_count(), 0);
+        service.stop();
+    }
+
+    /// A server that writes `bytes` to each connection, then holds it.
+    async fn talker(bytes: usize) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.write_all(&vec![3u8; bytes]).await;
+                    let _ = socket.shutdown().await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn server_bytes_and_their_close_take_the_lane_and_acks_the_main_queue() {
+        let (port, server) = echo_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(port), vec![agent_root("t1")]);
+        service.start();
+        let (tx, mut main) = mpsc::channel(64);
+        let (lane_tx, mut lane) = mpsc::channel(64);
+        let tunnels = ConnectionTunnels::with_lane(tx, lane_tx);
+        let id = tunnels
+            .open(&service, &ThreadId::new("t1"), port)
+            .await
+            .unwrap();
+        tunnels.data(id, b"ping".to_vec()).unwrap();
+        tunnels.data(id, Vec::new()).unwrap();
+        let ack = binary(next_frame(&mut main).await);
+        assert_eq!((ack.kind, ack.seq), (BinaryKind::TunnelAck, 4));
+        server.await.unwrap();
+        tunnels.ack(id, 0);
+        let mut body = Vec::new();
+        loop {
+            let frame = binary(next_frame(&mut lane).await);
+            assert_eq!(frame.kind, BinaryKind::TunnelData);
+            if frame.payload.is_empty() {
+                break;
+            }
+            body.extend_from_slice(&frame.payload);
+        }
+        assert_eq!(body, b"echo:ping");
+        // The close follows the last bytes on the same queue.
+        assert_eq!(
+            closed(next_frame(&mut lane).await),
+            TunnelCloseReason::Closed
+        );
+        assert!(main.try_recv().is_err(), "nothing else on the main queue");
+        service.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_bytes_never_fill_the_main_queue() {
+        // Twenty tunnels each with a megabyte to send, and a writer that has
+        // stopped draining: before ADR-205 their frames filled the queue the
+        // journal forwarder overflows on.
+        let port = talker(1024 * 1024).await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(port), vec![agent_root("t1")]);
+        service.start();
+        let (tx, main) = mpsc::channel(crate::server::OUTBOUND_CAPACITY);
+        let (lane_tx, mut lane) = mpsc::channel(crate::server::TUNNEL_LANE_CAPACITY);
+        let tunnels = ConnectionTunnels::with_lane(tx.clone(), lane_tx);
+        for _ in 0..20 {
+            let id = tunnels
+                .open(&service, &ThreadId::new("t1"), port)
+                .await
+                .unwrap();
+            tunnels.ack(id, 0);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while lane.capacity() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the lane never filled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(main.len(), 0, "page bytes waited on the main queue");
+        // A thread event still finds room.
+        assert!(tx.try_send(Outbound::Text("event".into())).is_ok());
+        // And the lane still moves once the writer drains it.
+        assert!(matches!(lane.recv().await, Some(Outbound::Binary(_))));
+        service.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_idle_tunnel_gives_its_place_to_a_new_one_only_at_the_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accepted = holding_listener(listener).await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(port), vec![agent_root("t1")]);
+        service.start();
+        let (tx, mut main) = mpsc::channel(4096);
+        let tunnels = ConnectionTunnels::new(tx);
+        let t1 = ThreadId::new("t1");
+        let mut first = None;
+        for _ in 0..MAX_TUNNELS {
+            let id = tunnels.open(&service, &t1, port).await.unwrap();
+            first.get_or_insert(id);
+        }
+        // None is idle long enough: the cap holds.
+        let error = tunnels.open(&service, &t1, port).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::RateLimited);
+        assert_eq!(tunnels.open_count(), MAX_TUNNELS);
+        // Every tunnel is idle past the limit; the one idle longest goes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let busy = first.unwrap();
+        tunnels.data(busy, b"x".to_vec()).unwrap();
+        tunnels.set_idle_reclaim(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tunnels.data(busy, b"y".to_vec()).unwrap();
+        let id = tunnels.open(&service, &t1, port).await.unwrap();
+        assert_eq!(tunnels.open_count(), MAX_TUNNELS);
+        let reclaimed = loop {
+            match next_frame(&mut main).await {
+                Outbound::Text(text) => match serde_json::from_str(&text).unwrap() {
+                    ServerFrame::TunnelClosed { stream_id, reason } => {
+                        assert_eq!(reason, TunnelCloseReason::Closed);
+                        break stream_id;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                },
+                Outbound::Binary(_) => continue,
+            }
+        };
+        assert_ne!(reclaimed, busy, "a tunnel in use keeps its place");
+        assert_ne!(reclaimed, id);
         service.stop();
     }
 }
