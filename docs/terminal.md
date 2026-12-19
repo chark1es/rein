@@ -53,5 +53,5 @@ cursor position) is answered by the daemon, the way xterm.js would answer it. On
 attached, that device answers.
 
 On macOS and Linux the daemon watches the shell itself, so `exit` is reported within about half a
-second even when a background job you started is still running; the job is ended with the
-terminal. Quitting rein closes every terminal at the same time.
+second even when a background job you started is still running; that job is then ended, as when
+you close the terminal. Quitting rein closes every terminal at the same time.

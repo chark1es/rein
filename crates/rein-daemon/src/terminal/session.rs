@@ -1103,6 +1103,10 @@ impl Session {
     /// terminal's workload, which ends the jobs it left, as closing the
     /// terminal does. Whichever of this thread and the reader gets there
     /// first publishes; the other finds the exit already published.
+    ///
+    /// On Linux the kernel also hangs up the terminal when the shell, its
+    /// session leader, exits, which usually ends the reader too; this does
+    /// not depend on that.
     #[cfg(unix)]
     fn start_exit_watcher(self: &Arc<Self>) {
         if self.shell_pid.is_none() {
@@ -1111,9 +1115,13 @@ impl Session {
         let session = Arc::clone(self);
         let name = format!("rein-pty-exit-{}", session.stream_id);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
-            session.wait_for_shell_without_reaping();
-            session.drain_after_exit(Instant::now());
-            session.finish();
+            // A failed wait publishes nothing: `finish` would then reap a
+            // shell that may still run, under the reap lock a close needs.
+            // The reader's end of file still publishes the exit.
+            if session.wait_for_shell_without_reaping() {
+                session.drain_after_exit(Instant::now());
+                session.finish();
+            }
         });
         if let Err(error) = spawned {
             tracing::warn!(terminal_id = %self.id, %error, "could not watch the shell's exit");
@@ -1239,22 +1247,27 @@ impl Session {
     fn await_shell_exit_without_reaping(&self) {
         #[cfg(test)]
         self.awaiting_shell_exit.store(true, Ordering::SeqCst);
-        self.wait_for_shell_without_reaping();
+        let _ = self.wait_for_shell_without_reaping();
         #[cfg(test)]
         self.awaiting_shell_exit.store(false, Ordering::SeqCst);
     }
 
     /// The wait of [`Session::await_shell_exit_without_reaping`], which the
     /// exit watcher shares.
+    ///
+    /// Returns whether the shell is known to have exited: `waitid` reported
+    /// it, or another path already reaped or published it. `false` means the
+    /// wait failed (no pid, or an error such as `ECHILD`), and the shell may
+    /// still run.
     #[cfg(unix)]
-    fn wait_for_shell_without_reaping(&self) {
+    fn wait_for_shell_without_reaping(&self) -> bool {
         let Some(pid) = self
             .shell_pid
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
         else {
             // A spawned Unix child always reports its pid; only test doubles
             // and the no-pid fallback reach the reap without this wait.
-            return;
+            return false;
         };
         // A close that already reaped and published the shell freed its pid;
         // waiting on that pid could block on an unrelated child that reused
@@ -1262,10 +1275,10 @@ impl Session {
         {
             let _reap = lock(&self.reap);
             if lock(&self.reaped_status).is_some() {
-                return;
+                return true;
             }
             if lock(&self.exit).is_some() {
-                return;
+                return true;
             }
         }
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1279,12 +1292,12 @@ impl Session {
                 )
             };
             if result == 0 {
-                break;
+                return true;
             }
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            return false;
         }
     }
 
