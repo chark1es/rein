@@ -385,6 +385,8 @@ impl Ota {
     /// The app left the foreground. While a served start is unconfirmed, its
     /// time in front is added up and saved, so a later end in the background
     /// counts as a strike only after a real look (`state::plan_launch`).
+    // Called from the phone shell's window events, which only exist on Android and iOS.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub fn note_suspended(&self) {
         let Some(dirs) = self.dirs.get() else {
             return;
@@ -402,6 +404,8 @@ impl Ota {
     }
 
     /// The app came back to the foreground.
+    // Called from the phone shell's window events, which only exist on Android and iOS.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub fn note_resumed(&self) {
         let Some(dirs) = self.dirs.get() else {
             return;
