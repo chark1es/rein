@@ -2159,6 +2159,19 @@ unsafe fn take_env_secret(name: &str) -> Option<String> {
     value
 }
 
+/// The captured pairing secret as the variable a restarted `reind` reads.
+///
+/// An in-place restart after a remote update (ADR-161) starts the new binary,
+/// or the watcher that starts it, with this process's environment, from which
+/// the secret is gone. The restart passes it to that `reind` alone, so an
+/// operator's secret survives an update as it survives nothing else.
+pub(crate) fn pairing_psk_for_restart() -> Option<(&'static str, String)> {
+    CAPTURED_PAIRING_PSK
+        .get()?
+        .as_ref()
+        .map(|value| (PAIRING_PSK_ENV, value.to_string()))
+}
+
 /// The operator's pairing secret: the one captured at startup, or (for an
 /// embedder or test that never captured it) the environment's.
 fn pairing_psk_from_env() -> Option<String> {

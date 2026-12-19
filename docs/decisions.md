@@ -15152,5 +15152,8 @@ secret or a command could reach something the person never chose.
 - **`REIN_PAIRING_PSK` leaves the environment at startup.** `main` calls `capture_pairing_psk`
   before the runtime starts any thread: the secret (and the 1.x `H4RN_PAIRING_PSK`, which legacy
   promotion leaves set) is read once, kept in memory (zeroized on drop) for `secure_from_env`, and
-  removed, so no agent, terminal or dev server inherits it. An embedder that never calls it keeps
-  reading the variable as before. The terminal blocklist (WP17) stays as a second layer.
+  removed, so no agent, terminal or dev server inherits it. An in-place restart after a remote
+  update (ADR-161) hands it back to the restarted `reind` (and its watcher) alone, as it already
+  does the Windows launcher variable, so an operator's secret survives an update. An embedder that
+  never calls it keeps reading the variable as before. The terminal blocklist (WP17) stays as a
+  second layer.
