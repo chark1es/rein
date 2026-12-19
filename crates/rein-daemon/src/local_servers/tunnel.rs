@@ -19,11 +19,12 @@
 //! acknowledges bytes it was never sent) loses its tunnel.
 //!
 //! Server bytes, and the close that follows them, go to the connection's
-//! tunnel lane, a queue of their own the writer drains after the main one
+//! tunnel queue, a queue of their own the writer drains after the main one
 //! (ADR-205): a page load never sits in front of a thread's events, and it
 //! cannot fill the main queue, whose overflow drops the connection. Acks and
-//! the closes the daemon decides on its own stay on the main queue; each
-//! tunnel has at most one ack waiting there.
+//! the closes the daemon decides on its own stay on the main queue. Acks
+//! coalesce: the writer reads a tunnel's latest total when it builds the frame
+//! ([`TunnelAck`]), so each tunnel has at most one ack waiting there.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -41,7 +42,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::LocalServerService;
-use crate::server::Outbound;
+use crate::server::{Outbound, TunnelAck};
 
 /// How long a dial may take before the port counts as dead.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -222,8 +223,8 @@ pub(crate) struct ConnectionTunnels {
     inner: Arc<Mutex<Inner>>,
     /// The connection's main queue: acks and the daemon's own closes.
     tx: mpsc::Sender<Outbound>,
-    /// The connection's tunnel lane: server bytes and the close after them.
-    lane: mpsc::Sender<Outbound>,
+    /// The connection's tunnel queue: server bytes and the close after them.
+    tunnel: mpsc::Sender<Outbound>,
     /// Set once the connection's socket stops reading. The connection's
     /// writer may still be draining (and a pending open holds a sender of its
     /// queue), so a closed queue cannot be what tells an open to give up.
@@ -234,14 +235,17 @@ impl ConnectionTunnels {
     /// Tunnels whose bytes share the main queue, as before ADR-205.
     #[cfg(test)]
     pub(crate) fn new(tx: mpsc::Sender<Outbound>) -> Self {
-        Self::with_lane(tx.clone(), tx)
+        Self::with_tunnel_queue(tx.clone(), tx)
     }
 
-    pub(crate) fn with_lane(tx: mpsc::Sender<Outbound>, lane: mpsc::Sender<Outbound>) -> Self {
+    pub(crate) fn with_tunnel_queue(
+        tx: mpsc::Sender<Outbound>,
+        tunnel: mpsc::Sender<Outbound>,
+    ) -> Self {
         Self {
             inner: Arc::default(),
             tx,
-            lane,
+            tunnel,
             gone: watch::channel(false).0,
         }
     }
@@ -358,7 +362,7 @@ impl ConnectionTunnels {
             },
             Queues {
                 main: self.tx.clone(),
-                lane: self.lane.clone(),
+                tunnel: self.tunnel.clone(),
             },
             Arc::downgrade(&self.inner),
         ));
@@ -504,7 +508,7 @@ struct Pumps {
 /// Where a tunnel's frames go (see the module docs).
 struct Queues {
     main: mpsc::Sender<Outbound>,
-    lane: mpsc::Sender<Outbound>,
+    tunnel: mpsc::Sender<Outbound>,
 }
 
 /// Why one direction stopped early.
@@ -512,6 +516,44 @@ enum Stop {
     /// The connection to the client is gone; nothing can be told.
     ClientGone,
     Failed(String),
+}
+
+/// When a tunnel acks the client bytes its server took: at the end of each
+/// burst, and inside a long one once half a window is unacknowledged, so the
+/// client's window slides instead of stopping once per window.
+#[derive(Default)]
+struct AckPace {
+    acked: u64,
+}
+
+impl AckPace {
+    /// After a write inside a burst: the total to ack now, if any.
+    fn mid_burst(&mut self, total: u64) -> Option<u64> {
+        (total.saturating_sub(self.acked) >= TUNNEL_WINDOW / 2).then(|| self.take(total))
+    }
+
+    /// The burst ended (or the client's EOF came): the total to ack, if any.
+    fn burst_end(&mut self, total: u64) -> Option<u64> {
+        (total > self.acked).then(|| self.take(total))
+    }
+
+    fn take(&mut self, total: u64) -> u64 {
+        self.acked = total;
+        total
+    }
+}
+
+/// Puts `total` in the tunnel's ack, queueing it on the main queue unless an
+/// ack of this tunnel already waits there (it will carry `total`).
+async fn queue_ack(
+    main: &mpsc::Sender<Outbound>,
+    ack: &Arc<TunnelAck>,
+    total: u64,
+) -> Result<(), Stop> {
+    if ack.offer(total) && main.send(Outbound::TunnelAck(Arc::clone(ack))).await.is_err() {
+        return Err(Stop::ClientGone);
+    }
+    Ok(())
 }
 
 async fn run(
@@ -530,11 +572,11 @@ async fn run(
         active,
         epoch,
     } = pumps;
-    let Queues { main, lane } = queues;
+    let Queues { main, tunnel } = queues;
     let (mut read, mut write) = stream.into_split();
 
     let to_client = {
-        let lane = lane.clone();
+        let tunnel = tunnel.clone();
         let active = Arc::clone(&active);
         async move {
             // Nothing goes out before the client's first ack: it proves the
@@ -566,7 +608,7 @@ async fn run(
                 // Counted before it goes, so an ack for it is never early.
                 sent_total.store(sent + read_bytes as u64, Ordering::SeqCst);
                 touch(&active, epoch);
-                if lane.send(Outbound::Binary(frame.encode())).await.is_err() {
+                if tunnel.send(Outbound::Binary(frame.encode())).await.is_err() {
                     return Err(Stop::ClientGone);
                 }
                 if read_bytes == 0 {
@@ -582,18 +624,17 @@ async fn run(
     let to_server = {
         let main = main.clone();
         async move {
+            let ack = TunnelAck::new(stream_id);
             let mut total: u64 = 0;
-            let mut acked: u64 = 0;
+            let mut pace = AckPace::default();
             while let Some(mut chunk) = from_client.recv().await {
                 // Every chunk already waiting is written before one ack
-                // covers them all, so a burst costs the main queue one frame.
+                // covers them all; a long burst also acks each half window,
+                // so a client that sends without pause keeps its credit.
                 loop {
                     if chunk.is_empty() {
-                        if total > acked {
-                            let frame = BinaryFrame::new(BinaryKind::TunnelAck, stream_id, total);
-                            if main.send(Outbound::Binary(frame.encode())).await.is_err() {
-                                return Err(Stop::ClientGone);
-                            }
+                        if let Some(total) = pace.burst_end(total) {
+                            queue_ack(&main, &ack, total).await?;
                         }
                         write
                             .shutdown()
@@ -608,16 +649,17 @@ async fn run(
                     total += chunk.len() as u64;
                     written.store(total, Ordering::SeqCst);
                     touch(&active, epoch);
+                    if let Some(total) = pace.mid_burst(total) {
+                        queue_ack(&main, &ack, total).await?;
+                    }
                     match from_client.try_recv() {
                         Ok(next) => chunk = next,
                         Err(_) => break,
                     }
                 }
-                let frame = BinaryFrame::new(BinaryKind::TunnelAck, stream_id, total);
-                if main.send(Outbound::Binary(frame.encode())).await.is_err() {
-                    return Err(Stop::ClientGone);
+                if let Some(total) = pace.burst_end(total) {
+                    queue_ack(&main, &ack, total).await?;
                 }
-                acked = total;
             }
             // The entry was removed: the tunnel is closing.
             Ok(())
@@ -640,9 +682,9 @@ async fn run(
             .remove(&stream_id);
     }
     if let Some(reason) = reason {
-        // On the lane, behind the server's last bytes, so the client never
+        // On the tunnel queue, behind the server's last bytes, so the client never
         // hears of the close before it has everything.
-        let _ = lane
+        let _ = tunnel
             .send(Outbound::Text(closed_frame(stream_id, reason)))
             .await;
     }
@@ -666,6 +708,7 @@ mod tests {
     fn binary(outbound: Outbound) -> BinaryFrame {
         match outbound {
             Outbound::Binary(bytes) => BinaryFrame::decode(&bytes).unwrap(),
+            Outbound::TunnelAck(ack) => BinaryFrame::decode(&ack.frame()).unwrap(),
             Outbound::Text(text) => panic!("expected binary, got {text}"),
         }
     }
@@ -676,7 +719,7 @@ mod tests {
                 ServerFrame::TunnelClosed { reason, .. } => reason,
                 other => panic!("expected tunnel_closed, got {other:?}"),
             },
-            Outbound::Binary(_) => panic!("expected a close frame"),
+            Outbound::Binary(_) | Outbound::TunnelAck(_) => panic!("expected a close frame"),
         }
     }
 
@@ -1143,7 +1186,7 @@ mod tests {
     async fn close_reason(rx: &mut mpsc::Receiver<Outbound>) -> TunnelCloseReason {
         loop {
             match next_frame(rx).await {
-                Outbound::Binary(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
                 text => return closed(text),
             }
         }
@@ -1232,6 +1275,65 @@ mod tests {
         service.stop();
     }
 
+    /// Waits until a tunnel's server has taken `total` client bytes.
+    async fn written(tunnels: &ConnectionTunnels, id: u32, total: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = tunnels
+                .lock()
+                .open
+                .get(&id)
+                .map(|entry| entry.written.load(Ordering::SeqCst));
+            if now == Some(total) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the server never took {total} bytes");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acks_coalesce_while_the_writer_is_busy() {
+        let (tunnels, id, mut rx, _accepted, service, _dir) = stalled_server_tunnel().await;
+        // Separate bursts while nothing drains the main queue.
+        let mut total = 0u64;
+        for size in 1..=20u64 {
+            tunnels.data(id, vec![b'x'; size as usize]).unwrap();
+            total += size;
+            written(&tunnels, id, total).await;
+        }
+        // One ack waits, and it carries the latest total.
+        assert_eq!(rx.len(), 1);
+        let ack = binary(next_frame(&mut rx).await);
+        assert_eq!((ack.kind, ack.seq), (BinaryKind::TunnelAck, total));
+        // Once it went out, the next burst queues a new one.
+        tunnels.data(id, b"more".to_vec()).unwrap();
+        written(&tunnels, id, total + 4).await;
+        let ack = binary(next_frame(&mut rx).await);
+        assert_eq!(ack.seq, total + 4);
+        assert!(rx.try_recv().is_err());
+        service.stop();
+    }
+
+    #[test]
+    fn a_long_burst_acks_each_half_window() {
+        let chunk = TUNNEL_CHUNK as u64;
+        let mut pace = AckPace::default();
+        let mut acks = Vec::new();
+        let mut total = 0;
+        // A full window in chunks, all waiting at once: one burst.
+        while total < TUNNEL_WINDOW {
+            total += chunk;
+            acks.extend(pace.mid_burst(total));
+        }
+        acks.extend(pace.burst_end(total));
+        assert_eq!(acks, vec![TUNNEL_WINDOW / 2, TUNNEL_WINDOW]);
+        // A short burst acks once, at its end.
+        assert_eq!(pace.mid_burst(total + 1), None);
+        assert_eq!(pace.burst_end(total + 1), Some(total + 1));
+        assert_eq!(pace.burst_end(total + 1), None);
+    }
+
     /// A server that writes `bytes` to each connection, then holds it.
     async fn talker(bytes: usize) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1249,14 +1351,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_bytes_and_their_close_take_the_lane_and_acks_the_main_queue() {
+    async fn server_bytes_and_their_close_take_the_tunnel_queue_and_acks_the_main_queue() {
         let (port, server) = echo_server().await;
         let dir = tempfile::tempdir().unwrap();
         let service = service_with(dir.path(), vite_probe(port), vec![agent_root("t1")]);
         service.start();
         let (tx, mut main) = mpsc::channel(64);
-        let (lane_tx, mut lane) = mpsc::channel(64);
-        let tunnels = ConnectionTunnels::with_lane(tx, lane_tx);
+        let (tunnel_tx, mut tunnel) = mpsc::channel(64);
+        let tunnels = ConnectionTunnels::with_tunnel_queue(tx, tunnel_tx);
         let id = tunnels
             .open(&service, &ThreadId::new("t1"), port)
             .await
@@ -1269,7 +1371,7 @@ mod tests {
         tunnels.ack(id, 0);
         let mut body = Vec::new();
         loop {
-            let frame = binary(next_frame(&mut lane).await);
+            let frame = binary(next_frame(&mut tunnel).await);
             assert_eq!(frame.kind, BinaryKind::TunnelData);
             if frame.payload.is_empty() {
                 break;
@@ -1279,7 +1381,7 @@ mod tests {
         assert_eq!(body, b"echo:ping");
         // The close follows the last bytes on the same queue.
         assert_eq!(
-            closed(next_frame(&mut lane).await),
+            closed(next_frame(&mut tunnel).await),
             TunnelCloseReason::Closed
         );
         assert!(main.try_recv().is_err(), "nothing else on the main queue");
@@ -1296,8 +1398,8 @@ mod tests {
         let service = service_with(dir.path(), vite_probe(port), vec![agent_root("t1")]);
         service.start();
         let (tx, main) = mpsc::channel(crate::server::OUTBOUND_CAPACITY);
-        let (lane_tx, mut lane) = mpsc::channel(crate::server::TUNNEL_LANE_CAPACITY);
-        let tunnels = ConnectionTunnels::with_lane(tx.clone(), lane_tx);
+        let (tunnel_tx, mut tunnel) = mpsc::channel(crate::server::TUNNEL_QUEUE_CAPACITY);
+        let tunnels = ConnectionTunnels::with_tunnel_queue(tx.clone(), tunnel_tx);
         for _ in 0..20 {
             let id = tunnels
                 .open(&service, &ThreadId::new("t1"), port)
@@ -1306,10 +1408,10 @@ mod tests {
             tunnels.ack(id, 0);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while lane.capacity() > 0 {
+        while tunnel.capacity() > 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the lane never filled"
+                "the tunnel queue never filled"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1317,8 +1419,8 @@ mod tests {
         assert_eq!(main.len(), 0, "page bytes waited on the main queue");
         // A thread event still finds room.
         assert!(tx.try_send(Outbound::Text("event".into())).is_ok());
-        // And the lane still moves once the writer drains it.
-        assert!(matches!(lane.recv().await, Some(Outbound::Binary(_))));
+        // And the tunnel queue still moves once the writer drains it.
+        assert!(matches!(tunnel.recv().await, Some(Outbound::Binary(_))));
         service.stop();
     }
 
@@ -1360,7 +1462,7 @@ mod tests {
                     }
                     other => panic!("unexpected {other:?}"),
                 },
-                Outbound::Binary(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
             }
         };
         assert_ne!(reclaimed, busy, "a tunnel in use keeps its place");

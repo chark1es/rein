@@ -15069,7 +15069,7 @@ non-dumpable process can outlive the third start after a crash; it is never sign
 readable marker. A pid can be reused between reading its start time and signalling it; the
 window is a few microseconds and the start time is read again just before the signal.
 
-## ADR-205: Preview tunnels have their own lane, forwards keep their port, and WSL pages go through the tunnel
+## ADR-205: Preview tunnels have their own queue, forwards keep their port, and WSL pages go through the tunnel
 
 **Status:** accepted · 2026-12-19
 
@@ -15096,20 +15096,23 @@ and #41988.
 
 ### Decision
 
-- **A tunnel lane.** Each connection gets a second bounded queue (`TUNNEL_LANE_CAPACITY`, 32
+- **A tunnel queue.** Each connection gets a second bounded queue (`TUNNEL_QUEUE_CAPACITY`, 32
   frames) for tunnel bytes and the close that follows them (so a close never overtakes its bytes).
   `writer_loop` drains the main queue first and lets one tunnel frame through per four main frames
-  while both wait, so page bytes keep moving during a busy turn. Tunnel pumps wait on the lane's
+  while both wait, so page bytes keep moving during a busy turn. Tunnel pumps wait on that queue's
   budget, never the main queue's, so they can no longer fill the queue the journal forwarder
-  overflows on. Acks and the closes the daemon decides on its own stay on the main queue; the
-  daemon writes every chunk already waiting before one ack covers them, so each tunnel has at most
-  one ack waiting there.
+  overflows on. Acks and the closes the daemon decides on its own stay on the main queue. Acks
+  coalesce: a tunnel queues an ack (`Outbound::TunnelAck`) only when none of its own waits there,
+  and the writer reads the latest total when it builds the frame, so each tunnel has at most one
+  ack waiting. The daemon acks at the end of each burst of client chunks, and inside a long burst
+  once half a window is unacknowledged, so an upload's window slides instead of stopping once per
+  window.
 - **Idle tunnels give their place up.** A tunnel that carried no byte for 5 minutes is closed when a
   new tunnel needs its place at the connection's cap (64), the one idle longest first. Idle tunnels
   are never closed while there is room: a dev server's quiet HMR socket ends in a page reload when
   it closes.
 - **The forward's accept loop backs off** (10 ms doubling to 1 s) on errors, and on errors that mean
-  the listener is gone (`EBADF`, `EINVAL`, `ENOTSOCK`, or the Windows equivalents) it reports a new
+  the listener is gone (`EBADF`, `EINVAL`, `ENOTSOCK`, `ENOTCONN`, or the Windows equivalents) it reports a new
   forward event, `ListenerLost` (kind 5), and stops. The view stops that forward; the next Open makes
   a new one on the same port. Older views stop reading at kind 5, which loses nothing. Each
   connection keeps one shared handle, so writes no longer duplicate descriptors, and the desktop
@@ -15126,7 +15129,9 @@ and #41988.
   through a forward and the tunnel, which the daemon dials inside the distro. With the tunnel off
   or no shell bridge, they use this device's localhost relay, as before. The browser's tabs follow
   the same rule for loopback addresses; other addresses of a WSL thread still count as this
-  computer's.
+  computer's. A person's tab on a WSL thread still opens any other `localhost` port (one the thread
+  does not list, such as a server started in the person's own terminal) through the relay, with
+  the open policy it had before; an agent's tab reaches only listed ports.
 - **Android IPC carries base64.** A shell whose IPC is JSON-only says `text: true` when it listens;
   the view then sends `forward_write` bodies as base64 and asks `forward_next` for base64 (`text`),
   a third of the bytes of a JSON number array and one string to parse. The view acknowledges

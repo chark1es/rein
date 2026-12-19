@@ -330,6 +330,17 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   }
   // The distro's tunnel is off: this device's localhost relay, as before.
   if (plan.kind === "local") return local();
+  // A person's tab on a WSL thread keeps any other localhost port, through
+  // the relay as before: a server rein did not see start (the person's own
+  // terminal) is not the thread's to forward, and a listed page's link to it
+  // arrives here from `onBlocked`. An agent's tab stays with its listed ports.
+  if (
+    client.sameComputer &&
+    tab.owner === "person" &&
+    !view.servers.some((server) => server.port === port)
+  ) {
+    return local();
+  }
   requireListed(view, port);
   const preview = await serverPreview(client, tab.threadId, { port }, plan);
   const forwarded: Forwarded = { port, origin: new URL(preview.url).origin };

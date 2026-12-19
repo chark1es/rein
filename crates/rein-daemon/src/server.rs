@@ -1423,6 +1423,47 @@ pub enum Outbound {
     Text(String),
     /// A framed binary message (PTY output, snapshot, blob chunk or ack).
     Binary(Vec<u8>),
+    /// A preview tunnel's ack, built when the writer sends it (ADR-205).
+    TunnelAck(Arc<TunnelAck>),
+}
+
+/// A preview tunnel's ack of client bytes its server took (ADR-205).
+///
+/// The writer reads the running total when it builds the frame, so however
+/// many bursts end while the writer is busy, a tunnel has at most one ack
+/// waiting on the main queue, and it carries the latest total.
+#[derive(Debug)]
+pub struct TunnelAck {
+    stream_id: u32,
+    total: AtomicU64,
+    /// An ack for this tunnel waits in the main queue.
+    queued: AtomicBool,
+}
+
+impl TunnelAck {
+    pub(crate) fn new(stream_id: u32) -> Arc<Self> {
+        Arc::new(Self {
+            stream_id,
+            total: AtomicU64::new(0),
+            queued: AtomicBool::new(false),
+        })
+    }
+
+    /// Records `total`. True when no ack is waiting, so the caller queues one.
+    pub(crate) fn offer(&self, total: u64) -> bool {
+        self.total.fetch_max(total, Ordering::SeqCst);
+        !self.queued.swap(true, Ordering::SeqCst)
+    }
+
+    /// The frame, with the latest total. An offer after this queues another.
+    pub(crate) fn frame(&self) -> Vec<u8> {
+        // Cleared before the total is read: an offer in between either sees
+        // the flag clear and queues a frame (at worst a duplicate total, which
+        // the client ignores), or its total is the one read here.
+        self.queued.store(false, Ordering::SeqCst);
+        let total = self.total.load(Ordering::SeqCst);
+        BinaryFrame::new(BinaryKind::TunnelAck, self.stream_id, total).encode()
+    }
 }
 
 struct Connection {
@@ -1906,7 +1947,7 @@ where
 {
     let (sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
-    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Outbound>(TUNNEL_LANE_CAPACITY);
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Outbound>(TUNNEL_QUEUE_CAPACITY);
     let overflowed = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let last_seq = Arc::new(AtomicU64::new(0));
@@ -1945,7 +1986,7 @@ where
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
         thread_watch: Arc::default(),
         setup_client,
-        local_servers: Arc::new(crate::local_servers::ConnectionServers::with_lane(
+        local_servers: Arc::new(crate::local_servers::ConnectionServers::with_tunnel_queue(
             tx.clone(),
             tunnel_tx,
         )),
@@ -3780,7 +3821,7 @@ const MAIN_FRAMES_PER_TUNNEL_FRAME: u32 = 4;
 /// (ADR-205). Tunnel pumps wait on this budget, never on the main queue, so
 /// page bytes can neither delay a thread's events by more than a few frames
 /// nor fill the queue the journal forwarder overflows on.
-pub const TUNNEL_LANE_CAPACITY: usize = 32;
+pub const TUNNEL_QUEUE_CAPACITY: usize = 32;
 
 /// Sends one queued message. `Err` means the client stopped reading.
 async fn write_outbound<S>(
@@ -3817,11 +3858,17 @@ where
                 .map(|_| ())
                 .map_err(|_| ())
         }
+        Outbound::TunnelAck(ack) => {
+            tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(ack.frame().into())))
+                .await
+                .map(|_| ())
+                .map_err(|_| ())
+        }
     }
 }
 
 /// Which queue a message came from.
-enum Lane {
+enum Source {
     Main(Option<Outbound>),
     Tunnel(Option<Outbound>),
     Overflowed,
@@ -3845,27 +3892,27 @@ async fn writer_loop<S>(
         // A tunnel frame that has waited behind enough main frames goes now.
         let turn = if tunnel_open && main_streak >= MAIN_FRAMES_PER_TUNNEL_FRAME {
             match tunnel.try_recv() {
-                Ok(message) => Some(Lane::Tunnel(Some(message))),
+                Ok(message) => Some(Source::Tunnel(Some(message))),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     main_streak = 0;
                     None
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => Some(Lane::Tunnel(None)),
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(Source::Tunnel(None)),
             }
         } else {
             None
         };
-        let lane = match turn {
-            Some(lane) => lane,
+        let source = match turn {
+            Some(source) => source,
             None => tokio::select! {
                 biased;
-                _ = notify.notified(), if overflowed.load(Ordering::Relaxed) => Lane::Overflowed,
-                message = rx.recv() => Lane::Main(message),
-                message = tunnel.recv(), if tunnel_open => Lane::Tunnel(message),
+                _ = notify.notified(), if overflowed.load(Ordering::Relaxed) => Source::Overflowed,
+                message = rx.recv() => Source::Main(message),
+                message = tunnel.recv(), if tunnel_open => Source::Tunnel(message),
             },
         };
-        let message = match lane {
-            Lane::Overflowed => {
+        let message = match source {
+            Source::Overflowed => {
                 let hint = resume_hint(last_seq.load(Ordering::Relaxed));
                 for frame in chunked_frames(&hint, WIRE_CHUNK_BYTES) {
                     let _ =
@@ -3874,8 +3921,8 @@ async fn writer_loop<S>(
                 }
                 break;
             }
-            Lane::Main(None) => {
-                // The connection is ending: what the lane already holds still
+            Source::Main(None) => {
+                // The connection is ending: what the tunnel queue already holds still
                 // goes, then nothing more.
                 while let Ok(message) = tunnel.try_recv() {
                     if write_outbound(&mut sink, message, chunked).await.is_err() {
@@ -3884,17 +3931,17 @@ async fn writer_loop<S>(
                 }
                 break;
             }
-            Lane::Main(Some(message)) => {
+            Source::Main(Some(message)) => {
                 if !tunnel.is_empty() {
                     main_streak = main_streak.saturating_add(1);
                 }
                 message
             }
-            Lane::Tunnel(None) => {
+            Source::Tunnel(None) => {
                 tunnel_open = false;
                 continue;
             }
-            Lane::Tunnel(Some(message)) => {
+            Source::Tunnel(Some(message)) => {
                 main_streak = 0;
                 message
             }
@@ -4684,23 +4731,23 @@ mod tests {
         let recording = RecordingSink::default();
         let (sink, _stream) = futures::StreamExt::split(recording.clone());
         let (tx, rx) = mpsc::channel(64);
-        let (lane_tx, lane_rx) = mpsc::channel(TUNNEL_LANE_CAPACITY);
+        let (tunnel_tx, tunnel_rx) = mpsc::channel(TUNNEL_QUEUE_CAPACITY);
         for index in 0..10 {
             tx.send(Outbound::Text(format!("m{index}")))
                 .await
                 .expect("main");
         }
         for index in 0..4u8 {
-            lane_tx
+            tunnel_tx
                 .send(Outbound::Binary(vec![index]))
                 .await
-                .expect("lane");
+                .expect("tunnel queue");
         }
-        drop((tx, lane_tx));
+        drop((tx, tunnel_tx));
         writer_loop(
             sink,
             rx,
-            lane_rx,
+            tunnel_rx,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             Arc::new(AtomicU64::new(0)),
@@ -5952,7 +5999,7 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) => {}
+                Outbound::Binary(_) | Outbound::TunnelAck(_) => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

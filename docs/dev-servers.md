@@ -34,14 +34,16 @@ decision record is ADR-158 in [decisions.md](decisions.md).
 | Where you are | What **Open** does |
 |---|---|
 | The same computer (the desktop app with its own daemon, or a browser on `127.0.0.1`) | Loads `http://localhost:<port>/` in the Preview tab. |
-| The desktop app, server on another computer or in a WSL distro | Starts a **local forward**: the app listens on `127.0.0.1` and carries each connection through the **preview tunnel** to the server. The forward takes the server's own port when nothing on this device uses it (on IPv4 or IPv6), so the page opens at `http://localhost:<port>/`, the same address as on the server's computer; otherwise it takes a free port. Made again later in the same session (after a reload of the page or a restart of the server), it asks for the same port, so the page keeps its cookies and storage. The page loads from the forward in the Preview tab; the arrow button opens the same address in your browser. |
+| The desktop app, server on another computer or in a WSL distro | Starts a **local forward**: the app listens on `127.0.0.1` and carries each connection through the **preview tunnel** to the server. The forward takes the server's own port when nothing on this device uses it (on IPv4 or IPv6), so the page opens at `http://localhost:<port>/`, the same address as on the server's computer; otherwise it takes a free port. Made again while the app stays open (after a reload of the page or a restart of the server), it asks for the same port, so the page keeps its cookies and storage. The page loads from the forward in the Preview tab; the arrow button opens the same address in your browser. |
 | The phone app | The same forward, inside the app. The button reads **Open on this device** and the page opens in the panel sheet's Preview segment. |
 | The hosted web app (`/app/`) or a plain browser | Can't open it: a browser cannot listen on a port. The list says to open the thread in the desktop or phone app. |
 
 - A WSL distro counts as this computer for paths, but its `localhost` is its own under WSL's
   default networking: a Windows server on the same port would answer `localhost` in its place. Its
   servers go through a forward and the tunnel, which the daemon dials inside the distro. With the
-  tunnel turned off in the distro, they open at this computer's `localhost` as before (ADR-205).
+  tunnel turned off in the distro, they open at this computer's `localhost` as before (ADR-205). In
+  the Browser tab, a `localhost` port the thread does not list (a server you started in your own
+  terminal) still opens at this computer's `localhost`; an agent's tab is refused it.
 - The page runs on its own origin (`localhost:<port>` or `127.0.0.1:<forward>`), never the app's:
   it cannot read rein, its storage or its cookies, and it cannot navigate the app's window. It
   keeps its own storage and scripts, as a dev server needs.
@@ -67,7 +69,9 @@ decision record is ADR-158 in [decisions.md](decisions.md).
   connection, and a connection that is only degraded (same encrypted session, path coming back)
   keeps its open sockets. Any program of yours on your device can connect to a forward's port while
   it is open, the same as with `ssh -L`. On Linux a connection from another user's process is
-  refused; on macOS and Windows it is not checked yet.
+  refused; on macOS and Windows it is not checked yet. The same-port check runs only when the
+  forward starts: on macOS a server on this device that starts later on that port (one that sets
+  `SO_REUSEADDR`, or listens only on `::1`) can still take `localhost:<port>` from the forward.
 - If the operating system takes a forward's listener away (a phone app in the background) or the
   app runs out of file descriptors, the forward waits and retries instead of spinning, and a lost
   listener stops the forward; the next Open makes a new one on the same port.

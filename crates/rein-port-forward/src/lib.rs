@@ -423,6 +423,8 @@ fn next_backoff(last: Duration) -> Duration {
 
 /// Whether an `accept` error means the listener itself is gone, rather than
 /// a passing shortage (out of descriptors, a connection reset in the queue).
+/// iOS reclaims a backgrounded app's sockets, and what `accept` then says
+/// varies; each of these leaves nothing to accept on.
 fn listener_gone(error: &io::Error) -> bool {
     #[cfg(unix)]
     const GONE: &[i32] = &[
@@ -432,9 +434,14 @@ fn listener_gone(error: &io::Error) -> bool {
         88, // ENOTSOCK
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         38, // ENOTSOCK
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        107, // ENOTCONN
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        57, // ENOTCONN
     ];
     #[cfg(windows)]
-    const GONE: &[i32] = &[10009, 10022, 10038]; // WSAEBADF, WSAEINVAL, WSAENOTSOCK
+    // WSAEBADF, WSAEINVAL, WSAENOTSOCK, WSAENOTCONN
+    const GONE: &[i32] = &[10009, 10022, 10038, 10057];
     #[cfg(not(any(unix, windows)))]
     const GONE: &[i32] = &[];
     error
@@ -639,10 +646,17 @@ mod owner {
             "/proc/net/tcp6"
         };
         match std::fs::read_to_string(table) {
-            // The peer's socket: its local end is our peer address.
-            Ok(rows) => uid_of(&rows, peer, ours).is_none_or(|uid| uid == me),
+            Ok(rows) => peer_is(&rows, peer, ours, me),
             Err(_) => true,
         }
+    }
+
+    /// Whether `table` says the peer at `peer`, connected to us at `ours`,
+    /// runs as `me`. The peer's own row is the one whose local end is `peer`;
+    /// a table without it says nothing.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn peer_is(table: &str, peer: SocketAddr, ours: SocketAddr, me: u32) -> bool {
+        uid_of(table, peer, ours).is_none_or(|uid| uid == me)
     }
 
     /// Elsewhere the OS gives no cheap owner lookup; see ADR-205.
@@ -975,6 +989,51 @@ mod tests {
             owner::uid_of(&table, local, SocketAddr::from(([127, 0, 0, 1], 1))),
             None
         );
+    }
+
+    #[test]
+    fn only_a_peer_of_another_user_is_refused() {
+        let word = |ip: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(ip));
+        let a = word([127, 0, 0, 1]);
+        // Our accepted socket (local 54001, remote 40000) is ours, uid 1000;
+        // the peer's socket (local 40000, remote 54001) is uid 1001.
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {a}:D2F1 {a}:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 1 1\n   1: {a}:9C40 {a}:D2F1 01 00000000:00000000 00:00000000 00000000  1001        0 2 1\n"
+        );
+        let ours = SocketAddr::from(([127, 0, 0, 1], 54001));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
+        // The accept path's order: the peer's row, never our own.
+        assert!(!owner::peer_is(&table, peer, ours, 1000));
+        assert!(owner::peer_is(&table, peer, ours, 1001));
+        // A peer the table does not list says nothing.
+        let stranger = SocketAddr::from(([127, 0, 0, 1], 40001));
+        assert!(owner::peer_is(&table, stranger, ours, 1000));
+    }
+
+    #[test]
+    fn a_not_connected_listener_is_lost() {
+        let (shared, events) = shared();
+        let code = if cfg!(windows) {
+            10057
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
+            107
+        } else {
+            57
+        };
+        let mut calls = 0;
+        accept_with(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(code))
+            },
+            &shared,
+            |_| panic!("a lost listener is not waited on"),
+        );
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::ListenerLost(Some(_)))
+        ));
     }
 
     #[cfg(target_os = "linux")]

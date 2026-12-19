@@ -493,6 +493,61 @@ describe("a thread in a WSL distro", () => {
     expect(servers.preview).not.toHaveBeenCalled();
     expect(calls.open[0]?.url).toBe("http://localhost:5173/");
   });
+
+  it("a person's tab opens an unlisted port through this computer's localhost relay", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:8080");
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([
+      expect.objectContaining({
+        url: "http://localhost:8080/",
+        policy: { any_loopback: true, loopback_ports: [], private: true },
+      }),
+    ]);
+  });
+
+  it("an agent's tab is refused an unlisted port", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:8080", { owner: "agent" });
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([]);
+    expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "notListed", port: 8080 });
+  });
+
+  it("an agent's tab reaches a listed port through the forward", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173", { owner: "agent" });
+    await settle();
+    expect(servers.preview).toHaveBeenCalledOnce();
+    expect(calls.open[0]).toMatchObject({ url: "http://127.0.0.1:54001/", policy: REMOTE_ONLY(54001) });
+  });
+
+  it("a listed page's link to an unlisted port loads through the relay in a person's tab", async () => {
+    const { bridge, calls, emit } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://localhost:8000/docs",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(servers.preview).toHaveBeenCalledOnce();
+    expect(calls.policy.at(-1)).toEqual({
+      tab: opened.tabId,
+      policy: { any_loopback: true, loopback_ports: [], private: true },
+    });
+    expect(calls.navigate.at(-1)).toEqual({ tab: opened.tabId, url: "http://localhost:8000/docs" });
+  });
 });
 
 describe("on the thread's own computer", () => {

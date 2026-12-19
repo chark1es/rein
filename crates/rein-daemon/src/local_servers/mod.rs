@@ -518,17 +518,17 @@ impl ConnectionServers {
     /// Tunnels whose bytes share the main queue (tests and helpers).
     #[cfg(test)]
     pub(crate) fn new(tx: tokio::sync::mpsc::Sender<crate::server::Outbound>) -> Self {
-        Self::with_lane(tx.clone(), tx)
+        Self::with_tunnel_queue(tx.clone(), tx)
     }
 
-    /// Tunnel bytes go to `lane`, a queue of their own that the writer
-    /// drains after `tx` (ADR-205).
-    pub(crate) fn with_lane(
+    /// Tunnel bytes go to `tunnel_queue`, a queue of their own that the
+    /// writer drains after `tx` (ADR-205).
+    pub(crate) fn with_tunnel_queue(
         tx: tokio::sync::mpsc::Sender<crate::server::Outbound>,
-        lane: tokio::sync::mpsc::Sender<crate::server::Outbound>,
+        tunnel_queue: tokio::sync::mpsc::Sender<crate::server::Outbound>,
     ) -> Self {
         Self {
-            tunnels: tunnel::ConnectionTunnels::with_lane(tx, lane),
+            tunnels: tunnel::ConnectionTunnels::with_tunnel_queue(tx, tunnel_queue),
             watches: Mutex::default(),
         }
     }
