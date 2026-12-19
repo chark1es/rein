@@ -104,9 +104,11 @@ to a pre-release, so none of them can pick an `ota-*` release.
    shell switches the folder it serves and reloads the page. The app also
    switches on its own when the person comes back after it was away for at
    least five minutes, unless an upload is under way, a text field with
-   something typed in it has the focus, or the app was left for the sign-in
-   browser or a file picker (`lib/platform/otaSafeApply.ts`). Drafts are written
-   first, and saved threads draw at once after the reload.
+   something typed in it has the focus, the app was left for the sign-in
+   browser or a file picker, or the return came with a link or a notification
+   tap (`lib/platform/otaSafeApply.ts`). It waits a second after the return, so
+   a link delivered just after the page shows, a touch or a key cancels it.
+   Drafts are written first, and saved threads draw at once after the reload.
 6. **Confirm.** A new bundle is on probation until the app shell has rendered,
    the core thread view chunk has evaluated, and then five seconds have passed
    without any error boundary catching a render error (`ota_mark_healthy`,
@@ -127,7 +129,10 @@ the bundle with one strike, and the blocked ids. It is replaced atomically.
 
 - If the app starts while the active bundle is still on probation and the last
   start served its page (`index.html`), that start crashed, hung or was ended
-  before the interface was confirmed. The first time, the phone goes back to
+  before the interface was confirmed. It counts against the bundle only if that
+  start died in the foreground, or had been in the foreground for at least
+  10 s in all (the shell adds it up from `Suspended`/`Resumed`): long enough
+  for a good bundle to confirm. The first time, the phone goes back to
   the previous confirmed bundle, or to the built-in one, for now, and stages
   the bundle again: after ten minutes the next start (or a safe return to the
   app) tries it once more, and **Restart** tries it at once. A second such
@@ -136,7 +141,9 @@ the bundle with one strike, and the blocked ids. It is replaced atomically.
   not the bundle's fault ends a start early: iOS or Android reclaiming memory,
   or the app swiped away during a slow start.
 - A start that ended before the page was served never ran the bundle, so it is
-  no strike: the bundle stays on probation.
+  no strike: the bundle stays on probation. Nor is a start that was looked at
+  for a few seconds, left, and ended later in the background (iOS ends
+  suspended apps for memory, often hours later).
 - If the active bundle's folder is missing (an interrupted move, a restore, app
   files cleared), the phone goes back the same way but does not block it, so
   the same update can be downloaded again.
@@ -145,9 +152,11 @@ the bundle with one strike, and the blocked ids. It is replaced atomically.
 - A built-in interface at least as new as a downloaded one wins.
 - At most the active, previous and pending bundles are kept on disk.
 
-Opening and closing the app twice within the second or two before the
-interface is confirmed counts as two failed starts. The next publish (a newer
-id) is taken again.
+Confirming takes the first several seconds of a start (the thread view, then
+5 s quiet). A start closed from the app switcher before that is no strike
+unless it had been in front for 10 s or more, which only a start that was
+slow to confirm reaches. Two such starts count as two failed starts and block
+the bundle; the next publish (a newer id) is taken again.
 
 ## Publishing
 

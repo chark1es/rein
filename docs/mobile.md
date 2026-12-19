@@ -46,12 +46,17 @@ setup screen in front of it:
   running. If WebKit suspended the page's sockets anyway, the cheap check above finds out within
   3 s and reconnects. Whether WKWebView's sockets stay up during the task is still to be checked
   on a device.
-- When the system runs short of memory (Android's `onTrimMemory` at `RUNNING_LOW`,
-  `RUNNING_CRITICAL` or once the app is on the kill list, `onLowMemory`, or an iOS memory
-  warning), the shell dispatches `rein-memory-pressure`. The app then lets go of every kept thread
-  log it can read again, on every computer, keeping the thread on screen and any thread that needs
-  the person (a message on its way, an unanswered approval or question), and clears cached code
-  highlighting (`lib/platform/memoryPressure.ts`). Kept logs also have a size budget, 24 MB on the
+- When the system runs short of memory (Android's `onTrimMemory` at `RUNNING_LOW` or
+  `RUNNING_CRITICAL`, sent before Android 14 and again from API 38; `MODERATE` or `COMPLETE`, sent
+  only before Android 14; `onLowMemory`; or an iOS memory warning), the shell dispatches
+  `rein-memory-pressure`. The app then lets go of every kept thread log it can read again, on
+  every computer, keeping the thread on screen and any thread that needs the person (a message on
+  its way, an unanswered approval or question), and clears cached code highlighting
+  (`lib/platform/memoryPressure.ts`). `TRIM_MEMORY_BACKGROUND` is different: on Android 14 to 17
+  it is the only level still sent, and it comes after an ordinary trip away from the app, so it
+  dispatches `rein-memory-trim`, which drops only the logs that were read ahead and whatever is
+  over the size budget. Logs the person opened stay, so switching threads after coming back is
+  still instant (ADR-114). Kept logs also have a size budget, 24 MB on the
   phone (96 MB elsewhere), besides the count caps; past it the read-ahead logs go first, then the
   least recently opened. A dropped thread opens from its saved copy and is read again.
 - On Android, if the system kills the WebView's renderer for memory, or it crashes, the app no
