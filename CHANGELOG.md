@@ -122,6 +122,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Looking at Changes no longer makes an agent's `git commit` fail.** Opening the Git status, the
+  commit message or the review pane while an agent staged or committed could make the agent's git
+  fail with "Another git process seems to be running": git's own `git diff` saves its file checks
+  to the index under its lock. rein now reads through a private copy of the index and replaces the
+  real one only for an instant when no other git holds the lock. New worktrees refresh their index
+  once, so later reads stop re-reading every file, and rein's own git never starts Git's automatic
+  garbage collection in your repository; what rein fetches is repacked now and then instead
+  (ADR-207).
 - **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
   or Antigravity takes too long to report its version as a thread starts (the first run after an
   update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives

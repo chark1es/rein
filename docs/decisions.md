@@ -15588,6 +15588,64 @@ against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #3710
 - Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
   Terminal.app.
 
+## ADR-207: Reading Changes never takes git's index lock; daemon git never starts auto gc
+
+**Status:** Accepted. Amends ADR-099 (read-only git) and ADR-114 (git status reads).
+
+Porcelain `git diff` against the working tree refreshes stat-dirty entries and saves that refresh
+to `.git/index` under `index.lock`, even with `GIT_OPTIONAL_LOCKS=0` (checked against git 2.47:
+after `touch` on tracked files, `git diff --name-status` and `git diff HEAD --name-status` gave the
+index a new inode; `diff-files`, `diff-index`, `diff --cached` and `status` did not). The thread's
+Git status, the commit-message input and the review pane's branch diff all ran it, so opening them
+while an agent ran `git add` or `git commit` could make the agent's git fail with "Another git
+process seems to be running" after any touch-without-change (a formatter no-op, a stash and pop, a
+branch switch and back). t3code #35770, #14718, #49875, #21341, #41200, #49648.
+
+- **Working-tree reads are plumbing through a private index.** `diff-files` and
+  `diff-index <commit>` never write, but against a stat-stale index they list every touched file.
+  So each read hard-links the index beside it (`<index>.rein-read-<pid>-<n>`), runs
+  `update-index -q --ignore-submodules --refresh` on the link with `GIT_INDEX_FILE`, and reads
+  through it. Git replaces an index by rename, so the refresh lands on a new file and the real
+  index is untouched. The refresh runs with `core.untrackedCache=keep` (after the daemon's own
+  `=false`) and `splitIndex.sharedIndexExpire=never`, since the real index keeps naming its shared
+  index. Its exit status is ignored: an unmerged entry exits 1 after every other entry was
+  refreshed. A filesystem without hard links gets a copy. When neither can be made (a read-only
+  git directory) or the refresh times out, the read falls back to porcelain `git diff`, which
+  then cannot write either. Flags are unchanged (`--relative` follows `-C`'s prefix, as in
+  porcelain).
+- **Stat-only changes are dropped as porcelain drops them.** A refresh keeps a file whose size
+  changed but whose converted content did not (an LF blob rewritten with CRLF under `text=auto`);
+  porcelain re-reads it (`skip_stat_unmatch`) and hides it. Status and the commit's change list
+  read `--raw` and ask one `git hash-object --stdin-paths` for the content id of each modified
+  regular file, dropping those that match the index or commit side (the same reads porcelain
+  made). The branch review drops a modified entry that its own `--numstat` (which compares
+  content) left out; a mode-only or binary change is still listed. `diff --cached` and two-commit
+  diffs stay porcelain: they never refresh.
+- **The refresh is saved now and then.** Without a saved refresh every read re-hashes the touched
+  files. At most every 10 s per index, a refreshed link that git rewrote, at the same size, is
+  swapped in: create `index.lock` as a hard link of it (which fails if any git holds the lock),
+  check the index is still the version that was linked (size, mtime, inode), and rename the lock
+  over the index; otherwise remove the lock. The lock is held for one link and one rename.
+- **A new worktree's index is refreshed once.** A checkout writes the index in the same second as
+  most files, so every file is "racily clean" and re-read on every later status and diff. After
+  `checkout --quiet` (and the submodule update) the create runs
+  `update-index -q --refresh --force-write-index`; if that finished within the checkout's second
+  it waits for the next second (unless the clock is 2 s or more off the file timestamps) and runs
+  again, before the agent or a setup script can run git there.
+- **Daemon git never starts Git's auto maintenance.** `git_command` (so the tracker, Git actions,
+  worktree creation and network git) passes `-c gc.auto=0 -c maintenance.auto=false`. A failing
+  `gc --auto` reruns after every fetch and leaves a full-size `tmp_pack_*` each time, and a gc
+  rein starts competes with the agent's own git for `gc.pid` and ref locks at the moment rein makes
+  its worktree. The editor's `read_command` reads never start gc and are unchanged.
+- **What rein's fetch adds is repacked, bounded.** After the worktree-creation fetch, at most
+  hourly per common dir and a day after a failure, one at a time on a background thread: when
+  `count-objects -v` shows more than 50 packs or 6,700 loose objects (git's own defaults), run
+  `git repack -d -l -q --geometric=2` (5 min limit). Skipped before git 2.41 and, before 2.53, in
+  a partial clone, where a geometric repack is known to break.
+
+Not done here: a leftover `<index>.rein-read-*` from a daemon killed mid-read is not swept (another
+process may own a live one); the memory crate's project probe keeps its own git setup.
+
 ## ADR-209: File watches send batches with a rescan flag; searches stop when nobody listens; every store shares bounded SQLite settings
 
 **Status:** Accepted (2026-12-19).

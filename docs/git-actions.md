@@ -322,6 +322,13 @@ Only git's own refusal before any hook ran is tried again. A hook
 that fails, even with a lock message, runs once and is reported with its
 output.
 
+rein's own reads never hold that lock against an agent. The thread's Git status, the commit
+message input and the review pane read the working tree with git's plumbing (`diff-files`,
+`diff-index`) through a private, refreshed copy of the index, so a touched but unchanged file is
+not listed and the real index is not rewritten. Now and then the refreshed copy replaces the
+index, only while no other git holds the lock, which rein then holds for a single rename
+(ADR-207).
+
 A push is never tried again by itself, because a second try would push
 whatever the branch names by then and run the pre-push hook again. If the
 connection breaks off during a push, rein says the push may or may not have
