@@ -1144,10 +1144,14 @@ impl PrLinkService {
             if !due {
                 continue;
             }
-            match self
-                .source
-                .get_pr(&record.account_id, &record.repo, record.number)
-                .await
+            // A scheduled sweep: nobody is waiting on it, so it leaves the
+            // rate-limit reserve to the person's own requests.
+            match rein_forge::background(self.source.get_pr(
+                &record.account_id,
+                &record.repo,
+                record.number,
+            ))
+            .await
             {
                 Ok(pr) => {
                     let outcome = PrLinkOutcome::from_summary(&pr.summary, now);
@@ -1620,7 +1624,15 @@ impl PrLinkService {
                     .unwrap_or_default()
             };
 
-            let snapshot = match self.read_full(&key.account_id, &key.repo, key.number).await {
+            // The scheduled poll is a background read; a link, a list and a
+            // watch's first read are not, and stay interactive.
+            let snapshot = match rein_forge::background(self.read_full(
+                &key.account_id,
+                &key.repo,
+                key.number,
+            ))
+            .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(PrSourceError::RateLimited { retry_after }) => {
                     let pause = retry_after
@@ -2739,6 +2751,8 @@ mod tests {
         /// The account and number of every `get_pr` call, in order.
         get_pr_reads: Vec<(String, u32)>,
         check_calls: usize,
+        /// The request priority each read ran at, in order.
+        priorities: Vec<rein_forge::Priority>,
     }
 
     struct MockSource {
@@ -2866,6 +2880,7 @@ mod tests {
             let mut state = self.state();
             state.get_pr_calls += 1;
             state.get_pr_reads.push((account_id.to_owned(), number));
+            state.priorities.push(rein_forge::current_priority());
             if let Some(error) = &state.error {
                 return Err(error.clone());
             }
@@ -2878,7 +2893,8 @@ mod tests {
             _repo: &ForgeRepoRef,
             _number: u32,
         ) -> Result<ForgeCommentPage, PrSourceError> {
-            let state = self.state();
+            let mut state = self.state();
+            state.priorities.push(rein_forge::current_priority());
             if let Some(error) = &state.error {
                 return Err(error.clone());
             }
@@ -2908,6 +2924,7 @@ mod tests {
             }
             let mut state = self.state();
             state.check_calls += 1;
+            state.priorities.push(rein_forge::current_priority());
             if let Some(error) = state.checks_error.as_ref().or(state.error.as_ref()) {
                 return Err(error.clone());
             }
@@ -3211,6 +3228,46 @@ mod tests {
         // Idempotent, as every settle hook must be.
         SettleHook::settled(&*service, &settled).await;
         assert!(service.is_watched(&other));
+    }
+
+    /// Only the scheduled reads (the watch poll and the settle sweep) are
+    /// background reads that step aside for the rate-limit reserve; a link,
+    /// a list and a watch's first read are someone's own request.
+    #[tokio::test]
+    async fn only_scheduled_reads_run_in_the_background() {
+        use rein_forge::Priority::{Background, Interactive};
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_priority");
+        sink.add(&thread_id);
+        let take = |source: &MockSource| std::mem::take(&mut source.state().priorities);
+
+        service
+            .link(&thread_id, None, &repo(), 7)
+            .await
+            .expect("link");
+        assert_eq!(take(&source), [Interactive], "a manual link");
+        service.list(&thread_id).await.expect("list");
+        assert!(take(&source).iter().all(|p| *p == Interactive), "a list");
+        service.watch(&thread_id, &repo(), 7).await.expect("watch");
+        let baseline = take(&source);
+        assert!(!baseline.is_empty());
+        assert!(
+            baseline.iter().all(|p| *p == Interactive),
+            "the watch's first read: {baseline:?}"
+        );
+
+        service.poll_once().await;
+        let polled = take(&source);
+        assert!(!polled.is_empty());
+        assert!(
+            polled.iter().all(|p| *p == Background),
+            "the scheduled poll: {polled:?}"
+        );
+
+        service
+            .refresh_pull_requests(&thread_id, Utc::now(), false)
+            .await;
+        assert_eq!(take(&source), [Background], "the settle sweep");
     }
 
     #[tokio::test]

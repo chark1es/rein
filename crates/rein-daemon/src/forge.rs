@@ -1199,16 +1199,14 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let read = self.with_client(account_id, repo, |client| async move {
-            client.get_pr(repo, number).await
-        });
-        // A quiet read is a background poll (a PR watch, the settle sweep):
-        // it leaves the rate-limit reserve to the person's own requests.
-        let (account, pr) = if register {
-            read.await?
-        } else {
-            rein_forge::background(read).await?
-        };
+        // Quiet means "not enrolled in the checks poller", not "background":
+        // a manual link and a watch's first read are someone's own request.
+        // The scheduled callers mark themselves (`rein_forge::background`).
+        let (account, pr) = self
+            .with_client(account_id, repo, |client| async move {
+                client.get_pr(repo, number).await
+            })
+            .await?;
         if register {
             self.watch(&account, repo, number);
             self.note_pr_state(&account, repo, number, pr.summary.state);
@@ -1273,14 +1271,11 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeCommentPage, ForgeServiceError> {
-        let read = self.with_client(account_id, repo, |client| async move {
-            client.list_comments(repo, number).await
-        });
-        let (account, page) = if register {
-            read.await?
-        } else {
-            rein_forge::background(read).await?
-        };
+        let (account, page) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_comments(repo, number).await
+            })
+            .await?;
         if register {
             self.watch(&account, repo, number);
         }
@@ -1315,14 +1310,11 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeChecks, ForgeServiceError> {
-        let read = self.with_client(account_id, repo, |client| async move {
-            client.list_checks(repo, number).await
-        });
-        let (account, checks) = if register {
-            read.await?
-        } else {
-            rein_forge::background(read).await?
-        };
+        let (account, checks) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_checks(repo, number).await
+            })
+            .await?;
         if register {
             self.remember_checks(&account, repo, number, &checks);
         }
@@ -3595,6 +3587,93 @@ mod tests {
         let error = fixture.list().await.expect_err("refused");
         assert_eq!(fixture.runs(), 0);
         assert!(!error.to_string().contains("auth login"), "{error}");
+    }
+
+    /// With the window below the background reserve, a quiet read someone
+    /// asked for (a manual PR link, a watch's first read) still goes out,
+    /// and only a scheduled read marked background is held back.
+    #[tokio::test]
+    async fn a_quiet_read_is_interactive_below_the_reserve() {
+        use wiremock::matchers::{method, path};
+        let data = tempfile::tempdir().expect("data dir");
+        let service = ForgeService::open(data.path()).expect("forge service");
+        service.shutdown();
+        let server = wiremock::MockServer::start().await;
+        let reset = (Utc::now().timestamp() + 1800).to_string();
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/v3/repos/acme/widget/pulls/7"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "number": 7, "title": "Fix", "state": "open", "draft": false,
+                        "user": {"login": "alice"},
+                        "head": {"ref": "fix", "sha": "abc123"},
+                        "base": {"ref": "main", "sha": "def456"},
+                        "updated_at": "2024-05-01T12:00:00Z",
+                        "created_at": "2024-05-01T09:00:00Z",
+                        "html_url": "https://github.com/acme/widget/pull/7",
+                        "body": ""
+                    }))
+                    .insert_header("x-ratelimit-resource", "core")
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "100")
+                    .insert_header("x-ratelimit-reset", reset.as_str()),
+            )
+            .mount(&server)
+            .await;
+        let account = ForgeAccount {
+            account_id: "acct_pat".into(),
+            forge: ForgeKind::GitHub,
+            base_url: server.uri(),
+            username: Some("alice".into()),
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::Pat,
+            created_at: Utc::now(),
+        };
+        service
+            .tokens
+            .save(&account.account_id, &format!("tok-{}", "pat"))
+            .expect("save");
+        service.insert_account(account).expect("insert");
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: server.uri(),
+            owner: "acme".into(),
+            repo: "widget".into(),
+        };
+        let pr_reads = || async {
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|request| request.url.path() == "/api/v3/repos/acme/widget/pulls/7")
+                .count()
+        };
+        // The first read learns the window is below the reserve.
+        service
+            .get_pr_quiet(Some("acct_pat"), &repo, 7)
+            .await
+            .expect("first read");
+        // A manual link reads quietly and still goes out.
+        service
+            .get_pr_quiet(Some("acct_pat"), &repo, 7)
+            .await
+            .expect("a manual link below the reserve");
+        assert_eq!(pr_reads().await, 2);
+        // A scheduled read is held back without reaching the forge.
+        let error = rein_forge::background(service.get_pr_quiet(Some("acct_pat"), &repo, 7))
+            .await
+            .expect_err("a scheduled read steps aside");
+        assert!(
+            matches!(
+                error,
+                ForgeServiceError::Forge(ForgeError::RateLimited { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(pr_reads().await, 2);
     }
 
     /// The real importer refuses a plain-http address before any CLI runs.
