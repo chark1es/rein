@@ -3421,11 +3421,13 @@ mod tests {
                 assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
                 assert_eq!(frame.seq, 1);
                 let payload = &frame.payload[SNAPSHOT_PART_HEADER_LEN..];
-                assert!(payload.ends_with(b"caf\xc3"), "{payload:?}");
+                // The snapshot ends with the cursor's placement, then the
+                // unfinished character.
+                assert!(payload.ends_with(b"G\xc3"), "{payload:?}");
                 parsed.extend_from_slice(payload);
                 viewer.ack(1);
             } else {
-                assert!(parsed.ends_with(b"caf"));
+                assert!(parsed.ends_with(b"G"), "{parsed:?}");
             }
             session.push_output(b"\xa9!");
             let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
@@ -3444,7 +3446,7 @@ mod tests {
             );
             parsed.extend_from_slice(&frame.payload);
             let text = String::from_utf8(parsed).expect("the client decodes every character");
-            assert!(text.contains("café!"), "parts={parts}: {text:?}");
+            assert!(text.contains("caf") && text.ends_with("Gé!"), "parts={parts}: {text:?}");
 
             // A later chunk carries nothing extra.
             session.push_output(b"x");
