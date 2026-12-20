@@ -41,6 +41,7 @@ import {
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useNow } from "@/hooks/use-now";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { canStopTurn, glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
@@ -48,7 +49,7 @@ import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
-import { titleWithShortcut } from "@/lib/keybindings";
+import { useShortcutTitle } from "@/lib/keybindings";
 import { threadUrl } from "@/lib/router";
 import {
   forkThread,
@@ -85,7 +86,9 @@ export function ViewCluster({
   terminalOpen?: boolean;
   onToggleTerminal?: (() => void) | undefined;
 }) {
+  "use memo";
   const { t } = useTranslation("thread");
+  const switchViewTitle = useShortcutTitle(t("header.switchView"), "view.toggle");
   const view = useApp((state) => state.ui.layout.view);
   const layout = useApp((state) => state.ui.layout);
   const viewportWidth = useViewportWidth();
@@ -103,11 +106,7 @@ export function ViewCluster({
             setView(value);
           }}
         >
-          <TabsList
-            variant="segmented"
-            aria-label={t("header.view")}
-            title={titleWithShortcut(t("header.switchView"), "view.toggle")}
-          >
+          <TabsList variant="segmented" aria-label={t("header.view")} title={switchViewTitle}>
             <TabsTab value="thread">{t("header.thread")}</TabsTab>
             <TabsTab value="ide">IDE</TabsTab>
           </TabsList>
@@ -158,6 +157,7 @@ export function ThreadHeader({
   onOpenPanel?: () => void;
   stale?: boolean;
 }) {
+  "use memo";
   const { t } = useTranslation("thread");
   const [renaming, setRenaming] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
@@ -185,12 +185,15 @@ export function ThreadHeader({
   const hostName = host?.name ?? summary.host;
   const hostFace = useHostSeed(host, summary.host);
   const tint = useTitlebarTint();
+  // "Done 2m ago" reads a clock, ticking only while the label can show.
+  const doneShown = !isSettled(summary) && summary.agent_state === "done";
+  const now = useNow(doneShown ? 30_000 : null);
   const stateLabel =
     isWaiting(summary) && hostOnline
       ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
-      : !isSettled(summary) && summary.agent_state === "done"
+      : doneShown
         ? t("header.doneAge", {
-            when: formatRelativeTime(summary.last_activity, Date.now(), {
+            when: formatRelativeTime(summary.last_activity, now, {
               numeric: "auto",
               style: "narrow",
             }),

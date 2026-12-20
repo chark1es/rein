@@ -951,3 +951,13 @@ export function shortcutText(id: CommandId): string {
 export function titleWithShortcut(label: string, id: CommandId): string {
   return `${label}  ${shortcutText(id)}`;
 }
+
+/**
+ * `titleWithShortcut` for a render. It reads the bindings on every render and
+ * redraws when one is rebound, so a component the React Compiler memoises
+ * (ADR-215) never keeps a stale shortcut in its title.
+ */
+export function useShortcutTitle(label: string, id: CommandId): string {
+  useKeybindingsVersion();
+  return titleWithShortcut(label, id);
+}

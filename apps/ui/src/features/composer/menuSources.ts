@@ -124,6 +124,16 @@ export function cachedGoalSupport(target: CommandTarget): boolean | null {
   return list ? list.goals !== null : null;
 }
 
+/**
+ * `cachedGoalSupport` for a render. The cache fills without a render of its
+ * own, so the next render must read it again; a hook always runs, where a
+ * plain call in a component the React Compiler memoises (ADR-215) would be
+ * cached on `target` and miss the answer.
+ */
+export function useCachedGoalSupport(target: CommandTarget): boolean | null {
+  return cachedGoalSupport(target);
+}
+
 export type SourceState<T> = { items: T; loading: boolean };
 
 /** A command list's rows: the harness's own, and rein's (`/goal`, ADR-144). */

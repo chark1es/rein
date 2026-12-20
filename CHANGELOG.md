@@ -49,6 +49,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Typing and streaming cost the thread view less.** The thread view, its header and the
+  composer are compiled by the React Compiler (annotation mode, ADR-215): a keystroke no longer
+  redraws the model, effort and permission pickers, and a streamed token no longer redraws the
+  whole composer. The startup bundle is unchanged. A coverage test fails when a compiled component
+  breaks the Rules of React, CI checks that switching threads releases the views it left, and the
+  build fails on a chunk import cycle.
 - **Streaming replies cost a fraction of the main thread.** In a long agentic turn, a streamed token
   redraws only the reply it lands in, not every earlier reply and tool call, and the agent's state
   changes redraw only the running turn. The typing effect steps at most 30 times a second instead
