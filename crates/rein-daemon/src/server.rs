@@ -2615,6 +2615,7 @@ impl Connection {
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
+                            idempotent_actions: true,
                         })
                     }
                 }
@@ -2951,10 +2952,10 @@ impl Connection {
                         })
                         .map_err(crate::threads::ManagerError::into_proto)
                 }
-                ClientRequest::Interrupt { thread_id } => self
+                ClientRequest::Interrupt { thread_id, turn_id } => self
                     .state
                     .manager
-                    .interrupt(&thread_id)
+                    .interrupt_observed(&thread_id, turn_id.as_ref())
                     .await
                     .map(|()| ResponseBody::Ack)
                     .map_err(crate::threads::ManagerError::into_proto),

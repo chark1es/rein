@@ -349,6 +349,15 @@ pub enum ClientRequest {
     Interrupt {
         /// Thread whose turn should stop.
         thread_id: ThreadId,
+        /// The running turn the person saw when they pressed Stop (ADR-210).
+        /// While another turn runs, the Stop is answered `Ack` and stops
+        /// nothing, so a Stop resent after a reconnect never stops the turn
+        /// that took its place. A daemon that reports
+        /// `hello.idempotent_actions` honours it; an older one ignores it.
+        /// Absent: whatever runs now is stopped, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
     },
     /// Force-stop a thread's agent to free its machine (ADR-140): its running
     /// turn is stopped as `Interrupt` does, and its harness process, with
