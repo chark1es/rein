@@ -127,8 +127,10 @@ All notable changes to rein are recorded here. The format follows
   resumes a broken or very slow download where it left off. An agent-tool update that takes longer
   than 15 minutes is no longer killed partway, which could leave the tool missing; Homebrew
   downloads now give up on their own when the network stops. While Claude Code, Codex or OpenCode
-  is being updated, a new turn on that tool waits for the update to finish, and says so, instead of
-  starting a half-installed program (ADR-227).
+  is being updated, a new turn on that tool waits for the update to finish, and says so quietly in
+  your language, instead of starting a half-installed program; a thread that is just starting
+  holds an update off until its program is running. The app follows a slow update for as long as
+  rein lets it run (up to 2 hours) instead of giving up after 17 minutes (ADR-227).
 - **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
   or Antigravity takes too long to report its version as a thread starts (the first run after an
   update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives
