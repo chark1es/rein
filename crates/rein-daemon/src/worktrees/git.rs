@@ -1139,16 +1139,6 @@ pub(crate) fn run_long_write_command(
     }
 }
 
-/// [`run_raw`] for callers outside this module that read a failed run's
-/// stdout and stderr themselves.
-pub(crate) fn run_raw_output(
-    dir: &Path,
-    args: &[&str],
-    limit: Duration,
-) -> Result<RawOutput, String> {
-    run_raw(dir, args, limit)
-}
-
 /// The stall limit for network git: a transfer below 1000 bytes a second for
 /// 30 seconds is abandoned instead of holding its whole deadline on a dead
 /// socket (t3code #57500). A slow but live remote can trip it too, so a read
