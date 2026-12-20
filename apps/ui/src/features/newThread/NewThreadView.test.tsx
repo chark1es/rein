@@ -195,6 +195,7 @@ vi.mock("@/features/proxy/proxyStore", () => ({
   useProxy: () => undefined,
   proxyOverrideFor: () => null,
   proxyModelsFor: () => [],
+  useProxyModels: () => () => [],
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({

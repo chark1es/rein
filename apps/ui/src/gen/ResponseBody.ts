@@ -456,9 +456,18 @@ fs_search_cancel?: boolean,
  */
 ping?: boolean, 
 /**
- * The daemon answers the MCP `create` and `update` requests
- *. An older daemon omits it and cannot parse them, so a
- * client's editor falls back to `upsert` there.
+ * The daemon's clock when it answered. A client keeps how far it
+ * runs from its own clock and compares the daemon's timestamps (a
+ * message's age, the queued-turn window) on the daemon's clock, so
+ * a computer whose clock is off (a WSL or VM clock after the host
+ * slept) is not misread. An older daemon omits it; the client then
+ * compares on its own clock, as before.
+ */
+daemon_now?: string, 
+/**
+ * The daemon answers the MCP `create` and `update` requests. An
+ * older daemon omits it and cannot parse them, so a client's editor
+ * falls back to `upsert` there.
  */
 mcp_edits?: boolean, } | { "type": "host_update", 
 /**

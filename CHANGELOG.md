@@ -49,6 +49,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Typing and streaming cost the thread view less.** The thread view, its header and the
+  composer are compiled by the React Compiler (annotation mode, ADR-215): a keystroke no longer
+  redraws the model, effort and permission pickers, and a streamed token no longer redraws the
+  whole composer. The startup bundle is unchanged. A coverage test fails when a compiled component
+  breaks the Rules of React, CI checks that switching threads releases the views it left, and the
+  build fails on a chunk import cycle.
 - **Streaming replies cost a fraction of the main thread.** In a long agentic turn, a streamed token
   redraws only the reply it lands in, not every earlier reply and tool call, and the agent's state
   changes redraw only the running turn. The typing effect steps at most 30 times a second instead
@@ -98,6 +104,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A computer whose clock is off no longer confuses the app.** Each daemon now says its clock
+  in its hello, and the app compares that computer's times on it: a thread's age in the sidebar,
+  and whether a message is still about to start its turn (when Snooze is unavailable). A WSL or VM
+  clock that lagged after its host slept, or a phone a few minutes off, used to show "now" for an
+  older thread and offer a Snooze the daemon then refused. When the computer's clock catches up,
+  the next turn it starts corrects it. An older daemon says nothing, and its times are compared on
+  this device's clock as before.
+- **Saving a setting on All computers no longer waits on one that is asleep or reconnecting.** A
+  computer that is often offline and not connected is named as not reached at once; one that is
+  reconnecting gets three seconds, as does one whose connection drops while it is being read,
+  instead of holding the "saved" answer for 10 to 20 seconds. The others keep the change, as
+  before.
 - **The MCP server editor never brings back, overwrites or copies a server.** Saving an editor
   opened before the server was removed elsewhere no longer recreates it, **Add** with a name that
   is already used no longer replaces that server's command and credentials, a rename no longer
@@ -105,7 +123,6 @@ All notable changes to rein are recorded here. The format follows
   switch flipped elsewhere is no longer switched back by a save. The editor says when the server
   is gone or changed and offers **Reload**. Older daemons keep the old save, checked against a
   fresh list first. See [docs/mcp.md](docs/mcp.md).
-
 - **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
   a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
   copy), a link
@@ -167,6 +184,13 @@ All notable changes to rein are recorded here. The format follows
   failed request by itself the turn says **Retrying (2/10)** instead of failing; tap it to read the
   provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0` to turn it off
   (ADR-201).
+- **A turn whose new agent session ends it before rein writes the prompt now ends instead of
+  staying Working.** rein claims a turn's prompt and then writes it. A session started for that
+  turn that reported usage, a limit and the turn's end in between had its end and usage dropped as
+  an earlier turn's late output while the limit was applied, so the thread kept spinning. This
+  covers a person's Send and a queued message that starts on a fresh session. The test agent
+  triggers it; no shipping agent is known to report before its first prompt, so this is a
+  robustness fix in the daemon.
 - **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
   (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
   shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for

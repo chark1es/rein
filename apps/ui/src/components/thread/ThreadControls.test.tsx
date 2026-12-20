@@ -61,11 +61,30 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
   useAcpAgents: () => undefined,
 }));
 
-vi.mock("@/features/proxy/proxyStore", () => ({
-  useProxyCatalog: () => undefined,
-  useProxy: () => undefined,
-  proxyModelsFor: () => mock.proxyModels,
-}));
+/** Re-renders subscribers after a test replaces `mock.proxyModels`, as the store does. */
+const proxyListeners = new Set<() => void>();
+function setProxyModels(models: { id: string }[]) {
+  mock.proxyModels = models;
+  for (const listener of proxyListeners) listener();
+}
+
+vi.mock("@/features/proxy/proxyStore", async () => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    useProxyCatalog: () => undefined,
+    useProxy: () => undefined,
+    useProxyModels: () => {
+      const models = useSyncExternalStore(
+        (listener) => {
+          proxyListeners.add(listener);
+          return () => proxyListeners.delete(listener);
+        },
+        () => mock.proxyModels,
+      );
+      return () => models;
+    },
+  };
+});
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -478,6 +497,16 @@ describe("ThreadControls", () => {
     rerender(<ThreadControls summary={summary({ model: "routed-x" })} />);
     expect(screen.getByRole("option", { name: /routed-x/, selected: true })).toBe(row);
     expect(row.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("adds the routed models when proxy profiles load after the first render", async () => {
+    render(<ThreadControls summary={summary()} />);
+    const panel = openModelPanel();
+    expect(within(panel).queryByText("Through CLIProxyAPI")).toBeNull();
+    expect(within(panel).queryByRole("option", { name: /routed-late/ })).toBeNull();
+    act(() => setProxyModels([{ id: "routed-late" }]));
+    expect(within(panel).getByText("Through CLIProxyAPI")).toBeTruthy();
+    expect(within(panel).getByRole("option", { name: /routed-late/ })).toBeTruthy();
   });
 
   it("shows the pending model and its controls immediately, then restores a refused choice", async () => {

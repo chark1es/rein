@@ -41,6 +41,7 @@ import {
   requestUnpinMany,
   runBulkThreadAction,
   summaryOf,
+  threadDaemonNow,
   threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
@@ -98,7 +99,12 @@ function usePickedPlan(): { count: number; plan: BulkPlan } {
   const lifecycle = useApp((state) => state.threadLifecycle);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the lists are the trigger; summaries are read through `summaryOf`.
   const targets = useMemo(() => pickedTargets(), [selection, threads, elsewhere, focus, lifecycle]);
-  return { count: selection.keys.size, plan: planBulk(targets, { now }) };
+  // Each thread's windows are measured on its own daemon's clock.
+  const timed = targets.map((target) => ({
+    ...target,
+    daemonNow: threadDaemonNow(target.id, now),
+  }));
+  return { count: selection.keys.size, plan: planBulk(timed, { now }) };
 }
 
 /** "Settle" for all of them, "Settle (3)" when it applies to only some. */

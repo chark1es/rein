@@ -105,6 +105,13 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+**Its own clock.** Each computer says what its clock reads when the app connects, and the app
+compares that computer's times on it: a thread's age in the sidebar, and whether a message you
+sent is still about to start its turn (the computer refuses a snooze until it does). A computer
+whose clock is a few minutes off, such as a WSL or VM clock after its host slept, is not misread.
+When its clock catches up, the next turn it starts corrects the app. An older daemon doesn't say,
+and the app compares on this device's clock.
+
 When the relay is the only route and says the computer is offline, rein waits for its online
 signal and retries immediately when it arrives. It also tries every three minutes in case the
 signal was missed. Opening the computer or returning to the app can retry sooner. A computer
@@ -131,6 +138,11 @@ Choose one computer in the menu to see and change only its settings; the rest of
 using the computer it was using. If that computer disconnects, the page says so and offers
 nothing to change until it is back. A computer that refuses a change is named, and the others keep
 it. The menu goes back to All computers when you leave Settings.
+
+A save never waits long on one computer. One that is asleep (often offline and not connected) is
+named as not reached at once. One that is reconnecting gets three seconds to come back, and so
+does one whose connection drops while the save reads its current value; past that it is named as
+not reached and nothing is written to it.
 
 ## Adding a computer over SSH
 

@@ -428,6 +428,10 @@ jobs:
       # The website embeds the UI's mock build as its live demo.
       - run: bun run --cwd apps/site lint
       - run: bun run --cwd apps/site build
+      # Switching threads in that mock build, then forcing a garbage
+      # collection, must not keep the thread views it left (ADR-215). Uses
+      # the runner image's Chrome.
+      - run: bun run --cwd apps/ui memory -- ../site/dist/demo
       # The image the compose files run the website from.
       - run: docker build -f deploy/site.Dockerfile -t rein/site:ci .
 

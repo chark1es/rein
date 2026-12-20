@@ -30,7 +30,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { clientFor, type MachineSlice, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { type MachineKey, readAlwaysOn } from "@/lib/store/machines";
 
 import { type ResolvedSettingsScope, type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
@@ -190,9 +190,68 @@ export type ScopedChange<T> =
   | ((current: T, computer: ScopeComputer) => Partial<T> | null);
 
 /**
+ * How long a save waits on one computer: for a reconnect to finish, then
+ * again for its fresh read to answer. A request alone waits out its whole
+ * timeout (10 s, then as long again for the write); the save's answer, and the
+ * notice that names the computers it missed, would wait with it.
+ */
+export const SAVE_REACH_MS = 3_000;
+
+/**
+ * Whether a save can reach this computer now. One that is often offline
+ * (ADR-115) and not connected is asleep, its normal state: it is named at
+ * once rather than waited for. Any other gets `SAVE_REACH_MS` to finish a
+ * reconnect.
+ */
+async function reachable(key: MachineKey, client: ReinClient): Promise<boolean> {
+  // Called as optional: a page's tests stand in a client with only `request`.
+  const status = client.getSnapshot?.().status ?? "online";
+  if (readAlwaysOn()[key] === false && status !== "online") return false;
+  return (await client.reachableWithin?.(SAVE_REACH_MS)) ?? true;
+}
+
+/** Whether the connection shows up right now. */
+function online(client: ReinClient): boolean {
+  return (client.getSnapshot?.().status ?? "online") === "online";
+}
+
+/** A computer that did not answer a save in time. */
+const NOT_REACHED = Symbol("not reached");
+
+/**
+ * A fresh read on one computer, given up with `NOT_REACHED` once it has gone
+ * unanswered for `SAVE_REACH_MS`, whatever the connection shows. Neither the
+ * status nor the handshake says a read will be answered: a relay transport
+ * keeps its session (handshaken, socket open) while every path is down and
+ * only shows "degraded" (ADR-091), and a computer that just slept still shows
+ * "online" until liveness or the relay notices. Without the deadline the save
+ * would wait out the request's 10 s timeout and its resends.
+ *
+ * Only ever the read: one given up never leads to a write. A write is not
+ * timed, because one given up could still land on a computer the notice has
+ * already named not reached.
+ */
+function readInTime<T>(work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(NOT_REACHED), SAVE_REACH_MS);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
  * Writes the change to each target, side by side, on top of each one's own
  * value. Answers whether every target that was written stored it; a computer
- * that refused is named in one notice while the others keep the change.
+ * that refused, or that cannot be reached right now, is named in one notice
+ * while the others keep the change.
  */
 export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
@@ -218,12 +277,20 @@ export async function saveScoped<T extends object>(
       patchEntry(store, computer.key, (latest) => ({
         pending: [...latest.pending, { id, patch: patchFor(shownValue(latest), computer) ?? {} }],
       }));
+      if (!(await reachable(computer.key, client))) {
+        patchEntry(store, computer.key, (latest) => ({
+          pending: latest.pending.filter((write) => write.id !== id),
+        }));
+        failed.push({ computer, error: notReached() });
+        return;
+      }
       try {
         // Built on what the computer stores now, never on a copy read before
         // another device changed it.
         const base = resource.partial
-          ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
-          : await resource.read(client, computer.key);
+          ? (entryOf(store, computer.key).base ??
+            (await readInTime(resource.read(client, computer.key))))
+          : await readInTime(resource.read(client, computer.key));
         if (
           (field.present && !field.present(base)) ||
           (field.editable && !field.editable(base)) ||
@@ -250,6 +317,10 @@ export async function saveScoped<T extends object>(
           }));
           return;
         }
+        // A link that dropped since the read would hold the write in the
+        // client's handshake wait (10 s) and send it after a reconnect; the
+        // computer is named not reached instead, with nothing sent.
+        if (!online(client)) throw NOT_REACHED;
         const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
           base: stored,
@@ -262,7 +333,10 @@ export async function saveScoped<T extends object>(
         patchEntry(store, computer.key, (latest) => ({
           pending: latest.pending.filter((write) => write.id !== id),
         }));
-        failed.push({ computer, error: toProtoError(error) });
+        failed.push({
+          computer,
+          error: error === NOT_REACHED ? notReached() : toProtoError(error),
+        });
       }
     }),
   );

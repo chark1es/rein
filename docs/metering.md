@@ -295,6 +295,18 @@ generation confirms the same reset, the pause keeps its attempt and jitter and
 transfers to that generation, so an older generation's delayed report cannot
 replace it later.
 
+A session could report a limit and end its turn failed before rein has written
+the turn's first prompt to it (the test agent does this; no shipping adapter is
+known to). Output read before a prompt is written is normally a finished turn's
+late report and is dropped. A session started for this very turn has run no
+other, so its usage, its limit and its failed completion are this turn's. Read
+between the claim and the write, they wait for the prompt's write to be accepted
+and then end the turn, on a person's Send and on a queued message promoted onto
+a fresh session alike. Read before the claim, the completion ends the turn
+directly and the prompt is not written. Before, a completion read between the
+claim and the write was dropped while the limit beside it was applied, and the
+thread stayed Working with nothing left to end it.
+
 A death between turns publishes one diagnostic row; it does not raise a failure,
 so a thread whose auto-resume just armed stays Scheduled (and a thread with no
 limit is not turned into an Error asking for attention by the agent's exit

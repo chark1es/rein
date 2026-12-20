@@ -140,6 +140,31 @@ function storeCatalog(catalogs: ProxyState["catalogs"], catalog: ProxyModelCatal
   };
 }
 
+function overrideIn(
+  profiles: readonly ProxyProfile[],
+  harness: HarnessKind,
+): { profile: ProxyProfile; override: ProxyHarnessOverride } | null {
+  for (const profile of profiles) {
+    const override = profile.harnesses.find(
+      (candidate) => candidate.harness === harness && candidate.enabled,
+    );
+    if (override) return { profile, override };
+  }
+  return null;
+}
+
+/** Models a harness is routed to, read from the given profiles and catalogues. */
+export function proxyModelsIn(
+  profiles: readonly ProxyProfile[],
+  catalogs: ProxyState["catalogs"],
+  harness: HarnessKind,
+): ProxyModel[] {
+  const active = overrideIn(profiles, harness);
+  if (!active) return [];
+  const key = harnessAccessKey(active.profile, active.override);
+  return catalogs[proxyCatalogKey(active.profile.id, key)]?.models ?? [];
+}
+
 /**
  * The store for one computer (ADR-159): Settings makes one per connected
  * computer through `storeForComputer`; the module's own exports below are the
@@ -510,21 +535,12 @@ export function createProxyStore(clientOf: () => ReinClient) {
     profile: ProxyProfile;
     override: ProxyHarnessOverride;
   } | null {
-    for (const profile of state.profiles) {
-      const override = profile.harnesses.find(
-        (candidate) => candidate.harness === harness && candidate.enabled,
-      );
-      if (override) return { profile, override };
-    }
-    return null;
+    return overrideIn(state.profiles, harness);
   }
 
   /** Models offered to a harness: the catalogue of the key its toggle uses. */
   function proxyModelsFor(harness: HarnessKind): ProxyModel[] {
-    const active = proxyOverrideFor(harness);
-    if (!active) return [];
-    const key = harnessAccessKey(active.profile, active.override);
-    return state.catalogs[proxyCatalogKey(active.profile.id, key)]?.models ?? [];
+    return proxyModelsIn(state.profiles, state.catalogs, harness);
   }
 
   /**
@@ -691,3 +707,14 @@ export const {
   startProxyWatch,
   resetProxyStoreForTests,
 } = frontProxyStore;
+
+/**
+ * `proxyModelsFor` for a render, on the computer in front. It subscribes to
+ * the profiles and catalogues it reads, so a component the React Compiler
+ * memoises (ADR-215) sees routed models that load after its first render.
+ */
+export function useProxyModels(): (harness: HarnessKind) => ProxyModel[] {
+  const profiles = useProxy((value) => value.profiles);
+  const catalogs = useProxy((value) => value.catalogs);
+  return (harness) => proxyModelsIn(profiles, catalogs, harness);
+}

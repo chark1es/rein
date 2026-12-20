@@ -33,6 +33,7 @@ import {
   runBulkThreadAction,
   summaryOf,
   threadArrangeSupported,
+  threadDaemonNow,
   threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
@@ -427,6 +428,7 @@ function ThreadSectionsView({
                   threadMenuModel(other, {
                     now: Date.now(),
                     lifecycle: threadLifecycleFor(key),
+                    daemonNow: threadDaemonNow(key, Date.now()),
                   }).rowAction === action
                 );
               }),

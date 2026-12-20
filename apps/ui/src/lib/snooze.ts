@@ -292,6 +292,9 @@ export const QUEUED_TURN_START_GRACE_MS = 2 * 60_000;
  * requested or completed after it. A message typed while a turn runs waits in
  * the queue, so it counts too. Bounded both ways, so a skewed clock or a
  * start that never came cannot hold it forever.
+ *
+ * `now` is on the daemon's clock (`threadDaemonNow`), as the daemon measures
+ * the window: this device's own clock can be minutes off from it.
  */
 export function hasQueuedTurnStart(thread: ThreadSummary, now: number): boolean {
   if (thread.agent_state === "queued") return true;

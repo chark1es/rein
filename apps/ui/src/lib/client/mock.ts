@@ -3324,6 +3324,8 @@ class MockDaemon {
           guarded_revert: true,
           fs_search_cancel: true,
           ping: true,
+          // The demo daemon runs in this tab, on this device's clock.
+          daemon_now: new Date().toISOString(),
           mcp_edits: true,
         });
         return;

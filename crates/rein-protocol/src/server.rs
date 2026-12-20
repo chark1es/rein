@@ -558,9 +558,18 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         ping: bool,
-        /// The daemon answers the MCP `create` and `update` requests
-        ///. An older daemon omits it and cannot parse them, so a
-        /// client's editor falls back to `upsert` there.
+        /// The daemon's clock when it answered. A client keeps how far it
+        /// runs from its own clock and compares the daemon's timestamps (a
+        /// message's age, the queued-turn window) on the daemon's clock, so
+        /// a computer whose clock is off (a WSL or VM clock after the host
+        /// slept) is not misread. An older daemon omits it; the client then
+        /// compares on its own clock, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        daemon_now: Option<DateTime<Utc>>,
+        /// The daemon answers the MCP `create` and `update` requests. An
+        /// older daemon omits it and cannot parse them, so a client's editor
+        /// falls back to `upsert` there.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         mcp_edits: bool,
@@ -2593,12 +2602,15 @@ mod tests {
                 guarded_delete,
                 guarded_revert,
                 fs_search_cancel,
+                daemon_now,
                 mcp_edits,
                 ..
             } => {
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
                 assert_eq!(daemon_machine_id, None);
+                // ... and says nothing of its clock: the client compares on its own.
+                assert_eq!(daemon_now, None);
                 // ... and cannot parse `FsSearchCancel` (ADR-209).
                 assert!(!fs_search_cancel);
                 // ... and ignores a delete's `base_etag` (ADR-222).
@@ -2635,6 +2647,29 @@ mod tests {
             }
             other => panic!("unexpected body: {other:?}"),
         }
+    }
+
+    #[test]
+    fn hello_carries_the_daemons_clock() {
+        let value = serde_json::json!({
+            "type": "hello",
+            "protocol_version": 1,
+            "server_version": "2.8.0",
+            "device_id": "dev_1",
+            "local_host": "host_atlas",
+            "hosts": [],
+            "daemon_now": "2026-12-19T10:00:00.250Z",
+        });
+        let parsed = serde_json::from_value::<ResponseBody>(value).unwrap();
+        let ResponseBody::Hello { daemon_now, .. } = &parsed else {
+            panic!("unexpected body: {parsed:?}");
+        };
+        let expected = "2026-12-19T10:00:00.250Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(*daemon_now, Some(expected));
+        // Written back as one RFC 3339 string a browser's `Date.parse` reads.
+        let written = serde_json::to_value(&parsed).unwrap();
+        let stamp = written["daemon_now"].as_str().unwrap();
+        assert_eq!(stamp.parse::<DateTime<Utc>>().unwrap(), expected);
     }
 
     #[test]
