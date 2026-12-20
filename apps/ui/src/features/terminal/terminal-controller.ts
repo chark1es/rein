@@ -572,6 +572,12 @@ export class TerminalController {
     }
     this.track(
       term.onData((data) => {
+        // A snapshot that turns focus reporting back on makes xterm report
+        // its focus; the program got that report when it set the mode, from
+        // the viewer that saw it (ADR-197).
+        if ((data === "\x1b[I" || data === "\x1b[O") && this.queryTracker.parsingSnapshot()) {
+          return;
+        }
         this.send(data, this.queryTracker.takeReply(data));
       }),
     );
@@ -893,12 +899,13 @@ export class TerminalController {
       this.exit ??= attached.terminal.exit;
       if (attached.snapshot_follows) {
         this.setStdin(false);
-      } else if (initial) {
-        term.write(attached.snapshot);
-      } else {
-        // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
+      } else if (!initial || attached.snapshot) {
+        // Drawn like a resync: the snapshot replaces the screen kept
+        // meanwhile. A first attach goes through the query tracker too: the
+        // snapshot may end inside a query the next chunk completes, and the
+        // answer must be named the way the other viewers name it.
         const snapshot = new TextEncoder().encode(attached.snapshot);
-        term.reset();
+        if (!initial) term.reset();
         this.queryTracker.resetAt(attached.start_seq);
         this.queryTracker.beginChunk(attached.start_seq, snapshot);
         term.write(snapshot, () => {

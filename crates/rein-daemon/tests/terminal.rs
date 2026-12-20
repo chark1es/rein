@@ -2864,9 +2864,9 @@ async fn a_startup_query_is_answered_before_any_viewer_attaches() {
         )
         .expect("attach");
     assert!(
-        attached.snapshot.ansi.contains("got<[?1;2c>"),
+        attached.snapshot.text().contains("got<[?1;2c>"),
         "the daemon answered as xterm.js does: {:?}",
-        attached.snapshot.ansi
+        attached.snapshot.text()
     );
     drop(attached);
     manager.shutdown().await;
@@ -2898,7 +2898,7 @@ async fn a_terminal_starts_with_rein_s_environment() {
             true,
         )
         .expect("attach");
-    let snapshot = &attached.snapshot.ansi;
+    let snapshot = attached.snapshot.text();
     let start = snapshot.find("env<").expect("the script's output");
     let shown = &snapshot[start..];
     assert!(shown.starts_with("env<rein|"), "{shown:?}");

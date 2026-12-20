@@ -14849,6 +14849,101 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 - The recovery also releases a native fork's copy gate the panicked generation held, so the
   source thread is not held until the copy's deadline.
 
+## ADR-197: Terminal snapshots carry the terminal's state, the alternate screen and the unfinished sequence
+
+**Status:** Accepted (2026-12-20). Amends ADR-007 (snapshot) and ADR-192. Ports t3code #36380,
+#41420 and #9748.
+
+ADR-007's snapshot rendered only the active grid's cells and the cursor. A viewer that attached,
+or resynced after lagging, while vim, htop, less or an agent CLI ran got a terminal with no mouse
+reporting, normal arrow-key encoding, bracketed paste off and no alternate screen: clicks and the
+wheel did nothing, a multi-line paste arrived as separate lines, the shell's scrollback was gone,
+and when the program exited its screen stayed under the prompt. A snapshot taken while the parser
+was inside `ESC[38;5;`, an OSC title or a multi-byte character made the next chunk print as text.
+
+- **Layout.** A CAN comes first (see below), then the primary grid (scrollback, then screen).
+  Under a full-screen program the primary cursor and the shell's pen are placed, `ESC[?1049h`
+  follows (it saves both, as the program's own switch did), `SGR 0`, then each non-blank row of
+  the alternate screen at its own row. Then the state: DECSTBM when the scroll region is not the
+  whole screen, DECOM, the cursor, the DEC private modes set (`?1`, `?1000`/`?1002`/`?1003`,
+  `?1004`, `?1006`, `?2004`) and reset (`?7`, `?25`), DECKPAM, IRM, DECSCUSR (or `?12h`/`?12l`
+  when a program set only blinking), OSC 2 with controls removed, and the pen (SGR of the cursor's
+  template). Last come the bytes of the unfinished sequence. Only modes xterm.js 6 implements are
+  written: not Kitty keyboard flags, `?1005` or `?1007`, and not LNM, which xterm.js maps to an
+  option its reset does not undo.
+- **Cursor.** On the shell's screen the cursor moves up from the last line sent (`CUU`, `CHA`).
+  The daemon sizes the PTY to the smallest viewer, and a taller viewer shows more lines above the
+  screen, so an absolute row would land on an older line; counting from the last line works at any
+  height. With a scroll region or origin mode, which home the cursor, it is placed absolutely and
+  assumes the viewer is as tall as the terminal. On the alternate screen rows are absolute, as the
+  program draws them. A cursor waiting past the last column reprints that cell, the only way to put
+  xterm in the same wrap-pending state.
+- **Reaching the primary grid.** `alacritty_terminal` exposes only the active grid and offers no
+  way to read the inactive one. Capture swaps the primary grid in, copies it, swaps back and
+  restores the alternate grid from a copy taken first. The swap back sets the primary grid's saved
+  cursor to its cursor. Entering the alternate screen does the same, but reflow on a resize moves
+  them apart (a cursor waiting to wrap is advanced, its saved copy is not), so after every resize
+  under a full-screen program the model makes them equal again the same way. A capture therefore
+  never changes how the terminal goes on; the cost is that `ESC 8` after a program that was resized
+  restores the reflowed cursor. Capture takes `&mut`; the daemon holds the screen lock for it.
+- **State alacritty keeps private.** The scroll region is followed by the same byte scan that
+  finds the unfinished sequence: DECSTBM with alacritty's own validation, reset by RIS, DECCOLM
+  and resize. The scan also notes an explicit `?12h` / `?12l`, cleared by DECSCUSR and RIS, so a
+  program's steady cursor stays steady on a client whose default blinks. A cursor style no program
+  set is told apart from an explicit steady block by configuring the headless model with a hollow
+  block, which no escape selects.
+- **Unfinished sequence.** The tail is replayed into xterm.js, so the scan mirrors xterm.js 6's
+  parser, not vte's: UTF-8 is decoded first (a lone byte in `0x80..=0x9F` is dropped, an encoded
+  C1 control ends or starts a sequence in every state, also when split inside its bytes), and the
+  states and transitions are xterm.js's. It keeps the bytes since the parser last left ground
+  state plus a character still being decoded. Controls executed inside a sequence are left out,
+  since the snapshot shows their effect. Past 4 KiB only an inert introducer stays: `??` after a
+  CSI or DCS introducer, `!` after an OSC one, and the first two intermediates of an ESC sequence,
+  so the client discards the rest instead of acting on a fragment (a DCS remainder could look like
+  a DECRQSS query; `ESC (` alone would let a later `0` select line drawing).
+- **The leading CAN.** xterm's `reset()` keeps its parser and UTF-8 decoder. A leading ESC would
+  end an OSC or DCS left open before the snapshot and run it, and the tail would then open the
+  same query again, so the real terminator answered it twice. CAN discards a dangling UTF-8 lead
+  and aborts the sequence without running it; both xterm.js and alacritty ignore it in ground
+  state. A query that was open before a resync and whose end the snapshot folded in is therefore
+  answered only by a viewer that parsed it raw.
+- **Bytes, not text.** The tail may end inside a UTF-8 character, so a snapshot is `Vec<u8>`.
+  Binary snapshot frames carry it as is. A viewer that takes parts gets an attach snapshot that is
+  not valid UTF-8 in parts even when one part holds it. The inline JSON attach reply (older
+  clients) cannot carry the leading bytes of a character split at the end, so they lead that
+  viewer's next output chunk instead.
+- **Size.** Past the byte budget the oldest lines go first, then under a full-screen program the
+  alternate screen's lowest rows; the state after them (modes, cursor, the unfinished sequence) is
+  always kept. Only a budget too small for the state alone cuts the bytes.
+- **Synchronized updates.** vte holds output between `ESC[?2026h` and `ESC[?2026l`, and rein never
+  ran its timeout, so a snapshot missed the bytes of a frame in progress. The headless model now
+  applies held bytes after every feed.
+- **Scrollback by memory.** History is `min(5000, 16 MiB / (columns × cell size))` lines, set on
+  creation and before every resize (so a widening resize reflows only what it keeps). That is
+  5,000 lines up to about 139 columns and about 700 at 1,000. The 16 MiB is a budget for the
+  retained cells: alacritty grows its ring by up to 1,000 full-width rows at a time and frees
+  only past that slack, and every snapshot copies the ring, so a wide terminal can hold about
+  1.5 times the budget (about 24 MB at 1,000 columns). This also bounds ADR-192's per-snapshot
+  grid copy.
+- **Queries split by a snapshot.** A query whose final byte arrives after the snapshot is answered
+  by the viewer, named by the snapshot's position. That viewer never parsed the queries that
+  started before it in the same chunk, so it cannot know the query's ordinal there; it uses an
+  ordinal from `SNAPSHOT_ORDINAL_BASE` (2^19, half the reply field's range) up, in the daemon's
+  `session.rs` and the UI's `terminal-reply.ts`. The answer record keeps those apart from the
+  chunk's own ordinals. The position is snapshot-only for the viewer, so under ADR-192's rules the
+  answer gives way to a viewer that saw the chunk raw while one is attached; once that viewer has
+  gone it is written, and viewers that started from the same snapshot share it. A raw viewer that
+  answers and detaches in the moment before the snapshot viewer's answer arrives can still lead to
+  two answers. The first (inline) attach snapshot goes through the UI's query tracker like any
+  other, so its tail is named the same way.
+- **Focus reports.** xterm reports its focus as soon as it parses `?1004h`. The program got that
+  report when it set the mode, so the UI drops `ESC[I` / `ESC[O` while a snapshot chunk is the one
+  being parsed.
+- **Known gaps** (follow-ups): Kitty keyboard flags (xterm.js 6 lacks them), the active buffer's
+  `ESC 7` saved cursor, the active G0/G1 charset, custom tab stops, a soft-wrapped line replayed as
+  a hard break, the title after RIS, alacritty's single scroll region where xterm.js keeps one per
+  buffer, and a scroll region on the shell's screen for a viewer taller than the terminal.
+
 ## ADR-198: OpenCode's event stream reconnects quietly and catches up from OpenCode's state
 
 **Status:** Accepted (2026-12-19). Extends ADR-005 (the OpenCode adapter) and ADR-156 (OpenCode
