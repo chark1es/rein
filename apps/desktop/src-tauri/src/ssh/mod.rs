@@ -23,6 +23,7 @@ pub mod runner;
 pub mod session;
 pub mod store;
 pub mod target;
+pub mod wake;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,6 +58,9 @@ pub struct SshState {
     busy: Mutex<bool>,
     /// Serialises reads and writes of the store file.
     store_lock: Mutex<()>,
+    /// Whether the sleep watcher (`wake`) runs; it starts with the first
+    /// forwards and runs for the life of the app.
+    wake_watch: std::sync::atomic::AtomicBool,
 }
 
 impl SshState {
@@ -274,9 +278,39 @@ pub async fn ssh_forwards_run(app: AppHandle) -> Result<(), Failure> {
         if started > 0 {
             diagnostics::info(&format!("started {started} SSH forward(s)"));
         }
+        watch_for_sleep(&app);
         Ok(())
     })
     .await
+}
+
+/// Starts the sleep watcher once: after the computer wakes, every forward
+/// that is up checks it still reaches its daemon, and is replaced if not
+/// (`forward`), whether or not the view asks.
+fn watch_for_sleep(app: &AppHandle) {
+    let state = app.state::<SshState>();
+    if state
+        .wake_watch
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    let started = wake::spawn(move || {
+        let state = handle.state::<SshState>();
+        let checked = lock(&state.forwards).wake();
+        if checked > 0 {
+            diagnostics::info(&format!(
+                "this computer woke from sleep: checking {checked} SSH forward(s)"
+            ));
+        }
+    });
+    if started.is_err() {
+        state
+            .wake_watch
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        diagnostics::warn("could not watch for sleep; SSH forwards are checked when they drop");
+    }
 }
 
 /// Demo mode or the dev mock: every forward stops, so no `ssh` runs to the

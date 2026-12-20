@@ -1198,6 +1198,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sleep_the_watcher_sees_replaces_a_forward_that_is_up_but_dead() {
+        // The view offers Reconnect only while a forward waits, so a forward
+        // that looked up after sleep was never checked. The sleep watcher
+        // now wakes every forward in the registry.
+        let _ports = hold_test_ports();
+        let scripted = Scripted::start(ANSWER, wake_timing(Duration::from_millis(500)));
+        scripted.wait_up();
+        scripted.mode.store(SILENT, Ordering::SeqCst);
+        let Scripted {
+            forward,
+            mode,
+            daemons,
+            states,
+            ..
+        } = scripted;
+        let mut registry = super::super::session::Forwards::default();
+        assert!(matches!(
+            registry.start_one("c1", || Some(forward)),
+            super::super::session::StartOne::Started(None)
+        ));
+        // The wall clock moves an hour during the third tick.
+        let start = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let readings = [0u64, 5, 3605, 3610];
+        let next = std::cell::Cell::new(0);
+        let mut woke = 0;
+        super::super::wake::watch(
+            super::super::wake::TICK,
+            || {
+                let index = next.get();
+                next.set(index + 1);
+                start + Duration::from_secs(readings[index])
+            },
+            |_| next.get() >= readings.len(),
+            || woke += registry.wake(),
+        );
+        assert_eq!(woke, 1, "one forward woken, once");
+        let seen = states_until(&states, Duration::from_secs(5), |states| {
+            states
+                .iter()
+                .any(|state| matches!(state, ForwardState::Waiting { .. }))
+        });
+        assert!(
+            seen.iter().any(|state| matches!(
+                state,
+                ForwardState::Waiting {
+                    reason: FailureKind::Unreachable,
+                    ..
+                }
+            )),
+            "{seen:?}"
+        );
+        mode.store(ANSWER, Ordering::SeqCst);
+        let seen = states_until(&states, Duration::from_secs(10), |states| {
+            states.last() == Some(&ForwardState::Up)
+        });
+        assert_eq!(
+            seen.last(),
+            Some(&ForwardState::Up),
+            "dialed again: {seen:?}"
+        );
+        assert_eq!(daemons.lock().unwrap().len(), 2);
+        for forward in registry.take_all() {
+            forward.stop();
+        }
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Runs [`still_answers`] on `results` in turn; returns its outcome
     /// (`None` for a stop) and how many checks it made.
     fn wake_checks(results: &[Probe]) -> (Option<Option<Duration>>, usize) {
