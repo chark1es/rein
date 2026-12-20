@@ -16130,15 +16130,14 @@ impl ThreadManager {
             |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
         let mut after = since_seq;
         let mut earlier = None;
-        if let Some(turns) = tail_turns.filter(|turns| *turns > 0) {
-            if let Some(cut) = journal
+        if let Some(turns) = tail_turns.filter(|turns| *turns > 0)
+            && let Some(cut) = journal
                 .tail_cut(thread_id, since_seq, before_seq, turns as usize)
                 .await
                 .map_err(internal)?
-            {
-                after = cut;
-                earlier = Some(cut.saturating_add(1));
-            }
+        {
+            after = cut;
+            earlier = Some(cut.saturating_add(1));
         }
         let page = journal
             .read_window(thread_id, after, before_seq, limits, skip_summaries)
