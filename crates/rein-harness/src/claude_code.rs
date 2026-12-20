@@ -3758,24 +3758,31 @@ done
         // A's prompt gets an assistant reply; B's prompt fails before writing
         // any assistant frame; C's prompt gets nothing yet. C's boundary must
         // be B's tagged prompt itself, not A's reply: cutting at A's reply
-        // would drop B from the provider while the thread still shows it.
-        let script = r#"#!/bin/sh
+        // would drop B from the provider while the thread still shows it. B's
+        // prompt is named by the uuid it was written with, never its tag
+        // (ADR-214).
+        let written_b = workspace.path().join("written-b");
+        let script = format!(
+            r#"#!/bin/sh
 n=0
 while IFS= read -r line; do
   case "$line" in
     *'"type":"user"'*)
       n=$((n + 1))
       if [ "$n" -eq 1 ]; then
-        printf '{"type":"assistant","uuid":"reply-1","message":{"role":"assistant","model":"claude-x","content":[{"type":"text","text":"ok"}]}}\n'
-        printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+        printf '{{"type":"assistant","uuid":"reply-1","message":{{"role":"assistant","model":"claude-x","content":[{{"type":"text","text":"ok"}}]}}}}\n'
+        printf '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
       elif [ "$n" -eq 2 ]; then
-        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stopped before any reply","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":0}}\n'
+        printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p' > '{written_b}'
+        printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stopped before any reply","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{{"input_tokens":1,"output_tokens":0}}}}\n'
       fi
       ;;
   esac
 done
-"#;
-        crate::test_scripts::write_script(&path, script);
+"#,
+            written_b = written_b.display()
+        );
+        crate::test_scripts::write_script(&path, &script);
         let harness = ClaudeCodeHarness::with_install(HarnessInstall {
             path,
             version: "2.1.329".into(),
@@ -3817,9 +3824,12 @@ done
             )
             .await
             .expect("send C");
+        let b_uuid = std::fs::read_to_string(&written_b).expect("B was written");
+        let b_uuid = b_uuid.trim();
+        assert_ne!(b_uuid, "turn-b", "B is written under its own uuid");
         assert_eq!(
             session.provider_turn().last_message_id.as_deref(),
-            Some("turn-b"),
+            Some(b_uuid),
             "C's boundary must keep B, whose turn wrote no reply"
         );
         session.shutdown().await.expect("shutdown");
