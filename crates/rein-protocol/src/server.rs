@@ -558,6 +558,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         ping: bool,
+        /// The daemon answers the MCP `create` and `update` requests
+        ///. An older daemon omits it and cannot parse them, so a
+        /// client's editor falls back to `upsert` there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        mcp_edits: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -2587,8 +2593,11 @@ mod tests {
                 guarded_delete,
                 guarded_revert,
                 fs_search_cancel,
+                mcp_edits,
                 ..
             } => {
+                // ... and cannot parse the MCP editor's create or update.
+                assert!(!mcp_edits);
                 assert_eq!(daemon_machine_id, None);
                 // ... and cannot parse `FsSearchCancel` (ADR-209).
                 assert!(!fs_search_cancel);

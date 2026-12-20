@@ -64,6 +64,10 @@ pub enum HubError {
     /// A name collision.
     #[error("an MCP server named \"{0}\" already exists")]
     Conflict(String),
+    /// An editor's save named a server that changed since it opened: it was
+    /// renamed, or given another transport or secret value, elsewhere.
+    #[error("\"{0}\" was changed somewhere else after you opened it")]
+    Changed(String),
     /// An MCP App's server has its apps turned off on this computer, under
     /// the server's current name (ADR-149).
     #[error("MCP Apps are off for \"{0}\" on this computer")]
@@ -97,6 +101,11 @@ impl HubError {
                 ProtoErrorCode::Conflict,
                 message,
                 "Choose a different name or remove the existing server first",
+            ),
+            error @ Self::Changed(_) => ProtoError::new(
+                ProtoErrorCode::Conflict,
+                error.to_string(),
+                "Reload the server and make your change again",
             ),
             // Both app refusals are `conflict`s the client shows as a quiet
             // line, never as a failure to retry (ADR-149).
@@ -1005,6 +1014,7 @@ impl McpHub {
                 updated_at: Utc::now(),
                 sync: None,
                 apps_enabled: self.apps_enabled(&name).await,
+                revision: None,
             });
         }
         if let Some(hook) = self.sync_hook() {
@@ -1035,6 +1045,7 @@ impl McpHub {
             updated_at: record.updated_at,
             sync: None,
             apps_enabled: self.apps_enabled(&record.name).await,
+            revision: Some(record.revision.clone()).filter(|revision| !revision.is_empty()),
         }
     }
 
@@ -1092,22 +1103,7 @@ impl McpHub {
             Err(names::NameError::Reserved(_)) if existing.is_some() => {}
             Err(error) => return Err(error.into()),
         }
-        // Values sync sealed whole (ADR-136): one server's must fit a packet.
-        let size: usize = match &input.transport {
-            McpTransportInput::Stdio { env, .. } => env.as_slice(),
-            McpTransportInput::Http { headers, .. } | McpTransportInput::Sse { headers, .. } => {
-                headers.as_slice()
-            }
-        }
-        .iter()
-        .map(|secret| secret.name.len() + secret.value.as_deref().map_or(0, str::len))
-        .sum();
-        if size > crate::seal::MAX_VALUES {
-            return Err(HubError::Invalid(format!(
-                "this server's secret values are too large ({} KiB at most)",
-                crate::seal::MAX_VALUES / 1024
-            )));
-        }
+        check_values_size(&input.transport)?;
         let now = Utc::now();
         let record = if let Some(existing) = &existing {
             let (transport, values_changed) =
@@ -1163,6 +1159,111 @@ impl McpHub {
             && local_identity(previous) != local_identity(&record)
         {
             self.app_documents.forget_server(&local_identity(previous));
+            self.grants.send_modify(|version| *version += 1);
+        }
+        let shares = self.registry.list_shares().await?;
+        let view = self.view_for(&record, &shares).await;
+        drop(_edit);
+        Ok(self.annotated(view).await)
+    }
+
+    /// Changes the server an editor opened, named by its id: only the fields
+    /// `patch` carries, and only while the server still matches `expected`.
+    ///
+    /// A server removed since is never brought back (`NotFound`), one renamed
+    /// or given another transport or secret value since is left alone
+    /// (`Changed`), and its tags and enable switches are never touched, so a
+    /// switch flipped elsewhere is not reverted. A rename keeps the id, so
+    /// its secrets, share grants and apps switch stay with it, the old name
+    /// goes in the same registry write, and sync carries it as a rename.
+    pub async fn update(
+        &self,
+        id: &str,
+        expected: &rein_protocol::McpServerExpected,
+        patch: rein_protocol::McpServerPatch,
+    ) -> Result<McpServerView, HubError> {
+        let _edit = self.edit.lock().await;
+        let Some(existing) = self
+            .registry
+            .list()
+            .await?
+            .into_iter()
+            .find(|record| record.id == id)
+        else {
+            return Err(HubError::NotFound(names::normalise_server_name(
+                &expected.name,
+            )));
+        };
+        let stale = existing.name != names::normalise_server_name(&expected.name)
+            || import::stored_view(&existing.transport) != expected.transport
+            || expected
+                .revision
+                .as_ref()
+                .is_some_and(|revision| *revision != existing.revision);
+        if stale {
+            return Err(HubError::Changed(existing.name.clone()));
+        }
+        let name = patch
+            .name
+            .as_deref()
+            .map_or_else(|| existing.name.clone(), names::normalise_server_name);
+        let renamed = name != existing.name;
+        if renamed {
+            names::validate_server_name(&name)?;
+            if self
+                .registry
+                .get(&name)
+                .await?
+                .is_some_and(|other| other.id != existing.id)
+            {
+                return Err(HubError::Conflict(name));
+            }
+        }
+        let (transport, values_changed) = match &patch.transport {
+            Some(input) => {
+                check_values_size(input)?;
+                self.build_transport(&existing.id, input, Some(&existing))?
+            }
+            None => (existing.transport.clone(), false),
+        };
+        let record = ServerRecord {
+            id: existing.id.clone(),
+            name,
+            revision: crate::registry::next_revision(
+                Some(&existing),
+                &existing.id,
+                &transport,
+                values_changed,
+            ),
+            transport,
+            tags: existing.tags.clone(),
+            enabled: existing.enabled.clone(),
+            imported_from: existing.imported_from.clone(),
+            created_at: existing.created_at,
+            updated_at: Utc::now(),
+        };
+        // The row is written before any value it stops naming is deleted, so
+        // a failed write leaves the server whole.
+        self.registry.put(&record).await?;
+        self.delete_unreferenced_secrets(&existing, &record.transport)?;
+        self.changed(&record.id).await;
+        if renamed {
+            // Nothing runs, or waits for an approval, under the old name; a
+            // server shared from another computer under it is bound again.
+            self.upstreams.remove(&existing.name).await;
+            self.invalidate_approvals(&ApprovalFilter::server(existing.name.clone()));
+            self.restore_shadowed_binding(&existing.name).await;
+        }
+        if let Some(config) = self.resolve_config(&record).await? {
+            self.upstreams
+                .upsert_at(record.name.clone(), config, Some(record.revision.clone()))
+                .await;
+        }
+        let replaced = local_identity(&existing) != local_identity(&record);
+        if replaced {
+            self.app_documents.forget_server(&local_identity(&existing));
+        }
+        if replaced || renamed {
             self.grants.send_modify(|version| *version += 1);
         }
         let shares = self.registry.list_shares().await?;
@@ -2640,6 +2741,12 @@ impl McpHub {
         match request {
             McpRequest::ListServers => Ok(McpReply::Servers(self.list_servers().await?)),
             McpRequest::Upsert { input } => Ok(McpReply::Server(self.upsert(input).await?)),
+            McpRequest::Create { input } => Ok(McpReply::Server(self.create(input).await?)),
+            McpRequest::Update {
+                id,
+                expected,
+                patch,
+            } => Ok(McpReply::Server(self.update(&id, &expected, patch).await?)),
             McpRequest::Remove { name } => {
                 self.remove(&name).await?;
                 Ok(McpReply::Ack)
@@ -2831,6 +2938,27 @@ pub enum McpReply {
     SyncStatus(rein_protocol::McpSyncStatus),
     /// The request changed state but returns nothing.
     Ack,
+}
+
+/// Refuses secret values sync could not seal whole (ADR-136): one server's
+/// must fit a packet.
+fn check_values_size(transport: &McpTransportInput) -> Result<(), HubError> {
+    let size: usize = match transport {
+        McpTransportInput::Stdio { env, .. } => env.as_slice(),
+        McpTransportInput::Http { headers, .. } | McpTransportInput::Sse { headers, .. } => {
+            headers.as_slice()
+        }
+    }
+    .iter()
+    .map(|secret| secret.name.len() + secret.value.as_deref().map_or(0, str::len))
+    .sum();
+    if size > crate::seal::MAX_VALUES {
+        return Err(HubError::Invalid(format!(
+            "this server's secret values are too large ({} KiB at most)",
+            crate::seal::MAX_VALUES / 1024
+        )));
+    }
+    Ok(())
 }
 
 /// The secret kind a transport's values are stored under: `env` for a
@@ -3492,5 +3620,401 @@ mod tests {
             .count();
         assert_eq!(refused, 1, "{first:?} / {second:?}");
         assert!(first.is_ok() || second.is_ok());
+    }
+
+    // ---- The MCP editor: create, update and rename (WP57) ----------------
+
+    /// A secret-shaped value made at run time, never a literal.
+    fn secret_value(tag: &str) -> String {
+        format!("tok-{tag}-{}", "q9".repeat(10))
+    }
+
+    fn stdio(name: &str, command: &str, token: Option<String>) -> McpServerInput {
+        McpServerInput {
+            name: name.into(),
+            transport: McpTransportInput::Stdio {
+                command: command.into(),
+                args: vec!["--stdio".into()],
+                cwd: None,
+                env: token
+                    .map(|value| {
+                        vec![McpSecretInput {
+                            name: "TOKEN".into(),
+                            value: Some(value),
+                        }]
+                    })
+                    .unwrap_or_default(),
+            },
+            tags: vec!["work".into()],
+            enabled: McpEnabledMatrix::default(),
+        }
+    }
+
+    fn command_change(command: &str) -> McpTransportInput {
+        McpTransportInput::Stdio {
+            command: command.into(),
+            args: vec!["--stdio".into()],
+            cwd: None,
+            env: vec![McpSecretInput {
+                name: "TOKEN".into(),
+                value: None,
+            }],
+        }
+    }
+
+    fn expected_of(view: &McpServerView) -> rein_protocol::McpServerExpected {
+        rein_protocol::McpServerExpected {
+            name: view.name.clone(),
+            transport: view.transport.clone(),
+            revision: view.revision.clone(),
+        }
+    }
+
+    async fn editor_hub() -> (Arc<McpHub>, Arc<MemorySecretStore>) {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let hub = Arc::new(
+            McpHub::open(
+                HostId::new("host_a"),
+                Arc::new(SqliteRegistry::open_memory().await.unwrap()),
+                secrets.clone(),
+                UpstreamLimits::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        (hub, secrets)
+    }
+
+    async fn token_of(hub: &McpHub, secrets: &MemorySecretStore, name: &str) -> Option<String> {
+        let record = hub.registry().get(name).await.unwrap()?;
+        let secret = record.transport.secrets().first()?.secret_id.clone();
+        secrets.get(&secret).unwrap()
+    }
+
+    async fn command_of(hub: &McpHub, name: &str) -> Option<String> {
+        match hub.registry().get(name).await.unwrap()?.transport {
+            StoredTransport::Stdio { command, .. } => Some(command),
+            _ => None,
+        }
+    }
+
+    /// Bug (b): Add with a taken name replaced that server's transport and
+    /// secrets. `create` refuses and writes nothing.
+    #[tokio::test]
+    async fn create_never_replaces_a_server_with_the_same_name() {
+        let (hub, secrets) = editor_hub().await;
+        hub.create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        let refused = hub
+            .handle_request(McpRequest::Create {
+                input: stdio("GitHub", "other", Some(secret_value("b"))),
+            })
+            .await;
+        let error = match refused {
+            Err(error) => error,
+            Ok(_) => panic!("a taken name must be refused"),
+        };
+        assert!(matches!(error, HubError::Conflict(ref name) if name == "github"));
+        assert_eq!(error.into_proto().code, ProtoErrorCode::Conflict);
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some("npx"));
+        assert_eq!(
+            token_of(&hub, &secrets, "github").await,
+            Some(secret_value("a"))
+        );
+    }
+
+    /// Bug (a): a save from an editor opened before the server was removed
+    /// elsewhere brought it back. `update` refuses with `NotFound`.
+    #[tokio::test]
+    async fn update_never_brings_back_a_removed_server() {
+        let (hub, _) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        hub.remove("github").await.unwrap();
+        let error = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("uvx")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::NotFound(_)), "{error:?}");
+        assert!(hub.list_servers().await.unwrap().is_empty());
+
+        // A new server added under the same name since is another server:
+        // the old editor is refused, not pointed at it (t3code #52388).
+        let replacement = hub
+            .create(stdio("github", "docker", Some(secret_value("c"))))
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, view.id);
+        let error = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("uvx")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::NotFound(_)), "{error:?}");
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some("docker"));
+    }
+
+    /// Bug (d): an enable switch flipped elsewhere while the editor was open
+    /// was reverted by its save. A patch never carries the switches or tags.
+    #[tokio::test]
+    async fn update_keeps_switches_and_tags_changed_elsewhere() {
+        let (hub, secrets) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        hub.set_enabled("github", Some(HarnessKind::Codex), None, false)
+            .await
+            .unwrap();
+        let saved = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("uvx")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.id, view.id);
+        assert!(
+            !saved
+                .enabled
+                .is_enabled(HarnessKind::Codex, &HostId::new("host_a")),
+            "the switch flipped elsewhere stays off"
+        );
+        assert_eq!(saved.tags, vec!["work".to_owned()]);
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some("uvx"));
+        assert_eq!(
+            token_of(&hub, &secrets, "github").await,
+            Some(secret_value("a")),
+            "a secret given no value keeps the stored one"
+        );
+    }
+
+    /// Two editors open on one server, or one open while another computer
+    /// changes it: the later save is refused and the first change stays.
+    #[tokio::test]
+    async fn update_refuses_a_server_changed_elsewhere() {
+        let (hub, secrets) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        let first = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("uvx")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let error = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("docker")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Changed(ref name) if name == "github"));
+        assert_eq!(error.into_proto().code, ProtoErrorCode::Conflict);
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some("uvx"));
+
+        // Only a secret value changed elsewhere (the transport reads the
+        // same): the revision tells, and the value set there is kept.
+        let mut changed = stdio("github", "uvx", Some(secret_value("b")));
+        changed.tags = vec!["work".into()];
+        hub.upsert(changed).await.unwrap();
+        let error = hub
+            .update(
+                &first.id,
+                &expected_of(&first),
+                rein_protocol::McpServerPatch {
+                    name: Some("gh".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Changed(_)), "{error:?}");
+        assert_eq!(
+            token_of(&hub, &secrets, "github").await,
+            Some(secret_value("b"))
+        );
+        assert!(hub.registry().get("gh").await.unwrap().is_none());
+
+        // Renamed elsewhere: refused too.
+        let current = hub.server("github").await.unwrap();
+        hub.update(
+            &current.id,
+            &expected_of(&current),
+            rein_protocol::McpServerPatch {
+                name: Some("gh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let error = hub
+            .update(
+                &current.id,
+                &expected_of(&current),
+                rein_protocol::McpServerPatch {
+                    transport: Some(command_change("docker")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Changed(ref name) if name == "gh"));
+    }
+
+    /// Two saves from the same snapshot at once: the edit lock lets one
+    /// through and refuses the other, so neither overwrites the other.
+    #[tokio::test]
+    async fn concurrent_saves_from_one_snapshot_let_exactly_one_through() {
+        let (hub, _) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        let expected = expected_of(&view);
+        let patch = |command: &str| rein_protocol::McpServerPatch {
+            transport: Some(command_change(command)),
+            ..Default::default()
+        };
+        let (left, right) = tokio::join!(
+            hub.update(&view.id, &expected, patch("uvx")),
+            hub.update(&view.id, &expected, patch("docker")),
+        );
+        let winner = match (&left, &right) {
+            (Ok(_), Err(HubError::Changed(_))) => "uvx",
+            (Err(HubError::Changed(_)), Ok(_)) => "docker",
+            other => panic!("exactly one save goes through: {other:?}"),
+        };
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some(winner));
+        assert_eq!(hub.list_servers().await.unwrap().len(), 1);
+
+        // Two Adds of one name at once: one server, never a replaced one.
+        let (left, right) = tokio::join!(
+            hub.create(stdio("linear", "npx", Some(secret_value("l")))),
+            hub.create(stdio("linear", "uvx", Some(secret_value("r")))),
+        );
+        assert_eq!(
+            [left.is_ok(), right.is_ok()]
+                .iter()
+                .filter(|ok| **ok)
+                .count(),
+            1
+        );
+        assert_eq!(hub.list_servers().await.unwrap().len(), 2);
+    }
+
+    /// Bug (c): a rename wrote a new server and left the old one, or
+    /// overwrote the server that had the name. Now it renames in place.
+    #[tokio::test]
+    async fn rename_keeps_the_id_secrets_and_shares_and_frees_the_old_name() {
+        let (hub, secrets) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        hub.share("github", HostId::new("host_b"), McpSharePolicy::default())
+            .await
+            .unwrap();
+        let other = hub
+            .create(stdio("gitlab", "glab", Some(secret_value("g"))))
+            .await
+            .unwrap();
+
+        // Onto a taken name: refused, both untouched.
+        let error = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    name: Some("GitLab".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Conflict(ref name) if name == "gitlab"));
+        assert_eq!(command_of(&hub, "gitlab").await.as_deref(), Some("glab"));
+        assert_eq!(command_of(&hub, "github").await.as_deref(), Some("npx"));
+        assert_eq!(hub.server("gitlab").await.unwrap().id, other.id);
+
+        // To a reserved name: refused.
+        let error = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    name: Some("rein".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Name(_)), "{error:?}");
+
+        let renamed = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch {
+                    name: Some("GH".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.id, view.id);
+        assert_eq!(renamed.name, "gh");
+        assert_eq!(
+            renamed.revision, view.revision,
+            "a rename is the same upstream"
+        );
+        assert_eq!(renamed.shared_to, vec![HostId::new("host_b")]);
+        let names: Vec<String> = hub
+            .list_servers()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|server| server.name)
+            .collect();
+        assert_eq!(names, vec!["gh".to_owned(), "gitlab".to_owned()]);
+        assert_eq!(
+            token_of(&hub, &secrets, "gh").await,
+            Some(secret_value("a"))
+        );
+        assert_eq!(
+            token_of(&hub, &secrets, "gitlab").await,
+            Some(secret_value("g"))
+        );
     }
 }

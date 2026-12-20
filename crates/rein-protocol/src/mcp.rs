@@ -361,6 +361,14 @@ pub struct McpServerView {
     /// on); they have no apps.
     #[serde(default = "apps_enabled_default")]
     pub apps_enabled: bool,
+    /// Which upstream this is: an opaque id that changes whenever the
+    /// endpoint or one of its secret values changes, and is kept by a rename
+    /// (ADR-149). An editor sends it back in [`McpServerExpected`] so a save
+    /// is refused when the server changed elsewhere since the editor opened.
+    /// Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
 }
 
 fn apps_enabled_default() -> bool {
@@ -380,6 +388,40 @@ pub struct McpServerInput {
     /// Enable matrix; missing entries default to enabled.
     #[serde(default)]
     pub enabled: McpEnabledMatrix,
+}
+
+/// The fields an editor changed on one server ([`McpRequest::Update`]).
+///
+/// A field left out keeps what the server has now, so a save never puts back
+/// a value the editor only showed: tags and enable switches are not part of
+/// it at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpServerPatch {
+    /// New name. The server keeps its id, secrets, share grants and switches,
+    /// and sync carries the change as a rename. Refused when another server
+    /// has the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// New transport. A secret given no value keeps the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transport: Option<McpTransportInput>,
+}
+
+/// What an editor showed when it opened ([`McpRequest::Update`]). The update
+/// is refused when the server no longer matches it: it was renamed, given
+/// another transport or another secret value elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpServerExpected {
+    /// The server's name then.
+    pub name: String,
+    /// Its transport then.
+    pub transport: McpTransportView,
+    /// Its [`McpServerView::revision`] then, when the daemon gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
 }
 
 /// One server found in a harness's native configuration.
@@ -575,8 +617,11 @@ pub struct AgentToolSettings {
 
 /// One MCP operation from the UI.
 ///
-/// Every mutation is idempotent by name: adding an existing name updates it,
-/// removing a missing name is an error the UI can show as "already gone".
+/// Every mutation is idempotent by name: adding an existing name with
+/// [`McpRequest::Upsert`] updates it, removing a missing name is an error the
+/// UI can show as "already gone". Editors use [`McpRequest::Create`] and
+/// [`McpRequest::Update`] instead, which never overwrite or bring back a
+/// server changed elsewhere.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpRequest {
@@ -813,6 +858,26 @@ pub enum McpRequest {
         tool_call_id: String,
         /// A `ui://` resource URI on the app's own server.
         uri: String,
+    },
+    /// Add one server only when its name is free. A taken name is
+    /// refused with `conflict` and nothing is written. Send only with
+    /// `hello.mcp_edits`; older daemons know only [`Self::Upsert`].
+    Create {
+        /// Full configuration.
+        input: McpServerInput,
+    },
+    /// Change one server an editor opened, named by its id. Refused
+    /// with `not_found` when the server is gone (it is never brought back)
+    /// and with `conflict` when it no longer matches `expected` or a rename's
+    /// name is taken; nothing is written then. Send only with
+    /// `hello.mcp_edits`.
+    Update {
+        /// [`McpServerView::id`] of the server the editor opened.
+        id: String,
+        /// What the editor showed when it opened.
+        expected: McpServerExpected,
+        /// The fields it changed.
+        patch: McpServerPatch,
     },
 }
 
