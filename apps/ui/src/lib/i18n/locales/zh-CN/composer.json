@@ -267,7 +267,8 @@
     "interrupted": "录音在你说完之前就停止了，因此没有添加任何内容。请检查麦克风后重试。",
     "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
     "unavailable": "此设备尚未设置语音输入",
-    "openSettings": "语音设置"
+    "openSettings": "语音设置",
+    "tryAgain": "重试"
   },
   "suggestion": {
     "use": "使用建议",

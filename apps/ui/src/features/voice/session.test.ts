@@ -42,7 +42,12 @@ vi.mock("../attachments/upload", () => {
   return { AttachmentUploader: FakeUploader, describeUploadFailure: () => null };
 });
 
-import { type DictationCallbacks, microphoneFailure, startDictation } from "./session";
+import {
+  type DictationCallbacks,
+  microphoneFailure,
+  retryTranscription,
+  startDictation,
+} from "./session";
 
 await ensureNamespaces(["composer"]);
 
@@ -150,6 +155,55 @@ describe("a recording the host transcribes", () => {
       { timeoutMs: 130_000 },
     );
     expect(out.onText).toHaveBeenCalledWith("ship it");
+  });
+
+  it("keeps a recording the host failed to transcribe, and Try again sends the same audio", async () => {
+    mocks.request.mockRejectedValueOnce(new Error("the relay connection dropped"));
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    await settle();
+    mocks.uploads[0]?.resolve({ id: "blob-first" });
+    await settle();
+    expect(out.onText).not.toHaveBeenCalled();
+    expect(out.onFailure).toHaveBeenCalledTimes(1);
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind).toBe("host");
+    const recording = failure?.kind === "host" ? failure.recording : null;
+    expect(recording).toBeInstanceOf(Blob);
+    expect(await recording?.text()).toBe("audio");
+
+    // Try again: the same bytes go up again (the host deleted its copy) and
+    // the transcript arrives once, with no new recording.
+    mocks.request.mockResolvedValue({ type: "transcription", text: "ship it" });
+    const again = callbacks();
+    retryTranscription(recording as Blob, again);
+    await settle();
+    expect(mocks.uploads).toHaveLength(2);
+    expect(await mocks.uploads[1]?.file.text()).toBe("audio");
+    mocks.uploads[1]?.resolve({ id: "blob-second" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith(
+      { type: "transcribe_audio", blob: "blob-second" },
+      { timeoutMs: 130_000 },
+    );
+    expect(again.onPhase).toHaveBeenCalledWith("transcribing");
+    expect(again.onText).toHaveBeenCalledTimes(1);
+    expect(again.onText).toHaveBeenCalledWith("ship it");
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it("a retry discarded while it uploads cancels the upload and delivers nothing", async () => {
+    const again = callbacks();
+    const retry = retryTranscription(new Blob(["audio"], { type: "audio/webm" }), again);
+    await settle();
+    retry.discard();
+    expect(mocks.uploads[0]?.cancelled).toBe(true);
+    mocks.uploads[0]?.resolve({ id: "blob-late" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "blob-late" });
+    expect(again.onText).not.toHaveBeenCalled();
   });
 
   it("ends with a message, sending nothing, when the recorder fails", async () => {

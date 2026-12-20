@@ -15,6 +15,10 @@ would run into the text around them. Nothing is sent until you send it.
 - If the recording stops by itself (the microphone was unplugged, or the system took it), nothing
   is added and a note says so; a half-finished recording is never transcribed as if you had
   pressed stop.
+- If the host cannot transcribe (the connection dropped, the provider failed or took too long),
+  the recording is kept on this device and the note offers **Try again**, which sends the same
+  recording again instead of making you say it twice. It is kept in memory only, for ten minutes,
+  and dropped when you start a new recording or move to another draft.
 - A recording stops on its own after five minutes, the same limit T3 Code uses.
 - The button is hidden when this device has no way to turn speech into text. Settings → Voice says
   why, and pressing the shortcut then shows a note with a link there.
@@ -51,7 +55,8 @@ A recording travels like an attachment: chunked over the same encrypted connecti
 most 25 MiB; the daemon refuses a larger one from its recorded size, before reading it. The daemon
 sends it as `multipart/form-data` to `{base URL}/audio/transcriptions`
 with the key it stores, gets `{"text": …}` back, answers with the text only, and deletes the
-recording at once (whether or not the transcription worked; the device still has it). The whole
+recording at once (whether or not the transcription worked; the device still has it, and
+**Try again** uploads it again). The whole
 provider call, sending and reading the reply, shares one 120-second deadline; the app waits
 130 seconds, so a slow provider's text still arrives. A recording discarded just as its upload
 finished is deleted with `DiscardRecording` instead of waiting for the daily sweep. The key

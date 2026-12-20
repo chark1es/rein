@@ -8,7 +8,15 @@ import { titleWithShortcut } from "@/lib/keybindings";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
-import { hostDictationReady, useHostDictation, useHostDictationData } from "./dictationStore";
+import {
+  dropFailedRecording,
+  failedRecordingScope,
+  hostDictationReady,
+  keepFailedRecording,
+  takeFailedRecording,
+  useHostDictation,
+  useHostDictationData,
+} from "./dictationStore";
 import {
   canRecord,
   chooseDictationEngine,
@@ -22,6 +30,7 @@ import {
   type DictationFailure,
   type DictationPhase,
   type DictationSession,
+  retryTranscription,
   startDictation,
 } from "./session";
 
@@ -45,7 +54,12 @@ function openVoiceSettings(): void {
   navigate({ kind: "placeholder", surface: "settings", path: "/settings/voice" });
 }
 
-function reportFailure(failure: DictationFailure): void {
+/**
+ * Says why dictation failed. A host failure with its recording kept offers
+ * Try again (`retry`), which sends the same recording again; otherwise it
+ * points at Voice settings.
+ */
+function reportFailure(failure: DictationFailure, retry?: () => void): void {
   const t = i18n.getFixedT(null, "composer", "dictation");
   if (failure.kind === "permission") {
     pushToast({ variant: "error", title: t("failed"), description: t("micDenied") });
@@ -68,7 +82,9 @@ function reportFailure(failure: DictationFailure): void {
     variant: "error",
     title: t("failed"),
     ...(description ? { description } : {}),
-    action: { label: t("openSettings"), onClick: openVoiceSettings },
+    action: retry
+      ? { label: t("tryAgain"), onClick: retry }
+      : { label: t("openSettings"), onClick: openVoiceSettings },
   });
 }
 
@@ -88,6 +104,11 @@ function elapsedLabel(ms: number): string {
  * recording in progress: the microphone is released, the host deletes any
  * upload, and a transcript never lands in a draft the person is not looking
  * at.
+ *
+ * A recording the host failed to transcribe (a relay blip, a provider
+ * error, a timeout) is kept on this device for a while, and the failure
+ * offers Try again, which sends it again rather than losing what was said.
+ * Starting a new recording or moving to another draft drops it.
  */
 export function DictationButton({
   scope,
@@ -158,6 +179,41 @@ export function DictationButton({
     [end, target],
   );
 
+  /** The callbacks every session of this button reports to. */
+  const sessionCallbacks = useCallback(
+    (startedScope: string) => ({
+      onPhase: setPhase,
+      onText: insert,
+      onFailure: (failure: DictationFailure) => {
+        end();
+        if (failure.kind === "host" && failure.recording) {
+          keepFailedRecording(failure.recording, startedScope);
+          reportFailure(failure, () => retryRef.current(startedScope));
+          return;
+        }
+        reportFailure(failure);
+      },
+    }),
+    [end, insert],
+  );
+
+  /** Sends the kept recording for `retryScope` again, if this draft still shows. */
+  const retry = useCallback(
+    (retryScope: string) => {
+      // Gone (the composer closed), busy, or showing another draft: nothing
+      // to put the text in.
+      if (!mounted.current || session.current || retryScope !== scopeRef.current) return;
+      const recording = takeFailedRecording(retryScope);
+      if (!recording) return;
+      sessionScope.current = retryScope;
+      setPhase("transcribing");
+      session.current = retryTranscription(recording, sessionCallbacks(retryScope));
+    },
+    [sessionCallbacks],
+  );
+  const retryRef = useRef(retry);
+  retryRef.current = retry;
+
   const toggle = useCallback(() => {
     if (session.current) {
       if (phase === "listening" || phase === "starting") session.current.finish();
@@ -182,15 +238,10 @@ export function DictationButton({
     const language =
       (typeof navigator !== "undefined" && navigator.language) || i18n.language || "en";
     sessionScope.current = scope;
-    session.current = startDictation(choice.engine, language, {
-      onPhase: setPhase,
-      onText: insert,
-      onFailure: (failure) => {
-        end();
-        reportFailure(failure);
-      },
-    });
-  }, [choice.engine, choice.reason, disabled, end, hostPending, insert, phase, scope, t]);
+    // A new recording replaces one kept for Try again.
+    dropFailedRecording();
+    session.current = startDictation(choice.engine, language, sessionCallbacks(scope));
+  }, [choice.engine, choice.reason, disabled, hostPending, phase, scope, sessionCallbacks, t]);
 
   // The shortcut reaches only the composer that owns the screen.
   useEffect(() => {
@@ -224,10 +275,23 @@ export function DictationButton({
   useEffect(() => {
     if (disabled && session.current) discard();
   }, [disabled, discard]);
+  const shownScope = useRef(scope);
   useEffect(() => {
     if (session.current && sessionScope.current !== scope) discard();
+    // Moving away from a draft drops the recording kept for it.
+    if (shownScope.current !== scope && failedRecordingScope() === shownScope.current) {
+      dropFailedRecording();
+    }
+    shownScope.current = scope;
   }, [scope, discard]);
-  useEffect(() => () => session.current?.discard(), []);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      session.current?.discard();
+    };
+  }, []);
 
   if (!choice.engine && !phase) return null;
 

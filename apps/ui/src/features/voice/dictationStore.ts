@@ -101,3 +101,52 @@ export function useHostDictationData(): void {
 export function hostDictationReady(settings: DictationSettings | null): boolean {
   return Boolean(settings?.generator_id && settings.model);
 }
+
+/**
+ * How long a recording whose transcription failed is kept for Try again. It
+ * stays only on this device, in memory, and is dropped after this.
+ */
+export const FAILED_RECORDING_TTL_MS = 10 * 60 * 1000;
+
+type FailedRecording = { recording: Blob; scope: string; timer: ReturnType<typeof setTimeout> };
+
+let failedRecording: FailedRecording | null = null;
+
+/**
+ * Keeps the last recording whose transcription failed, for the draft
+ * `scope` it was made in, so Try again can send it without recording it
+ * again. Replaces any earlier one.
+ */
+export function keepFailedRecording(recording: Blob, scope: string): void {
+  dropFailedRecording();
+  const kept: FailedRecording = {
+    recording,
+    scope,
+    timer: setTimeout(() => {
+      if (failedRecording === kept) failedRecording = null;
+    }, FAILED_RECORDING_TTL_MS),
+  };
+  failedRecording = kept;
+}
+
+/**
+ * Takes the kept recording for `scope` (it is no longer kept). `null` when
+ * there is none, it expired, or it belongs to another draft.
+ */
+export function takeFailedRecording(scope: string): Blob | null {
+  const kept = failedRecording;
+  if (!kept || kept.scope !== scope) return null;
+  dropFailedRecording();
+  return kept.recording;
+}
+
+/** Forgets the kept recording (a new recording, or its draft went away). */
+export function dropFailedRecording(): void {
+  if (failedRecording) clearTimeout(failedRecording.timer);
+  failedRecording = null;
+}
+
+/** Whether a failed recording is kept, and for which draft; for tests. */
+export function failedRecordingScope(): string | null {
+  return failedRecording?.scope ?? null;
+}
