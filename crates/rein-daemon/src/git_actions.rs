@@ -2271,19 +2271,52 @@ fn commit_input_blocking(
         "--no-renames",
         "--relative",
     ]);
-    if paths.is_some() {
-        args.push("--");
-        if let Some(paths) = &paths {
-            args.extend(paths.iter().map(String::as_str));
-        }
+    // Plan from the per-file line counts first: a staged lockfile rewrite,
+    // SQL dump or minified bundle is named, never read into memory only to
+    // be cut to the first 12k characters.
+    let mut numstat = args.clone();
+    numstat.extend(["--numstat", "-z"]);
+    if let Some(paths) = &paths {
+        numstat.push("--");
+        numstat.extend(paths.iter().map(String::as_str));
     }
-    let diff = git_text(workspace, &args, INPUT_TIMEOUT).map_err(|error| match error {
-        GitActionError::Git(message) => {
-            GitActionError::Git(format!("could not read the diff: {message}"))
+    let plan = plan_diff(&git_bytes(workspace, &numstat, INPUT_TIMEOUT).map_err(
+        |error| match error {
+            GitActionError::Git(message) => {
+                GitActionError::Git(format!("could not read the diff: {message}"))
+            }
+            other => other,
+        },
+    )?);
+    let diff = if plan.read.is_empty() {
+        String::new()
+    } else {
+        args.push("--");
+        args.extend(plan.read.iter().map(String::as_str));
+        git_text(workspace, &args, INPUT_TIMEOUT).map_err(|error| match error {
+            GitActionError::Git(message) => {
+                GitActionError::Git(format!("could not read the diff: {message}"))
+            }
+            other => other,
+        })?
+    };
+    // The names go last and are kept whole: the patch gives up its tail
+    // first.
+    let mut named = String::new();
+    if !plan.named.is_empty() {
+        named.push_str("\n\nLarge or binary changes (names only):\n");
+        for line in plan.named.iter().take(50) {
+            named.push_str("- ");
+            named.push_str(line);
+            named.push('\n');
         }
-        other => other,
-    })?;
-    let mut diff = cap(&diff, DIFF_MAX_CHARS);
+        if plan.named.len() > 50 {
+            named.push_str(&format!("- and {} more\n", plan.named.len() - 50));
+        }
+        named = cap(&named, DIFF_MAX_CHARS / 2);
+    }
+    let mut diff = cap(&diff, DIFF_MAX_CHARS.saturating_sub(named.chars().count()));
+    diff.push_str(&named);
 
     if include_unstaged {
         // Untracked files are named, never read: their contents are not part
@@ -2433,6 +2466,68 @@ fn pull_request_input_with(
         base,
         subjects,
     })
+}
+
+/// Most changed lines one file may have and still have its patch read for a
+/// commit message.
+const DIFF_FILE_MAX_LINES: u64 = 1_500;
+
+/// Most changed lines read across all files; the patch is cut to
+/// [`DIFF_MAX_CHARS`] anyway, so reading far more only costs memory.
+const DIFF_TOTAL_MAX_LINES: u64 = 4_000;
+
+/// Most files whose patch is read, which also bounds the pathspec length
+/// (Windows caps a command line at 32k characters).
+const DIFF_MAX_FILES: usize = 100;
+
+/// Which changed files a commit-message diff reads, and which it only names.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DiffPlan {
+    /// Paths whose patch is read.
+    read: Vec<String>,
+    /// `path (+added −deleted)` or `path (binary)` for files only named.
+    named: Vec<String>,
+}
+
+/// Plans a commit-message diff from `git diff --numstat -z`.
+///
+/// Records are `added<TAB>deleted<TAB>path<NUL>` (with `--no-renames` there
+/// is no rename form); a binary file counts `-`. Files are read in git's order
+/// until the total budget runs out; a binary file, a file over the per-file
+/// budget, and everything past the total are named instead.
+fn plan_diff(numstat: &[u8]) -> DiffPlan {
+    let mut plan = DiffPlan::default();
+    let mut total = 0u64;
+    for record in numstat.split(|byte| *byte == 0) {
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let mut fields = record.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = path.trim_start_matches('\n');
+        if path.is_empty() {
+            continue;
+        }
+        let (Ok(added), Ok(deleted)) = (added.parse::<u64>(), deleted.parse::<u64>()) else {
+            plan.named.push(format!("{path} (binary)"));
+            continue;
+        };
+        let lines = added + deleted;
+        if lines > DIFF_FILE_MAX_LINES
+            || total + lines > DIFF_TOTAL_MAX_LINES
+            || plan.read.len() >= DIFF_MAX_FILES
+        {
+            plan.named.push(format!("{path} (+{added} −{deleted})"));
+            continue;
+        }
+        total += lines;
+        plan.read.push(path.to_owned());
+    }
+    plan
 }
 
 /// Truncates at a character boundary and says so.
