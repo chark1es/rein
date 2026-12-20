@@ -709,8 +709,8 @@ impl MemoryStore {
             .clone()
     }
 
-    /// The pool, for tests that write rows another computer would.
-    #[cfg(test)]
+    /// The pool, for the crate's read-only delivery queries (`withdraw`)
+    /// and for tests that write rows another computer would.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }

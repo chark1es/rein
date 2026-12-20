@@ -124,4 +124,20 @@ excluded: boolean, } | { "type": "stats" } | { "type": "export" } | { "type": "d
 /**
  * Which.
  */
-scope: MemoryDeleteScope, };
+scope: MemoryDeleteScope, } | { "type": "deliveries", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "start_fresh", 
+/**
+ * The threads.
+ */
+thread_ids: Array<ThreadId>, } | { "type": "not_relevant", 
+/**
+ * The memory.
+ */
+id: MemoryId, 
+/**
+ * The thread it was shown in.
+ */
+thread_id: ThreadId, };

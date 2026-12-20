@@ -155,6 +155,12 @@ impl LayerStore {
         Self { store }
     }
 
+    /// The live secret values the store holds now (ADR-243): a layer save
+    /// refuses one, and composition leaves a layer holding one out.
+    pub fn live_secrets(&self) -> std::sync::Arc<dyn rein_core::secrets::LiveSecrets> {
+        self.store.live_secrets()
+    }
+
     /// Every stored layer. There are only a handful, so the daemon keeps
     /// them all in memory and reads this once at start.
     pub async fn all(&self) -> Result<Vec<LayerRow>, MemoryError> {
