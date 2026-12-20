@@ -44,6 +44,14 @@ pub const TITLE_INDEX_DEFAULT_ON: bool = true;
 pub const EVIDENCE_TERMS_IDF: f64 = 4.0;
 /// …or one matched title term with at least this IDF.
 pub const EVIDENCE_TITLE_IDF: f64 = 2.5;
+/// Term evidence must also cover this share of the query's IDF mass (its
+/// [`COVERAGE_TERMS`] rarest terms). Measured by the eval: without it, any
+/// title word in under a tenth of a hundred notes qualified, and injection
+/// precision was 0.45 with 44 % of off-topic prompts injecting.
+pub const EVIDENCE_COVERAGE: f64 = 0.5;
+/// How many of the query's rarest terms the coverage is measured against,
+/// so a long prompt is not held to every word in it.
+pub const COVERAGE_TERMS: usize = 5;
 /// A qualified note must score at least this share of the best one.
 pub const RELATIVE_CUTOFF: f64 = 0.5;
 /// A term in more than this share of the accessible notes is dropped…
@@ -417,26 +425,33 @@ async fn plan(
 
 // ----- the three lists ----------------------------------------------------------
 
-/// The SQL conditions every list shares: the caller's access, then the
-/// mode's filter.
-fn push_conditions(
-    builder: &mut QueryBuilder<'_, Sqlite>,
-    access: &Access,
-    filter: &MemoryFilter,
+/// What every list query shares.
+struct Lists<'a> {
+    store: &'a MemoryStore,
+    access: &'a Access,
+    filter: &'a MemoryFilter,
     mode: Mode,
+    /// Rows each list returns at most.
+    cap: i64,
     now: DateTime<Utc>,
-) {
-    push_access(builder, access);
-    match mode {
-        Mode::Tool => push_filter(builder, filter),
-        Mode::Inject => {
-            builder.push(
-                " AND m.status = 'active' AND m.valid_to IS NULL AND m.superseded_by IS NULL \
-                 AND (m.expires_at IS NULL OR m.expires_at > ",
-            );
-            builder.push_bind(ts(now));
-            builder.push(") AND NOT ");
-            builder.push(OLDER_SIDE_SQL);
+}
+
+impl Lists<'_> {
+    /// The SQL conditions every list shares: the caller's access, then the
+    /// mode's filter.
+    fn conditions(&self, builder: &mut QueryBuilder<'_, Sqlite>) {
+        push_access(builder, self.access);
+        match self.mode {
+            Mode::Tool => push_filter(builder, self.filter),
+            Mode::Inject => {
+                builder.push(
+                    " AND m.status = 'active' AND m.valid_to IS NULL AND m.superseded_by IS NULL \
+                     AND (m.expires_at IS NULL OR m.expires_at > ",
+                );
+                builder.push_bind(ts(self.now));
+                builder.push(") AND NOT ");
+                builder.push(OLDER_SIDE_SQL);
+            }
         }
     }
 }
@@ -482,13 +497,9 @@ fn path_forms(value_lc: &str, cwd_rel: Option<&str>) -> Vec<String> {
 /// List A: notes sharing an anchor. Exact match on the lowercase value; a
 /// path also matches when one is a `/`-suffix of the other.
 async fn anchor_list(
-    store: &MemoryStore,
-    access: &Access,
-    filter: &MemoryFilter,
-    query: &QueryContext<'_>,
+    lists: &Lists<'_>,
+    cwd_rel: Option<&str>,
     anchors: &[Anchor],
-    cap: i64,
-    now: DateTime<Utc>,
 ) -> Result<Vec<(Row0, Vec<String>)>, MemoryError> {
     if anchors.is_empty() {
         return Ok(Vec::new());
@@ -501,7 +512,7 @@ async fn anchor_list(
     for anchor in anchors {
         let value = anchor.value_lc();
         if anchor.kind == AnchorKind::Path {
-            for form in path_forms(&value, query.cwd_rel) {
+            for form in path_forms(&value, cwd_rel) {
                 builder.push(" OR (a.kind = 'path' AND (a.value_lc = ");
                 builder.push_bind(form.clone());
                 builder.push(" OR (length(a.value_lc) > length(");
@@ -527,10 +538,10 @@ async fn anchor_list(
         }
     }
     builder.push(")");
-    push_conditions(&mut builder, access, filter, query.mode, now);
+    lists.conditions(&mut builder);
     builder.push(" GROUP BY m.seq ORDER BY hits DESC, m.id ASC LIMIT ");
-    builder.push_bind(cap);
-    let rows = fetch(store, builder).await?;
+    builder.push_bind(lists.cap);
+    let rows = fetch(lists.store, builder).await?;
     Ok(rows
         .into_iter()
         .map(|(found, row)| {
@@ -551,14 +562,9 @@ async fn anchor_list(
 /// List W: BM25 over title 3, body 1, tags 0.5, search_text 1; every term
 /// first, then any term for what that missed.
 async fn word_list(
-    store: &MemoryStore,
-    access: &Access,
-    filter: &MemoryFilter,
-    mode: Mode,
+    lists: &Lists<'_>,
     terms: &[Term],
     limit: usize,
-    cap: i64,
-    now: DateTime<Utc>,
 ) -> Result<Vec<Row0>, MemoryError> {
     let mut out: Vec<Row0> = Vec::new();
     let mut seen: HashSet<MemoryId> = HashSet::new();
@@ -577,10 +583,10 @@ async fn word_list(
              JOIN memories m ON m.seq = memory_fts.rowid WHERE memory_fts MATCH "
         ));
         builder.push_bind(expression);
-        push_conditions(&mut builder, access, filter, mode, now);
+        lists.conditions(&mut builder);
         builder.push(" ORDER BY score ASC, m.id ASC LIMIT ");
-        builder.push_bind(cap);
-        for (found, _) in fetch(store, builder).await? {
+        builder.push_bind(lists.cap);
+        for (found, _) in fetch(lists.store, builder).await? {
             if seen.insert(found.memory.id.clone()) {
                 out.push(found);
             }
@@ -591,15 +597,7 @@ async fn word_list(
 
 /// List T: identifier-like terms as substrings of titles, identifier forms
 /// and anchors.
-async fn trigram_list(
-    store: &MemoryStore,
-    access: &Access,
-    filter: &MemoryFilter,
-    mode: Mode,
-    trigrams: &[String],
-    cap: i64,
-    now: DateTime<Utc>,
-) -> Result<Vec<Row0>, MemoryError> {
+async fn trigram_list(lists: &Lists<'_>, trigrams: &[String]) -> Result<Vec<Row0>, MemoryError> {
     let Some(expression) = search::trigram_expression(trigrams) else {
         return Ok(Vec::new());
     };
@@ -608,10 +606,10 @@ async fn trigram_list(
          WHERE memory_fts_tri MATCH "
     ));
     builder.push_bind(expression);
-    push_conditions(&mut builder, access, filter, mode, now);
+    lists.conditions(&mut builder);
     builder.push(" ORDER BY memory_fts_tri.rank, m.id ASC LIMIT ");
-    builder.push_bind(cap);
-    Ok(fetch(store, builder)
+    builder.push_bind(lists.cap);
+    Ok(fetch(lists.store, builder)
         .await?
         .into_iter()
         .map(|(found, _)| found)
@@ -647,6 +645,16 @@ struct Evidence {
     matched: Vec<String>,
     idf_sum: f64,
     title_idf: f64,
+    /// The matched IDF over the query's mass.
+    coverage: f64,
+}
+
+/// The IDF mass a note's matches are measured against: the sum of the
+/// query's [`COVERAGE_TERMS`] highest IDFs.
+fn query_mass(plan: &Plan) -> f64 {
+    let mut idfs: Vec<f64> = plan.terms.iter().map(|term| term.idf).collect();
+    idfs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    idfs.iter().take(COVERAGE_TERMS).sum()
 }
 
 fn evidence(plan: &Plan, memory: &Memory) -> Evidence {
@@ -656,6 +664,7 @@ fn evidence(plan: &Plan, memory: &Memory) -> Evidence {
         matched: Vec::new(),
         idf_sum: 0.0,
         title_idf: 0.0,
+        coverage: 0.0,
     };
     for term in &plan.terms {
         let hit = |set: &HashSet<String>| -> Option<f64> {
@@ -677,14 +686,23 @@ fn evidence(plan: &Plan, memory: &Memory) -> Evidence {
             }
         }
     }
+    let mass = query_mass(plan);
+    out.coverage = if mass > 0.0 {
+        (out.idf_sum / mass).min(1.0)
+    } else {
+        0.0
+    };
     out
 }
 
-/// Whether the gate's evidence rule passes (DESIGN §3.5 step 5).
+/// Whether the gate's evidence rule passes (DESIGN §3.5 step 5): an anchor
+/// hit, or terms that cover half the query and are either two uncommon ones
+/// or one rare title word.
 fn qualifies(candidate: &Candidate, evidence: &Evidence) -> bool {
     !candidate.anchors.is_empty()
-        || (evidence.matched.len() >= 2 && evidence.idf_sum >= EVIDENCE_TERMS_IDF)
-        || evidence.title_idf >= EVIDENCE_TITLE_IDF
+        || (evidence.coverage >= EVIDENCE_COVERAGE
+            && ((evidence.matched.len() >= 2 && evidence.idf_sum >= EVIDENCE_TERMS_IDF)
+                || evidence.title_idf >= EVIDENCE_TITLE_IDF))
 }
 
 /// What the missing-file guard found for one note.
@@ -773,10 +791,17 @@ pub async fn retrieve(
     let limit = limit.max(1) as usize;
     let cap = i64::try_from((limit * 4).max(40)).unwrap_or(40);
     let terms: Vec<Term> = plan.terms.iter().map(|term| term.term.clone()).collect();
-    let anchor_rows = anchor_list(store, access, filter, query, &plan.anchors, cap, now).await?;
-    let word_rows = word_list(store, access, filter, query.mode, &terms, limit, cap, now).await?;
-    let trigram_rows =
-        trigram_list(store, access, filter, query.mode, &plan.trigrams, cap, now).await?;
+    let lists = Lists {
+        store,
+        access,
+        filter,
+        mode: query.mode,
+        cap,
+        now,
+    };
+    let anchor_rows = anchor_list(&lists, query.cwd_rel, &plan.anchors).await?;
+    let word_rows = word_list(&lists, &terms, limit).await?;
+    let trigram_rows = trigram_list(&lists, &plan.trigrams).await?;
 
     let mut candidates: HashMap<MemoryId, Candidate> = HashMap::new();
     let mut add = |row: Row0, weight: f64, rank: usize, anchors: Vec<String>| {

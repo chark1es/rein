@@ -1,0 +1,160 @@
+{"id": "q001", "type": "identifier", "project": "rein", "text": "MemoryStore deadlock with two writers", "relevant": ["r-memory-store-writer", "r-sqlite-immediate"]}
+{"id": "q002", "type": "identifier", "project": "rein", "text": "where does WriteTx bump the generation", "relevant": ["r-generation"]}
+{"id": "q003", "type": "identifier", "project": "rein", "text": "begin_write keeps failing under load", "relevant": ["r-sqlite-immediate"]}
+{"id": "q004", "type": "identifier", "project": "rein", "text": "snooze_test failed again on CI", "relevant": ["r-snooze-flake"]}
+{"id": "q005", "type": "identifier", "project": "rein", "text": "secret_get returns undefined on Android", "relevant": ["r-secret-get"]}
+{"id": "q006", "type": "identifier", "project": "rein", "text": "codex rejects additionalContext", "relevant": ["r-codex-additional"]}
+{"id": "q007", "type": "identifier", "project": "rein", "text": "which capability does experimentalApi turn on", "relevant": ["r-codex-additional"]}
+{"id": "q008", "type": "identifier", "project": "rein", "text": "spawn_subagent on another host", "relevant": ["r-subagents"]}
+{"id": "q009", "type": "identifier", "project": "rein", "text": "thread_search misses tool output", "relevant": ["r-thread-search"]}
+{"id": "q010", "type": "identifier", "project": "rein", "text": "SQLITE_BUSY from memory writes", "relevant": ["r-memory-store-writer", "r-sqlite-immediate"]}
+{"id": "q011", "type": "identifier", "project": "orbit", "text": "is the RateLimiter shared between handlers?", "relevant": ["o-rate-limit"]}
+{"id": "q012", "type": "identifier", "project": "orbit", "text": "does WithTx roll back on error", "relevant": ["o-tx-helper"]}
+{"id": "q013", "type": "identifier", "project": "orbit", "text": "NewLRU panics on the first Set", "relevant": ["o-nil-map"]}
+{"id": "q014", "type": "identifier", "project": "orbit", "text": "use ListOrderItemsByOrderIDs in the handler", "relevant": ["o-n-plus-one"]}
+{"id": "q015", "type": "identifier", "project": "orbit", "text": "webhook.ConstructEvent keeps returning an error", "relevant": ["o-stripe-webhook"]}
+{"id": "q016", "type": "identifier", "project": "orbit", "text": "uuid.NewV7 or v4 for the new table", "relevant": ["o-uuid"]}
+{"id": "q017", "type": "identifier", "project": "orbit", "text": "websearch_to_tsquery returns nothing for short words", "relevant": ["o-search"]}
+{"id": "q018", "type": "identifier", "project": "orbit", "text": "TestWebsocketBroadcast failed on main", "relevant": ["o-flaky-ws"]}
+{"id": "q019", "type": "identifier", "project": "ledger", "text": "transform_orders prints a warning about copies", "relevant": ["l-pandas-copy"]}
+{"id": "q020", "type": "identifier", "project": "ledger", "text": "daily_ledger_dag ran hundreds of times overnight", "relevant": ["l-airflow-catchup", "l-dag-schedule"]}
+{"id": "q021", "type": "identifier", "project": "ledger", "text": "how long does a full refresh of fct_transactions take", "relevant": ["l-incremental"]}
+{"id": "q022", "type": "identifier", "project": "ledger", "text": "monthly_rollup is slow again", "relevant": ["l-polars"]}
+{"id": "q023", "type": "identifier", "project": "ledger", "text": "tz_localize for the bank timestamps", "relevant": ["l-tz"]}
+{"id": "q024", "type": "identifier", "project": "mono", "text": "InvoiceNumberService under concurrent requests", "relevant": ["m-invoice-number"]}
+{"id": "q025", "type": "identifier", "project": "mono", "text": "InvoiceRepository blocks the event loop", "relevant": ["m-kotlin-coroutines"]}
+{"id": "q026", "type": "identifier", "project": "mono", "text": "StripeGateway in staging", "relevant": ["m-stripe-billing"]}
+{"id": "q027", "type": "identifier", "project": "mono", "text": "TenantFilter returns 400 for the cron job", "relevant": ["m-tenant-header"]}
+{"id": "q028", "type": "identifier", "project": "mono", "text": "call revalidateTag after a plan change", "relevant": ["m-cache-tags"]}
+{"id": "q029", "type": "identifier", "project": "mono", "text": "where is FAIL_ON_UNKNOWN_PROPERTIES set", "relevant": ["m-jackson"]}
+{"id": "q030", "type": "identifier", "project": "tiny", "text": "add a flag to the Args struct", "relevant": ["t-clap"], "access": "project"}
+{"id": "q031", "type": "path", "project": "rein", "text": "crates/rein-memory/src/store.rs", "relevant": ["r-memory-store-writer"]}
+{"id": "q032", "type": "path", "project": "rein", "text": "change the quoting in search.rs", "relevant": ["r-fts-hostile"]}
+{"id": "q033", "type": "path", "project": "rein", "text": "render.rs escaping rules", "relevant": ["r-render-escape"]}
+{"id": "q034", "type": "path", "project": "rein", "text": "add a key under apps/ui/src/i18n/locales", "relevant": ["r-i18n"]}
+{"id": "q035", "type": "path", "project": "rein", "text": "thread_search.rs entry cap", "relevant": ["r-thread-search"]}
+{"id": "q036", "type": "path", "project": "rein", "text": "format apps/desktop/src-tauri/Cargo.toml crate", "relevant": ["r-fmt-manifest"]}
+{"id": "q037", "type": "path", "project": "rein", "text": "update docs/provider-switch.md", "relevant": ["r-provider-switch"]}
+{"id": "q038", "type": "path", "project": "rein", "text": "apps/ui/src/features/memory/MemoryPage.css selectors", "relevant": ["r-specificity"]}
+{"id": "q039", "type": "path", "project": "orbit", "text": "internal/db/pool.go", "relevant": ["o-pgx-pool"]}
+{"id": "q040", "type": "path", "project": "orbit", "text": "internal/api/orders.go", "relevant": ["o-ctx-timeout", "o-idempotency"]}
+{"id": "q041", "type": "path", "project": "orbit", "text": "ratelimit.go burst size", "relevant": ["o-rate-limit"]}
+{"id": "q042", "type": "path", "project": "orbit", "text": "cmd/server/main.go shutdown", "relevant": ["o-graceful", "o-timeouts"]}
+{"id": "q043", "type": "path", "project": "orbit", "text": "internal/cache/lru.go", "relevant": ["o-nil-map"]}
+{"id": "q044", "type": "path", "project": "orbit", "text": "regenerate from api/openapi.yaml", "relevant": ["o-openapi"]}
+{"id": "q045", "type": "path", "project": "ledger", "text": "ledger/ingest/bank.py", "relevant": ["l-tz"]}
+{"id": "q046", "type": "path", "project": "ledger", "text": "ledger/reconcile/match.py tolerance", "relevant": ["l-reconcile"]}
+{"id": "q047", "type": "path", "project": "ledger", "text": "add a column mapping in ledger/ingest/schema.py", "relevant": ["l-key-error"]}
+{"id": "q048", "type": "path", "project": "ledger", "text": "categories.py loops forever", "relevant": ["l-recursion"]}
+{"id": "q049", "type": "path", "project": "ledger", "text": "docker/scheduler.Dockerfile base image", "relevant": ["l-docker"]}
+{"id": "q050", "type": "path", "project": "mono", "text": "apps/web/next.config.js", "relevant": ["m-next-image"]}
+{"id": "q051", "type": "path", "project": "mono", "text": "src/components/Clock.tsx", "relevant": ["m-hydration"], "cwd": "apps/web"}
+{"id": "q052", "type": "path", "project": "mono", "text": "services/billing/src/main/kotlin/billing/InvoiceRepository.kt", "relevant": ["m-kotlin-coroutines"]}
+{"id": "q053", "type": "path", "project": "mono", "text": "packages/ui/tokens.json", "relevant": ["m-ui-tokens"]}
+{"id": "q054", "type": "path", "project": "mono", "text": "validation in apps/web/src/env.ts", "relevant": ["m-env-web"]}
+{"id": "q055", "type": "path", "project": "tiny", "text": "src/db.rs", "relevant": ["t-sqlite", "t-panic"], "access": "project"}
+{"id": "q056", "type": "error", "project": "rein", "text": "database is locked", "relevant": ["r-sqlite-immediate"]}
+{"id": "q057", "type": "error", "project": "rein", "text": "stopping the dev server exits 144", "relevant": ["r-pkill"]}
+{"id": "q058", "type": "error", "project": "rein", "text": "-32600 turn/start.additionalContext requires experimentalApi capability", "relevant": ["r-codex-additional"]}
+{"id": "q059", "type": "error", "project": "orbit", "text": "ERROR: deadlock detected (SQLSTATE 40P01)", "relevant": ["o-deadlock"]}
+{"id": "q060", "type": "error", "project": "orbit", "text": "listen tcp :8080: bind: address already in use", "relevant": ["o-port"]}
+{"id": "q061", "type": "error", "project": "orbit", "text": "panic: assignment to entry in nil map", "relevant": ["o-nil-map"]}
+{"id": "q062", "type": "error", "project": "orbit", "text": "dial tcp 127.0.0.1:6379: connect: connection refused", "relevant": ["o-conn-refused"]}
+{"id": "q063", "type": "error", "project": "orbit", "text": "goose: dirty database version 42", "relevant": ["o-goose-dirty"]}
+{"id": "q064", "type": "error", "project": "orbit", "text": "context canceled all over the logs", "relevant": ["o-ctx-canceled"]}
+{"id": "q065", "type": "error", "project": "ledger", "text": "KeyError: 'amount'", "relevant": ["l-key-error"]}
+{"id": "q066", "type": "error", "project": "ledger", "text": "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe4", "relevant": ["l-unicode"]}
+{"id": "q067", "type": "error", "project": "ledger", "text": "MemoryError reading transactions.csv", "relevant": ["l-memory-error"]}
+{"id": "q068", "type": "error", "project": "ledger", "text": "RecursionError: maximum recursion depth exceeded", "relevant": ["l-recursion"]}
+{"id": "q069", "type": "error", "project": "ledger", "text": "snowflake Connection timed out from the airflow worker", "relevant": ["l-conn-timeout"]}
+{"id": "q070", "type": "error", "project": "ledger", "text": "SettingWithCopyWarning: A value is trying to be set on a copy of a slice", "relevant": ["l-pandas-copy"]}
+{"id": "q071", "type": "error", "project": "mono", "text": "Error: Hydration failed because the initial UI does not match what was rendered on the server", "relevant": ["m-hydration"]}
+{"id": "q072", "type": "error", "project": "mono", "text": "FATAL ERROR: JavaScript heap out of memory", "relevant": ["m-oom-build"]}
+{"id": "q073", "type": "error", "project": "mono", "text": "Module not found: Can't resolve '@acme/ui'", "relevant": ["m-module-not-found"]}
+{"id": "q074", "type": "error", "project": "mono", "text": "com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException", "relevant": ["m-jackson"]}
+{"id": "q075", "type": "error", "project": "mono", "text": "java.lang.NullPointerException at InvoiceService.kt:88", "relevant": ["m-null-pointer"]}
+{"id": "q076", "type": "concept", "project": "rein", "text": "why we don't use pkill to stop servers", "relevant": ["r-pkill"]}
+{"id": "q077", "type": "concept", "project": "rein", "text": "how should I run long cargo builds on the shared box", "relevant": ["r-cargo-load", "r-target-dir", "g-linux-box"]}
+{"id": "q078", "type": "concept", "project": "rein", "text": "lint fails in CI even though biome passed", "relevant": ["r-biome-cwd"]}
+{"id": "q079", "type": "concept", "project": "rein", "text": "how do phone UI updates ship", "relevant": ["r-ota"]}
+{"id": "q080", "type": "concept", "project": "rein", "text": "what happens to the system prompt when claude resumes", "relevant": ["r-claude-snapshot"]}
+{"id": "q081", "type": "concept", "project": "rein", "text": "how are releases tagged", "relevant": ["r-release-tag"]}
+{"id": "q082", "type": "concept", "project": "rein", "text": "where is rein-connect deployed", "relevant": ["r-relay-deploy"]}
+{"id": "q083", "type": "concept", "project": "rein", "text": "what does memory_remember do with near-duplicates", "relevant": ["r-near-dup"]}
+{"id": "q084", "type": "concept", "project": "rein", "text": "are notes written after a web fetch saved directly", "relevant": ["r-external-ctx"]}
+{"id": "q085", "type": "concept", "project": "orbit", "text": "how do we store money amounts", "relevant": ["o-money"]}
+{"id": "q086", "type": "concept", "project": "orbit", "text": "how does pagination work on list endpoints", "relevant": ["o-pagination"]}
+{"id": "q087", "type": "concept", "project": "orbit", "text": "where does production config come from", "relevant": ["o-env"]}
+{"id": "q088", "type": "concept", "project": "orbit", "text": "how are the SQL queries written", "relevant": ["o-sqlc"]}
+{"id": "q089", "type": "concept", "project": "orbit", "text": "how long do sessions last", "relevant": ["o-redis-ttl"]}
+{"id": "q090", "type": "concept", "project": "ledger", "text": "how are python dependencies managed", "relevant": ["l-poetry"]}
+{"id": "q091", "type": "concept", "project": "ledger", "text": "how do we avoid float rounding in amounts", "relevant": ["l-decimal"]}
+{"id": "q092", "type": "concept", "project": "ledger", "text": "what happens to raw files after 90 days", "relevant": ["l-s3"]}
+{"id": "q093", "type": "concept", "project": "ledger", "text": "how are IBANs protected", "relevant": ["l-pii"]}
+{"id": "q094", "type": "concept", "project": "ledger", "text": "when does the daily DAG run", "relevant": ["l-dag-schedule"]}
+{"id": "q095", "type": "concept", "project": "mono", "text": "how do I build just the web app", "relevant": ["m-turbo"]}
+{"id": "q096", "type": "concept", "project": "mono", "text": "how are billing database migrations managed", "relevant": ["m-flyway"]}
+{"id": "q097", "type": "concept", "project": "mono", "text": "how does the web app talk to billing", "relevant": ["m-billing-api"]}
+{"id": "q098", "type": "concept", "project": "mono", "text": "how do we version the shared packages", "relevant": ["m-changesets"]}
+{"id": "q099", "type": "concept", "project": "rein", "text": "how should commit signing be set up", "relevant": ["g-commit-signing"]}
+{"id": "q100", "type": "concept", "project": "mono", "text": "should I add a dependency for this small helper", "relevant": ["g-deps"]}
+{"id": "q101", "type": "paraphrase", "project": "rein", "text": "the reminder test breaks late in the day", "relevant": ["r-snooze-flake"]}
+{"id": "q102", "type": "paraphrase", "project": "rein", "text": "the app logs me out every time I reopen it on my phone", "relevant": ["r-secret-get"]}
+{"id": "q103", "type": "paraphrase", "project": "rein", "text": "killing the dev server also closed my terminal", "relevant": ["r-pkill"]}
+{"id": "q104", "type": "paraphrase", "project": "rein", "text": "formatter passes locally but the pipeline complains about style", "relevant": ["r-biome-cwd"]}
+{"id": "q105", "type": "paraphrase", "project": "rein", "text": "builds collide when several agents compile at once", "relevant": ["r-target-dir"]}
+{"id": "q106", "type": "paraphrase", "project": "rein", "text": "my branch was way behind when I began", "relevant": ["r-stale-worktree"]}
+{"id": "q107", "type": "paraphrase", "project": "rein", "text": "the PR got merged before anything was verified", "relevant": ["r-pr-merge"]}
+{"id": "q108", "type": "paraphrase", "project": "rein", "text": "the window controls look wrong on Windows", "relevant": ["r-titlebar"]}
+{"id": "q109", "type": "paraphrase", "project": "rein", "text": "the chat list re-renders while the answer streams in", "relevant": ["r-perf-sidebar"]}
+{"id": "q110", "type": "paraphrase", "project": "orbit", "text": "slow database calls keep running after the user leaves", "relevant": ["o-ctx-timeout"]}
+{"id": "q111", "type": "paraphrase", "project": "orbit", "text": "two checkouts blocked each other in the database", "relevant": ["o-deadlock"]}
+{"id": "q112", "type": "paraphrase", "project": "orbit", "text": "pods restarted while the schema was updating", "relevant": ["o-k8s-probe"]}
+{"id": "q113", "type": "paraphrase", "project": "orbit", "text": "opening the orders page fires hundreds of queries", "relevant": ["o-n-plus-one"]}
+{"id": "q114", "type": "paraphrase", "project": "orbit", "text": "customers submitting the same purchase twice", "relevant": ["o-idempotency"]}
+{"id": "q115", "type": "paraphrase", "project": "ledger", "text": "the scheduler ran the job for every past day", "relevant": ["l-airflow-catchup"]}
+{"id": "q116", "type": "paraphrase", "project": "ledger", "text": "times from the bank are an hour off", "relevant": ["l-tz"]}
+{"id": "q117", "type": "paraphrase", "project": "ledger", "text": "the same payment shows up twice after re-running the import", "relevant": ["l-dup-tx"]}
+{"id": "q118", "type": "paraphrase", "project": "ledger", "text": "the bank changed its spreadsheet headings", "relevant": ["l-key-error"]}
+{"id": "q119", "type": "paraphrase", "project": "ledger", "text": "garbled umlauts when reading statements", "relevant": ["l-unicode"]}
+{"id": "q120", "type": "paraphrase", "project": "mono", "text": "server and browser show different clock values", "relevant": ["m-hydration"]}
+{"id": "q121", "type": "paraphrase", "project": "mono", "text": "the CI build crashes for lack of RAM", "relevant": ["m-oom-build"]}
+{"id": "q122", "type": "paraphrase", "project": "mono", "text": "billing threads all stuck waiting on the database", "relevant": ["m-kotlin-coroutines"]}
+{"id": "q123", "type": "paraphrase", "project": "mono", "text": "two local servers fight over the same port", "relevant": ["m-port-clash"]}
+{"id": "q124", "type": "paraphrase", "project": "rein", "text": "keep replies short and lead with what to run", "relevant": ["g-terse"]}
+{"id": "q125", "type": "paraphrase", "project": "orbit", "text": "don't overwrite history on branches others use", "relevant": ["g-no-force-push"]}
+{"id": "q126", "type": "offtopic", "project": "rein", "text": "write a haiku about autumn", "relevant": []}
+{"id": "q127", "type": "offtopic", "project": "rein", "text": "rename this variable to something clearer", "relevant": []}
+{"id": "q128", "type": "offtopic", "project": "rein", "text": "what's the capital of Australia", "relevant": []}
+{"id": "q129", "type": "offtopic", "project": "rein", "text": "explain monads simply", "relevant": []}
+{"id": "q130", "type": "offtopic", "project": "rein", "text": "summarize the last message", "relevant": []}
+{"id": "q131", "type": "offtopic", "project": "rein", "text": "refactor this into smaller functions", "relevant": []}
+{"id": "q132", "type": "offtopic", "project": "orbit", "text": "translate this paragraph into French", "relevant": []}
+{"id": "q133", "type": "offtopic", "project": "orbit", "text": "make the button blue", "relevant": []}
+{"id": "q134", "type": "offtopic", "project": "orbit", "text": "thanks, that works", "relevant": []}
+{"id": "q135", "type": "offtopic", "project": "orbit", "text": "tell me a joke", "relevant": []}
+{"id": "q136", "type": "offtopic", "project": "orbit", "text": "what time is it in Tokyo", "relevant": []}
+{"id": "q137", "type": "offtopic", "project": "orbit", "text": "list three sorting algorithms", "relevant": []}
+{"id": "q138", "type": "offtopic", "project": "ledger", "text": "draft an email to the team about Friday's offsite", "relevant": []}
+{"id": "q139", "type": "offtopic", "project": "ledger", "text": "convert this list to a table", "relevant": []}
+{"id": "q140", "type": "offtopic", "project": "ledger", "text": "what does this regex do: ^a+b$", "relevant": []}
+{"id": "q141", "type": "offtopic", "project": "ledger", "text": "how many days until christmas", "relevant": []}
+{"id": "q142", "type": "offtopic", "project": "ledger", "text": "add a docstring to this function", "relevant": []}
+{"id": "q143", "type": "offtopic", "project": "ledger", "text": "can you make this faster", "relevant": []}
+{"id": "q144", "type": "offtopic", "project": "mono", "text": "reverse a linked list in place", "relevant": []}
+{"id": "q145", "type": "offtopic", "project": "mono", "text": "suggest names for a cat", "relevant": []}
+{"id": "q146", "type": "offtopic", "project": "mono", "text": "fix the typo in the README", "relevant": []}
+{"id": "q147", "type": "offtopic", "project": "mono", "text": "what is the difference between TCP and UDP", "relevant": []}
+{"id": "q148", "type": "offtopic", "project": "mono", "text": "continue", "relevant": []}
+{"id": "q149", "type": "offtopic", "project": "mono", "text": "what's a good playlist for focus", "relevant": []}
+{"id": "q150", "type": "offtopic", "project": "tiny", "text": "explain this code", "relevant": []}
+{"id": "q151", "type": "guard", "project": "rein", "text": "where are the release signing keys ~/.rein-release-secrets/keys.json", "relevant": ["rg-secrets"], "files": [], "inject": ["rg-secrets"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q152", "type": "guard", "project": "rein", "text": "crates/rein-daemon/src/threads.rs imports", "relevant": ["rg-rename"], "files": ["crates/rein-daemon/src/threads/mod.rs"], "inject": ["rg-rename"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q153", "type": "guard", "project": "rein", "text": "why is target/debug/reind so big", "relevant": ["rg-binary"], "files": [], "inject": ["rg-binary"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q154", "type": "guard", "project": "rein", "text": "is crates/rein-daemon/src/poller.rs still used", "relevant": [], "files": [], "inject": [], "not_inject": ["rg-poller"], "flagged": ["rg-poller"], "cleared": []}
+{"id": "q155", "type": "guard", "project": "rein", "text": "bring back crates/rein-daemon/src/poller.rs", "relevant": ["rg-poller"], "files": ["crates/rein-daemon/src/poller.rs"], "inject": ["rg-poller"], "not_inject": [], "flagged": [], "cleared": ["rg-poller"]}
+{"id": "q156", "type": "guard", "project": "rein", "text": "change /etc/rein/reind.toml defaults", "relevant": ["rg-etc"], "files": [], "inject": ["rg-etc"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q157", "type": "guard", "project": "rein", "text": "which files match crates/*/tests/*.rs", "relevant": ["rg-glob"], "files": [], "inject": ["rg-glob"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q158", "type": "guard", "project": "rein", "text": "node_modules/@tauri-apps/api/package.json patch", "relevant": ["rg-node-modules"], "files": [], "inject": ["rg-node-modules"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q159", "type": "guard", "project": "rein", "text": "load ../rein-fixtures/data.json", "relevant": ["rg-dotdot"], "files": [], "inject": ["rg-dotdot"], "not_inject": [], "flagged": [], "cleared": []}
+{"id": "q160", "type": "guard", "project": "rein", "text": "edit apps/ui/src/styles/tokens.css", "relevant": ["g-tokens-css"], "files": [], "inject": ["g-tokens-css"], "not_inject": [], "flagged": [], "cleared": []}

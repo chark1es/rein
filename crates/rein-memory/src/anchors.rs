@@ -533,6 +533,13 @@ fn token(word: &str, out: &mut Collector) {
     let bare = word.trim_end_matches("()");
     if is_symbol(bare) {
         out.push(AnchorKind::Symbol, bare);
+        // `MemoryStore::begin_write` also names `MemoryStore` and
+        // `begin_write`, so a prompt naming either finds it.
+        if bare.contains("::") {
+            for part in bare.split("::").filter(|part| is_symbol(part)) {
+                out.push(AnchorKind::Symbol, part);
+            }
+        }
     }
 }
 
@@ -879,6 +886,7 @@ mod tests {
                 "MemoryStore",
                 "begin_write",
                 "rein_memory::store",
+                "rein_memory",
                 "parseJson"
             ]
         );
