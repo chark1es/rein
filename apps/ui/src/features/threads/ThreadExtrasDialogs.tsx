@@ -26,7 +26,7 @@ import {
   threadTarget,
   useApp,
 } from "@/lib/store/appStore";
-import { LOCAL_MACHINE } from "@/lib/store/machines";
+import { LOCAL_MACHINE, stableThreadId } from "@/lib/store/machines";
 import { ComputerMoveDialog } from "./ComputerMoveDialog";
 import { useComputerMove } from "./computerMove";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
@@ -177,6 +177,9 @@ function AskSideForm({ id }: { id: string }) {
     // The dialog can be closed while the side chat starts: a person who then
     // opened something else stays there.
     const mark = screenMark();
+    // Named before the wait, so Open brings the thread's own computer back
+    // to the front if another one came forward meanwhile (ADR-115).
+    const { key } = threadTarget(id);
     const sideChat = await startSideChat(id, start, question);
     setBusy(false);
     if (sideChat) {
@@ -185,7 +188,7 @@ function AskSideForm({ id }: { id: string }) {
         mark,
         sideChat,
         { title: t("thread:sideChat.ready"), openLabel: t("thread:sideChat.open") },
-        () => showSideChat(id, sideChat),
+        () => showSideChat(stableThreadId(id, key), stableThreadId(sideChat, key)),
       );
     }
   };

@@ -21,12 +21,22 @@ const daemon = vi.hoisted(() => ({
   commitAs: null as string | null,
   /** Binary listeners of every module copy's frame router. */
   binary: new Set<(data: ArrayBuffer) => void>(),
+  /** How many clients `getClient` handed out, and which one took each request. */
+  clients: 0,
+  via: [] as { type: string; client: number }[],
 }));
 
 vi.mock("./picker", () => ({ pickWithDesktop: () => Promise.resolve([]) }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({
+  getClient: () => {
+    daemon.clients += 1;
+    return clientNumbered(daemon.clients);
+  },
+}));
+
+function clientNumbered(number: number) {
+  return {
     onBinary: (listener: (data: ArrayBuffer) => void) => {
       daemon.binary.add(listener);
       return () => daemon.binary.delete(listener);
@@ -43,6 +53,7 @@ vi.mock("@/lib/store/appStore", () => ({
     },
     request: (request: Request) => {
       daemon.requests.push(request as { type: string });
+      daemon.via.push({ type: request.type, client: number });
       if (daemon.commitAs && request.type === "begin_upload") {
         return Promise.resolve({
           type: "upload_started",
@@ -87,8 +98,8 @@ vi.mock("@/lib/store/appStore", () => ({
       // Uploads stay in flight: the tests look at what is stored meanwhile.
       return new Promise(() => undefined);
     },
-  }),
-}));
+  };
+}
 
 type Hook = typeof import("./use-attachments");
 let latest: ReturnType<Hook["useAttachmentDrafts"]> | undefined;
@@ -155,6 +166,7 @@ beforeEach(() => {
   daemon.swept.clear();
   daemon.commitAs = null;
   daemon.binary.clear();
+  daemon.via = [];
   URL.createObjectURL = vi.fn(() => "blob:preview");
   URL.revokeObjectURL = vi.fn();
 });
@@ -351,6 +363,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     // A reload the next day: the daemon swept the file, the draft kept it.
     cleanup();
     daemon.requests = [];
+    daemon.via = [];
     daemon.swept.add(ID);
     const NEW_ID = "ef".repeat(32);
     daemon.commitAs = NEW_ID;
@@ -364,6 +377,10 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(submission?.keys).toEqual([key]);
     expect(requested("begin_upload")).toBe(1);
     expect(latest?.failed).toBe(false);
+    // The computer that answered the check took the upload again.
+    const checkedOn = daemon.via.find((call) => call.type === "get_blob")?.client;
+    expect(checkedOn).toBeDefined();
+    expect(daemon.via.find((call) => call.type === "begin_upload")?.client).toBe(checkedOn);
   });
 
   it("keeps a restored reference's missing thumbnail from being asked for", async () => {

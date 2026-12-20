@@ -96,6 +96,36 @@ describe("storedSetting", () => {
   });
 });
 
+describe("a full store", () => {
+  it("gives up the spare file copies kept with drafts before a setting", () => {
+    const tray = "rein.attachments.v1.thread%3Ahost_a%1Fth_1";
+    const blob = { id: "ab".repeat(32), name: "shot.png", mime: "image/png", size: 3 };
+    window.localStorage.setItem(
+      tray,
+      JSON.stringify({
+        updatedAt: 1,
+        items: [{ name: "shot.png", mime: "image/png", size: 3, blob, data: "AQID" }],
+      }),
+    );
+    // Storage refuses the setting while a spare copy takes the room.
+    const setting = storedSetting<Record<string, number>>({
+      key: "test.full",
+      read: () => (stored("test.full") as Record<string, number> | null) ?? {},
+      write: (value) => {
+        if (window.localStorage.getItem(tray)?.includes('"data"')) throw new Error("quota");
+        window.localStorage.setItem("test.full", JSON.stringify(value));
+      },
+      onChange: () => undefined,
+    });
+    setting.update((latest) => ({ ...latest, a: 1 }));
+    expect(stored("test.full")).toEqual({ a: 1 });
+    expect(stored(tray)).toEqual({
+      updatedAt: 1,
+      items: [{ name: "shot.png", mime: "image/png", size: 3, blob }],
+    });
+  });
+});
+
 describe("settings saved by several tabs", () => {
   it("keeps a shortcut another tab rebound, and refuses its chord here", () => {
     otherTabWrites("rein.keybindings", { "thread.new": "mod+shift+u" });

@@ -73,6 +73,7 @@ import {
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
+import { forgetSpareBytes } from "@/lib/spareBytes";
 import {
   bringMachineToFront,
   clientFor,
@@ -2116,8 +2117,10 @@ function endLocalSession(): void {
   // Saved threads belong to the account: none stay readable after leaving it,
   // whether by signing out or by deleting the account (ADR-094).
   void forgetSavedThreads();
-  // Images downloaded for the account go with it too.
+  // Images downloaded for the account go with it too, and so do the file
+  // bytes kept with drafts; the drafts keep their references.
   clearBlobCache();
+  forgetSpareBytes();
   forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();

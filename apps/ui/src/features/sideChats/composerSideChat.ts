@@ -6,7 +6,8 @@
 import { startSideChat } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
-import { getState, openWhereStarted, screenMark } from "@/lib/store/appStore";
+import { getState, openWhereStarted, screenMark, threadTarget } from "@/lib/store/appStore";
+import { stableThreadId } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
 import { openSideChatAsk, showSideChat } from "./sideChatStore";
 import { parseSideChatCommand, sideChatStart } from "./sideChats";
@@ -48,13 +49,16 @@ export async function sendAsSideChat(
   }
   // A person who opened something else while it started stays there.
   const mark = screenMark();
+  // The thread's computer, named before the wait: a person who brings another
+  // computer to the front meanwhile opens it from the toast on its own one.
+  const { key } = threadTarget(thread.thread_id);
   const id = await startSideChat(thread.thread_id, start, question);
   if (!id) return "kept";
   openWhereStarted(
     mark,
     id,
     { title: i18n.t("thread:sideChat.ready"), openLabel: i18n.t("thread:sideChat.open") },
-    () => showSideChat(thread.thread_id, id),
+    () => showSideChat(stableThreadId(thread.thread_id, key), stableThreadId(id, key)),
   );
   return "asked";
 }

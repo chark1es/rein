@@ -4136,7 +4136,11 @@ chip.
   at most 768 KiB and the tray's bytes stay within 1 MiB. A reload uploads it again from those
   bytes once the host is reachable; blobs are addressed by content, so this never stores the
   file twice. A larger file in flight at the reload is lost; it is stored by reference the
-  moment it commits, and bytes leave storage once the file commits.
+  moment it commits. A committed file keeps a spare copy of its bytes beside the reference (to
+  upload again after the daemon's sweep) under the same caps and one 1.5 MiB budget across all
+  trays, newest trays first (`lib/spareBytes.ts`). Spare copies are a convenience: a draft,
+  tray or setting write the quota refuses gives up other trays' spare copies and tries again,
+  and sign-out forgets them all, keeping the references.
 
 **A submission is a snapshot.** When Send (a thread) or Start (a new-thread draft) is pressed,
 the composer takes one snapshot: the target (the thread, or the host and folder slot), for a

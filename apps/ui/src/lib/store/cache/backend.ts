@@ -165,9 +165,20 @@ export function indexedDbBackend(
       if (!isClosedConnection(error)) throw error;
       // The connection was closed under us: open a new one, once.
       if (opening === pending) opening = null;
+      let reopened: IDBDatabase;
       try {
-        return await transact<T>(await database(), store, mode, work);
+        reopened = await database();
       } catch {
+        // IndexedDB will not open again: the rest of this page keeps rows in memory.
+        fallback ??= memoryBackend();
+        return inMemory(fallback);
+      }
+      try {
+        return await transact<T>(reopened, store, mode, work);
+      } catch (retryError) {
+        // Any other failure (a full quota, an abort) is this one request's,
+        // reported as before; only a connection closed again gives up on it.
+        if (!isClosedConnection(retryError)) throw retryError;
         fallback ??= memoryBackend();
         return inMemory(fallback);
       }

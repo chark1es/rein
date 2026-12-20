@@ -1,4 +1,5 @@
 import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
+import { ATTACHMENT_KEY_PREFIX, boundSpareBytes, freeSpareBytes } from "@/lib/spareBytes";
 
 /**
  * Composer attachments kept on this device, beside the draft text, so a tray
@@ -13,14 +14,16 @@ import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/draf
  * reload can finish the upload; a larger one in flight at reload is lost,
  * and its blob reference is stored the moment it commits.
  *
- * Every tray has its own localStorage key. Storage is bounded three ways: a
- * byte cap per file and per tray, a cap on stored trays (oldest dropped), and
- * the text drafts' age limit. A write the quota refuses gives up stored bytes
- * from the last file back until it fits; when nothing fits, the stored record
- * keeps only the items still in the tray.
+ * Every tray has its own localStorage key. Storage is bounded four ways: a
+ * byte cap per file and per tray, a cap on the spare copies across all trays
+ * (newest trays keep theirs, `lib/spareBytes.ts`), a cap on stored trays
+ * (oldest dropped), and the text drafts' age limit. A write the quota refuses
+ * first gives up other trays' spare copies, then stored bytes from the last
+ * file back until it fits; when nothing fits, the stored record keeps only
+ * the items still in the tray.
  */
 
-export const ATTACHMENT_KEY_PREFIX = "rein.attachments.v1.";
+export { ATTACHMENT_KEY_PREFIX };
 /** Bytes are kept only for files this size or smaller (before base64). */
 export const MAX_STORED_FILE_BYTES = 768 * 1024;
 /** Bytes stored across one tray, so a few pastes cannot fill the quota. */
@@ -322,6 +325,8 @@ export function createAttachmentStore(
     // need them to upload. References (a few bytes each) are never given up.
     let fitting = bounded;
     let written = false;
+    // Other trays' spare copies go first: this tray is the one in use.
+    let othersFreed = false;
     for (;;) {
       try {
         const tray: StoredTray = { updatedAt, items: fitting };
@@ -329,6 +334,10 @@ export function createAttachmentStore(
         written = true;
         break;
       } catch {
+        if (!othersFreed) {
+          othersFreed = true;
+          if (freeSpareBytes(storage, key)) continue;
+        }
         const last = nextBytesToDrop(fitting);
         if (last < 0) break;
         const dropped = fitting[last];
@@ -342,6 +351,9 @@ export function createAttachmentStore(
       }
     }
     if (!written) keepLiveSubset(key, bounded);
+    // Spare copies across all trays stay within their budget, this one's first.
+    else if (fitting.some((item) => item.blob && item.data))
+      boundSpareBytes(storage, { keep: key });
     // A new key may push the store past its cap.
     const keys = storedKeys();
     if (keys.length > maxTrays) {

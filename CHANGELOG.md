@@ -578,7 +578,8 @@ All notable changes to rein are recorded here. The format follows
   draft instead of failing to send.
 - **A draft's small attachments survive the daemon's daily sweep.** A file up to 768 KiB keeps its
   bytes with the draft, so reopening the draft a day or more later uploads it again instead of
-  asking you to attach it again.
+  asking you to attach it again. These copies stay within 1.5 MiB across all drafts, give way to
+  draft text and settings when the browser's storage is full, and are forgotten when you sign out.
 - **Saved threads keep saving after the browser closes their storage.** When a phone's WebView or a
   browser closes the saved-threads database (storage pressure, site data cleared, the app put
   away), rein opens it again instead of failing every save until a restart, and another tab's

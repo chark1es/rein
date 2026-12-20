@@ -10,6 +10,7 @@ function fakeIndexedDb() {
   const stores = new Map<string, Map<string, unknown>>();
   const connections: FakeDb[] = [];
   let failOpens = 0;
+  let failPuts = 0;
 
   class FakeDb {
     closed = false;
@@ -38,6 +39,14 @@ function fakeIndexedDb() {
           get: (key: string) => answer(transaction, rows.get(key)),
           getAll: () => answer(transaction, [...rows.values()]),
           put: (row: { key: string }) => {
+            if (failPuts > 0) {
+              failPuts -= 1;
+              return refuse(
+                Object.assign(new Error("The quota has been exceeded."), {
+                  name: "QuotaExceededError",
+                }),
+              );
+            }
             rows.set(row.key, structuredClone(row));
             return answer(transaction, row.key);
           },
@@ -57,6 +66,17 @@ function fakeIndexedDb() {
       request.onsuccess?.();
       transaction.oncomplete?.();
     });
+    return request;
+  }
+
+  function refuse(error: Error) {
+    const request = {
+      result: undefined,
+      error,
+      onsuccess: null,
+      onerror: null as null | (() => void),
+    };
+    queueMicrotask(() => request.onerror?.());
     return request;
   }
 
@@ -96,6 +116,9 @@ function fakeIndexedDb() {
     },
     failNextOpens(count: number) {
       failOpens = count;
+    },
+    failNextPuts(count: number) {
+      failPuts = count;
     },
   };
 }
@@ -162,6 +185,21 @@ describe("indexedDbBackend", () => {
     expect(await backend?.get("logs", "b")).toEqual({ key: "b", text: "kept" });
     // Nothing more is asked of the storage that failed.
     expect(idb.connections).toHaveLength(1);
+  });
+
+  it("reports a full quota on the retried write, and keeps using IndexedDB", async () => {
+    const idb = fakeIndexedDb();
+    const backend = indexedDbBackend(idb.factory);
+    await backend?.put("logs", { key: "a", text: "saved" });
+    idb.closeByBrowser(idb.connections[0] as never);
+    idb.failNextPuts(1);
+
+    await expect(backend?.put("logs", { key: "b" })).rejects.toThrow("quota");
+    // Not switched to memory: what IndexedDB holds is still read.
+    expect(await backend?.get("logs", "a")).toEqual({ key: "a", text: "saved" });
+    await backend?.put("logs", { key: "c" });
+    expect(idb.connections).toHaveLength(2);
+    expect(await backend?.getAll("logs")).toHaveLength(2);
   });
 
   it("still fails a call when the database never opened, so a later one may try again", async () => {

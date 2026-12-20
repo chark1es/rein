@@ -9,6 +9,8 @@
  * through the `storage` event.
  */
 
+import { browserStorage, freeSpareBytes } from "./spareBytes";
+
 export type StoredSetting<T> = {
   /** The value this tab shows. */
   get(): T;
@@ -59,7 +61,7 @@ export function storedSetting<T>(options: {
     update(change) {
       value = change(unsaved ? value : read());
       try {
-        write(value);
+        writeFreeingSpares(write, value);
         unsaved = false;
       } catch {
         unsaved = true;
@@ -76,4 +78,18 @@ export function storedSetting<T>(options: {
     },
     reload,
   };
+}
+
+/**
+ * Writes a setting; when the quota refuses it, the spare file copies kept
+ * with attachment trays are given up and the write tried once more: a
+ * setting outranks a copy of a file the daemon already has.
+ */
+function writeFreeingSpares<T>(write: (value: T) => void, value: T): void {
+  try {
+    write(value);
+  } catch (error) {
+    if (!freeSpareBytes(browserStorage())) throw error;
+    write(value);
+  }
 }

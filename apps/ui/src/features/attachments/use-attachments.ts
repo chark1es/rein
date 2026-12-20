@@ -8,6 +8,7 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { getClient } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
@@ -258,6 +259,15 @@ function watchUpload(task: DraftTask): void {
   });
 }
 
+// Signing out forgets committed files' spare copies; a later write of a tray
+// must not put them back. Bytes of a file still uploading stay: the upload
+// needs them to finish after a reload.
+onSpareBytesForgotten(() => {
+  for (const tasks of draftsByThread.values()) {
+    for (const task of tasks) if (committedId(task) !== null) task.data = null;
+  }
+});
+
 /** Reads a small file's bytes for storage; a large one is never kept. */
 function keepBytes(task: DraftTask): void {
   if (task.data !== undefined) return;
@@ -365,11 +375,14 @@ function check(task: DraftTask): Promise<void> {
   if (id === null) return Promise.resolve();
   if (task.checking) return task.checking;
   const name = task.restored?.name ?? task.file.name;
-  task.checking = blobExists(getClient(), id)
+  // One computer answers the check and takes the upload again: one brought
+  // to the front meanwhile never gets this file's bytes.
+  const client = getClient();
+  task.checking = blobExists(client, id)
     .then(async (exists) => {
       task.checkedAt = Date.now();
       if (exists) return;
-      if (await uploadAgain(task)) return;
+      if (await uploadAgain(task, client)) return;
       task.invalid = {
         kind: "error",
         message: i18n.t("composer:attachments.errors.gone", { name }),
@@ -392,7 +405,7 @@ function check(task: DraftTask): Promise<void> {
  * same chip, the same item id. False when there are no bytes. Resolves once
  * the upload settled; a failed one shows on the chip with Retry.
  */
-async function uploadAgain(task: DraftTask): Promise<boolean> {
+async function uploadAgain(task: DraftTask, client: ReinClient): Promise<boolean> {
   let file: File | null = null;
   if (!task.restored && task.file.size > 0) {
     file = task.file;
@@ -410,7 +423,7 @@ async function uploadAgain(task: DraftTask): Promise<boolean> {
   if (!file) return false;
   delete task.restored;
   task.file = file;
-  task.uploader = new AttachmentUploader(getClient(), file);
+  task.uploader = new AttachmentUploader(client, file);
   watchUpload(task);
   // A new array for the tray, so a mounted composer follows the new upload.
   const tray = trayOf(task);

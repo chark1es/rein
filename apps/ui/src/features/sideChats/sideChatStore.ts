@@ -81,11 +81,13 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
   // A thread on another computer brings that computer to the front first
   // (ADR-115), as opening it does; from then on both ids are its own.
   const { machine } = splitThreadId(parentId);
+  // A scoped id of the computer already in front names its open thread too.
+  const wasInFront = machine === null || machine === getState().focus;
   if (machine !== null && !focusMachine(machine)) return;
   const parent = splitThreadId(parentId).threadId;
   const side = sideChatId === null ? null : splitThreadId(sideChatId).threadId;
   const route = getState().ui.route;
-  const parentOpen = route.kind === "thread" && route.threadId === parent && machine === null;
+  const parentOpen = route.kind === "thread" && route.threadId === parent && wasInFront;
   selectSideChat(parent, side);
   if (side && (onPhone() || !panelCanOpen(getState(), viewportWidth()))) {
     openThread(side);
