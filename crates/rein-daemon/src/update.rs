@@ -161,8 +161,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
         .ok()
 }
 
-/// A `Content-Range` answer: its first byte and the full size, when known.
-fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
+/// A `Content-Range` answer: its first and last byte, and the full size when
+/// known.
+fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (first, last) = range.split_once('-')?;
@@ -175,8 +176,58 @@ fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
         "*" => None,
         total => Some(total.parse::<u64>().ok()?),
     };
-    Some((first, total))
+    if total.is_some_and(|total| last >= total) {
+        return None;
+    }
+    Some((first, last, total))
 }
+
+/// The full size a `416` names (`bytes */N`).
+fn unsatisfied_range(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .strip_prefix("bytes */")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// What a download keeps between attempts, so a retry resumes only the same
+/// file, and only from where it left off.
+#[derive(Default)]
+struct Partial {
+    /// The bytes received so far.
+    bytes: Vec<u8>,
+    /// The file's full size, once a response said it.
+    total: Option<u64>,
+    /// What identifies the file the bytes came from, sent as `If-Range`: a
+    /// strong `ETag`, else `Last-Modified`. A server whose file changed then
+    /// answers with the whole new file instead of a part of it.
+    validator: Option<reqwest::header::HeaderValue>,
+}
+
+impl Partial {
+    /// Drops what is held: the next attempt starts from the first byte.
+    fn restart(&mut self) {
+        self.bytes.clear();
+        self.total = None;
+        self.validator = None;
+    }
+}
+
+/// A response's `If-Range` validator: a strong `ETag` (a weak one may not be
+/// used there), else `Last-Modified`.
+fn range_validator(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<reqwest::header::HeaderValue> {
+    if let Some(etag) = headers.get(reqwest::header::ETAG)
+        && !etag.as_bytes().starts_with(b"W/")
+    {
+        return Some(etag.clone());
+    }
+    headers.get(reqwest::header::LAST_MODIFIED).cloned()
+}
+
 /// How long the health probe may take before the daemon counts as unreachable.
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a TCP connect may take before deciding nothing is listening.
@@ -408,23 +459,10 @@ impl ReleaseClient {
             })?;
         let status = response.status();
         let wait = retry_after(response.headers());
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                let brief = brief_status(status) || !error.is_timeout();
-                let error = anyhow::Error::new(error).context("read the release response");
-                return Err(if brief {
-                    AttemptError::Brief {
-                        error,
-                        what: "the response broke off".to_owned(),
-                        retry_after: wait,
-                    }
-                } else {
-                    AttemptError::Final(error)
-                });
-            }
-        };
+        // The status decides first: a 404 or 403 is final however its body
+        // ends, and only describes itself with what did arrive.
         if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
             let error = anyhow::anyhow!(
                 "GitHub release request failed ({status}): {}",
                 String::from_utf8_lossy(&body).trim()
@@ -439,6 +477,22 @@ impl ReleaseClient {
                 AttemptError::Final(error)
             });
         }
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                let brief = !error.is_timeout();
+                let error = anyhow::Error::new(error).context("read the release response");
+                return Err(if brief {
+                    AttemptError::Brief {
+                        error,
+                        what: "the response broke off".to_owned(),
+                        retry_after: wait,
+                    }
+                } else {
+                    AttemptError::Final(error)
+                });
+            }
+        };
         parse_release_response(&body).map_err(AttemptError::Final)
     }
 
@@ -451,21 +505,28 @@ impl ReleaseClient {
     /// with `Range` from the bytes already received when the server allows
     /// it. A connection that trickles below [`DOWNLOAD_MIN_BYTES_PER_WINDOW`]
     /// reconnects and resumes too, without using up those retries
-    /// (t3code #33896, #52014). Whatever arrives is checked against the
-    /// signed checksums afterwards, so a resume can never install other
-    /// bytes.
+    /// (t3code #33896, #52014).
+    ///
+    /// A resume names the file it continues (`If-Range` with its `ETag` or
+    /// `Last-Modified`), and its answer must continue that file exactly: the
+    /// part must start at the held length, run to the end, and agree on the
+    /// size. Anything else (a changed file, a part that does not fit, a
+    /// `416` for a file longer than what is held) drops the held bytes and
+    /// starts over within the same retries. Whatever arrives is checked
+    /// against the signed checksums afterwards, so a resume can never
+    /// install other bytes.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
-        let mut held = Vec::new();
+        let mut partial = Partial::default();
         let mut retry = 0;
         let mut trickles = 0;
         loop {
             let check_rate = trickles < self.retry.trickle_reconnects;
-            match self.download_once(url, &mut held, check_rate).await {
-                Ok(()) => return Ok(held),
+            match self.download_once(url, &mut partial, check_rate).await {
+                Ok(()) => return Ok(partial.bytes),
                 Err(AttemptError::Trickle) => {
                     trickles += 1;
                     tracing::info!(
-                        received = held.len() as u64,
+                        received = partial.bytes.len() as u64,
                         reconnect = trickles,
                         "the update download is too slow; reconnecting to resume it"
                     );
@@ -478,7 +539,7 @@ impl ReleaseClient {
                     tracing::warn!(
                         attempt = retry + 1,
                         of = self.retry.retries + 1,
-                        received = held.len() as u64,
+                        received = partial.bytes.len() as u64,
                         wait_ms = wait.as_millis() as u64,
                         "the update download failed briefly ({what}); retrying"
                     );
@@ -491,13 +552,13 @@ impl ReleaseClient {
         }
     }
 
-    /// One download attempt, appending to `held`: from its end with `Range`
-    /// when it holds bytes, from the start when the server sends the whole
-    /// file again.
+    /// One download attempt, appending to `partial`: from its end with
+    /// `Range` when it holds bytes, from the start when the server sends the
+    /// whole file again.
     async fn download_once(
         &self,
         url: &str,
-        held: &mut Vec<u8>,
+        partial: &mut Partial,
         check_rate: bool,
     ) -> Result<(), AttemptError> {
         let limit = || {
@@ -506,19 +567,48 @@ impl ReleaseClient {
                 MAX_DOWNLOAD_BYTES / 1024 / 1024
             ))
         };
-        let start = held.len() as u64;
+        // The held bytes are dropped and the next try starts over.
+        let start_over = |partial: &mut Partial, what: &str| {
+            partial.restart();
+            AttemptError::Brief {
+                error: anyhow::anyhow!("{url}: {what}"),
+                what: what.to_owned(),
+                retry_after: None,
+            }
+        };
+        let start = partial.bytes.len() as u64;
         let mut request = self.downloads.get(url);
         if start > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+            if let Some(validator) = &partial.validator {
+                request = request.header(reqwest::header::IF_RANGE, validator.clone());
+            }
         }
         let mut response = request.send().await.map_err(|error| {
             AttemptError::Final(anyhow::Error::new(error).context(format!("download {url}")))
         })?;
         let status = response.status();
-        // Nothing after the held bytes: they are the whole file, or the
-        // checksum says they are not.
+        // Nothing after the held bytes: they are the whole file only when
+        // that is the size known for it.
         if start > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            return Ok(());
+            let named = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(unsatisfied_range);
+            let whole = match (partial.total, named) {
+                (Some(total), Some(named)) => total == start && named == start,
+                (Some(total), None) => total == start,
+                (None, Some(named)) => named == start,
+                (None, None) => false,
+            };
+            if whole {
+                return Ok(());
+            }
+            return Err(start_over(
+                partial,
+                "the server could not continue the download",
+            ));
         }
         if !status.is_success() {
             let error = anyhow::anyhow!("download {url} failed ({status})");
@@ -532,37 +622,51 @@ impl ReleaseClient {
                 AttemptError::Final(error)
             });
         }
-        let resumed = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let validator = range_validator(response.headers());
+        let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        if resumed {
             let range = response
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(content_range);
-            match range {
-                Some((first, total)) if first == start => Some(total),
-                _ => {
-                    held.clear();
-                    return Err(AttemptError::Brief {
-                        error: anyhow::anyhow!(
-                            "{url} answered with a part that does not continue the download"
-                        ),
-                        what: "a mismatched partial answer".to_owned(),
-                        retry_after: None,
-                    });
-                }
+            // The part continues the held bytes of the same file, to its end.
+            let fits = range.is_some_and(|(first, last, total)| {
+                first == start
+                    && total.is_none_or(|total| last + 1 == total)
+                    && match (partial.total, total) {
+                        (Some(known), Some(total)) => known == total,
+                        (Some(known), None) => last + 1 == known,
+                        (None, _) => true,
+                    }
+                    && match (&partial.validator, &validator) {
+                        (Some(held), Some(now)) => held == now,
+                        _ => true,
+                    }
+                    && response
+                        .content_length()
+                        .is_none_or(|length| length == last - first + 1)
+            });
+            let Some((_, last, total)) = range.filter(|_| fits) else {
+                return Err(start_over(
+                    partial,
+                    "a partial answer that does not continue the download",
+                ));
+            };
+            partial.total = total.or(partial.total).or(Some(last + 1));
+            if partial.validator.is_none() {
+                partial.validator = validator;
             }
         } else {
-            None
-        };
+            // The whole file (again): a server that ignored `Range`, or
+            // whose file changed since the held bytes.
+            partial.bytes.clear();
+            partial.total = response.content_length();
+            partial.validator = validator;
+        }
         // Reconnecting a trickle only helps when the held bytes carry over.
-        let check_rate = check_rate && (resumed.is_some() || start == 0);
-        let total = match resumed {
-            Some(total) => total,
-            None => {
-                held.clear();
-                response.content_length()
-            }
-        };
+        let check_rate = check_rate && (resumed || start == 0);
+        let total = partial.total;
         if let Some(total) = total
             && total > MAX_DOWNLOAD_BYTES
         {
@@ -596,10 +700,10 @@ impl ReleaseClient {
                     });
                 }
             };
-            if held.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD_BYTES {
+            if partial.bytes.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD_BYTES {
                 return Err(limit());
             }
-            held.extend_from_slice(&chunk);
+            partial.bytes.extend_from_slice(&chunk);
             if !check_rate {
                 continue;
             }
@@ -614,7 +718,7 @@ impl ReleaseClient {
                 if slow {
                     match total {
                         None => slow_pending = true,
-                        Some(total) if (held.len() as u64) < total => trickled = true,
+                        Some(total) if (partial.bytes.len() as u64) < total => trickled = true,
                         Some(_) => {}
                     }
                 }
@@ -623,17 +727,21 @@ impl ReleaseClient {
                 return Err(AttemptError::Trickle);
             }
         }
-        // A server may end a part before the size it declared; a retry asks
-        // for the rest.
-        if resumed.is_some()
-            && let Some(total) = total
-            && (held.len() as u64) < total
-        {
-            return Err(AttemptError::Brief {
-                error: anyhow::anyhow!("{url} ended before its declared size"),
-                what: "the download ended early".to_owned(),
-                retry_after: None,
-            });
+        if let Some(total) = total {
+            let held = partial.bytes.len() as u64;
+            // More than the file's size cannot be this file.
+            if held > total {
+                return Err(start_over(partial, "more bytes than the declared size"));
+            }
+            // A server may end a part before the size it declared; a retry
+            // asks for the rest.
+            if held < total {
+                return Err(AttemptError::Brief {
+                    error: anyhow::anyhow!("{url} ended before its declared size"),
+                    what: "the download ended early".to_owned(),
+                    retry_after: None,
+                });
+            }
         }
         Ok(())
     }
@@ -4459,6 +4567,177 @@ mod tests {
         (start..2000).map(|index| (index % 251) as u8).collect()
     }
 
+    /// Serves one raw answer per connection, in order, then answers any
+    /// further request with a 500 for a moment. Returns every request's head.
+    async fn raw_answers(
+        answers: Vec<&'static [u8]>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                heads.push(read_head(&mut socket).await);
+                let _ = socket.write_all(answer).await;
+                let _ = socket.flush().await;
+            }
+            // A request past the script is counted, not served.
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                heads.push(read_head(&mut socket).await);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\
+                          Content-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+            heads
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    /// Ten bytes promised, four sent, under `ETag` "v1".
+    const BROKE_OFF_V1: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\n\
+                                  Content-Length: 10\r\n\r\n0123";
+    /// The whole ten-byte file under `ETag` "v1".
+    const WHOLE_V1: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\n\
+                              Content-Length: 10\r\n\r\n0123456789";
+
+    /// A resume names the file it continues. When that file changed, the
+    /// server answers with the new file, which replaces the held bytes.
+    #[tokio::test]
+    async fn a_resume_names_its_file_and_a_changed_file_starts_over() {
+        let (base, server) = raw_answers(vec![
+            BROKE_OFF_V1,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v2\"\r\n\
+              Content-Length: 10\r\n\r\nABCDEFGHIJ",
+        ])
+        .await;
+        let client = quick_client("http://127.0.0.1:9");
+        let bytes = client
+            .download(&format!("{base}/archive"))
+            .await
+            .expect("the changed file downloads");
+        assert_eq!(bytes, b"ABCDEFGHIJ", "never v1's head spliced onto v2");
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[1].contains("range: bytes=4-"), "{}", heads[1]);
+        assert!(heads[1].contains("if-range: \"v1\""), "{}", heads[1]);
+    }
+
+    /// A server that ignores `Range` sends the whole file again: it is
+    /// taken once, not appended to what was held.
+    #[tokio::test]
+    async fn a_server_that_ignores_range_gives_the_whole_file_once() {
+        let (base, server) = raw_answers(vec![
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n0123",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n0123456789",
+        ])
+        .await;
+        let client = quick_client("http://127.0.0.1:9");
+        let bytes = client.download(&format!("{base}/archive")).await.unwrap();
+        assert_eq!(bytes, b"0123456789");
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[1].contains("range: bytes=4-"), "{}", heads[1]);
+        assert!(!heads[1].contains("if-range"), "no validator to send");
+    }
+
+    /// A part that does not continue the held bytes of the same file (another
+    /// size, another `ETag`) is dropped with them, and the download starts
+    /// over from the first byte.
+    #[tokio::test]
+    async fn a_part_that_does_not_fit_starts_the_download_over() {
+        for misfit in [
+            // Another size than the first answer said.
+            &b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\n\
+               Content-Range: bytes 4-9/12\r\nContent-Length: 6\r\n\r\n456789"[..],
+            // Another file, though the range fits.
+            b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v2\"\r\n\
+              Content-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\nWXYZ!?",
+            // Not from the held length.
+            b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\n\
+              Content-Range: bytes 2-9/10\r\nContent-Length: 8\r\n\r\n23456789",
+            // Short of the end it was asked for.
+            b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\n\
+              Content-Range: bytes 4-6/10\r\nContent-Length: 3\r\n\r\n456",
+            // No range at all.
+            b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: 6\r\n\r\n456789",
+        ] {
+            let (base, server) = raw_answers(vec![BROKE_OFF_V1, misfit, WHOLE_V1]).await;
+            let client = quick_client("http://127.0.0.1:9");
+            let bytes = client.download(&format!("{base}/archive")).await.unwrap();
+            assert_eq!(bytes, b"0123456789", "{}", String::from_utf8_lossy(misfit));
+            let heads = server.await.unwrap();
+            assert_eq!(heads.len(), 3, "{heads:?}");
+            assert!(heads[1].contains("range: bytes=4-"), "{}", heads[1]);
+            assert!(
+                !heads[2].contains("range:"),
+                "the retry starts over: {}",
+                heads[2]
+            );
+        }
+    }
+
+    /// A `416` means "nothing after the held bytes". That is the whole file
+    /// only when the held bytes are as long as the file; otherwise the
+    /// download starts over.
+    #[tokio::test]
+    async fn a_416_ends_the_download_only_when_the_held_bytes_are_the_whole_file() {
+        // Four of ten bytes held, and the server says the file has ten.
+        let (base, server) = raw_answers(vec![
+            BROKE_OFF_V1,
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\
+              Content-Range: bytes */10\r\nContent-Length: 0\r\n\r\n",
+            WHOLE_V1,
+        ])
+        .await;
+        let client = quick_client("http://127.0.0.1:9");
+        let bytes = client.download(&format!("{base}/archive")).await.unwrap();
+        assert_eq!(bytes, b"0123456789", "four bytes are not the file");
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert!(!heads[2].contains("range:"), "{}", heads[2]);
+
+        // A body of unknown length broke off after four bytes, and the server
+        // says the file is four bytes long: those are the whole file.
+        let (base, server) = raw_answers(vec![
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n\
+              4\r\n0123\r\n",
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\
+              Content-Range: bytes */4\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let bytes = client.download(&format!("{base}/archive")).await.unwrap();
+        assert_eq!(bytes, b"0123");
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[1].contains("range: bytes=4-"), "{}", heads[1]);
+    }
+
+    /// A 404 or 403 is final however its body ends: a body cut short is not
+    /// a reason to ask again.
+    #[tokio::test]
+    async fn a_missing_release_with_a_broken_body_is_asked_for_once() {
+        for answer in [
+            &b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 50\r\n\r\n{\"mess"[..],
+            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 50\r\n\r\n{\"mess",
+        ] {
+            let (base, server) = raw_answers(vec![answer]).await;
+            let client = quick_client(&base);
+            let error = client.latest().await.unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("404") || text.contains("403"), "{text}");
+            let heads = server.await.unwrap();
+            assert_eq!(heads.len(), 1, "exactly one request: {heads:?}");
+        }
+    }
+
     #[test]
     fn retry_waits_double_and_honour_a_capped_retry_after() {
         let policy = RetryPolicy::DEFAULT;
@@ -4481,10 +4760,13 @@ mod tests {
 
     #[test]
     fn content_ranges_and_retry_after_values_are_read() {
-        assert_eq!(content_range("bytes 4-9/10"), Some((4, Some(10))));
-        assert_eq!(content_range("bytes 0-99/*"), Some((0, None)));
+        assert_eq!(content_range("bytes 4-9/10"), Some((4, 9, Some(10))));
+        assert_eq!(content_range("bytes 0-99/*"), Some((0, 99, None)));
         assert_eq!(content_range("bytes 9-4/10"), None);
+        assert_eq!(content_range("bytes 4-10/10"), None, "past the end");
         assert_eq!(content_range("items 0-1/2"), None);
+        assert_eq!(unsatisfied_range("bytes */10"), Some(10));
+        assert_eq!(unsatisfied_range("bytes 0-1/10"), None);
 
         let mut headers = reqwest::header::HeaderMap::new();
         assert_eq!(retry_after(&headers), None);
