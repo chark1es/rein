@@ -11,6 +11,11 @@
 //! are slimmed to a tombstone after the refresh grace and go, like every
 //! session row, a day after their own token expires; push de-duplication rows
 //! go after a month untouched.
+//!
+//! Removed (revoked) devices, and computers none of whose devices is left,
+//! are deleted 30 days after removal by default; push registrations no live
+//! device owns go on every sweep, and ones the phone has not renewed in 270
+//! days go too (ADR-218).
 
 use std::time::Duration;
 
@@ -38,6 +43,11 @@ pub struct Cutoffs {
     /// Rotated sessions rotated before this are slimmed to a tombstone.
     pub tombstone_before: DateTime<Utc>,
     pub push_states_before: DateTime<Utc>,
+    /// Devices removed before this are deleted; `None` keeps them.
+    pub revoked_devices_before: Option<DateTime<Utc>>,
+    /// Push registrations not renewed since this are deleted; `None` keeps
+    /// them (registrations of removed devices go regardless).
+    pub push_devices_before: Option<DateTime<Utc>>,
 }
 
 impl Cutoffs {
@@ -53,6 +63,8 @@ impl Cutoffs {
             usage_before: window(config.usage_retention_days),
             tombstone_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
             push_states_before: now - PUSH_STATE_RETENTION,
+            revoked_devices_before: window(config.revoked_device_retention_days),
+            push_devices_before: window(config.push_device_retention_days),
         }
     }
 }
@@ -83,6 +95,10 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
     counts.push_thread_states = store
         .sweep_push_thread_states(cut.push_states_before)
         .await?;
+    if let Some(before) = cut.revoked_devices_before {
+        (counts.devices, counts.machines) = store.sweep_revoked_devices(before).await?;
+    }
+    counts.push_devices = store.sweep_push_devices(cut.push_devices_before).await?;
     Ok(counts)
 }
 
@@ -163,6 +179,30 @@ mod tests {
         let cut = Cutoffs::at(now, &Config::default());
         assert_eq!(cut.tombstone_before, now - chrono::Duration::seconds(30));
         assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
+    }
+
+    #[test]
+    fn removed_devices_go_after_thirty_days_and_idle_push_rows_after_270() {
+        let now = Utc::now();
+        let cut = Cutoffs::at(now, &Config::default());
+        assert_eq!(
+            cut.revoked_devices_before,
+            Some(now - chrono::Duration::days(30))
+        );
+        assert_eq!(
+            cut.push_devices_before,
+            Some(now - chrono::Duration::days(270))
+        );
+        let kept = Cutoffs::at(
+            now,
+            &Config {
+                revoked_device_retention_days: 0,
+                push_device_retention_days: 0,
+                ..Config::default()
+            },
+        );
+        assert_eq!(kept.revoked_devices_before, None);
+        assert_eq!(kept.push_devices_before, None);
     }
 
     #[test]

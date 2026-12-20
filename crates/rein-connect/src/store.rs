@@ -666,6 +666,13 @@ pub struct SweepCounts {
     pub tombstoned_sessions: u64,
     /// Push alert de-duplication rows nobody touched for a month.
     pub push_thread_states: u64,
+    /// Devices removed longer ago than the revoked-device window.
+    pub devices: u64,
+    /// Computers none of whose devices is live or recently removed.
+    pub machines: u64,
+    /// Push registrations no live device owns, or that were not renewed in
+    /// the push-device window.
+    pub push_devices: u64,
 }
 
 impl SweepCounts {
@@ -679,11 +686,18 @@ impl SweepCounts {
             + self.audit
             + self.usage
             + self.push_thread_states
+            + self.devices
+            + self.machines
+            + self.push_devices
     }
 }
 
 /// Rows one sweep statement touches at most.
 const SWEEP_BATCH: i64 = 5_000;
+
+/// Removed devices or computers one sweep statement deletes at most: each
+/// delete cascades into several tables, so these batches are smaller.
+const REVOKED_SWEEP_BATCH: i64 = 500;
 
 /// The relay's Postgres handle.
 #[derive(Clone, Debug)]
@@ -691,6 +705,44 @@ pub struct Store {
     pub(crate) pool: PgPool,
     relinked: std::sync::Arc<Relinked>,
     new_sign_ins: std::sync::Arc<NewSignIns>,
+    revoked_families: std::sync::Arc<RevokedFamilies>,
+}
+
+/// Session families revoked in a committed transaction, waiting for the
+/// relay to close the sockets opened under them (ADR-218). Drained like
+/// [`Relinked`], so no revocation path has to know about the hub.
+#[derive(Debug, Default)]
+pub struct RevokedFamilies {
+    families: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
+    wake: tokio::sync::Notify,
+}
+
+impl RevokedFamilies {
+    fn mark(&self, family_id: Uuid) {
+        self.families
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(family_id);
+        self.wake.notify_one();
+    }
+
+    /// The families revoked since the last call, waiting until there is one.
+    pub async fn next(&self) -> Vec<Uuid> {
+        loop {
+            let batch: Vec<Uuid> = std::mem::take(
+                &mut *self
+                    .families
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+            .into_iter()
+            .collect();
+            if !batch.is_empty() {
+                return batch;
+            }
+            self.wake.notified().await;
+        }
+    }
 }
 
 /// Machines whose account links changed in a committed transaction, waiting
@@ -779,7 +831,13 @@ impl Store {
             pool,
             relinked: std::sync::Arc::default(),
             new_sign_ins: std::sync::Arc::default(),
+            revoked_families: std::sync::Arc::default(),
         }
+    }
+
+    /// Session families just revoked; see [`RevokedFamilies`].
+    pub fn revoked_families(&self) -> &RevokedFamilies {
+        &self.revoked_families
     }
 
     /// Machines whose account links changed; see [`Relinked`].
@@ -956,6 +1014,9 @@ impl Store {
             usage: 0,
             tombstoned_sessions: 0,
             push_thread_states: 0,
+            devices: 0,
+            machines: 0,
+            push_devices: 0,
         };
         if let Some(before) = audit_before {
             // Batched: the first sweep after the 90-day default arrived may
@@ -1043,18 +1104,127 @@ impl Store {
     /// every picked row has left the set either way, so the set shrinks each
     /// round and the sweep ends.
     async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
+        self.in_batches_of(sql, before, SWEEP_BATCH).await
+    }
+
+    /// [`Store::in_batches`] with its own batch size, for rows whose delete
+    /// cascades into many other tables.
+    async fn in_batches_of(
+        &self,
+        sql: &'static str,
+        before: DateTime<Utc>,
+        batch: i64,
+    ) -> Result<u64> {
         let mut total = 0;
         loop {
             let (picked, changed): (i64, i64) = sqlx::query_as(sql)
                 .bind(before)
-                .bind(SWEEP_BATCH)
+                .bind(batch)
                 .fetch_one(&self.pool)
                 .await?;
             total += changed.max(0) as u64;
-            if picked < SWEEP_BATCH {
+            if picked < batch {
                 return Ok(total);
             }
         }
+    }
+
+    /// Deletes devices removed (revoked) before `before`, and then computers
+    /// that no live or recently removed device names any more (ADR-218).
+    ///
+    /// A removed device can sign nothing and reach nothing, but its row kept
+    /// its name, its keys and, through cascades, its pairings and presence
+    /// for good. Deleting it cascades to every row that only described it;
+    /// audit rows keep their entry with the actor cleared. A computer goes
+    /// only once every device that names it (its daemon, its desktop app, any
+    /// device on it) is gone or was removed before `before`, and it was made
+    /// before `before` too, so a computer that is still enrolling is never
+    /// touched. Returns `(devices, machines)` deleted.
+    pub async fn sweep_revoked_devices(&self, before: DateTime<Utc>) -> Result<(u64, u64)> {
+        // Small batches: each device's delete cascades into several tables.
+        let devices = self
+            .in_batches_of(
+                "WITH picked AS (
+                     SELECT id FROM devices WHERE revoked_at < $1 LIMIT $2),
+                 done AS (
+                     DELETE FROM devices AS d USING picked
+                     WHERE d.id = picked.id AND d.revoked_at < $1
+                     RETURNING 1)
+                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                before,
+                REVOKED_SWEEP_BATCH,
+            )
+            .await?;
+        let machines = self
+            .in_batches_of(
+                "WITH picked AS (
+                     SELECT m.id FROM machines m
+                     WHERE m.created_at < $1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM devices d
+                           WHERE (d.machine_id = m.id OR d.host_machine_id = m.id
+                                  OR d.id = m.daemon_device_id)
+                             AND (d.revoked_at IS NULL OR d.revoked_at >= $1))
+                     LIMIT $2),
+                 done AS (
+                     DELETE FROM machines AS m USING picked
+                     WHERE m.id = picked.id
+                       AND NOT EXISTS (
+                           SELECT 1 FROM devices d
+                           WHERE (d.machine_id = m.id OR d.host_machine_id = m.id
+                                  OR d.id = m.daemon_device_id)
+                             AND (d.revoked_at IS NULL OR d.revoked_at >= $1))
+                     RETURNING 1)
+                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                before,
+                REVOKED_SWEEP_BATCH,
+            )
+            .await?;
+        Ok((devices, machines))
+    }
+
+    /// Deletes push registrations no alert can use (ADR-218): those whose
+    /// device is removed or gone, at any age, and, when `stale_before` is
+    /// set, those the app has not renewed since then. Alerts already skip the
+    /// first kind (`push_devices`); the rows only kept a token for good.
+    pub async fn sweep_push_devices(&self, stale_before: Option<DateTime<Utc>>) -> Result<u64> {
+        let mut removed = self
+            .in_batches(
+                "WITH picked AS (
+                     SELECT p.id FROM push_devices p
+                     WHERE p.updated_at < $1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM devices d
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                     LIMIT $2),
+                 done AS (
+                     DELETE FROM push_devices AS p USING picked
+                     WHERE p.id = picked.id
+                       AND NOT EXISTS (
+                           SELECT 1 FROM devices d
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                     RETURNING 1)
+                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                Utc::now(),
+            )
+            .await?;
+        if let Some(before) = stale_before {
+            // Checked again on the row being deleted: a phone that renewed
+            // while the sweep waited keeps its registration.
+            removed += self
+                .in_batches(
+                    "WITH picked AS (
+                         SELECT id FROM push_devices WHERE updated_at < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM push_devices AS p USING picked
+                         WHERE p.id = picked.id AND p.updated_at < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                    before,
+                )
+                .await?;
+        }
+        Ok(removed)
     }
 
     /// Deletes push de-duplication rows not touched since `before`. A
@@ -1731,6 +1901,29 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(live.unwrap_or(false))
+    }
+
+    /// Which of `families` are still live: some row of the family is neither
+    /// revoked nor run out, and its device is not removed. One query for a
+    /// whole batch of relay sockets (ADR-218).
+    pub async fn live_families(
+        &self,
+        families: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        if families.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let live: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT s.family_id
+             FROM sessions s JOIN devices d ON d.id = s.device_id
+             WHERE s.family_id = ANY($1)
+               AND s.revoked_at IS NULL AND s.expires_at > now()
+               AND d.revoked_at IS NULL",
+        )
+        .bind(families)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(live.into_iter().collect())
     }
 
     /// Records the name and platform an app reports for its device on a token
@@ -3375,6 +3568,9 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                // Every relay socket opened under the family closes now: a
+                // copied token's socket must not outlive it (ADR-218).
+                self.revoked_families.mark(current.family_id);
                 // Routine refreshes are not audited (ADR-127); a replayed
                 // token that revoked a family is.
                 self.audit(
@@ -3476,6 +3672,9 @@ impl Store {
         .bind(reason)
         .fetch_all(&self.pool)
         .await?;
+        // Its relay sockets close too (ADR-218), even when an earlier call
+        // already revoked every row.
+        self.revoked_families.mark(family_id);
         if let Some((user_id, device_id)) = revoked.first() {
             self.reconcile_account_links(*user_id).await?;
             // Another session may keep the links, with an earlier expiry.

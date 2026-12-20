@@ -41,7 +41,14 @@ use uuid::Uuid;
 use crate::api::{AppState, Authed, ClientIp};
 use crate::error::{AppError, Result};
 
+pub mod activity;
+pub mod credentials;
 pub mod outbox;
+
+pub use credentials::{
+    CREDENTIAL_CLOSE_CODE, CredentialEnd, recheck_credentials, spawn_credential_recheck,
+    spawn_family_revocations,
+};
 
 pub use outbox::{
     CONTROL_QUEUE_DEPTH, Enqueued, MIN_QUEUE_BYTES, Outbox, PeerSender, SendBudget, frame_cost,
@@ -520,6 +527,8 @@ pub struct RelayHub {
     shutdown: watch::Sender<bool>,
     /// How many socket tasks are still running, for the drain.
     sockets: Arc<watch::Sender<usize>>,
+    /// The sign-in each live socket was opened with (ADR-218).
+    credentials: credentials::CredentialBook,
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
@@ -613,6 +622,7 @@ impl Default for RelayHub {
             heartbeat_queue: Arc::default(),
             shutdown: watch::Sender::new(false),
             sockets: Arc::new(watch::Sender::new(0)),
+            credentials: credentials::CredentialBook::default(),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -1279,6 +1289,11 @@ impl RelayHub {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Whether a session with this `conn_id` is registered.
+    pub fn has_session(&self, conn_id: &str) -> bool {
+        read_lock(&self.sessions).contains_key(conn_id)
     }
 
     /// Routes a data or close frame from one socket to the other end of its
@@ -2001,18 +2016,22 @@ async fn upgrade_inner(
         Utc::now(),
         state.config.dpop_max_skew_secs,
     )?;
-    if !state
-        .replay
-        .first_use(&proof, timestamp, Utc::now().timestamp())
-    {
+    // A device waiting for approval (ADR-121) reaches no computer. Checked
+    // before its proof is remembered, so it takes no room in the replay
+    // cache (ADR-218).
+    if approval.is_some() {
+        return Err(crate::api::approval_pending_error());
+    }
+    if !state.replay.first_use(
+        &device.id.to_string(),
+        &proof,
+        timestamp,
+        Utc::now().timestamp(),
+    ) {
         return Err(AppError::unauthorized(
             "proof_replayed",
             "this proof was already used",
         ));
-    }
-    // A device waiting for approval (ADR-121) reaches no computer.
-    if approval.is_some() {
-        return Err(crate::api::approval_pending_error());
     }
     let scopes = state
         .store
@@ -2112,6 +2131,9 @@ pub enum SocketEnd {
     Overloaded,
     /// The relay is restarting and closed it with code 1012.
     Restarting,
+    /// The sign-in it was opened with was revoked or ran out; the relay
+    /// closed it with [`CREDENTIAL_CLOSE_CODE`] (ADR-218).
+    CredentialEnded,
 }
 
 impl SocketEnd {
@@ -2123,6 +2145,7 @@ impl SocketEnd {
             Self::Released => "released",
             Self::Overloaded => "overloaded",
             Self::Restarting => "restarting",
+            Self::CredentialEnded => "credential_ended",
         }
     }
 }
@@ -2132,6 +2155,14 @@ fn restart_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: rein_protocol::RELAY_RESTART_CLOSE_CODE,
         reason: Utf8Bytes::from_static(rein_protocol::RELAY_RESTART_CLOSE_REASON),
+    }))
+}
+
+/// The close frame for a socket whose sign-in ended.
+fn credential_close(why: CredentialEnd) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CREDENTIAL_CLOSE_CODE,
+        reason: Utf8Bytes::from_static(why.reason()),
     }))
 }
 
@@ -2173,14 +2204,16 @@ where
 /// The one task that writes to a socket: its queues and its pings, until the
 /// queues close, the socket breaks or the relay restarts.
 ///
-/// Each turn takes, in order: a restart, a ping that is due, a control event,
-/// then data. A queue that never empties therefore cannot delay a ping past
-/// its tick, and a restart is seen even in the middle of a stalled write.
+/// Each turn takes, in order: a restart, an ended sign-in, a ping that is
+/// due, a control event, then data. A queue that never empties therefore
+/// cannot delay a ping past its tick, and a restart is seen even in the
+/// middle of a stalled write.
 async fn write_loop<Si>(
     mut sink: Si,
     mut outbox: Outbox,
     ping_every: Duration,
     mut shutdown: watch::Receiver<bool>,
+    mut ended: watch::Receiver<Option<CredentialEnd>>,
 ) -> SocketEnd
 where
     Si: Sink<Message> + Unpin,
@@ -2191,6 +2224,16 @@ where
         let message = tokio::select! {
             biased;
             () = restarting(&mut shutdown) => break,
+            why = credentials::credential_ended(&mut ended) => {
+                // The backlog is not written: nothing more may reach a peer
+                // whose sign-in is gone.
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                    let _ = sink.send(credential_close(why)).await;
+                    let _ = sink.flush().await;
+                })
+                .await;
+                return SocketEnd::CredentialEnded;
+            }
             _ = ping.tick() => Message::Ping(Default::default()),
             event = outbox.recv() => {
                 let Some(event) = event else {
@@ -2244,6 +2287,8 @@ struct PeerReader<St> {
     stream: St,
     writer: Option<tokio::task::JoinHandle<SocketEnd>>,
     overloaded: Arc<Notify>,
+    /// Turns `Some` once the socket's sign-in ended (ADR-218).
+    ended: watch::Receiver<Option<CredentialEnd>>,
     idle: std::pin::Pin<Box<tokio::time::Sleep>>,
     last_inbound: Instant,
     heartbeat: Option<tokio::time::Interval>,
@@ -2256,6 +2301,7 @@ enum Step {
     Message(Option<Message>),
     Writer(SocketEnd),
     Overloaded,
+    CredentialEnded,
     Idle,
     Heartbeat,
 }
@@ -2277,6 +2323,7 @@ where
         stream: St,
         writer: tokio::task::JoinHandle<SocketEnd>,
         overloaded: Arc<Notify>,
+        ended: watch::Receiver<Option<CredentialEnd>>,
         liveness: Liveness,
         emit_heartbeat: bool,
     ) -> Self {
@@ -2291,6 +2338,7 @@ where
             stream,
             writer: Some(writer),
             overloaded,
+            ended,
             idle: Box::pin(tokio::time::sleep_until(now + liveness.idle_timeout)),
             last_inbound: now,
             heartbeat,
@@ -2310,6 +2358,7 @@ where
                 // stops with it instead of acting for a peer that is gone.
                 end = writer => Step::Writer(end.unwrap_or(SocketEnd::Closed)),
                 () = self.overloaded.notified() => Step::Overloaded,
+                _ = credentials::credential_ended(&mut self.ended) => Step::CredentialEnded,
                 () = &mut self.idle => Step::Idle,
                 () = next_heartbeat(&mut self.heartbeat) => Step::Heartbeat,
                 message = self.stream.next() => Step::Message(match message {
@@ -2323,6 +2372,9 @@ where
                     return Inbound::End(end);
                 }
                 Step::Overloaded => return Inbound::End(SocketEnd::Overloaded),
+                // The writer sends the close; the reader stops at once so no
+                // further frame from this peer is acted on.
+                Step::CredentialEnded => return Inbound::End(SocketEnd::CredentialEnded),
                 Step::Idle => {
                     let deadline = self.last_inbound + self.liveness.idle_timeout;
                     if Instant::now() < deadline {
@@ -2396,6 +2448,12 @@ where
     );
     let overloaded = tx.overloaded();
     let connected_at = stored_now();
+    // Watched from before the socket registers, so a family revoked from
+    // here on ends it (ADR-218); one revoked earlier is caught by the
+    // re-check below.
+    let ended = state
+        .relay
+        .watch_credential(connection, authed.session.family_id);
     state.relay.registration_checkpoint().await;
     let generation = state
         .relay
@@ -2415,6 +2473,7 @@ where
         queues,
         liveness.ping_every,
         state.relay.shutdown_signal(),
+        ended.clone(),
     ));
 
     // The credential was checked before the upgrade. A revocation or sign-out
@@ -2430,6 +2489,7 @@ where
             .await;
         // Its queue is released, so the writer sends a close and ends.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
+        state.relay.forget_credential(connection);
         tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
         return SocketEnd::Released;
     }
@@ -2440,6 +2500,7 @@ where
     // `relay.opened` commits strictly before socket disconnect (ADR-178).
     let (log_tx, log_writer) = spawn_relay_log_writer(state.store.clone());
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
+    let mut work = SocketWork::new(&state, &authed, connection, log_tx);
     if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
@@ -2502,11 +2563,11 @@ where
 
     // The idle clock starts here, after the start-up writes above, so a slow
     // database cannot eat into a peer's 45 s.
-    let mut reader = PeerReader::new(stream, writer, overloaded, liveness, is_daemon);
+    let mut reader = PeerReader::new(stream, writer, overloaded, ended, liveness, is_daemon);
     let end = loop {
         match reader.next().await {
             Inbound::Text(text) => {
-                handle_text(&state, &authed, connection, &log_tx, text.as_str()).await
+                handle_text(&state, &authed, connection, &mut work, text.as_str()).await
             }
             Inbound::Binary => {
                 state
@@ -2530,9 +2591,10 @@ where
         }
     };
     let last_seen_at = reader.last_inbound_at();
-    if state.relay.shutting_down() {
-        // The writer owes this socket its 1012: let it finish that bounded
-        // close instead of aborting it mid-send, whatever ended the loop.
+    state.relay.forget_credential(connection);
+    if state.relay.shutting_down() || end == SocketEnd::CredentialEnded {
+        // The writer owes this socket its 1012, or its credential close: let
+        // it finish that bounded close instead of aborting it mid-send.
         reader.finish().await;
     } else {
         reader.stop();
@@ -2552,7 +2614,23 @@ where
         SocketEnd::Restarting => {
             tracing::debug!(device_id = %device.id, "relay socket closed for restart")
         }
+        SocketEnd::CredentialEnded => tracing::info!(
+            device_id = %device.id,
+            kind = %kind,
+            "relay closed a socket whose sign-in ended"
+        ),
         SocketEnd::Closed | SocketEnd::Released => {}
+    }
+
+    // Opens still being authorised stop before the socket's sessions are
+    // removed, so none can register a session for a socket that is gone.
+    work.opens.shutdown().await;
+    if let Some(activity) = &work.activity {
+        // A daemon's frames already read are still alerted, unless its
+        // sign-in ended or the hub let the device go (removed, account
+        // deleted): then nothing more is sent for it.
+        let gone = end == SocketEnd::Released && !state.relay.online(device.id).await;
+        activity.close(end == SocketEnd::CredentialEnded || gone);
     }
 
     // A socket that a reconnect already replaced must not report the device
@@ -2569,7 +2647,7 @@ where
         .await;
     // Drain all queued `touch_device` / `relay.opened` writes before returning
     // or recording `relay.disconnected`, preserving audit order.
-    drop(log_tx);
+    drop(work);
     let _ = log_writer.await;
     if !closed.live || !is_daemon {
         return end;
@@ -2674,6 +2752,275 @@ fn spawn_relay_log_writer(
     (tx, handle)
 }
 
+/// Opens one socket may have waiting for authorisation at once; past it an
+/// open is refused as backpressure, like a daemon past its open allowance.
+pub const MAX_PENDING_OPENS: usize = 32;
+
+/// Bytes of data one opening session may hold while its open is authorised,
+/// counted as the outbox counts them; past it a data frame is dropped like
+/// one for a slow peer (the Noise layer retransmits).
+pub const PENDING_OPEN_BYTES: usize = 256 * 1024;
+
+/// Frames a session sent while its open was still being authorised.
+#[derive(Debug, Default)]
+struct PendingOpen {
+    frames: Vec<RelayFrame>,
+    bytes: usize,
+    /// The peer closed the session before its open was answered. Kept as a
+    /// flag, so repeated closes hold nothing more.
+    close: bool,
+}
+
+/// Opens being authorised on one socket, by conn_id.
+type PendingOpens = Arc<std::sync::Mutex<HashMap<String, PendingOpen>>>;
+
+fn pending_opens(
+    pending: &PendingOpens,
+) -> std::sync::MutexGuard<'_, HashMap<String, PendingOpen>> {
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Work a socket's read loop hands off so it never waits on the database
+/// (ADR-218): its audit writes, a daemon's activity frames, and opens being
+/// authorised.
+///
+/// One `Open` used to be authorised inside the read loop, so a phone's open
+/// to one computer waited on Postgres while its traffic to every other
+/// computer stalled behind it. Now each open is authorised in its own task.
+/// Data and close frames the peer pipelines behind an open (the first Noise
+/// message follows its open at once) are held for that `conn_id` and routed,
+/// in order, once the session is registered, so ordering within a session is
+/// what it was. Frames of other sessions route at once.
+struct SocketWork {
+    log_tx: mpsc::Sender<RelayLogOp>,
+    /// A daemon's activity frames, drained by their own task.
+    activity: Option<Arc<activity::ActivityQueue>>,
+    pending: PendingOpens,
+    opens: tokio::task::JoinSet<()>,
+}
+
+/// Who is opening a session, as the open's authorisation needs it.
+#[derive(Clone, Copy, Debug)]
+struct Opener {
+    user_id: Uuid,
+    device_id: Uuid,
+    is_daemon: bool,
+    own_machine: Option<Uuid>,
+}
+
+impl SocketWork {
+    fn new(
+        state: &AppState,
+        authed: &Authed,
+        connection: Uuid,
+        log_tx: mpsc::Sender<RelayLogOp>,
+    ) -> Self {
+        let activity = (authed.device.kind == "daemon").then(|| {
+            let queue = Arc::new(activity::ActivityQueue::default());
+            tokio::spawn(run_activity(
+                state.clone(),
+                authed.user.id,
+                authed.device.id,
+                authed.device.machine_id,
+                connection,
+                Arc::clone(&queue),
+            ));
+            queue
+        });
+        Self {
+            log_tx,
+            activity,
+            pending: PendingOpens::default(),
+            opens: tokio::task::JoinSet::new(),
+        }
+    }
+
+    /// Holds a data or close frame whose session is still opening. Returns
+    /// the frame when its session is not opening, for routing now.
+    fn hold_if_opening(&self, frame: RelayFrame) -> Option<RelayFrame> {
+        let mut pending = pending_opens(&self.pending);
+        let Some(opening) = pending.get_mut(&frame.conn_id) else {
+            return Some(frame);
+        };
+        if frame.kind == RelayFrameKind::Close {
+            opening.close = true;
+            return None;
+        }
+        let cost = frame_cost(&frame);
+        // Data after the session's own close would have found no session.
+        if !opening.close && opening.bytes + cost <= PENDING_OPEN_BYTES {
+            opening.bytes += cost;
+            opening.frames.push(frame);
+        } else {
+            tracing::debug!(conn_id = %frame.conn_id, "relay dropped a data frame for a session still opening");
+        }
+        None
+    }
+}
+
+/// Turns one daemon socket's activity frames into alerts, off its read loop
+/// and under the per-computer cap (ADR-218), until the socket's queue is
+/// closed and drained.
+async fn run_activity(
+    state: AppState,
+    user_id: Uuid,
+    device_id: Uuid,
+    machine_id: Option<Uuid>,
+    connection: Uuid,
+    queue: Arc<activity::ActivityQueue>,
+) {
+    let key = machine_id.unwrap_or(device_id).to_string();
+    let limit = state.config.rate_limits.activity_per_minute;
+    let limited_state = state.clone();
+    activity::drain(
+        &queue,
+        &state.rate,
+        &key,
+        limit,
+        |retry| {
+            let state = limited_state.clone();
+            async move {
+                tracing::warn!(
+                    %device_id,
+                    limit,
+                    retry_secs = retry.as_secs(),
+                    "a daemon sent more activity than the relay alerts per minute; keeping each thread's latest"
+                );
+                state
+                    .relay
+                    .send_error_to(
+                        connection,
+                        None,
+                        "activity_rate_limited",
+                        "this computer sent more thread activity than the relay alerts on per minute; each thread's latest state is sent when the minute is up",
+                    )
+                    .await;
+            }
+        },
+        |activity| {
+            let state = state.clone();
+            async move {
+                // An alert names a thread, not a host, so Connect can only tie
+                // it to the daemon's machine: a machine whose main host is
+                // switched off wakes no phone. The daemon itself drops alerts
+                // for threads on a switched-off WSL distribution (ADR-057).
+                let muted = match machine_id {
+                    Some(machine_id) => match state.store.machine_enabled(machine_id).await {
+                        Ok(enabled) => !enabled,
+                        Err(error) => {
+                            tracing::warn!(%machine_id, %error, "could not read whether a machine is switched on; activity dropped");
+                            state
+                                .relay
+                                .send_error_to(
+                                    connection,
+                                    None,
+                                    &error.body().code,
+                                    &error.body().message,
+                                )
+                                .await;
+                            return;
+                        }
+                    },
+                    None => false,
+                };
+                if !muted {
+                    // The machine comes from the daemon's own link, so the
+                    // tap opens the thread on the computer that sent it
+                    // (ADR-221).
+                    state.alerts.ingest_from(user_id, machine_id, activity).await;
+                }
+            }
+        },
+    )
+    .await;
+}
+
+/// One open handed to the socket's task set.
+struct OpenJob {
+    opener: Opener,
+    open: RelayOpen,
+    machine_id: Uuid,
+    frame: RelayFrame,
+    connection: Uuid,
+    log_tx: mpsc::Sender<RelayLogOp>,
+    pending: PendingOpens,
+}
+
+/// Authorises one open and registers its session, then routes the frames the
+/// peer sent for it meanwhile. Runs in the socket's own task set.
+async fn finish_open(state: AppState, job: OpenJob) {
+    let OpenJob {
+        opener,
+        open,
+        machine_id,
+        frame,
+        connection,
+        log_tx,
+        pending,
+    } = job;
+    let conn_id = frame.conn_id.clone();
+    if let Err(error) =
+        open_session(&state, opener, open, machine_id, frame, connection, &log_tx).await
+    {
+        pending_opens(&pending).remove(&conn_id);
+        state
+            .relay
+            .send_error_to(
+                connection,
+                Some(conn_id),
+                &error.body().code,
+                &error.body().message,
+            )
+            .await;
+        return;
+    }
+    // Route what arrived for the session while it opened, in order. A frame
+    // that arrives during this loop is held behind them; once nothing is
+    // held the entry goes and later frames route directly, after these.
+    loop {
+        let (frames, close) = {
+            let mut pending = pending_opens(&pending);
+            let Some(opening) = pending.get_mut(&conn_id) else {
+                return;
+            };
+            if opening.frames.is_empty() && !opening.close {
+                pending.remove(&conn_id);
+                return;
+            }
+            opening.bytes = 0;
+            let close = std::mem::take(&mut opening.close);
+            (std::mem::take(&mut opening.frames), close)
+        };
+        for frame in frames {
+            route_or_answer(&state, connection, frame).await;
+        }
+        if close {
+            route_or_answer(&state, connection, RelayFrame::close(conn_id.clone())).await;
+            // Anything after the close has no session: the entry goes.
+            pending_opens(&pending).remove(&conn_id);
+            return;
+        }
+    }
+}
+
+/// Routes one data or close frame; only a missing, foreign or ended session
+/// is answered. A frame dropped for a slow peer is not an error.
+async fn route_or_answer(state: &AppState, connection: Uuid, frame: RelayFrame) {
+    if let Err((conn_id, error)) = state.relay.route_frame(connection, frame).await {
+        state
+            .relay
+            .send_error_to(
+                connection,
+                Some(conn_id),
+                &error.body().code,
+                &error.body().message,
+            )
+            .await;
+    }
+}
+
 /// Handles one text frame from a socket.
 ///
 /// A refused `open` is answered under its own `conn_id` (ADR-089): the client
@@ -2682,7 +3029,7 @@ async fn handle_text(
     state: &AppState,
     authed: &Authed,
     connection: Uuid,
-    log_tx: &mpsc::Sender<RelayLogOp>,
+    work: &mut SocketWork,
     text: &str,
 ) {
     let Ok(frame) = serde_json::from_str::<RelayFrame>(text) else {
@@ -2724,7 +3071,7 @@ async fn handle_text(
             .await;
         return;
     }
-    if let Err(error) = dispatch(state, authed, frame, connection, log_tx).await {
+    if let Err(error) = dispatch(state, authed, frame, connection, work).await {
         state
             .relay
             .send_error_to(connection, scope, &error.body().code, &error.body().message)
@@ -2756,9 +3103,9 @@ fn activity_payload(
 async fn dispatch(
     state: &AppState,
     authed: &Authed,
-    mut frame: RelayFrame,
+    frame: RelayFrame,
     connection: Uuid,
-    log_tx: &mpsc::Sender<RelayLogOp>,
+    work: &mut SocketWork,
 ) -> Result<()> {
     match frame.kind {
         RelayFrameKind::Ping => {
@@ -2803,149 +3150,76 @@ async fn dispatch(
                 }
                 _ => {}
             }
-            let own_machine = if is_daemon {
-                authed.device.machine_id
-            } else {
-                None
-            };
-            let auth = state
-                .store
-                .authorize_relay_open(authed.user.id, authed.device.id, machine_id, own_machine)
-                .await?;
-            if is_daemon {
-                // Cross-machine sharing is between two machines of the same
-                // account. The owner's `/secure-mcp` still authorises the
-                // caller by its registered peer key, so this relay check only
-                // narrows who may ask.
-                if auth.user_id != authed.user.id {
-                    return Err(AppError::forbidden(
-                        "machine_forbidden",
-                        "the machine belongs to another account",
-                    ));
-                }
-                if authed.device.machine_id == Some(machine_id) {
-                    return Err(AppError::forbidden(
-                        "machine_forbidden",
-                        "a daemon may not open a peer session to its own machine",
-                    ));
-                }
-            } else if !auth.device_allowed {
-                return Err(AppError::forbidden(
-                    "machine_forbidden",
-                    "this device is not paired with the machine",
-                ));
-            }
-            // A switched-off machine takes no sessions, from a person's device
-            // or a peer daemon, and a switched-off daemon opens none (ADR-057).
-            // Checked after ownership, so another account learns nothing.
-            if !auth.target_enabled {
-                return Err(AppError::forbidden_hint(
-                    "host_disabled",
-                    "the machine's host is switched off",
-                    "Turn the host back on in Settings → Hosts.",
-                ));
-            }
-            if is_daemon && !auth.own_enabled {
-                return Err(AppError::forbidden(
-                    "host_disabled",
-                    "this machine's host is switched off",
-                ));
-            }
-            let daemon_device_id = auth.daemon_device_id.ok_or_else(|| {
-                AppError::unavailable("daemon_missing", "the machine has no daemon")
-            })?;
-            // Answered under the open's conn_id by the caller, so the client
-            // fails this relay path at once (ADR-089).
-            let Some(daemon_link) = state.relay.link(daemon_device_id).await else {
-                return Err(AppError::unavailable(
-                    "daemon_offline",
-                    "the machine's daemon is not connected",
-                ));
-            };
-
-            let forwarded = RelayOpen {
-                machine_id: machine_id.to_string(),
-                device_id: Some(authed.device.id.to_string()),
-                service: open.service,
-            };
-            frame.payload = serde_json::to_vec(&forwarded)
-                .map_err(|_| AppError::internal("serialise RelayOpen"))?;
+            // The database work runs in the socket's own task set, never in
+            // this read loop (ADR-218); the result is answered under the
+            // open's conn_id either way.
             let conn_id = frame.conn_id.clone();
-            state
-                .relay
-                .open(
-                    Session {
-                        conn_id: conn_id.clone(),
-                        client_device_id: authed.device.id,
-                        daemon_device_id,
-                        machine_id,
-                        user_id: authed.user.id,
-                        client_connection: connection,
-                        daemon_connection: daemon_link.connection_id,
-                    },
+            // A conn_id already in use is refused at once, before frames of
+            // that live session could be held for an open that must fail.
+            if state.relay.has_session(&conn_id) {
+                return Err(AppError::conflict(
+                    "conn_id_in_use",
+                    "a session with this conn_id already exists",
+                ));
+            }
+            {
+                let mut pending = pending_opens(&work.pending);
+                if pending.contains_key(&conn_id) {
+                    return Err(AppError::conflict(
+                        "conn_id_in_use",
+                        "a session with this conn_id is already opening",
+                    ));
+                }
+                if pending.len() >= MAX_PENDING_OPENS {
+                    return Err(AppError::unavailable(
+                        "relay_backpressure",
+                        "too many sessions are opening on this connection; try again",
+                    ));
+                }
+                pending.insert(conn_id, PendingOpen::default());
+            }
+            while work.opens.try_join_next().is_some() {}
+            let opener = Opener {
+                user_id: authed.user.id,
+                device_id: authed.device.id,
+                is_daemon,
+                own_machine: if is_daemon {
+                    authed.device.machine_id
+                } else {
+                    None
+                },
+            };
+            work.opens.spawn(finish_open(
+                state.clone(),
+                OpenJob {
+                    opener,
+                    open,
+                    machine_id,
                     frame,
-                )
-                .await?;
-            // Queue the audit row onto this socket's bounded ordered writer so
-            // the pipelined `Data(Noise msg1)` frame behind `Open` forwards
-            // immediately while preserving `relay.opened` before close/disconnect
-            // and applying backpressure under DB saturation (ADR-178).
-            let _ = log_tx
-                .send(RelayLogOp::Audit {
-                    user_id: Some(authed.user.id),
-                    device_id: Some(authed.device.id),
-                    event: "relay.opened",
-                    target_kind: Some("machine"),
-                    target_id: Some(machine_id.to_string()),
-                    details: serde_json::json!({
-                        "conn_id": conn_id,
-                        "service": open.service.as_str(),
-                    }),
-                })
-                .await;
+                    connection,
+                    log_tx: work.log_tx.clone(),
+                    pending: Arc::clone(&work.pending),
+                },
+            ));
             Ok(())
         }
         RelayFrameKind::Data | RelayFrameKind::Close => {
-            // Only a missing, foreign or ended session is answered: a frame
-            // dropped for a slow peer is not an error and ends nothing.
-            match state.relay.route_frame(connection, frame).await {
-                Ok(()) => Ok(()),
-                Err((conn_id, error)) => {
-                    state
-                        .relay
-                        .send_error_to(
-                            connection,
-                            Some(conn_id),
-                            &error.body().code,
-                            &error.body().message,
-                        )
-                        .await;
-                    Ok(())
-                }
+            // A frame for a session whose open is still being authorised
+            // waits for it, in order.
+            if let Some(frame) = work.hold_if_opening(frame) {
+                route_or_answer(state, connection, frame).await;
             }
+            Ok(())
         }
         RelayFrameKind::Activity => {
             // Only the machine's daemon observes a thread, and only a daemon
             // may wake a phone. A client device's frame is ignored rather than
-            // treated as an alert for an account it may share.
-            if let Some(activity) = activity_payload(&authed.device.kind, &frame.payload)? {
-                // An alert names a thread, not a host, so Connect can only tie
-                // it to the daemon's machine: a machine whose main host is
-                // switched off wakes no phone. The daemon itself drops alerts
-                // for threads on a switched-off WSL distribution (ADR-057).
-                let muted = match authed.device.machine_id {
-                    Some(machine_id) => !state.store.machine_enabled(machine_id).await?,
-                    None => false,
-                };
-                if !muted {
-                    // The machine comes from the daemon's own link, so the
-                    // tap opens the thread on the computer that sent it
-                    // (ADR-221).
-                    state
-                        .alerts
-                        .ingest_from(authed.user.id, authed.device.machine_id, activity)
-                        .await;
-                }
+            // treated as an alert for an account it may share. The database
+            // work and the per-computer cap run off this loop (ADR-218).
+            if let Some(activity) = activity_payload(&authed.device.kind, &frame.payload)?
+                && let Some(queue) = &work.activity
+            {
+                queue.push(activity);
             }
             Ok(())
         }
@@ -3050,6 +3324,121 @@ async fn dispatch(
             Ok(())
         }
     }
+}
+
+/// Authorises one open against the database and registers its session.
+/// Answered under the open's conn_id by the caller (ADR-089).
+async fn open_session(
+    state: &AppState,
+    opener: Opener,
+    open: RelayOpen,
+    machine_id: Uuid,
+    mut frame: RelayFrame,
+    connection: Uuid,
+    log_tx: &mpsc::Sender<RelayLogOp>,
+) -> Result<()> {
+    let is_daemon = opener.is_daemon;
+    let auth = state
+        .store
+        .authorize_relay_open(
+            opener.user_id,
+            opener.device_id,
+            machine_id,
+            opener.own_machine,
+        )
+        .await?;
+    if is_daemon {
+        // Cross-machine sharing is between two machines of the same
+        // account. The owner's `/secure-mcp` still authorises the
+        // caller by its registered peer key, so this relay check only
+        // narrows who may ask.
+        if auth.user_id != opener.user_id {
+            return Err(AppError::forbidden(
+                "machine_forbidden",
+                "the machine belongs to another account",
+            ));
+        }
+        if opener.own_machine == Some(machine_id) {
+            return Err(AppError::forbidden(
+                "machine_forbidden",
+                "a daemon may not open a peer session to its own machine",
+            ));
+        }
+    } else if !auth.device_allowed {
+        return Err(AppError::forbidden(
+            "machine_forbidden",
+            "this device is not paired with the machine",
+        ));
+    }
+    // A switched-off machine takes no sessions, from a person's device
+    // or a peer daemon, and a switched-off daemon opens none (ADR-057).
+    // Checked after ownership, so another account learns nothing.
+    if !auth.target_enabled {
+        return Err(AppError::forbidden_hint(
+            "host_disabled",
+            "the machine's host is switched off",
+            "Turn the host back on in Settings → Hosts.",
+        ));
+    }
+    if is_daemon && !auth.own_enabled {
+        return Err(AppError::forbidden(
+            "host_disabled",
+            "this machine's host is switched off",
+        ));
+    }
+    let daemon_device_id = auth
+        .daemon_device_id
+        .ok_or_else(|| AppError::unavailable("daemon_missing", "the machine has no daemon"))?;
+    // Answered under the open's conn_id by the caller, so the client
+    // fails this relay path at once (ADR-089).
+    let Some(daemon_link) = state.relay.link(daemon_device_id).await else {
+        return Err(AppError::unavailable(
+            "daemon_offline",
+            "the machine's daemon is not connected",
+        ));
+    };
+
+    let forwarded = RelayOpen {
+        machine_id: machine_id.to_string(),
+        device_id: Some(opener.device_id.to_string()),
+        service: open.service,
+    };
+    frame.payload =
+        serde_json::to_vec(&forwarded).map_err(|_| AppError::internal("serialise RelayOpen"))?;
+    let conn_id = frame.conn_id.clone();
+    state
+        .relay
+        .open(
+            Session {
+                conn_id: conn_id.clone(),
+                client_device_id: opener.device_id,
+                daemon_device_id,
+                machine_id,
+                user_id: opener.user_id,
+                client_connection: connection,
+                daemon_connection: daemon_link.connection_id,
+            },
+            frame,
+        )
+        .await?;
+    // Queue the audit row onto this socket's bounded ordered writer so
+    // the pipelined `Data(Noise msg1)` frame behind `Open` forwards
+    // immediately while preserving `relay.opened` before close/disconnect
+    // and applying backpressure under DB saturation (ADR-178).
+    let _ = log_tx
+        .send(RelayLogOp::Audit {
+            user_id: Some(opener.user_id),
+            device_id: Some(opener.device_id),
+            event: "relay.opened",
+            target_kind: Some("machine"),
+            target_id: Some(machine_id.to_string()),
+            details: serde_json::json!({
+                "conn_id": conn_id,
+                "service": open.service.as_str(),
+            }),
+        })
+        .await;
+    Ok(())
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -3260,6 +3649,11 @@ mod tests {
             scopes: Vec::new(),
             approval: None,
         }
+    }
+
+    /// A sign-in that never ends, for loops tested on their own.
+    fn no_end() -> watch::Receiver<Option<CredentialEnd>> {
+        watch::channel(None).1
     }
 
     fn frame(payload: Vec<u8>) -> RelayFrame {
@@ -4483,15 +4877,11 @@ mod tests {
         let payload = serde_json::to_vec(&activity).expect("serialise activity");
 
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
-        dispatch(
-            &state,
-            &authed("mobile"),
-            frame(payload),
-            Uuid::now_v7(),
-            &log_tx,
-        )
-        .await
-        .expect("a phone's activity frame is ignored, not an error");
+        let phone = authed("mobile");
+        let mut work = SocketWork::new(&state, &phone, Uuid::now_v7(), log_tx.clone());
+        dispatch(&state, &phone, frame(payload), Uuid::now_v7(), &mut work)
+            .await
+            .expect("a phone's activity frame is ignored, not an error");
         assert_eq!(
             state
                 .alerts
@@ -4501,12 +4891,14 @@ mod tests {
             "a phone's activity frame reached the alerts"
         );
 
+        let daemon = authed("daemon");
+        let mut work = SocketWork::new(&state, &daemon, Uuid::now_v7(), log_tx);
         let error = dispatch(
             &state,
-            &authed("daemon"),
+            &daemon,
             frame(b"{ not json".to_vec()),
             Uuid::now_v7(),
-            &log_tx,
+            &mut work,
         )
         .await
         .expect_err("a malformed daemon payload is refused");
@@ -4913,11 +5305,12 @@ mod tests {
             payload: b"not json".to_vec(),
         };
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&state, &client, connection, log_tx);
         handle_text(
             &state,
             &client,
             connection,
-            &log_tx,
+            &mut work,
             &serde_json::to_string(&open).unwrap(),
         )
         .await;
@@ -5021,11 +5414,12 @@ mod tests {
             payload: b"not json".to_vec(),
         };
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&state, &client, connection, log_tx);
         handle_text(
             &state,
             &client,
             connection,
-            &log_tx,
+            &mut work,
             &serde_json::to_string(&open).unwrap(),
         )
         .await;
@@ -5037,7 +5431,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         // Other refusals stay unscoped: they end no session.
-        handle_text(&state, &client, connection, &log_tx, "{ not a frame").await;
+        handle_text(&state, &client, connection, &mut work, "{ not a frame").await;
         assert!(matches!(
             rx.recv().await.expect("an answer"),
             RelayServerEvent::Error { conn_id: None, .. }
@@ -5053,11 +5447,12 @@ mod tests {
         state.relay.register(client_peer).await;
         let frame = RelayFrame::data("c1", vec![0; 9]);
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&state, &client, connection, log_tx);
         handle_text(
             &state,
             &client,
             connection,
-            &log_tx,
+            &mut work,
             &serde_json::to_string(&frame).unwrap(),
         )
         .await;
@@ -5360,7 +5755,13 @@ mod tests {
         }
         let (sink, mut written) = futures::channel::mpsc::unbounded();
         let (_stop, shutdown) = watch::channel(false);
-        let writer = tokio::spawn(write_loop(sink, queues, Duration::from_secs(15), shutdown));
+        let writer = tokio::spawn(write_loop(
+            sink,
+            queues,
+            Duration::from_secs(15),
+            shutdown,
+            no_end(),
+        ));
         // The writer starts, then the ping falls due while thousands of
         // frames are still waiting.
         tokio::task::yield_now().await;
@@ -5395,6 +5796,7 @@ mod tests {
             queues,
             Duration::from_secs(15),
             shutdown,
+            no_end(),
         ));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!writer.is_finished(), "the stalled write finished");
@@ -5414,7 +5816,14 @@ mod tests {
         tx.try_send(data_event(1));
         let (_stop, shutdown) = watch::channel(false);
         let started = Instant::now();
-        let end = write_loop(StalledSink, queues, Duration::from_secs(15), shutdown).await;
+        let end = write_loop(
+            StalledSink,
+            queues,
+            Duration::from_secs(15),
+            shutdown,
+            no_end(),
+        )
+        .await;
         assert_eq!(end, SocketEnd::Closed);
         assert_eq!(started.elapsed(), WRITE_TIMEOUT);
     }
@@ -5433,6 +5842,7 @@ mod tests {
             stream,
             writer,
             Arc::new(Notify::new()),
+            no_end(),
             Liveness::RELAY,
             false,
         );
@@ -5652,7 +6062,7 @@ mod tests {
         drop(tx);
         let (sink, mut written) = futures::channel::mpsc::unbounded();
         let (_stop, shutdown) = watch::channel(false);
-        let end = write_loop(sink, queues, Duration::from_secs(15), shutdown).await;
+        let end = write_loop(sink, queues, Duration::from_secs(15), shutdown, no_end()).await;
         assert_eq!(end, SocketEnd::Released);
         let messages: Vec<Message> = std::iter::from_fn(|| written.try_recv().ok()).collect();
         assert_eq!(messages, [Message::Close(None)]);
@@ -5712,6 +6122,75 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_socket_whose_session_family_is_revoked_closes_with_4001_and_ends_its_sessions() {
+        // A copied refresh token's reuse revokes the family (ADR-011); the
+        // socket opened under it must not keep relaying (ADR-218).
+        let state = inert_state();
+        let phone = authed("mobile");
+        let (device, family, user) = (phone.device.id, phone.session.family_id, phone.user.id);
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let daemon_connection = daemon_peer.connection_id;
+        state.relay.register(daemon_peer.clone()).await;
+        let (mut socket, task) = spawn_peer(&state, phone);
+        let phone_connection = connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+        let phone_peer = read_lock(&state.relay.peers)
+            .get(phone_connection)
+            .cloned()
+            .unwrap();
+        write_lock(&state.relay.sessions).insert(
+            "c1".into(),
+            session(
+                "c1",
+                &phone_peer,
+                &daemon_peer,
+                phone_connection,
+                daemon_connection,
+            ),
+        );
+        drop(phone_peer);
+        // Another family's socket is untouched.
+        let other = authed("desktop");
+        let other_device = other.device.id;
+        let (mut other_socket, other_task) = spawn_peer(&state, other);
+        echo(&mut other_socket, "other").await;
+
+        assert_eq!(
+            state.relay.end_families(&[family], CredentialEnd::Revoked),
+            1
+        );
+        let end = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the socket ends")
+            .unwrap();
+        assert_eq!(end, SocketEnd::CredentialEnded);
+        let close = socket
+            .written()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Close(Some(frame)) => Some(frame),
+                _ => None,
+            })
+            .expect("the peer is told why");
+        assert_eq!(close.code, CREDENTIAL_CLOSE_CODE);
+        assert_eq!(close.reason.as_str(), "credential_revoked");
+        assert!(!state.relay.online(device).await);
+        assert!(
+            is_close(&daemon_rx.recv().await.expect("daemon queue"), "c1"),
+            "the session's other end was not told"
+        );
+        assert_eq!(
+            state.relay.watched_sockets(),
+            1,
+            "the closed socket is still watched"
+        );
+        assert!(state.relay.online(other_device).await);
+        echo(&mut other_socket, "still-there").await;
+        drop(other_socket);
+        other_task.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_blocked_database_never_holds_up_a_daemons_sessions() {
         // A database that accepts connections and never answers: every query
@@ -5755,6 +6234,134 @@ mod tests {
         // pool's 10 s, so nothing queued behind it waits that long.
         tokio::time::sleep(HEARTBEAT_WRITE_TIMEOUT).await;
         assert_eq!(state.relay.heartbeats_written(), 1);
+        drop(socket);
+        task.await.unwrap();
+        drop(silent);
+    }
+
+    /// A state whose database accepts connections and never answers, so
+    /// every query waits out the pool's 10 s acquire timeout.
+    fn silent_database_state() -> (AppState, std::net::TcpListener) {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "postgres://inert:inert@{}/rein",
+            silent.local_addr().unwrap()
+        );
+        (
+            inert_state_on(&url, Duration::from_secs(10), |_| {}),
+            silent,
+        )
+    }
+
+    fn text(frame: &RelayFrame) -> Message {
+        Message::Text(serde_json::to_string(frame).unwrap().into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_activity_frame_never_holds_up_the_daemons_other_frames_on_a_slow_database() {
+        // Each activity frame reads the machine's switch and claims the push
+        // transition. On a database that is not answering, the daemon's
+        // thread streams behind it must keep flowing (ADR-218).
+        let (state, silent) = silent_database_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+
+        let activity = rein_protocol::AgentActivity {
+            thread_id: rein_protocol::ThreadId::new("th_slow"),
+            thread_title: "Fix the thing".into(),
+            project_name: "rein".into(),
+            state: rein_protocol::AgentAlertState::Approval,
+            at: Utc::now(),
+            transition: "t1".into(),
+        };
+        let started = Instant::now();
+        socket
+            .inbound
+            .unbounded_send(Ok(text(&frame(serde_json::to_vec(&activity).unwrap()))))
+            .unwrap();
+        echo(&mut socket, "after-activity").await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the read loop waited on the database"
+        );
+        drop(socket);
+        task.await.unwrap();
+        drop(silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_waiting_on_a_slow_database_never_holds_up_the_sockets_other_sessions() {
+        // A phone holds one socket for all its computers. Its open to one of
+        // them waits on the database; its live session to another must not.
+        let (state, silent) = silent_database_state();
+        let phone = authed("mobile");
+        let (device, user) = (phone.device.id, phone.user.id);
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let daemon_connection = daemon_peer.connection_id;
+        state.relay.register(daemon_peer.clone()).await;
+        let (mut socket, task) = spawn_peer(&state, phone);
+        let phone_connection = connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+        let phone_peer = read_lock(&state.relay.peers)
+            .get(phone_connection)
+            .cloned()
+            .unwrap();
+        write_lock(&state.relay.sessions).insert(
+            "live".into(),
+            session(
+                "live",
+                &phone_peer,
+                &daemon_peer,
+                phone_connection,
+                daemon_connection,
+            ),
+        );
+        drop(phone_peer);
+
+        let started = Instant::now();
+        for frame in [
+            RelayFrame::open("slow", Uuid::now_v7().to_string()),
+            RelayFrame::data("slow", b"msg1".to_vec()),
+            RelayFrame::data("live", b"stream".to_vec()),
+        ] {
+            socket.inbound.unbounded_send(Ok(text(&frame))).unwrap();
+        }
+        let event = daemon_rx.recv().await.expect("daemon queue");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the live session waited for another session's open"
+        );
+        assert!(matches!(&event, RelayServerEvent::Frame { frame }
+            if frame.kind == RelayFrameKind::Data && frame.conn_id == "live"));
+
+        // The open fails once the pool gives up, under its own conn_id; the
+        // data held behind it is dropped with it, not answered.
+        let mut errors = Vec::new();
+        while errors.is_empty() {
+            let Message::Text(text) = socket.outbound.next().await.expect("socket open") else {
+                continue;
+            };
+            if let Ok(RelayServerEvent::Error { conn_id, error }) =
+                serde_json::from_str::<RelayServerEvent>(text.as_str())
+            {
+                errors.push((conn_id, error.code));
+            }
+        }
+        assert_eq!(errors[0].0.as_deref(), Some("slow"));
+        assert_ne!(errors[0].1, "session_not_found");
+        assert!(
+            daemon_rx.try_recv().is_err(),
+            "a frame of the refused open reached the daemon"
+        );
+        assert!(socket.written().iter().all(|message| match message {
+            Message::Text(text) => !text.as_str().contains("session_not_found"),
+            _ => true,
+        }));
         drop(socket);
         task.await.unwrap();
         drop(silent);
@@ -6034,6 +6641,7 @@ mod tests {
         state.relay.register(client_peer).await;
         let long = "c".repeat(outbox::MAX_CONN_ID_BYTES + 1);
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&state, &client, connection, log_tx);
         for kind in [
             RelayFrameKind::Open,
             RelayFrameKind::Data,
@@ -6049,7 +6657,7 @@ mod tests {
                 &state,
                 &client,
                 connection,
-                &log_tx,
+                &mut work,
                 &serde_json::to_string(&frame).unwrap(),
             )
             .await;
@@ -6115,6 +6723,7 @@ mod tests {
             stream,
             writer,
             Arc::new(Notify::new()),
+            no_end(),
             Liveness::RELAY,
             false,
         );

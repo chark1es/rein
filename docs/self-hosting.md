@@ -162,6 +162,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_WEB_DIR` | empty (`/srv/site` in `deploy/docker-compose.yml`) | Directory served at `/`, such as the built web UI or the website (ADR-071). Empty disables static serving. |
 | `REIN_CONNECT_OIDC_PROVIDERS` | `[]` | JSON array of provider objects (below). |
 | `REIN_CONNECT_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for rate limiting. Only behind a proxy that overwrites it. |
+| `REIN_CONNECT_FORWARDED_FOR_HOPS` | `1` | How many proxies in front of the relay append to `X-Forwarded-For`. With `REIN_CONNECT_TRUST_FORWARDED_FOR=true` the relay reads the client's address that many entries from the right, because entries further left are whatever the client sent. Behind a CDN and a reverse proxy (Cloudflare in front of Traefik) set `2`. |
 | `REIN_CONNECT_ALLOW_INSECURE` | `false` | Allow HTTP public URLs/issuers. Local development only. |
 | `REIN_CONNECT_SESSION_TTL_SECS` | `600` | rein access-token lifetime. |
 | `REIN_CONNECT_REFRESH_TTL_SECS` | `2592000` | Refresh-token lifetime (30 days). |
@@ -172,6 +173,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_RATE_PAIRING_PER_HOUR` | `60` | Pairing creates and claims per IP per hour. |
 | `REIN_CONNECT_RATE_RELAY_CONNECTS_PER_MINUTE` | `120` | Relay upgrades per IP per minute. |
 | `REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR` | `10` | Short-code claim attempts per user and per IP per hour. |
+| `REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE` | `120` | Thread activity updates one computer may turn into phone alerts per minute. Past it the relay keeps only each thread's latest state and sends those when the minute is up. `0` disables. |
 | `REIN_CONNECT_PAIRING_ATTEMPTS` | `10` | Failed claims before a pairing is burned. |
 | `REIN_CONNECT_FCM_SERVICE_ACCOUNT` | unset | Firebase service-account JSON, or a path to that file. Unset means Android push is off (ADR-051). |
 | `REIN_CONNECT_FCM_TOKEN_URL` | `https://oauth2.googleapis.com/token` | OAuth2 token endpoint; tests point it at a mock. |
@@ -191,6 +193,9 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_RETENTION_SWEEP_SECS` | `3600` | How often the retention sweep deletes expired sign-in state (ADR-070). `0` turns it off. |
 | `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `90` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 | `REIN_CONNECT_USAGE_RETENTION_DAYS` | `0` | Synced usage rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
+| `REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS` | `30` | Removed devices, and computers none of whose devices is left, are deleted this many days after removal. `0` keeps them while the account exists. |
+| `REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS` | `270` | A phone's push registration that the app has not renewed in this many days is deleted (the app renews it each time it opens; FCM expires an idle token after 270 days). `0` keeps them. A removed device's registrations go on every sweep. |
+| `REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS` | `300` | How often the relay re-reads the sign-in of every open relay socket and closes those whose session was revoked or ran out. `0` turns the check off. |
 
 `RUST_LOG` controls tracing. The relay logs metadata (ids, status,
 frame sizes), never payloads or secrets.
@@ -279,7 +284,11 @@ forwarding; no other special routing is required.
 
 Set `public_base_url` to the externally visible HTTPS URL. If the proxy does not overwrite
 `X-Forwarded-For`, leave `REIN_CONNECT_TRUST_FORWARDED_FOR=false` so clients cannot spoof
-their source address and evade rate limits.
+their source address and evade rate limits. When you trust it, set
+`REIN_CONNECT_FORWARDED_FOR_HOPS` to the number of proxies that append to the header (one
+reverse proxy: `1`; a CDN in front of it: `2`). The relay reads the entry that many from the
+right; reading the leftmost entry, as rein 2.7 and earlier did, trusted whatever the client
+sent. Rate limits key an IPv6 client by its /64, because one host may use any address in it.
 
 To serve the web app from the relay, build it and put it at `app/` in the web directory:
 
@@ -375,6 +384,20 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   `online_since`, so apps can say "offline since 14:02".
 - **Revocation:** `DELETE /v1/devices/{id}` revokes the device's sessions and tells the relay
   peer to disconnect; it does not require the daemon to be online.
+- **Sign-ins that end:** a relay socket closes when the sign-in it was opened with ends, not
+  only when the device is removed or signs out (ADR-218). A refresh token presented twice
+  (a copied token) revokes its session family, and every socket opened under that family closes
+  at once with close code 4001 and reason `credential_revoked`. Every 5 minutes
+  (`REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS`) the relay also re-reads all open sockets' sign-ins
+  in one batched query and closes, with code 4001 and reason `credential_expired`, any whose
+  session was revoked or ran out. Apps and daemons reconnect as after any drop and sign in with a
+  fresh token, or learn that their sign-in is gone. If the database cannot answer the check, no
+  socket is closed for it.
+- **Slow database:** a relay socket's read loop never waits on Postgres (ADR-218). Session opens
+  are authorised in their own task, with the data sent right behind an open held for it and
+  delivered in order once the session is registered, and a computer's thread activity is turned
+  into alerts by a task of its own. A slow database delays a new session or an alert, never the
+  traffic of sessions that are already open.
 - **Account deletion:** `DELETE /v1/me` with `{"confirm": "DELETE"}` deletes the caller's
   account in one transaction (ADR-068): identities, machines, devices and keys, sessions,
   pairings, presence, the provider refresh token, usage, account-limit snapshots, skill sync,
@@ -398,7 +421,12 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   Once the 30 s refresh grace has passed, the old row keeps only what that check needs: its sealed
   successor token, IP address and user agent are cleared, and it goes with the expiry sweep a day
   after its token expires. Push de-duplication rows go
-  after 30 days untouched. Audit rows are kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
+  after 30 days untouched. Removed devices are deleted 30 days after removal
+  (`REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS`), with their keys, pairings and presence; their
+  audit rows stay with the actor cleared. A computer goes once every device on it is gone or was
+  removed that long ago. Push registrations go once their device is removed, and when the app
+  has not renewed them in 270 days (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`). Audit rows are
+  kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
   `0` keeps them while the account exists) and usage rows while the account exists unless
   `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your
   privacy policy. Each sweep that deletes anything logs the counts per table.
