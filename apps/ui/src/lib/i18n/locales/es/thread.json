@@ -117,7 +117,10 @@
       "cronsEndedCeiling_one": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
       "cronsEndedCeiling_many": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
       "cronsEndedCeiling_other": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
-      "cronsEndedHint": "Solo existían en esa sesión. Pide al agente que las vuelva a programar si todavía las necesitas."
+      "cronsEndedHint": "Solo existían en esa sesión. Pide al agente que las vuelva a programar si todavía las necesitas.",
+      "harnessUpdating": "{{harness}} se está actualizando en este ordenador. Este turno empezará cuando termine la actualización.",
+      "harnessUpdateTooLong": "La actualización de {{harness}} en este ordenador sigue en curso, así que este turno no empezó.",
+      "harnessUpdateTooLongHint": "Vuelve a enviar el mensaje cuando termine la actualización."
     },
     "failed": "El turno falló. No se ejecutó nada después.",
     "interrupted": "El turno se interrumpió. No se ejecutó nada después.",

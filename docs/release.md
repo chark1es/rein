@@ -271,6 +271,18 @@ signature over the checksum file against the compiled key, and then checks the
 archive's SHA-256. The signature is required: a release that only signs the
 archive does not bind the version or the target, so it is refused.
 
+A brief GitHub failure does not fail the update (ADR-227). The release lookup
+and each download are tried up to three more times, waiting 2, 4 and 8 seconds
+(longer when GitHub answers with `Retry-After`, up to a minute), after a 5xx,
+429 or 408 answer or a download that broke off. A broken download resumes with
+`Range` from the bytes it already has. No answer at all (offline, DNS, refused),
+a connection that stalls for 30 seconds, any other 4xx and a checksum mismatch
+fail at once. A connection that keeps sending but at less than 256 KiB a minute
+is dropped and resumed on a new connection (up to ten times; after that the
+download carries on at whatever pace the link gives). Resumed bytes go through
+the same signature and checksum check, so a resume can never install anything
+else.
+
 Going back to h4rn 1.3 after 2.0 moved the data folder (`--rollback` from a
 2.0 binary that replaced 1.3, or `--version 1.3.0`) keeps the daemon's data:
 2.0 leaves `<data>/h4rn` as a link to `<data>/rein` (a symlink, or a directory
