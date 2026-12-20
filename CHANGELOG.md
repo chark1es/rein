@@ -122,6 +122,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Slow checkouts, submodules and commit hooks finish, and removing a worktree never loses half of
+  it.** A new worktree's checkout (the project's post-checkout hook, Git LFS) and submodule update,
+  and a commit's hooks, are no longer cut off after two or three minutes; only a 30-minute guard
+  remains, and a daemon that stops cancels a create still running its hook and rolls it back.
+  Removing a worktree from Settings now moves the whole checkout aside first and deletes it in the
+  background, so a file open in another program, a read-only folder or a running dev server either
+  stops the removal with nothing touched or doesn't matter, instead of leaving a half-deleted
+  checkout whose ignored files are gone (ADR-208).
+
 - **Full-screen programs keep working when you open a terminal on another device or it catches
   up.** Opening a running terminal, or a resync after falling behind, now restores the alternate
   screen (so the shell's scrollback survives vim, htop, less or an agent CLI and returns when it

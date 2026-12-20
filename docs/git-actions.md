@@ -258,7 +258,10 @@ progress (that is named first, even though a rebase also leaves a detached
 `HEAD`), when the workspace has a detached `HEAD`, or when the index is empty.
 Hooks run for the real commit and the real push: rein never passes
 `--no-verify` to them. A hook that fails stops the commit, and its last lines are
-shown in the panel.
+shown in the panel. A slow hook (a test suite, lint-staged) or an LFS clean filter
+is never cut off at a deadline: staging and committing are bounded only by a
+30-minute guard against a process that never ends, and the panel waits that long
+for the answer (ADR-208).
 
 A request that names `paths` commits only those paths: rein stages nothing else,
 uses `git commit --only`, and leaves work staged for other paths in the index. Its
