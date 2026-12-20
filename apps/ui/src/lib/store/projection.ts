@@ -262,6 +262,19 @@ export type ThreadLog = {
   loadingEarlier?: boolean;
   /** The last read of the turns before `earlier` failed; the stream offers a retry. */
   earlierFailed?: boolean;
+  /**
+   * Updates this partial log (one with `earlier`) could not place because
+   * the row they change lies in turns not read yet, by the row they change
+   * (ADR-229). Each update replaces its row whole, so only the newest is
+   * kept. They are applied when the older turns join the log.
+   */
+  unplaced?: Record<string, { seq: number; event: Event }>;
+  /**
+   * This partial log met a rewind it cannot apply (its message lies in turns
+   * not read yet), or one that left it with no turns while older ones exist:
+   * what it shows is wrong, so it is read again from its newest turns.
+   */
+  needsTail?: boolean;
 };
 
 export function createThreadLog(): ThreadLog {
@@ -314,10 +327,27 @@ type Draft = {
   writable: boolean;
   /** Turns this draft copied or created, which it may change in place. */
   owned: Set<StreamTurn>;
+  /** The sequence of the event being folded, when known. */
+  seq?: number;
 };
 
 function startDraft(source: ThreadLog): Draft {
   return { log: source, writable: false, owned: new Set() };
+}
+
+/** Whether the log was read from its newest turns and still lacks older ones (ADR-229). */
+function isPartial(log: ThreadLog): boolean {
+  return log.earlier !== undefined;
+}
+
+/**
+ * Keeps an update a partial log cannot place for when its older turns join
+ * (ADR-229). A newer update of the same row replaces an older one: each
+ * replaces the row whole, as a full fold would leave it.
+ */
+function holdUnplaced(draft: Draft, key: string, event: Event): void {
+  const log = writable(draft);
+  log.unplaced = { ...log.unplaced, [key]: { seq: draft.seq ?? log.nextSeq, event } };
 }
 
 function writable(draft: Draft): ThreadLog {
@@ -476,9 +506,10 @@ function messageIndex(turn: StreamTurn, itemId: string): number {
 export function foldEvent(
   source: ThreadLog,
   event: Event,
-  options: { at?: string } = {},
+  options: { at?: string; seq?: number } = {},
 ): ThreadLog {
   const draft = startDraft(source);
+  if (options.seq !== undefined) draft.seq = options.seq;
   foldInto(draft, event, options.at ?? new Date().toISOString());
   return draft.log;
 }
@@ -498,6 +529,7 @@ export function foldEvents(
   const draft = startDraft(source);
   for (const { seq, event } of entries) {
     if (seq <= draft.log.nextSeq) continue;
+    draft.seq = seq;
     foldInto(draft, event, new Date().toISOString());
     writable(draft).nextSeq = seq;
   }
@@ -507,13 +539,17 @@ export function foldEvents(
 /**
  * Puts the turns read before a log's `earlier` cut in front of it (ADR-229).
  *
- * `older` is the fold of the events below the cut alone. The daemon cuts
- * where no turn was running and keeps every rewind with the message it
- * removed, so the two folds join as one fold of the whole range would. A
- * turn found on both sides (a settled turn's late row after the cut) keeps
- * its place and the items of both. Guest messages and in-flight sends are
- * the log's own: a tail read already carried every guest message still
- * waiting. `earlier` is the cut below the older turns, if any is left.
+ * `older` is the fold of the events below the cut alone, itself folded as a
+ * partial log. The daemon cuts where no turn was running, keeps every rewind
+ * with the message it removed and every notice with its turn, so the two
+ * folds join as one fold of the whole range would. A turn found on both
+ * sides (a settled turn's late row after the cut) keeps its place and the
+ * items of both. The updates either side could not place (a task's or a
+ * secret card's row in an older turn) are applied to the joined log in
+ * order; any still unplaced wait for the next join. Guest messages and
+ * in-flight sends are the log's own: a tail read already carried every
+ * guest message still waiting. `earlier` is the cut below the older turns,
+ * if any is left.
  */
 export function prependEarlier(
   older: ThreadLog,
@@ -545,14 +581,33 @@ export function prependEarlier(
     }
   }
   for (const turn of log.turns) if (!joined.has(turn.id)) turns.push(turn);
-  const { earlier: _earlier, loadingEarlier: _loading, earlierFailed: _failed, ...rest } = log;
-  return {
+  const {
+    earlier: _earlier,
+    loadingEarlier: _loading,
+    earlierFailed: _failed,
+    unplaced: _unplaced,
+    ...rest
+  } = log;
+  const result: ThreadLog = {
     ...rest,
     turns,
     approvals: { ...older.approvals, ...log.approvals },
     cutTurns: [...older.cutTurns.filter((id) => !log.cutTurns.includes(id)), ...log.cutTurns],
     ...(earlier === undefined ? {} : { earlier }),
   };
+  // The log's own updates are newer than the older side's, so they win a
+  // row both name.
+  const waiting = Object.values({ ...older.unplaced, ...log.unplaced }).sort(
+    (left, right) => left.seq - right.seq,
+  );
+  if (waiting.length === 0) return result;
+  const draft = startDraft(result);
+  const at = new Date().toISOString();
+  for (const { seq, event } of waiting) {
+    draft.seq = seq;
+    foldInto(draft, event, at);
+  }
+  return draft.log;
 }
 
 /** One turn read on both sides of a cut: its older copy, then what came after. */
@@ -855,6 +910,12 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         }
       }
       if (turnAt < 0) turnAt = turnIndex(draft.log, event.turn_id);
+      // Its row may be in a turn not read yet (a task that started many
+      // turns ago and only now finished): it waits for that turn (ADR-229).
+      if (turnAt < 0 && isPartial(draft.log)) {
+        holdUnplaced(draft, itemId, event);
+        return;
+      }
       // A late update for a turn this log no longer has (a restart re-keyed
       // it) joins the newest agent turn instead of opening a running one.
       if (turnAt < 0) turnAt = lastDaemonTurnIndex(draft.log);
@@ -972,6 +1033,14 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         const log = writable(draft);
         log.cutTurns = [...log.cutTurns, ...log.turns.slice(index).map((turn) => turn.id)];
         log.turns = log.turns.slice(0, index);
+        // Everything read was removed, but older turns stand: read the
+        // newest of them rather than show an empty thread (ADR-229).
+        if (isPartial(log) && log.turns.length === 0) log.needsTail = true;
+      } else if (isPartial(draft.log)) {
+        // The edited message lies in turns not read yet: every turn read
+        // after it is gone, and an older page would bring removed turns
+        // back. What this log shows is wrong; it is read again (ADR-229).
+        writable(draft).needsTail = true;
       }
       return;
     }
@@ -1042,6 +1111,8 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         turn.items[at] = { ...item, status: event.status };
         return;
       }
+      // Its card may be in a turn not read yet: it waits for it (ADR-229).
+      if (isPartial(draft.log)) holdUnplaced(draft, itemId, event);
       return;
     }
 

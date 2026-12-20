@@ -16697,7 +16697,9 @@ Decisions:
   that never completed, or completed with no text (handoff then reads its deltas), keeps them all.
   Matching the turn as well as the item id keeps a provider that reuses item ids from losing another
   reply's first delta. A cursor in `daemon_journal_meta` (`deltas_compacted_through`) moves in the
-  same `BEGIN IMMEDIATE` transaction as each batch, so no stretch is walked twice. The partial index
+  same `BEGIN IMMEDIATE` transaction as each batch, so no stretch is walked twice. A batch walks at
+  most 200 replies and stops once it has removed 10,000 rows, so the journal's only writer is held
+  for tens of milliseconds and a streaming reply's appends barely wait behind it. The partial index
   `idx_daemon_wire_events_deltas` is built by the first compaction, not at open, like the summary
   index. A client cached inside a compacted stretch still converges: it replays the completion.
 - **A tail-first read, capability-gated.** `GetThread` gains `tail_turns` and `before_seq`; the
@@ -16707,7 +16709,12 @@ Decisions:
   kept only when the stretch down to the next such point holds no row of a turn above it, so a
   prompt queued during an earlier run, or a settled turn's late row, pulls the cut below that run.
   A rewind above the cut moves the cut below the message it removed, so the cut it makes is whole
-  on the client. `earlier = cut + 1`; asking with `before_seq: earlier` and `tail_turns` reads the
+  on the client, and only turns a rewind left standing count towards N, so a rewound tail is never
+  only removed turns. A completion followed only by turnless notices (a usage limit or error the
+  daemon writes after settling a turn) is never a cut: the notice stays with its turn. A first tail
+  read also reaches below the oldest approval, question or secret card the thread still waits on
+  (its record's open waits, looked up in the journal by id), since a subagent's card can outlive
+  many of its parent's turns and must be answered from the turn it is in. `earlier = cut + 1`; asking with `before_seq: earlier` and `tail_turns` reads the
   turns before, and `more` pages work inside a window exactly as before. A first tail read also
   carries the thread's older guest messages that still wait, since their card sits above the
   composer, not in a turn. An older daemon ignores the fields and sends the whole range; an older
@@ -16716,13 +16723,36 @@ Decisions:
   `loadEarlierTurns` folds the older window on its own and `prependEarlier` puts its turns in front:
   a turn found on both sides keeps its older place and every item, a settled status wins over a
   late row's "running", approvals merge, guest messages and in-flight sends stay the log's own, and
-  a provider switch after the cut names the harness of the older turns. An answer is dropped when
-  the log's cut changed meanwhile (a reload read a newer tail). A log with a cut is saved as
-  truncated, so it reloads whole after a restart.
+  a provider switch after the cut names the harness of the older turns. Both sides are folded as
+  partial logs: an update whose row lies in turns not read yet (a native task that started many
+  turns ago and finishes now, a secret card answered later) is kept by its row's id, only the
+  newest per row, and applied when its turn joins, so it is neither lost nor shown twice.
+- **What a partial log cannot place, it reads again.** A rewind (live, held during a load, or in a
+  catch-up page) whose message lies before the loaded turns, or one that removes every loaded
+  turn, marks the log stale (`cached`, `truncated`): it stops taking live events and is read again
+  from its newest turns at once when in front, or when its computer comes back to the front.
+- **An older page lands only where it was asked.** Each read carries its own number and the view
+  generation; a computer switch clears the in-flight mark when the log is parked, and a late answer
+  is dropped. A catch-up read does not carry the mark (`liveLog` drops it), and an older page that
+  lands while a load is running, after the log was rebuilt from nothing (a per-log epoch), or after
+  its cut moved, is dropped and the line offers it again. A joined page goes through the kept-logs
+  byte budget like any load. A log with a cut is saved as truncated: after a restart the saved copy
+  is shown, and once connected the thread is read again from the start, which from such a daemon
+  is a new tail read of its newest turns (not the whole thread); older turns load on scroll as
+  before.
 - **The line sits in the padding.** The stream reserves 44 px above its first row for the
   **Show earlier messages** line instead of adding a row, so turn indices used by the turn
   shortcuts and Find in thread do not move. It loads when it comes within 400 px of view, says
-  when it is loading, and offers Try again after a failure instead of retrying in a loop. When
+  when it is loading, and offers Try again after a failure instead of retrying in a loop. It is one
+  button throughout (`aria-busy`/`aria-disabled` while loading, so keyboard focus stays on it), and
+  an always-mounted polite status region announces loading and failure. The turn shortcuts follow
+  the focused turn by id, so older turns joining above do not move where Next and Previous go on
+  from. An empty partial log (a rewind removed what was read) shows the stream with the line, not
+  the empty view.
+- **Find looks in the whole thread.** When Find in thread opens, or its query changes, on a log
+  with a cut and no match among the loaded turns, it reads older pages until a match turns up or
+  the thread's start is reached. A message search result opens Find with its text, so it lands on
+  its match. When
   older turns arrive above a reader who is not following the end, the first row on screen is put
   back at the same distance from the top, re-checked for a few frames while the new rows are
   measured (their first layout uses the virtualizer's estimate), so the row being read stays put.
@@ -16730,8 +16760,8 @@ Decisions:
 Measured with `measure_long_thread_open` (2,000 turns, 60 deltas and one tool call each, framed
 pages of 256 KiB as over the relay): see the pull request for the numbers on the CI box.
 
-Not done here: Find in thread and the transcript export see only the loaded turns; a search
-result in an unloaded turn opens the thread without scrolling to it.
+Not done here: the transcript export sees only the loaded turns, and Find stops at the first
+match, so stepping back past the oldest loaded match does not read further pages.
 
 ## ADR-230: A pairing link opened from outside the app only offers a computer
 

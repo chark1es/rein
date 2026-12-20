@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
+import { loadEarlierUntil, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { findMatches, rangesIn, stepMatch } from "@/lib/threadFind";
 import { closeThreadFind, revealToolForFind, setThreadFindQuery, useThreadFind } from "./store";
@@ -70,6 +71,33 @@ export function ThreadFindBar({
     [open, turns, find.query],
   );
   const current = index >= 0 ? matches[index] : undefined;
+  // A long thread opens at its newest turns (ADR-229). With no match among
+  // them, Find reads older pages until one turns up or the thread's start
+  // is reached, so text a message search found is never reported missing.
+  const earlierReady = useApp((state) => {
+    const log = state.logs[threadId];
+    return (
+      log?.earlier !== undefined &&
+      !log.loadingEarlier &&
+      !log.loading &&
+      !log.cached &&
+      !log.earlierFailed
+    );
+  });
+  const hasMatch = matches.length > 0;
+  useEffect(() => {
+    const query = find.query;
+    if (!open || !earlierReady || hasMatch || !query.trim()) return;
+    let wanted = true;
+    void loadEarlierUntil(
+      threadId,
+      (loaded) => findMatches(loaded, query).length > 0,
+      () => wanted,
+    );
+    return () => {
+      wanted = false;
+    };
+  }, [open, earlierReady, hasMatch, find.query, threadId]);
 
   // Each open (and Cmd+F again while open) focuses the field with its text selected.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` changes on every Cmd+F, which must select again

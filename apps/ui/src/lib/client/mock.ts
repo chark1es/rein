@@ -189,10 +189,6 @@ const MOCK_COMPUTER_COLORS: Record<string, MachineColor> = { atlas: "teal", orio
 const MOCK_ATLAS_MACHINE_ID = "mock-machine-atlas";
 
 /**
- * Encodes a mock frame the way the daemon does: `u64` fields arrive as JSON
- * numbers, never as `bigint`, so the browser decodes them with `JSON.parse`.
- */
-/**
  * Where the demo daemon's tail-first read starts (ADR-229): just after the
  * completion before the newest `turns` turns' first rows, or `undefined`
  * when the range holds no more turns than that.
@@ -213,6 +209,10 @@ function mockTailCut(records: SeqEvent[], turns: number): number | undefined {
   return completed.at(-1)?.seq;
 }
 
+/**
+ * Encodes a mock frame the way the daemon does: `u64` fields arrive as JSON
+ * numbers, never as `bigint`, so the browser decodes them with `JSON.parse`.
+ */
 function wire(frame: unknown): string {
   return JSON.stringify(frame, (_key, value) =>
     typeof value === "bigint" ? Number(value) : value,

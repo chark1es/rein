@@ -213,11 +213,15 @@ export function ThreadStream({
   const earlierState = useApp((state) => {
     const log = state.logs[threadId];
     if (log?.earlier === undefined) return "none";
-    return log.earlierFailed ? "failed" : log.loadingEarlier ? "loading" : "ready";
+    if (log.loadingEarlier) return "loading";
+    if (log.earlierFailed) return "failed";
+    // The log is being read again or caught up: older turns wait for it.
+    return log.loading || log.cached ? "blocked" : "ready";
   });
   const earlier = earlierState !== "none";
   const loadingEarlier = earlierState === "loading";
   const earlierFailed = earlierState === "failed";
+  const earlierReady = earlierState === "ready";
   const basePadding = isPhone ? 8 : 28;
   const paddingStart = basePadding + (earlier ? EARLIER_ROW : 0);
 
@@ -268,12 +272,16 @@ export function ThreadStream({
   const turnCount = useRef(turns.length);
   turnCount.current = turns.length;
   const [jumpShown, setJumpShown] = useState(restoreAt !== null);
+  // The turns as last drawn, for handlers set up once.
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
   const [follow] = useState(
     () =>
       new StreamFollow(restoreAt === null, {
         pin: () => {
           virtualizerRef.current?.scrollToEnd();
           focusTurn.current = Math.max(0, turnCount.current - 1);
+          focusTurnId.current = turnsRef.current[focusTurn.current]?.id ?? null;
         },
         cancel: () => virtualizerRef.current?.cancelScroll(),
         onChange: (following) => setJumpShown(!following),
@@ -287,6 +295,15 @@ export function ThreadStream({
       ? Math.max(0, turns.length - 1)
       : Math.min(place?.focusTurn ?? 0, Math.max(0, turns.length - 1)),
   );
+  // The same turn by id: older turns joining above (ADR-229) move every
+  // index, and the shortcut must go on from the turn it reached.
+  const focusTurnId = useRef<string | null>(turns[focusTurn.current]?.id ?? null);
+  useLayoutEffect(() => {
+    const id = focusTurnId.current;
+    if (id === null) return;
+    const index = turns.findIndex((turn) => turn.id === id);
+    if (index >= 0) focusTurn.current = index;
+  }, [turns]);
 
   // The rows Previous Turn and Next Turn stop on: the turns an agent really
   // ran. A switch divider and a user-message cue have no work behind them, so
@@ -381,6 +398,7 @@ export function ThreadStream({
       // landing at the end follows again.
       follow.release({ cancel: false });
       focusTurn.current = next;
+      focusTurnId.current = turnsRef.current[next]?.id ?? null;
       virtualizer.scrollToIndex(next, { align: "start" });
     };
     window.addEventListener("rein:turn", handler);
@@ -426,7 +444,7 @@ export function ThreadStream({
   useEffect(() => {
     const element = earlierRef.current;
     const root = scrollRef.current;
-    if (!earlier || loadingEarlier || earlierFailed || !element || !root) return;
+    if (!earlierReady || !element || !root) return;
     if (typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       (entries) => {
@@ -436,7 +454,12 @@ export function ThreadStream({
     );
     observer.observe(element);
     return () => observer.disconnect();
-  }, [earlier, loadingEarlier, earlierFailed, threadId]);
+  }, [earlierReady, threadId]);
+  const earlierStatus = loadingEarlier
+    ? t("stream.loadingEarlier")
+    : earlierFailed
+      ? t("stream.earlierFailed")
+      : "";
 
   // Find in thread brings its current match's row on screen; the bar then
   // marks and centres the match itself (ADR-110).
@@ -453,6 +476,10 @@ export function ThreadStream({
 
   return (
     <div ref={scrollRef} className="q-stream" aria-label={t("stream.label")} role="log">
+      {/* Always mounted, so a change of what it says is announced. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {earlierStatus}
+      </span>
       <div
         ref={columnRef}
         className="q-col q-col-v"
@@ -464,28 +491,24 @@ export function ThreadStream({
             className="q-stream-earlier"
             style={{ top: basePadding, height: EARLIER_ROW }}
           >
-            {earlierFailed ? (
-              <span role="alert">
-                {t("stream.earlierFailed")}{" "}
-                <button
-                  type="button"
-                  className="q-stream-earlier-btn"
-                  onClick={() => void loadEarlierTurns(threadId)}
-                >
-                  {t("stream.earlierRetry")}
-                </button>
-              </span>
-            ) : loadingEarlier ? (
-              <span aria-live="polite">{t("stream.loadingEarlier")}</span>
-            ) : (
-              <button
-                type="button"
-                className="q-stream-earlier-btn"
-                onClick={() => void loadEarlierTurns(threadId)}
-              >
-                {t("stream.earlier")}
-              </button>
-            )}
+            {earlierFailed ? <span>{t("stream.earlierFailed")}</span> : null}
+            {/* One button throughout, so keyboard focus stays on it while
+                the turns load. */}
+            <button
+              type="button"
+              className="q-stream-earlier-btn"
+              aria-busy={loadingEarlier}
+              aria-disabled={!earlierReady && !earlierFailed}
+              onClick={() => {
+                if (earlierReady || earlierFailed) void loadEarlierTurns(threadId);
+              }}
+            >
+              {loadingEarlier
+                ? t("stream.loadingEarlier")
+                : earlierFailed
+                  ? t("stream.earlierRetry")
+                  : t("stream.earlier")}
+            </button>
           </div>
         ) : null}
         {virtualizer.getVirtualItems().map((item) => {

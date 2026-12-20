@@ -64,7 +64,9 @@ otherwise load it lazily (see below).
   says where older events end (`earlier`). A quiet line at the top of the thread reads the 20
   turns before when it scrolls into view, and the store puts them in front of what is shown. So
   opening a thread costs what is on screen, not the thread's age: a 2,000-turn thread opens from
-  one page instead of hundreds. An older daemon sends the whole thread, as before.
+  one page instead of hundreds. The newest turns always include any card still waiting for an
+  answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
+  milliseconds per batch. An older daemon sends the whole thread, as before.
 - **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
