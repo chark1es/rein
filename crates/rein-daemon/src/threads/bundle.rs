@@ -267,9 +267,6 @@ impl ThreadManager {
                 if let Some(forked) = record.meta.forked_from.as_mut() {
                     forked.native_fork = false;
                 }
-                // A late write from the session being left names the old
-                // generation and is refused.
-                record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
                 record.meta.instructions.conversation_replaced();
                 if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
                     tracing::warn!(%thread_id, %error, "could not start a thread fresh");

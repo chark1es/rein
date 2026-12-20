@@ -16702,7 +16702,7 @@ reached a resumed Claude conversation only through an in-band update on every ne
   owed a replacement and picked again goes only as the line.
 - **Start them fresh.** `memory.deliveries{id}` lists the live threads whose current conversation
   holds a note; `memory.start_fresh{thread_ids}` ends each idle one's session, clears its resume
-  id, bumps its switch generation and arms the ADR-177 handoff, so its next message starts a new
+  id and arms the ADR-177 handoff (the next start is a new session generation), so its next message starts a new
   conversation that never held rein's blocks. The delete and unpin dialogs carry the DESIGN §4.7
   sentence and offer it; the thread popover shows each note's handle and a local "Not relevant"
   (`not_useful_count`).
