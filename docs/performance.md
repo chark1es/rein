@@ -172,6 +172,12 @@ otherwise load it lazily (see below).
   the next file once nobody listens (cancelled, replaced, or its connection closed), skips files
   over 8 MB and stops reading a file at the result cap. File watches send one batch per ~100 ms
   per connection, each path once, at most 1,000 paths, with `rescan` when changes were lost.
+- **Reads name their columns.** A store whose tables can gain a column (an upgrade's migration)
+  never reads `SELECT *` or `RETURNING *`. SQLite re-prepares a statement whose table changed
+  after its connection read the schema, and a `*` that grew then has more columns than sqlx
+  counted when it prepared it: sqlx's worker thread panics and the read comes back short with no
+  error. New databases are created in their final shape, so opening one changes no columns while
+  other connections are open (WP66).
 
 ## Keeping the startup bundle small
 

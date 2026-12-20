@@ -104,6 +104,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **MCP servers, sync state, usage and workflow runs no longer go missing after a database
+  change.** When a table gained a column on one connection (a fresh `mcp.db`, or the first start
+  after an upgrade), a read on another connection could crash SQLite's worker thread and return
+  nothing, with no error, so a shared or synced MCP server looked absent. Reads now name their
+  columns, and a new `mcp.db` is created in its final shape.
 - **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
   host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
   at another host stops with an error, and no request ever carries an account's token to a host
