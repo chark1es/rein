@@ -2156,7 +2156,12 @@ pub async fn wsl_install_distro(
     tauri::async_runtime::spawn_blocking(move || {
         let on_change = |snap: &WslStatusSnapshot| emit_state(&handle, snap);
         if confirm_legacy_restart == Some(true) {
-            let _ = manager.apply_distro(&distro, InstallPolicy::ConfirmLegacyRestart, &on_change);
+            let _ = manager.apply_distro(
+                manager.generation(),
+                &distro,
+                InstallPolicy::ConfirmLegacyRestart,
+                &on_change,
+            );
         } else {
             let _ = manager.install_distro(&distro, &on_change);
         }
@@ -3904,8 +3909,13 @@ mod tests {
             Some(LEGACY_UPGRADE)
         );
         assert_eq!(
-            mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {})
-                .unwrap_err(),
+            mgr.apply_distro(
+                mgr.generation(),
+                name,
+                InstallPolicy::ConfirmLegacyRestart,
+                &|_| {}
+            )
+            .unwrap_err(),
             LEGACY_UPGRADE
         );
         assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
@@ -3949,7 +3959,14 @@ mod tests {
             mgr.install_distro(name, &|_| {}).unwrap_err(),
             LEGACY_RESTART
         );
-        let confirm = || mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {});
+        let confirm = || {
+            mgr.apply_distro(
+                mgr.generation(),
+                name,
+                InstallPolicy::ConfirmLegacyRestart,
+                &|_| {},
+            )
+        };
         runner
             .distro_listeners
             .lock()
