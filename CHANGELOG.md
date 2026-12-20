@@ -104,6 +104,22 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
+  or Antigravity takes too long to report its version as a thread starts (the first run after an
+  update while antivirus scans it, a busy computer, a version manager on a slow disk), rein starts
+  with the install it found before, or asks once more; if it still cannot tell, the thread says the
+  CLI is slow and to try again, not that it is missing.
+- **One computer on a newer rein no longer hides every computer's account limits.** A harness,
+  state or window kind this rein does not know yet is left out on its own, and the rest of that
+  computer's limits, and every other computer's, still show. The same holds for the computer list.
+- **One failed limits read no longer blanks an account's bars.** The last good reading stays,
+  marked stale, until the retry answers; a second failure in a row shows the error.
+- **A failed dictation keeps your recording.** When the host cannot transcribe, the note offers
+  **Try again**, which sends the same recording again; it is kept on the device for ten minutes.
+- **Browser tabs for agents stay within the four-tab limit** when an agent opens several at once,
+  and a call cancelled by Stop no longer leaves a waiting entry behind.
+- **An ACP agent command like `~/.local/bin/agent` is found** in your home folder instead of
+  showing as unavailable.
 - **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
   host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
   at another host stops with an error, and no request ever carries an account's token to a host

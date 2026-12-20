@@ -47,6 +47,8 @@ For an executable called `dsh` that takes `--profile acp`:
   syntax. A path with spaces works; a command that needs shell parsing does not.
 - **From an absolute path.** The command is resolved once, before the child starts: an absolute
   configured path that is an executable file, or a name found through an absolute `PATH` entry.
+  A path starting with `~/` (or `~\` on Windows) is read from your home folder, as you would
+  type it in a shell; nothing else is expanded.
   Relative `PATH` entries are ignored, because the child starts in the thread workspace. On Windows
   `.bat` and `.cmd` files are refused: they only run through `cmd.exe`, and rein never uses one.
 - **In its own process group.** Interrupt and shutdown reach the tools the agent started, exactly as
