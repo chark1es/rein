@@ -2860,6 +2860,16 @@ impl SocketWork {
     }
 }
 
+impl Drop for SocketWork {
+    /// The activity task ends once the frames already read are handled,
+    /// whatever path dropped the socket's work.
+    fn drop(&mut self) {
+        if let Some(activity) = &self.activity {
+            activity.close(false);
+        }
+    }
+}
+
 /// Turns one daemon socket's activity frames into alerts, off its read loop
 /// and under the per-computer cap (ADR-218), until the socket's queue is
 /// closed and drained.
