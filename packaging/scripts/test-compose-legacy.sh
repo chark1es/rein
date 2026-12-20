@@ -127,6 +127,22 @@ for file in deploy/coolify.compose.yml deploy/docker-compose.yml; do
     "$(value "$json" services connect environment REIN_CONNECT_PUBLIC_BASE_URL_ALIASES)" \
     https://h4rn.example
 
+  # The relay settings ADR-218 added reach it, with the relay's defaults.
+  json=$(render "$file" "${NEW[@]}")
+  for pair in FORWARDED_FOR_HOPS=1 RATE_ACTIVITY_PER_MINUTE=120 REVOKED_DEVICE_RETENTION_DAYS=30 \
+    PUSH_DEVICE_RETENTION_DAYS=270 RELAY_CREDENTIAL_RECHECK_SECS=300; do
+    expect "$file default: ${pair%%=*}" \
+      "$(value "$json" services connect environment "REIN_CONNECT_${pair%%=*}")" "${pair#*=}"
+  done
+  json=$(render "$file" "${NEW[@]}" REIN_CONNECT_FORWARDED_FOR_HOPS=2 \
+    REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE=30 REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS=7 \
+    REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS=0 REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS=60)
+  for pair in FORWARDED_FOR_HOPS=2 RATE_ACTIVITY_PER_MINUTE=30 REVOKED_DEVICE_RETENTION_DAYS=7 \
+    PUSH_DEVICE_RETENTION_DAYS=0 RELAY_CREDENTIAL_RECHECK_SECS=60; do
+    expect "$file set: ${pair%%=*}" \
+      "$(value "$json" services connect environment "REIN_CONNECT_${pair%%=*}")" "${pair#*=}"
+  done
+
   json=$(render "$file" "${OLD[@]}" REIN_PG_USER=custom REIN_PG_DATABASE=customdb)
   expect "$file explicit: relay URL" "$(relay_url "$json")" "postgres://custom:oldpw@postgres:5432/customdb"
   expect "$file explicit: postgres" "$(postgres_names "$json")" "custom/customdb"

@@ -13,6 +13,11 @@ data:
   REIN_CONNECT_WEB_DIR: {{ .Values.config.webDir | quote }}
   REIN_CONNECT_ALLOW_INSECURE: {{ .Values.config.allowInsecure | quote }}
   REIN_CONNECT_TRUST_FORWARDED_FOR: {{ .Values.config.trustForwardedFor | quote }}
+  REIN_CONNECT_FORWARDED_FOR_HOPS: {{ .Values.config.forwardedForHops | quote }}
+  REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE: {{ .Values.config.rateActivityPerMinute | quote }}
+  REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS: {{ .Values.config.revokedDeviceRetentionDays | quote }}
+  REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS: {{ .Values.config.pushDeviceRetentionDays | quote }}
+  REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS: {{ .Values.config.relayCredentialRecheckSecs | quote }}
   REIN_CONNECT_OIDC_PROVIDERS: {{ .Values.config.oidcProviders | quote }}
   REIN_CONNECT_SESSION_TTL_SECS: {{ .Values.config.sessionTtlSecs | quote }}
   REIN_CONNECT_REFRESH_TTL_SECS: {{ .Values.config.refreshTtlSecs | quote }}
