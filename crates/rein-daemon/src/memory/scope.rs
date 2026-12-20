@@ -1021,8 +1021,8 @@ mod tests {
     async fn a_merged_projects_scope_set_reads_its_aliases() {
         let (resolver, store) = setup().await;
         let fill = |c: char| -> String { std::iter::repeat_n(c, 40).collect() };
-        let a = vec![fill('a')];
-        let b = vec![fill('b')];
+        let a = [fill('a')];
+        let b = [fill('b')];
         let sight = |anchor, roots| rein_memory::project::Sighting {
             anchor,
             roots,

@@ -3263,7 +3263,7 @@ mod registry_tests {
         let registry = store.registry_projects().await.unwrap();
         let ids: Vec<&str> = registry.iter().map(|p| p.project_id.as_str()).collect();
         assert_eq!(ids, [p1.as_str(), layer_only.as_str()]);
-        assert_eq!(registry[0].roots, [root.clone()]);
+        assert_eq!(registry[0].roots, std::slice::from_ref(&root));
         assert_eq!(registry[0].display_name, "app");
         let roots: &'static [String] = Box::leak(Box::new(vec![root.clone()]));
         assert_eq!(
