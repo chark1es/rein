@@ -108,9 +108,12 @@ export function LayerEditor({
     }
   };
 
-  // Projects merged into this one keep layers of their own (ADR-247): this
-  // one wins. Merging appends their text here and clears theirs.
+  // A merged project (ADR-247): on the head, the layers of the projects
+  // merged into it, newest first (its own wins, else the newest of these);
+  // on one of those projects, the head whose instructions apply instead.
+  // Merging appends their text here and clears theirs.
   const merged = stored?.merged_layers ?? [];
+  const mergedInto = stored?.merged_into ?? null;
   const mergeLayers = async () => {
     if (!stored || merged.length === 0) return;
     setSaving(true);
@@ -131,18 +134,24 @@ export function LayerEditor({
         else setRefusal(outcome.refusal);
         return;
       }
+      // Clear the others; one changed meanwhile is cleared at its current
+      // revision, and one that still cannot be is named.
+      const kept: string[] = [];
       for (const other of merged) {
-        await saveLayer(
-          client,
-          { kind: "project", project_id: other.project.project_id },
-          "",
-          null,
-          other.revision,
-        );
+        const ref: InstructionLayerRef = { kind: "project", project_id: other.project.project_id };
+        let cleared = await saveLayer(client, ref, "", null, other.revision);
+        if (cleared.outcome === "stale") {
+          cleared = await saveLayer(client, ref, "", null, cleared.current.revision);
+        }
+        if (cleared.outcome !== "saved") kept.push(other.project.name);
       }
       adopt(await readLayer(client, layer));
       setHistory(null);
-      pushToast({ title: t("editor.mergedLayers"), variant: "success" });
+      pushToast(
+        kept.length > 0
+          ? { title: t("editor.notCleared", { names: formatList(kept) }), variant: "error" }
+          : { title: t("editor.mergedLayers"), variant: "success" },
+      );
     } catch (error) {
       pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
     } finally {
@@ -211,12 +220,23 @@ export function LayerEditor({
           </div>
         </div>
       ) : null}
-      {merged.length > 0 ? (
+      {mergedInto ? (
+        <div className="q-ins-note" role="status">
+          {t("editor.mergedInto", { head: mergedInto.name })}
+        </div>
+      ) : merged.length > 0 && stored ? (
         <div className="q-ins-note" role="status">
           <span>
-            {t("editor.twoLayers", {
-              names: formatList(merged.map((other) => other.project.name)),
-            })}
+            {stored.body
+              ? t("editor.twoLayers", {
+                  names: formatList(merged.map((other) => other.project.name)),
+                })
+              : merged.length === 1
+                ? t("editor.emptyHead", { applied: merged[0]?.project.name ?? "" })
+                : t("editor.emptyHeadMore", {
+                    applied: merged[0]?.project.name ?? "",
+                    others: formatList(merged.slice(1).map((other) => other.project.name)),
+                  })}
           </span>{" "}
           {editable ? (
             <Button

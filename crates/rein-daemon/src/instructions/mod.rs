@@ -282,6 +282,7 @@ fn view(row: Option<&LayerRow>, project: Option<InstructionProject>) -> Instruct
         revision: row.map_or(0, |row| row.revision),
         updated_at: row.map(|row| row.updated_at),
         merged_layers: Vec::new(),
+        merged_into: None,
     }
 }
 
@@ -449,11 +450,16 @@ impl InstructionService {
         SessionInstructions { composed, project }
     }
 
-    /// The other layers in `project_id`'s alias set, for the editor's
-    /// "This merged project has two instruction layers" (ADR-247).
-    async fn merged_layers(&self, project_id: &str) -> Vec<InstructionMergedLayer> {
+    /// What the editor says about a merged project (ADR-247): on an alias,
+    /// the head whose instructions apply instead; on the head, the non-empty
+    /// layers of the projects merged into it, newest first (the order
+    /// [`alias_layer`] picks from).
+    async fn merged_layers(
+        &self,
+        project_id: &str,
+    ) -> (Option<InstructionProject>, Vec<InstructionMergedLayer>) {
         let Ok((head, aliases)) = self.layers.store().project_alias_set(project_id).await else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let names: HashMap<String, String> = self
             .layers
@@ -464,24 +470,32 @@ impl InstructionService {
             .into_iter()
             .map(|project| (project.project_id, project.display_name))
             .collect();
+        let project = |id: String| InstructionProject {
+            name: names.get(&id).cloned().unwrap_or_else(|| id.clone()),
+            project_id: id,
+        };
+        if head != project_id {
+            return (Some(project(head)), Vec::new());
+        }
         let rows = self.rows.read().unwrap_or_else(|e| e.into_inner());
-        std::iter::once(head)
-            .chain(aliases)
-            .filter(|id| id != project_id)
+        let mut layers: Vec<(chrono::DateTime<Utc>, InstructionMergedLayer)> = aliases
+            .into_iter()
             .filter_map(|id| {
                 let row = rows
                     .get(&LayerId::Project(id.clone()))
                     .filter(|row| !row.body.is_empty())?;
-                Some(InstructionMergedLayer {
-                    project: InstructionProject {
-                        name: names.get(&id).cloned().unwrap_or_else(|| id.clone()),
-                        project_id: id,
+                Some((
+                    row.updated_at,
+                    InstructionMergedLayer {
+                        project: project(id),
+                        body: row.body.clone(),
+                        revision: row.revision,
                     },
-                    body: row.body.clone(),
-                    revision: row.revision,
-                })
+                ))
             })
-            .collect()
+            .collect();
+        layers.sort_by(|a, b| b.0.cmp(&a.0));
+        (None, layers.into_iter().map(|(_, layer)| layer).collect())
     }
 
     /// Keeps the text sent under `fp` for "View instructions sent", in the
@@ -556,7 +570,7 @@ impl InstructionService {
             .map_err(|_| Self::unresolved())?;
         let mut layer = view(self.row(&id).as_ref(), project);
         if let LayerId::Project(project_id) = &id {
-            layer.merged_layers = self.merged_layers(project_id).await;
+            (layer.merged_into, layer.merged_layers) = self.merged_layers(project_id).await;
         }
         Ok(layer)
     }
@@ -680,15 +694,37 @@ impl InstructionService {
                 .and_then(|(_, project)| project),
             (None, None) => None,
         };
-        let aliases = match &project {
-            Some(project) => self
+        // An alias id composes as its head does, which is what its
+        // sessions receive (ADR-247).
+        let (project, aliases) = match project {
+            Some(project) => match self
                 .layers
                 .store()
                 .project_alias_set(&project.project_id)
                 .await
-                .map(|(_, aliases)| aliases)
-                .unwrap_or_default(),
-            None => Vec::new(),
+            {
+                Ok((head, aliases)) if head != project.project_id => {
+                    let name = self
+                        .layers
+                        .store()
+                        .registry_projects()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|known| known.project_id == head)
+                        .map_or_else(|| head.clone(), |known| known.display_name);
+                    (
+                        Some(InstructionProject {
+                            project_id: head,
+                            name,
+                        }),
+                        aliases,
+                    )
+                }
+                Ok((_, aliases)) => (Some(project), aliases),
+                Err(_) => (Some(project), Vec::new()),
+            },
+            None => (None, Vec::new()),
         };
         let session = self.compose_for(project, &aliases, context_window);
         let composed = &session.composed;
@@ -1028,6 +1064,19 @@ mod tests {
         assert_eq!(view.merged_layers.len(), 1);
         assert_eq!(view.merged_layers[0].project.project_id, alias);
         assert_eq!(view.merged_layers[0].body, "Use bun.");
+        assert_eq!(view.merged_into, None);
+        // The alias's editor says where its instructions come from.
+        let aliased = service.get(&layer(&alias)).await.unwrap();
+        assert!(aliased.merged_layers.is_empty());
+        assert_eq!(aliased.merged_into.unwrap().project_id, head);
+        // The effective view for the alias id is what its sessions get.
+        let effective = service
+            .effective(HarnessKind::Codex, None, Some(&alias), None, None)
+            .await
+            .unwrap();
+        assert!(effective.text.contains("Use pnpm."), "{}", effective.text);
+        assert!(!effective.text.contains("Use bun."));
+        assert_eq!(effective.project.unwrap().project_id, head);
     }
 
     /// A layer saved under a phase-1 key keeps applying: the registry is

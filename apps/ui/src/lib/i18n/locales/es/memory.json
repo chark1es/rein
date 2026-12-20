@@ -359,19 +359,19 @@
     "hint": {
       "merge": "{{subject}} y {{target}} parecen el mismo proyecto.",
       "link": "{{subject}} parece una copia de {{target}}.",
-      "split": "Una copia de {{subject}} es el fork {{remote}}."
+      "split": "{{subject}} tiene copias de dos remotos, {{first}} y {{remote}}. Si {{remote}} es un fork, sus notas pueden mantenerse aparte."
     },
     "merge": "Unir",
     "linkTo": "Vincular a {{target}}",
-    "split": "Mantener aparte las notas de este fork",
-    "dismiss": "Ahora no",
+    "split": "Mantener aparte las notas de {{remote}}",
+    "dismiss": "No volver a sugerir",
     "merged": "{{subject}} ahora se lee como {{target}}.",
     "linked": "{{subject}} ahora usa las notas de {{target}}.",
     "splitDone": "{{remote}} ya tiene sus propias notas.",
     "move": {
       "open": "Mover notas…",
       "title": "Mover notas",
-      "description": "Las notas pasan al otro proyecto en este ordenador y en los que se sincronizan con él.",
+      "description": "Las notas pasan al otro proyecto en este ordenador. Una nota que el otro proyecto ya tiene no se copia dos veces, y una que borraste allí sigue borrada.",
       "from": "Desde",
       "to": "A",
       "which": "Notas",
@@ -379,7 +379,6 @@
       "none": "No seleccionar ninguna",
       "empty": "Este proyecto no tiene notas que mover.",
       "nothing": "Para mover notas, la memoria necesita dos proyectos y que uno tenga notas.",
-      "dedupNote": "Una nota que el otro proyecto ya tiene no se copia dos veces, y una que borraste allí sigue borrada.",
       "submit_one": "Mover {{count, number}} nota",
       "submit_many": "Mover {{count, number}} notas",
       "submit_other": "Mover {{count, number}} notas",

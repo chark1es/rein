@@ -114,9 +114,10 @@ impl ProjectResolver {
     }
 
     /// A resolver that only answers (the instruction layers use one): no
-    /// project row and no suggestion is written for the Memory page, so
-    /// memory stays untouched while it is off. Keys still go through the
-    /// registry, so a layer and memory always agree on a project.
+    /// Memory page project row and no link suggestion is written. Keys still
+    /// go through the registry (which records roots, bindings and merge
+    /// suggestions even while memory is off, so a key never moves), so a
+    /// layer and memory always agree on a project.
     pub fn quiet(host: String, store: MemoryStore) -> Self {
         Self::with_records(host, store, false)
     }
@@ -476,6 +477,21 @@ pub async fn project_views(
         }
     }
     Ok((projects, hints))
+}
+
+/// Whether memory is off for a checkout of `key` (ADR-247): off for the
+/// project, for any project merged into it, or for the checkout's own
+/// machine-local key (`anchor`), it stays off. Fails closed on a store error.
+pub async fn checkout_excluded(
+    store: &MemoryStore,
+    key: &str,
+    anchor: Option<&str>,
+) -> Result<bool, rein_memory::MemoryError> {
+    let (head, aliases) = store.project_alias_set(key).await?;
+    let mut keys = vec![key.to_owned(), head];
+    keys.extend(aliases);
+    keys.extend(anchor.map(str::to_owned));
+    store.any_excluded(&keys).await
 }
 
 /// Applies one identity action. Returns what a move did, and whether the
@@ -1045,6 +1061,63 @@ mod tests {
         let plain = resolver.scope_set("path:solo", false).await.unwrap();
         assert_eq!(plain.project.as_deref(), Some("path:solo"));
         assert!(plain.aliases.is_empty());
+    }
+
+    /// P1-2: a project the person turned memory off for stays off after it
+    /// is merged into another (or loses the winner rule), and a linked
+    /// folder that was off stays off: a merge or a link never re-enables a
+    /// privacy switch.
+    #[tokio::test]
+    async fn an_excluded_project_stays_off_after_a_merge_or_a_link() {
+        let (_resolver, store) = setup().await;
+        let fill = |c: char| -> String { std::iter::repeat_n(c, 40).collect() };
+        let (a, b) = ([fill('a')], [fill('b')]);
+        let sight = |anchor, roots| rein_memory::project::Sighting {
+            anchor,
+            roots,
+            remote: None,
+            display_name: "app",
+        };
+        let head = store
+            .assign_project(&sight("path:1", &a[..]))
+            .await
+            .unwrap();
+        let off = store
+            .assign_project(&sight("path:2", &b[..]))
+            .await
+            .unwrap();
+        for key in [&head, &off, &"path:folder".to_owned()] {
+            store
+                .upsert_project(
+                    &ProjectRow {
+                        key: key.clone(),
+                        display_name: "app".into(),
+                        last_path: "/w".into(),
+                        root_commit: None,
+                        excluded: false,
+                    },
+                    "host",
+                )
+                .await
+                .unwrap();
+        }
+        store.set_project_excluded(&off, true).await.unwrap();
+        assert!(!checkout_excluded(&store, &head, None).await.unwrap());
+        store.merge_projects(&off, &head).await.unwrap();
+        // A checkout of either now resolves to the head: memory stays off,
+        // and the switch was carried onto the head.
+        assert!(checkout_excluded(&store, &head, None).await.unwrap());
+        assert!(store.project(&head).await.unwrap().unwrap().excluded);
+        // A folder switched off and linked to a project that is on.
+        let (other, folder) = ([fill('c')], "path:folder");
+        let on = store
+            .assign_project(&sight("path:3", &other[..]))
+            .await
+            .unwrap();
+        store.set_project_excluded(folder, true).await.unwrap();
+        store.link_project(folder, &on).await.unwrap();
+        assert!(!checkout_excluded(&store, &on, None).await.unwrap());
+        assert!(checkout_excluded(&store, &on, Some(folder)).await.unwrap());
     }
 
     /// The structural half of "a probe never runs under the resolver's

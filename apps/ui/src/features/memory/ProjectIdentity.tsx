@@ -108,8 +108,15 @@ export function ProjectSuggestions() {
                   done: t("projects.linked", { subject, target }),
                 }
               : {
-                  text: t("projects.hint.split", { subject, remote: target }),
-                  action: t("projects.split"),
+                  // Which remote is the upstream is not known: both are named.
+                  text: t("projects.hint.split", {
+                    subject,
+                    first:
+                      projects.find((project) => project.key === hint.subject)?.identity
+                        ?.remotes[0] ?? subject,
+                    remote: target,
+                  }),
+                  action: t("projects.split", { remote: target }),
                   done: t("projects.splitDone", { remote: target }),
                 };
         return (
@@ -173,10 +180,8 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
     loadProjectNotes(from)
       .then((loaded) => {
         if (!live) return;
-        // The list reads a project with its aliases; only its own notes move.
-        const own = loaded.filter((memory) => memory.scope.id === from);
-        setNotes(own);
-        setPicked(new Set(own.map((memory) => memory.id)));
+        setNotes(loaded);
+        setPicked(new Set(loaded.map((memory) => memory.id)));
       })
       .catch((caught) => {
         if (live) setError(toProtoError(caught));
@@ -299,7 +304,6 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
                   </ul>
                 </fieldset>
               )}
-              <p className="q-mem-fine">{t("projects.move.dedupNote")}</p>
             </div>
           )}
           {error ? (

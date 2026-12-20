@@ -1216,12 +1216,21 @@ impl MemoryService {
         editable: bool,
         can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
-        if !self
-            .store
-            .set_project_excluded(key, excluded)
-            .await
-            .map_err(proto)?
+        // The switch covers the project and every project merged into it,
+        // so turning a merged project back on really turns it on.
+        let (head, aliases) = self.store.project_alias_set(key).await.map_err(proto)?;
+        let mut found = false;
+        for member in std::iter::once(key.to_owned())
+            .chain(std::iter::once(head))
+            .chain(aliases)
         {
+            found |= self
+                .store
+                .set_project_excluded(&member, excluded)
+                .await
+                .map_err(proto)?;
+        }
+        if !found {
             return Err(ProtoError::plain(
                 ProtoErrorCode::NotFound,
                 "memory has not seen that project",
@@ -1393,11 +1402,10 @@ impl MemoryService {
         let Some(project) = self.thread_project(thread_id, &meta.workspace_path).await else {
             return Ok(None);
         };
-        if self
-            .store
-            .project(&project.key)
+        // Off for the project, a project merged into it or the checkout's
+        // own folder key: off (ADR-247).
+        if super::scope::checkout_excluded(&self.store, &project.key, Some(&project.anchor_key))
             .await?
-            .is_some_and(|row| row.excluded)
         {
             return Ok(None);
         }
@@ -1449,12 +1457,7 @@ impl MemoryService {
         let project_key = match project_id {
             Some(id) => {
                 let key = self.registered_project_key(id).await?;
-                if self
-                    .store
-                    .project(&key)
-                    .await?
-                    .is_some_and(|row| row.excluded)
-                {
+                if super::scope::checkout_excluded(&self.store, &key, None).await? {
                     return Err(MemoryError::Forbidden(
                         "memory is turned off for that project".into(),
                     ));

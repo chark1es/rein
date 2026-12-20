@@ -333,19 +333,19 @@
     "hint": {
       "merge": "{{subject}} 和 {{target}} 看起来是同一个项目。",
       "link": "{{subject}} 看起来是 {{target}} 的副本。",
-      "split": "{{subject}} 的一个检出是分叉 {{remote}}。"
+      "split": "{{subject}} 有来自两个远程仓库的检出：{{first}} 和 {{remote}}。如果 {{remote}} 是分叉，可以单独保留它的笔记。"
     },
     "merge": "合并",
     "linkTo": "关联到 {{target}}",
-    "split": "单独保留这个分叉的笔记",
-    "dismiss": "暂不",
+    "split": "单独保留 {{remote}} 的笔记",
+    "dismiss": "不再建议",
     "merged": "{{subject}} 现在按 {{target}} 读取。",
     "linked": "{{subject}} 现在使用 {{target}} 的笔记。",
     "splitDone": "{{remote}} 现在有自己的笔记了。",
     "move": {
       "open": "移动笔记…",
       "title": "移动笔记",
-      "description": "笔记会在这台电脑以及与它同步的电脑上移到另一个项目。",
+      "description": "笔记会在这台电脑上移到另一个项目。另一个项目已有的笔记不会重复复制，你在那里删除的笔记仍保持删除。",
       "from": "从",
       "to": "到",
       "which": "笔记",
@@ -353,7 +353,6 @@
       "none": "全不选",
       "empty": "这个项目没有可移动的笔记。",
       "nothing": "要移动笔记，记忆中需要有两个项目，且其中一个有笔记。",
-      "dedupNote": "另一个项目已有的笔记不会重复复制，你在那里删除的笔记仍保持删除。",
       "submit_other": "移动 {{count, number}} 条笔记",
       "notes_other": "{{count, number}} 条笔记",
       "done_other": "已移动 {{count, number}} 条笔记。",

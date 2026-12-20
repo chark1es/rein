@@ -24,14 +24,19 @@ CREATE TABLE memory_project_roots (
 );
 CREATE INDEX memory_project_roots_project ON memory_project_roots (project_id);
 
--- Local only: which project a checkout was bound to, by the checkout's
+-- Local only: which projects a checkout was bound to, by the checkout's
 -- machine-local key (host, path and the file identity of its folder or
 -- common dir, so another checkout put at the same path is another anchor).
--- 'sticky' is written by the resolver, 'manual' by a link.
+-- One row per (anchor, project): a checkout that resolved to an orphan
+-- branch's project keeps its binding to the main project, so switching back
+-- never moves the key. 'sticky' rows are written by the resolver, 'manual'
+-- by a link (one per anchor).
 CREATE TABLE memory_bindings (
-    anchor TEXT PRIMARY KEY,
+    anchor TEXT NOT NULL,
     project_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('sticky', 'manual'))
+    kind TEXT NOT NULL CHECK (kind IN ('sticky', 'manual')),
+    bound_at TEXT NOT NULL,
+    PRIMARY KEY (anchor, project_id)
 );
 
 -- Local only: what the Memory page suggests ("These look like one project",

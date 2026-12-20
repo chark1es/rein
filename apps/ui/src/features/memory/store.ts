@@ -302,27 +302,37 @@ export async function applyProjectAction(
   }
 }
 
-/** Every note of one project that can be moved, for "Move notes…". */
+/**
+ * Every note of one project that can be moved, for "Move notes…": read page by
+ * page to the end, so the dialog lists all of them and "all" means what it
+ * shows. The list reads a project with its aliases; only its own notes move.
+ */
 export async function loadProjectNotes(key: string): Promise<Memory[]> {
-  const body = expect(
-    await send({
-      type: "list",
-      filter: {
-        scopes: [],
-        project_key: key,
-        kinds: [],
-        authors: [],
-        out_of_date: false,
-        statuses: ["active", "suggested", "archived"],
-        needs_review: false,
-        source_thread_id: null,
-      },
-      cursor: null,
-      limit: 100,
-    }),
-    "memory_page",
-  );
-  return body.page.memories;
+  const notes: Memory[] = [];
+  let cursor: string | null = null;
+  do {
+    const body: Extract<ResponseBody, { type: "memory_page" }> = expect(
+      await send({
+        type: "list",
+        filter: {
+          scopes: [],
+          project_key: key,
+          kinds: [],
+          authors: [],
+          out_of_date: false,
+          statuses: ["active", "suggested", "archived"],
+          needs_review: false,
+          source_thread_id: null,
+        },
+        cursor,
+        limit: 100,
+      }),
+      "memory_page",
+    );
+    notes.push(...body.page.memories.filter((memory) => memory.scope.id === key));
+    cursor = body.page.next_cursor;
+  } while (cursor);
+  return notes;
 }
 
 export async function loadMemoryStats(): Promise<void> {

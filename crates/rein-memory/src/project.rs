@@ -1027,7 +1027,8 @@ async fn load_hints(conn: &mut SqliteConnection) -> Result<Vec<(HintKey, bool)>,
 struct Snapshot {
     registry: Registry,
     owners: HashMap<String, String>,
-    binding: Option<String>,
+    /// The projects this checkout was bound to, newest binding first.
+    bindings: Vec<String>,
     hints: BTreeSet<HintKey>,
 }
 
@@ -1038,12 +1039,14 @@ impl Snapshot {
     ) -> Result<Self, MemoryError> {
         let registry = load_registry(conn).await?;
         let owners = root_owners(conn, sighting.roots).await?;
-        let binding: Option<String> =
-            sqlx::query_scalar("SELECT project_id FROM memory_bindings WHERE anchor = ?")
-                .bind(sighting.anchor)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(store_error)?;
+        let bindings: Vec<String> = sqlx::query_scalar(
+            "SELECT project_id FROM memory_bindings WHERE anchor = ? \
+             ORDER BY bound_at DESC, rowid DESC",
+        )
+        .bind(sighting.anchor)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(store_error)?;
         let hints = load_hints(conn)
             .await?
             .into_iter()
@@ -1052,7 +1055,7 @@ impl Snapshot {
         Ok(Self {
             registry,
             owners,
-            binding,
+            bindings,
             hints,
         })
     }
@@ -1094,7 +1097,7 @@ fn plan(snap: &Snapshot, sighting: &Sighting<'_>) -> (String, Vec<Write>) {
         }
     };
     let bind = |writes: &mut Vec<Write>, key: &str| {
-        if snap.binding.as_deref() != Some(key) {
+        if !snap.bindings.iter().any(|bound| bound == key) {
             writes.push(Write::Bind {
                 anchor: sighting.anchor.to_owned(),
                 id: key.to_owned(),
@@ -1130,12 +1133,14 @@ fn plan(snap: &Snapshot, sighting: &Sighting<'_>) -> (String, Vec<Write>) {
         .filter(|root| !snap.owners.contains_key(*root))
         .cloned()
         .collect();
+    // The newest binding whose project is still among the checkout's: a
+    // binding to another root set (an orphan branch) never replaces it.
     let sticky = snap
-        .binding
-        .as_deref()
+        .bindings
+        .iter()
         .filter(|bound| registry.rows.contains_key(*bound))
         .map(|bound| registry.head(bound))
-        .filter(|head| heads.contains(head));
+        .find(|head| heads.contains(head));
     let key = match (sticky, heads.len()) {
         (Some(key), _) => key,
         (None, 0) => {
@@ -1204,7 +1209,15 @@ fn plan(snap: &Snapshot, sighting: &Sighting<'_>) -> (String, Vec<Write>) {
     if let (Some(remote), Some(row)) = (sighting.remote, registry.rows.get(&key))
         && !row.remotes.iter().any(|known| known == remote)
     {
-        if !row.remotes.is_empty() && !row.split_by_remote {
+        // Only a remote under another owner than the first one seen is a
+        // fork; a renamed or moved repository is not.
+        let owner = |remote: &str| remote.split('/').nth(1).map(str::to_ascii_lowercase);
+        if row
+            .remotes
+            .first()
+            .is_some_and(|first| owner(first) != owner(remote))
+            && !row.split_by_remote
+        {
             hint(
                 &mut writes,
                 (MemoryProjectHintKind::Split, key.clone(), remote.to_owned()),
@@ -1306,12 +1319,12 @@ async fn apply(conn: &mut SqliteConnection, writes: Vec<Write>) -> Result<(), Me
             }
             Write::Bind { anchor, id } => {
                 sqlx::query(
-                    "INSERT INTO memory_bindings (anchor, project_id, kind) VALUES (?, ?, 'sticky') \
-                     ON CONFLICT (anchor) DO UPDATE SET project_id = excluded.project_id, \
-                     kind = 'sticky'",
+                    "INSERT OR IGNORE INTO memory_bindings (anchor, project_id, kind, bound_at) \
+                     VALUES (?, ?, 'sticky', ?)",
                 )
                 .bind(&anchor)
                 .bind(&id)
+                .bind(&now)
                 .execute(&mut *conn)
                 .await
                 .map_err(store_error)?;
@@ -1335,6 +1348,31 @@ async fn add_roots(
             .await
             .map_err(store_error)?;
     }
+    Ok(())
+}
+
+/// Memory off for any project that joins `head` keeps it off for the head:
+/// a merge never turns a privacy switch back on (ADR-247).
+async fn carry_exclusion(
+    conn: &mut SqliteConnection,
+    members: &[String],
+    head: &str,
+) -> Result<(), MemoryError> {
+    let mut builder: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("UPDATE memory_projects SET excluded = 1 WHERE project_key = ");
+    builder.push_bind(head.to_owned());
+    builder
+        .push(" AND EXISTS (SELECT 1 FROM memory_projects WHERE excluded = 1 AND project_key IN (");
+    let mut separated = builder.separated(", ");
+    for member in members {
+        separated.push_bind(member.clone());
+    }
+    separated.push_unseparated("))");
+    builder
+        .build()
+        .execute(&mut *conn)
+        .await
+        .map_err(store_error)?;
     Ok(())
 }
 
@@ -1374,7 +1412,8 @@ impl MemoryStore {
     pub async fn manual_binding(&self, anchor: &str) -> Result<Option<String>, MemoryError> {
         let mut conn = self.pool().acquire().await.map_err(store_error)?;
         let bound: Option<String> = sqlx::query_scalar(
-            "SELECT project_id FROM memory_bindings WHERE anchor = ? AND kind = 'manual'",
+            "SELECT project_id FROM memory_bindings WHERE anchor = ? AND kind = 'manual' \
+             ORDER BY bound_at DESC LIMIT 1",
         )
         .bind(anchor)
         .fetch_optional(&mut *conn)
@@ -1419,6 +1458,29 @@ impl MemoryStore {
         let head = registry.head(key);
         let aliases = registry.aliases(&head);
         Ok((head, aliases))
+    }
+
+    /// Whether memory is off for any of `keys` (ADR-247: a checkout's own
+    /// key, its linked folder, its project and every project merged into
+    /// it; one switched off keeps memory off for the checkout).
+    pub async fn any_excluded(&self, keys: &[String]) -> Result<bool, MemoryError> {
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT 1 FROM memory_projects WHERE excluded = 1 AND project_key IN (",
+        );
+        let mut separated = builder.separated(", ");
+        for key in keys {
+            separated.push_bind(key.clone());
+        }
+        separated.push_unseparated(") LIMIT 1");
+        Ok(builder
+            .build()
+            .fetch_optional(self.pool())
+            .await
+            .map_err(store_error)?
+            .is_some())
     }
 
     /// Machine-local keys linked to a project, as (local key, project).
@@ -1509,12 +1571,14 @@ impl MemoryStore {
     pub async fn suggest_local_link(&self, anchor: &str, remote: &str) -> Result<(), MemoryError> {
         let mut conn = self.pool().acquire().await.map_err(store_error)?;
         let registry = load_registry(&mut conn).await?;
-        let linked: Option<String> =
-            sqlx::query_scalar("SELECT project_id FROM memory_bindings WHERE anchor = ?")
-                .bind(anchor)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(store_error)?;
+        let linked: Option<String> = sqlx::query_scalar(
+            "SELECT project_id FROM memory_bindings WHERE anchor = ? AND kind = 'manual' \
+                 LIMIT 1",
+        )
+        .bind(anchor)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(store_error)?;
         if linked.is_some() {
             return Ok(());
         }
@@ -1569,12 +1633,20 @@ impl MemoryStore {
             return Err(refuse("rein does not know that project"));
         }
         let head = registry.head(project_id);
+        // One link per checkout.
+        sqlx::query("DELETE FROM memory_bindings WHERE anchor = ? AND kind = 'manual'")
+            .bind(anchor)
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?;
         sqlx::query(
-            "INSERT INTO memory_bindings (anchor, project_id, kind) VALUES (?, ?, 'manual') \
-             ON CONFLICT (anchor) DO UPDATE SET project_id = excluded.project_id, kind = 'manual'",
+            "INSERT INTO memory_bindings (anchor, project_id, kind, bound_at) \
+             VALUES (?, ?, 'manual', ?) ON CONFLICT (anchor, project_id) DO UPDATE SET \
+             kind = 'manual', bound_at = excluded.bound_at",
         )
         .bind(anchor)
         .bind(&head)
+        .bind(ts(Utc::now()))
         .execute(&mut **tx)
         .await
         .map_err(store_error)?;
@@ -1607,6 +1679,9 @@ impl MemoryStore {
         .execute(&mut **tx)
         .await
         .map_err(store_error)?;
+        let mut members = registry.aliases(&registry.head(from));
+        members.push(registry.head(from));
+        carry_exclusion(&mut tx, &members, &head).await?;
         tx.commit().await?;
         Ok(head)
     }
@@ -1835,6 +1910,9 @@ impl MemoryStore {
                     .execute(&mut **tx)
                     .await
                     .map_err(store_error)?;
+                    let mut members = registry.aliases(&loser);
+                    members.push(loser.clone());
+                    carry_exclusion(&mut tx, &members, &winner).await?;
                     if !changed.contains(&loser) {
                         changed.push(loser);
                     }
@@ -2798,6 +2876,89 @@ mod registry_tests {
         assert_eq!(key(&store, &main, None).await.key, first.key);
         run(&worktree, &["checkout", "-q", "-f", "side"]);
         assert_eq!(key(&store, &worktree, None).await.key, first.key);
+    }
+
+    /// P1-1: a checkout that reaches two projects (an older subtree's and
+    /// its own) keeps its own key across a visit to an orphan branch, and two
+    /// worktrees alternating between them settle without a write per turn.
+    #[tokio::test]
+    async fn an_orphan_branch_never_moves_a_checkout_that_reaches_two_projects() {
+        let store = MemoryStore::in_memory().await.unwrap();
+        let (a, c, z) = (sha('a'), sha('c'), sha('9'));
+        let leak =
+            |roots: Vec<String>| -> &'static [String] { Box::leak(roots.into_boxed_slice()) };
+        let sight = |anchor: &'static str, roots: &'static [String]| Sighting {
+            anchor,
+            roots,
+            remote: None,
+            display_name: "app",
+        };
+        // The subtree's repository is registered first (older).
+        let subtree = store
+            .assign_project(&sight("path:subtree", leak(vec![c.clone()])))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let main = store
+            .assign_project(&sight("path:main", leak(vec![a.clone()])))
+            .await
+            .unwrap();
+        let merged = leak(vec![a.clone(), c.clone()]);
+        let orphan = leak(vec![z.clone()]);
+        assert_eq!(
+            store
+                .assign_project(&sight("path:main", merged))
+                .await
+                .unwrap(),
+            main
+        );
+        let pages = store
+            .assign_project(&sight("path:main", orphan))
+            .await
+            .unwrap();
+        assert_ne!(pages, main);
+        assert_eq!(
+            store
+                .assign_project(&sight("path:main", merged))
+                .await
+                .unwrap(),
+            main,
+            "back on main, the key has not moved to the older subtree"
+        );
+        // Two worktrees of one repository (one anchor), alternating.
+        for _ in 0..3 {
+            assert_eq!(
+                store
+                    .assign_project(&sight("path:main", orphan))
+                    .await
+                    .unwrap(),
+                pages
+            );
+            assert_eq!(
+                store
+                    .assign_project(&sight("path:main", merged))
+                    .await
+                    .unwrap(),
+                main
+            );
+        }
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_bindings WHERE anchor = 'path:main'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            rows, 2,
+            "one binding per project, nothing rewritten per turn"
+        );
+        // A fresh clone (no binding) in the two-project case takes the winner.
+        assert_eq!(
+            store
+                .assign_project(&sight("path:fresh", merged))
+                .await
+                .unwrap(),
+            subtree
+        );
     }
 
     #[tokio::test]

@@ -132,7 +132,9 @@ describe("project identity on the Memory page", () => {
     await turnOn();
     render(<MemoryPage path="/memory" />);
     const list = await screen.findByRole("list", { name: "Project suggestions" });
-    expect(list.textContent).toContain("A checkout of rein is the fork github.com/me/rein.");
+    // Which remote is the upstream is not known, so the hint names both.
+    expect(list.textContent).toContain("rein has checkouts from two remotes");
+    expect(list.textContent).toContain("If github.com/me/rein is a fork");
     fireEvent.click(within(list).getByRole("button", { name: "Link to rein" }));
     await waitFor(() =>
       expect(projectActions()).toContainEqual({
@@ -140,7 +142,9 @@ describe("project identity on the Memory page", () => {
         action: { action: "link", anchor: "path:0123abcd", project_id: REIN },
       }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Keep this fork's notes separate" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Keep github.com/me/rein's notes separate" }),
+    );
     await waitFor(() =>
       expect(projectActions()).toContainEqual({
         type: "project",
@@ -164,7 +168,7 @@ describe("project identity on the Memory page", () => {
     await waitFor(() =>
       expect(within(suggestions()).queryByRole("button", { name: "Merge" })).toBeNull(),
     );
-    fireEvent.click(within(suggestions()).getByRole("button", { name: "Not now" }));
+    fireEvent.click(within(suggestions()).getByRole("button", { name: "Don't suggest again" }));
     await waitFor(() =>
       expect(projectActions()).toEqual([
         {
@@ -201,6 +205,55 @@ describe("project identity on the Memory page", () => {
       expect(sent.action.ids).toHaveLength(notes.length - 1);
     }
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Move notes" })).toBeNull());
+  });
+
+  it("lists every note of a project beyond the first page", async () => {
+    await turnOn();
+    const listed = await new Promise<ResponseBody>((resolve) => {
+      backend.handle(
+        {
+          type: "list",
+          filter: { project_key: REIN, statuses: ["active"] },
+          cursor: null,
+          limit: 1,
+        },
+        { ok: resolve, err: () => undefined, transient: () => undefined, threadTitle: () => null },
+      );
+    });
+    const template = listed.type === "memory_page" ? listed.page.memories[0] : undefined;
+    if (!template) throw new Error("the mock has a rein note");
+    const many = Array.from({ length: 230 }, (_, index) => ({
+      ...template,
+      id: `mem_many_${String(index).padStart(3, "0")}`,
+      title: `Note ${index}`,
+    }));
+    const inner = backend;
+    setMemoryRequesterForTests(async (request) => {
+      requests.push(request);
+      if (request.type === "list" && request.filter?.project_key === REIN) {
+        const start = Number(request.cursor ?? 0);
+        const page = many.slice(start, start + 100);
+        const next = start + 100 < many.length ? String(start + 100) : null;
+        return {
+          type: "memory_page",
+          page: { memories: page, next_cursor: next, suggested_count: 0, needs_review_count: 0 },
+        };
+      }
+      return new Promise<ResponseBody>((resolve, reject) =>
+        inner.handle(request, {
+          ok: resolve,
+          err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+          transient: (event) => queueMicrotask(() => applyMemoryEvent(event)),
+          threadTitle: () => null,
+        }),
+      );
+    });
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("button", { name: "Move notes…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Move notes" });
+    await waitFor(() => expect(within(dialog).getAllByRole("checkbox")).toHaveLength(230));
+    expect(within(dialog).getByRole("button", { name: "Move 230 notes" })).toBeTruthy();
   });
 
   it("has every project string in all four languages", () => {
@@ -267,5 +320,56 @@ describe("a merged project's instruction layers", () => {
       base_revision: 1,
     });
     await waitFor(() => expect(screen.queryByText(/two instruction layers/)).toBeNull());
+  });
+  it("tells an alias editor whose instructions apply, and names the one used when the head has none", async () => {
+    const answer = (layer: InstructionLayer) => {
+      setInstructionsRequesterForTests(async (request) => {
+        if (request.type === "get") return { type: "instruction_layer", layer };
+        throw new Error(`unexpected ${request.type}`);
+      });
+    };
+    answer({
+      project: { project_id: CONNECT, name: "rein-connect" },
+      body: "Use bun.",
+      inherit_global: true,
+      revision: 1,
+      updated_at: null,
+      merged_layers: [],
+      merged_into: { project_id: REIN, name: "rein" },
+    });
+    const editor = (id: string) => (
+      <LayerEditor
+        client={client as unknown as ReinClient}
+        layer={{ kind: "project", project_id: id }}
+        project
+        label="This project"
+        placeholder=""
+        editable
+      />
+    );
+    const view = render(editor(CONNECT));
+    expect(
+      await screen.findByText(
+        "This project is merged into rein, so rein's instructions apply here.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Merge them here" })).toBeNull();
+    view.unmount();
+    answer({
+      project: { project_id: REIN, name: "rein" },
+      body: "",
+      inherit_global: true,
+      revision: 0,
+      updated_at: null,
+      merged_layers: [
+        { project: { project_id: CONNECT, name: "rein-connect" }, body: "Use bun.", revision: 3 },
+        { project: { project_id: "git:old", name: "old" }, body: "Use npm.", revision: 1 },
+      ],
+      merged_into: null,
+    });
+    render(editor(REIN));
+    expect(
+      await screen.findByText(/so those of rein-connect apply \(the newest\); those of old do not/),
+    ).toBeTruthy();
   });
 });

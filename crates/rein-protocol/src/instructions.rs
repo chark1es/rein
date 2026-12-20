@@ -66,12 +66,18 @@ pub struct InstructionLayer {
     /// When it was last saved.
     #[ts(optional = nullable)]
     pub updated_at: Option<DateTime<Utc>>,
-    /// Project layers: the other layers of projects merged into this one
-    /// (ADR-247). This layer wins; the editor offers to merge them. Older
+    /// Project layers, on the head of a merged project only: the non-empty
+    /// layers of the projects merged into it, newest first (ADR-247). The
+    /// head's own layer wins when it has one, else the first of these. Older
     /// daemons did not send it.
     #[serde(default)]
     #[ts(optional, as = "Option<Vec<InstructionMergedLayer>>")]
     pub merged_layers: Vec<InstructionMergedLayer>,
+    /// Project layers: the project this one is merged into, whose
+    /// instructions apply instead (ADR-247). Older daemons did not send it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub merged_into: Option<InstructionProject>,
 }
 
 /// A layer of a project merged into another (ADR-247).

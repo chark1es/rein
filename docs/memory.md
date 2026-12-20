@@ -82,19 +82,25 @@ reachable from `HEAD` (only the new commits after the first walk) and asks the r
 
 - **A known root set** keeps its key. A new root (a branch merged an unrelated history whose root
   sorts lower) is recorded as an alias of the same project, never a new key, so a worktree on
-  `main` and a worktree on that branch, and every clone, agree.
-- **A checkout's repository is remembered** (a local, unsynced binding per checkout, keyed like a
-  `path:` key), so the same repository keeps its project while its root set still meets it.
+  `main` and a worktree on that branch agree.
+- **A checkout's projects are remembered** (local, unsynced bindings per checkout and project,
+  keyed like a `path:` key): the newest one whose project still meets the root set is kept, and a
+  visit to an orphan branch adds a binding beside it, so switching back never moves the key.
 - **Roots no project has** (an orphan branch, a rewritten history) are a new project.
-- **Roots that reach two projects** keep the older one (lower `(created_at, project_id)`) and
-  suggest **These look like one project [Merge]** on the Memory page. Nothing is joined by itself.
+- **Roots that reach two projects** keep the checkout's bound project, or for a fresh clone the
+  older one (lower `(created_at, project_id)`), and suggest **These look like one project [Merge]**
+  on the Memory page. Nothing is joined by itself.
+- **Memory off stays off.** A project's switch covers every project merged into it; merging an
+  excluded project carries the switch onto the head, and a linked folder that was off stays off.
 
 **Merged projects are read-through aliases.** Merging sets `merged_into`; no note moves and no
 key changes. A thread, an agent's search and the Memory page's project filter read the head
 project and every project merged into it, and a note whose text two of them hold is shown once
 (the head's copy). New notes go to the head. A project's instructions do the same: the head's
-layer applies, else the newest layer of a project merged into it, and Settings → Instructions says
-**This merged project has two instruction layers** with **Merge them here** when both have one.
+layer applies, else the newest layer of a project merged into it. Settings → Instructions says
+**This merged project has two instruction layers** on the head when both have one (or names the
+layer that applies when the head has none), with **Merge them here**; a merged project's own
+editor says whose instructions apply.
 When two computers registered the same repository separately, the one with the lower
 `(created_at, project_id)` wins on every computer and the other becomes its alias (applied when
 project records sync, WP10).
@@ -104,7 +110,7 @@ project records sync, WP10).
 | Case | What rein does | Your action |
 | --- | --- | --- |
 | No remote | The root set matches on every clone | — |
-| Fork | Same roots, so shared memory; a checkout whose remote the project never had suggests keeping it apart | **Keep this fork's notes separate**: checkouts with that remote use `git:<root>#<host/owner/repo>` on every computer |
+| Fork | Same roots, so shared memory; a checkout whose remote has another owner than the first one seen suggests keeping it apart, naming both remotes | **Keep <remote>'s notes separate**: checkouts with that remote use `git:<root>#<host/owner/repo>` on every computer |
 | Merged unrelated history | The new root is an alias; no re-key | — |
 | Rewritten history (filter-repo) | A new project; a known remote suggests **Link to <name>** | Link (makes it an alias) or **Move notes…** |
 | Shallow clone, no commit yet | A local `path:` key; a known remote suggests **Link to <name>** | Link: the checkout uses that project's notes from now on |
@@ -354,12 +360,14 @@ memory at all.
   sharing a root converge on one winner in either order with equal notes collapsed and no row
   rewritten, a split fork keyed `git:<root>#<remote>` on two simulated computers, a shallow clone
   local until linked, a rewritten history's link suggestion, Move notes through the write path,
-  P1 keys and layer keys unchanged by `0006_identity.sql`, alias cycles.
+  P1 keys and layer keys unchanged by `0006_identity.sql`, alias cycles, an orphan branch that never
+  moves a checkout reaching two projects.
 - `cargo test -p rein-daemon --lib memory::`: the external-context reader (a WebFetch journaled
   after the request still counts, a reader that never catches up fails closed, tool
   classification), citations counting only searched handles, the five tools and their byte budget,
   and the resolver (`memory::scope`: F-ID1 through the daemon's cache, a cached root set keeps a
-  turn inside 150 ms behind a slow git, a merged project's scope set). `mcp_server::redact`
+  turn inside 150 ms behind a slow git, a merged project's scope set, an excluded project staying
+  off after a merge or a link). `mcp_server::redact`
   checks the redactor's live values.
 - `cargo test -p rein-daemon --test memory`: Labs off reaches nothing; the protocol end to end;
   a note a Claude thread saves through MCP is injected into a Codex thread in the same project
@@ -373,5 +381,6 @@ memory at all.
   labels, Accept, conflict pairs under Needs review with Keep this one, the out-of-date filter, the
   editor's patch, the thread's *Saved to memory* row with Undo, review, popover and settings.
   `ProjectIdentity.dom.test.tsx`: the merge, link and fork suggestions send their actions only when
-  clicked, Not now, no merge without admin, Move notes with a note left out, and the `projects.*`
+  clicked, Don't suggest again, no merge without admin, Move notes with a note left out and beyond
+  the first page, the merged-layer wording, and the `projects.*`
   strings in all four languages.
