@@ -3289,7 +3289,7 @@ mod tests {
             assert_eq!(frame.seq, 1);
             history.extend_from_slice(&frame.payload[SNAPSHOT_PART_HEADER_LEN..]);
         }
-        assert_eq!(history, expected.as_bytes());
+        assert_eq!(history, expected);
     }
 
     #[tokio::test]
