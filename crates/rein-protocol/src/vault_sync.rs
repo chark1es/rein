@@ -52,6 +52,13 @@ pub const VAULT_MAX_LIVE_RECORDS: u64 = 50_000;
 /// Most deleted records (synced tombstones) per account, counted apart from
 /// the live limit.
 pub const VAULT_MAX_DELETED_RECORDS: u64 = 250_000;
+/// The largest padded payload of a delete: a tombstone carries a content
+/// hash, a scope, a project id and who deleted it, never the note.
+pub const VAULT_MAX_TOMBSTONE_PADDED: usize = 1024;
+/// Most accepted edits rein-connect remembers per account (30 days).
+pub const VAULT_MAX_EDIT_DECISIONS: u64 = 500_000;
+/// The word `POST /v1/vault/reset` must carry.
+pub const VAULT_RESET_CONFIRM: &str = "RESET";
 /// Most records in one pull answer.
 pub const VAULT_MAX_PULL: u32 = 500;
 /// Pushes one daemon may make per minute.
@@ -139,6 +146,9 @@ pub enum VaultRefusal {
     /// The record is sealed under an epoch older than the account's current
     /// one: new writes use the newest key (ADR-248). Seal it again.
     OldEpoch,
+    /// The account made [`VAULT_MAX_EDIT_DECISIONS`] accepted edits in the
+    /// last 30 days.
+    EditLimit,
 }
 
 /// What became of one pushed record.
@@ -153,7 +163,9 @@ pub enum VaultPushOutcome {
         seq: u64,
     },
     /// Another edit got there first: the record is at `stored_rev` (0: it
-    /// does not exist). Pull, merge and push again on that base.
+    /// does not exist). Pull, merge and push again on that base. Not
+    /// recorded: revisions only grow, so the same edit stays stale, and the
+    /// merged record may reuse the edit id on its new base.
     Stale {
         /// The revision rein-connect holds.
         stored_rev: u64,
@@ -275,13 +287,18 @@ pub struct VaultEpochChange {
 /// The answer to a genesis or epoch claim: who holds the epoch now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultKeyClaim {
-    /// This claim is the stored one (a retry of a winning claim wins
-    /// again). A loser discards its key before sealing anything with it.
+    /// The claimed epoch holds this claim's key id (a retry of a winning
+    /// claim wins again, however many epochs came since). A loser discards
+    /// its key before sealing anything with it.
     pub won: bool,
-    /// The account's current epoch.
+    /// The claimed epoch when won; else the account's current epoch.
     pub epoch: u32,
-    /// Its key id, base64url.
+    /// That epoch's key id, base64url.
     pub key_id: String,
+    /// The account's current epoch (newer than `epoch` once another daemon
+    /// rotated after this claim won).
+    #[serde(default)]
+    pub current_epoch: u32,
     /// The daemon that created it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
@@ -359,6 +376,16 @@ pub struct VaultWrapsResponse {
     pub wraps: Vec<VaultWrap>,
     /// Daemons other than the caller that lack a wrap.
     pub needs: Vec<VaultWrapNeed>,
+}
+
+/// `POST /v1/vault/reset`: forget the account's vault on rein-connect: every
+/// key epoch, wrap, record and edit decision. Only an app a person signed in
+/// to may ask, with [`VAULT_RESET_CONFIRM`]. Every daemon keeps its own
+/// replica; after a reset the daemons claim a new genesis and seed again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultResetRequest {
+    /// Must be [`VAULT_RESET_CONFIRM`].
+    pub confirm: String,
 }
 
 /// `PUT /v1/vault/switch`: the account's vault sync switch.

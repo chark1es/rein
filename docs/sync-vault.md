@@ -39,7 +39,11 @@ hold the AVK; they read memory through a daemon.
   16 KiB padded.
 - **Genesis:** a daemon makes a candidate key, keeps it as pending, and claims it with
   `POST /v1/vault/genesis {key_id}`. The relay stores the first key id per account under the
-  account's lock. The loser discards its candidate before sealing anything and waits for a wrap.
+  account's lock. A claim *wins* exactly when the claimed epoch holds its key id, however many
+  epochs came since, so a retry after a lost answer keeps the key the account depends on; the
+  answer also names the current epoch. The loser discards its candidate before sealing anything
+  and waits for a wrap. Pending candidates are kept one per epoch, so a rotation never overwrites
+  an unresolved genesis.
 - **Rotation:** `POST /v1/vault/epoch {from, to, key_id}` succeeds only while `from` is the current
   epoch, so of two daemons rotating at once (after a revoke, say) one wins. New writes use the new
   epoch, and the relay refuses a record sealed under an older one (`old_epoch`, not recorded, so
@@ -51,10 +55,16 @@ hold the AVK; they read memory through a daemon.
   computer its person confirmed (the ADR-136 fingerprint comparison), to the key they compared,
   and opens a wrap only from a computer its person confirmed. A device the relay lists but nobody
   confirmed never gets a key and cannot give one.
-- **Storage:** the OS keychain (service `rein-vault`, account = the vault's relay and user), or a
-  `0600` file encrypted under a `0600` sibling key file on hosts without a credential store, the
-  same fallback the transport identity uses. Every epoch is kept, so old records still open.
-- **Recovery:** none yet. Every daemon holds a full replica; losing every daemon loses the key.
+- **Storage:** every key sits in one `0600` file sealed with XChaCha20-Poly1305 under a 32-byte
+  file key. The file key is in the OS keychain (service `rein-vault`, account = the vault's relay
+  and user), or in a `0600` encrypted sibling file on hosts without a credential store. Only those
+  32 bytes reach the keychain, so Windows' 2,560-byte credential limit never caps the epochs kept.
+  A keychain read error is an error, never "no keys". Every change is a locked
+  read-modify-write. Every epoch is kept, so old records still open, until the relay's epoch list
+  shows it was replaced (a lost claim, or a reset that made a new epoch 1).
+- **Recovery:** no recovery code. Every daemon holds a full replica. If no computer holds epoch 1
+  any more, nothing can be sealed again (record ids need epoch 1), and a person resets the vault
+  (below); the daemons claim a new genesis and seed again.
 
 ## Relay routes
 
@@ -69,6 +79,7 @@ All need a signed-in, approved daemon, except the switch.
 | `PUT /v1/vault/wraps` | Store wraps. One for an unknown epoch, for a recipient that is not an approved daemon of the account, for the pusher itself, or naming keys either computer no longer has, is dropped. |
 | `POST /v1/vault/push` | Up to 256 records, 4 MiB of ciphertext. Carries `x-rein-vault-sync-revision`, the switch revision the daemon read as on. |
 | `POST /v1/vault/pull` | `{after_seq, limit ≤ 500}` → `{records, next_seq, has_more, switch_revision, epoch}`. |
+| `POST /v1/vault/reset` | `{"confirm": "RESET"}`, from an app a person signed in to only. Forgets every key epoch, wrap, record and edit decision of the account on the relay, keeps the write sequence (a cursor never meets a reused sequence), moves the switch revision on (a push prepared before is refused) and tells every daemon. Each daemon keeps its replica, sees a new epoch-1 key id, detaches and seeds again (ADR-249). |
 
 Push and pull run only while the switch is on (`403 vault_sync_off` otherwise, also when a push's
 revision is not the current one). Key management does not need it, so a rotation after a revoke
@@ -79,12 +90,16 @@ is never held back.
 The whole push is one transaction under `pg_advisory_xact_lock("rein-connect vault <user>")`. For
 each record, in order:
 
-1. An edit already decided gets the same answer again (`vault_edits`, kept 30 days).
+1. An edit accepted before on the same base gets the same answer again (`vault_edits`, kept 30
+   days, at most 500,000 per account: `edit_limit` past that).
 2. If the stored revision equals `base_rev` (or the record is new and `base_rev` is 0), the record
    is accepted as `rev = base_rev + 1` at the next sequence. Otherwise the answer is
-   `stale {stored_rev}`, recorded: the daemon pulls, merges and pushes again on the new base.
-3. Refusals that are not stale are not recorded, so the same edit can go in later: `old_epoch`,
-   `live_limit` (50,000 live records per account) and `deleted_limit` (250,000 deleted records).
+   `stale {stored_rev}`: the daemon pulls, merges and pushes again on the new base, and may reuse
+   the edit id for the merged record. A stale answer is not recorded: revisions only grow, so the
+   same edit stays stale on its own.
+3. Other refusals are not recorded either, so the same edit can go in later: `old_epoch`,
+   `live_limit` (50,000 live records per account), `deleted_limit` (250,000 deleted records) and
+   `edit_limit`.
 
 A delete is the same record (same rid) with `deleted: true`, pushed on the last synced revision.
 So a delete and an edit of one note compete for one slot: whichever comes second is stale and
@@ -92,7 +107,8 @@ goes through the merge. The relay keeps deleted records; they are the synced tom
 count toward their own limit, not the live one.
 
 Other limits: a record's ciphertext must be a whole number of 256-byte blocks plus the 16-byte
-tag, at most 16 KiB padded; 120 pushes per daemon per minute (`429`). After an accepted push the
+tag, at most 16 KiB padded (a delete at most 1 KiB: it names what it deleted, never the note);
+120 pushes per daemon per minute (`429`). After an accepted push the
 account's other daemons get `SyncChanged{kind: vault, seq}`.
 
 ### Pull: paged, in order
@@ -121,3 +137,14 @@ the epoch claim wraps the new key to the computers its person trusts.
   it already saw cannot be recalled (F6).
 - Withholding or rolling back records is possible for a relay; daemons never apply a revision at
   or below one they hold (ADR-249).
+- Epoch 1's only holder is lost: a person resets the vault and the daemons start over from their
+  replicas.
+
+## Handoff to the daemon (ADR-249)
+
+- Run one vault sync task per daemon; key changes go through `VaultKeyStore::update`.
+- A daemon that cannot get the current epoch (no confirmed computer has shared it) cannot push,
+  because the relay refuses older epochs. It rotates again only after a timeout and only if no
+  computer its person confirmed holds the current epoch.
+- A new epoch-1 key id in the relay's key list means the vault was reset: detach, reset the
+  cursor, claim or wait for the new key, and seed again.

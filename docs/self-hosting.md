@@ -410,11 +410,14 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   (the account's write sequence and live/deleted record counts), `vault_records` (the latest
   revision of each record: kind, an opaque HMAC id, revision, sequence, epoch, edit id, author
   device, a delete flag, nonce and padded ciphertext) and `vault_edits` (what the relay decided
-  for each pushed edit, kept 30 days). Nothing in them is readable without a key only the
-  account's daemons hold. Deleted records stay as tombstones (at most 250,000 per account, beside
-  50,000 live ones; at most 16 KiB each). Account deletion removes all of it with the user row;
-  revoking a device deletes the wraps to and from it. A relay without the migration answers 404
-  and daemons keep everything local.
+  for each accepted edit, kept 30 days, at most 500,000 per account). Nothing in them is readable
+  without a key only the account's daemons hold. Deleted records stay as tombstones (at most
+  250,000 per account at 1 KiB, beside 50,000 live ones at 16 KiB). The counts in `vault_clock`
+  are kept by the relay; if you change `vault_records` by hand, fix them too. Account deletion
+  removes all of it with the user row; revoking a device deletes the wraps to and from it. A
+  person can reset the account's vault from an app (`POST /v1/vault/reset`), which deletes its
+  keys, wraps, records and decisions. A relay without the migration answers 404 and daemons keep
+  everything local.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded, and so is a replayed refresh token that revoked
   its session family; a routine token refresh is not (it happens every ten minutes per device).

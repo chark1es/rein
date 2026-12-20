@@ -27,14 +27,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use rein_protocol::LibrarySyncKind;
 use rein_protocol::vault_sync::{
-    VAULT_KEY_ID_LEN, VAULT_MAX_DELETED_RECORDS, VAULT_MAX_LIVE_RECORDS, VAULT_MAX_PADDED,
-    VAULT_MAX_PULL, VAULT_MAX_PUSH_BYTES, VAULT_MAX_PUSH_RECORDS, VAULT_MAX_WRAP, VAULT_MAX_WRAPS,
-    VAULT_NONCE_LEN, VAULT_PAD, VAULT_PUSHES_PER_MINUTE, VAULT_RID_LEN, VAULT_SYNC_OFF,
+    VAULT_KEY_ID_LEN, VAULT_MAX_DELETED_RECORDS, VAULT_MAX_EDIT_DECISIONS, VAULT_MAX_LIVE_RECORDS,
+    VAULT_MAX_PADDED, VAULT_MAX_PULL, VAULT_MAX_PUSH_BYTES, VAULT_MAX_PUSH_RECORDS,
+    VAULT_MAX_TOMBSTONE_PADDED, VAULT_MAX_WRAP, VAULT_MAX_WRAPS, VAULT_NONCE_LEN, VAULT_PAD,
+    VAULT_PUSHES_PER_MINUTE, VAULT_RESET_CONFIRM, VAULT_RID_LEN, VAULT_SYNC_OFF,
     VAULT_SYNC_REVISION_HEADER, VAULT_TAG_LEN, VaultAck, VaultEpochChange, VaultGenesis,
     VaultKeyClaim, VaultKeyInfo, VaultKind, VaultPull, VaultPullResponse, VaultPush,
-    VaultPushOutcome, VaultPushResponse, VaultRecord, VaultRefusal, VaultStoredRecord,
-    VaultSwitchRequest, VaultSwitchResponse, VaultWrap, VaultWrapNeed, VaultWrapsPut,
-    VaultWrapsPutResponse, VaultWrapsResponse,
+    VaultPushOutcome, VaultPushResponse, VaultRecord, VaultRefusal, VaultResetRequest,
+    VaultStoredRecord, VaultSwitchRequest, VaultSwitchResponse, VaultWrap, VaultWrapNeed,
+    VaultWrapsPut, VaultWrapsPutResponse, VaultWrapsResponse,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -219,6 +220,14 @@ fn decode_record(record: &VaultRecord, device_id: Uuid) -> Result<Decoded> {
             "a record is padded to 256 bytes and holds at most 16 KiB",
         ));
     }
+    // A tombstone names what it deleted, never the note (DESIGN §4.3), so
+    // the 250,000 kept per account stay small.
+    if record.deleted && ciphertext.len() - VAULT_TAG_LEN > VAULT_MAX_TOMBSTONE_PADDED {
+        return Err(AppError::bad_request(
+            "vault_record_too_large",
+            "a delete holds at most 1 KiB",
+        ));
+    }
     Ok(Decoded {
         edit_id,
         nonce,
@@ -319,17 +328,50 @@ async fn current_key(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Resul
     .await?)
 }
 
-fn claim(row: &KeyRow, won: bool) -> VaultKeyClaim {
-    VaultKeyClaim {
+async fn key_of(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    epoch: u32,
+) -> Result<Option<KeyRow>> {
+    Ok(sqlx::query_as::<_, KeyRow>(
+        "SELECT epoch, key_id, created_by, created_at FROM vault_keys
+          WHERE user_id = $1 AND epoch = $2",
+    )
+    .bind(user_id)
+    .bind(epoch.min(i32::MAX as u32) as i32)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// The answer to a claim of `epoch` with `key_id`: won when that epoch holds
+/// this key id, whatever happened since (review round 1: a retry after a
+/// lost answer must win even once another daemon rotated past it); else the
+/// current epoch, which the loser waits for a wrap of.
+async fn answer_claim(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    epoch: u32,
+    key_id: &[u8],
+) -> Result<VaultKeyClaim> {
+    let current = current_key(tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::internal("the vault key just stored is missing"))?;
+    let current_epoch = current.epoch as u32;
+    let (won, row) = match key_of(tx, user_id, epoch).await? {
+        Some(row) if row.key_id == key_id => (true, row),
+        _ => (false, current),
+    };
+    Ok(VaultKeyClaim {
         won,
         epoch: row.epoch as u32,
         key_id: URL_SAFE_NO_PAD.encode(&row.key_id),
+        current_epoch,
         created_by: row.created_by.map(|device| device.to_string()),
-    }
+    })
 }
 
-/// `POST /v1/vault/genesis`: the first key id stored for the account wins;
-/// a retry of the winning claim wins again. Answers with the current epoch.
+/// `POST /v1/vault/genesis`: the first key id stored for the account is
+/// epoch 1; a claim of that key id wins, now or on any retry.
 pub(crate) async fn genesis(
     State(state): State<AppState>,
     authed: Authed,
@@ -342,29 +384,18 @@ pub(crate) async fn genesis(
     let mut tx = state.store.pool.begin().await?;
     lock_account(&mut tx, user_id).await?;
     live_device(&mut tx, user_id, authed.device.id).await?;
-    let first = sqlx::query_scalar::<_, Vec<u8>>(
-        "SELECT key_id FROM vault_keys WHERE user_id = $1 AND epoch = 1",
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (won, created) = match first {
-        Some(stored) => (stored == key_id, false),
-        None => {
-            sqlx::query(
-                "INSERT INTO vault_keys (user_id, epoch, key_id, created_by) VALUES ($1, 1, $2, $3)",
-            )
-            .bind(user_id)
-            .bind(&key_id)
-            .bind(authed.device.id)
-            .execute(&mut *tx)
-            .await?;
-            (true, true)
-        }
-    };
-    let current = current_key(&mut tx, user_id)
-        .await?
-        .ok_or_else(|| AppError::internal("the vault key just stored is missing"))?;
+    let created = key_of(&mut tx, user_id, 1).await?.is_none();
+    if created {
+        sqlx::query(
+            "INSERT INTO vault_keys (user_id, epoch, key_id, created_by) VALUES ($1, 1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(&key_id)
+        .bind(authed.device.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let answer = answer_claim(&mut tx, user_id, 1, &key_id).await?;
     tx.commit().await?;
     if created {
         announce_library_change(
@@ -376,12 +407,13 @@ pub(crate) async fn genesis(
             None,
         );
     }
-    Ok(Json(claim(&current, won)))
+    Ok(Json(answer))
 }
 
 /// `POST /v1/vault/epoch`: moves the account from `from` to `from + 1` only
 /// while `from` is the current epoch. Of two daemons rotating at once, the
-/// first wins and the other learns the new epoch.
+/// first wins and the other learns the new epoch; a retry of a winning claim
+/// wins again however many epochs came since.
 pub(crate) async fn epoch(
     State(state): State<AppState>,
     authed: Authed,
@@ -409,7 +441,8 @@ pub(crate) async fn epoch(
             "the account has no vault key yet",
         ));
     };
-    let (row, won, created) = if current.epoch as u32 == request.from {
+    let created = current.epoch as u32 == request.from;
+    if created {
         sqlx::query(
             "INSERT INTO vault_keys (user_id, epoch, key_id, created_by) VALUES ($1, $2, $3, $4)",
         )
@@ -419,15 +452,8 @@ pub(crate) async fn epoch(
         .bind(authed.device.id)
         .execute(&mut *tx)
         .await?;
-        let row = current_key(&mut tx, user_id)
-            .await?
-            .ok_or_else(|| AppError::internal("the vault key just stored is missing"))?;
-        (row, true, true)
-    } else {
-        // A retry of the claim that made the current epoch wins again.
-        let won = current.epoch as u32 == request.to && current.key_id == key_id;
-        (current, won, false)
-    };
+    }
+    let answer = answer_claim(&mut tx, user_id, request.to, &key_id).await?;
     tx.commit().await?;
     if created {
         announce_library_change(
@@ -439,7 +465,83 @@ pub(crate) async fn epoch(
             None,
         );
     }
-    Ok(Json(claim(&row, won)))
+    Ok(Json(answer))
+}
+
+/// `POST /v1/vault/reset {confirm: "RESET"}`: forgets the account's vault on
+/// rein-connect, for when no computer holds epoch 1's key any more (its only
+/// holder was lost) and nothing can be sealed again. Only an app a person
+/// signed in to may ask. Under the account's lock, every key epoch (and so
+/// every wrap), record and edit decision goes; the write sequence is kept so
+/// a daemon's cursor never meets a reused sequence. The switch revision moves
+/// on, so a push prepared before the reset is refused, and every daemon hears
+/// it. Each daemon keeps its replica: it sees a new epoch-1 key id, detaches,
+/// claims a new genesis or waits for a wrap, and seeds again (ADR-249).
+pub(crate) async fn reset(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<VaultResetRequest>,
+) -> Result<Json<VaultSwitchResponse>> {
+    if !authed.is_person_app() {
+        return Err(AppError::forbidden(
+            "app_required",
+            "only an app you signed in to can reset the vault",
+        ));
+    }
+    if request.confirm != VAULT_RESET_CONFIRM {
+        return Err(AppError::bad_request(
+            "confirmation_required",
+            "send {\"confirm\": \"RESET\"} to forget the account's synced vault",
+        ));
+    }
+    let user_id = authed.user.id;
+    let mut tx = state.store.pool.begin().await?;
+    let (vault_sync, revision) = sqlx::query_as::<_, (bool, i64)>(
+        "UPDATE users SET vault_sync_revision = vault_sync_revision + 1, updated_at = now()
+          WHERE id = $1
+      RETURNING vault_sync, vault_sync_revision",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    lock_account(&mut tx, user_id).await?;
+    for statement in [
+        "DELETE FROM vault_keys WHERE user_id = $1",
+        "DELETE FROM vault_records WHERE user_id = $1",
+        "DELETE FROM vault_edits WHERE user_id = $1",
+        "UPDATE vault_clock SET live_records = 0, deleted_records = 0, edit_decisions = 0
+          WHERE user_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    announce_library_change(
+        &state,
+        user_id,
+        None,
+        LibrarySyncKind::Vault,
+        None,
+        Some((vault_sync, revision)),
+    );
+    state
+        .store
+        .audit(
+            Some(user_id),
+            Some(authed.device.id),
+            "account.vault_reset",
+            None,
+            None,
+            serde_json::json!({}),
+        )
+        .await
+        .ok();
+    Ok(Json(VaultSwitchResponse {
+        vault_sync,
+        revision,
+    }))
 }
 
 /// `PUT /v1/vault/wraps`: stores each wrap whose epoch exists, whose
@@ -747,13 +849,14 @@ pub async fn push_as(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    let (mut last_seq, mut live, mut deleted) = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT last_seq, live_records, deleted_records FROM vault_clock
-          WHERE user_id = $1 FOR UPDATE",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (mut last_seq, mut live, mut deleted, mut edits) =
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT last_seq, live_records, deleted_records, edit_decisions FROM vault_clock
+              WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let start_seq = last_seq;
     let mut acks = Vec::with_capacity(request.records.len());
     for (record, decoded) in request.records.iter().zip(&decoded) {
@@ -768,6 +871,7 @@ pub async fn push_as(
                 seq: &mut last_seq,
                 live: &mut live,
                 deleted: &mut deleted,
+                edits: &mut edits,
             },
         )
         .await?;
@@ -781,13 +885,15 @@ pub async fn push_as(
     let changed = last_seq != start_seq;
     if changed {
         sqlx::query(
-            "UPDATE vault_clock SET last_seq = $2, live_records = $3, deleted_records = $4
+            "UPDATE vault_clock SET last_seq = $2, live_records = $3, deleted_records = $4,
+                    edit_decisions = $5
               WHERE user_id = $1",
         )
         .bind(user_id)
         .bind(last_seq)
         .bind(live)
         .bind(deleted)
+        .bind(edits)
         .execute(&mut *tx)
         .await?;
     }
@@ -813,16 +919,19 @@ struct Counters<'a> {
     seq: &'a mut i64,
     live: &'a mut i64,
     deleted: &'a mut i64,
+    edits: &'a mut i64,
 }
 
 /// Decides one record inside the push's transaction.
 ///
-/// An edit decided before gets the same answer. Otherwise the record is
-/// accepted only when it is based on the stored revision (or is new and
-/// based on 0), under the account's current epoch, and within the live and
-/// deleted limits; it becomes `base_rev + 1` at the next sequence. A stale
-/// edit is decided and recorded; a refusal (limit, old epoch) is not, so the
-/// same edit may come again once the reason is gone.
+/// An edit accepted before on the same base gets the same answer. Otherwise
+/// the record is accepted only when it is based on the stored revision (or
+/// is new and based on 0), under the account's current epoch, and within the
+/// limits; it becomes `base_rev + 1` at the next sequence. Nothing else is
+/// recorded (review round 1): a stale edit stays stale because revisions only
+/// grow, and its merged record may reuse the edit id on the new base; a
+/// refusal (limit, old epoch) may come again once its reason is gone. So
+/// only accepted edits, which the edit limit bounds, take a row.
 async fn push_record(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -833,29 +942,22 @@ async fn push_record(
     counters: Counters<'_>,
 ) -> Result<VaultPushOutcome> {
     let kind = record.kind.as_str();
-    let decided = sqlx::query_as::<_, (bool, i64, Option<i64>)>(
-        "SELECT accepted, rev, seq FROM vault_edits
-          WHERE user_id = $1 AND kind = $2 AND rid = $3 AND edit_id = $4",
+    let decided = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT rev, seq FROM vault_edits
+          WHERE user_id = $1 AND kind = $2 AND rid = $3 AND edit_id = $4 AND base_rev = $5",
     )
     .bind(user_id)
     .bind(kind)
     .bind(&record.rid)
     .bind(decoded.edit_id)
+    .bind(record.base_rev as i64)
     .fetch_optional(&mut **tx)
     .await?;
-    match decided {
-        Some((true, rev, Some(seq))) => {
-            return Ok(VaultPushOutcome::Accepted {
-                rev: rev as u64,
-                seq: seq as u64,
-            });
-        }
-        Some((_, rev, _)) => {
-            return Ok(VaultPushOutcome::Stale {
-                stored_rev: rev as u64,
-            });
-        }
-        None => {}
+    if let Some((rev, seq)) = decided {
+        return Ok(VaultPushOutcome::Accepted {
+            rev: rev as u64,
+            seq: seq as u64,
+        });
     }
     if record.epoch > current_epoch {
         return Err(AppError::bad_request(
@@ -874,17 +976,6 @@ async fn push_record(
     .await?;
     let stored_rev = stored.map_or(0, |(rev, _)| rev as u64);
     if stored_rev != record.base_rev {
-        sqlx::query(
-            "INSERT INTO vault_edits (user_id, kind, rid, edit_id, accepted, rev)
-             VALUES ($1,$2,$3,$4,false,$5)",
-        )
-        .bind(user_id)
-        .bind(kind)
-        .bind(&record.rid)
-        .bind(decoded.edit_id)
-        .bind(stored_rev as i64)
-        .execute(&mut **tx)
-        .await?;
         return Ok(VaultPushOutcome::Stale { stored_rev });
     }
     if record.epoch < current_epoch {
@@ -914,8 +1005,15 @@ async fn push_record(
             epoch: None,
         });
     }
+    if *counters.edits as u64 >= VAULT_MAX_EDIT_DECISIONS {
+        return Ok(VaultPushOutcome::Refused {
+            reason: VaultRefusal::EditLimit,
+            epoch: None,
+        });
+    }
     let rev = record.base_rev as i64 + 1;
     *counters.seq += 1;
+    *counters.edits += 1;
     *counters.live += live_delta;
     *counters.deleted += deleted_delta;
     let seq = *counters.seq;
@@ -944,13 +1042,14 @@ async fn push_record(
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "INSERT INTO vault_edits (user_id, kind, rid, edit_id, accepted, rev, seq)
-         VALUES ($1,$2,$3,$4,true,$5,$6)",
+        "INSERT INTO vault_edits (user_id, kind, rid, edit_id, base_rev, rev, seq)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(user_id)
     .bind(kind)
     .bind(&record.rid)
     .bind(decoded.edit_id)
+    .bind(record.base_rev as i64)
     .bind(rev)
     .bind(seq)
     .execute(&mut **tx)
@@ -1089,22 +1188,30 @@ pub(crate) async fn revoke_device_wraps_in(
     Ok(())
 }
 
-/// Deletes edit decisions made before `before`, in batches.
+/// Deletes edit decisions made before `before`, in batches, and takes them
+/// off each account's count.
 pub async fn sweep_edits(store: &Store, before: DateTime<Utc>) -> Result<u64> {
     const BATCH: i64 = 5_000;
     let mut total = 0;
     loop {
-        let deleted = sqlx::query(
-            "DELETE FROM vault_edits WHERE ctid IN (
-                 SELECT ctid FROM vault_edits WHERE decided_at < $1 LIMIT $2)",
+        let deleted: i64 = sqlx::query_scalar(
+            "WITH gone AS (
+                 DELETE FROM vault_edits WHERE ctid IN (
+                     SELECT ctid FROM vault_edits WHERE decided_at < $1 LIMIT $2)
+                 RETURNING user_id),
+             counted AS (SELECT user_id, count(*) AS n FROM gone GROUP BY user_id),
+             moved AS (
+                 UPDATE vault_clock c SET edit_decisions = greatest(c.edit_decisions - counted.n, 0)
+                   FROM counted WHERE c.user_id = counted.user_id
+                 RETURNING 1)
+             SELECT coalesce(sum(n), 0)::bigint FROM counted",
         )
         .bind(before)
         .bind(BATCH)
-        .execute(&store.pool)
-        .await?
-        .rows_affected();
-        total += deleted;
-        if (deleted as i64) < BATCH {
+        .fetch_one(&store.pool)
+        .await?;
+        total += deleted.max(0) as u64;
+        if deleted < BATCH {
             return Ok(total);
         }
     }

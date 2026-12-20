@@ -50,14 +50,17 @@ CREATE INDEX IF NOT EXISTS vault_key_wraps_recipient_idx
 CREATE INDEX IF NOT EXISTS vault_key_wraps_sender_idx
     ON vault_key_wraps (sender_device_id);
 
--- The account's write order: every accepted record takes the next sequence.
--- The live and deleted counts back the per-account limits without a count
--- over `vault_records` on every push.
+-- The account's write order: every accepted record takes the next sequence,
+-- and a vault reset keeps it, so a sequence is never reused. The live and
+-- deleted counts and the remembered edits back the per-account limits
+-- without a count on every push. Only rein-connect writes these; a manual
+-- change to `vault_records` must fix the counts too.
 CREATE TABLE IF NOT EXISTS vault_clock (
     user_id         UUID PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
     last_seq        BIGINT NOT NULL DEFAULT 0,
     live_records    BIGINT NOT NULL DEFAULT 0,
-    deleted_records BIGINT NOT NULL DEFAULT 0
+    deleted_records BIGINT NOT NULL DEFAULT 0,
+    edit_decisions  BIGINT NOT NULL DEFAULT 0
 );
 
 -- The latest revision of every record. A delete is the same row (same kind
@@ -80,18 +83,20 @@ CREATE TABLE IF NOT EXISTS vault_records (
 );
 CREATE INDEX IF NOT EXISTS vault_records_seq_idx ON vault_records (user_id, seq);
 
--- What connect decided for each pushed edit: accepted as `rev` at `seq`, or
--- stale with the revision it held then (`rev`). A push sent again gets the
--- same answer. Kept 30 days (the retention sweep).
+-- Each accepted edit, by its id and the revision it was based on: a push
+-- sent again (its answer lost) gets the same answer. A stale edit is not
+-- recorded: revisions only grow, so it stays stale, and the merged record may
+-- reuse its edit id on the new base. Kept 30 days (the retention sweep), and
+-- at most `VAULT_MAX_EDIT_DECISIONS` per account (`vault_clock`).
 CREATE TABLE IF NOT EXISTS vault_edits (
     user_id    UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     kind       TEXT NOT NULL,
     rid        TEXT NOT NULL,
     edit_id    UUID NOT NULL,
-    accepted   BOOLEAN NOT NULL,
+    base_rev   BIGINT NOT NULL,
     rev        BIGINT NOT NULL,
-    seq        BIGINT,
+    seq        BIGINT NOT NULL,
     decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, kind, rid, edit_id)
+    PRIMARY KEY (user_id, kind, rid, edit_id, base_rev)
 );
 CREATE INDEX IF NOT EXISTS vault_edits_decided_idx ON vault_edits (decided_at);

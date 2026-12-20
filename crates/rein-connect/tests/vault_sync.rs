@@ -323,9 +323,9 @@ async fn genesis_and_epoch_claims_each_have_one_winner() {
     };
     let held = winner.load().unwrap();
     assert_eq!(held.keys.len(), 1);
-    assert!(held.pending.is_none());
+    assert!(held.pending.is_empty());
     let lost = loser.load().unwrap();
-    assert!(lost.keys.is_empty() && lost.pending.is_none());
+    assert!(lost.keys.is_empty() && lost.pending.is_empty());
     // A retry of the winning claim wins again; the account keeps one key.
     let key_id = held.keys[0].key_id_b64();
     let again = client_a.genesis(key_id.clone()).await.unwrap();
@@ -347,6 +347,18 @@ async fn genesis_and_epoch_claims_each_have_one_winner() {
         "{outcomes:?}"
     );
     assert!(outcomes.contains(&ClaimOutcome::Lost(2)));
+    // Review round 1 (P1-1): the genesis winner's retry still wins epoch 1
+    // after the rotation, and says which epoch is current.
+    let again = client_a.genesis(key_id.clone()).await.unwrap();
+    assert!(again.won);
+    assert_eq!((again.epoch, again.current_epoch), (1, 2));
+    assert_eq!(again.key_id, key_id);
+    let other = client_a
+        .genesis(rein_vault::VaultKey::generate(1).unwrap().key_id_b64())
+        .await
+        .unwrap();
+    assert!(!other.won);
+    assert_eq!(other.epoch, 2);
     // A late rotation from the old epoch learns the current one.
     let late = client_a
         .epoch(&VaultEpochChange {
@@ -408,23 +420,58 @@ async fn pushes_are_ordered_per_record_and_idempotent() {
         push_one(&a, revision, &edit).await,
         VaultPushOutcome::Accepted { rev: 2, seq: s } if s == seq + 1
     ));
-    // B's refused edit, sent again, is still the answer it got.
+    // B's refused edit, sent again, is still stale (at the revision now).
+    // Stale edits take no row (review round 1), so the merged record may
+    // reuse the edit id on the new base and goes in.
     assert_eq!(
         push_one(&b, revision, &late).await,
-        VaultPushOutcome::Stale { stored_rev: 1 }
+        VaultPushOutcome::Stale { stored_rev: 2 }
     );
+    let merged = ring_b
+        .seal_record(
+            &b.user(),
+            &b.id(),
+            VaultKind::Memory,
+            &late.rid,
+            2,
+            &late.edit_id,
+            false,
+            b"merged",
+        )
+        .unwrap();
+    assert!(matches!(
+        push_one(&b, revision, &merged).await,
+        VaultPushOutcome::Accepted { rev: 3, .. }
+    ));
+    // A stale push on a record that does not exist answers 0 and keeps
+    // nothing.
+    let db = pool().await;
+    let decisions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM vault_edits WHERE user_id = $1")
+            .bind(a.user_id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let before = decisions().await;
+    let nowhere = record(&ring, &a, "mem_nowhere", 5, false, "{}");
+    assert_eq!(
+        push_one(&a, revision, &nowhere).await,
+        VaultPushOutcome::Stale { stored_rev: 0 }
+    );
+    assert_eq!(decisions().await, before);
 
     // A delete on the stored revision is accepted; an edit on the old base
     // is then stale (DL-51: one slot for both).
-    let delete = record(&ring_b, &b, "mem_1", 2, true, "{\"deleted_by\":\"person\"}");
+    let delete = record(&ring_b, &b, "mem_1", 3, true, "{\"deleted_by\":\"person\"}");
     assert!(matches!(
         push_one(&b, revision, &delete).await,
-        VaultPushOutcome::Accepted { rev: 3, .. }
+        VaultPushOutcome::Accepted { rev: 4, .. }
     ));
-    let offline_edit = record(&ring, &a, "mem_1", 2, false, "edited offline");
+    let offline_edit = record(&ring, &a, "mem_1", 3, false, "edited offline");
     assert_eq!(
         push_one(&a, revision, &offline_edit).await,
-        VaultPushOutcome::Stale { stored_rev: 3 }
+        VaultPushOutcome::Stale { stored_rev: 4 }
     );
     // And the other order: an edit first, then a delete on the old base.
     let note = record(&ring, &a, "mem_2", 0, false, "note");
@@ -449,7 +496,7 @@ async fn pushes_are_ordered_per_record_and_idempotent() {
         .find(|stored| stored.rid == delete.rid)
         .unwrap();
     assert!(tombstone.deleted);
-    assert_eq!(tombstone.rev, 3);
+    assert_eq!(tombstone.rev, 4);
     assert_eq!(
         ring_b.open_record(&b.user(), tombstone).unwrap(),
         b"{\"deleted_by\":\"person\"}"
@@ -479,7 +526,7 @@ async fn pushes_are_ordered_per_record_and_idempotent() {
     store_a
         .save(&rein_vault::StoredKeys {
             keys: ring.keys().cloned().collect(),
-            pending: None,
+            pending: Vec::new(),
         })
         .unwrap();
     assert_eq!(
@@ -578,6 +625,34 @@ async fn pulls_page_through_everything_once_in_order() {
     let empty = client(&a).pull(after, None).await.unwrap();
     assert!(empty.records.is_empty() && !empty.has_more);
     assert_eq!(empty.next_seq, 302);
+
+    // The retention sweep removes decisions older than 30 days and takes
+    // them off the account's count.
+    let db = pool().await;
+    sqlx::query(
+        "UPDATE vault_edits SET decided_at = now() - interval '31 days'
+          WHERE user_id = $1 AND rev = 1",
+    )
+    .bind(a.user_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let swept = rein_connect::vault_sync::sweep_edits(
+        &state.store,
+        Utc::now() - chrono::Duration::days(30),
+    )
+    .await
+    .unwrap();
+    assert!(swept >= 300);
+    let (rows, counted): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM vault_edits WHERE user_id = $1),
+                (SELECT edit_decisions FROM vault_clock WHERE user_id = $1)",
+    )
+    .bind(a.user_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((rows, counted), (2, 2));
 }
 
 /// A ciphertext-shaped record of `padded` plaintext bytes (not sealed: the
@@ -679,7 +754,41 @@ async fn push_limits_hold() {
         }
     );
 
-    // 120 pushes per daemon per minute (this test made 8 so far).
+    // A delete holds at most 1 KiB padded (review round 1).
+    let mut big_tombstone = raw_record(&a, 3, 1024 + VAULT_PAD);
+    big_tombstone.deleted = true;
+    refused(
+        client(&a).push(revision, vec![big_tombstone]).await,
+        "vault_record_too_large",
+    );
+    let mut small_tombstone = raw_record(&a, 4, 1024);
+    small_tombstone.deleted = true;
+    small_tombstone.kind = VaultKind::Prompt;
+    sqlx::query("UPDATE vault_clock SET deleted_records = 0 WHERE user_id = $1")
+        .bind(a.user_id)
+        .execute(&pool().await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        push_one(&a, revision, &small_tombstone).await,
+        VaultPushOutcome::Accepted { .. }
+    ));
+    // At most 500,000 remembered accepted edits per account.
+    sqlx::query("UPDATE vault_clock SET edit_decisions = 500000 WHERE user_id = $1")
+        .bind(a.user_id)
+        .execute(&pool().await)
+        .await
+        .unwrap();
+    let busy = record(&ring, &a, "mem_busy", 0, true, "{}");
+    assert_eq!(
+        push_one(&a, revision, &busy).await,
+        VaultPushOutcome::Refused {
+            reason: VaultRefusal::EditLimit,
+            epoch: None
+        }
+    );
+
+    // 120 pushes per daemon per minute (this test made 11 so far).
     let mut limited = false;
     for _ in 0..120 {
         match client(&a).push(revision, Vec::new()).await {
@@ -863,4 +972,79 @@ async fn the_switch_is_off_by_default_and_off_refuses_push_and_pull() {
         Err(ClientError::Off)
     );
     assert_eq!(client(&a).pull(0, None).await, Err(ClientError::Off));
+}
+
+/// Review round 1 (P1-2): when epoch 1's only holder is gone, a person's app
+/// resets the vault; a daemon then claims a new genesis and seeds again.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_reset_forgets_the_vault_and_a_new_genesis_starts_over() {
+    let state = test_state().await;
+    let subject = format!("vault-{}", Uuid::now_v7());
+    let a = daemon(&state, &subject, "desk").await;
+    let b = daemon(&state, &subject, "laptop").await;
+    let app = device(&state, &subject, ConnectDeviceKind::Desktop, "app").await;
+    let revision = set_switch(&app, true).await;
+    let (store_a, ring) = genesis(&a).await;
+    share_keys(&client(&a), &store_a, &a.me(), &Peers::of(&[&b]))
+        .await
+        .unwrap();
+    let note = record(&ring, &a, "mem_1", 0, false, "before");
+    let VaultPushOutcome::Accepted { seq: old_seq, .. } = push_one(&a, revision, &note).await
+    else {
+        panic!("not accepted");
+    };
+
+    assert_eq!(
+        reset(&a, "RESET").await.unwrap().status,
+        403,
+        "a daemon may not"
+    );
+    assert_eq!(
+        reset(&app, "yes").await.unwrap().status,
+        400,
+        "the word is required"
+    );
+    let answer = reset(&app, "RESET").await.unwrap();
+    assert_eq!(answer.status, 200);
+    let after: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+    let new_revision = after["revision"].as_i64().unwrap();
+    assert!(new_revision > revision);
+    assert_eq!(after["vault_sync"], true);
+
+    // Keys, wraps and records are gone; a push prepared before is refused.
+    let listed = client(&b).wraps().await.unwrap();
+    assert!(listed.keys.is_empty() && listed.wraps.is_empty());
+    assert_eq!(
+        client(&a).push(revision, vec![note.clone()]).await,
+        Err(ClientError::Off)
+    );
+    assert!(client(&a).pull(0, None).await.unwrap().records.is_empty());
+
+    // B, which never held epoch 1, claims the new genesis and pushes on base 0.
+    let (_store_b, ring_b) = genesis(&b).await;
+    let again = record(&ring_b, &b, "mem_1", 0, false, "after");
+    let VaultPushOutcome::Accepted { rev: 1, seq } = push_one(&b, new_revision, &again).await
+    else {
+        panic!("not accepted after the reset");
+    };
+    assert!(seq > old_seq, "sequences are never reused");
+    // A's old keys are dropped once it sees the new epoch 1.
+    let gained = receive_keys(&client(&a), &store_a, &a.me(), &Peers::of(&[&b]))
+        .await
+        .unwrap();
+    assert!(gained.is_empty());
+    assert!(store_a.load().unwrap().keys.is_empty());
+}
+
+async fn reset(device: &Device, confirm: &str) -> Result<VaultResponse, ClientError> {
+    let body = serde_json::to_vec(&serde_json::json!({ "confirm": confirm })).unwrap();
+    device
+        .send(VaultRequest {
+            method: Method::Post,
+            path: "/v1/vault/reset",
+            body: Some(body),
+            headers: Vec::new(),
+        })
+        .await
 }

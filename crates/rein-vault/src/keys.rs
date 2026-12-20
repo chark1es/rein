@@ -285,9 +285,13 @@ fn ring_of(stored: &StoredKeys) -> VaultKeyRing {
     VaultKeyRing::new(stored.keys.iter().cloned())
 }
 
-/// Claims `candidate` with `send` after keeping it as pending, then keeps or
-/// discards it by the answer. A pending candidate left by a crash is claimed
-/// again with the same key id first (a retry of a winning claim wins).
+/// Claims `candidate` with `send` after keeping it as the pending candidate
+/// of its epoch, then keeps or discards it by the answer. A won answer alone
+/// keeps it (review round 1): the relay says `won` exactly when that epoch
+/// holds this key id, however many epochs came since. A pending candidate
+/// left by a crash is claimed again with the same key id first. Candidates
+/// of other epochs are never touched, so a rotation cannot overwrite an
+/// unresolved genesis.
 async fn claim<F, Fut>(
     store: &dyn VaultKeyStore,
     candidate: VaultKey,
@@ -298,24 +302,21 @@ where
     Fut:
         std::future::Future<Output = Result<rein_protocol::vault_sync::VaultKeyClaim, ClientError>>,
 {
-    let mut stored = store.load()?;
-    stored.pending = Some(candidate.clone());
-    store.save(&stored)?;
+    let epoch = candidate.epoch();
+    store.update(&mut |stored| stored.set_pending(candidate.clone()))?;
     let answer = send(candidate.clone()).await?;
-    let mut stored = store.load()?;
-    let pending = stored.pending.take();
-    if answer.won && answer.epoch == candidate.epoch() {
-        let key = pending.unwrap_or(candidate);
-        stored.keys.retain(|held| held.epoch() != key.epoch());
-        stored.keys.push(key);
-        stored.keys.sort_by_key(VaultKey::epoch);
-        store.save(&stored)?;
-        Ok(ClaimOutcome::Won(answer.epoch))
+    store.update(&mut |stored| {
+        let pending = stored.take_pending(epoch);
+        if answer.won {
+            stored.hold(pending.unwrap_or_else(|| candidate.clone()));
+        }
+    })?;
+    Ok(if answer.won {
+        ClaimOutcome::Won(epoch)
     } else {
         // Discarded before anything was sealed with it.
-        store.save(&stored)?;
-        Ok(ClaimOutcome::Lost(answer.epoch))
-    }
+        ClaimOutcome::Lost(answer.epoch)
+    })
 }
 
 /// Makes the account's first key, or learns another daemon made it.
@@ -324,11 +325,11 @@ pub async fn claim_genesis<T: VaultTransport>(
     store: &dyn VaultKeyStore,
 ) -> Result<ClaimOutcome, KeyError> {
     let stored = store.load()?;
-    if let Some(key) = ring_of(&stored).get(1) {
-        return Ok(ClaimOutcome::Won(key.epoch()));
+    if stored.held(1).is_some() {
+        return Ok(ClaimOutcome::Won(1));
     }
-    let candidate = match stored.pending.filter(|key| key.epoch() == 1) {
-        Some(pending) => pending,
+    let candidate = match stored.pending(1) {
+        Some(pending) => pending.clone(),
         None => VaultKey::generate(1)?,
     };
     claim(store, candidate, |key| async move {
@@ -345,8 +346,8 @@ pub async fn rotate<T: VaultTransport>(
     from: u32,
 ) -> Result<ClaimOutcome, KeyError> {
     let to = from.checked_add(1).ok_or(KeyError::Missing(from))?;
-    let candidate = match store.load()?.pending.filter(|key| key.epoch() == to) {
-        Some(pending) => pending,
+    let candidate = match store.load()?.pending(to) {
+        Some(pending) => pending.clone(),
         None => VaultKey::generate(to)?,
     };
     claim(store, candidate, |key| async move {
@@ -362,8 +363,9 @@ pub async fn rotate<T: VaultTransport>(
 }
 
 /// Wraps every held epoch a daemon lacks for each daemon the person
-/// confirmed; daemons nobody confirmed here are skipped. Returns how many
-/// wraps rein-connect stored.
+/// confirmed; daemons nobody confirmed here are skipped, and so is one whose
+/// confirmed key cannot be sealed to (it never blocks the others). Returns
+/// how many wraps rein-connect stored.
 pub async fn share_keys<T: VaultTransport>(
     client: &VaultClient<T>,
     store: &dyn VaultKeyStore,
@@ -378,8 +380,15 @@ pub async fn share_keys<T: VaultTransport>(
             continue;
         }
         for epoch in &need.epochs {
-            if let Some(key) = ring.get(*epoch) {
-                wraps.push(wrap_key(key, me, &need.device_id, peers)?);
+            let Some(key) = ring.get(*epoch) else {
+                continue;
+            };
+            match wrap_key(key, me, &need.device_id, peers) {
+                Ok(wrap) => wraps.push(wrap),
+                Err(error) => {
+                    tracing::warn!(%error, epoch, "cannot wrap the vault key for a computer");
+                    break;
+                }
             }
         }
     }
@@ -389,9 +398,10 @@ pub async fn share_keys<T: VaultTransport>(
     Ok(client.put_wraps(wraps).await?.stored)
 }
 
-/// Opens every wrap of an epoch not held yet from a confirmed sender and
-/// keeps the keys. Wraps from senders nobody confirmed here stay unopened.
-/// Returns the epochs gained.
+/// Drops held keys the relay shows were replaced ([`StoredKeys::reconcile`]:
+/// a vault reset, a lost claim), then opens every wrap of an epoch not held
+/// yet from a confirmed sender and keeps the keys. Wraps from senders nobody
+/// confirmed here stay unopened. Returns the epochs gained.
 pub async fn receive_keys<T: VaultTransport>(
     client: &VaultClient<T>,
     store: &dyn VaultKeyStore,
@@ -399,38 +409,44 @@ pub async fn receive_keys<T: VaultTransport>(
     peers: &dyn TrustedPeers,
 ) -> Result<Vec<u32>, KeyError> {
     let listed = client.wraps().await?;
-    let mut stored = store.load()?;
-    let mut ring = ring_of(&stored);
-    let mut gained = Vec::new();
-    for wrap in &listed.wraps {
-        if ring.get(wrap.epoch).is_some() {
-            continue;
+    let mut opened = Vec::new();
+    let mut failure = None;
+    let stored = store.update(&mut |stored| {
+        if stored.reconcile(&listed.keys) {
+            tracing::info!("dropped vault keys the account no longer uses");
         }
-        let Some(key_id) = listed
-            .keys
-            .iter()
-            .find(|key| key.epoch == wrap.epoch)
-            .and_then(|key| URL_SAFE_NO_PAD.decode(&key.key_id).ok())
-            .and_then(|bytes| <[u8; VAULT_KEY_ID_LEN]>::try_from(bytes).ok())
-        else {
-            continue;
-        };
-        match open_wrap(wrap, &key_id, me, peers) {
-            Ok(key) => {
-                gained.push(key.epoch());
-                ring.insert(key);
+        for wrap in &listed.wraps {
+            if stored.held(wrap.epoch).is_some() {
+                continue;
             }
-            Err(KeyError::NotConfirmed | KeyError::Open) => {
-                tracing::debug!(epoch = wrap.epoch, "skipping a vault key wrap");
+            let Some(key_id) = listed
+                .keys
+                .iter()
+                .find(|key| key.epoch == wrap.epoch)
+                .and_then(|key| URL_SAFE_NO_PAD.decode(&key.key_id).ok())
+                .and_then(|bytes| <[u8; VAULT_KEY_ID_LEN]>::try_from(bytes).ok())
+            else {
+                continue;
+            };
+            match open_wrap(wrap, &key_id, me, peers) {
+                Ok(key) => {
+                    opened.push(key.epoch());
+                    stored.hold(key);
+                }
+                Err(KeyError::NotConfirmed | KeyError::Open) => {
+                    tracing::debug!(epoch = wrap.epoch, "skipping a vault key wrap");
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
-            Err(error) => return Err(error),
         }
+    })?;
+    if let Some(error) = failure {
+        return Err(error);
     }
-    if !gained.is_empty() {
-        stored.keys = ring.keys().cloned().collect();
-        store.save(&stored)?;
-    }
-    Ok(gained)
+    debug_assert!(opened.iter().all(|epoch| stored.held(*epoch).is_some()));
+    Ok(opened)
 }
 
 #[cfg(test)]
@@ -583,6 +599,142 @@ mod tests {
         );
         // Served at another revision than the one it was pushed for.
         assert!(ring.open_record("user-1", &stored(&old, 2)).is_err());
+    }
+
+    /// A relay's claim rules (`rein-connect` `answer_claim`), in memory,
+    /// that can lose the answer after deciding.
+    #[derive(Default)]
+    struct FakeRelay {
+        epochs: std::sync::Mutex<BTreeMap<u32, String>>,
+        lose_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeRelay {
+        fn answer(&self, epoch: u32, key_id: &str) -> rein_protocol::vault_sync::VaultKeyClaim {
+            let epochs = self.epochs.lock().unwrap();
+            let (current, current_id) = epochs.iter().next_back().unwrap();
+            let won = epochs.get(&epoch).is_some_and(|id| id == key_id);
+            rein_protocol::vault_sync::VaultKeyClaim {
+                won,
+                epoch: if won { epoch } else { *current },
+                key_id: if won {
+                    key_id.into()
+                } else {
+                    current_id.clone()
+                },
+                current_epoch: *current,
+                created_by: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::client::VaultTransport for FakeRelay {
+        async fn send(
+            &self,
+            request: crate::client::VaultRequest,
+        ) -> Result<crate::client::VaultResponse, ClientError> {
+            let body: serde_json::Value = serde_json::from_slice(&request.body.unwrap()).unwrap();
+            let key_id = body["key_id"].as_str().unwrap().to_string();
+            let epoch = match request.path {
+                "/v1/vault/genesis" => {
+                    self.epochs
+                        .lock()
+                        .unwrap()
+                        .entry(1)
+                        .or_insert(key_id.clone());
+                    1
+                }
+                "/v1/vault/epoch" => {
+                    let (from, to) = (
+                        body["from"].as_u64().unwrap() as u32,
+                        body["to"].as_u64().unwrap() as u32,
+                    );
+                    let mut epochs = self.epochs.lock().unwrap();
+                    if epochs.keys().next_back() == Some(&from) {
+                        epochs.insert(to, key_id.clone());
+                    }
+                    to
+                }
+                other => panic!("{other}"),
+            };
+            if self
+                .lose_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ClientError::Unreachable("answer lost".into()));
+            }
+            Ok(crate::client::VaultResponse {
+                status: 200,
+                body: serde_json::to_vec(&self.answer(epoch, &key_id)).unwrap(),
+            })
+        }
+    }
+
+    /// Review round 1 (P1-1): a genesis whose answer was lost, retried after
+    /// another daemon rotated to epoch 2, still wins and keeps epoch 1.
+    #[tokio::test]
+    async fn a_genesis_retry_after_a_rotation_keeps_the_epoch_one_key() {
+        use crate::keystore::MemoryVaultKeyStore;
+        let client = VaultClient::new(FakeRelay::default());
+        let store = MemoryVaultKeyStore::default();
+        client
+            .transport()
+            .lose_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(claim_genesis(&client, &store).await.is_err());
+        let pending = store.load().unwrap().pending(1).cloned().unwrap();
+        // Another daemon rotates to epoch 2 meanwhile.
+        let other = VaultKey::generate(2).unwrap();
+        client
+            .transport()
+            .epochs
+            .lock()
+            .unwrap()
+            .insert(2, other.key_id_b64());
+        assert_eq!(
+            claim_genesis(&client, &store).await.unwrap(),
+            ClaimOutcome::Won(1)
+        );
+        let held = store.load().unwrap();
+        assert_eq!(held.held(1), Some(&pending));
+        assert!(held.pending.is_empty());
+    }
+
+    /// Review round 1 (P1-1): a rotation never overwrites an unresolved
+    /// genesis candidate.
+    #[tokio::test]
+    async fn a_rotation_keeps_an_unresolved_genesis_candidate() {
+        use crate::keystore::MemoryVaultKeyStore;
+        let client = VaultClient::new(FakeRelay::default());
+        let store = MemoryVaultKeyStore::default();
+        client
+            .transport()
+            .lose_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(claim_genesis(&client, &store).await.is_err());
+        let genesis = store.load().unwrap().pending(1).cloned().unwrap();
+        assert_eq!(
+            rotate(&client, &store, 1).await.unwrap(),
+            ClaimOutcome::Won(2)
+        );
+        let held = store.load().unwrap();
+        assert_eq!(held.pending(1), Some(&genesis));
+        assert!(held.held(2).is_some());
+        // The retry then resolves it as the winner.
+        assert_eq!(
+            claim_genesis(&client, &store).await.unwrap(),
+            ClaimOutcome::Won(1)
+        );
+        assert_eq!(store.load().unwrap().held(1), Some(&genesis));
+        // A rotation from a stale epoch loses and keeps nothing.
+        assert_eq!(
+            rotate(&client, &store, 1).await.unwrap(),
+            ClaimOutcome::Lost(2)
+        );
+        let held = store.load().unwrap();
+        assert_eq!(held.keys.len(), 2);
+        assert!(held.pending.is_empty());
     }
 
     fn chrono_now() -> chrono::DateTime<chrono::Utc> {

@@ -208,6 +208,7 @@ pub fn router(state: AppState) -> Router {
                 )
                 .route("/v1/vault/push", post(crate::vault_sync::push))
                 .route("/v1/vault/pull", post(crate::vault_sync::pull))
+                .route("/v1/vault/reset", post(crate::vault_sync::reset))
                 .route(
                     "/v1/vault/switch",
                     get(crate::vault_sync::get_switch).put(crate::vault_sync::put_switch),
