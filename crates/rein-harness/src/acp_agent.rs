@@ -257,7 +257,10 @@ fn command_fingerprint(agent: &AcpAgentSpec, workspace: &Path) -> String {
 /// searched on `PATH` (with `.exe` on Windows). Relative `PATH` entries are
 /// ignored: the child's working directory is the thread workspace, so a
 /// relative entry would resolve against the wrong directory. No shell is
-/// involved and no glob or variable is expanded.
+/// involved and no glob or variable is expanded; only a leading `~/` (or
+/// `~\` on Windows) is read as the home folder, as people type it, since
+/// without a shell it would otherwise name a folder called `~` under the
+/// daemon's working directory.
 ///
 /// On Windows `.bat` and `.cmd` are refused for a command someone typed in:
 /// a script runs through `cmd.exe`, which reads its arguments again by its
@@ -266,16 +269,24 @@ fn command_fingerprint(agent: &AcpAgentSpec, workspace: &Path) -> String {
 /// arrive as written. Built-in harnesses found as `.cmd` shims are different:
 /// their arguments are rein's own and fit those rules.
 pub fn resolve_acp_command(command: &str) -> Option<PathBuf> {
-    resolve_acp_command_in(command, std::env::var_os("PATH").as_deref())
+    resolve_acp_command_in(
+        command,
+        std::env::var_os("PATH").as_deref(),
+        crate::account_limits::process_home().as_deref(),
+    )
 }
 
 pub(crate) fn resolve_acp_command_in(
     command: &str,
     path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
 ) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() || is_windows_script(command) {
         return None;
+    }
+    if let Some(rest) = home_relative(command) {
+        return executable_path(&home?.join(rest));
     }
     let candidate = Path::new(command);
     if candidate.is_absolute() || command.contains('/') || command.contains('\\') {
@@ -298,6 +309,17 @@ pub(crate) fn resolve_acp_command_in(
         }
     }
     None
+}
+
+/// The rest of a command written from the home folder (`~/bin/agent`, and
+/// `~\bin\agent` on Windows), or `None` for any other command. `~user/` is
+/// not expanded.
+fn home_relative(command: &str) -> Option<&str> {
+    let rest = command.strip_prefix('~')?;
+    let rest = rest
+        .strip_prefix('/')
+        .or_else(|| cfg!(windows).then(|| rest.strip_prefix('\\')).flatten())?;
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// Whether this is a Windows command script rather than an executable.
@@ -603,6 +625,31 @@ mod tests {
         assert_eq!(resolve_acp_command(&path.display().to_string()), Some(path));
     }
 
+    /// A command typed from the home folder (`~/bin/agent`) is found there,
+    /// not in a folder named `~` under the daemon's working directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_from_the_home_folder_resolves() {
+        let home = tempfile::tempdir().expect("home");
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        executable_file(&bin.join("agent"));
+        let resolved =
+            resolve_acp_command_in("~/bin/agent", None, Some(home.path())).expect("resolved");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(bin.join("agent")).expect("canonical")
+        );
+        // With no home folder known, or for a missing file, nothing resolves.
+        assert!(resolve_acp_command_in("~/bin/agent", None, None).is_none());
+        assert!(resolve_acp_command_in("~/bin/missing", None, Some(home.path())).is_none());
+        // Only a leading `~/` means home.
+        assert_eq!(home_relative("~/bin/agent"), Some("bin/agent"));
+        assert_eq!(home_relative("~"), None);
+        assert_eq!(home_relative("~other/agent"), None);
+        assert_eq!(home_relative("bin/~/agent"), None);
+    }
+
     #[test]
     fn a_missing_command_does_not_resolve() {
         assert!(resolve_acp_command("rein-no-such-agent-command").is_none());
@@ -632,12 +679,12 @@ mod tests {
         let relative_var = std::ffi::OsString::from(relative);
 
         assert!(
-            resolve_acp_command_in("demo-agent", Some(relative_var.as_os_str())).is_none(),
+            resolve_acp_command_in("demo-agent", Some(relative_var.as_os_str()), None).is_none(),
             "a relative PATH entry must not resolve against the child's working directory"
         );
         let absolute_var = temp.path().display().to_string();
         let resolved =
-            resolve_acp_command_in("demo-agent", Some(std::ffi::OsStr::new(&absolute_var)))
+            resolve_acp_command_in("demo-agent", Some(std::ffi::OsStr::new(&absolute_var)), None)
                 .expect("absolute PATH entry resolves");
         assert!(resolved.is_absolute());
         assert_eq!(
