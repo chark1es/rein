@@ -234,6 +234,11 @@ const TABLES: [&str; 11] = [
     "mcp_sync_heard",
 ];
 const CURSOR: &str = "cursor";
+/// The columns a sync row is read from. Reads name them rather than `*`, so
+/// a column added on another connection cannot make SQLite re-prepare a read
+/// wider than sqlx counted (WP66; see the registry's `SERVER_COLUMNS`).
+const META_COLUMNS: &str = "server_id, revision, version, edit_id, deleted, changed, \
+    local_edit, held, from_device, downloaded, yield_to, pushed_edit";
 
 impl SyncStore {
     /// Opens the tables in the registry's database.
@@ -697,7 +702,7 @@ impl SyncStore {
 
     /// Every server's sync row, by id.
     pub async fn metas(&self) -> Result<BTreeMap<String, Meta>, RegistryError> {
-        let rows = sqlx::query("SELECT * FROM mcp_sync_meta")
+        let rows = sqlx::query(&format!("SELECT {META_COLUMNS} FROM mcp_sync_meta"))
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
@@ -707,10 +712,12 @@ impl SyncStore {
 
     /// One server's sync row.
     pub async fn meta(&self, server_id: &str) -> Result<Option<Meta>, RegistryError> {
-        let row = sqlx::query("SELECT * FROM mcp_sync_meta WHERE server_id = ?")
-            .bind(server_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {META_COLUMNS} FROM mcp_sync_meta WHERE server_id = ?"
+        ))
+        .bind(server_id)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(Self::meta_of).transpose()
     }
 
@@ -884,7 +891,8 @@ impl SyncStore {
         // Only the signed-in account's: another account's kept edit stays
         // here, inert, until that account is signed in again.
         let rows = sqlx::query(
-            "SELECT * FROM mcp_sync_conflicts \
+            "SELECT id, server_id, kind, record, other_server_id, created_at, downloaded \
+               FROM mcp_sync_conflicts \
               WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account') \
               ORDER BY created_at DESC, id",
         )
@@ -1012,6 +1020,72 @@ mod tests {
             .await
             .unwrap();
         (registry, store)
+    }
+
+    /// WP66: a column added to sync's tables on another connection (another
+    /// build on the same file) leaves every read working; `SELECT *` made
+    /// the sqlx worker thread panic once SQLite re-prepared it wider.
+    #[tokio::test]
+    async fn a_column_added_on_another_connection_leaves_sync_reads_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.db");
+        let registry = SqliteRegistry::open(&path).await.unwrap();
+        let store = SyncStore::open(registry.pool()).await.unwrap();
+        let plan = store
+            .follow_plan(Some("session"), Some("user"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .follow(Some("session"), Some("user"), &plan)
+            .await
+            .unwrap();
+        let record = ServerRecord::new(
+            "github",
+            crate::registry::StoredTransport::Stdio {
+                command: "npx".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
+            },
+            Vec::new(),
+            rein_protocol::McpEnabledMatrix::default(),
+            None,
+        );
+        let meta = Meta {
+            server_id: record.id.clone(),
+            revision: 1,
+            ..Meta::default()
+        };
+        store
+            .put_meta_with_conflict(
+                &meta,
+                &ConflictRow {
+                    id: "conflict".into(),
+                    server_id: record.id.clone(),
+                    kind: McpSyncConflictKind::SameName,
+                    record: record.clone(),
+                    other_server_id: None,
+                    created_at: Utc::now(),
+                    downloaded: false,
+                },
+            )
+            .await
+            .unwrap();
+        crate::registry::tests::stale_schema_on_every_connection(
+            &registry.pool(),
+            &path,
+            "SELECT 1 FROM mcp_sync_meta, mcp_sync_conflicts LIMIT 1",
+            &[
+                "ALTER TABLE mcp_sync_meta ADD COLUMN later TEXT",
+                "ALTER TABLE mcp_sync_conflicts ADD COLUMN later TEXT",
+            ],
+        )
+        .await;
+
+        assert_eq!(store.metas().await.unwrap().len(), 1);
+        assert_eq!(store.meta(&record.id).await.unwrap(), Some(meta));
+        assert_eq!(store.conflicts().await.unwrap().len(), 1);
     }
 
     /// Review round 7: a statement grants nothing and has no first-comer
