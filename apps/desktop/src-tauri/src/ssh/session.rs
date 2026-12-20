@@ -5,6 +5,13 @@
 //! the dev mock stop every one (`ssh_forwards_stop`), so no `ssh` reaches the
 //! person's hosts behind a demo. Asking again is harmless: a forward already
 //! running is kept, and only the missing ones start.
+//!
+//! Quitting and an update install [`Forwards::close`] the registry: from then
+//! on nothing starts a forward, so a start that was waiting for the lock, a
+//! queued restore or an add finishing meanwhile can't leave an `ssh` running
+//! behind an app that exits without another drain (the Windows installer).
+//! An install that did not start [`Forwards::reopen`]s it, and only the
+//! restore queued by that reopen may run.
 
 use std::collections::HashMap;
 
@@ -15,6 +22,21 @@ use super::store::SshComputer;
 #[derive(Default)]
 pub struct Forwards {
     running: HashMap<String, Forward>,
+    /// No forward starts while closed.
+    closed: bool,
+    /// Goes up on every close and reopen, so a restore queued before either
+    /// starts nothing.
+    generation: u64,
+}
+
+/// What [`Forwards::start_one`] did.
+pub enum StartOne {
+    /// The registry is closed: nothing was started.
+    Closed,
+    /// The forward could not be started.
+    Failed,
+    /// Started and kept, with the forward it replaced.
+    Started(Option<Forward>),
 }
 
 impl Forwards {
@@ -26,6 +48,9 @@ impl Forwards {
         computers: impl IntoIterator<Item = &'a SshComputer>,
         mut start: impl FnMut(&SshComputer) -> Option<Forward>,
     ) -> usize {
+        if self.closed {
+            return 0;
+        }
         let mut started = 0;
         for computer in computers {
             if self.running.contains_key(&computer.id) {
@@ -39,16 +64,56 @@ impl Forwards {
         started
     }
 
+    /// [`Forwards::run`] for a restore queued when the registry reopened in
+    /// `generation`: nothing starts once it closed or reopened since.
+    pub fn run_in<'a>(
+        &mut self,
+        generation: u64,
+        computers: impl IntoIterator<Item = &'a SshComputer>,
+        start: impl FnMut(&SshComputer) -> Option<Forward>,
+    ) -> usize {
+        if generation != self.generation {
+            return 0;
+        }
+        self.run(computers, start)
+    }
+
     /// Takes every forward out, for the caller to stop outside its lock: the
-    /// app entered demo mode, or is quitting.
+    /// app entered demo mode.
     pub fn take_all(&mut self) -> Vec<Forward> {
         self.running.drain().map(|(_, forward)| forward).collect()
     }
 
-    /// Keeps `forward` for `id` (a computer just added, or its daemon moved),
-    /// handing back the one it replaces.
-    pub fn insert(&mut self, id: String, forward: Forward) -> Option<Forward> {
-        self.running.insert(id, forward)
+    /// Closes the registry to new forwards and takes every forward out, for
+    /// the caller to stop outside its lock: the app is quitting or installing
+    /// an update.
+    pub fn close(&mut self) -> Vec<Forward> {
+        self.closed = true;
+        self.generation = self.generation.wrapping_add(1);
+        self.take_all()
+    }
+
+    /// Opens the registry again after [`Forwards::close`] (an update install
+    /// that did not start). Returns the generation a queued restore passes to
+    /// [`Forwards::run_in`].
+    pub fn reopen(&mut self) -> u64 {
+        self.closed = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Starts `id`'s forward with `start` (a computer just added, or its
+    /// daemon moved) and keeps it, unless the registry is closed. The caller
+    /// holds the registry's lock, so a close either takes this forward or
+    /// comes first and `start` never runs.
+    pub fn start_one(&mut self, id: &str, start: impl FnOnce() -> Option<Forward>) -> StartOne {
+        if self.closed {
+            return StartOne::Closed;
+        }
+        match start() {
+            Some(forward) => StartOne::Started(self.running.insert(id.to_owned(), forward)),
+            None => StartOne::Failed,
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&Forward> {
@@ -184,6 +249,106 @@ mod tests {
         assert!(forwards.get("c1").is_none() && forwards.get("c2").is_none());
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(pids(&log), spawned, "and none dialed again");
+    }
+
+    #[test]
+    fn a_closed_registry_starts_nothing_until_it_reopens() {
+        let _ports = crate::ssh::forward::hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = fake_ssh(dir.path());
+        let computers = [saved("c1")];
+        let mut forwards = Forwards::default();
+        // An update install closed it: the view asking, an add finishing or
+        // a moved daemon all start nothing.
+        assert!(forwards.close().is_empty());
+        assert_eq!(forwards.run(&computers, starter(&ssh)), 0);
+        let mut called = false;
+        assert!(matches!(
+            forwards.start_one("c1", || {
+                called = true;
+                None
+            }),
+            StartOne::Closed
+        ));
+        assert!(!called, "a closed registry never calls start");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(pids(&log).is_empty(), "no ssh ran: {:?}", pids(&log));
+
+        // The install did not start: the restore it queued runs.
+        let generation = forwards.reopen();
+        assert_eq!(
+            forwards.run_in(generation, &computers, starter(&ssh)),
+            1
+        );
+        assert_eq!(wait_for_spawns(&log, 1).len(), 1);
+        stop(&mut forwards);
+    }
+
+    #[test]
+    fn a_restore_queued_before_a_quit_starts_nothing() {
+        let _ports = crate::ssh::forward::hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = fake_ssh(dir.path());
+        let computers = [saved("c1")];
+        let mut forwards = Forwards::default();
+        let _ = forwards.close();
+        let queued = forwards.reopen();
+        // The person quits before the queued restore runs.
+        let _ = forwards.close();
+        assert_eq!(forwards.run_in(queued, &computers, starter(&ssh)), 0);
+        // Or a second install stopped and restored them meanwhile: the first
+        // restore is stale and leaves that one's work alone.
+        let current = forwards.reopen();
+        assert_eq!(forwards.run_in(queued, &computers, starter(&ssh)), 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(pids(&log).is_empty(), "no ssh ran: {:?}", pids(&log));
+        assert_eq!(forwards.run_in(current, &computers, starter(&ssh)), 1);
+        assert_eq!(wait_for_spawns(&log, 1).len(), 1);
+        stop(&mut forwards);
+    }
+
+    #[test]
+    fn a_start_paused_across_a_stop_is_stopped_with_the_rest() {
+        use std::sync::{Barrier, Mutex};
+        let _ports = crate::ssh::forward::hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = fake_ssh(dir.path());
+        let forwards = Arc::new(Mutex::new(Forwards::default()));
+        let paused = Arc::new(Barrier::new(2));
+        // An add is starting its forward when the update install stops the
+        // children: the stop waits for it and then stops it too.
+        let adding = {
+            let forwards = forwards.clone();
+            let paused = paused.clone();
+            let ssh = ssh.clone();
+            std::thread::spawn(move || {
+                let mut registry = forwards.lock().unwrap();
+                let started = registry.start_one("c1", || {
+                    paused.wait();
+                    std::thread::sleep(Duration::from_millis(200));
+                    starter(&ssh)(&saved("c1"))
+                });
+                assert!(matches!(started, StartOne::Started(None)));
+            })
+        };
+        paused.wait();
+        let stopped = forwards.lock().unwrap().close();
+        adding.join().unwrap();
+        assert_eq!(stopped.len(), 1, "the stop took the paused start's forward");
+        let spawned = wait_for_spawns(&log, 1);
+        for forward in stopped {
+            forward.stop();
+        }
+        assert!(
+            spawned.iter().all(|pid| !alive(pid)),
+            "its ssh ended: {spawned:?}"
+        );
+        // And nothing starts after the stop.
+        let mut registry = forwards.lock().unwrap();
+        assert!(matches!(
+            registry.start_one("c2", || starter(&ssh)(&saved("c2"))),
+            StartOne::Closed
+        ));
     }
 
     #[test]
