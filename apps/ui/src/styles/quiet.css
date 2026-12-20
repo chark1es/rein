@@ -1637,6 +1637,31 @@ body {
   padding-top: 0;
   padding-bottom: 12px;
 }
+/* "Jump to latest": a zero-height strip stuck to the scroller's bottom edge,
+   so it takes no room in the thread and floats just above the composer. */
+.q-stream-jump {
+  position: sticky;
+  bottom: 0;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.q-stream-jump-btn {
+  position: absolute;
+  bottom: 12px;
+  pointer-events: auto;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--fg-2);
+  box-shadow: var(--shadow-popup);
+}
+@media (hover: hover) {
+  .q-stream-jump-btn:hover {
+    color: var(--fg);
+  }
+}
 .q-vrow {
   position: absolute;
   top: 0;

@@ -1,23 +1,29 @@
 import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
+import { ATTACHMENT_KEY_PREFIX, boundSpareBytes, freeSpareBytes } from "@/lib/spareBytes";
 
 /**
  * Composer attachments kept on this device, beside the draft text, so a tray
  * survives a reload or restart (ADR-075).
  *
- * A file the daemon has committed is stored as its blob reference only: after
- * a reload it is sent by id, never uploaded again. A file still uploading (or
+ * A file the daemon has committed is stored as its blob reference: after a
+ * reload it is sent by id, never uploaded again. A small one keeps its bytes
+ * beside the reference while they fit: the daemon sweeps unsent uploads after
+ * a day, while a draft lives 30 days, so a draft reopened later uploads those
+ * bytes again instead of asking for the file. A file still uploading (or
  * whose upload failed) is stored with its bytes while they are small, so the
  * reload can finish the upload; a larger one in flight at reload is lost,
  * and its blob reference is stored the moment it commits.
  *
- * Every tray has its own localStorage key. Storage is bounded three ways: a
- * byte cap per file and per tray, a cap on stored trays (oldest dropped), and
- * the text drafts' age limit. A write the quota refuses gives up stored bytes
- * from the last file back until it fits; when nothing fits, the stored record
- * keeps only the items still in the tray.
+ * Every tray has its own localStorage key. Storage is bounded four ways: a
+ * byte cap per file and per tray, a cap on the spare copies across all trays
+ * (newest trays keep theirs, `lib/spareBytes.ts`), a cap on stored trays
+ * (oldest dropped), and the text drafts' age limit. A write the quota refuses
+ * first gives up other trays' spare copies, then stored bytes from the last
+ * file back until it fits; when nothing fits, the stored record keeps only
+ * the items still in the tray.
  */
 
-export const ATTACHMENT_KEY_PREFIX = "rein.attachments.v1.";
+export { ATTACHMENT_KEY_PREFIX };
 /** Bytes are kept only for files this size or smaller (before base64). */
 export const MAX_STORED_FILE_BYTES = 768 * 1024;
 /** Bytes stored across one tray, so a few pastes cannot fill the quota. */
@@ -47,7 +53,10 @@ export type StoredAttachment = {
   size: number;
   /** Committed on the daemon: restored and sent by id. */
   blob?: StoredBlobRef;
-  /** Base64 bytes of a file not committed yet, so a reload can upload it. */
+  /**
+   * Base64 bytes: of a file not committed yet, so a reload can upload it, or
+   * beside `blob`, so a file the daemon swept can be uploaded again.
+   */
   data?: string;
 };
 
@@ -132,7 +141,7 @@ function parseItem(value: unknown): StoredAttachment | null {
     mime,
     size,
     ...(ref ? { blob: ref } : {}),
-    ...(!ref && typeof data === "string" ? { data } : {}),
+    ...(typeof data === "string" && data.length > 0 ? { data } : {}),
   };
 }
 
@@ -157,29 +166,45 @@ export function parseStoredTray(raw: string | null): StoredTray | null {
 }
 
 /**
- * Applies the byte budget: a committed file keeps only its reference, and
- * bytes stay only while they fit under the per-file and per-tray caps. An
- * uncommitted file over the budget is left out; it cannot survive a reload.
+ * Applies the byte budget: bytes stay only while they fit under the per-file
+ * and per-tray caps, files not committed yet first (they need them to survive
+ * a reload at all), then committed ones (kept to upload again after a sweep).
+ * A committed file over the budget keeps its reference; an uncommitted one
+ * over it is left out, since it cannot survive a reload.
  */
 export function boundTrayItems(items: StoredAttachment[]): StoredAttachment[] {
-  const bounded: StoredAttachment[] = [];
+  const listed = items.slice(0, MAX_STORED_ITEMS);
   let budget = MAX_STORED_TRAY_BYTES;
-  for (const item of items.slice(0, MAX_STORED_ITEMS)) {
+  const keepsBytes = new Set<StoredAttachment>();
+  for (const committed of [false, true]) {
+    for (const item of listed) {
+      if (Boolean(item.blob) !== committed || !item.data) continue;
+      if (item.size > MAX_STORED_FILE_BYTES || item.size > budget) continue;
+      budget -= item.size;
+      keepsBytes.add(item);
+    }
+  }
+  const bounded: StoredAttachment[] = [];
+  for (const item of listed) {
     const base = {
       ...(item.key === undefined ? {} : { key: item.key }),
       name: item.name,
       mime: item.mime,
       size: item.size,
     };
-    if (item.blob) {
-      bounded.push({ ...base, blob: item.blob });
-      continue;
-    }
-    if (!item.data || item.size > MAX_STORED_FILE_BYTES || item.size > budget) continue;
-    budget -= item.size;
-    bounded.push({ ...base, data: item.data });
+    const data = keepsBytes.has(item) && item.data ? { data: item.data } : {};
+    if (item.blob) bounded.push({ ...base, blob: item.blob, ...data });
+    else if (keepsBytes.has(item)) bounded.push({ ...base, ...data });
   }
   return bounded;
+}
+
+/** The item a full quota gives up bytes from next, or -1: a committed file's first. */
+function nextBytesToDrop(items: StoredAttachment[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index]?.blob && items[index]?.data) return index;
+  }
+  return items.map((item) => Boolean(item.data)).lastIndexOf(true);
 }
 
 /** Base64 of a byte array, in slices so a large file does not overflow the stack. */
@@ -296,9 +321,12 @@ export function createAttachmentStore(
     }
     const updatedAt = now();
     // A full quota: give up bytes from the end, one file at a time, until the
-    // tray fits. References (a few bytes each) are never given up.
+    // tray fits: a committed file's spare copy first, then files that would
+    // need them to upload. References (a few bytes each) are never given up.
     let fitting = bounded;
     let written = false;
+    // Other trays' spare copies go first: this tray is the one in use.
+    let othersFreed = false;
     for (;;) {
       try {
         const tray: StoredTray = { updatedAt, items: fitting };
@@ -306,13 +334,26 @@ export function createAttachmentStore(
         written = true;
         break;
       } catch {
-        const last = fitting.map((item) => Boolean(item.data)).lastIndexOf(true);
+        if (!othersFreed) {
+          othersFreed = true;
+          if (freeSpareBytes(storage, key)) continue;
+        }
+        const last = nextBytesToDrop(fitting);
         if (last < 0) break;
-        fitting = fitting.filter((_, index) => index !== last);
+        const dropped = fitting[last];
+        if (dropped?.blob) {
+          const { data: _bytes, ...reference } = dropped;
+          fitting = fitting.map((item, index) => (index === last ? reference : item));
+        } else {
+          fitting = fitting.filter((_, index) => index !== last);
+        }
         if (fitting.length === 0) break;
       }
     }
     if (!written) keepLiveSubset(key, bounded);
+    // Spare copies across all trays stay within their budget, this one's first.
+    else if (fitting.some((item) => item.blob && item.data))
+      boundSpareBytes(storage, { keep: key });
     // A new key may push the store past its cap.
     const keys = storedKeys();
     if (keys.length > maxTrays) {

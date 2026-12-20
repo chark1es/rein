@@ -1,5 +1,6 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { isRuntimeMode } from "./runtimeMode";
+import { freeSpareBytes } from "./spareBytes";
 
 /**
  * Unsent composer text, kept on this device across reloads and restarts.
@@ -208,6 +209,20 @@ function readStored(storage: DraftStorage, key: string): StoredRead {
   if (raw === null) return { state: "missing" };
   const value = parseDraftValue(raw);
   return value ? { state: "ok", value } : { state: "corrupt" };
+}
+
+/**
+ * Writes a value; when the quota refuses it, the spare file copies kept with
+ * attachment trays are given up and the write tried once more. Draft text is
+ * what a person typed: it outranks a copy of a file the daemon already has.
+ */
+function setFreeingSpares(storage: DraftStorage, key: string, value: string): void {
+  try {
+    storage.setItem(key, value);
+  } catch (error) {
+    if (!freeSpareBytes(storage)) throw error;
+    storage.setItem(key, value);
+  }
 }
 
 function storageDraftKeys(storage: DraftStorage): string[] {
@@ -462,7 +477,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         }
       }
       try {
-        storage.setItem(key, JSON.stringify(value));
+        setFreeingSpares(storage, key, JSON.stringify(value));
         memory.set(key, value);
         pendingWrites.delete(key);
         failedWrites.delete(key);
@@ -756,7 +771,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     const value = normalizeWorkspace(workspace);
     try {
       if (value.length === 0) storage.removeItem(lastWorkspaceStorageKey(host));
-      else storage.setItem(lastWorkspaceStorageKey(host), value);
+      else setFreeingSpares(storage, lastWorkspaceStorageKey(host), value);
     } catch {
       // Remembering the folder is a convenience; the dialog still works.
     }

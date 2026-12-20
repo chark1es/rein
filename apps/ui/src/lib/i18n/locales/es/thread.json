@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "Contenido del hilo",
+    "jumpToLatest": "Ir a lo más reciente",
     "sending": "Enviando…",
     "sent": "Enviado",
     "waiting": "Esperando conexión",
@@ -614,6 +615,8 @@
   },
   "sideChat": {
     "pick": "Chat lateral",
+    "ready": "Chat lateral listo",
+    "open": "Abrir",
     "newQuestion": "Nueva pregunta aparte",
     "none": "Aún no hay chats laterales",
     "openAsThread": "Abrir como hilo",
@@ -718,5 +721,11 @@
     "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
     "removeFailed": "Quita el adjunto que no se pudo adjuntar.",
     "checking": "Comprobando que los adjuntos siguen en el ordenador…"
+  },
+  "attachmentsLeftOut": {
+    "title_one": "{{count, number}} archivo no se adjuntó",
+    "title_other": "{{count, number}} archivos no se adjuntaron",
+    "title_many": "{{count, number}} archivos no se adjuntaron",
+    "description": "Un mensaje puede llevar {{max}} archivos adjuntos. Quita uno para añadir más."
   }
 }

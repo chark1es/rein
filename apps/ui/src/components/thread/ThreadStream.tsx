@@ -1,5 +1,5 @@
 import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
-import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { ArrowDownIcon, CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -21,6 +21,7 @@ import {
 } from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
+import { StreamFollow } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
@@ -189,6 +190,7 @@ export function ThreadStream({
 }) {
   const { t } = useTranslation("thread");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const columnRef = useRef<HTMLDivElement | null>(null);
   // ThreadPane keys the stream by thread, so this is read once per thread
   // shown: a thread opened again lands where it was left, measured rows and
   // all, and one never visited (or left at its end) opens at its end
@@ -241,7 +243,23 @@ export function ThreadStream({
   // A switch to another computer forgets every place; this stream's place
   // belongs to the set it mounted in and is not saved into the new one.
   const [mountedIn] = useState(placesGeneration);
-  const atBottom = useRef(restoreAt === null);
+  // Whether the stream keeps its end in sight (see `streamFollow.ts`). The
+  // pin and cancel reach the virtualizer through a ref: it is made below.
+  const virtualizerRef = useRef<{ scrollToEnd: () => void; cancelScroll: () => void } | null>(null);
+  const turnCount = useRef(turns.length);
+  turnCount.current = turns.length;
+  const [jumpShown, setJumpShown] = useState(restoreAt !== null);
+  const [follow] = useState(
+    () =>
+      new StreamFollow(restoreAt === null, {
+        pin: () => {
+          virtualizerRef.current?.scrollToEnd();
+          focusTurn.current = Math.max(0, turnCount.current - 1);
+        },
+        cancel: () => virtualizerRef.current?.cancelScroll(),
+        onChange: (following) => setJumpShown(!following),
+      }),
+  );
   // The turn Previous and Next Turn step from: the newest at the end, or the
   // one the reader had reached. Set before the first paint, so a shortcut
   // pressed at once starts from where the stream rests.
@@ -278,6 +296,7 @@ export function ThreadStream({
     observeElementRect: (instance, callback) =>
       observeElementRect(instance, (rect) => callback(measuredOrViewport(rect, viewportHeight()))),
   });
+  virtualizerRef.current = virtualizer;
 
   const lastRow = rows[rows.length - 1];
   const lastItem =
@@ -309,7 +328,7 @@ export function ThreadStream({
         host,
         threadId,
         {
-          atBottom: atBottom.current || anchor === undefined,
+          atBottom: follow.following || anchor === undefined,
           anchorKey: anchor ? String(anchor.key) : "",
           anchorDelta: anchor ? offset - anchor.start : 0,
           focusTurn: focusTurn.current,
@@ -320,27 +339,34 @@ export function ThreadStream({
     };
   }, []);
 
-  // Follow the tail only while the reader is already at the bottom.
+  // Follow the end by size: the scroller (a growing composer or tray, the
+  // keyboard) and the rows' column (a reply revealing, an image decoding, a
+  // block highlighting after the turn ends).
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    return follow.attach(element, columnRef.current ? [columnRef.current] : []);
+  }, [follow]);
+
+  // A new row or token also pins while following, before any size settles.
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow
   useEffect(() => {
-    if (!atBottom.current || rows.length === 0) return;
-    const id = requestAnimationFrame(() => {
-      virtualizer.scrollToIndex(rows.length - 1, { align: "end" });
-      focusTurn.current = Math.max(0, turns.length - 1);
-    });
-    return () => cancelAnimationFrame(id);
-  }, [signature, rows.length, turns.length, virtualizer]);
+    if (rows.length > 0) follow.request();
+  }, [signature, rows.length, follow]);
 
   useEffect(() => {
     const handler = (event: Event) => {
       const direction = (event as CustomEvent<{ direction: number }>).detail?.direction ?? 0;
       const next = nextTurnIndex(realTurns, focusTurn.current, direction);
+      // The reader chose a turn: the next token must not pull them away. A
+      // landing at the end follows again.
+      follow.release({ cancel: false });
       focusTurn.current = next;
       virtualizer.scrollToIndex(next, { align: "start" });
     };
     window.addEventListener("rein:turn", handler);
     return () => window.removeEventListener("rein:turn", handler);
-  }, [realTurns, virtualizer]);
+  }, [realTurns, virtualizer, follow]);
 
   // Find in thread brings its current match's row on screen; the bar then
   // marks and centres the match itself (ADR-110).
@@ -348,25 +374,17 @@ export function ThreadStream({
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ threadId: string; row: number }>).detail;
       if (!detail || detail.threadId !== threadId) return;
-      atBottom.current = false;
+      follow.release({ cancel: false });
       virtualizer.scrollToIndex(detail.row, { align: "center" });
     };
     window.addEventListener("rein:find-row", handler);
     return () => window.removeEventListener("rein:find-row", handler);
-  }, [threadId, virtualizer]);
+  }, [threadId, virtualizer, follow]);
 
   return (
-    <div
-      ref={scrollRef}
-      className="q-stream"
-      onScroll={(event) => {
-        const element = event.currentTarget;
-        atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 160;
-      }}
-      aria-label={t("stream.label")}
-      role="log"
-    >
+    <div ref={scrollRef} className="q-stream" aria-label={t("stream.label")} role="log">
       <div
+        ref={columnRef}
         className="q-col q-col-v"
         style={{ height: virtualizer.getTotalSize(), position: "relative" }}
       >
@@ -411,6 +429,14 @@ export function ThreadStream({
         })}
       </div>
       <ThreadReceipt summary={summary} turns={turns} />
+      {jumpShown ? (
+        <div className="q-stream-jump">
+          <button type="button" className="q-btn q-stream-jump-btn" onClick={() => follow.follow()}>
+            <ArrowDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("stream.jumpToLatest")}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

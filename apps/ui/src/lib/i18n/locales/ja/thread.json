@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "スレッドの内容",
+    "jumpToLatest": "最新へ移動",
     "sending": "送信中…",
     "sent": "送信済み",
     "waiting": "接続を待っています",
@@ -568,6 +569,8 @@
   },
   "sideChat": {
     "pick": "サイドチャット",
+    "ready": "サイドチャットの準備ができました",
+    "open": "開く",
     "newQuestion": "新しいサイドの質問",
     "none": "サイドチャットはまだありません",
     "openAsThread": "スレッドとして開く",
@@ -666,5 +669,9 @@
     "tooMany_other": "1 件のメッセージに添付できるのは {{max}} 件までです。送信前に {{count, number}} 件削除してください。",
     "removeFailed": "添付できなかったファイルを削除してください。",
     "checking": "添付ファイルがまだコンピューター上にあるか確認しています…"
+  },
+  "attachmentsLeftOut": {
+    "title_other": "{{count, number}} 件のファイルを添付できませんでした",
+    "description": "1 つのメッセージに添付できるのは {{max}} 件までです。追加するには 1 件削除してください。"
   }
 }

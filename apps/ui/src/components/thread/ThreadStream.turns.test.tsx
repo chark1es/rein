@@ -30,6 +30,8 @@ vi.mock("@tanstack/react-virtual", () => ({
     getTotalSize: () => count * 160,
     measureElement: () => undefined,
     scrollToOffset: () => undefined,
+    scrollToEnd: () => undefined,
+    cancelScroll: () => undefined,
     scrollOffset: 0,
     getVirtualItemForOffset: () => undefined,
     takeSnapshot: () => [],

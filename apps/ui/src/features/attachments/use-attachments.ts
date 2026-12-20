@@ -8,7 +8,9 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { getClient } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 
 import type { Mark } from "./annotation";
 import { MAX_ATTACHMENTS, pastedTextName, TEXT_ATTACHMENT_THRESHOLD } from "./chunker";
@@ -81,7 +83,12 @@ export type AttachmentDrafts = {
   failed: boolean;
   blockedReason: string | null;
   inputRef: RefObject<HTMLInputElement | null>;
-  addFiles: (files: Iterable<File>) => void;
+  /** Adds files; returns how many fit. Files past the limit are named in a toast. */
+  addFiles: (files: Iterable<File>) => number;
+  /**
+   * Attaches a long paste as a text file. False when the box should take the
+   * text instead: a short paste, a full tray, or attachments off.
+   */
   addPastedText: (text: string) => boolean;
   openPicker: () => void;
   onInputChange: (files: FileList | null) => void;
@@ -172,10 +179,20 @@ function trayOf(task: DraftTask): string | null {
 /** What one task leaves in storage, or null when it cannot outlive the page. */
 function storedItem(task: DraftTask): StoredAttachment | null {
   if (task.invalid) return null;
+  // A committed file keeps its small bytes too, to upload again after the
+  // daemon's sweep (`persistence.ts`).
+  const bytes = task.data ? { data: task.data } : {};
   if (task.restored) {
     const { id, name, mime, size } = task.restored;
     const thumbnail = task.thumbnail === undefined ? {} : { thumbnail: task.thumbnail };
-    return { key: task.key, name, mime, size, blob: { id, name, mime, size, ...thumbnail } };
+    return {
+      key: task.key,
+      name,
+      mime,
+      size,
+      blob: { id, name, mime, size, ...thumbnail },
+      ...bytes,
+    };
   }
   const snapshot = task.uploader.getSnapshot();
   if (snapshot.phase === "cancelled") return null;
@@ -187,7 +204,7 @@ function storedItem(task: DraftTask): StoredAttachment | null {
   };
   if (snapshot.phase === "done" && snapshot.blob) {
     const { id, name, mime, size, has_thumbnail } = snapshot.blob;
-    return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail } };
+    return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail }, ...bytes };
   }
   return task.data ? { ...base, data: task.data } : null;
 }
@@ -241,6 +258,15 @@ function watchUpload(task: DraftTask): void {
     }
   });
 }
+
+// Signing out forgets committed files' spare copies; a later write of a tray
+// must not put them back. Bytes of a file still uploading stay: the upload
+// needs them to finish after a reload.
+onSpareBytesForgotten(() => {
+  for (const tasks of draftsByThread.values()) {
+    for (const task of tasks) if (committedId(task) !== null) task.data = null;
+  }
+});
 
 /** Reads a small file's bytes for storage; a large one is never kept. */
 function keepBytes(task: DraftTask): void {
@@ -338,19 +364,25 @@ function needsCheck(task: DraftTask, now: number): boolean {
 
 /**
  * Asks the daemon whether it still holds a committed file. A file it swept
- * turns into a "not attached" chip; a check that cannot get an answer
- * (a timeout) lets the send go ahead, since the daemon refuses a missing
- * file then with its own message.
+ * goes up again when this device still has its bytes (the file itself this
+ * session, or the small copy a reload kept); the check then waits for that
+ * upload, so a send carries it. Without the bytes the chip turns into "not
+ * attached". A check that cannot get an answer (a timeout) lets the send go
+ * ahead, since the daemon refuses a missing file then with its own message.
  */
 function check(task: DraftTask): Promise<void> {
   const id = committedId(task);
   if (id === null) return Promise.resolve();
   if (task.checking) return task.checking;
   const name = task.restored?.name ?? task.file.name;
-  task.checking = blobExists(getClient(), id)
-    .then((exists) => {
+  // One computer answers the check and takes the upload again: one brought
+  // to the front meanwhile never gets this file's bytes.
+  const client = getClient();
+  task.checking = blobExists(client, id)
+    .then(async (exists) => {
       task.checkedAt = Date.now();
       if (exists) return;
+      if (await uploadAgain(task, client)) return;
       task.invalid = {
         kind: "error",
         message: i18n.t("composer:attachments.errors.gone", { name }),
@@ -366,6 +398,39 @@ function check(task: DraftTask): Promise<void> {
       notifyTrays();
     });
   return task.checking;
+}
+
+/**
+ * Uploads a swept file again from the bytes this device has, in place: the
+ * same chip, the same item id. False when there are no bytes. Resolves once
+ * the upload settled; a failed one shows on the chip with Retry.
+ */
+async function uploadAgain(task: DraftTask, client: ReinClient): Promise<boolean> {
+  let file: File | null = null;
+  if (!task.restored && task.file.size > 0) {
+    file = task.file;
+  } else if (task.data) {
+    const bytes = base64ToBytes(task.data);
+    const expected = task.restored?.size ?? task.file.size;
+    if (bytes && bytes.byteLength === expected) {
+      const buffer = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(buffer).set(bytes);
+      file = new File([buffer], task.restored?.name ?? task.file.name, {
+        type: task.restored?.mime ?? task.file.type,
+      });
+    }
+  }
+  if (!file) return false;
+  delete task.restored;
+  task.file = file;
+  task.uploader = new AttachmentUploader(client, file);
+  watchUpload(task);
+  // A new array for the tray, so a mounted composer follows the new upload.
+  const tray = trayOf(task);
+  if (tray !== null) putTray(tray, [...(draftsByThread.get(tray) ?? [])]);
+  notifyTrays();
+  await task.uploader.start();
+  return true;
 }
 
 /** The attachment a committed task sends. */
@@ -463,7 +528,7 @@ export function replaceAttachmentFile(
  * or not, as a pick or a paste would. `client` is the computer the files are
  * for, bound when the capture started, never whichever is in front once it
  * ends. Returns the new chips' item keys; files past the tray's limit are
- * left out.
+ * left out, and a toast says how many.
  */
 export function addAttachmentFiles(
   trayKey: string,
@@ -477,6 +542,7 @@ export function addAttachmentFiles(
   const accepted = files
     .slice(0, room)
     .map((file) => uploadTask(file, undefined, undefined, client));
+  tellLeftOut(files.length - accepted.length);
   if (accepted.length === 0) return [];
   for (const task of accepted) {
     if (task.invalid) continue;
@@ -487,6 +553,21 @@ export function addAttachmentFiles(
   schedulePersist(trayKey);
   notifyTrays();
   return accepted.map((task) => task.key);
+}
+
+/**
+ * Says that `count` files were not attached because the tray was full:
+ * nothing the person picked, dropped, pasted or captured disappears unseen.
+ */
+function tellLeftOut(count: number): void {
+  if (count <= 0) return;
+  pushToast({
+    variant: "error",
+    title: i18n.t("thread:attachmentsLeftOut.title", { count }),
+    description: i18n.t("thread:attachmentsLeftOut.description", {
+      max: formatNumber(MAX_ATTACHMENTS),
+    }),
+  });
 }
 
 /** Chips asked to open the drawing editor when they next mount or render. */
@@ -543,7 +624,10 @@ function hydrate(key: string): void {
   for (const item of stored.items) {
     if (item.blob) {
       const { thumbnail, ...blob } = item.blob;
-      tasks.push(restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key));
+      const task = restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key);
+      // Kept to upload again if the daemon swept the file meanwhile.
+      if (item.data) task.data = item.data;
+      tasks.push(task);
       continue;
     }
     if (!item.data) continue;
@@ -690,14 +774,15 @@ export function useAttachmentDrafts(
   });
 
   const addFiles = useCallback(
-    (files: Iterable<File>) => {
+    (files: Iterable<File>): number => {
       if (!options.enabled) {
-        return;
+        return 0;
       }
       const additions: DraftTask[] = [];
       for (const file of files) additions.push(uploadTask(file));
-      if (additions.length === 0) return;
+      if (additions.length === 0) return 0;
 
+      let added = 0;
       setTasks((current) => {
         const room = Math.max(0, MAX_ATTACHMENTS - current.length);
         const accepted = additions.slice(0, room);
@@ -709,8 +794,11 @@ export function useAttachmentDrafts(
           void task.uploader.start();
           keepBytes(task);
         }
+        added = accepted.length;
         return [...current, ...accepted];
       });
+      tellLeftOut(additions.length - added);
+      return added;
     },
     [options.enabled, setTasks],
   );
@@ -718,11 +806,14 @@ export function useAttachmentDrafts(
   const addPastedText = useCallback(
     (text: string): boolean => {
       if (text.length <= TEXT_ATTACHMENT_THRESHOLD) return false;
+      // With no room for the file (a full tray, or attachments off), the box
+      // takes the text: a long paste is never dropped.
+      if (!options.enabled) return false;
+      if ((draftsByThread.get(threadId) ?? NO_TASKS).length >= MAX_ATTACHMENTS) return false;
       const file = new File([text], pastedTextName(), { type: "text/plain" });
-      addFiles([file]);
-      return true;
+      return addFiles([file]) > 0;
     },
-    [addFiles],
+    [addFiles, options.enabled, threadId],
   );
 
   const openPicker = useCallback(() => {

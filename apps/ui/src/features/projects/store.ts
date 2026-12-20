@@ -37,6 +37,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, scopedHostId, splitThreadId } from "@/lib/store/machines";
+import { storedSetting } from "@/lib/storedSetting";
 
 export type ProjectSort = "activity" | "added" | "name" | "manual";
 export type ThreadSort = "activity" | "name";
@@ -121,12 +122,24 @@ const NO_PROJECTS: MachineProjects = {
 };
 
 let byMachine: Record<MachineKey, MachineProjects> = {};
-let prefs: Prefs = typeof window === "undefined" ? DEFAULT_PREFS : loadPrefs();
 const listeners = new Set<() => void>();
 
 function emit(): void {
   for (const listener of listeners) listener();
 }
+
+// The sidebar's sorts and order: another tab's change is kept, and reaches
+// this one (`storedSetting`).
+const storedPrefs = storedSetting<Prefs>({
+  key: PREFS_KEY,
+  read: () => (typeof window === "undefined" ? DEFAULT_PREFS : loadPrefs()),
+  write: (value) => window.localStorage.setItem(PREFS_KEY, JSON.stringify(value)),
+  onChange: () => {
+    prefs = storedPrefs.get();
+    emit();
+  },
+});
+let prefs: Prefs = storedPrefs.get();
 
 /**
  * The computer whose list the front view shows: the one in front, or this
@@ -193,13 +206,9 @@ function changeProjects(key: MachineKey, change: (projects: Project[]) => Projec
 }
 
 function setPrefs(patch: Partial<Prefs>): void {
-  prefs = { ...prefs, ...patch };
-  try {
-    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // Non-fatal: the order still applies for this session.
-  }
-  emit();
+  // Starts from what is stored now, so another tab's order or sort stays.
+  // A refused write still applies for this session.
+  storedPrefs.update((latest) => ({ ...latest, ...patch }));
 }
 
 function subscribe(listener: () => void): () => void {

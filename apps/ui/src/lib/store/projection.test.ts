@@ -5,10 +5,13 @@ import type { ToolCall, Usage } from "@/gen";
 import {
   createThreadLog,
   foldEvent,
+  foldEvents,
   isRealTurn,
   latestRealTurn,
+  type PendingMessage,
   type StreamTurn,
   totalTokens,
+  withoutDeliveredPending,
 } from "./projection";
 
 const USAGE: Usage = {
@@ -380,6 +383,86 @@ describe("foldEvent", () => {
 
     // The second send's row goes; the first still waits for its own item.
     expect(next.pending.map((message) => message.id)).toEqual(["item_client_a"]);
+  });
+
+  it("clears a keyed row when its item arrives again after it was folded", () => {
+    const event = {
+      type: "item_completed" as const,
+      thread_id: "t1",
+      turn_id: "turn_1",
+      item: {
+        kind: "message" as const,
+        item_id: "item_client_a",
+        role: "user" as const,
+        text: "again",
+        attachments: [],
+      },
+    };
+    // A rebuild folded the page that carries the item, then put the row back.
+    const folded = foldEvent(createThreadLog(), event);
+    const withRow = {
+      ...folded,
+      pending: [
+        {
+          id: "item_client_a",
+          text: "again",
+          attachments: [],
+          at: "2026-01-01T00:00:00.000Z",
+          sending: false,
+        },
+      ],
+    };
+    // The held copy of the same event folds next.
+    const next = foldEvent(withRow, event);
+    expect(next.pending).toEqual([]);
+    expect(next.turns).toHaveLength(1);
+  });
+
+  it("drops only the in-flight rows a rebuilt log already holds", () => {
+    const user = (itemId: string, text: string, seq: number) => ({
+      seq,
+      event: {
+        type: "item_completed" as const,
+        thread_id: "t1",
+        turn_id: `turn_${seq}`,
+        item: {
+          kind: "message" as const,
+          item_id: itemId,
+          role: "user" as const,
+          text,
+          attachments: [],
+        },
+      },
+    });
+    const log = foldEvents(createThreadLog(), [
+      user("item_client_done", "first", 1),
+      user("item_daemon_named", "legacy words", 2),
+    ]);
+    const row = (id: string, text: string, extra: Partial<PendingMessage> = {}) => ({
+      id,
+      text,
+      attachments: [],
+      at: "2026-01-01T00:04:30.000Z",
+      sending: false,
+      ...extra,
+    });
+    const next = withoutDeliveredPending({
+      ...log,
+      pending: [
+        row("item_client_done", "first"),
+        row("item_client_open", "still sending", { sending: true }),
+        row("item_client_new", "not journaled yet"),
+        row("item_client_retry", "kept for Retry", { unsent: true }),
+        // Equal words cannot tell a legacy send from an earlier message.
+        row("local_1", "legacy words", { legacy: true }),
+      ],
+    });
+    expect(next.pending.map((message) => message.id)).toEqual([
+      "item_client_open",
+      "item_client_new",
+      "item_client_retry",
+      "local_1",
+    ]);
   });
 
   it("never lets a keyed item take a different reply's waiting row with the same words", () => {

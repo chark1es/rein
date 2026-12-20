@@ -106,6 +106,8 @@ vi.mock("@tanstack/react-virtual", () => ({
     getVirtualItemForOffset: () => undefined,
     takeSnapshot: () => [],
     scrollToIndex: () => undefined,
+    scrollToEnd: () => undefined,
+    cancelScroll: () => undefined,
   }),
 }));
 

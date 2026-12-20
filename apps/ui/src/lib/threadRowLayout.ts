@@ -4,6 +4,7 @@
  * what the row is for. Everything else can be turned off to keep rows calm.
  */
 import { useSyncExternalStore } from "react";
+import { storedSetting } from "@/lib/storedSetting";
 
 export const THREAD_ROW_ITEMS = ["project", "branch", "pullRequest", "provider"] as const;
 export type ThreadRowItem = (typeof THREAD_ROW_ITEMS)[number];
@@ -46,17 +47,24 @@ export function readThreadRowLayout(store: StorageLike | null = storage()): Thre
   }
 }
 
-let layout: ThreadRowLayout = readThreadRowLayout();
 const listeners = new Set<() => void>();
 
+// Another tab's change is kept, and reaches this one (`storedSetting`).
+const stored = storedSetting<ThreadRowLayout>({
+  key: THREAD_ROW_LAYOUT_KEY,
+  read: () => readThreadRowLayout(),
+  write: (value) => storage()?.setItem(THREAD_ROW_LAYOUT_KEY, JSON.stringify(value)),
+  onChange: () => {
+    layout = stored.get();
+    for (const listener of listeners) listener();
+  },
+});
+
+let layout: ThreadRowLayout = stored.get();
+
 export function setThreadRowItem(item: ThreadRowItem, shown: boolean): void {
-  layout = { ...layout, [item]: shown };
-  try {
-    storage()?.setItem(THREAD_ROW_LAYOUT_KEY, JSON.stringify(layout));
-  } catch {
-    // Non-fatal: the choice still applies for this session.
-  }
-  for (const listener of listeners) listener();
+  // A refused write still applies for this session.
+  stored.update((latest) => ({ ...latest, [item]: shown }));
 }
 
 export function resetThreadRowLayout(): void {
@@ -65,8 +73,7 @@ export function resetThreadRowLayout(): void {
 
 /** Reloads from storage (tests). */
 export function reloadThreadRowLayout(): void {
-  layout = readThreadRowLayout();
-  for (const listener of listeners) listener();
+  stored.reload();
 }
 
 export function useThreadRowLayout(): ThreadRowLayout {
