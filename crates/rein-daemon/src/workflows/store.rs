@@ -1114,35 +1114,37 @@ mod tests {
     /// `workflow_runs` from another connection, so each reader holds a stale
     /// schema when it next prepares a statement.
     async fn make_every_reader_stale(store: &Store, path: &Path, column: &str) {
-    let max = store.pool.options().get_max_connections() as usize;
-    let mut held = Vec::new();
-    for _ in 0..max {
-        let mut conn = store.pool.acquire().await.unwrap();
-        sqlx::query("SELECT 1 FROM workflow_runs LIMIT 1")
-            .fetch_all(&mut *conn)
+        let max = store.pool.options().get_max_connections() as usize;
+        let mut held = Vec::new();
+        for _ in 0..max {
+            let mut conn = store.pool.acquire().await.unwrap();
+            sqlx::query("SELECT 1 FROM workflow_runs LIMIT 1")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            held.push(conn);
+        }
+        let other = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(path))
             .await
             .unwrap();
-        held.push(conn);
-    }
-    let other = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(SqliteConnectOptions::new().filename(path))
-        .await
-        .unwrap();
-    sqlx::query(&format!("ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"))
+        sqlx::query(&format!(
+            "ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"
+        ))
         .execute(&other)
         .await
         .unwrap();
-    other.close().await;
-    drop(held);
-    // A dropped connection goes back to the pool on a task of its own.
-    for _ in 0..200 {
-        if store.pool.num_idle() == max {
-            break;
+        other.close().await;
+        drop(held);
+        // A dropped connection goes back to the pool on a task of its own.
+        for _ in 0..200 {
+            if store.pool.num_idle() == max {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(store.pool.num_idle(), max);
+        assert_eq!(store.pool.num_idle(), max);
     }
 
     /// SQLite re-prepares a statement whose table changed after its
