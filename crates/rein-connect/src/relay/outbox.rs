@@ -424,6 +424,8 @@ pub struct Outbox {
     control: mpsc::Receiver<RelayServerEvent>,
     ordered: mpsc::UnboundedReceiver<Queued>,
     budget: Arc<SendBudget>,
+    /// The socket asked for binary data frames (ADR-211).
+    binary_data: bool,
 }
 
 /// A new socket's queues: a byte budget of `bytes` and at most `events`
@@ -443,6 +445,7 @@ pub fn outbox(bytes: usize, events: usize) -> (PeerSender, Outbox) {
             control: control_rx,
             ordered: ordered_rx,
             budget,
+            binary_data: false,
         },
     )
 }
@@ -640,6 +643,18 @@ impl PeerSender {
 }
 
 impl Outbox {
+    /// Writes this socket's data frames as binary messages: its peer asked
+    /// for them with `binary=1` on its `/relay` URL (ADR-211).
+    pub fn with_binary_data(mut self, binary: bool) -> Self {
+        self.binary_data = binary;
+        self
+    }
+
+    /// Whether this socket's data frames are written as binary messages.
+    pub fn binary_data(&self) -> bool {
+        self.binary_data
+    }
+
     /// The next event to write: control first, then the ordered lane.
     ///
     /// `None` as soon as every sender is gone or the hub let the socket go
