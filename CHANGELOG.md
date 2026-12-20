@@ -109,6 +109,20 @@ All notable changes to rein are recorded here. The format follows
   after an upgrade), a read on another connection could crash SQLite's worker thread and return
   nothing, with no error, so a shared or synced MCP server looked absent. Reads now name their
   columns, and a new `mcp.db` is created in its final shape.
+- **Computers added over SSH connect over slow links and clean up after themselves.** A computer
+  about a second of round trip away now connects: SSH's own sign-in no longer counts against the
+  time reind has to answer, and each check through the tunnel gets seconds, not two, and never
+  more than its budget. Waking this computer from sleep now checks every tunnel within a few
+  seconds, even one that shows as connected: one that still answers is kept instead of replaced
+  (and dropping the app's connection), and one that doesn't is dialed again within about 40
+  seconds. Every SSH call sends keep-alives, so an install over a link that died fails in about a
+  minute rather than ten (a call through your own `ControlMaster` connection follows that
+  connection's keep-alive settings). A timed-out or failed call or a closed tunnel also ends its
+  `ProxyCommand` helper instead of leaving it running (or hanging the call); on Windows each `ssh`
+  runs in a job object that ends with it. rein no longer starts a shared SSH connection of its
+  own, so ending its calls never closes yours. Two adds of one computer at once no longer spoil
+  each other's upload; a failed upload deletes its copy, and the next add to that computer clears
+  rein's own copies left there more than a day ago, never a file of yours.
 - **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
   host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
   at another host stops with an error, and no request ever carries an account's token to a host
