@@ -955,8 +955,7 @@ impl AccountLimitsSnapshots {
                 .as_object_mut()
                 .and_then(|object| object.remove("report"))
                 .unwrap_or(serde_json::Value::Null);
-            let Ok(mut snapshot) =
-                serde_json::from_value::<AccountLimitsMachineSnapshot>(machine)
+            let Ok(mut snapshot) = serde_json::from_value::<AccountLimitsMachineSnapshot>(machine)
             else {
                 skips.machines += 1;
                 continue;
@@ -1293,7 +1292,11 @@ mod tests {
         );
 
         let (snapshots, skips) = AccountLimitsSnapshots::from_slice_lenient(&bytes).unwrap();
-        assert_eq!(snapshots.machines.len(), 2, "only the unreadable report is left out");
+        assert_eq!(
+            snapshots.machines.len(),
+            2,
+            "only the unreadable report is left out"
+        );
         assert_eq!(skips.machines, 1);
         assert_eq!(skips.machine_names, vec!["Tablet".to_string()]);
         // `grok` in harnesses, the `grok` account, the `paused` account, the

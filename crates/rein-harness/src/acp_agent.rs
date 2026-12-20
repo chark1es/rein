@@ -683,9 +683,12 @@ mod tests {
             "a relative PATH entry must not resolve against the child's working directory"
         );
         let absolute_var = temp.path().display().to_string();
-        let resolved =
-            resolve_acp_command_in("demo-agent", Some(std::ffi::OsStr::new(&absolute_var)), None)
-                .expect("absolute PATH entry resolves");
+        let resolved = resolve_acp_command_in(
+            "demo-agent",
+            Some(std::ffi::OsStr::new(&absolute_var)),
+            None,
+        )
+        .expect("absolute PATH entry resolves");
         assert!(resolved.is_absolute());
         assert_eq!(
             resolved,
