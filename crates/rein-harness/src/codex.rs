@@ -56,14 +56,16 @@ use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
 use crate::claude_code::process::{GroupSignal, signal_group};
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
-    SessionSpec, TransportCloseKind, TransportHealth, TurnReport, UserInput,
+    InstructionsVia, SessionSpec, TransportCloseKind, TransportHealth, TurnReport, UserInput,
 };
 
+mod instructions;
 mod limit;
 mod protocol;
 mod subagents;
 mod transport;
 
+use instructions::{CodexChannel, compaction_notice};
 use transport::Transport;
 
 pub(crate) use limit::parse_reset_time as parse_codex_reset;
@@ -263,6 +265,7 @@ impl Harness for CodexHarness {
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
         let shared = Arc::new(Mutex::new(SharedState::new()));
+        let delivery = events_tx.downgrade();
         let transport = Transport::default();
         let approvals = Arc::new(Mutex::new(HashMap::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -272,6 +275,16 @@ impl Harness for CodexHarness {
         let suggestions = spec.prompt_suggestions.clone().filter(|_| {
             crate::prompt_suggestions::version_supported(self.kind(), &install.version)
         });
+        // The instruction channel (ADR-244): only for a block the daemon
+        // handed over, on a Codex that has `additionalContext`.
+        let channel = CodexChannel::new(
+            spec.stable_instructions.as_ref(),
+            &install.version,
+            spec.resume_id.as_deref().is_some_and(|id| !id.is_empty()),
+        );
+        let experimental = suggestions.is_some() || channel.is_some();
+        // The first turn after a spawn carries the set.
+        lock(&shared).instructions_due = channel.is_some();
 
         let reader = spawn_stdout_reader(
             CodexParser::for_session(&spec),
@@ -299,6 +312,7 @@ impl Harness for CodexHarness {
             kind: self.kind(),
             stdin_tx: Some(stdin_tx),
             events_rx: Some(events_rx),
+            delivery: Some(delivery),
             supervisor: Some(supervisor),
             pid,
             shutting_down,
@@ -310,6 +324,7 @@ impl Harness for CodexHarness {
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
+            channel,
             settings: CodexSettings {
                 model: spec.model.clone(),
                 runtime_mode: spec.runtime_mode,
@@ -329,7 +344,7 @@ impl Harness for CodexHarness {
                     && spec.resume_id.as_deref().is_some_and(|id| !id.is_empty())),
         };
 
-        session.handshake(&spec, suggestions.is_some()).await?;
+        session.handshake(&spec, experimental).await?;
         Ok(Box::new(session))
     }
 }
@@ -339,6 +354,10 @@ pub struct CodexSession {
     kind: HarnessKind,
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
+    /// Reports what the session delivered by itself
+    /// ([`HarnessEvent::InstructionsDelivered`]); weak, so it never keeps the
+    /// stream open after the process is gone.
+    delivery: Option<mpsc::WeakSender<HarnessEvent>>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
     pid: u32,
     shutting_down: Arc<AtomicBool>,
@@ -350,6 +369,9 @@ pub struct CodexSession {
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
+    /// The instruction channel, when the daemon handed over a block and this
+    /// Codex takes `additionalContext` (ADR-244).
+    channel: Option<CodexChannel>,
     /// Settings the next `turn/start` carries.
     ///
     /// Codex applies model, approval policy, sandbox and reasoning effort per
@@ -433,6 +455,9 @@ struct SharedState {
     /// Approvals rein answered since the stdout task last looked, so a
     /// subagent that asked reads as working again.
     answered_approvals: Vec<String>,
+    /// The next turn carries the instruction set: the first after a spawn,
+    /// and the first after the conversation compacted (ADR-244).
+    instructions_due: bool,
 }
 
 impl SharedState {
@@ -449,6 +474,7 @@ impl SharedState {
             turns: Vec::new(),
             child_turns: HashMap::new(),
             answered_approvals: Vec::new(),
+            instructions_due: false,
         }
     }
 }
@@ -500,8 +526,12 @@ impl CodexSession {
         self.pid
     }
 
-    async fn handshake(&mut self, spec: &SessionSpec, sample: bool) -> Result<(), HarnessError> {
-        self.request("initialize", initialize_params(sample))
+    async fn handshake(
+        &mut self,
+        spec: &SessionSpec,
+        experimental: bool,
+    ) -> Result<(), HarnessError> {
+        self.request("initialize", initialize_params(experimental))
             .await?;
         self.write_frame(json!({ "method": "initialized" })).await?;
 
@@ -778,6 +808,49 @@ impl CodexSession {
         }
     }
 
+    /// Sends a `turn/start`. One that carries the instruction set and that
+    /// Codex refuses for it was not started: it goes again without the field
+    /// and with the block in its text, and the channel stays off (ADR-244).
+    /// Each delivery is reported to the daemon.
+    async fn start_turn(
+        &mut self,
+        mut params: Value,
+        carries_context: bool,
+    ) -> Result<Value, HarnessError> {
+        let first = self.request("turn/start", params.clone()).await;
+        let (result, via) = match first {
+            Ok(result) => (result, carries_context.then_some(InstructionsVia::Channel)),
+            Err(HarnessError::Protocol { ref message, .. })
+                if carries_context
+                    && self
+                        .channel
+                        .as_ref()
+                        .is_some_and(|channel| channel.refused_by(message)) =>
+            {
+                tracing::info!(
+                    target: "rein_harness::codex",
+                    "codex refused additionalContext; the instructions go in the message"
+                );
+                if let Some(channel) = self.channel.as_mut() {
+                    channel.refuse(&mut params);
+                }
+                let result = self.request("turn/start", params).await?;
+                (result, Some(InstructionsVia::Inband))
+            }
+            Err(error) => return Err(error),
+        };
+        if let (Some(via), Some(channel)) = (via, self.channel.as_ref()) {
+            let event = HarnessEvent::InstructionsDelivered {
+                fp: channel.fp().to_owned(),
+                via,
+            };
+            if let Some(sender) = self.delivery.as_ref().and_then(mpsc::WeakSender::upgrade) {
+                let _ = sender.send(event).await;
+            }
+        }
+        Ok(result)
+    }
+
     async fn write_frame(&mut self, frame: Value) -> Result<(), HarnessError> {
         let Some(sender) = &self.stdin_tx else {
             return Err(HarnessError::NotSent {
@@ -1018,8 +1091,20 @@ impl HarnessSession for CodexSession {
             self.configured_effort.as_deref(),
             self.catalog.as_ref(),
         );
-        let params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
+        let mut params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
         let names_effort = params.get("effort").is_some();
+        // The instruction set rides the turn that is due one; taken now, so a
+        // compaction reported while the turn runs makes the next one due.
+        let due =
+            self.channel.is_some() && std::mem::take(&mut lock(&self.shared).instructions_due);
+        let entries = self
+            .channel
+            .as_ref()
+            .filter(|_| due)
+            .and_then(CodexChannel::entries);
+        if let Some(entries) = &entries {
+            params["additionalContext"] = Value::Object(entries.clone());
+        }
         // Mark the turn open before asking: Codex can die right after it
         // acknowledges, and the exit report must then see a turn in flight.
         // `starting` lets a Stop pressed meanwhile wait for the turn id.
@@ -1030,7 +1115,7 @@ impl HarnessSession for CodexSession {
             shared.exit_limit = ExitLimit::Detect;
             std::mem::replace(&mut shared.state, AgentState::Thinking)
         };
-        let result = match self.request("turn/start", params).await {
+        let result = match self.start_turn(params, entries.is_some()).await {
             Ok(result) => result,
             Err(error) => {
                 let mut shared = lock(&self.shared);
@@ -1038,6 +1123,10 @@ impl HarnessSession for CodexSession {
                 shared.exit_limit = ExitLimit::Ignore;
                 if shared.state == AgentState::Thinking {
                     shared.state = before;
+                }
+                // The set did not reach a started turn; the next one carries it.
+                if due {
+                    shared.instructions_due = true;
                 }
                 return Err(error);
             }
@@ -1064,6 +1153,15 @@ impl HarnessSession for CodexSession {
             }
         }
         Ok(())
+    }
+
+    fn instruction_channel_applied(&self) -> bool {
+        self.channel.as_ref().is_some_and(CodexChannel::applied)
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        // A changed set says it supersedes the one given before.
+        self.instruction_channel_applied()
     }
 
     fn provider_turn(&self) -> crate::ProviderTurn {
@@ -1251,17 +1349,19 @@ impl Drop for CodexSession {
 
 /// The `initialize` request's parameters.
 ///
-/// `thread/sample` is part of the app-server's experimental API, which a
-/// client has to ask for; only a session that samples suggested prompts does
-/// (ADR-143), so every other session keeps the stable surface it always had.
-fn initialize_params(sample: bool) -> Value {
+/// `thread/sample` and `turn/start.additionalContext` are part of the
+/// app-server's experimental API, which a client has to ask for; only a
+/// session that samples suggested prompts (ADR-143) or carries an instruction
+/// block (ADR-244) does, so every other session keeps the stable surface it
+/// always had.
+fn initialize_params(experimental: bool) -> Value {
     let mut params = json!({
         "clientInfo": {
             "name": "rein",
             "version": env!("CARGO_PKG_VERSION"),
         }
     });
-    if sample {
+    if experimental {
         params["capabilities"] = json!({ "experimentalApi": true });
     }
     params
@@ -1439,6 +1539,15 @@ fn spawn_stdout_reader(
             };
             stray = 0;
             last_frame = tokio::time::Instant::now();
+
+            // A compaction may have dropped the instruction set; the next
+            // turn sends it again (Codex records an identical set once).
+            if value["method"].is_string() {
+                let mut state = lock(&shared);
+                if compaction_notice(&value, state.session_id.as_deref()) {
+                    state.instructions_due = true;
+                }
+            }
 
             // A subagent rein answered for is working again.
             let answered = std::mem::take(&mut lock(&shared).answered_approvals);
@@ -2399,6 +2508,7 @@ mod tests {
             kind: HarnessKind::Codex,
             stdin_tx: None,
             events_rx: None,
+            delivery: None,
             supervisor: None,
             pid: 0,
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -2416,6 +2526,7 @@ mod tests {
             first_attachments: Vec::new(),
             first_send: false,
             closed: false,
+            channel: None,
             settings: CodexSettings {
                 model: "test".into(),
                 runtime_mode: RuntimeMode::ApprovalRequired,
@@ -3330,5 +3441,7 @@ done
     }
 }
 
+#[cfg(all(test, unix))]
+mod instructions_tests;
 #[cfg(all(test, unix))]
 mod transport_tests;

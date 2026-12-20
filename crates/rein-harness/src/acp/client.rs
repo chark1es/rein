@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 #[cfg(test)]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -938,10 +938,25 @@ impl AcpClient {
         cwd: &Path,
         mcp_servers: &[super::protocol::AcpMcpServer],
     ) -> Result<AcpSessionInfo, AcpError> {
-        let params = json!({
-            "cwd": cwd.display().to_string(),
-            "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
-        });
+        self.new_session_with(cwd, mcp_servers, &Map::new()).await
+    }
+
+    /// [`Self::new_session`] with extra parameters (an instruction block the
+    /// agent advertised a field for, ADR-244). They never replace `cwd` or
+    /// `mcpServers`.
+    pub async fn new_session_with(
+        &self,
+        cwd: &Path,
+        mcp_servers: &[super::protocol::AcpMcpServer],
+        extra: &Map<String, Value>,
+    ) -> Result<AcpSessionInfo, AcpError> {
+        let params = with_extra(
+            json!({
+                "cwd": cwd.display().to_string(),
+                "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
+            }),
+            extra,
+        );
         let (seq, result) = self
             .call_sequenced("session/new", params, Some(SESSION_TIMEOUT))
             .await?;
@@ -1063,11 +1078,27 @@ impl AcpClient {
         cwd: &Path,
         mcp_servers: &[super::protocol::AcpMcpServer],
     ) -> Result<AcpSessionInfo, AcpError> {
-        let params = json!({
-            "sessionId": session_id,
-            "cwd": cwd.display().to_string(),
-            "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
-        });
+        self.resume_session_with(session_id, cwd, mcp_servers, &Map::new())
+            .await
+    }
+
+    /// [`Self::resume_session`] with extra parameters, as
+    /// [`Self::new_session_with`].
+    pub async fn resume_session_with(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[super::protocol::AcpMcpServer],
+        extra: &Map<String, Value>,
+    ) -> Result<AcpSessionInfo, AcpError> {
+        let params = with_extra(
+            json!({
+                "sessionId": session_id,
+                "cwd": cwd.display().to_string(),
+                "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
+            }),
+            extra,
+        );
         let (seq, result) = self
             .call_sequenced("session/resume", params, Some(SESSION_TIMEOUT))
             .await?;
@@ -2196,6 +2227,16 @@ fn teardown_transport(shared: &Arc<Shared>, message: String) {
 /// Only a reply that carries a `configOptions` array (an explicit `[]`
 /// included) describes the options; one without it says nothing, so an
 /// announcement the agent sent before it must still be applied.
+/// `params` with `extra`'s fields added; a field `params` already has wins.
+fn with_extra(mut params: Value, extra: &Map<String, Value>) -> Value {
+    if let Some(fields) = params.as_object_mut() {
+        for (key, value) in extra {
+            fields.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    params
+}
+
 fn opening_config_seq(result: &Value, seq: u64) -> u64 {
     if field(result, &["configOptions", "config_options"]).is_some_and(Value::is_array) {
         seq
