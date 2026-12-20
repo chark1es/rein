@@ -127,6 +127,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Full-screen programs keep working when you open a terminal on another device or it catches
+  up.** Opening a running terminal, or a resync after falling behind, now restores the alternate
+  screen (so the shell's scrollback survives vim, htop, less or an agent CLI and returns when it
+  exits), mouse and wheel input, application arrow keys and keypad, bracketed paste, focus
+  reports, the scroll region, wrap/origin/insert modes, the cursor's shape, the title, the current
+  colours and a line waiting to wrap. Output cut off in the middle of an escape sequence or a
+  UTF-8 character continues correctly instead of printing as stray text, and a synchronized
+  update in progress is no longer missing from the screen. A taller device gets the cursor on the
+  shell's line, leaving a full-screen program restores the shell's colours, and a question the
+  program asked the terminal that the screen cut in half is answered once. Scrollback is now also
+  bounded by memory (its lines take about 16 MiB per terminal, plus room the terminal library
+  reserves as it grows), so a very wide terminal keeps fewer than 5,000 lines (ADR-197).
 - **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
   or Antigravity takes too long to report its version as a thread starts (the first run after an
   update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives

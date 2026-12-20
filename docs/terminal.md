@@ -16,6 +16,30 @@ stuck paste until the program reads it; closing the terminal always works (ADR-2
 When several devices view one terminal, a question the program asks the terminal (its size, its
 colours) gets exactly one answer (ADR-192).
 
+## Opening a terminal that is already running
+
+A device that opens a running terminal, or catches up after falling behind, gets the screen the
+other devices see rather than a replay of everything the shell printed (ADR-007). That screen
+carries the state a program set, so a full-screen program keeps working (ADR-197):
+
+- under vim, htop, less or an agent CLI, the shell's scrollback is still there and comes back when
+  the program exits;
+- mouse clicks and the wheel, arrow keys, bracketed paste (a multi-line paste stays one paste),
+  focus reports, the scroll region, the cursor's shape and visibility, the window title and the
+  current colours carry over;
+- output that stopped in the middle of a colour code, a title or a multi-byte character continues
+  correctly instead of printing as text, on new and older apps alike. An unfinished sequence over
+  4 KiB is dropped rather than carried;
+- a device taller than the others (a desktop next to a phone) gets the cursor on the shell's line,
+  and leaving a full-screen program brings back the shell's colours and cursor;
+- a question the program asked the terminal that the screen cut in half is answered once, by one
+  device.
+
+Each terminal keeps up to 5,000 lines of scrollback, and its lines take up no more than about
+16 MiB: a very wide terminal keeps fewer lines (about 3,500 at 200 columns, 700 at 1,000). The
+terminal library reserves room for up to 1,000 more rows as scrollback grows, so a very wide
+terminal can use somewhat more memory than that (about 24 MB at 1,000 columns).
+
 ## The shell's environment
 
 A terminal starts with the daemon's environment, minus things that belong to whoever started

@@ -2100,9 +2100,9 @@ mod tests {
                 )
                 .expect("the stopped terminal can still be attached");
             assert!(
-                attached.snapshot.ansi.contains("cleaning-started"),
+                attached.snapshot.text().contains("cleaning-started"),
                 "{:?}",
-                attached.snapshot.ansi
+                attached.snapshot.text()
             );
         }
 

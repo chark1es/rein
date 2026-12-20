@@ -1893,6 +1893,17 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
     .await
     .expect("terminal exited");
 
+    // Scrollback is bounded by memory (ADR-197): at 160 columns the terminal
+    // keeps fewer than the 6,000 lines printed, so the oldest ones are gone.
+    // The screen's last row is the empty line after the final newline.
+    let kept = rein_vt::scrollback_lines(160) + 24;
+    assert!(
+        kept < 6_000,
+        "the test must print more than the terminal keeps"
+    );
+    let oldest_kept = 6_000 + 2 - kept;
+    let near_oldest = format!("line {} ", oldest_kept + 10);
+    let trimmed = format!("line {} ", oldest_kept - 10);
     for snapshot_parts in [None, Some(true)] {
         let ResponseBody::TerminalAttached {
             snapshot,
@@ -1918,7 +1929,11 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
             // An older client still gets the whole history inline: the reply
             // is JSON text, which the daemon splits into frames that fit.
             assert!(snapshot.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
-            assert!(snapshot.contains("line 1100 ") && snapshot.contains("line 6000 "));
+            assert!(snapshot.contains(&near_oldest) && snapshot.contains("line 6000 "));
+            assert!(
+                !snapshot.contains(&trimmed),
+                "lines past the bound are trimmed"
+            );
         } else {
             assert!(snapshot.is_empty());
             let mut joined = Vec::new();
@@ -1940,7 +1955,8 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
             }
             assert!(joined.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
             let ansi = String::from_utf8(joined).unwrap();
-            assert!(ansi.contains("line 1100 ") && ansi.contains("line 6000 "));
+            assert!(ansi.contains(&near_oldest) && ansi.contains("line 6000 "));
+            assert!(!ansi.contains(&trimmed), "lines past the bound are trimmed");
         }
         assert_eq!(host_of(&mut client).await, host);
     }
