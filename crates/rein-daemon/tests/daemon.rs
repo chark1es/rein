@@ -8784,3 +8784,132 @@ async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved(
 
     daemon.stop().await;
 }
+
+/// The prompts a thread's events carry, in order.
+fn prompts_in(events: &[rein_protocol::WireEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|wire| match &wire.event {
+            Event::ItemCompleted {
+                item:
+                    Item::Message {
+                        role: MessageRole::User,
+                        text,
+                        ..
+                    },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One whole (loopback) `GetThread` from the start, newest-turns first when
+/// `tail_turns` is given: its events and its `earlier` cut.
+async fn read_window(
+    client: &mut Client,
+    thread_id: &ThreadId,
+    tail_turns: Option<u32>,
+    before_seq: Option<u64>,
+) -> (Vec<rein_protocol::WireEvent>, Option<u64>) {
+    match client
+        .request(ClientRequest::GetThread {
+            thread_id: thread_id.clone(),
+            since_seq: 0,
+            skip_summaries: true,
+            tail_turns,
+            before_seq,
+        })
+        .await
+        .expect("get thread")
+    {
+        ResponseBody::Thread {
+            events,
+            earlier,
+            more,
+            ..
+        } => {
+            assert!(!more, "a loopback read is never paged");
+            (events, earlier)
+        }
+        other => panic!("unexpected get response: {other:?}"),
+    }
+}
+
+/// A thread read newest-turns first (ADR-229) over the wire: `hello` reports
+/// `thread_tail`, a `tail_turns` read answers with the newest turns and an
+/// `earlier` cut, and `before_seq` pages below it read exactly the rest.
+#[tokio::test]
+async fn a_tail_read_and_its_older_pages_join_into_the_whole_thread() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+
+    let mut client = Client::connect(&daemon).await;
+    let hello = client.hello().await;
+    assert!(
+        matches!(
+            hello,
+            ResponseBody::Hello {
+                thread_tail: true,
+                ..
+            }
+        ),
+        "{hello:?}"
+    );
+    let summary = create_with_host(&mut client, host, "turn 0", HarnessKind::ClaudeCode).await;
+    let thread_id = summary.thread_id.clone();
+    client.wait_for_turn_completed().await;
+    client.wait_for_tab(ThreadTab::Done).await;
+    for turn in 1..4 {
+        client
+            .request(ClientRequest::SendMessage {
+                thread_id: thread_id.clone(),
+                text: format!("turn {turn}"),
+                attachments: Vec::new(),
+                steer: false,
+                turn_id: None,
+                client_message_id: None,
+            })
+            .await
+            .expect("send");
+        client.wait_for_turn_completed().await;
+        client.wait_for_tab(ThreadTab::Done).await;
+    }
+
+    let (whole, none) = read_window(&mut client, &thread_id, None, None).await;
+    assert_eq!(none, None, "a plain read leaves nothing out");
+    assert_eq!(
+        prompts_in(&whole),
+        ["turn 0", "turn 1", "turn 2", "turn 3"]
+    );
+
+    let (tail, earlier) = read_window(&mut client, &thread_id, Some(2), None).await;
+    let earlier = earlier.expect("the tail leaves older turns out");
+    assert_eq!(prompts_in(&tail), ["turn 2", "turn 3"]);
+    assert!(tail.iter().all(|wire| wire.seq >= earlier));
+
+    // One older page of one turn, then the rest below it.
+    let (page, below) = read_window(&mut client, &thread_id, Some(1), Some(earlier)).await;
+    let below = below.expect("turn 0 is still older");
+    assert!(below < earlier, "the cut moves down");
+    assert_eq!(prompts_in(&page), ["turn 1"]);
+    assert!(page.iter().all(|wire| below <= wire.seq && wire.seq < earlier));
+    let (oldest, end) = read_window(&mut client, &thread_id, Some(1), Some(below)).await;
+    assert_eq!(end, None, "nothing is left below the first turn");
+    assert_eq!(prompts_in(&oldest), ["turn 0"]);
+
+    // The pages join into the whole thread, nothing twice or missed (up to
+    // where the whole read ended; the ticker may have written more since).
+    let end = whole.last().map_or(0, |wire| wire.seq);
+    let joined: Vec<u64> = oldest
+        .iter()
+        .chain(&page)
+        .chain(&tail)
+        .map(|wire| wire.seq)
+        .filter(|seq| *seq <= end)
+        .collect();
+    let whole: Vec<u64> = whole.iter().map(|wire| wire.seq).collect();
+    assert_eq!(joined, whole);
+
+    daemon.stop().await;
+}

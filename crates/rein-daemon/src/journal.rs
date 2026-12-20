@@ -988,11 +988,16 @@ pub struct GlobalGap {
 /// kept only once the stretch down to the next such point holds no row of a
 /// turn above it. A prompt queued while another turn ran was journaled inside
 /// that run, so it always falls in the stretch it is checked against.
+///
+/// Only turns a rewind left standing count towards the tail's size, so a
+/// rewound tail still holds that many turns a reader sees. A limit or error
+/// notice names no turn and joins the one before it, so a completion with
+/// only such notices after it is never a cut.
 #[derive(Debug)]
 struct TailScan {
     /// Turns the tail must hold at least.
     turns: usize,
-    /// Turns whose start was read.
+    /// Turns whose start was read and that no rewind removed.
     started: HashSet<String>,
     /// Turns whose completion was read but not yet their start.
     running: HashSet<String>,
@@ -1000,24 +1005,34 @@ struct TailScan {
     tail: HashSet<String>,
     /// Turns with a row between the candidate and the scan.
     below: HashSet<String>,
-    /// The lowest message a rewind in the tail removed: the cut goes below it.
+    /// The lowest message a rewind in the tail removed, or the lowest row the
+    /// caller asked the tail to hold: the cut goes below it.
     must_reach: Option<u64>,
     /// The same for rewinds between the candidate and the scan.
     below_must_reach: Option<u64>,
+    /// The stretches rewinds removed, as `[message, rewind)` sequences.
+    removed: Vec<(u64, u64)>,
+    /// A notice was read and no turn start since: the completion before it
+    /// is the turn it belongs to.
+    notice: bool,
     /// The cut being checked.
     candidate: Option<u64>,
 }
 
 impl TailScan {
-    fn new(turns: usize) -> Self {
+    /// A scan for at least `turns` turns whose cut lies below `floor`, when
+    /// one is given.
+    fn new(turns: usize, floor: Option<u64>) -> Self {
         Self {
             turns: turns.max(1),
             started: HashSet::new(),
             running: HashSet::new(),
             tail: HashSet::new(),
             below: HashSet::new(),
-            must_reach: None,
+            must_reach: floor,
             below_must_reach: None,
+            removed: Vec::new(),
+            notice: false,
             candidate: None,
         }
     }
@@ -1036,11 +1051,17 @@ impl TailScan {
             if let Some(cut) = self.candidate {
                 return Some(cut);
             }
-            if self.started.len() >= self.turns && self.must_reach.is_none_or(|m| seq < m) {
+            if !self.notice
+                && self.started.len() >= self.turns
+                && self.must_reach.is_none_or(|m| seq < m)
+            {
                 self.candidate = Some(seq);
                 self.below.clear();
                 self.below_must_reach = None;
             }
+        }
+        if turn.is_none() && matches!(kind, "usage_limit_hit" | "error") {
+            self.notice = true;
         }
         if let Some(turn) = turn {
             if self.candidate.is_some() && self.tail.contains(turn) {
@@ -1058,7 +1079,14 @@ impl TailScan {
             match kind {
                 "turn_started" => {
                     self.running.remove(turn);
-                    self.started.insert(turn.to_owned());
+                    self.notice = false;
+                    let rewound = self
+                        .removed
+                        .iter()
+                        .any(|(from, to)| *from <= seq && seq < *to);
+                    if !rewound {
+                        self.started.insert(turn.to_owned());
+                    }
                 }
                 "turn_completed" => {
                     self.running.insert(turn.to_owned());
@@ -1067,6 +1095,9 @@ impl TailScan {
             }
         }
         if let Some(rewound) = rewound {
+            if rewound < seq {
+                self.removed.push((rewound, seq));
+            }
             if self.candidate.is_some() {
                 self.below_must_reach = min_some(self.below_must_reach, Some(rewound));
             } else {
@@ -1095,12 +1126,19 @@ const TAIL_SCAN_BATCH: i64 = 512;
 /// What one [`Journal::compact_deltas`] pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeltaCompaction {
-    /// Completed messages walked (the pass is done when this is below its
-    /// limit).
+    /// Completed messages walked.
     pub walked: u64,
     /// Streamed delta rows removed.
     pub removed: u64,
+    /// The batch stopped at its limit or its row budget: more may be left.
+    pub more: bool,
 }
+
+/// The most streamed delta rows one [`Journal::compact_deltas`] batch
+/// removes. Each batch is one write transaction on the journal's only
+/// writer, so it is kept short enough (well under 100 ms) that a streaming
+/// reply's appends barely wait behind it.
+pub const DELTA_COMPACTION_ROWS: u64 = 10_000;
 
 /// The `type` tags of the events a connection may leave out for threads it
 /// does not follow (ADR-114): a thread's transcript detail.
@@ -1845,7 +1883,9 @@ pub trait Journal: Send + Sync {
     /// Folds the streamed text of finished replies (ADR-229).
     ///
     /// Walks up to `limit` completed messages at or below `through` that no
-    /// earlier pass walked. For each one whose final text is journaled, every
+    /// earlier pass walked, stopping early once a reply takes the batch past
+    /// [`DELTA_COMPACTION_ROWS`] removed rows; `more` says whether to call
+    /// again. For each one whose final text is journaled, every
     /// `message_delta` row of that reply except its first is removed: the
     /// completed item already carries the whole text, and every reader (the
     /// clients' fold, the transcript rebuild, handoff and search) replaces
@@ -1867,7 +1907,10 @@ pub trait Journal: Send + Sync {
     /// The cut sits just after a turn's completion where no turn was running
     /// and no turn after it has a row before it, so each turn's rows, its
     /// queued prompt included, land on one side. A rewind after the cut
-    /// always finds the message it removed after the cut too. A journal
+    /// always finds the message it removed after the cut too, and only turns
+    /// a rewind left standing count towards `turns`. A limit or error notice
+    /// stays with the turn before it. With `floor`, the cut also lies below
+    /// that sequence (a card still waiting must be in the tail). A journal
     /// that cannot tell reads the whole range.
     async fn tail_cut(
         &self,
@@ -1875,6 +1918,7 @@ pub trait Journal: Send + Sync {
         _after: u64,
         _before: Option<u64>,
         _turns: usize,
+        _floor: Option<u64>,
     ) -> Result<Option<u64>, JournalError> {
         Ok(None)
     }
@@ -1931,6 +1975,20 @@ pub trait Journal: Send + Sync {
         _below: u64,
     ) -> Result<Vec<WireEvent>, JournalError> {
         Ok(Vec::new())
+    }
+
+    /// The lowest sequence at which `thread_id` asked one of the approvals
+    /// or questions in `approvals` (by the id clients show) or one of the
+    /// secret cards in `secrets` (by request id), ADR-229. A tail-first read
+    /// reaches down to it, so a card still waiting (a subagent's, which can
+    /// outlive the turn it was shown in) is answered from the turn it is in.
+    async fn first_open_wait(
+        &self,
+        _thread_id: &ThreadId,
+        _approvals: &[String],
+        _secrets: &[String],
+    ) -> Result<Option<u64>, JournalError> {
+        Ok(None)
     }
 
     /// The SQLite pool backing this journal, when it has one.
@@ -3568,6 +3626,14 @@ async fn compact_deltas_on(
         .execute(&mut *conn)
         .await?
         .rows_affected();
+        if done.removed >= DELTA_COMPACTION_ROWS {
+            // The cursor stops at this reply; the next batch goes on from it.
+            done.more = true;
+            break;
+        }
+    }
+    if done.walked >= limit as u64 {
+        done.more = true;
     }
     if last > after {
         sqlx::query(
@@ -3622,10 +3688,11 @@ impl Journal for SqliteJournal {
         after: u64,
         before: Option<u64>,
         turns: usize,
+        floor: Option<u64>,
     ) -> Result<Option<u64>, JournalError> {
         let after = i64::try_from(after).unwrap_or(i64::MAX);
         let mut below = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
-        let mut scan = TailScan::new(turns);
+        let mut scan = TailScan::new(turns, floor);
         // Newest first, a batch at a time, so a long thread is read only as
         // far back as its tail reaches. Only the tags are parsed.
         loop {
@@ -3753,6 +3820,35 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn first_open_wait(
+        &self,
+        thread_id: &ThreadId,
+        approvals: &[String],
+        secrets: &[String],
+    ) -> Result<Option<u64>, JournalError> {
+        if approvals.is_empty() && secrets.is_empty() {
+            return Ok(None);
+        }
+        let approvals = serde_json::to_string(approvals)?;
+        let secrets = serde_json::to_string(secrets)?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(seq) FROM daemon_wire_events
+              WHERE thread_id = ?1
+                AND ((json_extract(event_json, '$.type') = 'approval_requested'
+                      AND json_extract(event_json, '$.approval_id')
+                          IN (SELECT value FROM json_each(?2)))
+                  OR (json_extract(event_json, '$.type') = 'secret_requested'
+                      AND json_extract(event_json, '$.request.request_id')
+                          IN (SELECT value FROM json_each(?3))))",
+        )
+        .bind(thread_id.as_str())
+        .bind(approvals)
+        .bind(secrets)
+        .fetch_one(&self.reader)
+        .await?;
+        Ok(seq.and_then(|seq| u64::try_from(seq).ok()))
     }
 
     async fn compact_deltas(
@@ -6960,7 +7056,7 @@ mod tests {
         loop {
             let batch = journal.compact_deltas(through, limit).await.unwrap();
             removed += batch.removed;
-            if batch.walked < limit as u64 {
+            if !batch.more {
                 return removed;
             }
         }
@@ -7064,7 +7160,16 @@ mod tests {
 
     /// Feeds `rows` (oldest first) to a [`TailScan`] newest first.
     fn scan(rows: &[(u64, &str, Option<&str>, Option<u64>)], turns: usize) -> Option<u64> {
-        let mut scan = TailScan::new(turns);
+        scan_below(rows, turns, None)
+    }
+
+    /// [`scan`] with a floor the cut must lie below.
+    fn scan_below(
+        rows: &[(u64, &str, Option<&str>, Option<u64>)],
+        turns: usize,
+        floor: Option<u64>,
+    ) -> Option<u64> {
+        let mut scan = TailScan::new(turns, floor);
         for (seq, kind, turn, rewound) in rows.iter().rev() {
             if let Some(cut) = scan.row(*seq, kind, *turn, *rewound) {
                 return Some(cut);
@@ -7159,6 +7264,63 @@ mod tests {
         assert_eq!(scan(&rows, 1), Some(4), "the cut is before t1's prompt");
     }
 
+    /// Turns a rewind removed do not count towards the tail: rewound to t3's
+    /// prompt with nothing run since, a two-turn tail still holds t1 and t2
+    /// (and the removed turns, for the rewind to cut), never only removed
+    /// turns that leave the reader an empty thread.
+    #[test]
+    fn a_tail_cut_counts_only_turns_a_rewind_left_standing() {
+        let mut rows = plain_turns(1, 6);
+        // t3's prompt is seq 16; the rewind comes after t5 (seq 30).
+        rows.push((31, "thread_rewound", None, Some(16)));
+        assert_eq!(scan(&rows, 2), Some(4), "t1 and t2 stand in the tail");
+        assert_eq!(scan(&rows, 3), None, "the whole thread");
+        // A turn run after the rewind counts.
+        for (offset, kind) in ["item_completed", "turn_started", "turn_completed"]
+            .iter()
+            .enumerate()
+        {
+            rows.push((32 + offset as u64, kind, Some("t9"), None));
+        }
+        assert_eq!(scan(&rows, 2), Some(9), "t2 and t9 stand in the tail");
+    }
+
+    /// A limit or error notice written after its turn settled belongs to
+    /// that turn: the cut never lands between them, or the tail would start
+    /// with a notice that has no turn to sit in.
+    #[test]
+    fn a_tail_cut_keeps_a_trailing_notice_with_its_turn() {
+        let mut rows = plain_turns(1, 3);
+        rows.push((16, "usage_limit_hit", None, None));
+        assert_eq!(scan(&rows, 1), Some(9), "t2 comes along with its limit");
+        let mut rows = plain_turns(1, 3);
+        rows.push((16, "error", None, None));
+        rows.push((17, "usage_limit_hit", None, None));
+        assert_eq!(scan(&rows, 1), Some(9));
+        // A notice inside a running turn changes nothing.
+        let rows = [
+            (1, "item_completed", Some("v"), None),
+            (2, "turn_started", Some("v"), None),
+            (3, "turn_completed", Some("v"), None),
+            (4, "item_completed", Some("w"), None),
+            (5, "turn_started", Some("w"), None),
+            (6, "error", None, None),
+            (7, "turn_completed", Some("w"), None),
+        ];
+        assert_eq!(scan(&rows, 1), Some(3));
+    }
+
+    /// With a floor (a card still waiting), the cut lies below it, however
+    /// few turns that leaves out.
+    #[test]
+    fn a_tail_cut_reaches_below_its_floor() {
+        let rows = plain_turns(1, 5);
+        assert_eq!(scan_below(&rows, 1, None), Some(19));
+        // A card asked in t1 (rows 6..=10).
+        assert_eq!(scan_below(&rows, 1, Some(8)), Some(4));
+        assert_eq!(scan_below(&rows, 1, Some(3)), None, "the whole thread");
+    }
+
     /// Reads a thread's events from `cut` to `before` in pages of `limit`.
     async fn window_pages(
         journal: &SqliteJournal,
@@ -7216,7 +7378,7 @@ mod tests {
         };
 
         let cut = journal
-            .tail_cut(&thread, 0, None, 3)
+            .tail_cut(&thread, 0, None, 3, None)
             .await
             .unwrap()
             .expect("a cut");
@@ -7237,7 +7399,7 @@ mod tests {
         );
 
         let older_cut = journal
-            .tail_cut(&thread, 0, Some(cut + 1), 3)
+            .tail_cut(&thread, 0, Some(cut + 1), 3, None)
             .await
             .unwrap()
             .expect("an older cut");
@@ -7247,7 +7409,7 @@ mod tests {
 
         assert_eq!(
             journal
-                .tail_cut(&thread, 0, Some(older_cut + 1), 6)
+                .tail_cut(&thread, 0, Some(older_cut + 1), 6, None)
                 .await
                 .unwrap(),
             None
@@ -7318,6 +7480,113 @@ mod tests {
         );
     }
 
+    /// The first card still waiting is found by its id, an approval or a
+    /// secret card alike, and only in its own thread (ADR-229).
+    #[tokio::test]
+    async fn the_first_open_wait_is_found_by_id() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_waits");
+        let other = ThreadId::new("th_elsewhere");
+        let asked = |thread: &ThreadId, id: &str| Event::ApprovalRequested {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new("turn_0"),
+            approval_id: id.into(),
+            subagent_id: None,
+            native_subagent: None,
+            questions: Vec::new(),
+            kind: rein_protocol::ApprovalKind::Command,
+            prompt: "allow?".into(),
+            options: Vec::new(),
+        };
+        let now = Utc::now();
+        let card = Event::SecretRequested {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new("turn_1"),
+            request: rein_protocol::SecretRequest {
+                request_id: "sr_1".into(),
+                label: "token".into(),
+                reason: "to push".into(),
+                url: None,
+                fields: Vec::new(),
+                delivery: rein_protocol::SecretDelivery::File,
+                created_at: now,
+                expires_at: now,
+                asked_in: Some(ThreadId::new("th_child")),
+            },
+        };
+        journal
+            .append(&meta("th_elsewhere"), &[], &[asked(&other, "a_open")])
+            .await
+            .unwrap();
+        let seqs = journal
+            .append(
+                &meta("th_waits"),
+                &[],
+                &[asked(&thread, "a_done"), card, asked(&thread, "a_open")],
+            )
+            .await
+            .unwrap();
+        let open = |approvals: &[&str], secrets: &[&str]| {
+            let approvals: Vec<String> = approvals.iter().map(|id| id.to_string()).collect();
+            let secrets: Vec<String> = secrets.iter().map(|id| id.to_string()).collect();
+            let journal = &journal;
+            let thread = &thread;
+            async move {
+                journal
+                    .first_open_wait(thread, &approvals, &secrets)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(open(&[], &[]).await, None);
+        assert_eq!(open(&["a_open"], &[]).await, Some(seqs[2]));
+        assert_eq!(open(&["a_open"], &["sr_1"]).await, Some(seqs[1]));
+        assert_eq!(open(&["missing"], &[]).await, None);
+    }
+
+    /// One delta batch stops once it has removed its row budget, so the
+    /// writer is never held for long, and the next batch goes on from there
+    /// without skipping a reply (ADR-229).
+    #[tokio::test]
+    async fn a_delta_batch_stops_at_its_row_budget() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_budget");
+        // Each reply removes one row fewer than it streamed.
+        let per_reply = (DELTA_COMPACTION_ROWS / 3 + 2) as usize;
+        for turn in 0..4 {
+            journal
+                .append(
+                    &meta("th_budget"),
+                    &[],
+                    &long_turn(&thread, turn, per_reply, &format!("reply_{turn}")),
+                )
+                .await
+                .unwrap();
+        }
+        let before = journal.read_journaled_turns(&thread).await.unwrap();
+        let head = journal.head().await.unwrap();
+        let first = journal.compact_deltas(head, 200).await.unwrap();
+        assert_eq!(first.walked, 3, "the third reply crosses the budget");
+        assert!(first.more);
+        assert!(first.removed >= DELTA_COMPACTION_ROWS);
+        let second = journal.compact_deltas(head, 200).await.unwrap();
+        assert_eq!(second.walked, 1);
+        assert!(!second.more);
+        for turn in 0..4 {
+            assert_eq!(
+                deltas_left(
+                    &journal,
+                    &thread,
+                    &format!("turn_{turn}"),
+                    &format!("reply_{turn}")
+                )
+                .await,
+                1
+            );
+        }
+        assert_eq!(journal.read_journaled_turns(&thread).await.unwrap(), before);
+    }
+
     /// Reads a thread the way a relay client does, in framed pages of the
     /// server's size (256 KiB, 4096 events), and returns (bytes, pages).
     async fn framed_read(
@@ -7373,9 +7642,9 @@ mod tests {
         let compacting = std::time::Instant::now();
         let mut removed = 0;
         loop {
-            let batch = journal.compact_deltas(head, 2_000).await.unwrap();
+            let batch = journal.compact_deltas(head, 200).await.unwrap();
             removed += batch.removed;
-            if batch.walked < 2_000 {
+            if !batch.more {
                 break;
             }
         }
@@ -7384,7 +7653,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let cut = journal
-            .tail_cut(&thread, 0, None, 20)
+            .tail_cut(&thread, 0, None, 20, None)
             .await
             .unwrap()
             .expect("a cut");

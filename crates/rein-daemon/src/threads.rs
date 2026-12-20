@@ -486,6 +486,10 @@ const COMPACTION_KEEP_RECENT: u64 = 10_000;
 /// pass holds the writer for milliseconds at a time.
 const COMPACTION_BATCH: usize = 2_000;
 const COMPACTION_BATCHES: usize = 25;
+/// Settled replies one delta-compaction transaction walks (ADR-229). Each
+/// batch also stops at `journal::DELTA_COMPACTION_ROWS` removed rows, so the
+/// journal's writer is held for tens of milliseconds, not a second.
+const DELTA_COMPACTION_BATCH: usize = 200;
 
 /// How often, in ticks, the tick re-checks a quiet settled thread (ADR-124).
 /// At the 250 ms tick that is every 4 seconds.
@@ -16108,9 +16112,12 @@ impl ThreadManager {
     /// when that is asked, as one page within `limits` or whole.
     ///
     /// The answer's `earlier` names where older events end when the tail
-    /// left some out. A first read of the newest turns also carries the
-    /// thread's older guest messages that still wait: their card sits above
-    /// the composer, not in a turn.
+    /// left some out. A first read of the newest turns reaches down to every
+    /// approval, question and secret card still waiting, so each is shown in
+    /// the turn it belongs to and can be answered (a subagent's can outlive
+    /// many of its parent's turns). It also carries the thread's older guest
+    /// messages that still wait: their card sits above the composer, not in
+    /// a turn.
     pub async fn get_thread_window(
         &self,
         thread_id: &ThreadId,
@@ -16121,18 +16128,33 @@ impl ThreadManager {
         skip_summaries: bool,
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let summary = {
+        let (summary, approvals, secrets) = {
             let record = handle.lock().await;
-            record.summary(&self.inner.options.settings, self.now())
+            (
+                record.summary(&self.inner.options.settings, self.now()),
+                record.pending_approvals.keys().cloned().collect::<Vec<_>>(),
+                record.pending_secrets.keys().cloned().collect::<Vec<_>>(),
+            )
         };
         let journal = &self.inner.journal;
         let internal =
             |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
+        let tail_turns = tail_turns.filter(|turns| *turns > 0);
+        // A newest-turns read holds every card still waiting; an older page
+        // lies below a tail that already did.
+        let floor = if tail_turns.is_some() && before_seq.is_none() {
+            journal
+                .first_open_wait(thread_id, &approvals, &secrets)
+                .await
+                .map_err(internal)?
+        } else {
+            None
+        };
         let mut after = since_seq;
         let mut earlier = None;
-        if let Some(turns) = tail_turns.filter(|turns| *turns > 0)
+        if let Some(turns) = tail_turns
             && let Some(cut) = journal
-                .tail_cut(thread_id, since_seq, before_seq, turns as usize)
+                .tail_cut(thread_id, since_seq, before_seq, turns as usize, floor)
                 .await
                 .map_err(internal)?
         {
@@ -27846,10 +27868,14 @@ impl Inner {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
-            match self.journal.compact_deltas(through, COMPACTION_BATCH).await {
+            match self
+                .journal
+                .compact_deltas(through, DELTA_COMPACTION_BATCH)
+                .await
+            {
                 Ok(batch) => {
                     removed += batch.removed;
-                    if batch.walked < COMPACTION_BATCH as u64 {
+                    if !batch.more {
                         break;
                     }
                 }
@@ -66356,6 +66382,112 @@ mod tests {
             assert!(record.limit.is_none());
             assert_ne!(record.state.phase, rein_core::Phase::RateLimited);
         }
+        manager.shutdown().await;
+    }
+
+    /// A tail-first read (ADR-229) reaches down to a subagent's question
+    /// still waiting on its parent while the parent ran turn after turn, so
+    /// the card is shown in the turn it is in and can be answered. Once
+    /// nothing waits, the tail holds only the newest turns again.
+    #[tokio::test]
+    async fn a_tail_read_reaches_a_card_still_waiting_from_an_older_turn() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread_id = created.thread_id.clone();
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        let first_turn = manager
+            .inner
+            .journal
+            .read_wire_since(&thread_id, 0)
+            .await
+            .expect("read")
+            .into_iter()
+            .find_map(|wire| match wire.event {
+                Event::TurnStarted { turn_id, .. } => Some(turn_id),
+                _ => None,
+            })
+            .expect("a turn");
+        // A child's question, shown on the parent after its first turn.
+        let meta = handle.lock().await.meta.clone();
+        let asked = manager
+            .inner
+            .journal
+            .append(
+                &meta,
+                &[],
+                &[Event::ApprovalRequested {
+                    thread_id: thread_id.clone(),
+                    turn_id: first_turn,
+                    approval_id: "a_child".into(),
+                    subagent_id: None,
+                    native_subagent: None,
+                    questions: Vec::new(),
+                    kind: ApprovalKind::Question,
+                    prompt: "which branch?".into(),
+                    options: Vec::new(),
+                }],
+            )
+            .await
+            .expect("append")[0];
+        // The parent runs on while the child waits.
+        for prompt in ["second", "third", "fourth"] {
+            manager
+                .send_message(&thread_id, prompt.into(), Vec::new())
+                .await
+                .expect("send");
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        }
+        handle.lock().await.pending_approvals.insert(
+            "a_child".into(),
+            PendingApproval {
+                kind: ApprovalKind::Question,
+                owner: WaitOwner::Subagent(ThreadId::new("th_child")),
+                forward: None,
+                mirror: true,
+                also: Vec::new(),
+                provider_id: "a_child".into(),
+                generation: 0,
+                remote: None,
+                options: Vec::new(),
+                native_subagent: None,
+                shown: ShownHand::default(),
+                subagent_id: None,
+            },
+        );
+        let tail = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        let earlier = tail.earlier.expect("the first turn is left out");
+        assert!(earlier <= asked, "the tail reaches the waiting card");
+        assert!(tail.events.iter().any(|wire| matches!(
+            &wire.event,
+            Event::ApprovalRequested { approval_id, .. } if approval_id == "a_child"
+        )));
+        // An older page below it reads only what the tail left out.
+        let older = manager
+            .get_thread_window(&thread_id, 0, Some(earlier), Some(1), None, true)
+            .await
+            .expect("older");
+        assert!(older.events.iter().all(|wire| wire.seq < earlier));
+        assert!(older.earlier.is_none());
+
+        handle.lock().await.pending_approvals.clear();
+        let tail = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        assert!(
+            tail.earlier.expect("older turns are left out") > asked,
+            "with nothing waiting, only the newest turn"
+        );
         manager.shutdown().await;
     }
 }
