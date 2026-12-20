@@ -119,7 +119,10 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         Duration::from_millis(config.push_group_window_ms.max(1)),
         Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
     ));
-    let relay = Arc::new(RelayHub::new());
+    // Half the database pool may authorise relay opens at once (ADR-218).
+    let relay = Arc::new(RelayHub::with_open_authorisations(
+        config.database_max_connections as usize / 2,
+    ));
     // Lives as long as the runtime: a relay has one.
     let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
     let _sign_ins = spawn_sign_in_alerts(store.clone(), Arc::clone(&alerts));

@@ -345,7 +345,10 @@ mod tests {
     fn a_newer_frame_for_a_waiting_thread_replaces_it_in_place() {
         let queue = ActivityQueue::default();
         let socket = Uuid::now_v7();
-        assert!(queue.push(waiting("a", "1", socket)), "the first starts a task");
+        assert!(
+            queue.push(waiting("a", "1", socket)),
+            "the first starts a task"
+        );
         assert!(!queue.push(waiting("b", "1", socket)));
         assert!(!queue.push(waiting("a", "2", socket)));
         assert_eq!(queue.len(), 2);
@@ -428,7 +431,9 @@ mod tests {
     fn one_queue_per_computer_and_a_retired_queue_is_forgotten() {
         let hub = ActivityHub::default();
         let (old, new) = (Uuid::now_v7(), Uuid::now_v7());
-        let queue = hub.push("m", waiting("a", "1", old)).expect("a task starts");
+        let queue = hub
+            .push("m", waiting("a", "1", old))
+            .expect("a task starts");
         assert!(
             hub.push("m", waiting("a", "2", new)).is_none(),
             "a reconnect added a second task for the same computer"

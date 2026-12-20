@@ -532,6 +532,9 @@ pub struct RelayHub {
     /// Every computer's activity frames waiting for the database, one queue
     /// per computer across its sockets (ADR-218).
     pub activity: activity::ActivityHub,
+    /// Opens being authorised against the database at once, relay-wide
+    /// (ADR-218); see [`RelayHub::with_open_authorisations`].
+    open_authorisations: Arc<tokio::sync::Semaphore>,
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
@@ -627,6 +630,7 @@ impl Default for RelayHub {
             sockets: Arc::new(watch::Sender::new(0)),
             credentials: credentials::CredentialBook::default(),
             activity: activity::ActivityHub::default(),
+            open_authorisations: Arc::new(tokio::sync::Semaphore::new(DEFAULT_OPEN_AUTHORISATIONS)),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -1293,6 +1297,23 @@ impl RelayHub {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// A hub that authorises at most `permits` opens against the database
+    /// at once, relay-wide (at least one). The relay passes half its database
+    /// pool, so one socket's pending opens (at most [`MAX_PENDING_OPENS`])
+    /// cannot take every connection from sign-ins, alerts and the rest.
+    pub fn with_open_authorisations(permits: usize) -> Self {
+        Self {
+            open_authorisations: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            ..Self::default()
+        }
+    }
+
+    /// The permits open authorisations take; holding them holds every open
+    /// before its database check, for tests.
+    pub fn open_authorisations(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.open_authorisations
     }
 
     /// Whether a session with this `conn_id` is registered.
@@ -2768,22 +2789,103 @@ pub const MAX_PENDING_OPENS: usize = 32;
 /// one for a slow peer (the Noise layer retransmits).
 pub const PENDING_OPEN_BYTES: usize = 256 * 1024;
 
-/// Frames a session sent while its open was still being authorised.
-#[derive(Debug, Default)]
-struct PendingOpen {
+/// Bytes of data all of one socket's opening sessions may hold together;
+/// past it a data frame is dropped the same way.
+pub const PENDING_SOCKET_BYTES: usize = 1024 * 1024;
+
+/// The largest open payload the relay reads. A `RelayOpen` is a machine id
+/// and a service name, about 100 bytes.
+pub const OPEN_PAYLOAD_BYTES: usize = 4 * 1024;
+
+/// The largest hello payload the relay reads: a short list of feature names.
+pub const HELLO_PAYLOAD_BYTES: usize = 16 * 1024;
+
+/// How long an open waits for one of the relay's open authorisations
+/// ([`RelayHub::open_authorisations`]) before it is refused as backpressure.
+pub const OPEN_PERMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// Opens authorised at once relay-wide when no pool size is given: half the
+/// default pool of 16.
+pub const DEFAULT_OPEN_AUTHORISATIONS: usize = 8;
+
+/// What an open's authorisation needs from its frame, once validated. The
+/// frame itself is not kept: the open forwarded to the daemon is rebuilt from
+/// these (ADR-218).
+#[derive(Clone, Copy, Debug)]
+struct OpenRequest {
+    machine_id: Uuid,
+    service: RelayService,
+}
+
+/// One open of a `conn_id` and what the peer sent for it meanwhile.
+#[derive(Debug)]
+struct Opening {
+    request: OpenRequest,
     frames: Vec<RelayFrame>,
     bytes: usize,
     /// The peer closed the session before its open was answered. Kept as a
-    /// flag, so repeated closes hold nothing more.
+    /// flag, so repeated closes hold nothing more, and data after it is
+    /// dropped.
     close: bool,
 }
 
-/// Opens being authorised on one socket, by conn_id.
-type PendingOpens = Arc<std::sync::Mutex<HashMap<String, PendingOpen>>>;
+impl Opening {
+    fn new(request: OpenRequest) -> Self {
+        Self {
+            request,
+            frames: Vec::new(),
+            bytes: 0,
+            close: false,
+        }
+    }
+}
 
-fn pending_opens(
-    pending: &PendingOpens,
-) -> std::sync::MutexGuard<'_, HashMap<String, PendingOpen>> {
+/// A `conn_id` whose open is being authorised.
+///
+/// A peer may close a session and open the same `conn_id` again before the
+/// first open was answered (ADR-089 lets a closed id be reused). That second
+/// open waits here, with its own frames, and is authorised once the first one
+/// and its close went through, so the daemon sees them in the order sent. One
+/// such successor is kept; a third open while both wait is refused.
+#[derive(Debug)]
+struct PendingOpen {
+    current: Opening,
+    next: Option<Opening>,
+}
+
+/// Opens being authorised on one socket, by conn_id, and the bytes their
+/// held frames take together.
+#[derive(Debug, Default)]
+struct Pending {
+    opens: HashMap<String, PendingOpen>,
+    bytes: usize,
+}
+
+impl Pending {
+    /// Ends `conn_id`'s current open, dropping what it still held: its
+    /// successor takes its place, or the entry goes. Returns the successor's
+    /// request.
+    fn advance(&mut self, conn_id: &str) -> Option<OpenRequest> {
+        let entry = self.opens.get_mut(conn_id)?;
+        self.bytes -= entry.current.bytes;
+        match entry.next.take() {
+            Some(next) => {
+                let request = next.request;
+                entry.current = next;
+                Some(request)
+            }
+            None => {
+                self.opens.remove(conn_id);
+                None
+            }
+        }
+    }
+}
+
+/// Opens being authorised on one socket.
+type PendingOpens = Arc<std::sync::Mutex<Pending>>;
+
+fn pending_opens(pending: &PendingOpens) -> std::sync::MutexGuard<'_, Pending> {
     pending
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2818,6 +2920,15 @@ struct Opener {
     own_machine: Option<Uuid>,
 }
 
+/// What became of an open handed to [`SocketWork::begin_open`].
+#[derive(Debug, PartialEq, Eq)]
+enum Begun {
+    /// A task authorises it.
+    Started,
+    /// It waits behind an earlier open of the same `conn_id`.
+    Queued,
+}
+
 impl SocketWork {
     fn new(authed: &Authed, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
         let activity_key = (authed.device.kind == "daemon").then(|| {
@@ -2835,21 +2946,66 @@ impl SocketWork {
         }
     }
 
+    /// Records an open of `conn_id` as pending, or refuses it. Never waits.
+    fn begin_open(&self, relay: &RelayHub, conn_id: &str, request: OpenRequest) -> Result<Begun> {
+        let mut pending = pending_opens(&self.pending);
+        if let Some(entry) = pending.opens.get_mut(conn_id) {
+            // The same id again, after the peer closed the open still being
+            // authorised: it goes next, in order (ADR-089).
+            if entry.next.is_none() && entry.current.close {
+                entry.next = Some(Opening::new(request));
+                return Ok(Begun::Queued);
+            }
+            return Err(AppError::conflict(
+                "conn_id_in_use",
+                "a session with this conn_id is already opening",
+            ));
+        }
+        // A conn_id already in use is refused at once, before frames of that
+        // live session could be held for an open that must fail.
+        if relay.has_session(conn_id) {
+            return Err(AppError::conflict(
+                "conn_id_in_use",
+                "a session with this conn_id already exists",
+            ));
+        }
+        if pending.opens.len() >= MAX_PENDING_OPENS {
+            return Err(AppError::unavailable(
+                "relay_backpressure",
+                "too many sessions are opening on this connection; try again",
+            ));
+        }
+        pending.opens.insert(
+            conn_id.to_owned(),
+            PendingOpen {
+                current: Opening::new(request),
+                next: None,
+            },
+        );
+        Ok(Begun::Started)
+    }
+
     /// Holds a data or close frame whose session is still opening. Returns
     /// the frame when its session is not opening, for routing now.
     fn hold_if_opening(&self, frame: RelayFrame) -> Option<RelayFrame> {
-        let mut pending = pending_opens(&self.pending);
-        let Some(opening) = pending.get_mut(&frame.conn_id) else {
+        let mut guard = pending_opens(&self.pending);
+        let pending = &mut *guard;
+        let Some(entry) = pending.opens.get_mut(&frame.conn_id) else {
             return Some(frame);
         };
+        let opening = entry.next.as_mut().unwrap_or(&mut entry.current);
         if frame.kind == RelayFrameKind::Close {
             opening.close = true;
             return None;
         }
         let cost = frame_cost(&frame);
         // Data after the session's own close would have found no session.
-        if !opening.close && opening.bytes + cost <= PENDING_OPEN_BYTES {
+        if !opening.close
+            && opening.bytes + cost <= PENDING_OPEN_BYTES
+            && pending.bytes + cost <= PENDING_SOCKET_BYTES
+        {
             opening.bytes += cost;
+            pending.bytes += cost;
             opening.frames.push(frame);
         } else {
             tracing::debug!(conn_id = %frame.conn_id, "relay dropped a data frame for a session still opening");
@@ -2941,67 +3097,85 @@ async fn run_activity(state: AppState, key: String, queue: Arc<activity::Activit
 /// One open handed to the socket's task set.
 struct OpenJob {
     opener: Opener,
-    open: RelayOpen,
-    machine_id: Uuid,
-    frame: RelayFrame,
+    conn_id: String,
+    request: OpenRequest,
     connection: Uuid,
     log_tx: mpsc::Sender<RelayLogOp>,
     pending: PendingOpens,
 }
 
 /// Authorises one open and registers its session, then routes the frames the
-/// peer sent for it meanwhile. Runs in the socket's own task set.
+/// peer sent for it meanwhile; then does the same for an open of the same
+/// `conn_id` that waited behind it. Runs in the socket's own task set.
 async fn finish_open(state: AppState, job: OpenJob) {
     let OpenJob {
         opener,
-        open,
-        machine_id,
-        frame,
+        conn_id,
+        mut request,
         connection,
         log_tx,
         pending,
     } = job;
-    let conn_id = frame.conn_id.clone();
-    if let Err(error) =
-        open_session(&state, opener, open, machine_id, frame, connection, &log_tx).await
-    {
-        pending_opens(&pending).remove(&conn_id);
-        state
-            .relay
-            .send_error_to(
-                connection,
-                Some(conn_id),
-                &error.body().code,
-                &error.body().message,
-            )
-            .await;
-        return;
+    loop {
+        let next = match open_session(&state, opener, &conn_id, request, connection, &log_tx).await
+        {
+            Ok(()) => route_held(&state, connection, &conn_id, &pending).await,
+            Err(error) => {
+                // What was held for a refused open goes with it.
+                let next = pending_opens(&pending).advance(&conn_id);
+                state
+                    .relay
+                    .send_error_to(
+                        connection,
+                        Some(conn_id.clone()),
+                        &error.body().code,
+                        &error.body().message,
+                    )
+                    .await;
+                next
+            }
+        };
+        match next {
+            Some(next) => request = next,
+            None => return,
+        }
     }
-    // Route what arrived for the session while it opened, in order. A frame
-    // that arrives during this loop is held behind them; once nothing is
-    // held the entry goes and later frames route directly, after these.
+}
+
+/// Routes what arrived for a session while it opened, in order, then its
+/// close if the peer sent one. A frame that arrives during this loop is held
+/// behind them; once nothing is held the entry goes and later frames route
+/// directly, after these. Returns the request of an open of the same
+/// `conn_id` that waited behind the close.
+async fn route_held(
+    state: &AppState,
+    connection: Uuid,
+    conn_id: &str,
+    pending: &PendingOpens,
+) -> Option<OpenRequest> {
     loop {
         let (frames, close) = {
-            let mut pending = pending_opens(&pending);
-            let Some(opening) = pending.get_mut(&conn_id) else {
-                return;
-            };
+            let mut guard = pending_opens(pending);
+            let pending = &mut *guard;
+            let entry = pending.opens.get_mut(conn_id)?;
+            let opening = &mut entry.current;
             if opening.frames.is_empty() && !opening.close {
-                pending.remove(&conn_id);
-                return;
+                // Nothing waits behind an open that was not closed.
+                pending.opens.remove(conn_id);
+                return None;
             }
+            pending.bytes -= opening.bytes;
             opening.bytes = 0;
-            let close = std::mem::take(&mut opening.close);
-            (std::mem::take(&mut opening.frames), close)
+            (std::mem::take(&mut opening.frames), opening.close)
         };
         for frame in frames {
-            route_or_answer(&state, connection, frame).await;
+            route_or_answer(state, connection, frame).await;
         }
         if close {
-            route_or_answer(&state, connection, RelayFrame::close(conn_id.clone())).await;
-            // Anything after the close has no session: the entry goes.
-            pending_opens(&pending).remove(&conn_id);
-            return;
+            route_or_answer(state, connection, RelayFrame::close(conn_id)).await;
+            // Anything after the close had no session; an open of the same
+            // id sent after it goes next.
+            return pending_opens(pending).advance(conn_id);
         }
     }
 }
@@ -3139,6 +3313,13 @@ async fn dispatch(
                 .await
         }
         RelayFrameKind::Open => {
+            // Read only when small: the open is about 100 bytes.
+            if frame.payload.len() > OPEN_PAYLOAD_BYTES {
+                return Err(AppError::bad_request(
+                    "open_invalid",
+                    "the open payload is larger than a RelayOpen",
+                ));
+            }
             let open: RelayOpen = serde_json::from_slice(&frame.payload).map_err(|_| {
                 AppError::bad_request("open_invalid", "the open payload must be RelayOpen JSON")
             })?;
@@ -3167,31 +3348,13 @@ async fn dispatch(
             }
             // The database work runs in the socket's own task set, never in
             // this read loop (ADR-218); the result is answered under the
-            // open's conn_id either way.
-            let conn_id = frame.conn_id.clone();
-            // A conn_id already in use is refused at once, before frames of
-            // that live session could be held for an open that must fail.
-            if state.relay.has_session(&conn_id) {
-                return Err(AppError::conflict(
-                    "conn_id_in_use",
-                    "a session with this conn_id already exists",
-                ));
-            }
-            {
-                let mut pending = pending_opens(&work.pending);
-                if pending.contains_key(&conn_id) {
-                    return Err(AppError::conflict(
-                        "conn_id_in_use",
-                        "a session with this conn_id is already opening",
-                    ));
-                }
-                if pending.len() >= MAX_PENDING_OPENS {
-                    return Err(AppError::unavailable(
-                        "relay_backpressure",
-                        "too many sessions are opening on this connection; try again",
-                    ));
-                }
-                pending.insert(conn_id, PendingOpen::default());
+            // open's conn_id either way. Only the validated fields are kept.
+            let request = OpenRequest {
+                machine_id,
+                service: open.service,
+            };
+            if work.begin_open(&state.relay, &frame.conn_id, request)? == Begun::Queued {
+                return Ok(());
             }
             while work.opens.try_join_next().is_some() {}
             let opener = Opener {
@@ -3208,9 +3371,8 @@ async fn dispatch(
                 state.clone(),
                 OpenJob {
                     opener,
-                    open,
-                    machine_id,
-                    frame,
+                    conn_id: frame.conn_id,
+                    request,
                     connection,
                     log_tx: work.log_tx.clone(),
                     pending: Arc::clone(&work.pending),
@@ -3318,6 +3480,13 @@ async fn dispatch(
             if authed.device.kind != "daemon" {
                 return Ok(());
             }
+            // Its features are kept while the socket lives: a short list.
+            if frame.payload.len() > HELLO_PAYLOAD_BYTES {
+                return Err(AppError::bad_request(
+                    "hello_too_large",
+                    "the hello payload is larger than the relay accepts",
+                ));
+            }
             if let Ok(hello) = serde_json::from_slice::<rein_protocol::RelayHello>(&frame.payload) {
                 let account_links = hello
                     .features
@@ -3355,22 +3524,41 @@ async fn dispatch(
 async fn open_session(
     state: &AppState,
     opener: Opener,
-    open: RelayOpen,
-    machine_id: Uuid,
-    mut frame: RelayFrame,
+    conn_id: &str,
+    request: OpenRequest,
     connection: Uuid,
     log_tx: &mpsc::Sender<RelayLogOp>,
 ) -> Result<()> {
+    let OpenRequest {
+        machine_id,
+        service,
+    } = request;
     let is_daemon = opener.is_daemon;
-    let auth = state
-        .store
-        .authorize_relay_open(
-            opener.user_id,
-            opener.device_id,
-            machine_id,
-            opener.own_machine,
-        )
-        .await?;
+    // Relay-wide, at most a share of the database pool authorises opens at
+    // once, so one socket's 32 pending opens cannot take every connection
+    // (ADR-218).
+    let auth = {
+        let _permit =
+            tokio::time::timeout(OPEN_PERMIT_WAIT, state.relay.open_authorisations.acquire())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .ok_or_else(|| {
+                    AppError::unavailable(
+                        "relay_backpressure",
+                        "the relay is opening too many sessions; try again",
+                    )
+                })?;
+        state
+            .store
+            .authorize_relay_open(
+                opener.user_id,
+                opener.device_id,
+                machine_id,
+                opener.own_machine,
+            )
+            .await?
+    };
     if is_daemon {
         // Cross-machine sharing is between two machines of the same
         // account. The owner's `/secure-mcp` still authorises the
@@ -3425,16 +3613,19 @@ async fn open_session(
     let forwarded = RelayOpen {
         machine_id: machine_id.to_string(),
         device_id: Some(opener.device_id.to_string()),
-        service: open.service,
+        service,
     };
-    frame.payload =
-        serde_json::to_vec(&forwarded).map_err(|_| AppError::internal("serialise RelayOpen"))?;
-    let conn_id = frame.conn_id.clone();
+    let frame = RelayFrame {
+        conn_id: conn_id.to_owned(),
+        kind: RelayFrameKind::Open,
+        payload: serde_json::to_vec(&forwarded)
+            .map_err(|_| AppError::internal("serialise RelayOpen"))?,
+    };
     state
         .relay
         .open(
             Session {
-                conn_id: conn_id.clone(),
+                conn_id: conn_id.to_owned(),
                 client_device_id: opener.device_id,
                 daemon_device_id,
                 machine_id,
@@ -3458,7 +3649,7 @@ async fn open_session(
             target_id: Some(machine_id.to_string()),
             details: serde_json::json!({
                 "conn_id": conn_id,
-                "service": open.service.as_str(),
+                "service": service.as_str(),
             }),
         })
         .await;
@@ -5462,6 +5653,288 @@ mod tests {
         ));
     }
 
+    /// Holds every open authorisation of `state`'s relay until dropped.
+    async fn hold_open_authorisations(state: &AppState) -> tokio::sync::OwnedSemaphorePermit {
+        let permits = Arc::clone(state.relay.open_authorisations());
+        let all = permits.available_permits() as u32;
+        permits.acquire_many_owned(all).await.unwrap()
+    }
+
+    /// Feeds one frame to `handle_text` as the socket's read loop would.
+    async fn feed(
+        state: &AppState,
+        authed: &Authed,
+        connection: Uuid,
+        work: &mut SocketWork,
+        frame: RelayFrame,
+    ) {
+        handle_text(
+            state,
+            authed,
+            connection,
+            work,
+            &serde_json::to_string(&frame).unwrap(),
+        )
+        .await;
+    }
+
+    /// The errors waiting in `rx`, as `conn_id:code`.
+    fn errors_in(rx: &mut Outbox) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let RelayServerEvent::Error { conn_id, error } = event {
+                seen.push(format!("{}:{}", conn_id.unwrap_or_default(), error.code));
+            }
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn opens_waiting_for_authorisation_are_bounded_per_socket_and_hold_bounded_data() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 256);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&client, log_tx);
+        let held = hold_open_authorisations(&state).await;
+        let machine = Uuid::now_v7().to_string();
+
+        for n in 0..MAX_PENDING_OPENS {
+            feed(
+                &state,
+                &client,
+                connection,
+                &mut work,
+                RelayFrame::open(format!("c{n}"), machine.clone()),
+            )
+            .await;
+        }
+        feed(
+            &state,
+            &client,
+            connection,
+            &mut work,
+            RelayFrame::open("one-more", machine.clone()),
+        )
+        .await;
+        assert_eq!(errors_in(&mut rx), ["one-more:relay_backpressure"]);
+
+        // One opening session holds at most PENDING_OPEN_BYTES (counted as
+        // the outbox counts a frame, about 87 KiB each here).
+        let chunk = 64 * 1024;
+        for _ in 0..3 {
+            feed(
+                &state,
+                &client,
+                connection,
+                &mut work,
+                RelayFrame::data("c0", vec![7; chunk]),
+            )
+            .await;
+        }
+        {
+            let pending = pending_opens(&work.pending);
+            let c0 = &pending.opens["c0"].current;
+            assert_eq!(c0.frames.len(), 2, "the third frame was not dropped");
+            assert!(c0.bytes <= PENDING_OPEN_BYTES);
+        }
+        // All of a socket's opening sessions hold at most
+        // PENDING_SOCKET_BYTES together.
+        for n in 1..MAX_PENDING_OPENS {
+            for _ in 0..2 {
+                feed(
+                    &state,
+                    &client,
+                    connection,
+                    &mut work,
+                    RelayFrame::data(format!("c{n}"), vec![7; chunk]),
+                )
+                .await;
+            }
+        }
+        {
+            let pending = pending_opens(&work.pending);
+            let held_bytes: usize = pending
+                .opens
+                .values()
+                .map(|entry| entry.current.bytes)
+                .sum();
+            assert_eq!(pending.bytes, held_bytes);
+            assert!(pending.bytes <= PENDING_SOCKET_BYTES, "{}", pending.bytes);
+            assert!(
+                pending.bytes + frame_cost(&RelayFrame::data("c9", vec![7; chunk]))
+                    > PENDING_SOCKET_BYTES
+            );
+        }
+        assert!(
+            errors_in(&mut rx).is_empty(),
+            "a dropped data frame was answered"
+        );
+
+        // Once let through, every open fails on the absent database; what
+        // they held goes with them.
+        drop(held);
+        while work.opens.join_next().await.is_some() {}
+        let pending = pending_opens(&work.pending);
+        assert!(pending.opens.is_empty());
+        assert_eq!(pending.bytes, 0);
+        drop(pending);
+        assert_eq!(errors_in(&mut rx).len(), MAX_PENDING_OPENS);
+    }
+
+    #[tokio::test]
+    async fn a_reopen_after_a_close_waits_behind_the_open_still_authorising() {
+        // ADR-089 lets a peer reuse a closed conn_id. Open, data, close,
+        // open again on one id, all before the first open is answered: the
+        // second open and its data wait their turn instead of being refused.
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 64);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&client, log_tx);
+        let held = hold_open_authorisations(&state).await;
+        let machine = Uuid::now_v7().to_string();
+
+        for frame in [
+            RelayFrame::open("c", machine.clone()),
+            RelayFrame::data("c", vec![1]),
+            RelayFrame::close("c"),
+            RelayFrame::data("c", vec![9]),
+            RelayFrame::open("c", machine.clone()),
+            RelayFrame::data("c", vec![2]),
+        ] {
+            feed(&state, &client, connection, &mut work, frame).await;
+        }
+        assert!(errors_in(&mut rx).is_empty(), "the reopen was refused");
+        {
+            let pending = pending_opens(&work.pending);
+            let entry = &pending.opens["c"];
+            assert_eq!(
+                entry.current.frames.len(),
+                1,
+                "data after the close was kept"
+            );
+            assert_eq!(entry.current.frames[0].payload, [1]);
+            assert!(entry.current.close);
+            let next = entry.next.as_ref().expect("the reopen waits");
+            assert_eq!(next.frames.len(), 1);
+            assert_eq!(next.frames[0].payload, [2]);
+            assert!(!next.close);
+        }
+        // One successor at most: a third open while both wait is refused.
+        feed(
+            &state,
+            &client,
+            connection,
+            &mut work,
+            RelayFrame::open("c", machine.clone()),
+        )
+        .await;
+        assert_eq!(errors_in(&mut rx), ["c:conn_id_in_use"]);
+
+        // Both opens are then answered, the first one first.
+        drop(held);
+        while work.opens.join_next().await.is_some() {}
+        let errors = errors_in(&mut rx);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().all(|error| error.starts_with("c:")));
+        let pending = pending_opens(&work.pending);
+        assert!(pending.opens.is_empty());
+        assert_eq!(pending.bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_authorisations_are_bounded_relay_wide() {
+        // The relay takes at most half its pool for opens, and an open that
+        // waits too long for a turn is refused as backpressure.
+        assert_eq!(
+            RelayHub::with_open_authorisations(16 / 2)
+                .open_authorisations()
+                .available_permits(),
+            8
+        );
+        assert_eq!(
+            RelayHub::with_open_authorisations(0)
+                .open_authorisations()
+                .available_permits(),
+            1
+        );
+
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 64);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&client, log_tx);
+        let machine = Uuid::now_v7().to_string();
+
+        let held = hold_open_authorisations(&state).await;
+        feed(
+            &state,
+            &client,
+            connection,
+            &mut work,
+            RelayFrame::open("late", machine.clone()),
+        )
+        .await;
+        tokio::time::sleep(OPEN_PERMIT_WAIT + Duration::from_millis(1)).await;
+        while work.opens.join_next().await.is_some() {}
+        assert_eq!(errors_in(&mut rx), ["late:relay_backpressure"]);
+
+        // An open held behind the limit runs once a turn is free: it reaches
+        // the (absent) database only then.
+        feed(
+            &state,
+            &client,
+            connection,
+            &mut work,
+            RelayFrame::open("waits", machine.clone()),
+        )
+        .await;
+        tokio::time::sleep(OPEN_PERMIT_WAIT / 2).await;
+        assert!(errors_in(&mut rx).is_empty(), "the open ran without a turn");
+        drop(held);
+        while work.opens.join_next().await.is_some() {}
+        let errors = errors_in(&mut rx);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("waits:"));
+        assert_ne!(errors[0], "waits:relay_backpressure");
+    }
+
+    #[tokio::test]
+    async fn oversized_open_and_hello_payloads_are_refused() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let (daemon_peer, mut rx) = peer(
+            daemon.device.id,
+            daemon.user.id,
+            daemon.device.machine_id,
+            64,
+        );
+        let connection = daemon_peer.connection_id;
+        state.relay.register(daemon_peer).await;
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&daemon, log_tx);
+        let mut open =
+            RelayFrame::open_service("big", Uuid::now_v7().to_string(), RelayService::SecureMcp);
+        open.payload
+            .extend(std::iter::repeat_n(b' ', OPEN_PAYLOAD_BYTES));
+        feed(&state, &daemon, connection, &mut work, open).await;
+        let hello = RelayFrame {
+            conn_id: String::new(),
+            kind: RelayFrameKind::Hello,
+            payload: vec![b' '; HELLO_PAYLOAD_BYTES + 1],
+        };
+        feed(&state, &daemon, connection, &mut work, hello).await;
+        assert_eq!(errors_in(&mut rx), ["big:open_invalid", ":hello_too_large"]);
+        assert!(pending_opens(&work.pending).opens.is_empty());
+    }
+
     #[tokio::test]
     async fn a_payload_over_the_frame_limit_is_refused() {
         let state = inert_state_with(|config| config.relay_max_frame_bytes = 8);
@@ -6382,7 +6855,11 @@ mod tests {
         })
         .await
         .expect("the configured cap never held a frame back");
-        let queue = state.relay.activity.queue(&key).expect("the computer's queue");
+        let queue = state
+            .relay
+            .activity
+            .queue(&key)
+            .expect("the computer's queue");
         assert_eq!(queue.len(), 1, "the capped frame is not waiting");
         drop(socket);
         task.await.unwrap();

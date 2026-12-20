@@ -6146,6 +6146,113 @@ async fn frames_pipelined_behind_an_open_reach_the_daemon_after_it_in_order() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_conn_id_closed_and_reopened_while_its_open_is_authorised_reaches_the_daemon_in_order() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    // ADR-089 lets a client reuse a closed conn_id. Open, data, close, open
+    // again and more data, all sent while the first open's authorisation is
+    // still held (ADR-218): the daemon gets every frame, in the order sent,
+    // and the client is refused nothing.
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("reopen"), &subject).await;
+    let browser = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    sqlx::query("INSERT INTO machine_devices (machine_id, device_id) VALUES ($1, $2)")
+        .bind(machine_id)
+        .bind(browser.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut host = relay_socket(&base, &daemon).await;
+    next_event(&mut host, is_snapshot).await;
+    let mut tab = relay_socket(&base, &browser).await;
+    synced(&mut tab).await;
+
+    // Every open authorisation on the relay is held, so the first open
+    // waits before its database check.
+    let permits = Arc::clone(state.relay.open_authorisations());
+    let all = permits.available_permits() as u32;
+    let held = permits.acquire_many_owned(all).await.unwrap();
+    for frame in [
+        RelayFrame::open("again", machine_id.to_string()),
+        RelayFrame::data("again", vec![1; 4]),
+        RelayFrame::close("again"),
+        RelayFrame::open("again", machine_id.to_string()),
+        RelayFrame::data("again", vec![2; 4]),
+    ] {
+        send_frame(&mut tab, &frame).await;
+    }
+    // A ping behind them is answered while the open still waits, so the
+    // relay has read them all.
+    send_frame(
+        &mut tab,
+        &RelayFrame {
+            conn_id: "read".into(),
+            kind: RelayFrameKind::Ping,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let event = next_event(&mut tab, |event| {
+        matches!(event, RelayServerEvent::Error { .. })
+            || matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Ping)
+    })
+    .await;
+    assert!(
+        matches!(event, RelayServerEvent::Frame { .. }),
+        "the reopen was refused: {event:?}"
+    );
+    assert!(!state.relay.has_session("again"), "the open ran while held");
+    drop(held);
+
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        let RelayServerEvent::Frame { frame } = next_event(
+            &mut host,
+            |event| matches!(event, RelayServerEvent::Frame { frame } if frame.conn_id == "again"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        seen.push(match frame.kind {
+            RelayFrameKind::Data => format!("data:{}", frame.payload[0]),
+            kind => format!("{kind:?}"),
+        });
+    }
+    assert_eq!(seen, ["Open", "data:1", "Close", "Open", "data:2"]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.relay.has_session("again") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second session is registered");
+    // Nothing was answered as an error.
+    send_frame(
+        &mut tab,
+        &RelayFrame {
+            conn_id: "after".into(),
+            kind: RelayFrameKind::Ping,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let event = next_event(&mut tab, |event| {
+        matches!(event, RelayServerEvent::Error { .. })
+            || matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Ping)
+    })
+    .await;
+    assert!(
+        matches!(event, RelayServerEvent::Frame { .. }),
+        "the client got an error: {event:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_stopping_relay_closes_sockets_with_1012_and_exits() {
     use futures::StreamExt as _;
     use tokio_tungstenite::tungstenite::Message;
