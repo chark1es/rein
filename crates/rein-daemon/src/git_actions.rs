@@ -471,31 +471,52 @@ fn commit_changes_blocking(
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
     let base;
-    let mut args = vec!["--literal-pathspecs", "diff"];
+    let mut read_index = None;
+    let mut args = vec!["--literal-pathspecs"];
     if include_unstaged || paths.is_some() {
         base = diff_base(workspace)?;
-        args.push(&base);
+        read_index = git::refreshed_index(workspace, INPUT_TIMEOUT);
+        args.extend([
+            worktree_diff_command(read_index.as_ref(), "diff-index"),
+            base.as_str(),
+        ]);
     } else {
-        args.push("--cached");
+        args.extend(["diff", "--cached"]);
     }
-    args.extend(["--name-status", "-z", "--no-renames", "--relative"]);
+    // Plumbing prints `--raw` records, so a stat-only change can be dropped
+    // the way porcelain drops it ([`git::content_changes`]).
+    let format = if read_index.is_some() {
+        "--raw"
+    } else {
+        "--name-status"
+    };
+    args.extend([format, "-z", "--no-renames", "--relative"]);
     if let Some(paths) = &paths {
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
     }
-    let output = git_bytes(workspace, &args, INPUT_TIMEOUT)?;
+    let output = worktree_bytes(workspace, read_index.as_ref(), &args, INPUT_TIMEOUT)?;
     let mut changes = Vec::new();
-    let mut records = output
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty());
-    while let Some(status) = records.next() {
-        if let Some(path) = records.next().and_then(utf8_path) {
-            changes.push((
-                fallback::Change::from_status(status.first().copied().unwrap_or(b'M')),
-                path,
-            ));
+    if read_index.is_some() {
+        for record in git::content_changes(workspace, &output, INPUT_TIMEOUT) {
+            if let Some(path) = utf8_path(&record.path) {
+                changes.push((fallback::Change::from_status(record.status), path));
+            }
+        }
+    } else {
+        let mut records = output
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty());
+        while let Some(status) = records.next() {
+            if let Some(path) = records.next().and_then(utf8_path) {
+                changes.push((
+                    fallback::Change::from_status(status.first().copied().unwrap_or(b'M')),
+                    path,
+                ));
+            }
         }
     }
+    drop(read_index);
     if include_unstaged {
         let mut untracked = nul_paths(git_bytes(
             workspace,
@@ -670,6 +691,30 @@ fn git_opt(workspace: &Path, args: &[&str], limit: Duration) -> Option<String> {
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
 fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitActionError> {
     git_read(workspace, args, limit).map_err(GitActionError::Git)
+}
+
+/// The git command for a read of the working tree (ADR-207): the plumbing
+/// `plumbing` (`diff-files` or `diff-index`) when it can read through a
+/// refreshed private index, which never writes the checkout's own index or
+/// takes `index.lock`. Without one ([`git::refreshed_index`] gave up) it is
+/// porcelain `diff`, which answers the same question as git itself would.
+fn worktree_diff_command(index: Option<&git::ReadIndex>, plumbing: &'static str) -> &'static str {
+    if index.is_some() { plumbing } else { "diff" }
+}
+
+/// [`git_bytes`] for a read of the working tree: through `index` when there
+/// is one (see [`worktree_diff_command`]).
+fn worktree_bytes(
+    workspace: &Path,
+    index: Option<&git::ReadIndex>,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Vec<u8>, GitActionError> {
+    match index {
+        Some(index) => git::run_bytes_with_index(workspace, index.path(), args, limit)
+            .map_err(GitActionError::Git),
+        None => git_bytes(workspace, args, limit),
+    }
 }
 
 /// Runs a git write, retrying briefly while `retry_on` finds a lock it may
@@ -899,11 +944,31 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         &["diff", "--cached", "--relative", "--name-status", "-z"],
         STATUS_TIMEOUT,
     )?);
-    let unstaged = name_status_paths(git_bytes(
-        workspace,
-        &["diff", "--relative", "--name-status", "-z"],
-        STATUS_TIMEOUT,
-    )?);
+    // Plumbing through a refreshed private index: porcelain `git diff` saves
+    // its stat refresh under `index.lock` even with optional locks off, and
+    // an agent's `git add` or `commit` then fails on that lock (ADR-207).
+    let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
+    let unstaged = match &read_index {
+        Some(index) => {
+            let raw = git::run_bytes_with_index(
+                workspace,
+                index.path(),
+                &["diff-files", "--relative", "--raw", "-z"],
+                STATUS_TIMEOUT,
+            )
+            .map_err(GitActionError::Git)?;
+            git::content_changes(workspace, &raw, STATUS_TIMEOUT)
+                .into_iter()
+                .filter_map(|record| utf8_path(&record.path))
+                .collect()
+        }
+        None => name_status_paths(git_bytes(
+            workspace,
+            &["diff", "--relative", "--name-status", "-z"],
+            STATUS_TIMEOUT,
+        )?),
+    };
+    drop(read_index);
     let untracked = nul_paths(git_bytes(
         workspace,
         &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -2270,17 +2335,23 @@ fn commit_input_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
-    let mut args = vec!["--literal-pathspecs", "diff"];
+    let mut args = vec!["--literal-pathspecs"];
     // A named path is committed with `--only`, which records its working-tree
     // content whether or not it was staged. Describe that, not just the index.
     // A repository with no commits has no `HEAD` to compare with; the empty
-    // tree is the same baseline git uses for a first commit.
+    // tree is the same baseline git uses for a first commit. The working tree
+    // is read through a refreshed private index (ADR-207).
     let base;
+    let mut read_index = None;
     if include_unstaged || paths.is_some() {
         base = diff_base(workspace)?;
-        args.push(&base);
+        read_index = git::refreshed_index(workspace, INPUT_TIMEOUT);
+        args.extend([
+            worktree_diff_command(read_index.as_ref(), "diff-index"),
+            base.as_str(),
+        ]);
     } else {
-        args.push("--cached");
+        args.extend(["diff", "--cached"]);
     }
     args.extend([
         "--no-color",
@@ -2298,7 +2369,7 @@ fn commit_input_blocking(
         numstat.push("--");
         numstat.extend(paths.iter().map(String::as_str));
     }
-    let plan = plan_diff(&git_bytes(workspace, &numstat, INPUT_TIMEOUT).map_err(
+    let plan = plan_diff(&worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT).map_err(
         |error| match error {
             GitActionError::Git(message) => {
                 GitActionError::Git(format!("could not read the diff: {message}"))
@@ -2314,7 +2385,13 @@ fn commit_input_blocking(
         // Line counts do not bound bytes: a one-line minified bundle or JSON
         // dump counts `+1`. The read keeps only what the message can use and
         // drains the rest without holding it.
-        let (patch, _cut) = git_read_capped(workspace, &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES)
+        let (patch, _cut) = git_read_capped(
+            workspace,
+            read_index.as_ref(),
+            &args,
+            INPUT_TIMEOUT,
+            DIFF_READ_MAX_BYTES,
+        )
             .map_err(|error| match error {
             GitActionError::Git(message) => {
                 GitActionError::Git(format!("could not read the diff: {message}"))
@@ -2503,12 +2580,16 @@ const DIFF_READ_MAX_BYTES: usize = DIFF_MAX_CHARS * 4 + 1024;
 /// bytes and whether they were cut.
 fn git_read_capped(
     workspace: &Path,
+    index: Option<&git::ReadIndex>,
     args: &[&str],
     limit: Duration,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, bool), GitActionError> {
     use std::process::Stdio;
     let mut command = git::git_command();
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index.path());
+    }
     command
         .arg("-C")
         .arg(workspace)

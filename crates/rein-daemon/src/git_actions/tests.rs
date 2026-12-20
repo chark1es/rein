@@ -1186,7 +1186,7 @@ fn commit_input_bounds_a_huge_single_line_file_by_bytes() {
         "dist/app.min.js",
     ];
     let (patch, cut) =
-        git_read_capped(repo.path(), &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES).expect("read");
+        git_read_capped(repo.path(), None, &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES).expect("read");
     assert!(cut, "the patch was not cut");
     assert_eq!(patch.len(), DIFF_READ_MAX_BYTES);
 
@@ -2781,5 +2781,142 @@ mod lock_retry_unix {
         let fake = fake_git(hook.path(), 100, 1, held);
         let error = with_git(fake, || push(hook.path())).expect_err("hook");
         assert!(!matches!(error, GitActionError::Locked { .. }), "{error:?}");
+    }
+}
+
+/// Gives `name` an old mtime without changing its content, as a formatter
+/// no-op, a stash and pop, or a branch switch and back would.
+fn touch(repo: &Repo, name: &str) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(repo.path().join(name))
+        .expect("open");
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .expect("set mtime");
+}
+
+/// The checkout's index file: its bytes and its identity on disk.
+fn index_state(repo: &Repo) -> (Vec<u8>, Option<std::time::SystemTime>, Option<u64>) {
+    let index = repo.path().join(".git/index");
+    let meta = std::fs::metadata(&index).expect("index");
+    #[cfg(unix)]
+    let inode = Some(std::os::unix::fs::MetadataExt::ino(&meta));
+    #[cfg(not(unix))]
+    let inode = None;
+    (
+        std::fs::read(&index).expect("read index"),
+        meta.modified().ok(),
+        inode,
+    )
+}
+
+/// Porcelain `git diff` saves its stat refresh to the index under
+/// `index.lock` even with `GIT_OPTIONAL_LOCKS=0`, so a status read beside an
+/// agent's `git add` made that git fail on the lock (ADR-207, t3code #35770).
+/// No read of the working tree may write the checkout's index.
+#[test]
+fn status_and_commit_input_reads_never_write_the_index() {
+    let repo = Repo::new();
+    touch(&repo, "a.txt");
+    repo.write("b.txt", "unstaged\n");
+    // The refresh a read makes is swapped in at most every few seconds; hold
+    // it off so only the read itself is watched.
+    git::hold_swaps(repo.path());
+    let before = index_state(&repo);
+
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.unstaged.paths, vec!["b.txt".to_owned()]);
+    assert_eq!(index_state(&repo), before, "the status read wrote the index");
+
+    let changes = commit_changes_blocking(repo.path(), true, None).expect("changes");
+    let paths: Vec<_> = changes.iter().map(|(_, path)| path.as_str()).collect();
+    assert_eq!(paths, ["b.txt"]);
+    let input = commit_input_blocking(repo.path(), true, None).expect("input");
+    assert!(input.diff.contains("unstaged"), "{}", input.diff);
+    assert!(!input.diff.contains("a.txt"), "{}", input.diff);
+    let named = commit_input_blocking(repo.path(), false, Some(&["a.txt".to_owned(), "b.txt".to_owned()]));
+    assert!(named.expect("named input").diff.contains("b.txt"));
+    assert_eq!(index_state(&repo), before, "a commit input read wrote the index");
+}
+
+/// Another git holding `index.lock` (an agent's `git add`) neither fails
+/// the read nor loses its lock.
+#[test]
+fn a_held_index_lock_does_not_fail_a_status_read() {
+    let repo = Repo::new();
+    touch(&repo, "a.txt");
+    repo.write("b.txt", "unstaged\n");
+    repo.write("new.txt", "untracked\n");
+    let lock = repo.path().join(".git/index.lock");
+    std::fs::write(&lock, "held").expect("lock");
+    let before = index_state(&repo);
+
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.unstaged.paths, vec!["b.txt".to_owned()]);
+    assert_eq!(status.untracked.paths, vec!["new.txt".to_owned()]);
+    assert_eq!(std::fs::read_to_string(&lock).expect("lock"), "held");
+    assert_eq!(index_state(&repo), before);
+}
+
+/// The plumbing reads answer what porcelain `git diff` answered: touched but
+/// unchanged files, a CRLF checkout of an LF blob, deletions, an
+/// intent-to-add file and a subfolder workspace.
+#[test]
+fn working_tree_reads_match_porcelain_diff() {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "*.txt text=auto\n");
+    repo.write("crlf.txt", "one\ntwo\n");
+    repo.write("sub/c.txt", "c\n");
+    repo.write("sub/d.txt", "d\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "More files"]);
+    touch(&repo, "a.txt");
+    touch(&repo, "sub/d.txt");
+    repo.write("crlf.txt", "one\r\ntwo\r\n");
+    touch(&repo, "crlf.txt");
+    repo.write("b.txt", "changed\n");
+    repo.write("sub/c.txt", "changed\n");
+    std::fs::remove_file(repo.path().join("sub/d.txt")).expect("remove");
+    repo.write("sub/new.txt", "new\n");
+    repo.git(&["add", "-N", "sub/new.txt"]);
+    git::hold_swaps(repo.path());
+
+    for workspace in [repo.path().to_path_buf(), repo.path().join("sub")] {
+        let unstaged = status_blocking(&workspace).expect("status").unstaged.paths;
+        let changes: Vec<String> = commit_changes_blocking(&workspace, true, None)
+            .expect("changes")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        // Porcelain last: it rewrites the index.
+        let porcelain = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(output.status.success());
+            name_status_paths(output.stdout)
+        };
+        let mut want_changes =
+            porcelain(&["diff", "HEAD", "--name-status", "-z", "--no-renames", "--relative"]);
+        want_changes.extend(nul_paths(
+            Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                .output()
+                .expect("git")
+                .stdout,
+        ));
+        assert_eq!(
+            unstaged,
+            porcelain(&["diff", "--relative", "--name-status", "-z"]),
+            "{}",
+            workspace.display()
+        );
+        assert_eq!(changes, want_changes, "{}", workspace.display());
+        assert!(!unstaged.iter().any(|path| path.ends_with("a.txt") || path.contains("crlf")));
     }
 }
