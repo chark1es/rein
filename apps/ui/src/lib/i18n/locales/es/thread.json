@@ -725,6 +725,7 @@
   "attachmentsLeftOut": {
     "title_one": "{{count, number}} archivo no se adjuntó",
     "title_other": "{{count, number}} archivos no se adjuntaron",
+    "title_many": "{{count, number}} archivos no se adjuntaron",
     "description": "Un mensaje puede llevar {{max}} archivos adjuntos. Quita uno para añadir más."
   }
 }
