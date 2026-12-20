@@ -492,8 +492,13 @@
         "nameRequired": "A name is required; it becomes the tool namespace.",
         "urlRequired": "An HTTP or SSE server needs a URL.",
         "commandRequired": "A stdio server needs a command.",
-        "refused": "The daemon refused the configuration. The previous one is unchanged."
-      }
+        "refused": "The daemon refused the configuration. The previous one is unchanged.",
+        "nameTaken": "An MCP server with this name already exists. Choose another name.",
+        "gone": "This MCP server no longer exists. It was removed somewhere else, so there is nothing to save.",
+        "changed": "This MCP server was changed somewhere else after you opened it. Reload to see that version, then make your change again."
+      },
+      "reload": "Reload",
+      "renameNeedsUpdate": "Update rein on this computer to rename a server."
     },
     "import": {
       "title": "Import MCP servers",

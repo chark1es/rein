@@ -19,7 +19,6 @@ import type {
   HarnessKind,
   HostId,
   McpImportConflict,
-  McpServerInput,
   McpServerView,
   McpSharePolicy,
   McpTestCallResult,
@@ -31,18 +30,21 @@ import { HARNESS_LABELS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
+import { mcpServerChanged, normaliseMcpName, transportChanged } from "./editor";
 import { type ConflictChoice, conflictResolution } from "./labels";
 import {
   applyMcpImport,
+  createMcpServer,
   detectMcpImports,
   getMcpState,
   loadMcpTools,
   type McpHarnessScan,
+  mcpEditsSupported,
   removeMcpServer,
   resolveMcpConflict,
   shareMcpServer,
   testMcpTool,
-  upsertMcpServer,
+  updateMcpServer,
   useDetectedMcpImports,
   useMcp,
 } from "./store";
@@ -121,27 +123,63 @@ export function McpServerDialog({
   const [secrets, setSecrets] = useState<SecretRow[]>([newSecretRow()]);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<
-    "nameRequired" | "urlRequired" | "commandRequired" | "refused" | null
+    "nameRequired" | "urlRequired" | "commandRequired" | "refused" | "nameTaken" | null
   >(null);
+  // Editing: the server as the form was filled from it. Saves are checked
+  // against it, so a server removed or changed elsewhere since is never
+  // brought back or reverted (t3code #52292, #52388).
+  const [base, setBase] = useState<McpServerView | null>(server);
+  // Once the server is gone the editor stays refused, even if a server with
+  // the same name appears later: that is another server.
+  const [gone, setGone] = useState(false);
+  const [changedOnSave, setChangedOnSave] = useState(false);
+  // Only the server this dialog was opened for: a base left from an earlier
+  // opening never marks this one gone or changed.
+  const editing = base && server && base.id === server.id ? base : null;
+  const editingId = editing?.id ?? null;
+  const live = useMcp((state) =>
+    editingId ? (state.servers.find((entry) => entry.id === editingId) ?? null) : null,
+  );
+  const listReady = useMcp((state) => !state.loading && state.error === null);
+  const changed = Boolean(editing && live && mcpServerChanged(editing, live)) || changedOnSave;
+  const canRename = !server || mcpEditsSupported();
 
-  useEffect(() => {
-    if (!open) return;
-    const transport = server?.transport;
-    setName(server?.name ?? "");
+  const fill = useCallback((from: McpServerView | null) => {
+    const transport = from?.transport;
+    setName(from?.name ?? "");
     setKind(transport?.type ?? "stdio");
     setCommand(transport?.type === "stdio" ? transport.command : "");
     setArgs(transport?.type === "stdio" ? transport.args.join("\n") : "");
     setCwd(transport?.type === "stdio" ? (transport.cwd ?? "") : "");
     setUrl(transport && transport.type !== "stdio" ? transport.url : "");
     setSecrets(secretRows(transport));
+    setBase(from);
+    setChangedOnSave(false);
     setProblem(null);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    fill(server);
+    setGone(false);
     setSaving(false);
-  }, [open, server]);
+  }, [open, server, fill]);
+
+  useEffect(() => {
+    if (open && editingId && !live && listReady) setGone(true);
+  }, [open, editingId, live, listReady]);
+
+  // Fills the form again from the version saved elsewhere.
+  const reload = () => {
+    if (live) fill(live);
+  };
 
   const isStdio = kind === "stdio";
   const secretKind = isStdio ? "env" : "headers";
 
   const submit = async () => {
+    // An edit is never saved as an Add.
+    if (server && !editing) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setProblem("nameRequired");
@@ -178,20 +216,28 @@ export function McpServerDialog({
             value: row.value === "" ? null : row.value,
           })),
         };
-    const input: McpServerInput = {
-      name: trimmed,
-      transport,
-      tags: server?.tags ?? [],
-      enabled: server?.enabled ?? { by_harness: [], by_machine: [] },
-    };
     setSaving(true);
-    const saved = await upsertMcpServer(input);
+    setProblem(null);
+    const result = editing
+      ? await updateMcpServer(editing, {
+          ...(canRename && normaliseMcpName(trimmed) !== editing.name ? { name: trimmed } : {}),
+          ...(transportChanged(editing.transport, transport) ? { transport } : {}),
+        })
+      : await createMcpServer({
+          name: trimmed,
+          transport,
+          tags: [],
+          enabled: { by_harness: [], by_machine: [] },
+        });
     setSaving(false);
-    if (saved) {
+    if (result.ok) {
       onClose();
-      onSaved?.(saved.name);
-    } else setProblem("refused");
+      onSaved?.(result.server.name);
+    } else if (result.reason === "gone") setGone(true);
+    else if (result.reason === "changed") setChangedOnSave(true);
+    else setProblem(result.reason === "nameTaken" ? "nameTaken" : "refused");
   };
+  const blocked = Boolean(server) && (gone || changed);
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
@@ -234,7 +280,14 @@ export function McpServerDialog({
                 placeholder="github"
                 autoComplete="off"
                 spellCheck={false}
+                readOnly={!canRename}
+                aria-describedby={canRename ? undefined : "mcp-name-hint"}
               />
+              {canRename ? null : (
+                <span id="mcp-name-hint" className="text-xs text-[var(--fg-3)]">
+                  {t("mcp.server.renameNeedsUpdate")}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-col gap-1">
@@ -372,13 +425,27 @@ export function McpServerDialog({
             {problem ? (
               <div className="q-banner err">{t(`mcp.server.problems.${problem}`)}</div>
             ) : null}
+            {server && gone ? (
+              <div className="q-banner err" role="alert">
+                {t("mcp.server.problems.gone")}
+              </div>
+            ) : server && changed ? (
+              <div className="q-banner wrap" role="alert" style={{ margin: 0 }}>
+                <span className="grow">{t("mcp.server.problems.changed")}</span>
+                {live ? (
+                  <Button variant="link" onClick={reload}>
+                    {t("mcp.server.reload")}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
             {t("common:cancel")}
           </Button>
-          <Button onClick={() => void submit()} disabled={saving}>
+          <Button onClick={() => void submit()} disabled={saving || blocked}>
             {saving ? t("common:saving") : server ? t("common:saveChanges") : t("mcp.server.add")}
           </Button>
         </DialogFooter>

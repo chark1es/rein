@@ -19,7 +19,9 @@ vi.mock("@/features/mcp/store", () => ({
   resolveMcpConflict: vi.fn(),
   shareMcpServer: vi.fn(),
   testMcpTool: vi.fn(),
-  upsertMcpServer: vi.fn(),
+  createMcpServer: vi.fn(),
+  mcpEditsSupported: () => true,
+  updateMcpServer: vi.fn(),
   useMcp: () => ({}),
 }));
 

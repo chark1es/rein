@@ -447,6 +447,10 @@
       "message": "Este ordenador no puede verificar el punto de control anterior al turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir."
     },
+    "mcpEditsUnsupported": {
+      "message": "Este ordenador no puede comprobar los cambios hechos en otro lugar a los servidores MCP.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a guardar."
+    },
     "guardedDeleteUnsupported": {
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir. No se borró nada."

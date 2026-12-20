@@ -3,7 +3,9 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { McpConflictResolution } from "./McpConflictResolution";
+import type { McpServerExpected } from "./McpServerExpected";
 import type { McpServerInput } from "./McpServerInput";
+import type { McpServerPatch } from "./McpServerPatch";
 import type { McpSharePolicy } from "./McpSharePolicy";
 import type { McpSyncResolution } from "./McpSyncResolution";
 import type { OutsideAgentLevel } from "./OutsideAgentLevel";
@@ -12,8 +14,11 @@ import type { ThreadId } from "./ThreadId";
 /**
  * One MCP operation from the UI.
  *
- * Every mutation is idempotent by name: adding an existing name updates it,
- * removing a missing name is an error the UI can show as "already gone".
+ * Every mutation is idempotent by name: adding an existing name with
+ * [`McpRequest::Upsert`] updates it, removing a missing name is an error the
+ * UI can show as "already gone". Editors use [`McpRequest::Create`] and
+ * [`McpRequest::Update`] instead, which never overwrite or bring back a
+ * server changed elsewhere.
  */
 export type McpRequest = { "type": "list_servers" } | { "type": "upsert", 
 /**
@@ -235,4 +240,20 @@ tool_call_id: string,
 /**
  * A `ui://` resource URI on the app's own server.
  */
-uri: string, };
+uri: string, } | { "type": "create", 
+/**
+ * Full configuration.
+ */
+input: McpServerInput, } | { "type": "update", 
+/**
+ * [`McpServerView::id`] of the server the editor opened.
+ */
+id: string, 
+/**
+ * What the editor showed when it opened.
+ */
+expected: McpServerExpected, 
+/**
+ * The fields it changed.
+ */
+patch: McpServerPatch, };
