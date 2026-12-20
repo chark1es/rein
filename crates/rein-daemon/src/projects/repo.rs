@@ -29,15 +29,20 @@ pub fn described(mut project: Project) -> Project {
 /// two servers on one name are two forges, and their repositories differ.
 pub fn repo_key(folder: &Path) -> Option<String> {
     let config = std::fs::read_to_string(common_git_dir(folder)?.join("config")).ok()?;
-    let url = remote_url(&config)?;
-    let parsed = rein_forge::remote::parse_remote(&url)?;
+    remote_key(&remote_url(&config)?)
+}
+
+/// A remote URL normalised as [`repo_key`] names it (`host/owner/repo`).
+/// Memory's project identity uses the same form (ADR-247).
+pub fn remote_key(url: &str) -> Option<String> {
+    let parsed = rein_forge::remote::parse_remote(url)?;
     let host = parsed.host.to_ascii_lowercase();
     let path = if CASE_INSENSITIVE_FORGES.contains(&host.as_str()) {
         parsed.path.to_lowercase()
     } else {
         parsed.path
     };
-    let host = match explicit_port(&url) {
+    let host = match explicit_port(url) {
         Some(port) => format!("{host}:{port}"),
         None => host,
     };

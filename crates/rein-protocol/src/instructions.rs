@@ -66,6 +66,24 @@ pub struct InstructionLayer {
     /// When it was last saved.
     #[ts(optional = nullable)]
     pub updated_at: Option<DateTime<Utc>>,
+    /// Project layers: the other layers of projects merged into this one
+    /// (ADR-247). This layer wins; the editor offers to merge them. Older
+    /// daemons did not send it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<InstructionMergedLayer>>")]
+    pub merged_layers: Vec<InstructionMergedLayer>,
+}
+
+/// A layer of a project merged into another (ADR-247).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct InstructionMergedLayer {
+    /// The merged project.
+    pub project: InstructionProject,
+    /// Its text.
+    pub body: String,
+    /// Its stored revision, for clearing it after a merge.
+    #[ts(type = "number")]
+    pub revision: u64,
 }
 
 /// One saved version of a layer.

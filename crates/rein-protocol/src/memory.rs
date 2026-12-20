@@ -776,6 +776,11 @@ pub struct MemoryProject {
     pub excluded: bool,
     /// How many memories it holds.
     pub memory_count: u32,
+    /// Its identity (ADR-247): remotes, aliases, a fork kept apart. Older
+    /// daemons did not send it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub identity: Option<crate::memory_identity::MemoryProjectIdentity>,
 }
 
 /// This machine's memory settings.
@@ -837,6 +842,14 @@ pub struct MemorySettingsView {
     pub settings: MemorySettings,
     /// Projects memory has seen, with their exclusion switch.
     pub projects: Vec<MemoryProject>,
+    /// What the Memory page suggests about project identity (ADR-247).
+    /// Older daemons did not send it.
+    #[serde(default)]
+    #[ts(
+        optional,
+        as = "Option<Vec<crate::memory_identity::MemoryProjectHint>>"
+    )]
+    pub hints: Vec<crate::memory_identity::MemoryProjectHint>,
     /// Whether this connection may change settings, export memory and
     /// delete all of it (it holds `admin`).
     pub editable: bool,
@@ -1136,6 +1149,12 @@ pub enum MemoryRequest {
         /// Which.
         scope: MemoryDeleteScope,
     },
+    /// A project identity action: link, merge, split a fork, move notes
+    /// (ADR-247).
+    Project {
+        /// The action.
+        action: crate::memory_identity::MemoryProjectAction,
+    },
 }
 
 impl MemoryRequest {
@@ -1182,6 +1201,7 @@ impl MemoryRequest {
             | Self::SetProjectExcluded { .. }
             | Self::Export
             | Self::DeleteAll { .. } => Admin,
+            Self::Project { action } => action.required_scope(),
         }
     }
 }

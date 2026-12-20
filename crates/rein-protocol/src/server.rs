@@ -1460,6 +1460,11 @@ pub enum ResponseBody {
         /// The settings.
         settings: crate::memory::MemorySettingsView,
     },
+    /// A project identity action was applied (ADR-247).
+    MemoryProject {
+        /// What it did, and the settings after it.
+        outcome: crate::memory_identity::MemoryProjectOutcome,
+    },
     /// Memory counts and storage.
     MemoryStats {
         /// The stats.

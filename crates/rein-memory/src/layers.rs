@@ -155,6 +155,12 @@ impl LayerStore {
         Self { store }
     }
 
+    /// The store the layers live in (its project registry names their
+    /// projects, ADR-247).
+    pub fn store(&self) -> &MemoryStore {
+        &self.store
+    }
+
     /// Every stored layer. There are only a handful, so the daemon keeps
     /// them all in memory and reads this once at start.
     pub async fn all(&self) -> Result<Vec<LayerRow>, MemoryError> {

@@ -57,6 +57,7 @@ pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
+pub mod memory_identity;
 mod notifications;
 pub mod project_config;
 pub mod projects;
@@ -166,9 +167,9 @@ pub use import::{
 pub use instructions::{
     EffectiveInstructions, INSTRUCTION_LAYER_MAX_BYTES, INSTRUCTION_LAYERS_TOTAL_MAX_BYTES,
     InstructionBlock, InstructionBlockState, InstructionChannel, InstructionLayer,
-    InstructionLayerRef, InstructionProject, InstructionPutOutcome, InstructionRefusal,
-    InstructionRevision, InstructionSecretKind, InstructionSource, InstructionsRequest,
-    ThreadInstructionStatus, ThreadInstructions,
+    InstructionLayerRef, InstructionMergedLayer, InstructionProject, InstructionPutOutcome,
+    InstructionRefusal, InstructionRevision, InstructionSecretKind, InstructionSource,
+    InstructionsRequest, ThreadInstructionStatus, ThreadInstructions,
 };
 pub use issues::*;
 pub use local_servers::{
@@ -197,6 +198,10 @@ pub use memory::{
     MemoryRequest, MemoryReviewDecision, MemoryRevision, MemoryScope, MemoryScopeInput,
     MemoryScopeKind, MemorySettings, MemorySettingsUpdate, MemorySettingsView, MemoryStats,
     MemoryStatus, MemoryThreadView, MemoryTier, MemoryVerification,
+};
+pub use memory_identity::{
+    MemoryProjectAction, MemoryProjectHint, MemoryProjectHintKind, MemoryProjectIdentity,
+    MemoryProjectOutcome,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{

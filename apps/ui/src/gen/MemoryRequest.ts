@@ -4,6 +4,7 @@ import type { MemoryDraft } from "./MemoryDraft";
 import type { MemoryFilter } from "./MemoryFilter";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPatch } from "./MemoryPatch";
+import type { MemoryProjectAction } from "./MemoryProjectAction";
 import type { MemoryReviewDecision } from "./MemoryReviewDecision";
 import type { MemorySettingsUpdate } from "./MemorySettingsUpdate";
 import type { ThreadId } from "./ThreadId";
@@ -124,4 +125,8 @@ excluded: boolean, } | { "type": "stats" } | { "type": "export" } | { "type": "d
 /**
  * Which.
  */
-scope: MemoryDeleteScope, };
+scope: MemoryDeleteScope, } | { "type": "project", 
+/**
+ * The action.
+ */
+action: MemoryProjectAction, };
