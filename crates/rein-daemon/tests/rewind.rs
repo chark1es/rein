@@ -1487,25 +1487,32 @@ async fn a_kept_claude_turn_that_wrote_no_reply_survives_the_next_rewind() {
     // A's prompt gets an assistant reply; B's turn fails before writing any
     // assistant frame; C follows. C's provider boundary is B's own tagged
     // prompt, so rewinding C drops only C: B must stay in the provider history
-    // the same way it stays in the thread.
-    let script = r#"#!/bin/sh
-printf '{"type":"system","subtype":"init","session_id":"sess-test","model":"claude-x","tools":[]}\n'
+    // the same way it stays in the thread. B's prompt is named by the uuid
+    // the adapter wrote it with, never its turn id (ADR-214), so the script
+    // keeps that uuid.
+    let written_b = workspace.path().join("written-b");
+    let script = format!(
+        r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"sess-test","model":"claude-x","tools":[]}}\n'
 n=0
 while IFS= read -r line; do
   case "$line" in
     *'"type":"user"'*)
       n=$((n + 1))
       if [ "$n" -eq 2 ]; then
-        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stopped before any reply","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":0}}\n'
+        printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p' > '{written_b}'
+        printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stopped before any reply","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{{"input_tokens":1,"output_tokens":0}}}}\n'
       else
-        printf '{"type":"assistant","uuid":"reply-%s","message":{"role":"assistant","model":"claude-x","content":[{"type":"text","text":"ok"}]}}\n' "$n"
-        printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+        printf '{{"type":"assistant","uuid":"reply-%s","message":{{"role":"assistant","model":"claude-x","content":[{{"type":"text","text":"ok"}}]}}}}\n' "$n"
+        printf '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
       fi
       ;;
   esac
 done
-"#;
-    write_cli_script(&path, script);
+"#,
+        written_b = written_b.display()
+    );
+    write_cli_script(&path, &script);
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let data = tempfile::tempdir().expect("data");
     let adapter = Arc::new(rein_harness::ClaudeCodeHarness::with_install(
@@ -1552,10 +1559,17 @@ done
         .expect("rewind C");
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     let b_tag = b_turn.as_str().trim_start_matches("turn_").to_owned();
+    let b_uuid = std::fs::read_to_string(&written_b).expect("B was written");
+    let b_uuid = b_uuid.trim().to_owned();
+    assert!(!b_uuid.is_empty(), "B was written with a uuid");
+    assert_ne!(
+        b_uuid, b_tag,
+        "B is written under a fresh uuid, not its turn id"
+    );
     assert_eq!(
         meta.pending_rewind,
         Some(PendingRewind::Native {
-            session: SessionRewind::ResumeAtMessage { message: b_tag }
+            session: SessionRewind::ResumeAtMessage { message: b_uuid }
         }),
         "C must cut at B's own prompt so the kept turn is not dropped"
     );
