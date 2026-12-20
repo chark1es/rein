@@ -3499,14 +3499,13 @@ async fn compact_deltas_on(
     through: u64,
     limit: usize,
 ) -> Result<DeltaCompaction, JournalError> {
-    let after: i64 = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM daemon_journal_meta WHERE key = ?",
-    )
-    .bind(DELTAS_COMPACTED_THROUGH)
-    .fetch_optional(&mut *conn)
-    .await?
-    .and_then(|value| value.parse().ok())
-    .unwrap_or(0);
+    let after: i64 =
+        sqlx::query_scalar::<_, String>("SELECT value FROM daemon_journal_meta WHERE key = ?")
+            .bind(DELTAS_COMPACTED_THROUGH)
+            .fetch_optional(&mut *conn)
+            .await?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
     let through = i64::try_from(through).unwrap_or(i64::MAX);
     if after >= through {
         return Ok(DeltaCompaction::default());
@@ -6938,7 +6937,12 @@ mod tests {
     }
 
     /// The streamed deltas of `item_id` in `turn` the journal still holds.
-    async fn deltas_left(journal: &SqliteJournal, thread: &ThreadId, turn: &str, item_id: &str) -> usize {
+    async fn deltas_left(
+        journal: &SqliteJournal,
+        thread: &ThreadId,
+        turn: &str,
+        item_id: &str,
+    ) -> usize {
         journal
             .read_wire_since(thread, 0)
             .await
@@ -6972,7 +6976,11 @@ mod tests {
         let meta = meta("th_fold");
         for turn in 0..20 {
             journal
-                .append(&meta, &[], &long_turn(&thread, turn, 10, &format!("reply_{turn}")))
+                .append(
+                    &meta,
+                    &[],
+                    &long_turn(&thread, turn, 10, &format!("reply_{turn}")),
+                )
                 .await
                 .unwrap();
         }
@@ -7000,10 +7008,19 @@ mod tests {
         assert_eq!(journal.head().await.unwrap(), head, "the head never moves");
         for turn in 0..20 {
             let reply = format!("reply_{turn}");
-            assert_eq!(deltas_left(&journal, &thread, &format!("turn_{turn}"), &reply).await, 1);
+            assert_eq!(
+                deltas_left(&journal, &thread, &format!("turn_{turn}"), &reply).await,
+                1
+            );
         }
-        assert_eq!(deltas_left(&journal, &thread, "turn_20", "reply_20").await, 10);
-        assert_eq!(deltas_left(&journal, &thread, "turn_21", "reply_21").await, 10);
+        assert_eq!(
+            deltas_left(&journal, &thread, "turn_20", "reply_20").await,
+            10
+        );
+        assert_eq!(
+            deltas_left(&journal, &thread, "turn_21", "reply_21").await,
+            10
+        );
         // The cursor remembers the walk: nothing is read twice.
         assert_eq!(
             journal.compact_deltas(head, 7).await.unwrap(),
@@ -7032,7 +7049,11 @@ mod tests {
 
         assert_eq!(compact_all_deltas(&journal, horizon, 100).await, 5);
         assert_eq!(deltas_left(&journal, &thread, "turn_0", "msg").await, 1);
-        assert_eq!(deltas_left(&journal, &thread, "turn_1", "msg").await, 6, "above the horizon");
+        assert_eq!(
+            deltas_left(&journal, &thread, "turn_1", "msg").await,
+            6,
+            "above the horizon"
+        );
 
         let head = journal.head().await.unwrap();
         assert_eq!(compact_all_deltas(&journal, head, 100).await, 5);
@@ -7053,12 +7074,20 @@ mod tests {
     }
 
     /// Rows of `count` turns run one after the other, from `first` on.
-    fn plain_turns(first: u64, count: usize) -> Vec<(u64, &'static str, Option<&'static str>, Option<u64>)> {
+    fn plain_turns(
+        first: u64,
+        count: usize,
+    ) -> Vec<(u64, &'static str, Option<&'static str>, Option<u64>)> {
         const IDS: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
         let mut rows = Vec::new();
         let mut seq = first;
         for turn in IDS.iter().take(count) {
-            for kind in ["item_completed", "turn_started", "message_delta", "turn_completed"] {
+            for kind in [
+                "item_completed",
+                "turn_started",
+                "message_delta",
+                "turn_completed",
+            ] {
                 rows.push((seq, kind, Some(*turn), None));
                 seq += 1;
             }
@@ -7121,7 +7150,10 @@ mod tests {
         let mut rows = plain_turns(1, 4);
         // Rewound to t1's prompt (seq 6), then t4 ran.
         rows.push((21, "thread_rewound", None, Some(6)));
-        for (offset, kind) in ["item_completed", "turn_started", "turn_completed"].iter().enumerate() {
+        for (offset, kind) in ["item_completed", "turn_started", "turn_completed"]
+            .iter()
+            .enumerate()
+        {
             rows.push((22 + offset as u64, kind, Some("t9"), None));
         }
         assert_eq!(scan(&rows, 1), Some(4), "the cut is before t1's prompt");
@@ -7160,7 +7192,11 @@ mod tests {
         let other = ThreadId::new("th_other");
         for turn in 0..10 {
             journal
-                .append(&meta("th_tail"), &[], &long_turn(&thread, turn, 4, &format!("r{turn}")))
+                .append(
+                    &meta("th_tail"),
+                    &[],
+                    &long_turn(&thread, turn, 4, &format!("r{turn}")),
+                )
                 .await
                 .unwrap();
             journal
@@ -7179,10 +7215,26 @@ mod tests {
             turns
         };
 
-        let cut = journal.tail_cut(&thread, 0, None, 3).await.unwrap().expect("a cut");
+        let cut = journal
+            .tail_cut(&thread, 0, None, 3)
+            .await
+            .unwrap()
+            .expect("a cut");
         let tail = window_pages(&journal, &thread, cut, None, 4).await;
         assert_eq!(turns_of(&tail), ["turn_7", "turn_8", "turn_9"]);
-        assert!(matches!(&tail[0].event, Event::ItemCompleted { item: Item::Message { role: rein_protocol::MessageRole::User, .. }, .. }), "the tail starts at a prompt");
+        assert!(
+            matches!(
+                &tail[0].event,
+                Event::ItemCompleted {
+                    item: Item::Message {
+                        role: rein_protocol::MessageRole::User,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "the tail starts at a prompt"
+        );
 
         let older_cut = journal
             .tail_cut(&thread, 0, Some(cut + 1), 3)
@@ -7193,7 +7245,13 @@ mod tests {
         assert_eq!(turns_of(&older), ["turn_4", "turn_5", "turn_6"]);
         assert!(older.iter().all(|wire| wire.seq <= cut));
 
-        assert_eq!(journal.tail_cut(&thread, 0, Some(older_cut + 1), 6).await.unwrap(), None);
+        assert_eq!(
+            journal
+                .tail_cut(&thread, 0, Some(older_cut + 1), 6)
+                .await
+                .unwrap(),
+            None
+        );
         let oldest = window_pages(&journal, &thread, 0, Some(older_cut + 1), 7).await;
         assert_eq!(turns_of(&oldest), ["turn_0", "turn_1", "turn_2", "turn_3"]);
 
@@ -7243,10 +7301,21 @@ mod tests {
             .await
             .unwrap();
         let head = journal.head().await.unwrap();
-        let waiting = journal.unresolved_guest_requests(&thread, head + 1).await.unwrap();
+        let waiting = journal
+            .unresolved_guest_requests(&thread, head + 1)
+            .await
+            .unwrap();
         assert_eq!(waiting.len(), 1);
-        assert!(matches!(&waiting[0].event, Event::GuestRequested { request, .. } if request.request_id == "g_waiting"));
-        assert!(journal.unresolved_guest_requests(&thread, waiting[0].seq).await.unwrap().is_empty());
+        assert!(
+            matches!(&waiting[0].event, Event::GuestRequested { request, .. } if request.request_id == "g_waiting")
+        );
+        assert!(
+            journal
+                .unresolved_guest_requests(&thread, waiting[0].seq)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Reads a thread the way a relay client does, in framed pages of the
@@ -7288,7 +7357,11 @@ mod tests {
         let meta = meta("th_measure");
         for turn in 0..2_000 {
             journal
-                .append(&meta, &[], &long_turn(&thread, turn, 60, &format!("r{turn}")))
+                .append(
+                    &meta,
+                    &[],
+                    &long_turn(&thread, turn, 60, &format!("r{turn}")),
+                )
                 .await
                 .unwrap();
         }
@@ -7310,7 +7383,11 @@ mod tests {
         let (whole_bytes, whole_pages) = framed_read(&journal, &thread, 0, None).await;
 
         let started = std::time::Instant::now();
-        let cut = journal.tail_cut(&thread, 0, None, 20).await.unwrap().expect("a cut");
+        let cut = journal
+            .tail_cut(&thread, 0, None, 20)
+            .await
+            .unwrap()
+            .expect("a cut");
         let (tail_bytes, tail_pages) = framed_read(&journal, &thread, cut, None).await;
         let tail_time = started.elapsed();
         println!(

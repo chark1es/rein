@@ -16126,7 +16126,8 @@ impl ThreadManager {
             record.summary(&self.inner.options.settings, self.now())
         };
         let journal = &self.inner.journal;
-        let internal = |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
+        let internal =
+            |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
         let mut after = since_seq;
         let mut earlier = None;
         if let Some(turns) = tail_turns.filter(|turns| *turns > 0) {
