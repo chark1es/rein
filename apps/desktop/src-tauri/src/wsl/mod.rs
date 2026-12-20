@@ -26,7 +26,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -335,6 +335,10 @@ const BRIDGE_ERROR: &str = "wsl_bridge_failed";
 const BRIDGE_TIMEOUT: &str = "wsl_bridge_timeout";
 const LEGACY_UPGRADE: &str = "wsl_legacy_upgrade";
 const LEGACY_RESTART: &str = "wsl_confirm_legacy_restart";
+/// A start that began before the supervised daemons were stopped (the app
+/// quits, or an update install begins) and would have spawned after it.
+const SUPERVISION_STOPPED: &str =
+    "rein stopped its WSL daemons while this one was starting; it was not started";
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
 pub struct WslManager {
@@ -344,6 +348,9 @@ pub struct WslManager {
     windows_host: String,
     signed_release: bool,
     stopping: AtomicBool,
+    /// Goes up when supervision resumes after a stop, so a supervisor loop
+    /// from before the stop ends instead of running beside the new one.
+    supervisor_generation: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -364,6 +371,7 @@ impl WslManager {
             windows_host,
             signed_release,
             stopping: AtomicBool::new(false),
+            supervisor_generation: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 available,
                 discovery: RestartBackoff::default(),
@@ -733,7 +741,12 @@ impl WslManager {
             .or_default()
             .backoff
             .reset();
-        self.apply_distro(distro, InstallPolicy::InstallOrUpgrade, on_change)
+        self.apply_distro(
+            self.generation(),
+            distro,
+            InstallPolicy::InstallOrUpgrade,
+            on_change,
+        )
     }
 
     /// Starts an already-installed compatible `reind` inside `distro` without
@@ -745,11 +758,27 @@ impl WslManager {
         distro: &str,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) -> Result<WslDistroStatus, String> {
-        self.apply_distro(distro, InstallPolicy::StartOnly, on_change)
+        self.start_distro_in(self.generation(), distro, on_change)
     }
 
+    /// [`WslManager::start_distro`] for a supervisor pass started in
+    /// `generation`: nothing starts once supervision stopped or restarted
+    /// since.
+    fn start_distro_in(
+        &self,
+        generation: u64,
+        distro: &str,
+        on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
+    ) -> Result<WslDistroStatus, String> {
+        self.apply_distro(generation, distro, InstallPolicy::StartOnly, on_change)
+    }
+
+    /// Installs, updates or starts `distro`. `generation` is the supervision
+    /// generation the request started in: a stop (quit, update install) or a
+    /// later restart of supervision closes it to new child processes.
     fn apply_distro(
         &self,
+        generation: u64,
         distro: &str,
         policy: InstallPolicy,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
@@ -795,7 +824,7 @@ impl WslManager {
         };
 
         let outcome = self
-            .apply_distro_inner(distro, port, policy)
+            .apply_distro_inner(generation, distro, port, policy)
             .and_then(|result| {
                 let (port, probe, _) = &result;
                 self.bridge_health(distro, &probe.owned_process(*port).ok_or(BRIDGE_ERROR)?)?;
@@ -904,6 +933,7 @@ impl WslManager {
 
     fn apply_distro_inner(
         &self,
+        generation: u64,
         distro: &str,
         initial_port: u16,
         policy: InstallPolicy,
@@ -997,7 +1027,7 @@ impl WslManager {
         if !needs_upgrade_commit {
             if let Some(health) = initial_verified_health {
                 if probe_after_install.systemd {
-                    self.ensure_keepalive(distro);
+                    self.ensure_keepalive(generation, distro);
                 }
                 return Ok((port, probe_after_install, health));
             }
@@ -1055,7 +1085,7 @@ impl WslManager {
                     out.failure_reason()
                 ));
             }
-            self.ensure_keepalive(distro);
+            self.ensure_keepalive(generation, distro);
         } else {
             let running = initial_verified || current.listening_pid.is_some();
             if running {
@@ -1071,10 +1101,17 @@ impl WslManager {
                 }
             }
             {
+                // Spawned and registered under the lock `stop_supervised`
+                // takes, so a stop either sees this child or this start sees
+                // the stop: a start already probing when the app quits or an
+                // update install begins can never leave a daemon behind.
+                let mut inner = self.lock();
+                if !self.supervising(generation) {
+                    return Err(SUPERVISION_STOPPED.into());
+                }
                 let child =
                     self.runner
                         .spawn_daemon(distro, &reind_bin, port, login_path.as_deref())?;
-                let mut inner = self.lock();
                 if let Some(mut old) = inner.supervised.insert(distro.to_owned(), child) {
                     let _ = old.kill();
                     let _ = old.wait();
@@ -1110,26 +1147,30 @@ impl WslManager {
         Ok((port, final_probe, health))
     }
 
-    fn ensure_keepalive(&self, distro: &str) {
-        let needs_spawn = {
-            let mut inner = self.lock();
-            match inner.keepalives.get_mut(distro) {
-                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-                None => true,
-            }
+    /// Keeps a session open in a systemd distro. Like the daemon child, the
+    /// keepalive is spawned and registered under the lock `stop_supervised`
+    /// takes, and only while supervision is still in `generation`.
+    fn ensure_keepalive(&self, generation: u64, distro: &str) {
+        let mut inner = self.lock();
+        if !self.supervising(generation) {
+            return;
+        }
+        let needs_spawn = match inner.keepalives.get_mut(distro) {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => true,
         };
         if !needs_spawn {
             return;
         }
         match self.runner.spawn_keepalive(distro) {
             Ok(child) => {
-                let mut inner = self.lock();
                 if let Some(mut old) = inner.keepalives.insert(distro.to_owned(), child) {
                     let _ = old.kill();
                     let _ = old.wait();
                 }
             }
             Err(error) => {
+                drop(inner);
                 diagnostics::warn(&format!("could not keep WSL {distro} open: {error}"));
             }
         }
@@ -1240,7 +1281,13 @@ impl WslManager {
     /// Attempts a coordinated background upgrade for any managed WSL distro
     /// that lags `desktop_version` ONLY while it is idle (`active_turns == 0`).
     /// Never disrupts active turns or falls back to Windows on offline errors.
-    pub fn upgrade_idle_managed(&self, on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync)) {
+    /// Runs for the supervisor started in `generation` and stops once that
+    /// one ends.
+    fn upgrade_idle_managed_in(
+        &self,
+        generation: u64,
+        on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
+    ) {
         let candidates: Vec<(String, Option<u16>)> = {
             let inner = self.lock();
             if !inner.available {
@@ -1265,7 +1312,7 @@ impl WslManager {
         };
 
         for (distro, port) in candidates {
-            if self.stopping.load(Ordering::SeqCst) {
+            if !self.supervising(generation) {
                 return;
             }
             if !port
@@ -1274,9 +1321,12 @@ impl WslManager {
             {
                 continue;
             }
-            if let Err(error) =
-                self.apply_distro(&distro, InstallPolicy::InstallOrUpgrade, on_change)
-            {
+            if let Err(error) = self.apply_distro(
+                generation,
+                &distro,
+                InstallPolicy::InstallOrUpgrade,
+                on_change,
+            ) {
                 diagnostics::warn(&format!(
                     "background WSL update deferred for {distro}: {error}"
                 ));
@@ -1482,11 +1532,18 @@ impl WslManager {
         }
     }
 
-    /// Starts any previously desktop-managed WSL distributions whose daemons
-    /// are not currently answering (for example non-systemd distros after a
-    /// reboot or desktop relaunch, or a systemd distro after `wsl --terminate`).
-    pub fn ensure_managed_running(&self, on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync)) {
-        self.supervise_managed_once(Instant::now(), on_change);
+    /// One supervision pass in the current generation; see
+    /// [`WslManager::supervise_managed_pass`]. Also starts any previously
+    /// desktop-managed WSL distributions whose daemons are not answering (for
+    /// example non-systemd distros after a reboot or desktop relaunch, or a
+    /// systemd distro after `wsl --terminate`).
+    #[cfg(test)]
+    pub fn supervise_managed_once(
+        &self,
+        now: Instant,
+        on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
+    ) {
+        self.supervise_managed_pass(self.generation(), now, on_change);
     }
 
     /// One supervision pass:
@@ -1496,12 +1553,18 @@ impl WslManager {
     /// `wsl.exe` spawns, ZERO login shells, and ZERO `/proc` scans. Full probes
     /// run only on state change (uptime reset, version change, missing cached
     /// identity, or restart).
-    pub fn supervise_managed_once(
+    ///
+    /// A pass belongs to the supervisor started in `generation`: once
+    /// supervision stopped, or stopped and resumed (an update install that
+    /// did not start), the pass ends and starts nothing beside the new
+    /// supervisor.
+    fn supervise_managed_pass(
         &self,
+        generation: u64,
         now: Instant,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) {
-        if self.stopping.load(Ordering::SeqCst) {
+        if !self.supervising(generation) {
             return;
         }
         let retry_discovery = {
@@ -1538,7 +1601,7 @@ impl WslManager {
                 .collect()
         };
         for (distro, port) in managed {
-            if self.stopping.load(Ordering::SeqCst) {
+            if !self.supervising(generation) {
                 return;
             }
             let cached = {
@@ -1559,7 +1622,7 @@ impl WslManager {
                     if health.version == previous.version && health.uptime_ms >= previous.uptime_ms
                     {
                         if probe.systemd {
-                            self.ensure_keepalive(&distro);
+                            self.ensure_keepalive(generation, &distro);
                         }
                         let mut inner = self.lock();
                         if let Some(rt) = inner.runtime.get_mut(&distro) {
@@ -1599,8 +1662,11 @@ impl WslManager {
             if !allowed {
                 continue;
             }
+            if !self.supervising(generation) {
+                return;
+            }
             diagnostics::info(&format!("checking managed WSL daemon in {distro}"));
-            if let Err(error) = self.start_distro(&distro, on_change) {
+            if let Err(error) = self.start_distro_in(generation, &distro, on_change) {
                 diagnostics::warn(&format!(
                     "WSL supervisor restart failed for {distro}: {error}"
                 ));
@@ -1808,9 +1874,11 @@ impl WslManager {
             child: Child,
             owner: Option<OwnedProcess>,
         }
-        self.stopping.store(true, Ordering::SeqCst);
         let (children, keepalives) = {
+            // Under the lock every spawn takes: a start that has not
+            // registered its child yet sees `stopping` and spawns nothing.
             let mut inner = self.lock();
+            self.stopping.store(true, Ordering::SeqCst);
             let children: Vec<SupervisedTarget> = std::mem::take(&mut inner.supervised)
                 .into_iter()
                 .map(|(distro, child)| {
@@ -1852,6 +1920,31 @@ impl WslManager {
     }
 }
 
+impl WslManager {
+    /// Undoes [`WslManager::stop_supervised`]: an update install that stopped
+    /// the supervised daemons did not start. The caller starts a new
+    /// supervisor ([`spawn_background_reconcile`]), which brings them back;
+    /// the old one ends on its next tick.
+    pub fn resume_supervised(&self) {
+        // Under the spawn lock, like `stop_supervised`: a start from before
+        // the stop is in an older generation and still spawns nothing.
+        let _inner = self.lock();
+        self.supervisor_generation.fetch_add(1, Ordering::SeqCst);
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
+    /// The current supervision generation; see [`WslManager::supervising`].
+    fn generation(&self) -> u64 {
+        self.supervisor_generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether a supervisor started in `generation` should keep going.
+    fn supervising(&self, generation: u64) -> bool {
+        !self.stopping.load(Ordering::SeqCst)
+            && self.supervisor_generation.load(Ordering::SeqCst) == generation
+    }
+}
+
 /// Tauri managed state wrapping [`WslState`].
 pub struct WslState {
     pub manager: Arc<WslManager>,
@@ -1879,6 +1972,10 @@ impl WslState {
 
     pub fn stop_supervised(&self) {
         self.manager.stop_supervised();
+    }
+
+    pub fn resume_supervised(&self) {
+        self.manager.resume_supervised();
     }
 }
 
@@ -1969,25 +2066,30 @@ pub fn is_wsl_only_active(app: &AppHandle) -> bool {
 ///    systemd keepalives) with bounded backoff until the app quits.
 pub fn spawn_background_reconcile(app: AppHandle) {
     let manager = app.state::<WslState>().manager.clone();
+    // Every pass of this supervisor belongs to the generation it started in:
+    // after a stop (quit, update install) or a stop and resume, it starts
+    // nothing more.
+    let generation = manager.generation();
     tauri::async_runtime::spawn_blocking(move || {
         let snap = manager.refresh();
         emit_state(&app, &snap);
-        manager.ensure_managed_running(&|next| emit_state(&app, next));
+        manager.supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
         // Only run background upgrades when the desktop is not quitting; idle
-        // check inside `upgrade_idle_managed` guarantees active turns are safe.
-        manager.upgrade_idle_managed(&|next| emit_state(&app, next));
+        // check inside `upgrade_idle_managed_in` guarantees active turns are safe.
+        manager.upgrade_idle_managed_in(generation, &|next| emit_state(&app, next));
 
         let mut tick_count: u64 = 0;
-        while !manager.stopping.load(Ordering::SeqCst) {
+        while manager.supervising(generation) {
             std::thread::sleep(SUPERVISOR_TICK);
-            if manager.stopping.load(Ordering::SeqCst) {
+            if !manager.supervising(generation) {
                 break;
             }
-            manager.supervise_managed_once(Instant::now(), &|next| emit_state(&app, next));
+            manager
+                .supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
             tick_count = tick_count.wrapping_add(1);
             // Retry deferred idle upgrades every ~60 seconds.
             if tick_count % 12 == 0 {
-                manager.upgrade_idle_managed(&|next| emit_state(&app, next));
+                manager.upgrade_idle_managed_in(generation, &|next| emit_state(&app, next));
             }
         }
     });
@@ -2054,7 +2156,12 @@ pub async fn wsl_install_distro(
     tauri::async_runtime::spawn_blocking(move || {
         let on_change = |snap: &WslStatusSnapshot| emit_state(&handle, snap);
         if confirm_legacy_restart == Some(true) {
-            let _ = manager.apply_distro(&distro, InstallPolicy::ConfirmLegacyRestart, &on_change);
+            let _ = manager.apply_distro(
+                manager.generation(),
+                &distro,
+                InstallPolicy::ConfirmLegacyRestart,
+                &on_change,
+            );
         } else {
             let _ = manager.install_distro(&distro, &on_change);
         }
@@ -2777,6 +2884,185 @@ mod tests {
         assert!(mgr.connect_endpoint(name, &|_| {}).is_err());
         assert!(!mgr.snapshot().distros[0].verified);
         mgr.stop_supervised();
+    }
+
+    #[test]
+    fn supervision_resumes_after_an_install_that_did_not_start() {
+        let runner = FakeWslRunner::new(sample_distros());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner,
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        let before = mgr.supervisor_generation.load(Ordering::SeqCst);
+        assert!(mgr.supervising(before));
+        mgr.stop_supervised();
+        assert!(!mgr.supervising(before));
+        mgr.resume_supervised();
+        let after = mgr.supervisor_generation.load(Ordering::SeqCst);
+        assert!(mgr.supervising(after), "a new supervisor runs");
+        assert!(
+            !mgr.supervising(before),
+            "the one from before the stop ends instead of running beside it"
+        );
+    }
+
+    fn one_running_distro() -> Vec<WslDistroInfo> {
+        vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]
+    }
+
+    /// A manager whose download step runs `during_download` on it: the start
+    /// is paused there, after its probes and before it spawns the daemon.
+    fn manager_pausing_in_download(
+        runner: &Arc<FakeWslRunner>,
+        dir: &std::path::Path,
+        during_download: fn(&WslManager),
+    ) -> Arc<WslManager> {
+        let mgr = Arc::new(WslManager::new(
+            runner.clone(),
+            dir.join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        ));
+        let weak = Arc::downgrade(&mgr);
+        *runner.on_download.lock().unwrap() = Some(Box::new(move |_| {
+            if let Some(mgr) = weak.upgrade() {
+                during_download(&mgr);
+            }
+        }));
+        mgr
+    }
+
+    #[test]
+    fn a_start_paused_across_a_stop_spawns_and_registers_nothing() {
+        // The app quits (or an update install begins) while a start is
+        // between its probes and its spawn.
+        let runner = FakeWslRunner::new(one_running_distro());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager_pausing_in_download(&runner, dir.path(), |mgr| mgr.stop_supervised());
+        let result = mgr.install_distro("rein-test-1", &|_| {});
+        assert_eq!(result.unwrap_err(), SUPERVISION_STOPPED);
+        assert!(
+            runner.spawned_login_paths.lock().unwrap().is_empty(),
+            "no daemon is spawned after the stop"
+        );
+        assert!(mgr.lock().supervised.is_empty());
+        assert!(runner.probe_port_health(47801).is_none());
+    }
+
+    #[test]
+    fn a_start_from_before_a_stop_and_resume_spawns_nothing() {
+        // An update install stopped the daemons and then failed, so
+        // supervision resumed: a start that began before the stop is stale,
+        // and the new supervisor starts the daemon instead.
+        let runner = FakeWslRunner::new(one_running_distro());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager_pausing_in_download(&runner, dir.path(), |mgr| {
+            mgr.stop_supervised();
+            mgr.resume_supervised();
+        });
+        let result = mgr.install_distro("rein-test-1", &|_| {});
+        assert_eq!(result.unwrap_err(), SUPERVISION_STOPPED);
+        assert!(runner.spawned_login_paths.lock().unwrap().is_empty());
+        assert!(mgr.lock().supervised.is_empty());
+        // A start in the current generation still works.
+        *runner.on_download.lock().unwrap() = None;
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(runner.spawned_login_paths.lock().unwrap().len(), 1);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn a_systemd_keepalive_is_not_started_after_a_stop() {
+        let runner = FakeWslRunner::new(one_running_distro());
+        runner.systemd.lock().unwrap().insert("rein-test-1".into());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let generation = mgr.generation();
+        mgr.stop_supervised();
+        mgr.ensure_keepalive(generation, "rein-test-1");
+        assert!(runner.keepalives_spawned.lock().unwrap().is_empty());
+        assert!(mgr.lock().keepalives.is_empty());
+    }
+
+    #[test]
+    fn a_supervisor_pass_from_before_a_stop_restarts_nothing() {
+        let runner = FakeWslRunner::new(one_running_distro());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        let spawned = || runner.spawned_login_paths.lock().unwrap().len();
+        assert_eq!(spawned(), 1);
+        let stale = mgr.generation();
+        mgr.stop_supervised();
+        mgr.resume_supervised();
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .remove("rein-test-1");
+        // The old supervisor's pass ends without starting anything.
+        mgr.supervise_managed_pass(stale, Instant::now(), &|_| {});
+        assert_eq!(spawned(), 1, "a stale pass starts no daemon");
+        assert!(runner.probe_port_health(47801).is_none());
+        // The new supervisor's pass brings the daemon back.
+        mgr.supervise_managed_pass(mgr.generation(), Instant::now(), &|_| {});
+        assert_eq!(spawned(), 2);
+        assert!(runner.probe_port_health(47801).is_some());
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn a_quit_during_recovery_restarts_nothing() {
+        let runner = FakeWslRunner::new(one_running_distro());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        let spawned = || runner.spawned_login_paths.lock().unwrap().len();
+        // The install did not start: supervision resumes and a new
+        // supervisor begins recovering ...
+        mgr.stop_supervised();
+        mgr.resume_supervised();
+        let recovering = mgr.generation();
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .remove("rein-test-1");
+        // ... and the person quits before its first pass.
+        mgr.stop_supervised();
+        mgr.supervise_managed_pass(recovering, Instant::now(), &|_| {});
+        assert_eq!(spawned(), 1, "nothing starts after the quit");
+        assert!(mgr.start_distro("rein-test-1", &|_| {}).is_err());
+        assert_eq!(spawned(), 1, "a start after the quit spawns nothing");
+        assert!(mgr.lock().supervised.is_empty());
     }
 
     #[test]
@@ -3623,8 +3909,13 @@ mod tests {
             Some(LEGACY_UPGRADE)
         );
         assert_eq!(
-            mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {})
-                .unwrap_err(),
+            mgr.apply_distro(
+                mgr.generation(),
+                name,
+                InstallPolicy::ConfirmLegacyRestart,
+                &|_| {}
+            )
+            .unwrap_err(),
             LEGACY_UPGRADE
         );
         assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
@@ -3668,7 +3959,14 @@ mod tests {
             mgr.install_distro(name, &|_| {}).unwrap_err(),
             LEGACY_RESTART
         );
-        let confirm = || mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {});
+        let confirm = || {
+            mgr.apply_distro(
+                mgr.generation(),
+                name,
+                InstallPolicy::ConfirmLegacyRestart,
+                &|_| {},
+            )
+        };
         runner
             .distro_listeners
             .lock()

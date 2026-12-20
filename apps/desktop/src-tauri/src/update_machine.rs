@@ -81,13 +81,125 @@ pub struct UpdateStatus {
 pub struct InstallRecord {
     pub from_version: String,
     pub target_version: String,
+    /// When the installer was started, in milliseconds since the Unix epoch.
+    /// Missing in records older releases wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
 }
+
+/// How long an installer may still be running after it was started. The
+/// Windows installer can take over a minute (Defender scans the payload), and
+/// a launch of the old version in that time is not a failed install (t3code
+/// #52091).
+pub const INSTALL_APPLY_GRACE_MS: u64 = 5 * 60 * 1000;
 
 /// The version that failed to apply, when the app still runs the version the
 /// install started from.
 pub fn not_applied_version(record: &InstallRecord, app_version: &str) -> Option<String> {
     (record.from_version == app_version && record.target_version != app_version)
         .then(|| record.target_version.clone())
+}
+
+/// What an install record says to a launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallRecordState {
+    /// No install is pending: there is no record, or the update applied.
+    Clear,
+    /// The app still runs the version the install started from.
+    NotApplied(String),
+    /// The same, but the installer was started (at `started_at_ms`) less
+    /// than `grace_ms` ago and may still be running; ask again in
+    /// `remaining_ms`.
+    MayBeInstalling {
+        target: String,
+        started_at_ms: u64,
+        remaining_ms: u64,
+    },
+}
+
+/// What a look at the Windows installer's files could tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Only the Windows probe (and the tests) see a running or ended installer.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub enum InstallerProbe {
+    /// This install's installer has its file open: it is still running.
+    Running,
+    /// This install's installer program is there and nothing holds it: it
+    /// finished or failed.
+    Finished,
+    /// Nothing could be told: no file of this install, the folder could not
+    /// be read, access was refused, or an MSI (msiexec runs it without
+    /// holding the file).
+    Unknown,
+}
+
+/// What a launch does about an install that may not have applied. Starting
+/// the daemon and the "did not apply" notice follow from this one answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchDecision {
+    /// No install pending: start as usual.
+    Start,
+    /// The install did not apply: start, and say so.
+    StartNotApplied(String),
+    /// The installer is still running: exit before starting anything, and
+    /// leave it to open the new version.
+    LeaveToInstaller,
+    /// It may still be running and nothing could tell: start nothing yet
+    /// (an old daemon would hold files the installer replaces), and decide
+    /// again until `remaining_ms` has passed.
+    Wait { target: String, remaining_ms: u64 },
+}
+
+/// The launch decision for `state`. `probe` looks for the installer of a
+/// version started at a time, and runs only while the install may still be
+/// running, so a locked file can hold a launch back for at most the grace.
+pub fn launch_decision(
+    state: InstallRecordState,
+    probe: impl FnOnce(&str, u64) -> InstallerProbe,
+) -> LaunchDecision {
+    match state {
+        InstallRecordState::Clear => LaunchDecision::Start,
+        InstallRecordState::NotApplied(version) => LaunchDecision::StartNotApplied(version),
+        InstallRecordState::MayBeInstalling {
+            target,
+            started_at_ms,
+            remaining_ms,
+        } => match probe(&target, started_at_ms) {
+            InstallerProbe::Running => LaunchDecision::LeaveToInstaller,
+            InstallerProbe::Finished => LaunchDecision::StartNotApplied(target),
+            InstallerProbe::Unknown => LaunchDecision::Wait {
+                target,
+                remaining_ms,
+            },
+        },
+    }
+}
+
+/// Reads `record` for a launch of `app_version` at `now_ms`. With a zero
+/// `grace_ms` (installers that finish before the app relaunches) or a record
+/// without a start time, an install that did not apply is reported at once.
+pub fn install_record_state(
+    record: &InstallRecord,
+    app_version: &str,
+    now_ms: u64,
+    grace_ms: u64,
+) -> InstallRecordState {
+    let Some(target) = not_applied_version(record, app_version) else {
+        return InstallRecordState::Clear;
+    };
+    // A start time in the future (the clock moved back) counts as now.
+    let started_at_ms = record.started_at_ms.map(|started| started.min(now_ms));
+    let remaining_ms = started_at_ms.map_or(0, |started| {
+        grace_ms.saturating_sub(now_ms.saturating_sub(started))
+    });
+    match started_at_ms {
+        Some(started_at_ms) if remaining_ms > 0 => InstallRecordState::MayBeInstalling {
+            target,
+            started_at_ms,
+            remaining_ms,
+        },
+        _ => InstallRecordState::NotApplied(target),
+    }
 }
 
 /// Saves the record before an install starts, creating the directory.
@@ -104,18 +216,25 @@ pub fn remove_install_record(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Reads the record on launch. Returns the version that did not apply and
-/// keeps the file; otherwise (it applied, or the file is missing or
-/// unreadable) removes it and returns `None`.
-pub fn read_not_applied(path: &Path, app_version: &str) -> Option<String> {
-    let version = std::fs::read(path)
+/// Reads the record on launch. Keeps the file while an install did not
+/// apply or may still be running; otherwise (it applied, or the file is
+/// missing or unreadable) removes it.
+pub fn read_install_record(
+    path: &Path,
+    app_version: &str,
+    now_ms: u64,
+    grace_ms: u64,
+) -> InstallRecordState {
+    let state = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<InstallRecord>(&bytes).ok())
-        .and_then(|record| not_applied_version(&record, app_version));
-    if version.is_none() {
+        .map_or(InstallRecordState::Clear, |record| {
+            install_record_state(&record, app_version, now_ms, grace_ms)
+        });
+    if state == InstallRecordState::Clear {
         remove_install_record(path);
     }
-    version
+    state
 }
 
 pub fn initial(current_version: String, enabled: bool, auto_check: bool) -> UpdateStatus {
@@ -152,10 +271,12 @@ pub fn revised(previous: &UpdateStatus, next: UpdateStatus) -> UpdateStatus {
 
 pub fn on_check_start(state: &UpdateStatus, checked_at: u64) -> UpdateStatus {
     let downloaded = state.downloaded_version.is_some();
+    // The notes of an offer stay with it: a check that fails keeps the offer.
+    let offered = downloaded || state.available_version.is_some();
     UpdateStatus {
         status: Status::Checking,
         checked_at: Some(checked_at),
-        release_notes: if downloaded {
+        release_notes: if offered {
             state.release_notes.clone()
         } else {
             None
@@ -168,8 +289,21 @@ pub fn on_check_start(state: &UpdateStatus, checked_at: u64) -> UpdateStatus {
     }
 }
 
-/// A failed check keeps an already-downloaded update ready to install.
+/// A failed check keeps an already-downloaded update ready to install, and
+/// an offered one on screen, ready to download (t3code #47132): a check that
+/// fails on a laptop that just woke takes nothing away.
 pub fn on_check_failure(state: &UpdateStatus, message: &str, checked_at: u64) -> UpdateStatus {
+    if state.available_version.is_some() && state.downloaded_version.is_none() {
+        return UpdateStatus {
+            status: Status::Available,
+            message: None,
+            checked_at: Some(checked_at),
+            download_percent: None,
+            error_context: None,
+            can_retry: false,
+            ..state.clone()
+        };
+    }
     if state.downloaded_version.is_some() {
         return UpdateStatus {
             status: Status::Downloaded,
@@ -276,6 +410,53 @@ pub fn on_download_progress(state: &UpdateStatus, percent: Option<u8>) -> Update
     }
 }
 
+/// The downloaded file could not be read back or failed its signature check
+/// and was dropped: nothing is ready to install, so a failure after this
+/// offers the download again rather than "Restart to update".
+pub fn on_download_dropped(state: &UpdateStatus) -> UpdateStatus {
+    UpdateStatus {
+        downloaded_version: None,
+        ..state.clone()
+    }
+}
+
+/// Installs the downloaded update only once its exact bytes are read back
+/// and verified, before anything is stopped.
+///
+/// `read_verified` reads the downloaded file and checks its signature. When
+/// that fails (the file is gone, cut short or corrupt), `download_again`
+/// drops it and downloads it once more, saying whether a fresh verified file
+/// is in place; one more read of it must pass too. Only then does
+/// `stop_and_install` run (it stops the daemon and the children and hands the
+/// bytes to the installer). Without verified bytes `abandon` runs instead:
+/// nothing was stopped, and the download can be retried.
+pub async fn install_verified<B, T, RF, DF, IF>(
+    mut read_verified: impl FnMut() -> RF,
+    download_again: impl FnOnce(String) -> DF,
+    stop_and_install: impl FnOnce(B) -> IF,
+    abandon: impl FnOnce() -> T,
+) -> T
+where
+    RF: std::future::Future<Output = Result<B, String>>,
+    DF: std::future::Future<Output = bool>,
+    IF: std::future::Future<Output = T>,
+{
+    let bytes = match read_verified().await {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            if download_again(error).await {
+                read_verified().await.ok()
+            } else {
+                None
+            }
+        }
+    };
+    match bytes {
+        Some(bytes) => stop_and_install(bytes).await,
+        None => abandon(),
+    }
+}
+
 /// A failed download goes back to `available` (with the error) so the
 /// download can be retried; with nothing to retry it is a plain error. When
 /// an older download is still here, it stays ready to install, with its own
@@ -360,6 +541,63 @@ pub fn can_download(state: &UpdateStatus) -> bool {
                 && state.error_context == Some(ErrorContext::Download)))
 }
 
+/// How often the background check runs, by the wall clock.
+pub const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+/// A background check that failed is tried once more after this long.
+pub const CHECK_RETRY_MS: u64 = 2 * 60 * 1000;
+
+/// When the next background check is due (t3code #47132).
+///
+/// Measured on the wall clock, not a sleep: on macOS and Linux a sleeping
+/// laptop does not advance a monotonic timer, so "every hour" by `sleep`
+/// meant every awake hour. The shell asks [`CheckSchedule::due`] on a short
+/// tick, so a check runs soon after wake when an hour has passed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckSchedule {
+    /// When the last check ran (any check: background, by hand, before an
+    /// install).
+    last_ms: Option<u64>,
+    /// When the one retry after a failed check is due.
+    retry_at_ms: Option<u64>,
+}
+
+impl CheckSchedule {
+    /// Whether a background check should run at `now_ms`.
+    pub fn due(&self, now_ms: u64) -> bool {
+        let Some(last) = self.last_ms else {
+            return true;
+        };
+        // The clock moved back: the elapsed time means nothing.
+        if now_ms < last {
+            return true;
+        }
+        self.retry_at_ms.is_some_and(|at| now_ms >= at) || now_ms - last >= CHECK_INTERVAL_MS
+    }
+
+    /// Notes a check that ran at `now_ms`. A failed one is retried once,
+    /// [`CHECK_RETRY_MS`] later; a failed retry waits for the next hour.
+    pub fn record(&mut self, now_ms: u64, failed: bool) {
+        let was_retry = self.retry_at_ms.is_some_and(|at| now_ms >= at);
+        self.last_ms = Some(now_ms);
+        self.retry_at_ms = (failed && !was_retry).then(|| now_ms.saturating_add(CHECK_RETRY_MS));
+    }
+}
+
+/// Runs an installer with the shell's other children stopped first: on
+/// Windows the installer ends this process without `RunEvent::Exit`, so SSH
+/// forwards and supervised WSL daemons would otherwise outlive it and hold
+/// their ports (t3code #35018). When the installer did not start, what was
+/// stopped comes back with the error, for the caller to start again once it
+/// brings the app back (not when a quit asked for meanwhile ends it).
+pub fn install_with_children_stopped<T, E>(
+    stop_children: impl FnOnce() -> T,
+    install: impl FnOnce() -> Result<(), E>,
+) -> Result<(), (E, T)> {
+    let stopped = stop_children();
+    install().map_err(|error| (error, stopped))
+}
+
 /// The updater action in flight. Check, download and install are
 /// single-flight: one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,8 +624,8 @@ pub enum InstallAdmission {
 ///
 /// Reserving comes first and the version is read under the same lock, so a
 /// background check cannot replace the download between the person's
-/// confirmation and the install. `ready` is the version of the bytes in
-/// memory; `expected` the version the view showed, when it sent one.
+/// confirmation and the install. `ready` is the version of the verified
+/// download on disk; `expected` the version the view showed, when it sent one.
 pub fn admit_install(
     state: &UpdateStatus,
     in_flight: Option<Action>,
@@ -516,6 +754,90 @@ mod tests {
         assert_eq!(next.message, None);
         assert_eq!(next.error_context, None);
         assert!(can_install(&next));
+    }
+
+    #[test]
+    fn a_failed_check_keeps_an_offer_that_is_not_downloaded_yet() {
+        let offered = on_update_available(&base(), "1.3.0", Some("Fixes".to_owned()), 1);
+        let next = on_check_failure(&on_check_start(&offered, 2), "offline", 3);
+        assert_eq!(next.status, Status::Available);
+        assert_eq!(next.available_version.as_deref(), Some("1.3.0"));
+        assert_eq!(next.release_notes.as_deref(), Some("Fixes"));
+        assert_eq!(next.checked_at, Some(3));
+        assert_eq!(next.message, None);
+        assert_eq!(next.error_context, None);
+        assert!(can_download(&next), "the download can still start");
+
+        // An offer whose download failed stays retryable too.
+        let failed = on_download_failure(&on_download_start(&offered), "network", None);
+        let next = on_check_failure(&on_check_start(&failed, 4), "offline", 5);
+        assert_eq!(next.status, Status::Available);
+        assert!(can_download(&next));
+    }
+
+    #[test]
+    fn the_background_check_is_due_hourly_by_the_wall_clock() {
+        let mut schedule = CheckSchedule::default();
+        assert!(schedule.due(0), "the first check runs at once");
+        schedule.record(1_000, false);
+        assert!(!schedule.due(1_000 + CHECK_INTERVAL_MS - 1));
+        assert!(schedule.due(1_000 + CHECK_INTERVAL_MS));
+        // A laptop that slept through the hour checks on the next tick.
+        assert!(schedule.due(1_000 + 9 * CHECK_INTERVAL_MS));
+        assert!(schedule.due(500), "the clock moved back");
+    }
+
+    #[test]
+    fn a_failed_check_is_retried_once_two_minutes_later() {
+        let mut schedule = CheckSchedule::default();
+        schedule.record(0, true);
+        assert!(!schedule.due(CHECK_RETRY_MS - 1));
+        assert!(schedule.due(CHECK_RETRY_MS));
+        // The retry fails too: the next try is an hour after it.
+        schedule.record(CHECK_RETRY_MS, true);
+        assert!(!schedule.due(CHECK_RETRY_MS * 2));
+        assert!(!schedule.due(CHECK_RETRY_MS + CHECK_INTERVAL_MS - 1));
+        assert!(schedule.due(CHECK_RETRY_MS + CHECK_INTERVAL_MS));
+        // A later failed check gets its own retry.
+        let later = CHECK_RETRY_MS + CHECK_INTERVAL_MS;
+        schedule.record(later, true);
+        assert!(schedule.due(later + CHECK_RETRY_MS));
+        // A check that worked clears the retry.
+        schedule.record(later + 10, false);
+        assert!(!schedule.due(later + CHECK_RETRY_MS));
+    }
+
+    #[test]
+    fn children_stop_before_the_installer_and_come_back_only_when_it_fails() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let result: Result<(), (&str, ())> = install_with_children_stopped(
+            || calls.borrow_mut().push("stop"),
+            || {
+                calls.borrow_mut().push("install");
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(*calls.borrow(), ["stop", "install"]);
+
+        calls.borrow_mut().clear();
+        let result = install_with_children_stopped(
+            || {
+                calls.borrow_mut().push("stop");
+                3
+            },
+            || {
+                calls.borrow_mut().push("install");
+                Err("did not start")
+            },
+        );
+        assert_eq!(
+            result,
+            Err(("did not start", 3)),
+            "what was stopped comes back to be started again"
+        );
+        assert_eq!(*calls.borrow(), ["stop", "install"]);
     }
 
     #[test]
@@ -669,7 +991,7 @@ mod tests {
             admit_install(&replaced, None, false, Some("1.4.0"), Some("1.3.0")),
             InstallAdmission::Refused
         );
-        // The state and the bytes in memory disagree.
+        // The state and the download on disk disagree.
         assert_eq!(
             admit_install(&downloaded("1.3.0"), None, false, Some("1.2.9"), None),
             InstallAdmission::Refused
@@ -729,12 +1051,101 @@ mod tests {
         assert_eq!(percent(10, Some(0)), None);
     }
 
-    #[test]
-    fn the_install_record_reports_an_update_that_did_not_apply() {
-        let record = InstallRecord {
+    fn record_started_at(started_at_ms: Option<u64>) -> InstallRecord {
+        InstallRecord {
             from_version: "1.2.1".to_owned(),
             target_version: "1.3.0".to_owned(),
+            started_at_ms,
+        }
+    }
+
+    #[test]
+    fn an_old_launch_while_the_installer_may_still_run_is_not_a_failed_install() {
+        let grace = INSTALL_APPLY_GRACE_MS;
+        let record = record_started_at(Some(10_000));
+        assert_eq!(
+            install_record_state(&record, "1.2.1", 10_000 + 60_000, grace),
+            InstallRecordState::MayBeInstalling {
+                target: "1.3.0".to_owned(),
+                started_at_ms: 10_000,
+                remaining_ms: grace - 60_000,
+            }
+        );
+        assert_eq!(
+            install_record_state(&record, "1.2.1", 10_000 + grace, grace),
+            InstallRecordState::NotApplied("1.3.0".to_owned()),
+            "past the grace it did not apply"
+        );
+        assert_eq!(
+            install_record_state(&record, "1.2.1", 10_000, 0),
+            InstallRecordState::NotApplied("1.3.0".to_owned()),
+            "no grace where the install ends before the relaunch"
+        );
+        assert_eq!(
+            install_record_state(&record_started_at(None), "1.2.1", 10_000, grace),
+            InstallRecordState::NotApplied("1.3.0".to_owned()),
+            "a record from an older release"
+        );
+        assert_eq!(
+            install_record_state(&record, "1.3.0", 10_000, grace),
+            InstallRecordState::Clear,
+            "it applied"
+        );
+        assert_eq!(
+            install_record_state(&record, "1.2.1", 5_000, grace),
+            InstallRecordState::MayBeInstalling {
+                target: "1.3.0".to_owned(),
+                started_at_ms: 5_000,
+                remaining_ms: grace,
+            },
+            "a start time ahead of the clock counts as now"
+        );
+    }
+
+    #[test]
+    fn one_launch_decision_gates_the_daemon_and_the_notice() {
+        let may = || InstallRecordState::MayBeInstalling {
+            target: "1.3.0".to_owned(),
+            started_at_ms: 10_000,
+            remaining_ms: 4_000,
         };
+        let wait = LaunchDecision::Wait {
+            target: "1.3.0".to_owned(),
+            remaining_ms: 4_000,
+        };
+        let never = |_: &str, _: u64| -> InstallerProbe { panic!("no probe needed") };
+        assert_eq!(
+            launch_decision(InstallRecordState::Clear, never),
+            LaunchDecision::Start
+        );
+        assert_eq!(
+            launch_decision(InstallRecordState::NotApplied("1.3.0".into()), never),
+            LaunchDecision::StartNotApplied("1.3.0".into())
+        );
+        let probe = |result| {
+            move |version: &str, started: u64| {
+                assert_eq!((version, started), ("1.3.0", 10_000));
+                result
+            }
+        };
+        assert_eq!(
+            launch_decision(may(), probe(InstallerProbe::Running)),
+            LaunchDecision::LeaveToInstaller
+        );
+        assert_eq!(
+            launch_decision(may(), probe(InstallerProbe::Finished)),
+            LaunchDecision::StartNotApplied("1.3.0".into())
+        );
+        assert_eq!(
+            launch_decision(may(), probe(InstallerProbe::Unknown)),
+            wait,
+            "nothing told: no daemon and no notice yet"
+        );
+    }
+
+    #[test]
+    fn the_install_record_reports_an_update_that_did_not_apply() {
+        let record = record_started_at(None);
         assert_eq!(
             not_applied_version(&record, "1.2.1").as_deref(),
             Some("1.3.0")
@@ -745,16 +1156,20 @@ mod tests {
 
     #[test]
     fn the_install_record_round_trips_as_camel_case_json() {
-        let record = InstallRecord {
-            from_version: "1.2.1".to_owned(),
-            target_version: "1.3.0".to_owned(),
-        };
+        let record = record_started_at(Some(42));
         let json = serde_json::to_string(&record).unwrap();
-        assert_eq!(json, r#"{"fromVersion":"1.2.1","targetVersion":"1.3.0"}"#);
+        assert_eq!(
+            json,
+            r#"{"fromVersion":"1.2.1","targetVersion":"1.3.0","startedAtMs":42}"#
+        );
         assert_eq!(
             serde_json::from_str::<InstallRecord>(&json).unwrap(),
             record
         );
+        // A record an older release wrote still reads.
+        let old: InstallRecord =
+            serde_json::from_str(r#"{"fromVersion":"1.2.1","targetVersion":"1.3.0"}"#).unwrap();
+        assert_eq!(old, record_started_at(None));
     }
 
     #[test]
@@ -765,22 +1180,33 @@ mod tests {
             line!()
         ));
         let path = directory.join(INSTALL_RECORD_FILE);
-        let record = InstallRecord {
-            from_version: "1.2.1".to_owned(),
-            target_version: "1.3.0".to_owned(),
-        };
+        let record = record_started_at(Some(1_000));
         write_install_record(&path, &record).unwrap();
+        let read = |version: &str, now_ms: u64| {
+            read_install_record(&path, version, now_ms, INSTALL_APPLY_GRACE_MS)
+        };
+        let not_applied = InstallRecordState::NotApplied("1.3.0".to_owned());
 
-        assert_eq!(read_not_applied(&path, "1.2.1").as_deref(), Some("1.3.0"));
+        assert!(matches!(
+            read("1.2.1", 2_000),
+            InstallRecordState::MayBeInstalling { .. }
+        ));
+        assert!(path.exists(), "kept while the installer may run");
+
+        assert_eq!(read("1.2.1", 1_000 + INSTALL_APPLY_GRACE_MS), not_applied);
         assert!(path.exists(), "kept so the next launch still knows");
 
-        assert_eq!(read_not_applied(&path, "1.3.0"), None);
+        assert_eq!(read("1.3.0", 2_000), InstallRecordState::Clear);
         assert!(!path.exists(), "removed once the update applied");
 
-        assert_eq!(read_not_applied(&path, "1.3.0"), None, "missing is fine");
+        assert_eq!(
+            read("1.3.0", 2_000),
+            InstallRecordState::Clear,
+            "missing is fine"
+        );
 
         std::fs::write(&path, b"not json").unwrap();
-        assert_eq!(read_not_applied(&path, "1.2.1"), None);
+        assert_eq!(read("1.2.1", 2_000), InstallRecordState::Clear);
         assert!(!path.exists(), "an unreadable record is dropped");
 
         let _ = std::fs::remove_dir_all(&directory);
@@ -796,6 +1222,90 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Status::UpToDate).unwrap(),
             "up-to-date"
+        );
+    }
+
+    /// Runs a future whose steps are all ready at once.
+    fn ready_now<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("the test future waited"),
+        }
+    }
+
+    /// Runs [`install_verified`] with `reads` as the successive read-backs,
+    /// counting reads, downloads and stops (the daemon and the children are
+    /// stopped only inside `stop_and_install`). Returns what was installed
+    /// (`None`: abandoned) and the three counts.
+    fn install_with(
+        reads: Vec<Result<&'static str, String>>,
+        download_again: bool,
+    ) -> (Option<&'static str>, usize, usize, usize) {
+        let reads = std::cell::RefCell::new(reads.into_iter());
+        let read_count = std::cell::Cell::new(0);
+        let downloads = std::cell::Cell::new(0);
+        let stops = std::cell::Cell::new(0);
+        let installed = ready_now(install_verified(
+            || {
+                read_count.set(read_count.get() + 1);
+                let next = reads.borrow_mut().next().expect("an unexpected read");
+                std::future::ready(next)
+            },
+            |_| {
+                downloads.set(downloads.get() + 1);
+                std::future::ready(download_again)
+            },
+            |bytes| {
+                stops.set(stops.get() + 1);
+                std::future::ready(Some(bytes))
+            },
+            || None,
+        ));
+        (installed, stops.get(), read_count.get(), downloads.get())
+    }
+
+    #[test]
+    fn a_verified_download_installs_without_downloading_again() {
+        assert_eq!(
+            install_with(vec![Ok("bytes")], true),
+            (Some("bytes"), 1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn a_bad_cached_download_is_fetched_again_before_anything_stops() {
+        assert_eq!(
+            install_with(vec![Err("bad signature".into()), Ok("fresh")], true),
+            (Some("fresh"), 1, 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_failed_download_again_stops_nothing_and_installs_nothing() {
+        assert_eq!(
+            install_with(vec![Err("truncated".into())], false),
+            (None, 0, 1, 1)
+        );
+        // A fresh file that still doesn't verify is not installed either,
+        // and is downloaded only once.
+        assert_eq!(
+            install_with(vec![Err("gone".into()), Err("bad signature".into())], true),
+            (None, 0, 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_dropped_download_offers_the_download_again() {
+        let dropped = on_download_dropped(&downloaded("1.3.0"));
+        assert_eq!(dropped.downloaded_version, None);
+        let failed = on_download_failure(&dropped, "x", None);
+        assert_eq!(failed.status, Status::Available);
+        assert!(failed.can_retry);
+        assert!(
+            can_download(&failed),
+            "Restart to update is not offered again"
         );
     }
 }

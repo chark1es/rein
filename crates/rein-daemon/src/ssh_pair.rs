@@ -556,7 +556,9 @@ impl SystemHost {
         self.service_binary.as_deref().unwrap_or(&self.binary)
     }
 
-    /// Runs `script` with `sh`, `binary` as `$1`, and the logs in `~/.rein`.
+    /// Runs `script` with `sh`, `binary` as `$1`, and the logs in `~/.rein`:
+    /// a background daemon writes its own size-capped `reind.log`
+    /// (`REIN_LOG_FILE`), and only what bypasses it goes to `reind.err.log`.
     fn sh(&self, script: &str, binary: &Path) -> Result<()> {
         let mut command = std::process::Command::new("sh");
         command
@@ -594,7 +596,7 @@ const START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then \
     rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
     : >\"$HOME/.rein/standalone-daemon\"\n\
-    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+    REIN_LOG_FILE=\"$HOME/.rein/reind.log\" nohup \"$1\" serve >>\"$HOME/.rein/reind.err.log\" 2>&1 </dev/null &\n";
 
 /// Points the service at this binary and restarts it, or replaces the
 /// background daemon rein started where no service manager runs.
@@ -604,7 +606,7 @@ const RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
     : >\"$HOME/.rein/standalone-daemon\"\n\
     pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
-    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+    REIN_LOG_FILE=\"$HOME/.rein/reind.log\" nohup \"$1\" serve >>\"$HOME/.rein/reind.err.log\" 2>&1 </dev/null &\n";
 
 /// Starts (or restarts) the registered service as it is registered, never
 /// rewriting its unit, plist or task: `$1` is the binary it runs, already
@@ -614,7 +616,7 @@ const SERVICE_RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     if \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
     [ -f \"$HOME/.rein/standalone-daemon\" ] || exit 1\n\
     pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
-    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+    REIN_LOG_FILE=\"$HOME/.rein/reind.log\" nohup \"$1\" serve >>\"$HOME/.rein/reind.err.log\" 2>&1 </dev/null &\n";
 
 /// Starts the registered service that is stopped, as it is registered. A
 /// service manager that cannot start it as it is (a launch agent that is not
@@ -627,7 +629,7 @@ const SERVICE_START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     if \"$1\" service install >>\"$HOME/.rein/service-install.log\" 2>&1; then \
     rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
     [ -f \"$HOME/.rein/standalone-daemon\" ] || exit 1\n\
-    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+    REIN_LOG_FILE=\"$HOME/.rein/reind.log\" nohup \"$1\" serve >>\"$HOME/.rein/reind.err.log\" 2>&1 </dev/null &\n";
 
 /// Whether the first bytes of a file are a native executable's (ELF, Mach-O
 /// or a universal Mach-O): a script that runs reind is not reind.
@@ -1822,6 +1824,42 @@ mod tests {
                 .unwrap();
             assert_eq!(restarted, Upgraded::Restarted);
             assert_eq!(calls_until_serve(home.path()), ["service restart", "serve"]);
+        }
+
+        #[test]
+        fn a_background_daemon_writes_its_own_capped_log() {
+            let home = tempfile::tempdir().unwrap();
+            let reind = home.path().join("reind");
+            write_executable(
+                &reind,
+                "#!/bin/sh\ncase \"$1\" in service) exit 1 ;; esac\n\
+                 echo \"$REIN_LOG_FILE\" >\"$HOME/log-file.tmp\"\n\
+                 mv \"$HOME/log-file.tmp\" \"$HOME/log-file\"\n",
+            );
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(START_SCRIPT)
+                .arg("sh")
+                .arg(&reind)
+                .env("HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let noted = home.path().join("log-file");
+            for _ in 0..100 {
+                if noted.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let log = home.path().join(".rein").join("reind.log");
+            assert_eq!(
+                std::fs::read_to_string(&noted).unwrap().trim(),
+                log.to_string_lossy()
+            );
+            // Nothing appends to the log behind reind's back.
+            assert!(!log.exists());
+            assert!(home.path().join(".rein").join("reind.err.log").exists());
         }
 
         #[test]

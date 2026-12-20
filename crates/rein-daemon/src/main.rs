@@ -1,7 +1,7 @@
 //! `reind` process entry point.
 
 use clap::Parser;
-use rein_daemon::{Cli, init_tracing};
+use rein_daemon::{Cli, init_tracing_to};
 
 fn main() -> anyhow::Result<()> {
     rein_daemon::terminal::init_launcher(std::env::current_exe()?)?;
@@ -17,6 +17,10 @@ fn main() -> anyhow::Result<()> {
     // agent, terminal or dev server inherits it. SAFETY: no other thread
     // exists yet.
     unsafe { rein_daemon::daemon::capture_pairing_psk() };
+    // The service's log file is read once and removed too, so a `reind serve`
+    // an agent or terminal starts doesn't write into (and rotate) the
+    // service's own log. SAFETY: no other thread exists yet.
+    unsafe { rein_daemon::cli::capture_log_file_env() };
     // The launch agent starts reind with launchd's bare environment; add the
     // login shell's PATH and friends (ADR-220). SAFETY: no other thread
     // exists yet.
@@ -49,12 +53,17 @@ async fn async_main(
         return Ok(());
     }
     let explicit_data_dir = cli.data_dir.clone();
+    let log_file = cli.log_file.clone();
     let (mut config, command) = cli.into_parts()?;
+    let log_file = rein_daemon::cli::log_file_for(&command, log_file);
     // Before anything creates the new folder, carry a 1.x one over. Only the
     // real process does this; tests never move a home folder.
     config.data_dir = rein_daemon::config::resolve_data_dir(explicit_data_dir.as_deref());
-    init_tracing(&config.log_level);
+    let log_note = init_tracing_to(&config.log_level, log_file.as_deref());
     rein_daemon::install_panic_hook();
+    if let Some(note) = log_note {
+        tracing::info!("{note}");
+    }
     if let Some(note) = login_env_note {
         tracing::info!("{note}");
     }

@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use tauri::Manager;
 
-use crate::log_file::RotatingLog;
+use rein_log_file::RotatingLog;
 
 /// Rotate the log once it would grow past this size; one previous file is
 /// kept beside it (ADR-127).

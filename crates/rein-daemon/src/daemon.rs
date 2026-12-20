@@ -2181,6 +2181,17 @@ pub(crate) fn pairing_psk_for_restart() -> Option<(&'static str, String)> {
         .map(|value| (PAIRING_PSK_ENV, value.to_string()))
 }
 
+/// Everything a restarted `reind` gets back that [`capture_pairing_psk`] and
+/// [`crate::cli::capture_log_file_env`] took out of this process's
+/// environment: the pairing secret and the service's log file.
+pub(crate) fn restart_env() -> Vec<(&'static str, std::ffi::OsString)> {
+    pairing_psk_for_restart()
+        .map(|(name, value)| (name, std::ffi::OsString::from(value)))
+        .into_iter()
+        .chain(crate::cli::log_file_for_restart())
+        .collect()
+}
+
 /// The operator's pairing secret: the one captured at startup, or (for an
 /// embedder or test that never captured it) the environment's.
 fn pairing_psk_from_env() -> Option<String> {
