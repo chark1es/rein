@@ -2913,6 +2913,7 @@ impl SyncHook for McpSync {
                     wait: server_waits.get(server_id).cloned(),
                 }),
                 apps_enabled: true,
+                revision: None,
             });
         }
     }

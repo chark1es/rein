@@ -29,6 +29,27 @@ permissions. Saving an edit closes the tool list and clears the arguments and re
 **Test** again to load the updated list and choose a tool. You can also share a local server
 or remove it from the expanded row. Removing a server or revoking a share asks for confirmation.
 
+### Adding and editing never lose a server
+
+**Add** only adds: if a server already has that name, rein says so and changes nothing, so a
+second Add never replaces a server's command, URL or credentials. **Edit** saves only what you
+changed in the form, for the server you opened:
+
+- If the server is removed somewhere else (another window, your phone, sync from another computer)
+  while the editor is open, the editor says it no longer exists and **Save** stays off. It is
+  never brought back, even if a server with the same name is added later: that is another server.
+- If it is renamed or given another command, URL or credential somewhere else, the editor says it
+  changed and **Save** stays off until you choose **Reload**, which fills the form with that
+  version. Nothing you did not change is sent, so a harness or computer switch flipped elsewhere is
+  never switched back by a save.
+- Changing the name renames the server. It keeps its credentials, shares and switches, the old name
+  is gone, and sync carries it to your other computers as a rename. A name another server has is
+  refused.
+
+A computer running an older rein only knows the old save. There rein reads the list again before
+saving and refuses a save to a server that is gone or changed, and the name is read-only, because
+that rein would copy the server under the new name without its credentials.
+
 ## The endpoint
 
 - `POST /mcp` implements MCP revision `2025-06-18` (with `2025-03-26` and `2024-11-05` accepted for
@@ -452,12 +473,22 @@ switches. An older daemon sends no switch, and the page hides it.
 
 `ClientRequest::Mcp { request }` carries every operation:
 
-`ListServers`, `Upsert`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`, `ResolveConflict`,
+`ListServers`, `Upsert`, `Create`, `Update`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`,
+`ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
 `ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
 four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
 need `view`; `CallAppTool` and `ReadAppResource` need `approve`).
+
+`Create` adds a server only when its name is free (`conflict` otherwise). `Update { id, expected,
+patch }` changes the server with that id: `patch` carries only the changed name and/or transport
+(tags and switches are never part of it), and the hub refuses with `not_found` when the id is gone
+and with `conflict` when the server's name, transport view or `revision` no longer match
+`expected`, or a new name is taken. A rename keeps the id, so the registry swaps the name in one
+write. Both are sent only to a daemon whose `hello` sets `mcp_edits`; the editor uses `Upsert`, with
+the client-side checks above, on older ones. `McpServerView.revision` is the opaque upstream
+revision (ADR-149) the editor sends back.
 
 The legacy `McpList`, `McpUpsert` and `McpRemove` requests are mapped onto `ListServers`, `Upsert`
 and `Remove` for older clients. Responses use `McpServers`, `McpServer`, `McpImportPreview`,
