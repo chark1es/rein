@@ -529,6 +529,9 @@ pub struct RelayHub {
     sockets: Arc<watch::Sender<usize>>,
     /// The sign-in each live socket was opened with (ADR-218).
     credentials: credentials::CredentialBook,
+    /// Every computer's activity frames waiting for the database, one queue
+    /// per computer across its sockets (ADR-218).
+    pub activity: activity::ActivityHub,
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
@@ -623,6 +626,7 @@ impl Default for RelayHub {
             shutdown: watch::Sender::new(false),
             sockets: Arc::new(watch::Sender::new(0)),
             credentials: credentials::CredentialBook::default(),
+            activity: activity::ActivityHub::default(),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -2500,7 +2504,7 @@ where
     // `relay.opened` commits strictly before socket disconnect (ADR-178).
     let (log_tx, log_writer) = spawn_relay_log_writer(state.store.clone());
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
-    let mut work = SocketWork::new(&state, &authed, connection, log_tx);
+    let mut work = SocketWork::new(&authed, log_tx);
     if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
@@ -2625,12 +2629,15 @@ where
     // Opens still being authorised stop before the socket's sessions are
     // removed, so none can register a session for a socket that is gone.
     work.opens.shutdown().await;
-    if let Some(activity) = &work.activity {
-        // A daemon's frames already read are still alerted, unless its
-        // sign-in ended or the hub let the device go (removed, account
-        // deleted): then nothing more is sent for it.
+    if let Some(key) = &work.activity_key {
+        // A daemon's frames already read are still alerted, by its computer's
+        // one activity task, unless its sign-in ended or the hub let the
+        // device go (removed, account deleted): then what this socket left
+        // waiting is dropped.
         let gone = end == SocketEnd::Released && !state.relay.online(device.id).await;
-        activity.close(end == SocketEnd::CredentialEnded || gone);
+        if end == SocketEnd::CredentialEnded || gone {
+            state.relay.activity.discard(key, connection);
+        }
     }
 
     // A socket that a reconnect already replaced must not report the device
@@ -2795,8 +2802,9 @@ fn pending_opens(
 /// what it was. Frames of other sessions route at once.
 struct SocketWork {
     log_tx: mpsc::Sender<RelayLogOp>,
-    /// A daemon's activity frames, drained by their own task.
-    activity: Option<Arc<activity::ActivityQueue>>,
+    /// A daemon's key in [`RelayHub::activity`]: its computer, or the device
+    /// itself when it has none.
+    activity_key: Option<String>,
     pending: PendingOpens,
     opens: tokio::task::JoinSet<()>,
 }
@@ -2811,27 +2819,17 @@ struct Opener {
 }
 
 impl SocketWork {
-    fn new(
-        state: &AppState,
-        authed: &Authed,
-        connection: Uuid,
-        log_tx: mpsc::Sender<RelayLogOp>,
-    ) -> Self {
-        let activity = (authed.device.kind == "daemon").then(|| {
-            let queue = Arc::new(activity::ActivityQueue::default());
-            tokio::spawn(run_activity(
-                state.clone(),
-                authed.user.id,
-                authed.device.id,
-                authed.device.machine_id,
-                connection,
-                Arc::clone(&queue),
-            ));
-            queue
+    fn new(authed: &Authed, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
+        let activity_key = (authed.device.kind == "daemon").then(|| {
+            authed
+                .device
+                .machine_id
+                .unwrap_or(authed.device.id)
+                .to_string()
         });
         Self {
             log_tx,
-            activity,
+            activity_key,
             pending: PendingOpens::default(),
             opens: tokio::task::JoinSet::new(),
         }
@@ -2860,58 +2858,51 @@ impl SocketWork {
     }
 }
 
-impl Drop for SocketWork {
-    /// The activity task ends once the frames already read are handled,
-    /// whatever path dropped the socket's work.
-    fn drop(&mut self) {
-        if let Some(activity) = &self.activity {
-            activity.close(false);
-        }
-    }
-}
-
-/// Turns one daemon socket's activity frames into alerts, off its read loop
-/// and under the per-computer cap (ADR-218), until the socket's queue is
-/// closed and drained.
-async fn run_activity(
-    state: AppState,
-    user_id: Uuid,
-    device_id: Uuid,
-    machine_id: Option<Uuid>,
-    connection: Uuid,
-    queue: Arc<activity::ActivityQueue>,
-) {
-    let key = machine_id.unwrap_or(device_id).to_string();
+/// Turns one computer's activity frames into alerts, off its sockets' read
+/// loops and under the per-computer cap (ADR-218), until its queue is empty.
+/// At most one runs per computer, whichever of its sockets sent the frames.
+async fn run_activity(state: AppState, key: String, queue: Arc<activity::ActivityQueue>) {
     let limit = state.config.rate_limits.activity_per_minute;
     let limited_state = state.clone();
+    let limited_key = key.clone();
     activity::drain(
-        &queue,
-        &state.rate,
+        &state.relay.activity,
         &key,
+        queue,
+        &state.rate,
         limit,
-        |retry| {
+        |retry, connection| {
             let state = limited_state.clone();
+            let key = limited_key.clone();
             async move {
                 tracing::warn!(
-                    %device_id,
+                    computer = %key,
                     limit,
                     retry_secs = retry.as_secs(),
                     "a daemon sent more activity than the relay alerts per minute; keeping each thread's latest"
                 );
-                state
-                    .relay
-                    .send_error_to(
-                        connection,
-                        None,
-                        "activity_rate_limited",
-                        "this computer sent more thread activity than the relay alerts on per minute; each thread's latest state is sent when the minute is up",
-                    )
-                    .await;
+                if let Some(connection) = connection {
+                    state
+                        .relay
+                        .send_error_to(
+                            connection,
+                            None,
+                            "activity_rate_limited",
+                            "this computer sent more thread activity than the relay alerts on per minute; each thread's latest state is sent when the minute is up",
+                        )
+                        .await;
+                }
             }
         },
-        |activity| {
+        |waiting| {
             let state = state.clone();
             async move {
+                let activity::Waiting {
+                    activity,
+                    user_id,
+                    machine_id,
+                    connection,
+                } = waiting;
                 // An alert names a thread, not a host, so Connect can only tie
                 // it to the daemon's machine: a machine whose main host is
                 // switched off wakes no phone. The daemon itself drops alerts
@@ -3102,10 +3093,24 @@ fn activity_payload(
     if device_kind != "daemon" {
         return Ok(None);
     }
-    serde_json::from_slice(payload).map(Some).map_err(|_| {
+    // Bounded before it is parsed, and again after, so what waits for the
+    // database is small whatever was sent (ADR-218).
+    activity::payload_fits(payload).map_err(|_| {
+        AppError::bad_request(
+            "activity_too_large",
+            "the activity payload is larger than the relay accepts",
+        )
+    })?;
+    let activity = serde_json::from_slice(payload).map_err(|_| {
         AppError::bad_request(
             "activity_invalid",
             "the activity payload must be AgentActivity JSON",
+        )
+    })?;
+    activity::bounded(activity).map(Some).map_err(|_| {
+        AppError::bad_request(
+            "activity_invalid",
+            "an activity's thread and transition ids may be at most 128 bytes",
         )
     })
 }
@@ -3225,11 +3230,20 @@ async fn dispatch(
             // Only the machine's daemon observes a thread, and only a daemon
             // may wake a phone. A client device's frame is ignored rather than
             // treated as an alert for an account it may share. The database
-            // work and the per-computer cap run off this loop (ADR-218).
+            // work and the per-computer cap run off this loop, in the
+            // computer's one activity task (ADR-218).
             if let Some(activity) = activity_payload(&authed.device.kind, &frame.payload)?
-                && let Some(queue) = &work.activity
+                && let Some(key) = &work.activity_key
             {
-                queue.push(activity);
+                let waiting = activity::Waiting {
+                    activity,
+                    user_id: authed.user.id,
+                    machine_id: authed.device.machine_id,
+                    connection,
+                };
+                if let Some(queue) = state.relay.activity.push(key, waiting) {
+                    tokio::spawn(run_activity(state.clone(), key.clone(), queue));
+                }
             }
             Ok(())
         }
@@ -4888,7 +4902,7 @@ mod tests {
 
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
         let phone = authed("mobile");
-        let mut work = SocketWork::new(&state, &phone, Uuid::now_v7(), log_tx.clone());
+        let mut work = SocketWork::new(&phone, log_tx.clone());
         dispatch(&state, &phone, frame(payload), Uuid::now_v7(), &mut work)
             .await
             .expect("a phone's activity frame is ignored, not an error");
@@ -4902,7 +4916,7 @@ mod tests {
         );
 
         let daemon = authed("daemon");
-        let mut work = SocketWork::new(&state, &daemon, Uuid::now_v7(), log_tx);
+        let mut work = SocketWork::new(&daemon, log_tx);
         let error = dispatch(
             &state,
             &daemon,
@@ -5315,7 +5329,7 @@ mod tests {
             payload: b"not json".to_vec(),
         };
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
-        let mut work = SocketWork::new(&state, &client, connection, log_tx);
+        let mut work = SocketWork::new(&client, log_tx);
         handle_text(
             &state,
             &client,
@@ -5424,7 +5438,7 @@ mod tests {
             payload: b"not json".to_vec(),
         };
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
-        let mut work = SocketWork::new(&state, &client, connection, log_tx);
+        let mut work = SocketWork::new(&client, log_tx);
         handle_text(
             &state,
             &client,
@@ -5457,7 +5471,7 @@ mod tests {
         state.relay.register(client_peer).await;
         let frame = RelayFrame::data("c1", vec![0; 9]);
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
-        let mut work = SocketWork::new(&state, &client, connection, log_tx);
+        let mut work = SocketWork::new(&client, log_tx);
         handle_text(
             &state,
             &client,
@@ -6303,6 +6317,77 @@ mod tests {
         drop(silent);
     }
 
+    /// The next error the relay wrote to `socket`, as `(conn_id, code)`.
+    async fn next_error(socket: &mut FakeSocket) -> (Option<String>, String) {
+        loop {
+            let Message::Text(text) = socket.outbound.next().await.expect("socket open") else {
+                continue;
+            };
+            if let Ok(RelayServerEvent::Error { conn_id, error }) =
+                serde_json::from_str::<RelayServerEvent>(text.as_str())
+            {
+                return (conn_id, error.code);
+            }
+        }
+    }
+
+    fn activity_frame(thread: &str, title: String) -> Message {
+        let activity = rein_protocol::AgentActivity {
+            thread_id: rein_protocol::ThreadId::new(thread),
+            thread_title: title,
+            project_name: "rein".into(),
+            state: rein_protocol::AgentAlertState::Approval,
+            at: Utc::now(),
+            transition: format!("{thread}-1"),
+        };
+        text(&frame(serde_json::to_vec(&activity).unwrap()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemons_activity_is_capped_at_the_configured_rate_and_oversized_frames_are_refused()
+    {
+        // `REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE` reaches the socket's
+        // activity task, and a frame too large to keep is never queued.
+        let state = inert_state_with(|config| config.rate_limits.activity_per_minute = 1);
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let key = daemon.device.machine_id.unwrap().to_string();
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+
+        socket
+            .inbound
+            .unbounded_send(Ok(activity_frame(
+                "big",
+                "x".repeat(activity::ACTIVITY_PAYLOAD_BYTES),
+            )))
+            .unwrap();
+        assert_eq!(
+            next_error(&mut socket).await,
+            (None, "activity_too_large".to_owned())
+        );
+        assert!(state.relay.activity.queue(&key).is_none());
+
+        for thread in ["a", "b"] {
+            socket
+                .inbound
+                .unbounded_send(Ok(activity_frame(thread, "A thread".into())))
+                .unwrap();
+        }
+        // One frame a minute: the second waits for the window, and the
+        // daemon is told.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while next_error(&mut socket).await.1 != "activity_rate_limited" {}
+        })
+        .await
+        .expect("the configured cap never held a frame back");
+        let queue = state.relay.activity.queue(&key).expect("the computer's queue");
+        assert_eq!(queue.len(), 1, "the capped frame is not waiting");
+        drop(socket);
+        task.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_open_waiting_on_a_slow_database_never_holds_up_the_sockets_other_sessions() {
         // A phone holds one socket for all its computers. Its open to one of
@@ -6651,7 +6736,7 @@ mod tests {
         state.relay.register(client_peer).await;
         let long = "c".repeat(outbox::MAX_CONN_ID_BYTES + 1);
         let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
-        let mut work = SocketWork::new(&state, &client, connection, log_tx);
+        let mut work = SocketWork::new(&client, log_tx);
         for kind in [
             RelayFrameKind::Open,
             RelayFrameKind::Data,
