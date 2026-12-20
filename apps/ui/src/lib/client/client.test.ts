@@ -1313,6 +1313,60 @@ describe("ReinClient", () => {
     client.stop();
   });
 
+  it("never sends the MCP editor's create or update to a daemon that cannot parse them", async () => {
+    const hello = (mcpEdits: boolean): ResponseBody => ({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "test",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+      ...(mcpEdits ? { mcp_edits: true } : {}),
+    });
+    const input = {
+      name: "github",
+      transport: { type: "stdio" as const, command: "npx", args: [], cwd: null, env: [] },
+      tags: [],
+      enabled: { by_harness: [], by_machine: [] },
+    };
+    for (const mcpEdits of [false, true]) {
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply(hello(mcpEdits));
+              return true;
+            }
+            if (frame.body.type !== "mcp") return false;
+            reply({ type: "ack" });
+            return true;
+          }),
+      );
+      client.start();
+      await settle();
+      expect(client.mcpEdits).toBe(mcpEdits);
+      const created = client
+        .request({ type: "mcp", request: { type: "create", input } })
+        .catch((caught: unknown) => caught);
+      if (mcpEdits) {
+        await expect(created).resolves.toEqual({ type: "ack" });
+      } else {
+        const error = await created;
+        expect(error).toBeInstanceOf(ReinRequestError);
+        expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("mcpEditsUnsupported");
+        // The old request still goes.
+        await client.request({ type: "mcp", request: { type: "upsert", input } });
+      }
+      const sent = (transports[0]?.sent ?? [])
+        .filter((frame) => frame.body.type === "mcp")
+        .map((frame) => (frame.body as { request: { type: string } }).request.type);
+      expect(sent).toEqual(mcpEdits ? ["create"] : ["upsert"]);
+      client.stop();
+    }
+  });
+
   it("sends a guarded delete to a daemon that checks the etag", async () => {
     const { client, transports } = harness(
       () =>

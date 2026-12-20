@@ -18,6 +18,7 @@ import type {
   McpImportPreview,
   McpRequest,
   McpServerInput,
+  McpServerPatch,
   McpServerView,
   McpShareApproval,
   McpSharePolicy,
@@ -28,10 +29,11 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
-import { toProtoError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { mcpServerChanged, normaliseMcpName } from "./editor";
 import { MCP_HARNESSES } from "./status";
 
 export type McpState = {
@@ -103,6 +105,27 @@ export function setMcpRequesterForTests(
   next: ((request: McpRequest) => Promise<ResponseBody>) | null,
 ): void {
   requester = next;
+}
+
+/** Test seam: whether the daemon answers `create`/`update`; null asks the client. */
+let editsForTests: boolean | null = null;
+
+export function setMcpEditsForTests(next: boolean | null): void {
+  editsForTests = next;
+}
+
+/**
+ * Whether the daemon in front answers the editor's `create` and `update`
+ * (`hello.mcp_edits`). An older one gets `upsert`, guarded here as far as a
+ * client can.
+ */
+export function mcpEditsSupported(): boolean {
+  if (editsForTests !== null) return editsForTests;
+  try {
+    return getClient().mcpEdits;
+  } catch {
+    return false;
+  }
 }
 
 async function send(request: McpRequest): Promise<ResponseBody> {
@@ -266,31 +289,181 @@ export async function confirmMcpMachine(
   }
 }
 
-/** Adds a server or replaces the configuration of one with the same name. */
-export async function upsertMcpServer(input: McpServerInput): Promise<McpServerView | null> {
-  const key = `${input.name}:upsert`;
-  set({ pending: { ...state.pending, [key]: true } });
+/**
+ * How an editor's save ended. A refusal changed nothing:
+ * - `nameTaken`: another server has the name.
+ * - `gone`: the server was removed elsewhere; it is not brought back.
+ * - `changed`: it was renamed or reconfigured elsewhere since the editor
+ *   opened; the list now shows that version.
+ * - `failed`: anything else, already shown in a toast.
+ */
+export type McpSaveResult =
+  | { ok: true; server: McpServerView }
+  | { ok: false; reason: "nameTaken" | "gone" | "changed" | "failed" };
+
+function saveFailedToast(name: string, error: unknown): void {
+  const proto = toProtoError(error);
+  pushToast({
+    title: i18n.t("shell:mcp.saveFailed", { name }),
+    description: joinSentences([proto.message, i18n.t("shell:mcp.nothingChanged"), proto.hint]),
+    variant: "error",
+  });
+}
+
+/**
+ * Reads the list again for a save's check, even while a load is running. A
+ * list that cannot be read leaves the last one in place.
+ */
+async function rereadServers(): Promise<void> {
   try {
-    const response = await send({ type: "upsert", input });
-    if (response.type !== "mcp_server") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
+    const response = await send({ type: "list_servers" });
+    if (response.type === "mcp_servers") {
+      set({ servers: sortServers(response.servers), checkedAt: Date.now() });
     }
-    set({ servers: replaceServer(response.server), checkedAt: Date.now() });
-    return response.server;
-  } catch (error) {
-    const proto = toProtoError(error);
-    pushToast({
-      title: i18n.t("shell:mcp.saveFailed", { name: input.name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.nothingChanged"), proto.hint]),
-      variant: "error",
-    });
-    return null;
-  } finally {
+  } catch {
+    // The daemon's own answer still decides; the list stays as it was.
+  }
+}
+
+function withPending<T>(key: string, run: () => Promise<T>): Promise<T> {
+  set({ pending: { ...state.pending, [key]: true } });
+  return run().finally(() => {
     const pending = { ...state.pending };
     delete pending[key];
     set({ pending });
-  }
+  });
+}
+
+/**
+ * Adds a server only when its name is free: a taken name is refused, never
+ * replaced. An older daemon only has `upsert`, so the name is checked against
+ * the list just read first.
+ */
+export async function createMcpServer(input: McpServerInput): Promise<McpSaveResult> {
+  return withPending(`${input.name}:upsert`, async () => {
+    const name = normaliseMcpName(input.name);
+    try {
+      if (!mcpEditsSupported()) {
+        await rereadServers();
+        if (state.servers.some((server) => server.name === name)) {
+          return { ok: false, reason: "nameTaken" } as const;
+        }
+      }
+      const response = await send(
+        mcpEditsSupported() ? { type: "create", input } : { type: "upsert", input },
+      );
+      if (response.type !== "mcp_server") {
+        // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+        throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
+      }
+      set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+      return { ok: true, server: response.server } as const;
+    } catch (error) {
+      if (toProtoError(error).code === "conflict") {
+        void rereadServers();
+        return { ok: false, reason: "nameTaken" } as const;
+      }
+      saveFailedToast(input.name, error);
+      return { ok: false, reason: "failed" } as const;
+    }
+  });
+}
+
+/** Why a save was refused, read from the list as it is now. */
+function refusal(base: McpServerView, rename: string | undefined): McpSaveResult {
+  const live = state.servers.find((server) => server.id === base.id);
+  if (!live) return { ok: false, reason: "gone" };
+  if (mcpServerChanged(base, live)) return { ok: false, reason: "changed" };
+  // Still the server the editor opened: only the new name can be in the way.
+  return { ok: false, reason: rename !== undefined ? "nameTaken" : "changed" };
+}
+
+/**
+ * Saves what an editor changed on the server it opened as `base`: only the
+ * fields in `patch`, keyed by the server's id, and only while the server is
+ * still the one the editor showed. A server removed elsewhere is never
+ * brought back and one changed elsewhere is never reverted; its tags and
+ * enable switches are never sent. A rename keeps the server (its id, secrets
+ * and grants) and frees the old name.
+ *
+ * An older daemon only has `upsert` by name: the list is read again first
+ * and the save refused when the server is gone or changed, and a rename is
+ * refused there (it would copy the server without its secrets).
+ */
+export async function updateMcpServer(
+  base: McpServerView,
+  patch: McpServerPatch,
+): Promise<McpSaveResult> {
+  const rename =
+    patch.name !== undefined && normaliseMcpName(patch.name) !== base.name
+      ? normaliseMcpName(patch.name)
+      : undefined;
+  return withPending(`${base.name}:upsert`, async () => {
+    try {
+      if (!mcpEditsSupported()) {
+        await rereadServers();
+        const live = state.servers.find((server) => server.id === base.id);
+        if (!live || mcpServerChanged(base, live)) return refusal(base, rename);
+        if (rename !== undefined) {
+          // The editor offers no rename there; this is the last guard.
+          throw new ReinRequestError(clientProto("unsupported", "mcpEditsUnsupported"));
+        }
+        if (!patch.transport) return { ok: true, server: live } as const;
+        const response = await send({
+          type: "upsert",
+          input: {
+            name: live.name,
+            transport: patch.transport,
+            tags: live.tags,
+            enabled: live.enabled,
+          },
+        });
+        if (response.type !== "mcp_server") {
+          // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+          throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
+        }
+        set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+        return { ok: true, server: response.server } as const;
+      }
+      const response = await send({
+        type: "update",
+        id: base.id,
+        expected: {
+          name: base.name,
+          transport: base.transport,
+          ...(base.revision ? { revision: base.revision } : {}),
+        },
+        patch: {
+          ...(rename !== undefined ? { name: rename } : {}),
+          ...(patch.transport ? { transport: patch.transport } : {}),
+        },
+      });
+      if (response.type !== "mcp_server") {
+        // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+        throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
+      }
+      const saved = response.server;
+      set({
+        servers: sortServers([
+          ...state.servers.filter((server) => server.id !== saved.id && server.name !== saved.name),
+          saved,
+        ]),
+        checkedAt: Date.now(),
+      });
+      return { ok: true, server: saved } as const;
+    } catch (error) {
+      const code = toProtoError(error).code;
+      if (code === "not_found" || code === "conflict") {
+        await rereadServers();
+        // The daemon's answer decides: a server it could not find is gone
+        // whatever an older list still shows.
+        if (code === "not_found") return { ok: false, reason: "gone" } as const;
+        return refusal(base, rename);
+      }
+      saveFailedToast(base.name, error);
+      return { ok: false, reason: "failed" } as const;
+    }
+  });
 }
 
 /** Removes a server and its secrets. */

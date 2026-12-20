@@ -2087,6 +2087,20 @@ function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind):
   };
 }
 
+/** A transport as an input that keeps every stored secret. */
+function inputOf(view: McpTransportView): McpServerInput["transport"] {
+  const keep = (names: string[]) => names.map((name) => ({ name, value: null }));
+  return view.type === "stdio"
+    ? {
+        type: "stdio",
+        command: view.command,
+        args: view.args,
+        cwd: view.cwd,
+        env: keep(view.env_keys),
+      }
+    : { type: view.type, url: view.url, headers: keep(view.header_keys) };
+}
+
 function transportView(input: McpServerInput["transport"]): McpTransportView {
   if (input.type === "stdio") {
     return {
@@ -3310,6 +3324,7 @@ class MockDaemon {
           guarded_revert: true,
           fs_search_cancel: true,
           ping: true,
+          mcp_edits: true,
         });
         return;
       case "force_stop_agent": {
@@ -5846,6 +5861,54 @@ class MockDaemon {
     },
   ];
 
+  /** Writes one demo server, keeping `existing`'s id, and starts it. */
+  private putMcpServer(input: McpServerInput, existing: McpServerView | undefined): McpServerView {
+    const view: McpServerView = {
+      id: existing?.id ?? `srv_${input.name.replace(/[^a-z0-9]+/gi, "_")}`,
+      name: input.name,
+      transport: transportView(input.transport),
+      tags: input.tags,
+      enabled: input.enabled,
+      status: "starting",
+      tool_count: existing?.tool_count ?? 0,
+      last_error: null,
+      runs_on: null,
+      shared_to: existing?.shared_to ?? [],
+      imported_from: existing?.imported_from ?? "user",
+      updated_at: iso(),
+      apps_enabled: existing?.apps_enabled ?? true,
+    };
+    this.mcpServers = [
+      ...this.mcpServers.filter(
+        (server) => server.name !== input.name && server.id !== existing?.id,
+      ),
+      view,
+    ].sort((left, right) => left.name.localeCompare(right.name));
+    const tools = this.mcpTools[input.name] ?? [];
+    this.later(450, () => {
+      if (this.disposed) return;
+      const index = this.mcpServers.findIndex((server) => server.name === input.name);
+      if (index < 0) return;
+      const current = this.mcpServers[index];
+      if (!current) return;
+      this.mcpServers[index] = {
+        ...current,
+        status: "ready",
+        tool_count: tools.length,
+        last_error: null,
+      };
+      this.emitGlobal({
+        type: "mcp_server_status",
+        server: input.name,
+        status: "ready",
+        tool_count: tools.length,
+        message: null,
+        at: iso(),
+      });
+    });
+    return view;
+  }
+
   private mcpSyncStatus(): McpSyncStatus {
     const accepting = this.mcpSyncAsks.some((ask) => ask.ask === "accept");
     return {
@@ -5976,50 +6039,44 @@ class MockDaemon {
         return;
       }
       case "upsert": {
-        const input = request.input;
-        const existing = this.mcpServers.find((server) => server.name === input.name);
-        const view: McpServerView = {
-          id: existing?.id ?? `srv_${input.name.replace(/[^a-z0-9]+/gi, "_")}`,
-          name: input.name,
-          transport: transportView(input.transport),
-          tags: input.tags,
-          enabled: input.enabled,
-          status: "starting",
-          tool_count: existing?.tool_count ?? 0,
-          last_error: null,
-          runs_on: null,
-          shared_to: existing?.shared_to ?? [],
-          imported_from: existing?.imported_from ?? "user",
-          updated_at: iso(),
-          apps_enabled: existing?.apps_enabled ?? true,
-        };
-        this.mcpServers = [
-          ...this.mcpServers.filter((server) => server.name !== input.name),
-          view,
-        ].sort((left, right) => left.name.localeCompare(right.name));
-        this.ok(id, { type: "mcp_server", server: view });
-        const tools = this.mcpTools[input.name] ?? [];
-        this.later(450, () => {
-          if (this.disposed) return;
-          const index = this.mcpServers.findIndex((server) => server.name === input.name);
-          if (index < 0) return;
-          const current = this.mcpServers[index];
-          if (!current) return;
-          this.mcpServers[index] = {
-            ...current,
-            status: "ready",
-            tool_count: tools.length,
-            last_error: null,
-          };
-          this.emitGlobal({
-            type: "mcp_server_status",
-            server: input.name,
-            status: "ready",
-            tool_count: tools.length,
-            message: null,
-            at: iso(),
-          });
-        });
+        const existing = this.mcpServers.find((server) => server.name === request.input.name);
+        this.ok(id, { type: "mcp_server", server: this.putMcpServer(request.input, existing) });
+        return;
+      }
+      case "create": {
+        const name = request.input.name.trim().toLowerCase();
+        if (this.mcpServers.some((server) => server.name === name)) {
+          this.err(id, "conflict", `An MCP server named "${name}" already exists.`, null);
+          return;
+        }
+        const server = this.putMcpServer({ ...request.input, name }, undefined);
+        this.ok(id, { type: "mcp_server", server });
+        return;
+      }
+      case "update": {
+        const existing = this.mcpServers.find((server) => server.id === request.id);
+        if (!existing) {
+          this.err(id, "not_found", `${request.expected.name} is not configured.`, null);
+          return;
+        }
+        if (
+          existing.name !== request.expected.name ||
+          JSON.stringify(existing.transport) !== JSON.stringify(request.expected.transport)
+        ) {
+          this.err(id, "conflict", `"${existing.name}" was changed somewhere else.`, null);
+          return;
+        }
+        const name = request.patch.name?.trim().toLowerCase() ?? existing.name;
+        if (this.mcpServers.some((server) => server.name === name && server.id !== existing.id)) {
+          this.err(id, "conflict", `An MCP server named "${name}" already exists.`, null);
+          return;
+        }
+        const transport = request.patch.transport ?? inputOf(existing.transport);
+        const server = this.putMcpServer(
+          { name, transport, tags: existing.tags, enabled: existing.enabled },
+          existing,
+        );
+        this.ok(id, { type: "mcp_server", server });
         return;
       }
       case "remove": {

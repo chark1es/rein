@@ -502,8 +502,13 @@
         "nameRequired": "El nombre es obligatorio; se convierte en el espacio de nombres de las herramientas.",
         "urlRequired": "Un servidor HTTP o SSE necesita una URL.",
         "commandRequired": "Un servidor stdio necesita un comando.",
-        "refused": "El daemon rechazó la configuración. La anterior no cambia."
-      }
+        "refused": "El daemon rechazó la configuración. La anterior no cambia.",
+        "nameTaken": "Ya existe un servidor MCP con este nombre. Elige otro nombre.",
+        "gone": "Este servidor MCP ya no existe. Se quitó en otro lugar, así que no hay nada que guardar.",
+        "changed": "Este servidor MCP se cambió en otro lugar después de que lo abrieras. Vuelve a cargarlo para ver esa versión y haz tu cambio de nuevo."
+      },
+      "reload": "Volver a cargar",
+      "renameNeedsUpdate": "Actualiza rein en este ordenador para cambiar el nombre de un servidor."
     },
     "import": {
       "title": "Importar servidores MCP",

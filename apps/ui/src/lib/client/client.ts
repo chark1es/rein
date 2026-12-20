@@ -138,6 +138,11 @@ function isGuardedRevert(body: ClientRequest): boolean {
 }
 
 /** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
+/** The MCP editor's add-only and guarded-update requests (`hello.mcp_edits`). */
+function isMcpEdit(body: ClientRequest): boolean {
+  return body.type === "mcp" && (body.request.type === "create" || body.request.type === "update");
+}
+
 function isGuardedDelete(body: ClientRequest): boolean {
   return body.type === "fs_delete" && body.base_etag !== undefined;
 }
@@ -1218,6 +1223,8 @@ export class ReinClient {
   private guardedRevertSupported = false;
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
+  /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
+  private mcpEditsSupported = false;
   /**
    * Whether the daemon answers `ping` ahead of running requests
    * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
@@ -1620,6 +1627,15 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached answers the MCP editor's `create` and
+   * `update`, which never overwrite or bring back a server changed
+   * elsewhere. `false` before the first hello and for an older daemon.
+   */
+  get mcpEdits(): boolean {
+    return this.mcpEditsSupported;
+  }
+
+  /**
    * Whether the daemon last reached lists a thread's dev servers and opens
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
@@ -1777,6 +1793,10 @@ export class ReinClient {
     }
     if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
       throw new ReinRequestError(clientProto("unsupported", "guardedDeleteUnsupported"));
+    }
+    // An older daemon cannot parse them; the editor falls back to `upsert`.
+    if (isMcpEdit(body) && !this.mcpEditsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "mcpEditsUnsupported"));
     }
     // Cancelling is only a hint: an older daemon cannot parse it and lets the
     // search run out, so there is nothing to send (ADR-209).
@@ -2141,6 +2161,7 @@ export class ReinClient {
       this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.pingSupported = hello.ping ?? false;
+      this.mcpEditsSupported = hello.mcp_edits ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

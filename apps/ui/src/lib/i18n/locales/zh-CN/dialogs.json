@@ -482,8 +482,13 @@
         "nameRequired": "名称是必填项；它会成为工具的命名空间。",
         "urlRequired": "HTTP 或 SSE 服务器需要一个 URL。",
         "commandRequired": "stdio 服务器需要一条命令。",
-        "refused": "守护进程拒绝了这份配置。之前的配置保持不变。"
-      }
+        "refused": "守护进程拒绝了这份配置。之前的配置保持不变。",
+        "nameTaken": "已有同名的 MCP 服务器。请换一个名称。",
+        "gone": "这个 MCP 服务器已不存在。它已在别处被移除，因此没有可保存的内容。",
+        "changed": "打开后，这个 MCP 服务器已在别处被更改。请重新加载查看那个版本，然后再做更改。"
+      },
+      "reload": "重新加载",
+      "renameNeedsUpdate": "请在这台电脑上更新 rein 后再重命名服务器。"
     },
     "import": {
       "title": "导入 MCP 服务器",

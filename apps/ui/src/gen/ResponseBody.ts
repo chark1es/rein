@@ -454,7 +454,13 @@ fs_search_cancel?: boolean,
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
  */
-ping?: boolean, } | { "type": "host_update", 
+ping?: boolean, 
+/**
+ * The daemon answers the MCP `create` and `update` requests
+ *. An older daemon omits it and cannot parse them, so a
+ * client's editor falls back to `upsert` there.
+ */
+mcp_edits?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
