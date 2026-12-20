@@ -463,7 +463,13 @@ ping?: boolean,
  * slept) is not misread. An older daemon omits it; the client then
  * compares on its own clock, as before.
  */
-daemon_now?: string, } | { "type": "host_update", 
+daemon_now?: string, 
+/**
+ * The daemon answers the MCP `create` and `update` requests. An
+ * older daemon omits it and cannot parse them, so a client's editor
+ * falls back to `upsert` there.
+ */
+mcp_edits?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
