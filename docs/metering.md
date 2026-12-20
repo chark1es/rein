@@ -352,6 +352,17 @@ failing and never retrying a permanent one (an expired sign-in, a rejected key,
 a too-old CLI), and pushes each report as an `AccountLimitsChanged` frame
 (ADR-065).
 
+A local read that fails once after a good one (a CLI slow to start, a provider
+blip) keeps that account's last good bars, marked stale with when they were read
+and why the new read failed, until the retry 30 s later answers. A second
+failure in a row, or a window that has reset since the good read, shows the
+error. A failure that needs you (signed out, too old) shows at once.
+
+A computer on a newer rein may report a harness, account state or window kind
+this one does not know yet. The daemon (and rein-connect, for a push) leaves out
+only those items, logging what it skipped, so every other computer's limits
+still show instead of the whole list failing as "an unreadable reply".
+
 ### Scheduling
 
 - **Known reset inside `max_wait`**: resume exactly at the reset plus

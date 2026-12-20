@@ -213,6 +213,9 @@ struct State {
     share_failed: bool,
     /// Whether a trimmed snapshot has been logged, so it is said once.
     trim_logged: bool,
+    /// Each local harness's last good read, and how many reads in a row
+    /// have failed since.
+    local_good: HashMap<HarnessKind, (AccountLimit, u32)>,
 }
 
 /// Which sources a report reads again instead of taking from the cache.
@@ -1027,14 +1030,27 @@ impl AccountLimitService {
         match result {
             Ok(mut account) => {
                 account.harness = Some(kind);
+                let mut state = self.lock();
+                if account.state == AccountLimitState::Ok {
+                    state.local_good.insert(kind, (account.clone(), 0));
+                } else {
+                    // Signed out, too old, no plan limits: that is the answer.
+                    state.local_good.remove(&kind);
+                }
                 Some(account)
             }
-            Err(HarnessError::Unsupported { .. } | HarnessError::NotDetected { .. }) => None,
+            Err(HarnessError::Unsupported { .. } | HarnessError::NotDetected { .. }) => {
+                self.lock().local_good.remove(&kind);
+                None
+            }
             Err(error) => {
                 // Only fixed words leave this machine or reach the log: an
                 // adapter's error can carry what its CLI or provider said.
                 let detail = local_failure(&error);
                 tracing::debug!(?kind, detail, "reading the local account limits failed");
+                if let Some(last_good) = self.stand_in(kind, detail, Utc::now()) {
+                    return Some(last_good);
+                }
                 Some(AccountLimit {
                     id: kind.slug().to_owned(),
                     provider: provider_for(kind).to_owned(),
@@ -1046,6 +1062,37 @@ impl AccountLimitService {
                 })
             }
         }
+    }
+
+    /// What stands in for `kind`'s failed read: the last good read, marked
+    /// stale and naming the failure, when the read before this one was good
+    /// and none of its windows has reset since. A second failure in a row
+    /// (or a window past its reset, whose numbers are no longer true) shows
+    /// the error.
+    ///
+    /// One slow CLI start or a provider blip then keeps the account's bars,
+    /// labelled stale, until the retry the failure schedules (the stand-in
+    /// counts as failed, so it is retried) answers, instead of blanking them.
+    fn stand_in(
+        &self,
+        kind: HarnessKind,
+        detail: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<AccountLimit> {
+        let mut state = self.lock();
+        let (good, failures) = state.local_good.get_mut(&kind)?;
+        *failures += 1;
+        let reset = good
+            .windows
+            .iter()
+            .any(|window| window.resets_at.is_some_and(|at| at <= now));
+        if *failures > 1 || reset {
+            return None;
+        }
+        let mut account = good.clone();
+        account.stale = true;
+        account.detail = Some(detail.to_owned());
+        Some(account)
     }
 
     /// `kind`'s install: the last detection while it is under [`DETECT_TTL`]
@@ -1286,7 +1333,9 @@ fn retry_wait(count: u32) -> Duration {
 fn read_failed(source: &AccountLimitSource) -> bool {
     source.state == AccountLimitSourceState::Unreachable
         || source.accounts.iter().any(|account| {
-            account.state == AccountLimitState::Error && account.detail_code.is_none()
+            (account.state == AccountLimitState::Error && account.detail_code.is_none())
+                // A last good read standing in for a failed one.
+                || account.stale
         })
 }
 
@@ -2374,6 +2423,97 @@ mod tests {
         service.lock().cache.clear();
         service.report(false).await;
         assert_eq!(limits.detects(), detects);
+    }
+
+    /// A Codex read with one five-hour window resetting at `resets_at`.
+    fn codex_with_window(resets_at: chrono::DateTime<Utc>) -> AccountLimit {
+        AccountLimit {
+            id: "codex".into(),
+            provider: "codex".into(),
+            label: Some(address()),
+            identity: codex_identity(&address(), None),
+            checked_at: Utc::now(),
+            windows: vec![rein_protocol::LimitWindow {
+                id: "five_hour".into(),
+                kind: rein_protocol::LimitWindowKind::Session,
+                used_percent: Some(40.0),
+                resets_at: Some(resets_at),
+                ..rein_protocol::LimitWindow::default()
+            }],
+            ..AccountLimit::default()
+        }
+    }
+
+    /// One failed read after a good one keeps the account's bars, marked
+    /// stale and retried; a second failure in a row shows the error, and a
+    /// good read clears both. It used to blank the bars at the first failure.
+    #[tokio::test]
+    async fn one_failed_local_read_keeps_the_last_good_bars_marked_stale() {
+        let harness = FakeHarness::new().with_kind(HarnessKind::Codex);
+        let limits = harness.account_limits();
+        let good = codex_with_window(Utc::now() + chrono::Duration::hours(1));
+        limits.set(good.clone());
+        let (service, _dir) = service_with(harness, None);
+        let account = |report: &AccountLimitsReport| report.sources[0].accounts[0].clone();
+
+        let first = account(&service.report(true).await);
+        assert_eq!(first.state, AccountLimitState::Ok);
+        assert!(!first.stale);
+
+        limits.fail("the CLI stopped answering");
+        service.lock().cache.clear();
+        assert!(
+            service.poll(poller::Poll::Full).await.is_some(),
+            "the stand-in is retried"
+        );
+        let held = account(&service.report(false).await);
+        assert_eq!(held.state, AccountLimitState::Ok);
+        assert!(held.stale, "labelled stale");
+        assert_eq!(held.windows.len(), 1, "the bars stay");
+        assert_eq!(held.windows[0].used_percent, Some(40.0));
+        assert_eq!(
+            held.read_on.map(|on| on.observed_at),
+            Some(first.checked_at)
+        );
+        assert_eq!(
+            held.detail.as_deref(),
+            Some("the CLI did not report its limits")
+        );
+
+        service.lock().cache.clear();
+        let failed = account(&service.report(true).await);
+        assert_eq!(
+            failed.state,
+            AccountLimitState::Error,
+            "a second failure shows"
+        );
+        assert!(failed.windows.is_empty());
+        assert!(!failed.stale);
+
+        limits.set(good);
+        service.lock().cache.clear();
+        let back = account(&service.report(true).await);
+        assert_eq!(back.state, AccountLimitState::Ok);
+        assert!(!back.stale);
+        assert_eq!(back.windows.len(), 1);
+    }
+
+    /// A last good read whose window has reset since no longer describes
+    /// the account: the failure shows at once.
+    #[tokio::test]
+    async fn a_last_good_read_past_its_reset_does_not_stand_in() {
+        let harness = FakeHarness::new().with_kind(HarnessKind::Codex);
+        let limits = harness.account_limits();
+        limits.set(codex_with_window(Utc::now() - chrono::Duration::minutes(1)));
+        let (service, _dir) = service_with(harness, None);
+        service.report(true).await;
+        limits.fail("the CLI stopped answering");
+        service.lock().cache.clear();
+        let report = service.report(true).await;
+        assert_eq!(
+            report.sources[0].accounts[0].state,
+            AccountLimitState::Error
+        );
     }
 
     #[tokio::test]

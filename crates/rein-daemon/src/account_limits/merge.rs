@@ -138,7 +138,9 @@ fn entry(mut source: AccountLimitSource, machine: AccountLimitMachine, stale: bo
             observed_at: reading_time(account).unwrap_or(account.checked_at),
             ..machine.clone()
         });
-        account.stale = stale;
+        // A local account may already be a last good read standing in for a
+        // failed one (stale on its own).
+        account.stale |= stale;
     }
     Entry {
         had_accounts: !source.accounts.is_empty(),
