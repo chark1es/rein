@@ -58,10 +58,12 @@ type FakeClient = {
   getSnapshot: () => { status: string };
   reachableWithin: (waitMs: number) => Promise<boolean>;
   onStatus: (listener: (snapshot: { status: string }) => void) => () => void;
-  /** Tells the save's listener the connection is now `status`. */
+  /** The connection now shows `status` (the handshake is unchanged). */
   setStatus: (status: string) => void;
   /** Requests of this type are held without an answer, as on a link that just died. */
   holding: Set<string>;
+  /** Answers the held requests of this type. */
+  release: (type: string) => void;
 };
 
 /**
@@ -72,19 +74,37 @@ type FakeClient = {
  */
 function computer(
   key: string,
-  options: { status: string; alwaysOn?: boolean | null; reconnectsInMs?: number | null },
+  options: {
+    status: string;
+    alwaysOn?: boolean | null;
+    reconnectsInMs?: number | null;
+    /**
+     * Still handshaken while not "online": a relay transport keeps its
+     * session while every path is down and only shows "degraded" (ADR-091).
+     */
+    handshaken?: boolean;
+  },
 ): FakeClient {
-  const { status, alwaysOn = null, reconnectsInMs = null } = options;
+  const { alwaysOn = null, reconnectsInMs = null, handshaken = false } = options;
+  let status = options.status;
   if (alwaysOn === null) delete fake.alwaysOn[key];
   else fake.alwaysOn[key] = alwaysOn;
   const listeners = new Set<(snapshot: { status: string }) => void>();
+  const held = new Map<string, (() => void)[]>();
   const startedAt = Date.now();
   const upIn = (limitMs: number) =>
     new Promise<boolean>((resolve) => {
-      if (status === "online") return resolve(true);
+      if (handshaken || options.status === "online") return resolve(true);
       if (reconnectsInMs === null) return void setTimeout(() => resolve(false), limitMs);
       const left = Math.max(0, startedAt + reconnectsInMs - Date.now());
-      setTimeout(() => resolve(left <= limitMs), Math.min(left, limitMs));
+      setTimeout(
+        () => {
+          // A finished handshake shows "online", as `ReinClient` does.
+          if (left <= limitMs) status = "online";
+          resolve(left <= limitMs);
+        },
+        Math.min(left, limitMs),
+      );
     });
   const client: FakeClient = {
     sent: [],
@@ -92,7 +112,13 @@ function computer(
     request: async (body) => {
       if (!(await upIn(10_000))) throw new Error("handshake timeout");
       client.sent.push(body);
-      if (client.holding.has(body.type)) return new Promise(() => undefined);
+      if (client.holding.has(body.type)) {
+        return new Promise((resolve) => {
+          const waiting = held.get(body.type) ?? [];
+          waiting.push(() => resolve({ type: "ok" }));
+          held.set(body.type, waiting);
+        });
+      }
       return { type: "ok" };
     },
     getSnapshot: () => ({ status }),
@@ -102,9 +128,15 @@ function computer(
       return () => listeners.delete(listener);
     },
     setStatus: (next) => {
+      status = next;
       for (const listener of [...listeners]) listener({ status: next });
     },
     holding: new Set(),
+    release: (type) => {
+      client.holding.delete(type);
+      for (const answer of held.get(type) ?? []) answer();
+      held.delete(type);
+    },
   };
   fake.clients[key] = client;
   return client;
@@ -189,7 +221,59 @@ describe("saveScoped on every computer", () => {
     expect(fake.toasts).toHaveLength(1);
   });
 
-  it("keeps waiting for a read whose link comes back in time", async () => {
+  it("names a computer whose transport is degraded but still handshaken, without writing", async () => {
+    // The relay transport kept its session while every path went down, so
+    // the handshake is done and only the status says "degraded". The read
+    // goes into the dead session and is never answered.
+    const laptop = computer("laptop", { status: "degraded", handshaken: true });
+    laptop.holding.add("get");
+    let answer: boolean | undefined;
+    void saveScoped(resource, [target("laptop")], { enabled: true }).then((saved) => {
+      answer = saved;
+    });
+    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS - 1);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(answer).toBe(false);
+    expect(laptop.sent.map((body) => body.type)).toEqual(["get"]);
+    expect(laptop.stored).toEqual({ enabled: false });
+    expect(fake.toasts).toHaveLength(1);
+  });
+
+  it("names a computer that went silent while still showing online, without writing", async () => {
+    const laptop = computer("laptop", { status: "online" });
+    laptop.holding.add("get");
+    let answer: boolean | undefined;
+    void saveScoped(resource, [target("laptop")], { enabled: true }).then((saved) => {
+      answer = saved;
+    });
+    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS);
+    expect(answer).toBe(false);
+    expect(laptop.sent.map((body) => body.type)).toEqual(["get"]);
+    // A read answered after the save gave up never leads to a write.
+    laptop.release("get");
+    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS * 4);
+    expect(laptop.sent.map((body) => body.type)).toEqual(["get"]);
+    expect(laptop.stored).toEqual({ enabled: false });
+    expect(fake.toasts).toHaveLength(1);
+  });
+
+  it("saves when a slow read answers within the wait", async () => {
+    const laptop = computer("laptop", { status: "online" });
+    laptop.holding.add("get");
+    let answer: boolean | undefined;
+    void saveScoped(resource, [target("laptop")], { enabled: true }).then((saved) => {
+      answer = saved;
+    });
+    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS - 1_000);
+    laptop.release("get");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answer).toBe(true);
+    expect(laptop.stored).toEqual({ enabled: true });
+    expect(fake.toasts).toHaveLength(0);
+  });
+
+  it("sends no write when the link drops between the read and the write", async () => {
     const laptop = computer("laptop", { status: "online" });
     laptop.holding.add("get");
     let answer: boolean | undefined;
@@ -197,13 +281,14 @@ describe("saveScoped on every computer", () => {
       answer = saved;
     });
     await vi.advanceTimersByTimeAsync(0);
+    // The read is answered just as the link goes down.
     laptop.setStatus("degraded");
-    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS - 1_000);
-    laptop.setStatus("online");
-    await vi.advanceTimersByTimeAsync(SAVE_REACH_MS * 2);
-    // Nothing named it unreached: the read is still the request's to finish.
-    expect(answer).toBeUndefined();
-    expect(fake.toasts).toHaveLength(0);
+    laptop.release("get");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answer).toBe(false);
+    expect(laptop.sent.map((body) => body.type)).toEqual(["get"]);
+    expect(laptop.stored).toEqual({ enabled: false });
+    expect(fake.toasts).toHaveLength(1);
   });
 
   it("saves on an often-offline computer while it is connected", async () => {

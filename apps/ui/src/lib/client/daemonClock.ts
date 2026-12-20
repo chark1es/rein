@@ -54,6 +54,10 @@ export class DaemonClock {
    * it is a lower bound on the daemon's clock: an offset that would put the
    * daemon behind it is raised to it. A clock that already agrees is not
    * moved. Only live times count; a replayed one may predate a correction.
+   *
+   * This only ever raises the offset. A daemon clock that steps back (NTP
+   * correcting a fast clock) keeps reading ahead until the next hello, which
+   * is the only thing that lowers it.
    */
   observe(daemonMs: number, receivedAtMs: number): void {
     if (this.offsetMs === null || !Number.isFinite(daemonMs) || !Number.isFinite(receivedAtMs)) {

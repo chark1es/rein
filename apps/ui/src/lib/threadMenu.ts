@@ -51,6 +51,9 @@ export function threadMenuModel(
   },
 ): ThreadMenuModel {
   const settled = isSettled(thread);
+  // Still on this device's clock, though the daemon enforces the wake on its
+  // own (it refuses a past `until` and drops `snoozed_until` once its clock
+  // passes it): with skew, Wake shows that much early or late. A follow-up.
   const snoozed = isSnoozed(thread, options.now);
   return {
     pin: thread.pinned ? "unpin" : "pin",

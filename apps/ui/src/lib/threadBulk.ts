@@ -160,6 +160,9 @@ export function planBulk(targets: readonly BulkTarget[], options: { now: number 
   for (const { id, thread, lifecycle, daemonNow } of targets) {
     if (isSettled(thread)) plan.unsettle.push(id);
     else if (!(lifecycle && settleRefused(thread))) plan.settle.push(id);
+    // Still on this device's clock, though the daemon enforces the wake on its
+    // own (it refuses a past `until` and drops `snoozed_until` once its clock
+    // passes it): with skew, Wake shows that much early or late. A follow-up.
     if (isSnoozed(thread, options.now)) plan.wake.push(id);
     else if (canSnooze(thread, daemonNow ?? options.now)) plan.snooze.push(id);
     if (moveClosed(thread)) continue;
