@@ -71,6 +71,7 @@ import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
+import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
@@ -6800,6 +6801,12 @@ export async function sendMessage(
 ): Promise<SendResult> {
   const body = text.trim();
   if (!body && attachments.length === 0) return "failed";
+  // Over the daemon's frame limit it would only be refused: say so, keep the draft.
+  if (messageTooLong(body)) {
+    const words = tooLongError(body);
+    pushToast({ variant: "error", title: words.message, description: words.hint });
+    return "failed";
+  }
   // The thread's own computer (ADR-115): the message is sent through it and
   // its row is kept on its log, even after another computer comes to the
   // front (a send-and-next does that at once).
@@ -7607,6 +7614,15 @@ function untilCreateReconciled(key: MachineKey | null, tempId: ThreadId): Promis
  * A second call with a start id that is already running joins it.
  */
 export function startThread(input: CreateThreadInput): Promise<StartThreadResult> {
+  // Over the daemon's frame limit the start would only be refused.
+  if (messageTooLong(input.prompt)) {
+    const words = tooLongError(input.prompt);
+    pushToast({ variant: "error", title: words.message, description: words.hint });
+    return Promise.resolve({
+      ok: false,
+      error: { code: "invalid_request", message: words.message, hint: words.hint },
+    });
+  }
   const startId = input.startId ?? (startIdsSupported() ? newStartId() : undefined);
   if (startId === undefined) return runStart(input, undefined);
   const running = activeStarts.get(startId);

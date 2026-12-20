@@ -197,6 +197,10 @@
       "message": "This draft moved to another computer.",
       "hint": "Check which computer it starts on, then press Start again."
     },
+    "messageTooLong": {
+      "message": "This message is too long to send ({{size}}).",
+      "hint": "A message can be at most {{max}}. Attach the text as a file instead: paste it into an empty tray, or save it and attach it."
+    },
     "stopped": {
       "message": "The client stopped.",
       "hint": "Start it again to reconnect."

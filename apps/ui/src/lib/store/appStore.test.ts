@@ -2584,6 +2584,16 @@ describe("the send outbox (ADR-093)", () => {
     vi.useRealTimers();
   });
 
+  it("says a message is too long instead of sending one the daemon would refuse", async () => {
+    fake.request.mockResolvedValue(accepted);
+    const outcome = await sendMessage(threadId, "x".repeat(9 * 1024 * 1024));
+
+    expect(outcome).toBe("failed");
+    expect(sends()).toHaveLength(0);
+    expect(pending()).toHaveLength(0);
+    expect(lastToast()?.title).toMatch(/too long to send/);
+  });
+
   it("holds a message sent while offline and sends it once on reconnect", async () => {
     setConnection("offline");
     const outcome = await sendMessage(threadId, "written on the train");

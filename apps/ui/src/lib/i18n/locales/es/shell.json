@@ -203,6 +203,10 @@
       "message": "Este borrador se movió a otro equipo.",
       "hint": "Comprueba en qué equipo empieza y vuelve a pulsar Iniciar."
     },
+    "messageTooLong": {
+      "message": "Este mensaje es demasiado largo para enviarlo ({{size}}).",
+      "hint": "Un mensaje puede ocupar como máximo {{max}}. Adjunta el texto como archivo: pégalo en una bandeja vacía, o guárdalo y adjúntalo."
+    },
     "stopped": {
       "message": "El cliente se detuvo.",
       "hint": "Vuelve a iniciarlo para reconectar."
