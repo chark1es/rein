@@ -133,6 +133,16 @@ pub const ENV_SYSTEM_PROMPT_SNAPSHOT_OFF: &str = "REIN_CLAUDE_SYSTEM_PROMPT_SNAP
 /// The first Claude Code release with `--system-prompt-snapshot off`.
 pub const MIN_SNAPSHOT_OFF_VERSION: &str = "2.1.267";
 
+/// Drops the snapshot-off ask (ADR-243) unless the CLI knows the flag and
+/// the session has an appended file to run on; answers whether it stays.
+fn keep_snapshot_off(spec: &mut SessionSpec, version: &str, appended: bool) -> bool {
+    if !snapshot_off_supported(version) || !appended {
+        spec.env_overrides.remove(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+    }
+    spec.env_overrides
+        .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF)
+}
+
 /// Whether the installed Claude Code can replace a resumed conversation's
 /// recorded system prompt. An unknown version is treated as too old: an
 /// unknown flag would stop the CLI from starting.
@@ -405,15 +415,6 @@ impl Harness for ClaudeCodeHarness {
         {
             spec.prompt_suggestions = None;
         }
-        // The same for the snapshot switch (ADR-243): an older CLI resumes
-        // with the conversation's recorded prompt, and the daemon sends the
-        // changed instructions in the next message instead.
-        if !snapshot_off_supported(&install.version) {
-            spec.env_overrides.remove(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
-        }
-        let snapshot_off = spec
-            .env_overrides
-            .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -479,6 +480,11 @@ impl Harness for ClaudeCodeHarness {
             ),
             None,
         );
+        // The snapshot switch (ADR-243) goes only to a CLI that knows it, and
+        // only with an appended file: without one, the conversation would
+        // lose rein core entirely instead of replaying its recorded prompt.
+        // The daemon then sends the changed instructions in the next message.
+        let snapshot_off = keep_snapshot_off(&mut spec, &install.version, instructions.is_some());
 
         let mut command = std::process::Command::new(&install.path);
         command
@@ -2662,6 +2668,23 @@ mod tests {
         assert!(snapshot_off_supported("2.1.353"));
         assert!(!snapshot_off_supported("unknown"));
         let mut spec = spec(Path::new("/tmp"));
+        // Kept only on a new CLI with an appended file to run on.
+        let asked = |spec: &mut SessionSpec| {
+            spec.env_overrides
+                .insert(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.into(), "1".into());
+        };
+        asked(&mut spec);
+        assert!(!keep_snapshot_off(&mut spec, "2.1.353", false));
+        assert!(
+            !spec
+                .env_overrides
+                .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF)
+        );
+        asked(&mut spec);
+        assert!(!keep_snapshot_off(&mut spec, "2.1.266", true));
+        asked(&mut spec);
+        assert!(keep_snapshot_off(&mut spec, "2.1.353", true));
+        spec.env_overrides.remove(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
         let plain = session_args(&spec, None, None);
         assert!(
             !plain

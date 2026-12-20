@@ -503,6 +503,8 @@ export class MockMemory {
       "stats",
       "export",
       "delete_all",
+      "deliveries",
+      "start_fresh",
     ];
     if (!this.settings.enabled && !allowedOff.includes(request.type)) {
       hooks.err(

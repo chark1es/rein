@@ -164,8 +164,8 @@ own token budget (a note that does not fit is skipped, never cut):
   plain message, and only ones the session has not had at the same revision.
 - **Withdrawals**: a note this conversation was shown that has since been deleted, archived,
   superseded, turned back into a suggestion, dropped out of core (unpinned), or now looks like it
-  holds a credential is listed as `m7k2q9 withdrawn`; one edited since is listed as
-  `m3fq2a replaced: <title> — <body>`. At most 20 lines go at a time, then "and N more; search to
+  holds a credential is listed as `m7k2q9 withdrawn`; one whose title, body or kind changed since
+  is listed as `m3fq2a replaced: <title> — <body>` (pinning or accepting a note sends nothing). At most 20 lines go at a time, then "and N more; search to
   check a note", and the rest follow on the next message. Each line goes once per conversation:
   a restart or compaction of the same conversation does not repeat it. Rows P1 put in Claude's
   appended prompt before this change count too.
@@ -225,7 +225,8 @@ counts as sent; a refused write leaves the session free to get it next time.
 stays in the conversation's history. A memory's detail page lists the live threads whose current
 conversation holds it (**Sent to N live threads**), and **Start them fresh** ends each idle one's
 session: its next message starts a new conversation, handed the visible history (ADR-177), which
-never contained rein's blocks. The delete and unpin dialogs say so and offer the same.
+never contained rein's blocks. The delete and unpin dialogs say so and offer the same. Both the
+list and Start them fresh work while memory is off.
 
 The thread footer shows **Memory n**: the notes the current session received. Its popover lists
 each with its handle, tier, why it was picked and its token cost, a **Not relevant** button (local

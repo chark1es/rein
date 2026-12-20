@@ -2469,6 +2469,11 @@ async fn a_note_deleted_between_preparation_and_the_write_sends_no_memory_slot()
         stripped(&daemon.fakes.codex_prompts),
         ["When do zebra deploys run"]
     );
+    // The instruction slot still goes: memory on makes rein core carry its
+    // memory section, which is content.
+    let raw = daemon.fakes.codex_prompts.get();
+    assert!(raw[0].starts_with("<rein_instructions>\n"), "{}", raw[0]);
+    assert!(!raw[0].contains("<rein_memory tier="), "{}", raw[0]);
     assert!(
         daemon
             .memory
@@ -2550,5 +2555,56 @@ async fn start_them_fresh_hands_off_and_the_new_bundle_leaves_a_deleted_note_out
     let bundle = &fresh[..handoff];
     assert!(!bundle.contains("Prefers terse answers"), "{bundle}");
     assert!(!bundle.contains("<rein_memory"), "{bundle}");
+    daemon.stop().await;
+}
+
+/// Accepting (or pinning) a note a thread was shown changes its revision but
+/// not its words: the thread is not told it was replaced.
+#[tokio::test]
+async fn accepting_a_delivered_agent_note_sends_no_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::Codex,
+            "When do zebra deploys run",
+        )
+        .await;
+    assert!(
+        last_stripped(&daemon.fakes.codex_prompts).contains("<rein_memory tier=\"relevant\">"),
+        "the note went as relevant"
+    );
+    let note = match client
+        .memory(MemoryRequest::List {
+            filter: MemoryFilter::default(),
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryPage { page } => page
+            .memories
+            .into_iter()
+            .find(|memory| memory.title == "Zebra deploys run on Fridays")
+            .expect("the note"),
+        other => panic!("{other:?}"),
+    };
+    client
+        .memory(MemoryRequest::Accept {
+            id: note.id.clone(),
+        })
+        .await
+        .expect("accept");
+    client.send_message(&thread, "next").await;
+    let next = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(!next.contains("<rein_memory_update>"), "{next}");
+    assert!(!next.contains("replaced:"), "{next}");
     daemon.stop().await;
 }

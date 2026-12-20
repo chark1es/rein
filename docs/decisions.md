@@ -16696,12 +16696,19 @@ reached a resumed Claude conversation only through an in-band update on every ne
 - **Withdrawal** (`rein_memory::withdraw`). From `memory_injections` for the thread since its
   conversation started (a `conversation_since` time on the delivery record; P1 `delivery =
   session` rows count), a note now deleted, archived, superseded, suggested, out of core or
-  holding a secret is `withdrawn`; one at a newer revision is `replaced: <title> — <body>`. Lines
-  are recorded as tier `update` (a withdrawal at revision 0, a replacement at its new revision),
-  so each goes once per conversation; at most 20 per block, the rest on the next message. A note
-  owed a replacement and picked again goes only as the line.
+  holding a secret is `withdrawn`; one whose title, body or kind changed is `replaced: <title> —
+  <body>` (a pin or an accept bumps the revision but changes nothing the agent read, so it sends
+  nothing). "Out of core" is judged from the tier the note was last delivered in, so a core note
+  edited (one replacement line) and then unpinned is still withdrawn. Lines are recorded as tier
+  `update` (a withdrawal at revision 0, a replacement at its new revision), so each goes once per
+  conversation; at most 20 per block, the rest on the next message. A note owed a replacement and
+  picked again goes only as the line. The scan reads only the latest row per note (one grouped
+  query), so a long thread stays inside the turn's memory deadline. Once per conversation, not per
+  session key, is a choice: a restart would otherwise repeat every line, and a compaction that
+  summarises a line away leaves the note's own old text summarised too.
 - **Start them fresh.** `memory.deliveries{id}` lists the live threads whose current conversation
-  holds a note; `memory.start_fresh{thread_ids}` ends each idle one's session, clears its resume
+  holds a note; `memory.start_fresh{thread_ids}` (both answered while memory is off, since
+  turning memory off stops withdrawals) ends each idle one's session, clears its resume
   id and arms the ADR-177 handoff (the next start is a new session generation), so its next message starts a new
   conversation that never held rein's blocks. The delete and unpin dialogs carry the DESIGN §4.7
   sentence and offer it; the thread popover shows each note's handle and a local "Not relevant"
@@ -16716,7 +16723,10 @@ reached a resumed Claude conversation only through an in-band update on every ne
   request's prompt). A spawn that cannot pass it runs on `snapshot_fp` and gets the in-band
   update. The file is read once at launch, so an edit while the process runs still goes in-band.
   `snapshot_fp` is set at the first request and replaced by `launch_fp` at each compaction;
-  `snapshot_off` is cleared only when the conversation is replaced.
+  `snapshot_off` is cleared only when the conversation is replaced. The flag is never passed without
+  an appended file (the conversation would lose rein core). A native fork continues its source's
+  conversation, so it starts with the source's delivery record (not its launch or per-session
+  update), asks for snapshot-off the same way, and counts withdrawals from the source's start.
 - **Every compaction marks the in-band block stale (DL-61).** A compaction on any harness bumps
   `memory_epoch` (core and the index go again), moves Claude's record to its launch block, and
   turns `fallback_sent_fp` into a value no fingerprint equals, so a session without a channel gets

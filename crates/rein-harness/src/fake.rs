@@ -2600,6 +2600,7 @@ impl Harness for FakeHarness {
             && !self.drop_session_instructions;
         let snapshot_off = self.kind == HarnessKind::ClaudeCode
             && self.snapshot_off_supported
+            && !self.drop_session_instructions
             && spec
                 .env_overrides
                 .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);

@@ -5,8 +5,9 @@
 //! thread's current conversation (the rows since it last started fresh,
 //! P1's `delivery = session` rows included), a note that has since been
 //! deleted, archived, superseded, turned into a suggestion, dropped out of
-//! core, or now trips a secret check is **withdrawn**; one at a newer
-//! revision is **replaced** with its new text. The daemon sends those lines
+//! core, or now trips a secret check is **withdrawn**; one whose title,
+//! body or kind changed is **replaced** with its new text (a pin or an
+//! accept bumps the revision but changes nothing the agent read). The daemon sends those lines
 //! in a `<rein_memory_update>` block on the thread's next plain prompt and
 //! records each one as an `update` row, so a line goes once per
 //! conversation: a later session of the same conversation still has it in
@@ -100,10 +101,12 @@ impl Withdrawal {
 /// What the conversation last saw of one note.
 #[derive(Clone, Debug)]
 struct Shown {
+    /// The latest revision it was shown, by any row (a replacement line
+    /// included).
     revision: u32,
-    tier: MemoryTier,
-    /// A withdrawal line already went for it.
-    settled: bool,
+    /// The tier of the latest row that delivered the note itself (core,
+    /// index, relevant): a replacement line does not change where it sits.
+    delivered: Option<MemoryTier>,
 }
 
 /// Whether a note is core memory now (the rule `core_candidates` reads).
@@ -122,10 +125,12 @@ fn core_eligible(memory: &Memory, now: DateTime<Utc>) -> bool {
 /// The withdrawal lines one thread's conversation is owed.
 ///
 /// `since` is when the conversation started (`None` for a thread from
-/// before ADR-243: every row of the thread counts). Rows of a note whose
-/// latest row is already a withdrawal are settled. A note a later row
-/// delivered again (core, index, relevant, or a replacement line) is judged
-/// against that latest revision.
+/// before ADR-243: every row of the thread counts). Only the latest row per
+/// note is read, so the scan stays one grouped query however long the
+/// thread is. A note whose latest row is a withdrawal is settled. A note a
+/// later row delivered again is judged against that latest revision, and
+/// only a change to its words or kind counts as an edit: pinning or
+/// accepting it bumps the revision without changing what the agent read.
 pub async fn pending(
     store: &MemoryStore,
     thread_id: &ThreadId,
@@ -133,20 +138,24 @@ pub async fn pending(
     live: &dyn LiveSecrets,
 ) -> Result<Vec<Withdrawal>, MemoryError> {
     let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-        "SELECT memory_id, revision, tier FROM memory_injections WHERE thread_id = ",
+        "SELECT i.memory_id AS memory_id, i.revision AS revision, i.tier AS tier, \
+         (SELECT d.tier FROM memory_injections d WHERE d.id = g.last_delivery) AS delivered \
+         FROM (SELECT memory_id, MAX(id) AS last, \
+         MAX(CASE WHEN tier != 'update' THEN id END) AS last_delivery \
+         FROM memory_injections WHERE thread_id = ",
     );
     builder.push_bind(thread_id.as_str().to_owned());
     if let Some(since) = since {
         builder.push(" AND at >= ");
         builder.push_bind(ts(since));
     }
-    builder.push(" ORDER BY id");
+    builder
+        .push(" GROUP BY memory_id) g JOIN memory_injections i ON i.id = g.last ORDER BY g.last");
     let rows = builder
         .build()
         .fetch_all(store.pool())
         .await
         .map_err(store_error)?;
-    // Latest row per note, in the order the notes were last shown.
     let mut order: Vec<MemoryId> = Vec::new();
     let mut shown: HashMap<MemoryId, Shown> = HashMap::new();
     for row in rows {
@@ -155,19 +164,21 @@ pub async fn pending(
         let revision = u32::try_from(row.get::<i64, _>("revision")).unwrap_or(0);
         // A withdrawal line is recorded at revision 0, which no note has
         // (a delete clears every row's reasons, so they cannot tell).
-        let settled = tier == MemoryTier::Update && revision == 0;
-        order.retain(|seen| *seen != id);
+        if tier == MemoryTier::Update && revision == 0 {
+            continue;
+        }
+        let delivered = row
+            .get::<Option<String>, _>("delivered")
+            .and_then(|tier| MemoryTier::parse(&tier));
         order.push(id.clone());
         shown.insert(
             id,
             Shown {
                 revision,
-                tier,
-                settled,
+                delivered,
             },
         );
     }
-    order.retain(|id| shown.get(id).is_some_and(|shown| !shown.settled));
     if order.is_empty() {
         return Ok(Vec::new());
     }
@@ -180,7 +191,19 @@ pub async fn pending(
         };
         let change = match current.get(&id) {
             None => Some(Change::Withdrawn),
-            Some(memory) => judge(memory, seen, now, live),
+            Some(memory) => match judge(memory, seen, now, live) {
+                Judged::Withdrawn => Some(Change::Withdrawn),
+                Judged::Unchanged => None,
+                Judged::Newer => {
+                    edited(store, memory, seen.revision)
+                        .await?
+                        .then(|| Change::Replaced {
+                            title: memory.title.clone(),
+                            body: memory.body.clone(),
+                            revision: memory.revision,
+                        })
+                }
+            },
         };
         if let Some(change) = change {
             out.push(Withdrawal {
@@ -194,29 +217,58 @@ pub async fn pending(
     Ok(out)
 }
 
-fn judge(
-    memory: &Memory,
-    seen: &Shown,
-    now: DateTime<Utc>,
-    live: &dyn LiveSecrets,
-) -> Option<Change> {
+/// What became of a note the conversation was shown.
+enum Judged {
+    Withdrawn,
+    Unchanged,
+    /// At a newer revision: an edit only if its words or kind changed.
+    Newer,
+}
+
+fn judge(memory: &Memory, seen: &Shown, now: DateTime<Utc>, live: &dyn LiveSecrets) -> Judged {
     let gone = memory.status != MemoryStatus::Active
         || memory.valid_to.is_some()
         || memory.expires_at.is_some_and(|at| at <= now);
-    // Unpinned (or otherwise no longer core) after it went out as core.
-    let left_core = seen.tier == MemoryTier::Core && !core_eligible(memory, now);
+    // Unpinned (or otherwise no longer core) after it went out as core,
+    // whether or not a replacement line went since.
+    let left_core = seen.delivered == Some(MemoryTier::Core) && !core_eligible(memory, now);
     // A note that now holds a secret is never repeated, not even to retract
     // its words.
     let secret = rein_core::secrets::check(&memory.title, live).is_some()
         || rein_core::secrets::check(&memory.body, live).is_some();
     if gone || left_core || secret {
-        return Some(Change::Withdrawn);
+        Judged::Withdrawn
+    } else if memory.revision > seen.revision {
+        Judged::Newer
+    } else {
+        Judged::Unchanged
     }
-    (memory.revision > seen.revision).then(|| Change::Replaced {
-        title: memory.title.clone(),
-        body: memory.body.clone(),
-        revision: memory.revision,
-    })
+}
+
+/// Whether `memory` reads differently from the revision the conversation
+/// was shown: its title, body or kind. A revision whose snapshot is gone
+/// counts as different.
+async fn edited(store: &MemoryStore, memory: &Memory, shown: u32) -> Result<bool, MemoryError> {
+    let row = sqlx::query(
+        "SELECT json_extract(snapshot_json, '$.title') AS title, \
+         json_extract(snapshot_json, '$.body') AS body, \
+         json_extract(snapshot_json, '$.kind') AS kind \
+         FROM memory_revisions WHERE memory_id = ? AND revision = ?",
+    )
+    .bind(memory.id.as_str())
+    .bind(i64::from(shown))
+    .fetch_optional(store.pool())
+    .await
+    .map_err(store_error)?;
+    let Some(row) = row else {
+        return Ok(true);
+    };
+    let title: Option<String> = row.get("title");
+    let body: Option<String> = row.get("body");
+    let kind: Option<String> = row.get("kind");
+    Ok(title.as_deref() != Some(memory.title.as_str())
+        || body.as_deref() != Some(memory.body.as_str())
+        || kind.as_deref() != memory.kind.map(|kind| kind.as_str()))
 }
 
 /// The notes with these ids, whatever their status.
@@ -519,6 +571,142 @@ mod tests {
         let gone = owed(&store, None).await;
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].change, Change::Withdrawn);
+    }
+
+    async fn agent_note(store: &MemoryStore, title: &str, pinned: bool) -> Memory {
+        let mut agent = new(MemoryScopeKind::Global, "global", title);
+        agent.origin = MemoryOrigin::AgentProposed;
+        agent.accepted = false;
+        agent.pinned = pinned;
+        store.insert(agent, &Actor::User, "test").await.unwrap()
+    }
+
+    async fn change(store: &MemoryStore, id: &MemoryId, edit: Edit) -> Memory {
+        store
+            .update(id, edit, &Actor::User, "test", None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinning_or_accepting_a_delivered_note_is_not_a_replacement() {
+        let (_dir, store) = store().await;
+        let pinned = agent_note(&store, "Agent note", false).await;
+        let accepted = agent_note(&store, "Another agent note", false).await;
+        store
+            .record_injections(&[
+                record(&pinned, MemoryTier::Relevant, MemoryDelivery::Prompt),
+                record(&accepted, MemoryTier::Relevant, MemoryDelivery::Prompt),
+            ])
+            .await
+            .unwrap();
+        let bumped = change(
+            &store,
+            &pinned.id,
+            Edit {
+                pinned: Some(true),
+                ..Edit::default()
+            },
+        )
+        .await;
+        assert!(
+            bumped.revision > pinned.revision,
+            "the pin bumped the revision"
+        );
+        change(
+            &store,
+            &accepted.id,
+            Edit {
+                accepted: Some(true),
+                ..Edit::default()
+            },
+        )
+        .await;
+        assert!(owed(&store, None).await.is_empty());
+        // A change to its words still counts.
+        change(
+            &store,
+            &pinned.id,
+            Edit {
+                body: Some("new words".into()),
+                ..Edit::default()
+            },
+        )
+        .await;
+        let lines = owed(&store, None).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .line()
+                .ends_with("replaced: Agent note — new words")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edited_then_unpinned_core_note_is_withdrawn() {
+        let (_dir, store) = store().await;
+        let note = agent_note(&store, "Pinned agent note", true).await;
+        store
+            .record_injections(&[record(&note, MemoryTier::Core, MemoryDelivery::Prompt)])
+            .await
+            .unwrap();
+        let edited = change(
+            &store,
+            &note.id,
+            Edit {
+                body: Some("new body".into()),
+                ..Edit::default()
+            },
+        )
+        .await;
+        let lines = owed(&store, None).await;
+        assert!(matches!(lines[0].change, Change::Replaced { .. }));
+        // The replacement line went out.
+        store
+            .record_injections(&[InjectionRecord {
+                revision: edited.revision,
+                reasons: vec![REPLACED.into()],
+                ..record(&note, MemoryTier::Update, MemoryDelivery::Prompt)
+            }])
+            .await
+            .unwrap();
+        assert!(owed(&store, None).await.is_empty());
+        change(
+            &store,
+            &note.id,
+            Edit {
+                pinned: Some(false),
+                ..Edit::default()
+            },
+        )
+        .await;
+        let lines = owed(&store, None).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].change, Change::Withdrawn);
+    }
+
+    /// A long thread: thousands of rows, one grouped query.
+    #[tokio::test]
+    async fn the_scan_reads_only_the_latest_row_of_each_note() {
+        let (_dir, store) = store().await;
+        let notes = [
+            note(&store, "Kept").await,
+            note(&store, "Deleted later").await,
+        ];
+        let rows: Vec<InjectionRecord> = (0..5_000)
+            .map(|n| record(&notes[n % 2], MemoryTier::Relevant, MemoryDelivery::Prompt))
+            .collect();
+        for chunk in rows.chunks(500) {
+            store.record_injections(chunk).await.unwrap();
+        }
+        store.delete(&notes[1].id, &Actor::User).await.unwrap();
+        let started = std::time::Instant::now();
+        let lines = owed(&store, None).await;
+        let took = started.elapsed();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].memory_id, notes[1].id);
+        // Generous for a loaded machine; the point is no per-row work.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[tokio::test]

@@ -1214,6 +1214,11 @@ impl MemoryRequest {
                 | Self::Stats
                 | Self::Export
                 | Self::DeleteAll { .. }
+                // Neither reads a note's words, and turning memory off stops
+                // withdrawals, so Start them fresh is the one way left to
+                // take notes out of live threads (ADR-243).
+                | Self::Deliveries { .. }
+                | Self::StartFresh { .. }
         )
     }
 

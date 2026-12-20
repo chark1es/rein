@@ -64,6 +64,15 @@ async fn boot(data_dir: &Path) -> TestDaemon {
 }
 
 async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarness) -> TestDaemon {
+    boot_both(data_dir, claude, |fake| fake).await
+}
+
+/// Boots with both fakes adjusted by the test.
+async fn boot_both(
+    data_dir: &Path,
+    claude: impl FnOnce(FakeHarness) -> FakeHarness,
+    codex: impl FnOnce(FakeHarness) -> FakeHarness,
+) -> TestDaemon {
     let config = Config {
         data_dir: data_dir.to_path_buf(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -77,9 +86,8 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
     let (claude, claude_stable) = claude.with_stable_instructions();
     let (claude, claude_injector) = claude.with_event_injector();
     let (claude, claude_mcp) = claude.with_mcp_injection();
-    let (codex, codex_prompts) = FakeHarness::new()
-        .with_kind(HarnessKind::Codex)
-        .with_sent_prompts();
+    let (codex, codex_prompts) =
+        codex(FakeHarness::new().with_kind(HarnessKind::Codex)).with_sent_prompts();
     let (codex, codex_stable) = codex.with_stable_instructions();
     let (codex, codex_injector) = codex.with_event_injector();
     let catalog = rein_daemon::harnesses::StaticHarnessCatalog::with(std::sync::Arc::new(claude))
@@ -1059,8 +1067,7 @@ async fn a_compaction_re_sends_the_in_band_block_on_the_next_plain_prompt() {
 
     // rein's own fresh session (Start them fresh, the same path a full
     // context takes): a new conversation gets the block again too. Start
-    // them fresh is a memory request, so memory is on for it.
-    memory_on(&mut client).await;
+    // them fresh is answered while memory is off.
     match client
         .request(ClientRequest::Memory {
             request: MemoryRequest::StartFresh {
@@ -1079,5 +1086,178 @@ async fn a_compaction_re_sends_the_in_band_block_on_the_next_plain_prompt() {
     let fresh = last(&daemon.codex_prompts);
     assert!(fresh.starts_with(FALLBACK), "{fresh}");
     assert!(fresh.contains("Be brief."));
+    daemon.stop().await;
+}
+
+/// A steer goes into the running turn as the person wrote it: no bundle,
+/// even right after a compaction left the in-band block stale and moved
+/// the session key on. The next plain prompt carries both (DL-61).
+#[tokio::test]
+async fn a_steer_after_a_compaction_carries_nothing_and_the_next_plain_prompt_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut held = None;
+    let mut steered = None;
+    let daemon = boot_both(
+        dir.path(),
+        |fake| fake,
+        |fake| {
+            let (fake, gate) = fake.with_later_completion_gate();
+            let (fake, steers) = fake.with_steer_count();
+            held = Some(gate);
+            steered = Some(steers);
+            fake
+        },
+    )
+    .await;
+    let (held, steered) = (held.unwrap(), steered.unwrap());
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    memory_on(&mut client).await;
+    client
+        .request(ClientRequest::Memory {
+            request: MemoryRequest::Create {
+                draft: MemoryDraft {
+                    title: "Prefers tabs".into(),
+                    body: String::new(),
+                    kind: MemoryKind::Preference,
+                    scope: MemoryScopeInput::Global,
+                    local_only: false,
+                    tags: Vec::new(),
+                    pinned: false,
+                },
+            },
+        })
+        .await
+        .expect("create memory");
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    let first = last(&daemon.codex_prompts);
+    assert!(
+        first.starts_with(FALLBACK) && first.contains("Prefers tabs"),
+        "{first}"
+    );
+
+    // A second turn runs (its completion is held).
+    client
+        .request(ClientRequest::SendMessage {
+            thread_id: thread.clone(),
+            text: "second".into(),
+            attachments: Vec::new(),
+            steer: false,
+            turn_id: None,
+            client_message_id: None,
+        })
+        .await
+        .expect("send");
+    let started = std::time::Instant::now();
+    while daemon.codex_prompts.get().len() < 2 {
+        assert!(started.elapsed() < WAIT, "the second prompt never went");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    daemon.codex_injector.emit(HarnessEvent::ContextUsage {
+        used_tokens: 1_000,
+        window: Some(200_000),
+        source: ContextSource::Compaction,
+    });
+    settle().await;
+    client
+        .request(ClientRequest::SendMessage {
+            thread_id: thread.clone(),
+            text: "steered words".into(),
+            attachments: Vec::new(),
+            steer: true,
+            turn_id: None,
+            client_message_id: None,
+        })
+        .await
+        .expect("steer");
+    tokio::time::timeout(WAIT, steered.wait_for(1))
+        .await
+        .expect("the steer reached the harness");
+    assert_eq!(steered.texts(), ["steered words"]);
+    held.release();
+    client.wait_turn(&thread).await;
+
+    client.send(&thread, "plain").await;
+    let plain = last(&daemon.codex_prompts);
+    assert!(
+        plain.starts_with(UPDATE) && plain.contains("Be brief."),
+        "{plain}"
+    );
+    assert!(plain.contains("<rein_memory tier=\"core\">"), "{plain}");
+    assert!(plain.contains("Prefers tabs"));
+    assert!(plain.ends_with("\n\nplain"));
+    daemon.stop().await;
+}
+
+/// A native fork continues its source's Claude conversation, so it starts
+/// with the source's record: it asks for snapshot-off, and on a CLI without
+/// it the fork is told the layer it inherited is gone.
+#[tokio::test]
+async fn a_native_fork_inherits_the_conversations_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "X rule.", None)
+            .await,
+    );
+    let created = client
+        .request(ClientRequest::CreateThread {
+            host: daemon.host.clone(),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: work.path().display().to_string(),
+            model: "fake-model".into(),
+            prompt: "first".into(),
+            attachments: Vec::new(),
+            runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+            group: None,
+        })
+        .await
+        .expect("create thread");
+    let ResponseBody::ThreadCreated {
+        thread_id, turn_id, ..
+    } = created
+    else {
+        panic!("{created:?}");
+    };
+    client.wait_turn(&thread_id).await;
+    // Every layer cleared, memory off: nothing meaningful now.
+    saved(client.put(InstructionLayerRef::Global, "", None).await);
+    let fork = match client
+        .request(ClientRequest::ForkThread {
+            thread_id: thread_id.clone(),
+            turn_id,
+        })
+        .await
+        .expect("fork")
+    {
+        ResponseBody::ThreadForked { thread_id, .. } => thread_id,
+        other => panic!("{other:?}"),
+    };
+    client.send(&fork, "carry on").await;
+    assert_eq!(snapshot_asks(&daemon), [false, true], "the fork asks");
+    let update = last(&daemon.claude_prompts);
+    assert!(update.starts_with(UPDATE), "{update}");
+    assert!(
+        update.contains("<rein_instructions scope=\"global\"/>"),
+        "{update}"
+    );
+    assert!(!update.contains("X rule."));
     daemon.stop().await;
 }

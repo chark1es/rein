@@ -144,6 +144,19 @@ pub(super) fn compacted(record: &mut ThreadRecord, live: bool) {
     history_cut(delivery);
 }
 
+/// What a native fork starts with: the source conversation's record, since
+/// the fork continues that provider conversation (its recorded prompt, what
+/// it was given in-band, when it started, `snapshot_off`). What belongs to
+/// the source's running process (its launch, an update sent in one of its
+/// session keys) does not carry over.
+pub(super) fn forked_delivery(source: &InstructionDelivery) -> InstructionDelivery {
+    InstructionDelivery {
+        launch_fp: None,
+        update_sent: None,
+        ..source.clone()
+    }
+}
+
 /// Whether a Claude Code spawn that resumes a conversation should ask for
 /// `--system-prompt-snapshot off` (ADR-243): always once a spawn of the
 /// conversation used it (a spawn without it goes back to the first
@@ -349,8 +362,11 @@ mod tests {
         assert_eq!(Bundle::default().apply(text, None), text);
     }
 
+    /// Steers never reach `deliver` (they go to the session's steer path
+    /// with the person's text); the e2e steer tests prove it. A `/` command
+    /// does reach it and is not plain.
     #[test]
-    fn a_slash_command_or_a_steer_is_not_plain() {
+    fn a_slash_command_is_not_plain() {
         assert!(!is_plain("/goal ship it"));
         assert!(!is_plain("  /compact"));
         assert!(is_plain("fix /tmp handling"));
@@ -419,6 +435,34 @@ mod tests {
         snapshot_launched(&mut delivery, false, false);
         assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
         assert!(instruction_slot(&delivery, true, &y, "k2").is_some());
+    }
+
+    #[test]
+    fn a_native_fork_inherits_the_record_and_asks_for_snapshot_off() {
+        // The source started on layer X; the person then cleared every
+        // layer (memory off), so the current block has nothing to say.
+        let x = composed(Some("X"));
+        let empty = composed(None);
+        let mut source = InstructionDelivery::default();
+        source.launched(Some(&x.fp), true, true);
+        snapshot_launched(&mut source, true, false);
+        source.delivered(&x.fp, "k1", true);
+        let fork = forked_delivery(&source);
+        assert_eq!(fork.snapshot_fp.as_deref(), Some(x.fp.as_str()));
+        assert_eq!(fork.update_sent, None);
+        assert_eq!(fork.launch_fp, None);
+        assert!(wants_snapshot_off(&fork, &empty), "the fork resumes X");
+        // An empty record (what a fork had before) would not have asked.
+        assert!(!wants_snapshot_off(&InstructionDelivery::default(), &empty));
+        // On a CLI without the flag, the fork runs on X and is told.
+        let mut fork = fork;
+        fork.launched(Some(&empty.fp), true, false);
+        snapshot_launched(&mut fork, false, false);
+        let update = instruction_slot(&fork, true, &empty, "f1").unwrap();
+        assert!(
+            update.contains("<rein_instructions scope=\"global\"/>"),
+            "{update}"
+        );
     }
 
     #[test]

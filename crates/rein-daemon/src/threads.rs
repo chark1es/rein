@@ -10228,7 +10228,14 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
-            instructions: Default::default(),
+            // A native fork continues the source's provider conversation, so
+            // it starts with what that conversation was given (ADR-243); a
+            // handoff fork starts a new one.
+            instructions: if native_fork {
+                bundle::forked_delivery(&meta.instructions)
+            } else {
+                Default::default()
+            },
             moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
@@ -22661,7 +22668,7 @@ impl Inner {
                 .as_ref()
                 .is_none_or(|prepared| source.is_some_and(|source| source.still_fresh(prepared)));
         let memory = prompt_memory.filter(|_| prompt_ok);
-        let turn_bundle = bundle::Bundle {
+        let mut turn_bundle = bundle::Bundle {
             instructions: instruction_slot.as_ref().map(|(text, _)| text.clone()),
             memory: memory.as_ref().map(|prepared| prepared.slots.clone()),
             checkpoint,
@@ -22687,6 +22694,7 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut native_history = false;
+        let mut memory_went_stale = false;
         let sent = async {
             let mut inline = None;
             if let Some(history) = history {
@@ -22696,6 +22704,15 @@ impl Inner {
                 if !guard.inject_history(&history.0).await? {
                     native_history = false;
                     inline = Some(history.inline());
+                }
+                // That was a provider round trip: memory is checked once
+                // more, in memory, so nothing awaits between the check and
+                // the write (DL-50).
+                if let Some(prepared) = &memory
+                    && !source.is_some_and(|source| source.still_fresh(prepared))
+                {
+                    turn_bundle.memory = None;
+                    memory_went_stale = true;
                 }
             }
             input.text = turn_bundle.apply(&input.text, inline.as_deref());
@@ -22730,7 +22747,9 @@ impl Inner {
                 // Only a prompt the harness took counts as an injection: the
                 // audit rows and the session's dedupe set are written now,
                 // never for a write that failed.
-                if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
+                if let (Some(prepared), Some(source)) =
+                    (memory.filter(|_| !memory_went_stale), self.memory.get())
+                {
                     source.delivered(prepared, Some(turn_id.clone()));
                 }
                 // The conversation now holds this block: recorded on the
