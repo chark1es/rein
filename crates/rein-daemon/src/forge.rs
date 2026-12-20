@@ -461,6 +461,62 @@ pub struct ForgeService {
     requests_per_minute: u32,
     /// When each CLI-imported account last re-read its token.
     reimports: Mutex<HashMap<String, Instant>>,
+    /// Reads a token from `gh` or `glab`; a test stands in for the CLIs.
+    cli_importer: RwLock<CliImporter>,
+}
+
+/// Reads the token a credential CLI holds for an account's base URL.
+///
+/// The real one ([`read_cli_token`]) pins the CLI to the account's https host;
+/// a test hands in its own.
+pub(crate) type CliImporter = Arc<
+    dyn Fn(
+            ForgeCredentialSource,
+            String,
+        ) -> futures::future::BoxFuture<'static, Result<String, ForgeError>>
+        + Send
+        + Sync,
+>;
+
+/// Reads the token `gh` or `glab` holds for `base_url`'s host.
+///
+/// The host is always named, the cloud host included, and only an https base
+/// is accepted ([`auth::cli_host`]), so a CLI default (`GH_HOST`,
+/// `GITLAB_HOST`) can never hand over another instance's credential.
+fn read_cli_token(
+    source: ForgeCredentialSource,
+    base_url: String,
+) -> futures::future::BoxFuture<'static, Result<String, ForgeError>> {
+    Box::pin(async move {
+        let host = auth::cli_host(&base_url)?;
+        match source {
+            ForgeCredentialSource::GhCli => auth::import_gh_token(&host).await,
+            ForgeCredentialSource::GlabCli => auth::import_glab_token(&host).await,
+            other => Err(ForgeError::Unsupported(format!(
+                "{} is not a CLI credential",
+                other.label()
+            ))),
+        }
+    })
+}
+
+/// What re-reading a CLI-imported account's token came to.
+#[derive(Debug, PartialEq, Eq)]
+enum CliRefresh {
+    /// The CLI holds a new token for the same user; the client was swapped.
+    Replaced,
+    /// Not a CLI account, re-read too recently, or the CLI gave no usable
+    /// token: the person signs in with the CLI again.
+    NotRefreshed,
+    /// The CLI holds the same token the forge just refused.
+    Unchanged,
+    /// The CLI is signed in as someone else now; nothing was replaced.
+    OtherUser {
+        /// Who the CLI's token belongs to.
+        login: String,
+        /// Who the account belongs to.
+        account: String,
+    },
 }
 
 impl ForgeService {
@@ -492,6 +548,7 @@ impl ForgeService {
             repo_infos: Mutex::new(HashMap::new()),
             requests_per_minute,
             reimports: Mutex::new(HashMap::new()),
+            cli_importer: RwLock::new(Arc::new(read_cli_token)),
         });
         service.start_poller();
         Ok(service)
@@ -740,27 +797,9 @@ impl ForgeService {
         forge: ForgeKind,
         base_url: Option<String>,
     ) -> Result<ForgeAccount, ForgeServiceError> {
-        let (token, source, base_url) = match forge {
-            ForgeKind::GitHub => {
-                let base_url =
-                    validate_base_url(base_url.as_deref().unwrap_or("https://github.com"))?;
-                let hostname = auth::cli_hostname(&base_url, "github.com");
-                (
-                    auth::import_gh_token(hostname.as_deref()).await?,
-                    ForgeCredentialSource::GhCli,
-                    base_url,
-                )
-            }
-            ForgeKind::GitLab => {
-                let base_url =
-                    validate_base_url(base_url.as_deref().unwrap_or("https://gitlab.com"))?;
-                let hostname = auth::cli_hostname(&base_url, "gitlab.com");
-                (
-                    auth::import_glab_token(hostname.as_deref()).await?,
-                    ForgeCredentialSource::GlabCli,
-                    base_url,
-                )
-            }
+        let (source, default_base) = match forge {
+            ForgeKind::GitHub => (ForgeCredentialSource::GhCli, "https://github.com"),
+            ForgeKind::GitLab => (ForgeCredentialSource::GlabCli, "https://gitlab.com"),
             other => {
                 return Err(ForgeError::Unsupported(format!(
                     "{} has no CLI to import from; add a personal access token",
@@ -769,19 +808,48 @@ impl ForgeService {
                 .into());
             }
         };
+        let base_url = validate_base_url(base_url.as_deref().unwrap_or(default_base))?;
+        let token = self.read_cli(source, &base_url).await?;
         self.add_account(forge, &base_url, &token, None, source, None)
             .await
     }
 
+    /// Runs the CLI importer.
+    async fn read_cli(
+        &self,
+        source: ForgeCredentialSource,
+        base_url: &str,
+    ) -> Result<String, ForgeError> {
+        let importer = Arc::clone(
+            &self
+                .cli_importer
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        importer(source, base_url.to_owned()).await
+    }
+
+    /// Replaces the CLI importer, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_cli_importer(&self, importer: CliImporter) {
+        *self
+            .cli_importer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = importer;
+    }
+
     /// Reads the token again from the CLI an account was imported from, and
-    /// swaps the account's client when the CLI now holds a different one.
+    /// swaps the account's client when the CLI now holds a different token
+    /// for the same user.
     ///
     /// glab's OAuth tokens expire after about two hours and glab refreshes
     /// them itself; the copy rein imported does not. Only accounts the user
     /// imported from `gh` or `glab` are refreshed, at most once per
     /// [`CLI_REIMPORT_INTERVAL`], and the CLI is bounded by
-    /// [`auth::CLI_IMPORT_TIMEOUT`].
-    async fn reimport_cli_token(&self, account_id: &str) -> bool {
+    /// [`auth::CLI_IMPORT_TIMEOUT`]. The candidate token must belong to the
+    /// account's own user: a CLI that was switched to another account never
+    /// makes this account act as someone else.
+    async fn reimport_cli_token(&self, account_id: &str) -> CliRefresh {
         let Some(account) = self
             .accounts
             .read()
@@ -790,13 +858,13 @@ impl ForgeService {
             .find(|account| account.account_id == account_id)
             .cloned()
         else {
-            return false;
+            return CliRefresh::NotRefreshed;
         };
         if !matches!(
             account.source,
             ForgeCredentialSource::GhCli | ForgeCredentialSource::GlabCli
         ) {
-            return false;
+            return CliRefresh::NotRefreshed;
         }
         {
             let mut attempts = self
@@ -807,39 +875,44 @@ impl ForgeService {
                 .get(account_id)
                 .is_some_and(|at| at.elapsed() < CLI_REIMPORT_INTERVAL)
             {
-                return false;
+                return CliRefresh::NotRefreshed;
             }
             attempts.insert(account_id.to_owned(), Instant::now());
         }
-        let token = match account.source {
-            ForgeCredentialSource::GhCli => {
-                auth::import_gh_token(
-                    auth::cli_hostname(&account.base_url, "github.com").as_deref(),
-                )
-                .await
-            }
-            _ => {
-                auth::import_glab_token(
-                    auth::cli_hostname(&account.base_url, "gitlab.com").as_deref(),
-                )
-                .await
-            }
-        };
-        let token = match token {
+        let token = match self.read_cli(account.source, &account.base_url).await {
             Ok(token) => token,
             Err(error) => {
+                // The importer's errors never carry what the CLI printed.
                 tracing::debug!(%error, account = account_id, "CLI token re-import failed");
-                return false;
+                return CliRefresh::NotRefreshed;
             }
         };
         if self.tokens.load(account_id).ok().flatten().as_deref() == Some(token.as_str()) {
-            return false;
+            return CliRefresh::Unchanged;
         }
         let Ok(client) = client_for_with_budget(&account, &token, self.requests_per_minute) else {
-            return false;
+            return CliRefresh::NotRefreshed;
         };
+        // The candidate is checked against the account's own user before it
+        // replaces anything.
+        let Some(expected) = account.username.clone() else {
+            return CliRefresh::NotRefreshed;
+        };
+        let viewer = match client.viewer_for(None).await {
+            Ok(viewer) => viewer,
+            Err(error) => {
+                tracing::debug!(%error, account = account_id, "re-imported token was refused");
+                return CliRefresh::NotRefreshed;
+            }
+        };
+        if !viewer.login.eq_ignore_ascii_case(&expected) {
+            return CliRefresh::OtherUser {
+                login: viewer.login,
+                account: expected,
+            };
+        }
         if self.tokens.save(account_id, &token).is_err() {
-            return false;
+            return CliRefresh::NotRefreshed;
         }
         self.clients
             .write()
@@ -857,7 +930,7 @@ impl ForgeService {
             0,
             json!({"source": account.source.label()}),
         );
-        true
+        CliRefresh::Replaced
     }
 
     /// Runs one forge call with the repository's client. When the forge
@@ -877,15 +950,23 @@ impl ForgeService {
         let (account, client) = self.resolve_client(account_id, repo)?;
         match call(client).await {
             Err(ForgeError::Unauthorized { forge, message }) => {
-                if self.reimport_cli_token(&account).await {
-                    let (_, client) = self.resolve_client(Some(account.as_str()), repo)?;
-                    return Ok((account, call(client).await?));
-                }
-                Err(ForgeError::Unauthorized {
-                    forge,
-                    message: self.cli_login_hint(&account, message),
-                }
-                .into())
+                let message = match self.reimport_cli_token(&account).await {
+                    CliRefresh::Replaced => {
+                        let (_, client) = self.resolve_client(Some(account.as_str()), repo)?;
+                        return Ok((account, call(client).await?));
+                    }
+                    CliRefresh::OtherUser {
+                        login,
+                        account: expected,
+                    } => format!(
+                        "{message}; the CLI is now signed in as {login}, not {expected}: sign \
+                         in as {expected} again, or add {login} as its own account"
+                    ),
+                    CliRefresh::Unchanged | CliRefresh::NotRefreshed => {
+                        self.cli_login_hint(&account, message)
+                    }
+                };
+                Err(ForgeError::Unauthorized { forge, message }.into())
             }
             result => Ok((account, result?)),
         }
@@ -3276,6 +3357,256 @@ mod tests {
         );
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), 1, "the second call never reached the forge");
+    }
+
+    // -----------------------------------------------------------------------
+    // Re-reading a CLI token after a 401
+    // -----------------------------------------------------------------------
+
+    /// Answers with `body` only to `Bearer <accepted>`, else `401`.
+    struct TokenGate {
+        accepted: Arc<Mutex<String>>,
+        body: serde_json::Value,
+    }
+
+    impl wiremock::Respond for TokenGate {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let expected = format!("Bearer {}", self.accepted.lock().unwrap());
+            let sent = request
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if sent == expected {
+                wiremock::ResponseTemplate::new(200).set_body_json(self.body.clone())
+            } else {
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_json(json!({"message": "Bad credentials"}))
+            }
+        }
+    }
+
+    /// `/user` names whoever a token belongs to.
+    struct Viewer(HashMap<String, String>);
+
+    impl wiremock::Respond for Viewer {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let sent = request
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .unwrap_or_default();
+            match self.0.get(sent) {
+                Some(login) => wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"login": login, "name": login})),
+                None => wiremock::ResponseTemplate::new(401),
+            }
+        }
+    }
+
+    /// A CLI stand-in that hands out `next` and counts its runs.
+    fn counting_importer(
+        next: Arc<Mutex<String>>,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> CliImporter {
+        Arc::new(move |_source, _base| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let token = next.lock().unwrap().clone();
+            Box::pin(async move { Ok(token) })
+        })
+    }
+
+    struct CliFixture {
+        _data: tempfile::TempDir,
+        service: Arc<ForgeService>,
+        server: wiremock::MockServer,
+        repo: ForgeRepoRef,
+        accepted: Arc<Mutex<String>>,
+        next: Arc<Mutex<String>>,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CliFixture {
+        async fn new(source: ForgeCredentialSource) -> Self {
+            use wiremock::matchers::{method, path};
+            let data = tempfile::tempdir().expect("data dir");
+            let service = ForgeService::open(data.path()).expect("forge service");
+            service.shutdown();
+            let server = wiremock::MockServer::start().await;
+            let accepted = Arc::new(Mutex::new(format!("tok-{}", "fresh")));
+            let next = Arc::new(Mutex::new(accepted.lock().unwrap().clone()));
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for list in [
+                "/api/v3/repos/acme/widget/pulls",
+                "/api/v3/repos/acme/widget/issues",
+            ] {
+                wiremock::Mock::given(method("GET"))
+                    .and(path(list))
+                    .respond_with(TokenGate {
+                        accepted: Arc::clone(&accepted),
+                        body: json!([]),
+                    })
+                    .mount(&server)
+                    .await;
+            }
+            wiremock::Mock::given(method("GET"))
+                .and(path("/api/v3/user"))
+                .respond_with(Viewer(HashMap::from([
+                    (format!("tok-{}", "fresh"), "alice".to_owned()),
+                    (format!("tok-{}", "stale"), "alice".to_owned()),
+                    (format!("tok-{}", "bobs"), "bob".to_owned()),
+                ])))
+                .mount(&server)
+                .await;
+            let account = ForgeAccount {
+                account_id: "acct_cli".into(),
+                forge: ForgeKind::GitHub,
+                base_url: server.uri(),
+                username: Some("alice".into()),
+                display_name: None,
+                scopes: Vec::new(),
+                source,
+                created_at: Utc::now(),
+            };
+            service
+                .tokens
+                .save(&account.account_id, &format!("tok-{}", "stale"))
+                .expect("save");
+            service.insert_account(account).expect("insert");
+            service.set_cli_importer(counting_importer(Arc::clone(&next), Arc::clone(&runs)));
+            let repo = ForgeRepoRef {
+                forge: ForgeKind::GitHub,
+                base_url: server.uri(),
+                owner: "acme".into(),
+                repo: "widget".into(),
+            };
+            Self {
+                _data: data,
+                service,
+                server,
+                repo,
+                accepted,
+                next,
+                runs,
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn list(&self) -> Result<PrPage, ForgeServiceError> {
+            self.service
+                .list_prs(Some("acct_cli"), &self.repo, &ForgePrFilter::Open, 1)
+                .await
+        }
+
+        async fn reads_of(&self, at: &str) -> usize {
+            self.server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|request| request.url.path() == at)
+                .count()
+        }
+
+        fn stored(&self) -> Option<String> {
+            self.service.tokens.load("acct_cli").expect("load")
+        }
+
+        fn forget_throttle(&self) {
+            self.service.reimports.lock().unwrap().clear();
+        }
+    }
+
+    /// A 401 on an account imported from `gh` reads the CLI once, checks the
+    /// new token is the same user's, and retries the call once with it.
+    #[tokio::test]
+    async fn a_rejected_cli_token_is_read_again_once_and_retried_once() {
+        let fixture = CliFixture::new(ForgeCredentialSource::GhCli).await;
+        fixture.list().await.expect("retried with the new token");
+        assert_eq!(fixture.runs(), 1, "the CLI ran once");
+        assert_eq!(
+            fixture.reads_of("/api/v3/repos/acme/widget/pulls").await,
+            2,
+            "one refused call and one retry"
+        );
+        assert_eq!(fixture.stored().as_deref(), Some("tok-fresh"));
+
+        // The forge refuses this token too, within the minute: the CLI is
+        // not run again, and the person is told to sign in.
+        *fixture.accepted.lock().unwrap() = format!("tok-{}", "later");
+        *fixture.next.lock().unwrap() = format!("tok-{}", "later");
+        let error = fixture.list().await.expect_err("refused");
+        assert_eq!(fixture.runs(), 1, "no second CLI run within the minute");
+        assert!(error.to_string().contains("gh auth login"), "{error}");
+        assert_eq!(fixture.stored().as_deref(), Some("tok-fresh"));
+    }
+
+    /// The CLI still holds the token the forge refused: nothing changes and
+    /// the person is told to sign in with the CLI again.
+    #[tokio::test]
+    async fn an_unchanged_cli_token_gives_the_login_hint() {
+        let fixture = CliFixture::new(ForgeCredentialSource::GhCli).await;
+        *fixture.next.lock().unwrap() = format!("tok-{}", "stale");
+        let error = fixture.list().await.expect_err("refused");
+        assert_eq!(fixture.runs(), 1);
+        assert!(error.to_string().contains("gh auth login"), "{error}");
+        assert_eq!(
+            fixture.reads_of("/api/v3/repos/acme/widget/pulls").await,
+            1,
+            "no retry with the same token"
+        );
+    }
+
+    /// A CLI switched to another user never makes this account act as them.
+    #[tokio::test]
+    async fn a_cli_token_for_another_user_is_refused() {
+        let fixture = CliFixture::new(ForgeCredentialSource::GhCli).await;
+        *fixture.accepted.lock().unwrap() = format!("tok-{}", "bobs");
+        *fixture.next.lock().unwrap() = format!("tok-{}", "bobs");
+        let error = fixture.list().await.expect_err("another user");
+        assert_eq!(fixture.runs(), 1);
+        assert!(error.to_string().contains("bob"), "{error}");
+        assert_eq!(
+            fixture.stored().as_deref(),
+            Some("tok-stale"),
+            "the stored token is untouched"
+        );
+        assert_eq!(
+            fixture.reads_of("/api/v3/repos/acme/widget/pulls").await,
+            1,
+            "nothing was retried as bob"
+        );
+        // A later refresh that brings the right user back still works.
+        fixture.forget_throttle();
+        *fixture.accepted.lock().unwrap() = format!("tok-{}", "fresh");
+        *fixture.next.lock().unwrap() = format!("tok-{}", "fresh");
+        fixture.list().await.expect("alice again");
+        assert_eq!(fixture.stored().as_deref(), Some("tok-fresh"));
+    }
+
+    /// A pasted token is never refreshed from a CLI.
+    #[tokio::test]
+    async fn a_pasted_token_never_runs_a_cli() {
+        let fixture = CliFixture::new(ForgeCredentialSource::Pat).await;
+        let error = fixture.list().await.expect_err("refused");
+        assert_eq!(fixture.runs(), 0);
+        assert!(!error.to_string().contains("auth login"), "{error}");
+    }
+
+    /// The real importer refuses a plain-http address before any CLI runs.
+    #[tokio::test]
+    async fn the_cli_importer_only_reads_for_an_https_address() {
+        let error = read_cli_token(
+            ForgeCredentialSource::GhCli,
+            "http://ghe.example.invalid".into(),
+        )
+        .await
+        .expect_err("http");
+        assert!(error.to_string().contains("https"), "{error}");
     }
 }
 

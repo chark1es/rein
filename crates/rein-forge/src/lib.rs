@@ -350,6 +350,11 @@ pub fn client_for_with_budget(
             token,
             requests_per_minute,
         )?),
+        // A `glab` token may be an OAuth token, which GitLab reads only as
+        // Bearer; a pasted token keeps `PRIVATE-TOKEN`.
+        ForgeKind::GitLab if account.source == ForgeCredentialSource::GlabCli => Arc::new(
+            GitLabClient::with_bearer(&account.base_url, token, requests_per_minute)?,
+        ),
         ForgeKind::GitLab => Arc::new(GitLabClient::new(
             &account.base_url,
             token,

@@ -186,6 +186,58 @@ async fn a_same_origin_redirect_is_still_followed() {
     assert_eq!(viewer.login, "alice");
 }
 
+/// A token imported from `glab` may be an OAuth token, which GitLab reads
+/// only as Bearer; a pasted token keeps `PRIVATE-TOKEN`.
+#[tokio::test]
+async fn a_glab_token_is_sent_as_bearer_and_a_pasted_one_as_private_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .respond_with(json_body(
+            json!({"id": 1, "username": "alice", "name": "Alice"}),
+        ))
+        .mount(&server)
+        .await;
+    let account = |source| rein_protocol::ForgeAccount {
+        account_id: "acct".into(),
+        forge: ForgeKind::GitLab,
+        base_url: server.uri(),
+        username: Some("alice".into()),
+        display_name: None,
+        scopes: Vec::new(),
+        source,
+        created_at: chrono::Utc::now(),
+    };
+    let glab = rein_forge::client_for(
+        &account(rein_protocol::ForgeCredentialSource::GlabCli),
+        &token(),
+    )
+    .expect("client");
+    glab.viewer().await.expect("viewer");
+    let pasted = rein_forge::client_for(
+        &account(rein_protocol::ForgeCredentialSource::Pat),
+        &token(),
+    )
+    .expect("client");
+    pasted.viewer().await.expect("viewer");
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2);
+    let header = |index: usize, name: &str| {
+        requests[index]
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned)
+    };
+    assert_eq!(
+        header(0, "authorization"),
+        Some(format!("Bearer {}", token()))
+    );
+    assert_eq!(header(0, "private-token"), None);
+    assert_eq!(header(1, "private-token"), Some(token()));
+    assert_eq!(header(1, "authorization"), None);
+}
+
 // ---------------------------------------------------------------------------
 // What one poll costs
 // ---------------------------------------------------------------------------
