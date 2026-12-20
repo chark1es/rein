@@ -10,7 +10,7 @@ const scrollToIndex = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ ui: { queuedEdit: null }, queues: {} }),
+    selector({ ui: { queuedEdit: null }, queues: {}, logs: {} }),
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({
@@ -35,6 +35,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     scrollOffset: 0,
     getVirtualItemForOffset: () => undefined,
     takeSnapshot: () => [],
+    measurementsCache: [],
     scrollToIndex,
   }),
 }));

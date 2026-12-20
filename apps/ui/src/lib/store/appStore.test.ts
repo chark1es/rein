@@ -27,6 +27,8 @@ const fake = vi.hoisted(() => {
     cursor: () => ({ journalId: null, seq: 0 }),
     // Whether the daemon deduplicates a resent message (ADR-093).
     clientMessageIds: true,
+    // Whether the daemon reads a thread's newest turns first (ADR-229).
+    threadTail: false,
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };
@@ -54,6 +56,7 @@ import { setLocalePreference } from "@/lib/i18n";
 import { inboxForState, threadSection } from "@/lib/inbox";
 import { buildListItems, planDrop, resolveDropTarget } from "@/lib/threadDrop";
 import { resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
+import { longThreadEvents } from "@/test/longThread";
 import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
@@ -66,6 +69,8 @@ import {
   forkThread,
   getState,
   interruptThread,
+  loadEarlierTurns,
+  loadEarlierUntil,
   loadThread,
   loadThreadQueue,
   loadThreads,
@@ -93,6 +98,7 @@ import {
   runBulkThreadAction,
   sendMessage,
   sendQueuedNow,
+  setKeptLogsBudgetForTests,
   setThreadAutoSettle,
   settleThread,
   settleThreads,
@@ -103,6 +109,7 @@ import {
   steerQueuedMessage,
   store,
   syncQueueWithSummary,
+  TAIL_TURNS,
   threadArrangeSupported,
   togglePin,
   unpinThread,
@@ -110,7 +117,7 @@ import {
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
 import { setHeldReplyStorageForTests } from "./heldReplies";
-import { createThreadLog } from "./projection";
+import { createThreadLog, foldEvents } from "./projection";
 
 function hostSummary(hostId: string): HostSummary {
   return {
@@ -3277,5 +3284,312 @@ describe("the send outbox (ADR-093)", () => {
     discardUnsentMessage(threadId, pending()[0]?.id ?? "");
 
     expect(pending()).toHaveLength(0);
+  });
+});
+
+describe("tail-first thread reads (ADR-229)", () => {
+  const threadId = "tail_thread";
+  const entries = longThreadEvents(threadId, { turns: 6, deltasPerTurn: 3, toolsPerTurn: 1 });
+  const cut =
+    entries.find(({ event }) => event.type === "turn_completed" && event.turn_id === "turn_3")
+      ?.seq ?? 0;
+  const summary = threadSummary({ threadId, host: "tail_host" });
+  const page = (events: typeof entries, extra: { earlier?: number } = {}) => ({
+    type: "thread",
+    summary,
+    events,
+    next_seq: events.at(-1)?.seq ?? 0,
+    more: false,
+    ...extra,
+  });
+  const turnIds = () =>
+    (getState().logs[threadId]?.turns ?? [])
+      .map((turn) => turn.id)
+      .filter((id) => !id.startsWith("cue:"));
+
+  beforeEach(() => {
+    fake.response.current = null;
+    fake.request.mockReset();
+    fake.client.threadTail = true;
+    seedHosts([]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+  });
+  afterEach(() => {
+    fake.client.threadTail = false;
+    vi.useRealTimers();
+  });
+
+  it("opens at the newest turns, then puts the turns before in front", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    expect(fake.request.mock.calls[0]?.[0]).toMatchObject({
+      type: "get_thread",
+      since_seq: 0,
+      tail_turns: TAIL_TURNS,
+    });
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+    expect(getState().logs[threadId]?.earlier).toBe(cut + 1);
+
+    fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= cut)));
+    await loadEarlierTurns(threadId);
+    expect(fake.request.mock.calls[1]?.[0]).toMatchObject({
+      since_seq: 0,
+      before_seq: cut + 1,
+      tail_turns: TAIL_TURNS,
+    });
+    const log = getState().logs[threadId];
+    expect(log?.earlier).toBeUndefined();
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(log?.turns).toEqual(foldEvents(createThreadLog(), entries).turns);
+    expect(log?.nextSeq).toBe(entries.at(-1)?.seq);
+  });
+
+  it("reads the whole thread from a daemon that cannot read its tail", async () => {
+    fake.client.threadTail = false;
+    fake.request.mockResolvedValueOnce(page(entries));
+    await loadThread(threadId, 0, { fresh: true });
+    expect(fake.request.mock.calls[0]?.[0]).not.toHaveProperty("tail_turns");
+    expect(getState().logs[threadId]?.earlier).toBeUndefined();
+  });
+
+  it("keeps the cut and offers a retry when the older page fails", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    fake.request.mockRejectedValueOnce(new Error("offline"));
+    await loadEarlierTurns(threadId);
+    const log = getState().logs[threadId];
+    expect(log?.earlierFailed).toBe(true);
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(log?.earlier).toBe(cut + 1);
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+  });
+
+  it("drops an older page that a reload made stale", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    let answer: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const loading = loadEarlierTurns(threadId);
+    // Meanwhile a reload read a newer tail with another cut.
+    const reloaded = getState().logs[threadId];
+    if (!reloaded) throw new Error("no log");
+    store.setState({
+      ...getState(),
+      logs: {
+        ...getState().logs,
+        [threadId]: { ...reloaded, loadingEarlier: false, earlier: cut + 50 },
+      },
+    });
+    answer(page(entries.filter(({ seq }) => seq <= cut)));
+    await loading;
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+    expect(getState().logs[threadId]?.earlier).toBe(cut + 50);
+  });
+
+  const tail = () =>
+    page(
+      entries.filter(({ seq }) => seq > cut),
+      { earlier: cut + 1 },
+    );
+  const last = entries.at(-1)?.seq ?? 0;
+  const allTurns = ["turn_0", "turn_1", "turn_2", "turn_3", "turn_4", "turn_5"];
+  /** Another device edited turn_1's prompt: turn_0 alone stands. */
+  const rewind = {
+    seq: last + 1,
+    event: {
+      type: "thread_rewound" as const,
+      thread_id: threadId,
+      before_item_id: "item_user_1",
+      files_restored: false,
+      at: "2026-02-01T00:00:00Z",
+    },
+  };
+  function pendingAnswer() {
+    let answer: (value: unknown) => void = () => undefined;
+    let fail: (error: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = resolve;
+          fail = reject;
+        }),
+    );
+    return { answer: (value: unknown) => answer(value), fail: (error: unknown) => fail(error) };
+  }
+
+  it("reads its newest turns again when a live edit lands before them", async () => {
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    // The reload: the thread as it is now, the edit included.
+    fake.request.mockResolvedValueOnce(page([...entries, rewind]));
+    enqueueEventForTests(rewind);
+    flushEvents();
+    expect(fake.request).toHaveBeenCalledTimes(2);
+    expect(fake.request.mock.calls[1]?.[0]).toMatchObject({
+      type: "get_thread",
+      since_seq: 0,
+      tail_turns: TAIL_TURNS,
+    });
+    await vi.waitFor(() => expect(turnIds()).toEqual(["turn_0"]));
+    const log = getState().logs[threadId];
+    expect(log?.cached).toBeUndefined();
+    expect(log?.earlier).toBeUndefined();
+  });
+
+  it("reads its newest turns again after a held edit it cannot place", async () => {
+    const first = pendingAnswer();
+    const loading = loadThread(threadId, 0, { fresh: true });
+    enqueueEventForTests(rewind);
+    flushEvents();
+    expect(getState().logs[threadId]?.held).toHaveLength(1);
+    fake.request.mockResolvedValueOnce(page([...entries, rewind]));
+    first.answer(tail());
+    await loading;
+    await vi.waitFor(() => expect(turnIds()).toEqual(["turn_0"]));
+    expect(fake.request).toHaveBeenCalledTimes(2);
+  });
+
+  it("never leaves the line loading when a catch-up lands over a failed older page", async () => {
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    const olderRead = pendingAnswer();
+    const older = loadEarlierTurns(threadId);
+    const catchUpRead = pendingAnswer();
+    const catchUp = loadThread(threadId, getState().logs[threadId]?.nextSeq ?? 0);
+    olderRead.fail(new Error("offline"));
+    await older;
+    catchUpRead.answer(page([]));
+    await catchUp;
+    const log = getState().logs[threadId];
+    expect(log?.loading).toBe(false);
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(log?.earlier).toBe(cut + 1);
+
+    fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= cut)));
+    await loadEarlierTurns(threadId);
+    expect(turnIds()).toEqual(allTurns);
+  });
+
+  it("sets an older page aside while a catch-up runs, then offers it again", async () => {
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    const olderRead = pendingAnswer();
+    const older = loadEarlierTurns(threadId);
+    const catchUpRead = pendingAnswer();
+    const catchUp = loadThread(threadId, getState().logs[threadId]?.nextSeq ?? 0);
+    olderRead.answer(page(entries.filter(({ seq }) => seq <= cut)));
+    await older;
+    catchUpRead.answer(page([]));
+    await catchUp;
+    const log = getState().logs[threadId];
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+    fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= cut)));
+    await loadEarlierTurns(threadId);
+    expect(turnIds()).toEqual(allTurns);
+  });
+
+  it("joins an older page onto a log a catch-up extended meanwhile", async () => {
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    const olderRead = pendingAnswer();
+    const older = loadEarlierTurns(threadId);
+    const extra = {
+      seq: last + 1,
+      event: {
+        type: "item_completed" as const,
+        thread_id: threadId,
+        turn_id: "turn_5",
+        item: {
+          kind: "message" as const,
+          item_id: "late_note",
+          role: "assistant" as const,
+          text: "one more thing",
+          attachments: [],
+        },
+      },
+    };
+    fake.request.mockResolvedValueOnce(page([extra]));
+    await loadThread(threadId, last);
+    olderRead.answer(page(entries.filter(({ seq }) => seq <= cut)));
+    await older;
+    expect(turnIds()).toEqual(allTurns);
+    const items = getState().logs[threadId]?.turns.flatMap((turn) => turn.items) ?? [];
+    expect(items.some((item) => item.itemId === "late_note")).toBe(true);
+    expect(getState().logs[threadId]?.nextSeq).toBe(last + 1);
+  });
+
+  it("keeps the kept logs within their budget once older turns join", async () => {
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    const other = foldEvents(
+      { ...createThreadLog(), loaded: true },
+      longThreadEvents("other_thread", { turns: 3, deltasPerTurn: 2, toolsPerTurn: 0 }),
+    );
+    store.setState({
+      ...getState(),
+      logs: { ...getState().logs, other_thread: other },
+      ui: { ...getState().ui, route: { kind: "thread", threadId } },
+    });
+    setKeptLogsBudgetForTests(1);
+    try {
+      fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= cut)));
+      await loadEarlierTurns(threadId);
+      expect(turnIds()).toEqual(allTurns);
+      expect(getState().logs.other_thread).toBeUndefined();
+    } finally {
+      setKeptLogsBudgetForTests(null);
+    }
+  });
+
+  it("reads older pages until Find's text turns up", async () => {
+    const lower =
+      entries.find(({ event }) => event.type === "turn_completed" && event.turn_id === "turn_1")
+        ?.seq ?? 0;
+    fake.request.mockResolvedValueOnce(tail());
+    await loadThread(threadId, 0, { fresh: true });
+    fake.request.mockResolvedValueOnce(
+      page(
+        entries.filter(({ seq }) => seq > lower && seq <= cut),
+        { earlier: lower + 1 },
+      ),
+    );
+    fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= lower)));
+    const wanted = "Prompt number 2:";
+    await loadEarlierUntil(threadId, (turns) =>
+      turns.some((turn) =>
+        turn.items.some((item) => item.kind === "message" && item.text.startsWith(wanted)),
+      ),
+    );
+    // One page held the match: the oldest is not read.
+    expect(fake.request).toHaveBeenCalledTimes(2);
+    expect(turnIds()).toEqual(["turn_2", "turn_3", "turn_4", "turn_5"]);
+    // Text that is nowhere reads to the thread's start, then stops.
+    await loadEarlierUntil(threadId, () => false);
+    expect(fake.request).toHaveBeenCalledTimes(3);
+    expect(turnIds()).toEqual(allTurns);
+    await loadEarlierUntil(threadId, () => false);
+    expect(fake.request).toHaveBeenCalledTimes(3);
   });
 });

@@ -573,6 +573,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         mcp_edits: bool,
+        /// The daemon reads `GetThread`'s `tail_turns` and `before_seq` and
+        /// answers with `earlier` (ADR-229). An older daemon omits it, and a
+        /// client reads a thread from its start.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_tail: bool,
         /// A thread action, a Stop or an approval answer may be sent again
         /// after a dropped connection (ADR-210): the daemon runs a request
         /// wrapped in `once` at most once per action id and answers later
@@ -637,6 +643,13 @@ pub enum ResponseBody {
         /// true. Older daemons never set it, and an unset value means no more.
         #[serde(default)]
         more: bool,
+        /// Older events exist below this sequence (ADR-229): the answer to a
+        /// `tail_turns` ask left them out. Ask with it as `before_seq` to
+        /// read the turns before. Absent when nothing older is left out, and
+        /// from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        earlier: Option<u64>,
     },
     /// A thread was created and its first turn is durable.
     ///

@@ -69,6 +69,13 @@ describe("hostKeyFor", () => {
 });
 
 describe("savedLogFrom", () => {
+  it("saves a log read from its newest turns as cut short, so it reloads whole (ADR-229)", () => {
+    const whole = savedLogFrom({ ...createThreadLog(), loaded: true });
+    const tail = savedLogFrom({ ...createThreadLog(), loaded: true, earlier: 12 });
+    expect(whole?.log.truncated).toBe(false);
+    expect(tail?.log.truncated).toBe(true);
+  });
+
   it("leaves out sends and approvals still in flight", () => {
     const saved = savedLogFrom({
       ...log([turn("a", "hello")]),

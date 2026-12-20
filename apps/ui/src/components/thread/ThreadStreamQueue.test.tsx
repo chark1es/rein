@@ -73,6 +73,7 @@ const mock = vi.hoisted(() => {
       queues: {
         thread_queue: { queued, total: 2, revision: 3 },
       },
+      logs: {},
     },
     moveQueuedMessage: vi.fn(async () => true),
     removeQueuedMessage: vi.fn(async () => true),
@@ -105,6 +106,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     scrollOffset: 0,
     getVirtualItemForOffset: () => undefined,
     takeSnapshot: () => [],
+    measurementsCache: [],
     scrollToIndex: () => undefined,
     scrollToEnd: () => undefined,
     cancelScroll: () => undefined,

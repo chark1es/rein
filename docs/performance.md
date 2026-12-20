@@ -21,7 +21,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy streaming block is parsed as Markdown on every flush, or a finished one is not parsed. |
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
-| Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
+| Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. A settled reply keeps more than its first streamed piece after compaction or rebuilds differently, or a tail-first read splits a turn, misses an event or returns one twice (ADR-229). |
 | Worktree listing git | `crates/rein-daemon/src/worktrees/tests.rs` (`a_burst_of_worktree_listings_runs_git_once`) | Ten concurrent listings run more git than one, a repeat with nothing changed runs any, or a workspace probe takes more than one git (ADR-125). |
 | Git status reads | `crates/rein-daemon/src/git_actions/tests.rs` (`a_burst_of_status_requests_shares_its_git_reads`) | Ten concurrent status requests cost more than two reads, or a write right after a read is missed. |
 | Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
@@ -56,8 +56,17 @@ otherwise load it lazily (see below).
 ## How the app stays fast
 
 - **The thread projection is copy-on-write.** Folding an event copies only the turn it touches, and
-  a page of a replay folds into one draft, so a long thread opens in time proportional to its
-  events, not events × turns. Turns an event did not touch keep their identity.
+  a page of a replay folds into one draft, so a replay costs time proportional to its events, not
+  events × turns. Turns an event did not touch keep their identity.
+- **A long thread opens at its newest turns (ADR-229).** A client with nothing saved asks the
+  daemon for the newest 20 turns (`get_thread` with `tail_turns`, when `hello.thread_tail` says the
+  daemon reads it). The daemon cuts where no turn was running, so each turn arrives whole, and
+  says where older events end (`earlier`). A quiet line at the top of the thread reads the 20
+  turns before when it scrolls into view, and the store puts them in front of what is shown. So
+  opening a thread costs what is on screen, not the thread's age: a 2,000-turn thread opens from
+  one page instead of hundreds. The newest turns always include any card still waiting for an
+  answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
+  milliseconds per batch. An older daemon sends the whole thread, as before.
 - **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
@@ -162,7 +171,8 @@ otherwise load it lazily (see below).
 - **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only
-  when they change; and summaries a newer one replaced are compacted (ADR-124). The tick checks a
+  when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
+  whole text is journaled, its streamed pieces are folded down to the first (ADR-229). The tick checks a
   settled, idle thread every 4 seconds instead of four times a second.
 - **Storage and file work stay bounded (ADR-209).** Every SQLite store shares one set of settings
   (`rein_core::wal_store_options`): write-ahead log, no disk wait per commit, the log cut back to

@@ -189,6 +189,27 @@ const MOCK_COMPUTER_COLORS: Record<string, MachineColor> = { atlas: "teal", orio
 const MOCK_ATLAS_MACHINE_ID = "mock-machine-atlas";
 
 /**
+ * Where the demo daemon's tail-first read starts (ADR-229): just after the
+ * completion before the newest `turns` turns' first rows, or `undefined`
+ * when the range holds no more turns than that.
+ */
+function mockTailCut(records: SeqEvent[], turns: number): number | undefined {
+  const firstRow = new Map<string, number>();
+  for (const record of records) {
+    const turn = "turn_id" in record.event ? record.event.turn_id : undefined;
+    if (turn && !firstRow.has(turn)) firstRow.set(turn, record.seq);
+  }
+  const starts = records.filter((record) => record.event.type === "turn_started");
+  const oldest = starts.at(-turns);
+  if (starts.length <= turns || !oldest || !("turn_id" in oldest.event)) return undefined;
+  const from = firstRow.get(oldest.event.turn_id ?? "") ?? oldest.seq;
+  const completed = records.filter(
+    (record) => record.event.type === "turn_completed" && record.seq < from,
+  );
+  return completed.at(-1)?.seq;
+}
+
+/**
  * Encodes a mock frame the way the daemon does: `u64` fields arrive as JSON
  * numbers, never as `bigint`, so the browser decodes them with `JSON.parse`.
  */
@@ -3333,6 +3354,7 @@ class MockDaemon {
           // The demo daemon runs in this tab, on this device's clock.
           daemon_now: new Date().toISOString(),
           mcp_edits: true,
+          thread_tail: true,
           idempotent_actions: true,
         });
         return;
@@ -3453,12 +3475,19 @@ class MockDaemon {
           );
           return;
         }
+        const before = body.before_seq ?? Number.POSITIVE_INFINITY;
+        const range = entry.wire.filter(
+          (record) => record.seq > body.since_seq && record.seq < before,
+        );
+        const cut = body.tail_turns ? mockTailCut(range, body.tail_turns) : undefined;
+        const events = cut === undefined ? range : range.filter((record) => record.seq > cut);
         this.ok(frame.id, {
           type: "thread",
           summary: entry.summary,
-          events: entry.wire.filter((record) => record.seq > body.since_seq),
-          next_seq: entry.wire.at(-1)?.seq ?? body.since_seq,
+          events,
+          next_seq: events.at(-1)?.seq ?? cut ?? body.since_seq,
           more: false,
+          ...(cut === undefined ? {} : { earlier: cut + 1 }),
         });
         if (body.thread_id === "thr_b") this.startLiveStream(body.thread_id);
         return;

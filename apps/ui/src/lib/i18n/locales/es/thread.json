@@ -84,7 +84,11 @@
     "retry": "Reintentar",
     "discard": "Descartar",
     "imported": "Importado de {{harness}} · {{time}}",
-    "finished": "Terminado a las {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} aprox."
+    "finished": "Terminado a las {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} aprox.",
+    "earlier": "Mostrar mensajes anteriores",
+    "loadingEarlier": "Cargando mensajes anteriores…",
+    "earlierFailed": "No se pudieron cargar los mensajes anteriores.",
+    "earlierRetry": "Reintentar"
   },
   "turn": {
     "actions": "Acciones del turno",
