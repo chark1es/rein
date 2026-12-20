@@ -867,6 +867,22 @@ thread started during the read), and keeps the existing object for every row
 whose values did not change. A reload that changed nothing leaves the thread
 map as it was, so nothing redraws.
 
+A request cut off by a dropped connection is asked again on the next socket,
+while its deadline lasts, when a second copy cannot do anything the first did
+not (ADR-210): reads, a thread start with its `start_id`, a reply with its
+`client_message_id`, and the thread actions that set a state (pin and unpin,
+settle and unsettle, `set_thread_tab`, rename, and the `set_thread_*` mode,
+model, effort, fast, auto-settle and continue-after-restart settings). A Stop
+that names the turn the person saw (`interrupt.turn_id`) and an approval
+answer are asked again only of a daemon whose `hello` reports
+`idempotent_actions`: it answers a Stop for a turn that has ended while
+another runs with `Ack` and stops nothing, and remembers the last 256 approval
+answers it took, so the same answer again is `Ack` (one still on its way is
+waited for) and another choice is refused. When no answer comes back at all,
+the app does not call it a failure: a thread action says it may not have
+reached the computer, and an approval card says the answer may not have been
+sent and stays answerable until the replayed `approval_resolved` clears it.
+
 A slow daemon request can delay the app's liveness check. Before replacing the session the
 client checks the last packet the encryption engine accepted on the active path. While it is
 within that path's timeout the client waits up to a minute from the last application frame,

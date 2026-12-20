@@ -15653,6 +15653,60 @@ hold there. t3code fixed the same classes (#37060, #24267, #47311, #52888, #1368
 - A power cut can still lose the last commits of any store (as ADR-124 says for the journal), never
   corrupt it.
 
+## ADR-210: A Stop, an approval answer or a thread action cut off by a drop is asked again or shown as maybe sent
+
+**Status:** Accepted (2026-12-20). Ports t3code #24761 and #40703.
+
+### Context
+
+The client resent a request across a reconnect only when a second copy was harmless: reads, a
+thread start with a `start_id` (ADR-062) and a reply with a `client_message_id` (ADR-093). Every
+other action that lost its answer to a drop failed. A Stop tapped as the relay hiccuped read "Stop
+failed" while the agent kept running (or stopped). An approval answer the daemon had taken marked
+the card as an error and toasted "Couldn't send Go … still pending", and answering again was
+refused as "not pending". A pin or a settle toasted a failure although it had landed. t3code
+resends such commands with the same command id after socket loss, and the server deduplicates.
+
+### Decision
+
+1. **Absolute thread actions are resent.** `pin_thread`, `unpin_thread`, `settle_thread`,
+   `unsettle_thread`, `set_thread_tab`, `rename_thread`, `set_thread_runtime_mode`,
+   `set_thread_model`, `set_thread_reasoning_effort`, `set_thread_fast`,
+   `set_thread_auto_settle` and `set_thread_continue_after_restart` set a state, so a copy lands
+   where the first one did, on any daemon. The client's request loop asks them again on the next
+   socket while the caller's deadline lasts.
+2. **A Stop names its turn.** `Interrupt` carries an optional `turn_id`: the running turn the
+   client saw. While another turn runs, the daemon answers `Ack`, stops nothing and leaves no Stop
+   mark (ADR-225), checked under the thread lock that sets the mark and again under the one the
+   stop takes. With no turn running it ends a wait as before (ADR-078). Without `turn_id` it stops
+   whatever runs, as before.
+3. **Approval answers are remembered.** The daemon keeps the last 256 answers it took, keyed by
+   thread and approval id, with the decision and option the person chose. A repeat of the same
+   answer for a card that is no longer pending is `Ack`; a repeat that arrives while the first is
+   still on its way to the harness waits for it, then reads the outcome (taken, or the card is
+   back to answer). Another choice, or a card answered before a restart, is refused as before.
+   Copies of a mirrored card and answers routed to another computer are remembered too.
+4. **Gated on hello.** `hello.idempotent_actions` says the daemon does 2 and 3. Only then does the
+   client resend a Stop that names a turn or an approval answer; a Stop that names no turn is
+   never resent.
+5. **Unknown is not failed.** When a request was written and no answer came back (a timeout or a
+   drop after the deadline, or a daemon without the flag), a thread action shows an info toast
+   ("This may not have reached atlas.") instead of a failure, and an approval card is marked
+   `unclear`: it says the answer may not have been sent and stays answerable, and the replayed
+   `approval_resolved` settles it. A card the replay already resolved is never put back. A request
+   that never left the device still fails as before.
+
+### Consequences
+
+- A phone that loses its relay for a moment while Stop or Approve is pressed ends up with the
+  state the person asked for, and no false failure.
+- The memory is per daemon process: an answer resent after the daemon restarted is refused as "not
+  pending", and the card already shows its replayed outcome.
+- `unsettle_thread` without `restore` stamps `unsettled_at` again when resent; the thread's place
+  in Active can move by that much.
+- Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
+  not part of this.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,
