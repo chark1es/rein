@@ -3000,12 +3000,18 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
     let unstaged = || status_blocking(repo.path()).expect("status").unstaged.paths;
 
     let default = unstaged();
-    assert_eq!(default, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(
+        default,
+        porcelain(&["diff", "--relative", "--name-status", "-z"])
+    );
     assert_eq!(default, ["moved.txt", "nested"]);
 
     repo.git(&["config", "diff.ignoreSubmodules", "all"]);
     let ignored = unstaged();
-    assert_eq!(ignored, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(
+        ignored,
+        porcelain(&["diff", "--relative", "--name-status", "-z"])
+    );
     assert_eq!(ignored, ["moved.txt"]);
     let changes: Vec<String> = commit_changes_blocking(repo.path(), true, None)
         .expect("changes")
@@ -3030,6 +3036,9 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
 
     repo.git(&["config", "diff.renames", "false"]);
     let unpaired = unstaged();
-    assert_eq!(unpaired, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(
+        unpaired,
+        porcelain(&["diff", "--relative", "--name-status", "-z"])
+    );
     assert_eq!(unpaired, ["long.txt", "moved.txt"]);
 }

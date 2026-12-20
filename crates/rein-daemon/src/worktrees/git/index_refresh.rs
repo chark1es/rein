@@ -1234,7 +1234,10 @@ mod tests {
             .output()
             .expect("git");
         assert!(output.status.success() || output.status.code() == Some(1));
-        assert!(marker.exists(), "the hook never runs; the test proves nothing");
+        assert!(
+            marker.exists(),
+            "the hook never runs; the test proves nothing"
+        );
     }
 
     /// A hook that stages a file during the refresh would stage it in the
@@ -1272,6 +1275,10 @@ mod tests {
     fn a_copy_that_stages_something_else_is_never_swapped_in() {
         let dir = touched_repo();
         let repo = dir.path();
+        // Staging a new file first invalidates the cache tree, so staging
+        // b.txt in the copy changes a blob and nothing else in the file.
+        std::fs::write(repo.join("c.txt"), "c\n").expect("write");
+        run(repo, ["add", "c.txt"]).expect("add");
         let index = index_of(repo);
         let private = private_path(&index);
         std::fs::hard_link(&index, &private).expect("link");
@@ -1392,10 +1399,7 @@ mod tests {
         assert_eq!(unstaged_through(&repo.join("sub")).0, ["file"]);
         // `"q` cannot be passed literally, so it keeps its record; the
         // CRLF-only change to `crlf.txt` is still dropped.
-        assert_eq!(
-            unstaged_through(repo).0,
-            ["\"file\"", "\"q", "sub/file"]
-        );
+        assert_eq!(unstaged_through(repo).0, ["\"file\"", "\"q", "sub/file"]);
     }
 
     /// After a refresh only a file git converts can be listed with its
@@ -1436,12 +1440,18 @@ mod tests {
         assert_eq!(parse("diff.renames 0\n").0, Renames::Off);
         assert_eq!(parse("diff.renames copies\n").0, Renames::Copies);
         assert_eq!(parse("diff.renames\n").0, Renames::On);
-        assert_eq!(parse("diff.renames false\ndiff.renames yes\n").0, Renames::On);
+        assert_eq!(
+            parse("diff.renames false\ndiff.renames yes\n").0,
+            Renames::On
+        );
         assert_eq!(
             parse("diff.ignoresubmodules all\n").1,
             ["--ignore-submodules=all"]
         );
-        assert_eq!(parse("diff.ignoresubmodules dirty\n").1, ["--ignore-submodules=dirty"]);
+        assert_eq!(
+            parse("diff.ignoresubmodules dirty\n").1,
+            ["--ignore-submodules=dirty"]
+        );
         assert_eq!(parse("diff.ignoresubmodules none\n").1, none);
         assert!(parse("core.autocrlf input\n").2);
         assert!(parse("core.autocrlf true\n").2);

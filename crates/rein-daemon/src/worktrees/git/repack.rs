@@ -363,7 +363,10 @@ mod tests {
         run(repo, ["add", "."]).expect("add");
 
         let crowded = Limits { packs: 0, loose: 0 };
-        assert_eq!(repack_if_crowded(repo, &repo.join(".git"), crowded), Ok(false));
+        assert_eq!(
+            repack_if_crowded(repo, &repo.join(".git"), crowded),
+            Ok(false)
+        );
         assert!(midx.exists(), "the multi-pack-index was dropped");
     }
 
