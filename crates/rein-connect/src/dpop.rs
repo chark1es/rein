@@ -117,11 +117,26 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
 /// shared cache for that strict guarantee, which is documented rather than
 /// silently assumed.
 ///
+/// Proofs are remembered per device (ADR-218). A proof only verifies with its
+/// own device's key, so a replay can only ever be presented for that device,
+/// and one device's proofs never take room from another's: each device holds
+/// at most [`REPLAY_PARTITION_CAP`] proofs, and one that sends more is refused
+/// on its own (one cache for the whole relay let a single signed-in device
+/// fill it and have every request relay-wide refused as a replay). Past
+/// [`REPLAY_CACHE_CAP`] proofs in all, only devices holding fewer than
+/// [`REPLAY_FAIR_SHARE`] are let in, from a reserve of
+/// [`REPLAY_QUIET_RESERVE`]; at [`REPLAY_CACHE_HARD_CAP`] every new proof is
+/// refused. The cache therefore never holds more than
+/// [`REPLAY_CACHE_HARD_CAP`] proofs, about 35 MB at roughly 120 bytes each
+/// (a 64-byte signature, its key and the map's own overhead), plus one
+/// device id per partition, and a partition only exists while it holds a
+/// proof.
+///
 /// Expired entries are swept at most once every [`REPLAY_SWEEP_SECS`], not on
 /// every request: a busy relay used to walk the whole map per request once it
-/// held a few thousand proofs (ADR-127). The map is capped at
-/// [`REPLAY_CACHE_CAP`]; past it a proof is refused as a replay rather than
-/// remembered, because forgetting one would let it be replayed.
+/// held a few thousand proofs (ADR-127). A full partition or cache refuses a
+/// proof rather than forgetting one, because forgetting one would let it be
+/// replayed.
 #[derive(Debug, Default)]
 pub struct ReplayCache {
     inner: Mutex<ReplayState>,
@@ -129,7 +144,10 @@ pub struct ReplayCache {
 
 #[derive(Debug, Default)]
 struct ReplayState {
-    seen: HashMap<String, i64>,
+    /// Proofs by device, then by signature, with the timestamp they carried.
+    partitions: HashMap<String, HashMap<String, i64>>,
+    /// Proofs held across every partition.
+    total: usize,
     last_sweep: i64,
     /// Sweeps run so far, for tests.
     sweeps: u64,
@@ -139,41 +157,75 @@ struct ReplayState {
 pub const REPLAY_TTL_SECS: i64 = 300;
 /// The shortest gap between two sweeps of expired proofs.
 pub const REPLAY_SWEEP_SECS: i64 = 10;
-/// The most proofs held at once (about 30 MB).
+/// Past this many proofs across every device, only quiet devices are let in.
 pub const REPLAY_CACHE_CAP: usize = 262_144;
+/// Room past [`REPLAY_CACHE_CAP`] kept for devices holding fewer than
+/// [`REPLAY_FAIR_SHARE`] proofs.
+pub const REPLAY_QUIET_RESERVE: usize = 32_768;
+/// The most proofs held at once, ever (about 35 MB).
+pub const REPLAY_CACHE_HARD_CAP: usize = REPLAY_CACHE_CAP + REPLAY_QUIET_RESERVE;
+/// The most proofs one device may have remembered at once: over 13 signed
+/// requests a second, every second, for the whole TTL.
+pub const REPLAY_PARTITION_CAP: usize = 4_096;
+/// Once the whole cache is full, a device holding fewer proofs than this is
+/// still let in.
+pub const REPLAY_FAIR_SHARE: usize = 256;
 
 impl ReplayCache {
-    /// Records a proof and returns `true` the first time it is seen.
-    pub fn first_use(&self, proof: &str, timestamp: i64, now: i64) -> bool {
+    /// Records a proof made by `device` and returns `true` the first time it
+    /// is seen.
+    pub fn first_use(&self, device: &str, proof: &str, timestamp: i64, now: i64) -> bool {
         let mut state = self.inner.lock().expect("replay cache poisoned");
         // Only the timer sweeps: a full cache refuses new proofs below, so it
         // stays bounded without a scan per request.
         if now - state.last_sweep >= REPLAY_SWEEP_SECS {
             state.last_sweep = now;
             state.sweeps += 1;
-            state
-                .seen
-                .retain(|_, seen_at| *seen_at + REPLAY_TTL_SECS >= now);
+            let mut total = 0;
+            state.partitions.retain(|_, seen| {
+                seen.retain(|_, seen_at| *seen_at + REPLAY_TTL_SECS >= now);
+                total += seen.len();
+                !seen.is_empty()
+            });
+            state.total = total;
         }
-        if state.seen.contains_key(proof) {
+        let held = state.partitions.get(device).map_or(0, HashMap::len);
+        if state
+            .partitions
+            .get(device)
+            .is_some_and(|seen| seen.contains_key(proof))
+        {
             return false;
         }
-        if state.seen.len() >= REPLAY_CACHE_CAP {
+        if held >= REPLAY_PARTITION_CAP {
+            tracing::warn!(
+                "a device sent more signed requests than the replay cache holds for it; refusing a proof"
+            );
+            return false;
+        }
+        if state.total >= REPLAY_CACHE_HARD_CAP {
             tracing::warn!("proof replay cache is full; refusing a proof");
             return false;
         }
-        state.seen.insert(proof.to_string(), timestamp);
+        if state.total >= REPLAY_CACHE_CAP && held >= REPLAY_FAIR_SHARE {
+            tracing::warn!("proof replay cache is nearly full; refusing a busy device's proof");
+            return false;
+        }
+        state
+            .partitions
+            .entry(device.to_string())
+            .or_default()
+            .insert(proof.to_string(), timestamp);
+        state.total += 1;
         true
     }
 
-    /// Number of cached proofs, for tests.
-    #[cfg(test)]
+    /// Number of cached proofs.
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("replay cache poisoned").seen.len()
+        self.inner.lock().expect("replay cache poisoned").total
     }
 
     /// Whether the cache holds no proofs.
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -312,9 +364,9 @@ mod tests {
     fn replay_cache_accepts_a_proof_once() {
         let cache = ReplayCache::default();
         let now = Utc::now().timestamp();
-        assert!(cache.first_use("sig", now, now));
-        assert!(!cache.first_use("sig", now, now));
-        assert!(cache.first_use("other", now, now));
+        assert!(cache.first_use("d", "sig", now, now));
+        assert!(!cache.first_use("d", "sig", now, now));
+        assert!(cache.first_use("d", "other", now, now));
         assert_eq!(cache.len(), 2);
     }
 
@@ -323,7 +375,8 @@ mod tests {
         let cache = ReplayCache::default();
         let start = 1_000_000;
         for index in 0..5_000 {
-            assert!(cache.first_use(&format!("old-{index}"), start, start));
+            let device = format!("d{}", index % 3);
+            assert!(cache.first_use(&device, &format!("old-{index}"), start, start));
         }
         // Well past the TTL, but within one sweep gap of the last sweep:
         // nothing is walked yet...
@@ -332,51 +385,96 @@ mod tests {
             let mut state = cache.inner.lock().unwrap();
             state.last_sweep = later;
         }
-        assert!(cache.first_use("fresh-1", later, later));
+        assert!(cache.first_use("d0", "fresh-1", later, later));
         assert_eq!(cache.len(), 5_001);
-        // ...and the next request after the gap drops every expired proof.
+        // ...and the next request after the gap drops every expired proof,
+        // and every partition left empty.
         let swept = later + REPLAY_SWEEP_SECS;
-        assert!(cache.first_use("fresh-2", swept, swept));
+        assert!(cache.first_use("d0", "fresh-2", swept, swept));
         assert_eq!(cache.len(), 2);
+        assert_eq!(cache.inner.lock().unwrap().partitions.len(), 1);
         // A replay is still caught after a sweep.
-        assert!(!cache.first_use("fresh-1", swept, swept));
+        assert!(!cache.first_use("d0", "fresh-1", swept, swept));
     }
 
     #[test]
-    fn a_full_cache_refuses_rather_than_forgets() {
+    fn one_device_flooding_its_proofs_never_refuses_another_device() {
+        // A signed-in device sending signed requests as fast as it can (from
+        // many addresses) fills only its own partition.
+        let cache = ReplayCache::default();
+        let now = 1_000_000;
+        for index in 0..REPLAY_PARTITION_CAP {
+            assert!(cache.first_use("flood", &format!("p-{index}"), now, now));
+        }
+        assert!(!cache.first_use("flood", "one-more", now, now));
+        assert!(cache.first_use("quiet", "p-0", now, now));
+        // Once the flood's proofs expire it has room again.
+        let later = now + REPLAY_TTL_SECS + REPLAY_SWEEP_SECS;
+        assert!(cache.first_use("flood", "one-more", later, later));
+    }
+
+    #[test]
+    fn a_full_cache_refuses_busy_devices_rather_than_forgets_and_lets_quiet_ones_in() {
         let cache = ReplayCache::default();
         let now = 1_000_000;
         {
             let mut state = cache.inner.lock().unwrap();
-            for index in 0..REPLAY_CACHE_CAP {
-                state.seen.insert(format!("live-{index}"), now);
+            for device in 0..REPLAY_CACHE_CAP / REPLAY_FAIR_SHARE {
+                let seen = state
+                    .partitions
+                    .entry(format!("busy-{device}"))
+                    .or_default();
+                for index in 0..REPLAY_FAIR_SHARE {
+                    seen.insert(format!("live-{index}"), now);
+                }
             }
+            state.total = REPLAY_CACHE_CAP;
             state.last_sweep = now;
         }
-        assert!(!cache.first_use("one-more", now, now));
+        assert!(!cache.first_use("busy-0", "one-more", now, now));
         assert_eq!(cache.len(), REPLAY_CACHE_CAP);
+        assert!(cache.first_use("quiet", "first", now, now));
         // Once those proofs expire there is room again.
         let later = now + REPLAY_TTL_SECS + 1;
-        assert!(cache.first_use("one-more", later, later));
+        assert!(cache.first_use("busy-0", "one-more", later, later));
         assert_eq!(cache.len(), 1);
     }
 
     #[test]
-    fn a_full_cache_is_not_swept_per_request() {
+    fn the_cache_never_holds_more_than_its_hard_cap() {
         let cache = ReplayCache::default();
         let now = 1_000_000;
         {
             let mut state = cache.inner.lock().unwrap();
-            for index in 0..REPLAY_CACHE_CAP {
-                state.seen.insert(format!("live-{index}"), now);
+            state.total = REPLAY_CACHE_HARD_CAP - 1;
+            state.last_sweep = now;
+        }
+        // A quiet device takes the reserve's last place...
+        assert!(cache.first_use("quiet-1", "p", now, now));
+        assert_eq!(cache.len(), REPLAY_CACHE_HARD_CAP);
+        // ...and then no device gets one, however quiet.
+        assert!(!cache.first_use("quiet-2", "p", now, now));
+        assert_eq!(cache.len(), REPLAY_CACHE_HARD_CAP);
+    }
+
+    #[test]
+    fn a_full_partition_is_not_swept_per_request() {
+        let cache = ReplayCache::default();
+        let now = 1_000_000;
+        {
+            let mut state = cache.inner.lock().unwrap();
+            let seen = state.partitions.entry("flood".into()).or_default();
+            for index in 0..REPLAY_PARTITION_CAP {
+                seen.insert(format!("live-{index}"), now);
             }
+            state.total = REPLAY_PARTITION_CAP;
             state.last_sweep = now;
         }
         for index in 0..100 {
-            assert!(!cache.first_use(&format!("new-{index}"), now, now));
+            assert!(!cache.first_use("flood", &format!("new-{index}"), now, now));
         }
         assert_eq!(cache.inner.lock().unwrap().sweeps, 0);
-        assert!(!cache.first_use("timer", now, now + REPLAY_SWEEP_SECS));
+        assert!(!cache.first_use("flood", "timer", now, now + REPLAY_SWEEP_SECS));
         assert_eq!(cache.inner.lock().unwrap().sweeps, 1);
     }
 }

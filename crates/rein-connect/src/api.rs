@@ -119,10 +119,20 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         Duration::from_millis(config.push_group_window_ms.max(1)),
         Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
     ));
-    let relay = Arc::new(RelayHub::new());
+    // Half the database pool may authorise relay opens at once (ADR-218).
+    let relay = Arc::new(RelayHub::with_open_authorisations(
+        config.database_max_connections as usize / 2,
+    ));
     // Lives as long as the runtime: a relay has one.
     let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
     let _sign_ins = spawn_sign_in_alerts(store.clone(), Arc::clone(&alerts));
+    // A relay socket closes once its sign-in is revoked or runs out (ADR-218).
+    let _revoked = crate::relay::spawn_family_revocations(store.clone(), Arc::clone(&relay));
+    let _recheck = crate::relay::spawn_credential_recheck(
+        store.clone(),
+        Arc::clone(&relay),
+        Duration::from_secs(config.relay_credential_recheck_secs),
+    );
     Ok(AppState {
         config,
         store,
@@ -480,19 +490,23 @@ impl FromRequestParts<AppState> for Authed {
             Utc::now(),
             state.config.dpop_max_skew_secs,
         )?;
-        if !state
-            .replay
-            .first_use(&proof, timestamp, Utc::now().timestamp())
-        {
+        // A device waiting for approval (ADR-121) may only read its own
+        // account, to learn when it is let in, and sign out. Checked before
+        // its proof is remembered, so it cannot fill the replay cache with
+        // requests it may not make.
+        if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
+            return Err(approval_pending_error());
+        }
+        if !state.replay.first_use(
+            &device.id.to_string(),
+            &proof,
+            timestamp,
+            Utc::now().timestamp(),
+        ) {
             return Err(AppError::unauthorized(
                 "proof_replayed",
                 "this proof was already used",
             ));
-        }
-        // A device waiting for approval (ADR-121) may only read its own
-        // account, to learn when it is let in, and sign out.
-        if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
-            return Err(approval_pending_error());
         }
         let scopes = state
             .store
@@ -509,9 +523,19 @@ impl FromRequestParts<AppState> for Authed {
     }
 }
 
-/// The caller's IP, honouring `X-Forwarded-For` only when configured.
+/// The caller's address, honouring `X-Forwarded-For` only when configured.
+/// It is what a sign-in stores; rate limits count the caller under
+/// [`ClientIp::rate_key`] (ADR-218).
 #[derive(Clone, Debug)]
 pub struct ClientIp(pub String);
+
+impl ClientIp {
+    /// The key rate limits count this caller under: an IPv4 address as is,
+    /// an IPv6 address by its /64 (ADR-218).
+    pub fn rate_key(&self) -> String {
+        rate_key_of(&self.0)
+    }
+}
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = std::convert::Infallible;
@@ -525,21 +549,63 @@ impl FromRequestParts<AppState> for ClientIp {
 }
 
 fn ip_from(headers: &HeaderMap, extensions: &axum::http::Extensions, state: &AppState) -> String {
-    if state.config.trust_forwarded_for {
-        if let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return forwarded.to_string();
-        }
+    if state.config.trust_forwarded_for
+        && let Some(forwarded) = forwarded_client(headers, state.config.forwarded_for_hops)
+    {
+        return forwarded.to_string();
     }
     extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// [`rate_key`] for an address as [`ip_from`] wrote it; anything that is not
+/// an address is its own key.
+fn rate_key_of(ip: &str) -> String {
+    ip.parse().map(rate_key).unwrap_or_else(|_| ip.to_owned())
+}
+
+/// The client address a chain of `hops` trusted proxies recorded (ADR-218).
+///
+/// Each proxy appends the address it was reached from, so the leftmost
+/// entries are whatever the client itself sent and only the last `hops` were
+/// written by proxies the relay trusts. The entry `hops` from the right is
+/// the address the outermost trusted proxy saw. Every `X-Forwarded-For`
+/// header counts, in order. `None` when the chain is shorter than that or the
+/// entry is not an address.
+fn forwarded_client(headers: &HeaderMap, hops: u32) -> Option<std::net::IpAddr> {
+    let entries: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let hops = hops.max(1) as usize;
+    let entry = entries
+        .len()
+        .checked_sub(hops)
+        .map(|index| entries[index])?;
+    entry.parse().ok()
+}
+
+/// The rate-limit key for a client address (ADR-218): an IPv4 address as is,
+/// an IPv6 address by its /64. One IPv6 host is handed a whole /64 and can
+/// pick any address in it, so keying on the full address gave it unlimited
+/// buckets.
+fn rate_key(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                format!("{}/64", std::net::Ipv6Addr::from(prefix))
+            }
+        },
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -575,7 +641,7 @@ async fn api_rate_limit(
     let ip = ip_from(request.headers(), request.extensions(), &state);
     state.rate.check(
         "api",
-        &ip,
+        &rate_key_of(&ip),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -702,7 +768,7 @@ async fn auth_start(
 ) -> Result<Json<LoginStartResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -748,7 +814,7 @@ async fn auth_complete(
 ) -> Result<Json<LoginCompleteResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1029,7 +1095,7 @@ async fn device_start(
 ) -> Result<Json<DeviceGrantStartResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1066,7 +1132,7 @@ async fn device_poll(
 ) -> Result<Json<DeviceGrantPollResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1430,7 +1496,7 @@ fn check_computer_code_budget(
     if by_code {
         state.rate.check(
             "device_approve_ip",
-            &client.0,
+            &client.rate_key(),
             limit,
             Duration::from_secs(60),
         )?;
@@ -1541,7 +1607,7 @@ async fn refresh(
 ) -> Result<Json<ConnectSessionTokens>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1818,7 +1884,7 @@ async fn delete_account(
 ) -> Result<StatusCode> {
     state.rate.check(
         "account_delete",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -2513,7 +2579,7 @@ async fn create_pairing(
 ) -> Result<Json<PairingCreateResponse>> {
     state.rate.check(
         "pairing",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.pairing_per_hour,
         Duration::from_secs(60 * 60),
     )?;
@@ -2531,7 +2597,7 @@ async fn claim_pairing(
 ) -> Result<Json<PairingClaimResponse>> {
     state.rate.check(
         "pairing",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.pairing_per_hour,
         Duration::from_secs(60 * 60),
     )?;
@@ -2557,7 +2623,7 @@ async fn claim_pairing_code(
     )?;
     state
         .rate
-        .check("pairing_code_ip", &client.0, limit, window)?;
+        .check("pairing_code_ip", &client.rate_key(), limit, window)?;
     let response = pairing::claim_by_code(&state, &authed, request).await?;
     Ok(Json(response))
 }
@@ -3314,7 +3380,7 @@ async fn guest_page(
     }
     state.rate.check(
         "guest_page",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -3657,7 +3723,7 @@ async fn guest_proxy(
 ) -> Result<Response> {
     state.rate.check(
         "guest_http",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -4522,6 +4588,58 @@ mod tests {
                 "Connect rebuilt a cookie with {reason}: {value}"
             );
         }
+    }
+
+    #[test]
+    fn the_client_address_is_the_one_the_trusted_proxies_recorded() {
+        let mut headers = HeaderMap::new();
+        // The client sent its own first entry; one trusted proxy appended
+        // the address it was reached from.
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.7".parse().unwrap(),
+        );
+        assert_eq!(
+            forwarded_client(&headers, 1),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(
+            forwarded_client(&headers, 2),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(forwarded_client(&headers, 3), None);
+        // A second header continues the same chain.
+        headers.append("x-forwarded-for", "192.0.2.4".parse().unwrap());
+        assert_eq!(
+            forwarded_client(&headers, 1),
+            Some("192.0.2.4".parse().unwrap())
+        );
+        let mut garbage = HeaderMap::new();
+        garbage.insert("x-forwarded-for", "not-an-address".parse().unwrap());
+        assert_eq!(forwarded_client(&garbage, 1), None);
+    }
+
+    #[test]
+    fn a_client_keeps_its_own_address_and_is_rate_limited_by_its_64() {
+        // What a sign-in stores is the caller's own address; only the rate
+        // limiter groups an IPv6 /64.
+        let client = ClientIp("2001:db8:1:2:aaaa::1".to_owned());
+        assert_eq!(client.0, "2001:db8:1:2:aaaa::1");
+        assert_eq!(client.rate_key(), "2001:db8:1:2::/64");
+        assert_eq!(ClientIp("192.0.2.1".into()).rate_key(), "192.0.2.1");
+        assert_eq!(ClientIp("unknown".into()).rate_key(), "unknown");
+    }
+
+    #[test]
+    fn an_ipv6_client_is_limited_by_its_64_and_an_ipv4_one_by_its_address() {
+        let one: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let other: std::net::IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let next: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_key(one), "2001:db8:1:2::/64");
+        assert_eq!(rate_key(one), rate_key(other));
+        assert_ne!(rate_key(one), rate_key(next));
+        assert_eq!(rate_key("192.0.2.1".parse().unwrap()), "192.0.2.1");
+        assert_eq!(rate_key("::ffff:192.0.2.1".parse().unwrap()), "192.0.2.1");
     }
 
     #[test]

@@ -15778,6 +15778,113 @@ its inputs change. The language picker lives in Settings, where the thread view 
 the view is rebuilt in the new language when you come back. Widening the compiled set means adding
 `"use memo"`, fixing what the coverage test reports, and checking the file for mutable reads.
 
+## ADR-218: Relay sockets never wait on the database, and close when their sign-in ends
+
+**Status:** Accepted. Amends ADR-089 (relay liveness), ADR-127 (relay revocation and hot paths)
+and ADR-070 (retention).
+
+Five gaps in the relay from the t3code reliability rounds (findings-r2 §2, §3, §7, §10;
+findings-r4 §5).
+
+- **The read loop hands database work off.** `serve_peer` awaited `handle_text` for every frame,
+  and three frame kinds hit Postgres there: an `Activity` frame read the machine's switch and
+  claimed the push transition, an `Open` authorised the session, and a daemon's `Hello` recorded
+  its account-link support. While Postgres was slow (pool acquire 10 s) nothing else on that
+  socket was read: a daemon's thread streams and terminals, or a phone's traffic to every other
+  computer. Now no frame awaits a query in the read loop. The loop still waits on its own bounded
+  queues: a `Hello`'s write goes to the socket's ordered audit writer (64 entries), and waits
+  only if that queue is full; a data frame's route waits as it always did. The socket's startup
+  writes before the loop (presence, the account-link reset) are unchanged.
+- **Opens.** Each socket has a `SocketWork`. An open is authorised in a task in the socket's
+  `JoinSet` (at most 32 pending, past that `relay_backpressure`). A pending open keeps only its
+  validated machine id and service; the open forwarded to the daemon is rebuilt from them, and an
+  open payload over 4 KiB (a `RelayOpen` is about 100 bytes) is refused. Data frames for its
+  `conn_id` that arrive meanwhile are held (256 KiB per open and 1 MiB per socket, then dropped
+  like data for a slow peer) and a close is kept as a flag; once the session is registered they
+  are routed in order, so a pipelined `Open` + Noise msg1 behaves as before. A refused open drops
+  what was held and is answered under its `conn_id` as before. A `conn_id` already registered is
+  refused at once. A peer that closes an opening `conn_id` and opens it again before the first
+  open is answered (ADR-089 lets a closed id be reused) gets its second open queued behind the
+  first, with its own held frames, and authorised once the first and its close went through; one
+  such successor is kept, a third open is `conn_id_in_use`. Relay-wide, at most half the
+  database pool (`REIN_CONNECT_DATABASE_MAX_CONNECTIONS` / 2, at least 1) authorises opens at
+  once, so one socket's 32 pending opens cannot take every connection from sign-ins and alerts;
+  an open that waits more than 10 s for a turn is refused as `relay_backpressure`. The task set
+  is shut down before the socket's sessions are removed, so no open can register a session for a
+  gone socket. A `Hello` payload over 16 KiB is refused, since its features are kept while the
+  socket lives.
+- **Activity.** A daemon's activity frames go to one queue per computer (`relay/activity.rs`,
+  keyed by its machine), shared by all its sockets and drained by at most one task, which ends
+  when the queue is empty. A daemon that reconnects while its old socket's frames still wait
+  adds to the same queue, so a newer state for a thread replaces the older one in place and
+  frames are handled in the order read; per-socket queues let a stale "needs approval" from the
+  old socket land after the new socket's "working", and each reconnect added a queue. A socket
+  whose sign-in ended or whose device was let go drops only the frames it left. The queue keeps
+  the latest state per thread, the daemon outbox's rule, and holds at most 256 threads and
+  128 KiB, replacements counted at their new size; past either the oldest goes. Each frame is
+  bounded before it waits: a payload over 64 KiB is refused unparsed, a thread or transition id
+  over 128 bytes is refused, and the title and project are cut to 1 KiB (an alert shows 120
+  characters).
+- **Activity is capped per computer** (t3code #50824): `REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE`,
+  120 by default, checked before any database work. Over it the task sleeps until the window
+  has room while frames keep coalescing, so a flapping thread costs one alert per window; the
+  daemon is sent one unscoped `activity_rate_limited` error per window, which it only logs. No
+  wire change.
+- **A socket closes when its sign-in ends** (t3code #17370, #38974). Removal, sign-out and
+  account deletion already closed sockets; a refresh-token reuse revoked the family and left the
+  copy's socket up. The hub now records each socket's session family (`CredentialBook`, beside
+  the peer table so a socket still registering is covered). The store reports every revoked
+  family (`Store::revoked_families`, drained like `Relinked`) from the reuse branch of
+  `rotate_session` and from `revoke_family`, and a relay task ends those sockets. Every
+  `REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS` (300 s) the relay asks `live_families` about all
+  live sockets' families in batches of 1,000 and ends those with no unrevoked, unexpired row or
+  whose device was removed; a database error ends nothing. Rotation leaves a family's earlier
+  rows unrevoked until they run out, so `live_families` asks each family with `EXISTS` over
+  `unnest($1)`, stopping at its first live row on `sessions_family_idx`, instead of collecting
+  every matching row. The book entry is held by a guard the socket task owns, so a task that
+  panics or is aborted stops being watched too. An ended socket's writer sends close
+  code 4001 (`credential_revoked` or `credential_expired`) and its normal cleanup runs, so its
+  sessions end at the other side and a daemon is recorded offline. Clients treat 4001 as any drop
+  and reconnect; a fresh token gets them back in, a dead sign-in is refused at the upgrade.
+- **Retention** (t3code #42477): the sweep deletes devices removed more than
+  `REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS` (30) ago, in batches of 500 since each cascades,
+  then computers made before that cutoff that no live or recently removed device names (as daemon,
+  desktop host or machine). Audit rows keep their entry with the actor cleared. A daemon that
+  comes back reclaims its computer by name while holding the machine row; a single
+  pick-and-delete statement could wait for that, then delete the computer with its stale
+  snapshot and clear the live daemon's machine. Each batch of computers is therefore locked with
+  `FOR UPDATE SKIP LOCKED` (a computer being reclaimed is left for the next sweep) and deleted by
+  a second statement that checks again with a fresh snapshot; a device pointing at a locked
+  computer waits for the sweep's transaction through its foreign key, and a reclaim that waits
+  for a computer the sweep deletes makes a new one. Push registrations
+  that no live device owns go every sweep, and ones not renewed in
+  `REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS` (270, FCM's own idle expiry) go too. A removed
+  device's proof key no longer exists after its row is deleted, so a client still holding it is
+  no longer told "revoked" at sign-in start; signing in with it needs a full provider sign-in and
+  makes a new device, as a fresh key would.
+- **The DPoP replay cache is per device** (findings-r4 §5). One cache capped at 262,144 proofs let
+  one signed-in device fill it and have every request relay-wide refused as a replay. Proofs are
+  now kept per device (a proof only verifies with its own device's key, so a replay can only be
+  presented for that device), 4,096 per device; past it only that device is refused. Past
+  262,144 proofs in all only devices holding fewer than 256 are let in, from a reserve of 32,768;
+  at 294,912 every new proof is refused, so the cache holds at most that many (about 35 MB at
+  roughly 120 bytes a proof, plus one device id per non-empty partition). A device waiting for
+  approval is refused before its proof is remembered. Rate limits key an IPv6 client by its /64
+  (`ClientIp::rate_key`, applied only where a limit is checked); the address a sign-in stores
+  stays the client's own. With `REIN_CONNECT_TRUST_FORWARDED_FOR`, the client address is now the
+  entry `REIN_CONNECT_FORWARDED_FOR_HOPS` (1) from the right of `X-Forwarded-For`, not the
+  leftmost, which the client controls. A deployment where two proxies append to the header (a
+  CDN in front of a reverse proxy) sets 2, and every path into the relay must pass through that
+  many trusted proxies, or a client can add an entry that lands in the counted position. The
+  Compose, Coolify and Helm files pass the setting (default 1) and the other new settings
+  through.
+
+Follow-ups: APNs `BadDeviceToken` rows are still retried until the phone re-registers (count
+them and delete after a few, as FCM's `UNREGISTERED` already is); `machine_enabled` could be
+cached per machine; clients could refresh before reconnecting on 4001 instead of on the
+upgrade's refusal; a database error on an activity frame still drops that alert after the
+daemon's outbox counted it as written.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099

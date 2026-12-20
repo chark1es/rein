@@ -609,6 +609,36 @@ All notable changes to rein are recorded here. The format follows
   grew. The app now marks those states itself, and a new block restyles only itself (about 3
   elements instead of 25 on desktop and 28 to 66 on a phone, measured in Chromium). The window
   looks the same.
+- **A slow relay database no longer freezes your open sessions.** Opening a session to one
+  computer, or a computer reporting thread activity, used to make the relay wait on its database
+  before reading anything else from that connection, so streams and terminals from your other
+  computers stalled with it. That work now runs beside the connection; data sent right behind a
+  new session still arrives in order, even when a session is closed and reopened before the relay
+  has answered. At most half the relay's database connections check new sessions at once, and a
+  computer that reconnects keeps one queue of thread activity, so an older state never replaces
+  a newer one (ADR-218).
+- **A relay connection closes when its sign-in ends.** When a copied sign-in token is used, rein
+  ends that sign-in, and now its open relay connections close too. The relay also re-checks
+  every open connection every 5 minutes and closes any whose sign-in was revoked or ran out,
+  with close code 4001 (ADR-218).
+- **A computer flooding thread activity no longer floods phones.** The relay turns at most 120
+  activity updates per computer per minute into alerts (`REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE`)
+  and sends each thread's latest state when the minute is up (ADR-218).
+- **Removed devices and computers are deleted after 30 days**, with push registrations that no
+  live device owns, and ones a phone has not renewed in 270 days
+  (`REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS`, `REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`;
+  ADR-218).
+- **One device can no longer make the relay refuse everyone's requests.** Signed-request proofs
+  are remembered per device, so a device that sends too many is refused on its own, a device
+  waiting for approval takes no room, and rate limits count an IPv6 client by its /64. With
+  `REIN_CONNECT_TRUST_FORWARDED_FOR=true` the relay now reads the client address your proxies
+  wrote (`REIN_CONNECT_FORWARDED_FOR_HOPS` entries from the right of `X-Forwarded-For`, 1 by
+  default), not the leftmost one, which the client chooses. **Check this when you upgrade:** if
+  you trust `X-Forwarded-For` and two proxies append to it (a CDN such as Cloudflare in front of
+  a reverse proxy such as Traefik), set `REIN_CONNECT_FORWARDED_FOR_HOPS=2`. Otherwise everyone
+  behind one CDN edge shares that edge's rate limits. Every way into the relay must pass through
+  that many proxies. The Compose, Coolify and Helm files now pass this setting and the other new
+  ones through (ADR-218).
 - **The thread view keeps the newest output in sight, and lets you read.** It follows the end
   whenever anything below grows: the composer gaining lines or a tray, an image decoding, a code
   block highlighting after the reply ends. Scrolling up even a little (wheel, finger, Page Up,

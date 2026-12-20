@@ -4667,6 +4667,240 @@ async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
     server.abort();
 }
 
+/// The close code and reason the relay ended `socket` with, skipping
+/// whatever it still sends first.
+async fn close_of<S>(socket: &mut S) -> Option<(u16, String)>
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures::StreamExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) | Ok(None | Some(Err(_))) => return None,
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame)))) => {
+                return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_reused_refresh_token_closes_the_sockets_of_its_session_family() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let laptop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut laptop_socket = relay_socket(&base, &laptop).await;
+    let _phone_socket = relay_socket(&base, &phone).await;
+    for device in [laptop.device.id, phone.device.id] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.relay.online(device).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the socket registers");
+    }
+
+    // The laptop refreshes; later the old token is presented again, as a
+    // copy of it would be. The reuse revokes the family (ADR-011).
+    let refresh = |token: String| {
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": token})),
+        )
+    };
+    let (status, _) = send(&state, refresh(laptop.refresh.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "UPDATE sessions SET rotated_at = now() - interval '1 hour' WHERE refresh_hash = $1",
+    )
+    .bind(rein_connect::crypto::hash_refresh_token(&laptop.refresh))
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(&state, refresh(laptop.refresh.clone())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "refresh_reused");
+
+    // Its socket closes at once with the credential close, and the phone's
+    // stays up.
+    assert_eq!(
+        close_of(&mut laptop_socket).await,
+        Some((
+            rein_connect::relay::CREDENTIAL_CLOSE_CODE,
+            "credential_revoked".to_owned()
+        ))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.relay.online(laptop.device.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the laptop goes offline");
+    assert!(state.relay.online(phone.device.id).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_recheck_keeps_a_socket_whose_family_has_one_live_row_among_many() {
+    // Rotation leaves a family's earlier rows unrevoked until they run out;
+    // the socket stays as long as any row of its family is live, and the
+    // check asks once per family however many rows it has.
+    let state = test_state().await;
+    let laptop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut socket = relay_socket(&base, &laptop).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.relay.online(laptop.device.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the socket registers");
+
+    // The laptop refreshes a few times; then every row but the newest runs
+    // out.
+    let mut refresh = laptop.refresh.clone();
+    for _ in 0..3 {
+        let (status, body) = send(
+            &state,
+            request(
+                Method::POST,
+                "/v1/auth/refresh",
+                None,
+                Some(serde_json::json!({"refresh_token": refresh})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        refresh = body["refresh_token"].as_str().unwrap().to_owned();
+    }
+    let family: Uuid = sqlx::query_scalar("SELECT family_id FROM sessions WHERE refresh_hash = $1")
+        .bind(rein_connect::crypto::hash_refresh_token(&refresh))
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+    let expired = sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second'
+         WHERE family_id = $1 AND refresh_hash <> $2",
+    )
+    .bind(family)
+    .bind(rein_connect::crypto::hash_refresh_token(&refresh))
+    .execute(state.store.pool())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(expired, 3, "the predecessors ran out");
+    let other = Uuid::now_v7();
+    let live = state.store.live_families(&[family, other]).await.unwrap();
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), [family]);
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        0,
+        "a socket with a live successor was closed"
+    );
+    assert!(state.relay.online(laptop.device.id).await);
+    // The newest runs out too: now it closes.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE family_id = $1",
+    )
+    .bind(family)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        1
+    );
+    assert_eq!(
+        close_of(&mut socket).await,
+        Some((
+            rein_connect::relay::CREDENTIAL_CLOSE_CODE,
+            "credential_expired".to_owned()
+        ))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_recheck_closes_a_socket_whose_session_ran_out() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("ran-out"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut daemon_socket = relay_socket(&base, &daemon).await;
+    let _phone_socket = relay_socket(&base, &phone).await;
+    for device in [daemon.device.id, phone.device.id] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.relay.online(device).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the socket registers");
+    }
+    // Nothing has changed yet: the recheck closes nothing.
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        0
+    );
+    // The daemon's sign-in runs out without a refresh.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE device_id = $1",
+    )
+    .bind(daemon.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        1
+    );
+    assert_eq!(
+        close_of(&mut daemon_socket).await,
+        Some((
+            rein_connect::relay::CREDENTIAL_CLOSE_CODE,
+            "credential_expired".to_owned()
+        ))
+    );
+    // A daemon closed this way is recorded offline, as after any drop.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM presence WHERE device_id = $1")
+                    .bind(daemon.device.id)
+                    .fetch_optional(state.store.pool())
+                    .await
+                    .unwrap();
+            if status.as_deref() == Some("offline") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the daemon is recorded offline");
+    assert!(state.relay.online(phone.device.id).await);
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_socket_revoked_between_its_check_and_its_registration_still_closes() {
@@ -5542,6 +5776,315 @@ async fn the_retention_sweep_deletes_only_expired_state_and_opted_in_history() {
     assert_eq!(status, StatusCode::OK);
 }
 
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_sweep_deletes_long_removed_devices_their_computers_and_dead_push_rows() {
+    use chrono::TimeZone as _;
+
+    let state = test_state().await;
+    let pool = state.store.pool();
+    // Far-past times, so the sweep below only reaches this test's rows.
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let subject = Uuid::now_v7().to_string();
+    let gone = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("gone"), &subject).await;
+    let kept_box =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("kept"), &subject).await;
+    let kept_app = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let lost_phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let recent = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let gone_machine = gone.device.machine_id.unwrap();
+    let kept_machine = kept_box.device.machine_id.unwrap();
+
+    // Both computers were made long ago. One was removed with all its
+    // devices; the other's daemon was removed but its desktop app is live.
+    sqlx::query("UPDATE machines SET created_at = $1 WHERE id = ANY($2)")
+        .bind(old)
+        .bind(vec![gone_machine, kept_machine])
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET host_machine_id = $1 WHERE id = $2")
+        .bind(kept_machine)
+        .bind(kept_app.device.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET revoked_at = $1 WHERE id = ANY($2)")
+        .bind(old)
+        .bind(vec![
+            gone.device.id,
+            kept_box.device.id,
+            lost_phone.device.id,
+        ])
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(recent.device.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    state
+        .store
+        .audit(
+            Some(gone.user.id),
+            Some(gone.device.id),
+            "sweep.removed",
+            None,
+            Some(&subject),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    // Push rows that survived their device's removal, plus a live phone's
+    // row that has not been renewed for a long time.
+    for (actor, token) in [
+        (&lost_phone, "sweep-lost"),
+        (&recent, "sweep-recent"),
+        (&phone, "sweep-live"),
+    ] {
+        sqlx::query(
+            "INSERT INTO push_devices (id, user_id, device_id, token, updated_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor.user.id)
+        .bind(actor.device.id.to_string())
+        .bind(format!("{token}-{subject}"))
+        .bind(old)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let (devices, machines) = state.store.sweep_revoked_devices(cutoff).await.unwrap();
+    assert!(devices >= 3 && machines >= 1, "{devices} {machines}");
+    let exists = |table: &'static str, id: Uuid| async move {
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1)"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    for removed in [gone.device.id, kept_box.device.id, lost_phone.device.id] {
+        assert!(
+            !exists("devices", removed).await,
+            "a long-removed device stayed"
+        );
+    }
+    for live in [recent.device.id, phone.device.id, kept_app.device.id] {
+        assert!(
+            exists("devices", live).await,
+            "a live or recently removed device went"
+        );
+    }
+    assert!(
+        !exists("machines", gone_machine).await,
+        "the removed computer stayed"
+    );
+    assert!(
+        exists("machines", kept_machine).await,
+        "a computer whose desktop app is live went"
+    );
+    // The audit row stays, without its actor.
+    let actor: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT actor_device_id FROM audit_log WHERE target_id = $1 AND action = 'sweep.removed'",
+    )
+    .bind(&subject)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, Some(None));
+
+    let tokens = || async {
+        let mut tokens: Vec<String> =
+            sqlx::query_scalar("SELECT token FROM push_devices WHERE user_id = $1 ORDER BY token")
+                .bind(phone.user.id)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        tokens.sort();
+        tokens
+    };
+    // Rows no live device owns go at any age; the live phone's stays while
+    // no renewal window is set.
+    state.store.sweep_push_devices(None).await.unwrap();
+    assert_eq!(tokens().await, [format!("sweep-live-{subject}")]);
+    state.store.sweep_push_devices(Some(cutoff)).await.unwrap();
+    assert!(tokens().await.is_empty(), "an idle registration stayed");
+
+    // The live phone still signs in.
+    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_sweep_never_deletes_a_computer_a_returning_daemon_is_reclaiming() {
+    use chrono::TimeZone as _;
+
+    // A computer whose daemon was removed long ago, and whose device row an
+    // earlier sweep already deleted: an orphan by every check.
+    let state = test_state().await;
+    let pool = state.store.pool();
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let subject = Uuid::now_v7().to_string();
+    let gone = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("reclaimed"),
+        &subject,
+    )
+    .await;
+    let machine = gone.device.machine_id.unwrap();
+    sqlx::query("UPDATE machines SET created_at = $1 WHERE id = $2")
+        .bind(old)
+        .bind(machine)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM devices WHERE id = $1")
+        .bind(gone.device.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let hosts: i64 = sqlx::query_scalar("SELECT count(*) FROM machine_hosts WHERE machine_id = $1")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(hosts > 0);
+
+    // The daemon comes back. Its enrolment holds the computer's row while it
+    // adds its new device, as `attach_daemon_machine` does...
+    let mut enrol = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM machines WHERE id = $1 FOR UPDATE")
+        .bind(machine)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    let returned = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO devices (id, user_id, kind, name, proof_public_key, last_seen)
+         VALUES ($1, $2, 'daemon', 'returning daemon', $3, now())",
+    )
+    .bind(returned)
+    .bind(gone.user.id)
+    .bind(random_bytes(32))
+    .execute(&mut *enrol)
+    .await
+    .unwrap();
+    // ...while the sweep runs on another connection.
+    let sweep = tokio::spawn({
+        let store = state.store.clone();
+        async move { store.sweep_revoked_devices(cutoff).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sqlx::query("UPDATE machines SET daemon_device_id = $2, updated_at = now() WHERE id = $1")
+        .bind(machine)
+        .bind(returned)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET machine_id = $1 WHERE id = $2")
+        .bind(machine)
+        .bind(returned)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    enrol.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sweep)
+        .await
+        .expect("the sweep finishes")
+        .unwrap()
+        .unwrap();
+
+    let kept: Option<Uuid> = sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
+        .bind(returned)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        Some(machine),
+        "the returning daemon lost its computer"
+    );
+    let hosts_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM machine_hosts WHERE machine_id = $1")
+            .bind(machine)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(hosts_after, hosts, "the computer's hosts went");
+
+    // Once nothing holds it and a live device names it, later sweeps keep it
+    // too.
+    state.store.sweep_revoked_devices(cutoff).await.unwrap();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1)")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(exists);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_daemon_reclaiming_its_computer_during_sweeps_always_keeps_one() {
+    use chrono::TimeZone as _;
+
+    // The real enrolment and the real sweep, run together on separate
+    // connections: whichever locks the computer first, the daemon ends up
+    // on a computer that exists.
+    let state = test_state().await;
+    let pool = state.store.pool();
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let subject = Uuid::now_v7().to_string();
+    for round in 0..12 {
+        let name = format!("race-{round}");
+        let gone =
+            actor_with_subject(&state, ConnectDeviceKind::Daemon, Some(&name), &subject).await;
+        sqlx::query("UPDATE machines SET created_at = $1 WHERE id = $2")
+            .bind(old)
+            .bind(gone.device.machine_id.unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(gone.device.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let store = state.store.clone();
+        let (back, swept) = tokio::join!(
+            actor_with_subject(&state, ConnectDeviceKind::Daemon, Some(&name), &subject),
+            async move { store.sweep_revoked_devices(cutoff).await },
+        );
+        swept.unwrap();
+        let machine: Option<Uuid> =
+            sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
+                .bind(back.device.id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let machine =
+            machine.unwrap_or_else(|| panic!("round {round}: the daemon lost its computer"));
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT daemon_device_id FROM machines WHERE id = $1")
+                .bind(machine)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(back.device.id), "round {round}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Relay liveness, sessions and restarts over a real socket (ADR-089)
 // ---------------------------------------------------------------------------
@@ -5772,6 +6315,185 @@ async fn two_tabs_of_one_device_both_reach_the_daemon() {
     };
     assert_eq!(frame.payload, b"to b");
     assert!(state.relay.online(browser.device.id).await);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn frames_pipelined_behind_an_open_reach_the_daemon_after_it_in_order() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    // The open is authorised off the socket's read loop (ADR-218); the first
+    // Noise message and a close a client sends right behind it must still
+    // reach the daemon after the open, in order, and never as "no session".
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("pipeline"),
+        &subject,
+    )
+    .await;
+    let browser = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    sqlx::query("INSERT INTO machine_devices (machine_id, device_id) VALUES ($1, $2)")
+        .bind(machine_id)
+        .bind(browser.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut host = relay_socket(&base, &daemon).await;
+    next_event(&mut host, is_snapshot).await;
+    let mut tab = relay_socket(&base, &browser).await;
+    synced(&mut tab).await;
+
+    send_frame(&mut tab, &RelayFrame::open("piped", machine_id.to_string())).await;
+    for n in 0..3u8 {
+        send_frame(&mut tab, &RelayFrame::data("piped", vec![n; 4])).await;
+    }
+    send_frame(&mut tab, &RelayFrame::close("piped")).await;
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        let RelayServerEvent::Frame { frame } = next_event(
+            &mut host,
+            |event| matches!(event, RelayServerEvent::Frame { frame } if frame.conn_id == "piped"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        seen.push(match frame.kind {
+            RelayFrameKind::Data => format!("data:{}", frame.payload[0]),
+            kind => format!("{kind:?}"),
+        });
+    }
+    assert_eq!(seen, ["Open", "data:0", "data:1", "data:2", "Close"]);
+    // Nothing was answered as a missing session.
+    send_frame(
+        &mut tab,
+        &RelayFrame {
+            conn_id: "after".into(),
+            kind: RelayFrameKind::Ping,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let event = next_event(&mut tab, |event| {
+        matches!(event, RelayServerEvent::Error { .. })
+            || matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Ping)
+    })
+    .await;
+    assert!(
+        matches!(event, RelayServerEvent::Frame { .. }),
+        "the client got an error: {event:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_conn_id_closed_and_reopened_while_its_open_is_authorised_reaches_the_daemon_in_order() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    // ADR-089 lets a client reuse a closed conn_id. Open, data, close, open
+    // again and more data, all sent while the first open's authorisation is
+    // still held (ADR-218): the daemon gets every frame, in the order sent,
+    // and the client is refused nothing.
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("reopen"), &subject).await;
+    let browser = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    sqlx::query("INSERT INTO machine_devices (machine_id, device_id) VALUES ($1, $2)")
+        .bind(machine_id)
+        .bind(browser.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut host = relay_socket(&base, &daemon).await;
+    next_event(&mut host, is_snapshot).await;
+    let mut tab = relay_socket(&base, &browser).await;
+    synced(&mut tab).await;
+
+    // Every open authorisation on the relay is held, so the first open
+    // waits before its database check.
+    let permits = Arc::clone(state.relay.open_authorisations());
+    let all = permits.available_permits() as u32;
+    let held = permits.acquire_many_owned(all).await.unwrap();
+    for frame in [
+        RelayFrame::open("again", machine_id.to_string()),
+        RelayFrame::data("again", vec![1; 4]),
+        RelayFrame::close("again"),
+        RelayFrame::open("again", machine_id.to_string()),
+        RelayFrame::data("again", vec![2; 4]),
+    ] {
+        send_frame(&mut tab, &frame).await;
+    }
+    // A ping behind them is answered while the open still waits, so the
+    // relay has read them all.
+    send_frame(
+        &mut tab,
+        &RelayFrame {
+            conn_id: "read".into(),
+            kind: RelayFrameKind::Ping,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let event = next_event(&mut tab, |event| {
+        matches!(event, RelayServerEvent::Error { .. })
+            || matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Ping)
+    })
+    .await;
+    assert!(
+        matches!(event, RelayServerEvent::Frame { .. }),
+        "the reopen was refused: {event:?}"
+    );
+    assert!(!state.relay.has_session("again"), "the open ran while held");
+    drop(held);
+
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        let RelayServerEvent::Frame { frame } = next_event(
+            &mut host,
+            |event| matches!(event, RelayServerEvent::Frame { frame } if frame.conn_id == "again"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        seen.push(match frame.kind {
+            RelayFrameKind::Data => format!("data:{}", frame.payload[0]),
+            kind => format!("{kind:?}"),
+        });
+    }
+    assert_eq!(seen, ["Open", "data:1", "Close", "Open", "data:2"]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.relay.has_session("again") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second session is registered");
+    // Nothing was answered as an error.
+    send_frame(
+        &mut tab,
+        &RelayFrame {
+            conn_id: "after".into(),
+            kind: RelayFrameKind::Ping,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let event = next_event(&mut tab, |event| {
+        matches!(event, RelayServerEvent::Error { .. })
+            || matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Ping)
+    })
+    .await;
+    assert!(
+        matches!(event, RelayServerEvent::Frame { .. }),
+        "the client got an error: {event:?}"
+    );
 }
 
 #[tokio::test]
@@ -6563,6 +7285,89 @@ async fn approval_codes_reach_only_the_apps_that_can_approve() {
     .await;
     assert_eq!(status, StatusCode::OK, "{me}");
     assert!(me.get("waiting").is_none(), "{me}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_device_waiting_for_approval_is_told_so_every_time_and_takes_no_replay_room() {
+    // A waiting device's proofs are checked for approval before they are
+    // remembered (ADR-218): the same signed request, or the same relay
+    // upgrade, sent twice is refused as waiting both times, never as a
+    // replay, and leaves nothing in the replay cache.
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PUT,
+            "/v1/account/settings",
+            Some(&desktop),
+            Some(serde_json::json!({"require_device_approval": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let phone = another_device(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let remembered = state.replay.len();
+
+    let headers = phone.headers(Method::GET, "/v1/machines");
+    for attempt in 0..2 {
+        let mut builder = Request::builder().method(Method::GET).uri("/v1/machines");
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let (status, body) = send(&state, builder.body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "attempt {attempt}: {body}");
+        assert_eq!(
+            body["code"], "device_approval_pending",
+            "attempt {attempt}: {body}"
+        );
+    }
+    assert_eq!(
+        state.replay.len(),
+        remembered,
+        "a waiting device's proof was remembered"
+    );
+
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let proof = SigningKey::from_bytes(&phone.seed)
+        .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let url = format!(
+        "{base}/relay?access_token={}&proof={}&timestamp={timestamp}&nonce={nonce}",
+        phone.access,
+        b64(&proof),
+    );
+    for attempt in 0..2 {
+        match tokio_tungstenite::connect_async(url.clone()).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "attempt {attempt}"
+                );
+                let body: serde_json::Value =
+                    serde_json::from_slice(response.body().as_deref().expect("an error body"))
+                        .unwrap();
+                assert_eq!(
+                    body["code"], "device_approval_pending",
+                    "attempt {attempt}: {body}"
+                );
+            }
+            Err(other) => panic!("attempt {attempt}: {other}"),
+            Ok(_) => panic!("attempt {attempt}: a waiting device reached the relay"),
+        }
+    }
+    assert_eq!(
+        state.replay.len(),
+        remembered,
+        "a waiting device's upgrade proof was remembered"
+    );
+    assert!(!state.relay.online(phone.device.id).await);
+    server.abort();
 }
 
 #[tokio::test]

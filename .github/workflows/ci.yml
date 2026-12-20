@@ -717,8 +717,10 @@ jobs:
           helm template rein packaging/helm/rein-connect \
             --set secrets.kek=00000000000000000000000000000000 \
             --set secrets.signingKey=11111111111111111111111111111111 \
-            --set postgres.auth.password=test-password >/tmp/rein-connect.yaml
+            --set postgres.auth.password=test-password \
+            --set config.forwardedForHops=2 >/tmp/rein-connect.yaml
           grep -q 'kind: Deployment' /tmp/rein-connect.yaml
+          grep -q 'REIN_CONNECT_FORWARDED_FOR_HOPS: "2"' /tmp/rein-connect.yaml
           grep -q 'kind: StatefulSet' /tmp/rein-connect.yaml
       - name: Shell syntax and YAML parse
         run: |

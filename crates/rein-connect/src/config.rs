@@ -157,6 +157,11 @@ pub struct RateLimits {
     /// Short-code claim attempts per user and per IP per hour. The code is 40
     /// bits, so this is what makes guessing it impractical.
     pub pairing_code_per_hour: u32,
+    /// Activity frames one computer's daemon may have turned into alerts per
+    /// minute (`REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE`). Past it the relay
+    /// keeps only each thread's latest state and sends those when the minute
+    /// is up, so a flapping thread cannot flood the database or the phones.
+    pub activity_per_minute: u32,
 }
 
 impl Default for RateLimits {
@@ -168,6 +173,7 @@ impl Default for RateLimits {
             relay_connects_per_minute: 120,
             pairing_attempts: 10,
             pairing_code_per_hour: 10,
+            activity_per_minute: 120,
         }
     }
 }
@@ -229,6 +235,12 @@ pub struct Config {
     /// Trust `X-Forwarded-For` for rate limiting. Enable only behind a proxy
     /// that overwrites the header.
     pub trust_forwarded_for: bool,
+    /// How many proxies in front of the relay append to `X-Forwarded-For`
+    /// (`REIN_CONNECT_FORWARDED_FOR_HOPS`, 1 by default). With
+    /// [`Config::trust_forwarded_for`] the relay reads the client address that
+    /// many entries from the right: the entries further left are whatever
+    /// the client sent. Behind a CDN and a reverse proxy this is 2.
+    pub forwarded_for_hops: u32,
     /// Maximum relay frame payload accepted from a peer
     /// (`REIN_CONNECT_RELAY_MAX_FRAME_BYTES`). The WebSocket refuses a
     /// message larger than this payload's JSON encoding, and the relay refuses
@@ -291,6 +303,21 @@ pub struct Config {
     /// Days to keep synced usage rows (`REIN_CONNECT_USAGE_RETENTION_DAYS`).
     /// Zero keeps them while the account exists.
     pub usage_retention_days: u64,
+    /// Days to keep a removed (revoked) device, and a computer whose every
+    /// device was removed, before the sweep deletes them
+    /// (`REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS`, 30 by default). Zero
+    /// keeps them while the account exists.
+    pub revoked_device_retention_days: u64,
+    /// Days a phone's push registration may go without being renewed before
+    /// the sweep deletes it (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`, 270 by
+    /// default, when FCM itself expires an idle token). The app renews it
+    /// every time it opens. Zero keeps them. Registrations of removed devices
+    /// go on every sweep regardless.
+    pub push_device_retention_days: u64,
+    /// How often every live relay socket's sign-in is re-read
+    /// (`REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS`, 300 by default). A socket
+    /// whose session was revoked or ran out is closed. Zero turns it off.
+    pub relay_credential_recheck_secs: u64,
 }
 
 impl Default for Config {
@@ -317,6 +344,7 @@ impl Default for Config {
             dpop_max_skew_secs: 60,
             allow_insecure: false,
             trust_forwarded_for: false,
+            forwarded_for_hops: 1,
             relay_max_frame_bytes: 8 * 1024 * 1024,
             relay_queue_depth: 1024,
             relay_queue_bytes: 4 * 1024 * 1024,
@@ -335,6 +363,9 @@ impl Default for Config {
             retention_sweep_secs: 3600,
             audit_retention_days: 90,
             usage_retention_days: 0,
+            revoked_device_retention_days: 30,
+            push_device_retention_days: 270,
+            relay_credential_recheck_secs: 300,
         }
     }
 }
@@ -379,6 +410,18 @@ impl fmt::Debug for Config {
             .field("retention_sweep_secs", &self.retention_sweep_secs)
             .field("audit_retention_days", &self.audit_retention_days)
             .field("usage_retention_days", &self.usage_retention_days)
+            .field(
+                "revoked_device_retention_days",
+                &self.revoked_device_retention_days,
+            )
+            .field(
+                "push_device_retention_days",
+                &self.push_device_retention_days,
+            )
+            .field(
+                "relay_credential_recheck_secs",
+                &self.relay_credential_recheck_secs,
+            )
             .finish()
     }
 }
@@ -497,6 +540,9 @@ impl Config {
         if let Some(value) = env("REIN_CONNECT_TRUST_FORWARDED_FOR") {
             self.trust_forwarded_for = parse_bool(&value)?;
         }
+        if let Some(value) = env("REIN_CONNECT_FORWARDED_FOR_HOPS") {
+            self.forwarded_for_hops = parse_u32("REIN_CONNECT_FORWARDED_FOR_HOPS", &value)?;
+        }
         if let Some(value) = env("REIN_CONNECT_SESSION_TTL_SECS") {
             self.session_ttl_secs = parse_i64("REIN_CONNECT_SESSION_TTL_SECS", &value)?;
         }
@@ -540,6 +586,10 @@ impl Config {
         if let Some(value) = env("REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR") {
             self.rate_limits.pairing_code_per_hour =
                 parse_u32("REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE") {
+            self.rate_limits.activity_per_minute =
+                parse_u32("REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_PAIRING_ATTEMPTS") {
             self.rate_limits.pairing_attempts = parse_u32("REIN_CONNECT_PAIRING_ATTEMPTS", &value)?;
@@ -610,6 +660,18 @@ impl Config {
         }
         if let Some(value) = env("REIN_CONNECT_USAGE_RETENTION_DAYS") {
             self.usage_retention_days = parse_u64("REIN_CONNECT_USAGE_RETENTION_DAYS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS") {
+            self.revoked_device_retention_days =
+                parse_u64("REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS") {
+            self.push_device_retention_days =
+                parse_u64("REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS") {
+            self.relay_credential_recheck_secs =
+                parse_u64("REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS", &value)?;
         }
         Ok(())
     }
@@ -958,6 +1020,10 @@ mod tests {
             std::env::set_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS", "0");
             std::env::set_var("REIN_CONNECT_AUDIT_RETENTION_DAYS", "0");
             std::env::set_var("REIN_CONNECT_USAGE_RETENTION_DAYS", "400");
+            std::env::set_var("REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS", "7");
+            std::env::set_var("REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS", "0");
+            std::env::set_var("REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS", "60");
+            std::env::set_var("REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE", "30");
         }
         let mut config = base();
         let applied = config.apply_env();
@@ -967,6 +1033,10 @@ mod tests {
             std::env::remove_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS");
             std::env::remove_var("REIN_CONNECT_AUDIT_RETENTION_DAYS");
             std::env::remove_var("REIN_CONNECT_USAGE_RETENTION_DAYS");
+            std::env::remove_var("REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS");
+            std::env::remove_var("REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS");
+            std::env::remove_var("REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS");
+            std::env::remove_var("REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE");
         }
         applied.expect("apply env");
         assert_eq!(config.retention_sweep_secs, 0);
@@ -975,6 +1045,15 @@ mod tests {
         // Zero still keeps the audit log for good.
         assert_eq!(config.audit_retention_days, 0);
         assert_eq!(config.usage_retention_days, 400);
+        assert_eq!(config.revoked_device_retention_days, 7);
+        assert_eq!(config.push_device_retention_days, 0);
+        assert_eq!(config.relay_credential_recheck_secs, 60);
+        assert_eq!(config.rate_limits.activity_per_minute, 30);
+        let defaults = Config::default();
+        assert_eq!(defaults.revoked_device_retention_days, 30);
+        assert_eq!(defaults.push_device_retention_days, 270);
+        assert_eq!(defaults.relay_credential_recheck_secs, 300);
+        assert_eq!(defaults.rate_limits.activity_per_minute, 120);
     }
 
     #[test]
