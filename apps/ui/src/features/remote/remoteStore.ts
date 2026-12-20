@@ -8,7 +8,6 @@
 
 import { useSyncExternalStore } from "react";
 import { clearBlobCache } from "@/features/attachments/blobCache";
-import { dropFailedRecording } from "@/features/voice/dictationStore";
 import {
   DEMO_CONNECT_URL,
   enterDemoMode,
@@ -21,6 +20,7 @@ import {
   deregisterDeviceAlertsOnSignOut,
   forgetDeviceAlertsOfDeletedAccount,
 } from "@/features/notifications/devicePush";
+import { dropFailedRecording } from "@/features/voice/dictationStore";
 import type {
   ConnectDevice,
   ConnectDeviceKind,

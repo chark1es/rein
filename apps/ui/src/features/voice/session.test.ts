@@ -234,7 +234,9 @@ describe("a recording the host transcribes", () => {
     // A rejected key or missing settings fail the same way again: not kept.
     expect(await failWith(daemon("unauthorized"))).toBeNull();
     expect(await failWith(daemon("not_found"))).toBeNull();
-    expect(await failWith(new ReinRequestError(clientProto("unauthorized", "sessionExpired")))).toBeNull();
+    expect(
+      await failWith(new ReinRequestError(clientProto("unauthorized", "sessionExpired"))),
+    ).toBeNull();
   });
 
   it("names which failures may pass", () => {

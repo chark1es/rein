@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => {
   const count = { toasts: 0 };
   return {
     count,
-    toast: vi.fn(() => `toast-${++count.toasts}`),
+    toast: vi.fn((_input: unknown) => `toast-${++count.toasts}`),
     dismissed: [] as unknown[],
     app: { connection: { status: "offline" } },
     started: [] as DictationCallbacks[],

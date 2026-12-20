@@ -784,9 +784,9 @@ describe("the Limits view across machines", () => {
 
     expect(isLocalStandIn(standIn)).toBe(true);
     // Another machine's old snapshot is stale for another reason.
-    expect(
-      isLocalStandIn({ ...standIn, read_on: { ...orion, observed_at: at(-5 * MIN) } }),
-    ).toBe(false);
+    expect(isLocalStandIn({ ...standIn, read_on: { ...orion, observed_at: at(-5 * MIN) } })).toBe(
+      false,
+    );
     expect(isLocalStandIn({ ...standIn, stale: false })).toBe(false);
     expect(isLocalStandIn({ ...standIn, state: "error" })).toBe(false);
   });
