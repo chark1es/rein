@@ -591,8 +591,6 @@ impl Harness for ClaudeCodeHarness {
             first_send: true,
             closed: false,
             control_seq: 0,
-            prompt_id: None,
-            prompt_boundary: None,
             fixed_permission_mode: spec.env_overrides.contains_key(ENV_PERMISSION_MODE),
             thread_mode: permission_mode(&spec.env_overrides, spec.runtime_mode),
         }))
@@ -624,18 +622,6 @@ pub struct ClaudeCodeSession {
     first_send: bool,
     closed: bool,
     control_seq: u64,
-    /// The prompt id the next `send` tags its user frame with.
-    ///
-    /// Claude Code records it as the message uuid, which is what a later
-    /// truncating resume names.
-    prompt_id: Option<String>,
-    /// The last kept chain entry before the prompt being written.
-    ///
-    /// Claude Code's truncating resume keeps the named entry and everything
-    /// before it, so the boundary is the last chain entry that stays: the
-    /// assistant reply that preceded the removed prompt, or that prompt itself
-    /// when its turn wrote no reply.
-    prompt_boundary: Option<String>,
     /// The mode is pinned by an explicit environment override, so the thread
     /// control cannot change it.
     fixed_permission_mode: bool,
@@ -675,6 +661,14 @@ struct SharedState {
     /// last chain entry, and an assistant-only boundary would silently drop it
     /// from the provider while the thread still shows it.
     last_chain_uuid: Option<String>,
+    /// The last kept chain entry before the prompt last written.
+    ///
+    /// Claude Code's truncating resume keeps the named entry and everything
+    /// before it, so the boundary is the last chain entry that stays: the
+    /// assistant reply that preceded the removed prompt, or that prompt itself
+    /// when its turn wrote no reply. Kept here, not on the session, so a
+    /// prompt Claude never ran can be taken back out of it (ADR-214).
+    prompt_boundary: Option<String>,
     /// Whether the stdout reader has ended, so no reply can ever arrive.
     ///
     /// Set and read under the same lock as `pending_controls`: a request that
@@ -696,12 +690,52 @@ struct SharedState {
     cli_mode: Option<String>,
     /// The CLI's last `api_retry` in the running turn.
     api_retry: Option<ApiRetry>,
-    /// The uuids of tagged prompts rein wrote that Claude has not started
-    /// (ADR-214), oldest first.
-    unstarted_prompts: std::collections::VecDeque<String>,
+    /// Tagged prompts rein wrote that Claude has not started (ADR-214),
+    /// oldest first.
+    unstarted_prompts: std::collections::VecDeque<UnstartedPrompt>,
+}
+
+/// A tagged prompt rein wrote that Claude has not started yet (ADR-214).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnstartedPrompt {
+    /// The uuid the prompt was written with.
+    uuid: String,
+    /// The chain head before this prompt was written: the boundary again
+    /// if Claude never runs it, or the write fails.
+    prior_chain: Option<String>,
+    /// Whether Claude echoed the prompt, which opens its turn.
+    echoed: bool,
 }
 
 impl SharedState {
+    /// Takes a prompt Claude never ran (or that was never written) back out
+    /// of the conversation chain, so no later boundary names it (ADR-214).
+    ///
+    /// A uuid Claude skipped either names an older transcript entry, so a
+    /// resume cut there would drop the turns after it, or names nothing.
+    fn forget_prompt(&mut self, dropped: &UnstartedPrompt) {
+        let uuid = Some(dropped.uuid.as_str());
+        if self.last_chain_uuid.as_deref() == uuid {
+            self.last_chain_uuid = dropped.prior_chain.clone();
+        }
+        if self.prompt_boundary.as_deref() == uuid {
+            self.prompt_boundary = dropped.prior_chain.clone();
+        }
+        for later in &mut self.unstarted_prompts {
+            if later.prior_chain.as_deref() == uuid {
+                later.prior_chain = dropped.prior_chain.clone();
+            }
+        }
+    }
+
+    /// Undoes the bookkeeping for a prompt whose write failed.
+    fn unwritten(&mut self, uuid: &str) {
+        if let Some(at) = self.unstarted_prompts.iter().position(|p| p.uuid == uuid) {
+            let dropped = self.unstarted_prompts.remove(at).expect("in range");
+            self.forget_prompt(&dropped);
+        }
+    }
+
     fn new() -> Self {
         Self {
             admission: Default::default(),
@@ -715,6 +749,7 @@ impl SharedState {
             pending_controls: HashMap::new(),
             last_assistant_uuid: None,
             last_chain_uuid: None,
+            prompt_boundary: None,
             control_closed: false,
             prompts_sent: 0,
             pending_permissions: HashMap::new(),
@@ -987,13 +1022,17 @@ impl ClaudeCodeSession {
         // boundary would drop that kept prompt from the provider.
         {
             let mut state = lock(&self.shared);
-            self.prompt_boundary = state.last_chain_uuid.clone();
+            state.prompt_boundary = state.last_chain_uuid.clone();
             if let Some(uuid) = &prompt_uuid {
-                state.last_chain_uuid = Some(uuid.clone());
+                let prior_chain = state.last_chain_uuid.replace(uuid.clone());
                 if state.unstarted_prompts.len() >= MAX_UNSTARTED_PROMPTS {
                     state.unstarted_prompts.pop_front();
                 }
-                state.unstarted_prompts.push_back(uuid.clone());
+                state.unstarted_prompts.push_back(UnstartedPrompt {
+                    uuid: uuid.clone(),
+                    prior_chain,
+                    echoed: false,
+                });
             }
             // Counted before the write: the reply can be on stdout before
             // the write returns, and it must not read as a turn Claude
@@ -1002,9 +1041,10 @@ impl ClaudeCodeSession {
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         if let Err(error) = self.write_frame(frame).await {
-            // Never written, so Claude can say nothing about it.
+            // Never written, so Claude can say nothing about it, and the
+            // chain still ends where it did.
             if let Some(uuid) = &prompt_uuid {
-                lock(&self.shared).unstarted_prompts.retain(|id| id != uuid);
+                lock(&self.shared).unwritten(uuid);
             }
             return Err(error);
         }
@@ -1044,13 +1084,7 @@ impl HarnessSession for ClaudeCodeSession {
                 feature: "steering a running turn".into(),
             });
         }
-        let uuid = rein_protocol::TurnId::new_uuid_v7();
-        let id = uuid
-            .as_str()
-            .rsplit('_')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let id = fresh_message_uuid();
         let bytes = build_user_frame(&input.text, &input.attachments, Some(&id))?;
         let mut frame: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| HarnessError::Protocol {
@@ -1103,8 +1137,7 @@ impl HarnessSession for ClaudeCodeSession {
     }
 
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {
-        let prompt_id = self.prompt_id.take();
-        self.send_with_prompt(input, prompt_id.as_deref()).await
+        self.send_with_prompt(input, None).await
     }
 
     async fn send_tagged(
@@ -1117,7 +1150,7 @@ impl HarnessSession for ClaudeCodeSession {
 
     fn provider_turn(&self) -> crate::ProviderTurn {
         crate::ProviderTurn {
-            last_message_id: self.prompt_boundary.clone(),
+            last_message_id: lock(&self.shared).prompt_boundary.clone(),
             ..crate::ProviderTurn::default()
         }
     }
@@ -1545,13 +1578,27 @@ fn spawn_stdout_reader(
             }
             // A prompt Claude marks done without starting never runs: its turn
             // fails now instead of waiting out the silence watchdog (ADR-214).
-            let not_run = prompt_not_run(&line, &mut lock(&shared).unstarted_prompts);
-            if not_run {
+            // Its uuid leaves the conversation chain, so no later boundary
+            // names an entry Claude skipped.
+            let not_run = {
+                let mut state = lock(&shared);
+                let dropped = prompt_not_run(&line, &mut state.unstarted_prompts);
+                if let Some(dropped) = &dropped {
+                    state.forget_prompt(dropped);
+                }
+                dropped
+            };
+            if let Some(dropped) = not_run {
                 tracing::warn!(
                     target: "rein_harness::claude",
                     "Claude completed a prompt without starting a turn for it"
                 );
-                events.extend(parser.prompt_not_run());
+                // A pending Stop settles the turn as stopped below; it needs
+                // no "send it again" error beside it.
+                events.extend(
+                    parser
+                        .prompt_not_run(dropped.echoed, interrupt_requested.load(Ordering::SeqCst)),
+                );
             }
             if !close
                 .answer_controls(&stdin, parser.take_auto_answers(), &events_tx, &mut events)
@@ -1751,45 +1798,54 @@ fn replayed_uuid(line: &str) -> Option<String> {
 /// the prompt) settles what Claude did with it. `completed` for a prompt still
 /// in the list means Claude finished it without running a turn: Claude Code
 /// 2.1.353 does this for a prompt whose uuid its transcript already holds,
-/// writing only the echo and that `completed`. Returns `true` then. The echo
-/// alone proves nothing: it comes in that case too.
-fn prompt_not_run(line: &str, unstarted: &mut std::collections::VecDeque<String>) -> bool {
-    if unstarted.is_empty() || !unstarted.iter().any(|id| line.contains(id.as_str())) {
-        return false;
+/// writing only the echo and that `completed`; t3code saw it without the
+/// echo. Returns that prompt then. The echo alone proves nothing, since it
+/// comes in that case too, but it is noted: it opened the prompt's turn.
+fn prompt_not_run(
+    line: &str,
+    unstarted: &mut std::collections::VecDeque<UnstartedPrompt>,
+) -> Option<UnstartedPrompt> {
+    if !unstarted
+        .iter()
+        .any(|prompt| line.contains(prompt.uuid.as_str()))
+    {
+        return None;
     }
-    let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
+    let frame = serde_json::from_str::<serde_json::Value>(line).ok()?;
     match frame["type"].as_str() {
         Some("command_lifecycle") => {
-            let Some(at) = frame["command_uuid"]
+            let at = frame["command_uuid"]
                 .as_str()
-                .and_then(|id| unstarted.iter().position(|known| known == id))
-            else {
-                return false;
-            };
+                .and_then(|id| unstarted.iter().position(|known| known.uuid == id))?;
             match frame["state"].as_str() {
-                Some("completed") => {
-                    unstarted.remove(at);
-                    true
-                }
+                Some("completed") => unstarted.remove(at),
                 Some("started" | "cancelled" | "discarded" | "refused") => {
                     unstarted.remove(at);
-                    false
+                    None
                 }
-                _ => false,
+                _ => None,
             }
         }
+        Some("user") if frame["isReplay"] == true => {
+            if let Some(prompt) = unstarted
+                .iter_mut()
+                .find(|prompt| frame["uuid"] == prompt.uuid.as_str())
+            {
+                prompt.echoed = true;
+            }
+            None
+        }
         Some("result") => {
-            unstarted.retain(|id| {
-                frame["user_message_uuid"] != id.as_str()
+            unstarted.retain(|prompt| {
+                let id = prompt.uuid.as_str();
+                frame["user_message_uuid"] != id
                     && !frame["user_message_uuids"]
                         .as_array()
-                        .is_some_and(|ids| ids.iter().any(|value| value == id.as_str()))
+                        .is_some_and(|ids| ids.iter().any(|value| value == id))
             });
-            false
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -3159,8 +3215,6 @@ done
             first_send: false,
             closed: false,
             control_seq: 0,
-            prompt_id: None,
-            prompt_boundary: None,
             fixed_permission_mode: false,
             thread_mode: None,
         }
@@ -3539,65 +3593,588 @@ read -r more
         }
     }
 
+    /// The sed line a test script uses to read the uuid a frame carries.
+    #[cfg(unix)]
+    const UUID_OF: &str = r#"sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'"#;
+
     // The lifecycle of a prompt Claude ran ends with `completed` after the
     // turn's result (Claude Code 2.1.353, slash commands included). That is
-    // no drop: each turn completes once, as it ran.
+    // no drop: each turn completes once, as it ran. Either `started` or a
+    // result naming the prompt settles it, each on its own; a trailing
+    // `completed` then reports no failure (the second turn would see it).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_started_prompt_settles_once_from_its_result() {
-        let workspace = tempfile::tempdir().unwrap();
-        let script = r#"#!/bin/sh
-turn() {
+    async fn a_prompt_claude_ran_settles_once_without_a_failure() {
+        let variants = [
+            ("started, unnamed result", true, ""),
+            (
+                "named result, no started",
+                false,
+                r#","user_message_uuid":"%s""#,
+            ),
+            (
+                "batched result, no started",
+                false,
+                r#","user_message_uuids":["other","%s"]"#,
+            ),
+        ];
+        for (name, started, named) in variants {
+            let workspace = tempfile::tempdir().unwrap();
+            let started_line = if started {
+                r#"printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id""#
+            } else {
+                ""
+            };
+            // The result names the prompt as many times as `named` has `%s`.
+            let ids = " \"$id\"".repeat(named.matches("%s").count());
+            let script = format!(
+                r#"#!/bin/sh
+turn() {{
   read -r line
-  id=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
-  printf '{"type":"command_lifecycle","state":"queued","command_uuid":"%s"}\n' "$id"
-  printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id"
-  printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-x","tools":[]}'
-  printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":[{"type":"text","text":"go"}]}}\n' "$id"
-  printf '%s\n' '{"type":"assistant","uuid":"reply","message":{"role":"assistant","model":"claude-x","content":[{"type":"text","text":"ok"}]}}'
-  printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","user_message_uuid":"%s"}\n' "$id"
-  printf '{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}\n' "$id"
-}
+  id=$(printf '%s' "$line" | {UUID_OF})
+  printf '{{"type":"command_lifecycle","state":"queued","command_uuid":"%s"}}\n' "$id"
+  {started_line}
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-x","tools":[]}}'
+  printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":[{{"type":"text","text":"go"}}]}}}}\n' "$id"
+  printf '%s\n' '{{"type":"assistant","uuid":"reply","message":{{"role":"assistant","model":"claude-x","content":[{{"type":"text","text":"ok"}}]}}}}'
+  printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok"{named}}}\n'{ids}
+  printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+}}
 turn
 turn
 read -r more
-"#;
-        let (mut session, mut events) = tagged_claude(
-            workspace.path(),
-            script,
-            "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
-        )
-        .await;
-        let first = until_completion(&mut events).await;
+"#
+            );
+            let (mut session, mut events) = tagged_claude(
+                workspace.path(),
+                &script,
+                "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            )
+            .await;
+            let first = until_completion(&mut events).await;
+            session
+                .send_tagged(
+                    UserInput {
+                        text: "second".into(),
+                        attachments: vec![],
+                    },
+                    Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"),
+                )
+                .await
+                .unwrap();
+            let second = until_completion(&mut events).await;
+            for seen in [&first, &second] {
+                assert!(
+                    !seen
+                        .iter()
+                        .any(|event| matches!(event, HarnessEvent::Error { .. })),
+                    "{name}: {seen:?}"
+                );
+                assert!(
+                    matches!(
+                        seen.last(),
+                        Some(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            ..
+                        })
+                    ),
+                    "{name}: {seen:?}"
+                );
+            }
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    // Each frame Claude can write about one of rein's prompts, read on its
+    // own (ADR-214): only `completed` with nothing settling the prompt first
+    // is a prompt Claude never ran.
+    #[test]
+    fn prompt_not_run_reads_each_lifecycle() {
+        const ID: &str = "0199a1b2-0000-7000-8000-000000000001";
+        let lifecycle = |state: &str| {
+            format!(r#"{{"type":"command_lifecycle","state":"{state}","command_uuid":"{ID}"}}"#)
+        };
+        let echo = format!(
+            r#"{{"type":"user","isReplay":true,"uuid":"{ID}","message":{{"role":"user","content":[]}}}}"#
+        );
+        let named =
+            format!(r#"{{"type":"result","subtype":"success","user_message_uuid":"{ID}"}}"#);
+        let batched = format!(
+            r#"{{"type":"result","subtype":"success","user_message_uuids":["other","{ID}"]}}"#
+        );
+        let unnamed = r#"{"type":"result","subtype":"success"}"#.to_owned();
+        let other = r#"{"type":"command_lifecycle","state":"completed","command_uuid":"0199a1b2-0000-7000-8000-000000000002"}"#.to_owned();
+        let completed = lifecycle("completed");
+        // (case, lines, what the last line reports: None, or Some(echoed)).
+        let cases: Vec<(&str, Vec<String>, Option<bool>)> = vec![
+            ("completed alone", vec![completed.clone()], Some(false)),
+            (
+                "echo, completed",
+                vec![echo.clone(), completed.clone()],
+                Some(true),
+            ),
+            (
+                "queued, completed",
+                vec![lifecycle("queued"), completed.clone()],
+                Some(false),
+            ),
+            (
+                "unnamed result, completed",
+                vec![unnamed, completed.clone()],
+                Some(false),
+            ),
+            (
+                "started, completed",
+                vec![lifecycle("started"), completed.clone()],
+                None,
+            ),
+            (
+                "cancelled, completed",
+                vec![lifecycle("cancelled"), completed.clone()],
+                None,
+            ),
+            (
+                "discarded, completed",
+                vec![lifecycle("discarded"), completed.clone()],
+                None,
+            ),
+            (
+                "refused, completed",
+                vec![lifecycle("refused"), completed.clone()],
+                None,
+            ),
+            (
+                "named result, completed",
+                vec![named, completed.clone()],
+                None,
+            ),
+            (
+                "batched result, completed",
+                vec![batched, completed.clone()],
+                None,
+            ),
+            ("another prompt's completed", vec![other], None),
+            ("not json", vec![format!("{ID} completed")], None),
+        ];
+        for (case, lines, expected) in cases {
+            let mut unstarted = std::collections::VecDeque::from([UnstartedPrompt {
+                uuid: ID.to_owned(),
+                prior_chain: Some("reply-a".into()),
+                echoed: false,
+            }]);
+            let (last, before) = lines.split_last().expect("a line");
+            for line in before {
+                assert_eq!(prompt_not_run(line, &mut unstarted), None, "{case}: {line}");
+            }
+            let got = prompt_not_run(last, &mut unstarted);
+            assert_eq!(got.as_ref().map(|prompt| prompt.echoed), expected, "{case}");
+            if let Some(prompt) = got {
+                assert_eq!(prompt.uuid, ID, "{case}");
+                assert_eq!(prompt.prior_chain.as_deref(), Some("reply-a"), "{case}");
+            }
+            let settled = !matches!(case, "another prompt's completed" | "not json");
+            assert_eq!(unstarted.is_empty(), settled, "{case}: {unstarted:?}");
+        }
+    }
+
+    // A prompt taken out of the chain hands its place back: the chain head,
+    // the boundary, and any prompt written after it that recorded it.
+    #[test]
+    fn a_forgotten_prompt_hands_back_its_place_in_the_chain() {
+        let mut state = SharedState::new();
+        let b = UnstartedPrompt {
+            uuid: "uuid-b".into(),
+            prior_chain: Some("reply-a".into()),
+            echoed: true,
+        };
+        state.unstarted_prompts.push_back(UnstartedPrompt {
+            uuid: "uuid-c".into(),
+            prior_chain: Some("uuid-b".into()),
+            echoed: false,
+        });
+        state.last_chain_uuid = Some("uuid-c".into());
+        state.prompt_boundary = Some("uuid-b".into());
+        state.forget_prompt(&b);
+        assert_eq!(state.last_chain_uuid.as_deref(), Some("uuid-c"));
+        assert_eq!(state.prompt_boundary.as_deref(), Some("reply-a"));
+        assert_eq!(
+            state.unstarted_prompts[0].prior_chain.as_deref(),
+            Some("reply-a")
+        );
+
+        state.last_chain_uuid = Some("uuid-b".into());
+        state.forget_prompt(&b);
+        assert_eq!(state.last_chain_uuid.as_deref(), Some("reply-a"));
+    }
+
+    // A write that fails leaves nothing behind: no unstarted prompt, and the
+    // chain still ends at the entry before it.
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_chain_where_it_was() {
+        let mut session = closed_session();
+        lock(&session.shared).last_chain_uuid = Some("reply-a".into());
         session
             .send_tagged(
                 UserInput {
-                    text: "second".into(),
+                    text: "hello".into(),
+                    attachments: Vec::new(),
+                },
+                Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"),
+            )
+            .await
+            .expect_err("the writer is gone");
+        {
+            let state = lock(&session.shared);
+            assert!(state.unstarted_prompts.is_empty(), "{state:?}");
+            assert_eq!(state.last_chain_uuid.as_deref(), Some("reply-a"));
+        }
+        session.shutdown().await.expect("shutdown");
+    }
+
+    // A CLI that writes no lifecycle frames never settles a prompt, so the
+    // list keeps only the newest sixteen; an evicted prompt's `completed`
+    // is not read as a drop.
+    #[tokio::test]
+    async fn rein_remembers_at_most_sixteen_unstarted_prompts() {
+        let mut session = closed_session();
+        let (tx, mut rx) = mpsc::channel(64);
+        session.stdin_tx = Some(tx);
+        for n in 0..=MAX_UNSTARTED_PROMPTS {
+            session
+                .send_tagged(
+                    UserInput {
+                        text: format!("prompt {n}"),
+                        attachments: Vec::new(),
+                    },
+                    Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"),
+                )
+                .await
+                .expect("written");
+        }
+        let mut written = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            written.push(frame["uuid"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(written.len(), MAX_UNSTARTED_PROMPTS + 1);
+        {
+            let mut state = lock(&session.shared);
+            let kept: Vec<&str> = state
+                .unstarted_prompts
+                .iter()
+                .map(|prompt| prompt.uuid.as_str())
+                .collect();
+            assert_eq!(
+                kept,
+                written[1..].iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            let evicted = format!(
+                r#"{{"type":"command_lifecycle","state":"completed","command_uuid":"{}"}}"#,
+                written[0]
+            );
+            assert_eq!(prompt_not_run(&evicted, &mut state.unstarted_prompts), None);
+            assert_eq!(state.unstarted_prompts.len(), MAX_UNSTARTED_PROMPTS);
+        }
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A script for a prompt Claude echoes and completes without running.
+    #[cfg(unix)]
+    fn skipped_prompt_lines() -> String {
+        format!(
+            r#"read -r line
+id=$(printf '%s' "$line" | {UUID_OF})
+printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":[{{"type":"text","text":"go"}}]}}}}\n' "$id"
+printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+"#
+        )
+    }
+
+    /// A script for a prompt Claude runs: `reply` is its assistant uuid, and
+    /// the result takes 1234 ms and brings the session's cost to
+    /// `total_cost_usd` (Claude reports a running total).
+    #[cfg(unix)]
+    fn paid_turn_lines(reply: &str, total_cost_usd: f64) -> String {
+        format!(
+            r#"read -r line
+id=$(printf '%s' "$line" | {UUID_OF})
+printf '{{"type":"command_lifecycle","state":"started","command_uuid":"%s"}}\n' "$id"
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-x","tools":[]}}'
+printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":[{{"type":"text","text":"go"}}]}}}}\n' "$id"
+printf '%s\n' '{{"type":"assistant","uuid":"{reply}","message":{{"role":"assistant","model":"claude-x","content":[{{"type":"text","text":"ok"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1234,"duration_api_ms":1000,"num_turns":1,"total_cost_usd":{total_cost_usd},"result":"ok","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+"#
+        )
+    }
+
+    // A → B (skipped) → C: B's uuid names an older transcript entry or
+    // nothing, so C's boundary must not be it. C keeps A's reply; with no
+    // entry before B, C has no native boundary (ADR-214).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_claude_never_ran_leaves_the_chain_where_it_was() {
+        for with_a in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let a = if with_a {
+                paid_turn_lines("reply-a", 0.25)
+            } else {
+                String::new()
+            };
+            let script = format!(
+                "#!/bin/sh\n{a}{skipped}read -r c\nread -r more\n",
+                skipped = skipped_prompt_lines()
+            );
+            let (mut session, mut events) = tagged_claude(
+                workspace.path(),
+                &script,
+                "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            )
+            .await;
+            if with_a {
+                until_completion(&mut events).await;
+                session
+                    .send_tagged(
+                        UserInput {
+                            text: "B".into(),
+                            attachments: vec![],
+                        },
+                        Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let b = until_completion(&mut events).await;
+            assert!(
+                matches!(
+                    b.last(),
+                    Some(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        ..
+                    })
+                ),
+                "with A {with_a}: {b:?}"
+            );
+            session
+                .send_tagged(
+                    UserInput {
+                        text: "C".into(),
+                        attachments: vec![],
+                    },
+                    Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                session.provider_turn().last_message_id.as_deref(),
+                with_a.then_some("reply-a"),
+                "with A {with_a}: C's boundary keeps A's reply and never names B"
+            );
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    // A skipped prompt cost nothing: its turn report must not repeat the
+    // previous paid turn's cost and duration, which the daemon would add to
+    // the thread again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_claude_never_ran_reports_no_cost_of_its_own() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\n{a}{a2}{skipped}read -r more\n",
+            a = paid_turn_lines("reply-a", 0.25),
+            a2 = paid_turn_lines("reply-a2", 0.75),
+            skipped = skipped_prompt_lines()
+        );
+        let (mut session, mut events) = tagged_claude(
+            workspace.path(),
+            &script,
+            "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        )
+        .await;
+        until_completion(&mut events).await;
+        session
+            .send_tagged(
+                UserInput {
+                    text: "A2".into(),
+                    attachments: vec![],
+                },
+                Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"),
+            )
+            .await
+            .unwrap();
+        until_completion(&mut events).await;
+        let paid = session.last_turn().expect("A2's report");
+        assert_eq!((paid.cost_micros, paid.duration_ms), (500_000, 1234));
+        session
+            .send_tagged(
+                UserInput {
+                    text: "B".into(),
                     attachments: vec![],
                 },
                 Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"),
             )
             .await
             .unwrap();
-        let second = until_completion(&mut events).await;
-        for seen in [&first, &second] {
-            assert!(
-                !seen
-                    .iter()
-                    .any(|event| matches!(event, HarnessEvent::Error { .. })),
-                "{seen:?}"
-            );
-            assert!(
-                matches!(
-                    seen.last(),
-                    Some(HarnessEvent::TurnCompleted {
-                        status: TurnStatus::Completed,
-                        ..
-                    })
-                ),
-                "{seen:?}"
-            );
-        }
+        until_completion(&mut events).await;
+        let skipped = session.last_turn().expect("B's report");
+        assert_eq!(
+            (skipped.cost_micros, skipped.duration_ms, skipped.is_error),
+            (0, 0, true),
+            "{skipped:?}"
+        );
+        session.shutdown().await.unwrap();
+    }
+
+    // Stop pressed while Claude drops the prompt: the turn settles as
+    // stopped, with no "send it again" error beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_on_a_prompt_claude_never_ran_settles_as_stopped() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+read -r line
+id=$(printf '%s' "$line" | {UUID_OF})
+printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":[{{"type":"text","text":"go"}}]}}}}\n' "$id"
+read -r stop
+printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+read -r more
+"#
+        );
+        let (mut session, mut events) = tagged_claude(
+            workspace.path(),
+            &script,
+            "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        )
+        .await;
+        session
+            .interrupt_handle()
+            .expect("a handle")
+            .interrupt()
+            .await
+            .expect("stop written");
+        let seen = until_completion(&mut events).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Error { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            matches!(
+                seen.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Interrupted,
+                    ..
+                })
+            ),
+            "{seen:?}"
+        );
+        session.shutdown().await.unwrap();
+    }
+
+    // Claude runs a turn of its own; rein's prompt B, written behind it, is
+    // completed without an echo or a start. B no longer waits, so a Stop on
+    // Claude's turn is spent there and never carried onto the next prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_claude_never_ran_behind_its_own_turn_carries_no_stop() {
+        use futures::StreamExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let after = workspace.path().join("after");
+        let script = format!(
+            r#"#!/bin/sh
+{a}printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-x","tools":[]}}'
+printf '%s\n' '{{"type":"assistant","uuid":"own-1","message":{{"role":"assistant","model":"claude-x","content":[{{"type":"text","text":"working"}}]}}}}'
+read -r line
+id=$(printf '%s' "$line" | {UUID_OF})
+printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+read -r stop
+printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{{"input_tokens":1,"output_tokens":0}}}}'
+{c}while IFS= read -r line; do printf '%s\n' "$line" >> '{after}'; done
+"#,
+            a = paid_turn_lines("reply-a", 0.25),
+            c = paid_turn_lines("reply-c", 0.25),
+            after = after.display()
+        );
+        let (mut session, mut events) = tagged_claude(
+            workspace.path(),
+            &script,
+            "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        )
+        .await;
+        until_completion(&mut events).await;
+        let send = |text: &str, tag: Option<&'static str>| {
+            (
+                UserInput {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+                tag,
+            )
+        };
+        let (input, tag) = send("B", Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"));
+        session.send_tagged(input, tag).await.unwrap();
+        let b = until_completion(&mut events).await;
+        assert!(
+            matches!(
+                b.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                })
+            ),
+            "{b:?}"
+        );
+        session
+            .interrupt_handle()
+            .expect("a handle")
+            .interrupt()
+            .await
+            .expect("stop written");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, HarnessEvent::ProviderTurnCompleted { .. }) {
+                    return;
+                }
+            }
+            panic!("the stream ended before Claude's turn did");
+        })
+        .await
+        .expect("Claude's own turn ends");
+        let (input, tag) = send("C", Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"));
+        session.send_tagged(input, tag).await.unwrap();
+        let c = until_completion(&mut events).await;
+        assert!(
+            matches!(
+                c.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    ..
+                })
+            ),
+            "{c:?}"
+        );
+        // Anything carried onto C was written before this marker.
+        let (input, tag) = send("sentinel", None);
+        session.send_tagged(input, tag).await.unwrap();
+        let written = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(&after).unwrap_or_default();
+                if text.contains("sentinel") {
+                    return text;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the marker reached Claude");
+        assert!(
+            !written.contains("interrupt"),
+            "no Stop was carried onto C: {written}"
+        );
         session.shutdown().await.unwrap();
     }
 

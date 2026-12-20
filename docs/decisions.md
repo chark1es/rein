@@ -15754,6 +15754,15 @@ prompt onto its resumed conversation would hang the same way.
   rewind.
 - Checked against the real CLI: slash commands (`/cost`, `/context`, `/goal`) also go `queued`,
   `started`, then `completed` after their `result`, so the backstop does not fire on them.
+- A prompt Claude never ran (or whose write failed) leaves the conversation chain: each pending
+  prompt keeps the chain entry before it, and that entry becomes the boundary again. A skipped
+  uuid names an older transcript entry or nothing, so a later rewind cut there would drop kept
+  turns. When nothing came before it (the first prompt of a process), the next prompt has no
+  native boundary.
+- The failed turn reports zero cost and duration of its own, so the daemon never copies the
+  previous turn's cost into it. With a Stop pending, the turn settles as stopped with no retry
+  error, and a prompt dropped behind a turn Claude started by itself stops counting as waiting,
+  so a later Stop is not carried onto the next prompt.
 
 ## ADR-215: The thread view compiles with the React Compiler, opt-in per component
 

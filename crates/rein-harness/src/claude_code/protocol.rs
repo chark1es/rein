@@ -566,21 +566,30 @@ impl ClaudeStreamParser {
 
     /// Claude marked one of rein's prompts done without running a turn for it
     /// (ADR-214). Nothing else will end that prompt's turn, so it fails now:
-    /// the turn its echo opened is closed, and the failure is retryable,
-    /// since Claude never acted on the prompt.
-    pub fn prompt_not_run(&mut self) -> Vec<HarnessEvent> {
-        self.background.prompt_not_run();
+    /// the turn its echo opened (`echoed`) is closed, and the failure is
+    /// retryable, since Claude never acted on the prompt. With a Stop
+    /// pending (`stopping`) the turn settles as stopped, so no retry error is
+    /// reported. The turn cost nothing, and its report says so: the previous
+    /// turn's cost must not be read as this one's.
+    pub fn prompt_not_run(&mut self, echoed: bool, stopping: bool) -> Vec<HarnessEvent> {
+        self.background.prompt_not_run(echoed);
         self.state = AgentState::Error;
-        vec![
-            HarnessEvent::Error {
+        self.last_turn = Some(TurnReport {
+            is_error: true,
+            ..TurnReport::default()
+        });
+        let mut events = Vec::with_capacity(2);
+        if !stopping {
+            events.push(HarnessEvent::Error {
                 message: super::PROMPT_NOT_RUN_MESSAGE.to_owned(),
                 retryable: true,
-            },
-            HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
-                usage: Usage::default(),
-            },
-        ]
+            });
+        }
+        events.push(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
+        });
+        events
     }
 
     /// How many prompts rein wrote that Claude has not taken up yet.

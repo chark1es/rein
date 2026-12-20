@@ -154,13 +154,18 @@ impl BackgroundTracker {
 
     /// Records that Claude marked one of rein's prompts done without running
     /// it (ADR-214). Claude Code 2.1.353 echoes such a prompt first, which
-    /// opened rein's turn; that turn closes. Without the echo, the prompt no
-    /// longer waits. A turn Claude started by itself keeps going.
-    pub(crate) fn prompt_not_run(&mut self) {
+    /// opened rein's turn; that turn closes. A turn Claude started by itself
+    /// keeps going. A prompt Claude never echoed was still counted as waiting:
+    /// it waits no more, or a later Stop would be carried past Claude's own
+    /// turn onto the person's next prompt.
+    pub(crate) fn prompt_not_run(&mut self, echoed: bool) {
         match self.turn {
             Some(TurnOwner::Rein) => self.turn = None,
-            None => self.unstarted_prompts = self.unstarted_prompts.saturating_sub(1),
-            Some(TurnOwner::Provider) => {}
+            None | Some(TurnOwner::Provider) if !echoed => {
+                self.unstarted_prompts = self.unstarted_prompts.saturating_sub(1);
+            }
+            // The echo already counted the prompt as started.
+            None | Some(TurnOwner::Provider) => {}
         }
     }
 
