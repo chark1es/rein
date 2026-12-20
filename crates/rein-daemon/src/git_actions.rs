@@ -563,6 +563,24 @@ pub async fn push_for_pull_request_until(
     blocking(move || push_for_pull_request_blocking(&workspace, &remote, &branch, deadline)).await
 }
 
+/// The commit `HEAD` names in `workspace`, or `None` when git cannot say.
+///
+/// Opening a pull request reads it right after the push: a retry that finds
+/// an existing PR reuses it only when that PR's head is this commit.
+pub async fn head_commit(workspace: &Path) -> Option<String> {
+    let workspace = workspace.to_path_buf();
+    blocking(move || {
+        git_text(
+            &workspace,
+            &["rev-parse", "--verify", "HEAD"],
+            STATUS_TIMEOUT,
+        )
+    })
+    .await
+    .ok()
+    .filter(|sha| !sha.is_empty())
+}
+
 /// Runs one blocking git action on the blocking pool.
 async fn blocking<T, F>(work: F) -> Result<T, GitActionError>
 where
@@ -2271,19 +2289,57 @@ fn commit_input_blocking(
         "--no-renames",
         "--relative",
     ]);
-    if paths.is_some() {
-        args.push("--");
-        if let Some(paths) = &paths {
-            args.extend(paths.iter().map(String::as_str));
-        }
+    // Plan from the per-file line counts first: a staged lockfile rewrite,
+    // SQL dump or minified bundle is named, never read into memory only to
+    // be cut to the first 12k characters.
+    let mut numstat = args.clone();
+    numstat.extend(["--numstat", "-z"]);
+    if let Some(paths) = &paths {
+        numstat.push("--");
+        numstat.extend(paths.iter().map(String::as_str));
     }
-    let diff = git_text(workspace, &args, INPUT_TIMEOUT).map_err(|error| match error {
-        GitActionError::Git(message) => {
-            GitActionError::Git(format!("could not read the diff: {message}"))
+    let plan = plan_diff(&git_bytes(workspace, &numstat, INPUT_TIMEOUT).map_err(
+        |error| match error {
+            GitActionError::Git(message) => {
+                GitActionError::Git(format!("could not read the diff: {message}"))
+            }
+            other => other,
+        },
+    )?);
+    let diff = if plan.read.is_empty() {
+        String::new()
+    } else {
+        args.push("--");
+        args.extend(plan.read.iter().map(String::as_str));
+        // Line counts do not bound bytes: a one-line minified bundle or JSON
+        // dump counts `+1`. The read keeps only what the message can use and
+        // drains the rest without holding it.
+        let (patch, _cut) = git_read_capped(workspace, &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES)
+            .map_err(|error| match error {
+            GitActionError::Git(message) => {
+                GitActionError::Git(format!("could not read the diff: {message}"))
+            }
+            other => other,
+        })?;
+        String::from_utf8_lossy(&patch).trim().to_owned()
+    };
+    // The names go last and are kept whole: the patch gives up its tail
+    // first.
+    let mut named = String::new();
+    if !plan.named.is_empty() {
+        named.push_str("\n\nLarge or binary changes (names only):\n");
+        for line in plan.named.iter().take(50) {
+            named.push_str("- ");
+            named.push_str(line);
+            named.push('\n');
         }
-        other => other,
-    })?;
-    let mut diff = cap(&diff, DIFF_MAX_CHARS);
+        if plan.named.len() > 50 {
+            named.push_str(&format!("- and {} more\n", plan.named.len() - 50));
+        }
+        named = cap(&named, DIFF_MAX_CHARS / 2);
+    }
+    let mut diff = cap(&diff, DIFF_MAX_CHARS.saturating_sub(named.chars().count()));
+    diff.push_str(&named);
 
     if include_unstaged {
         // Untracked files are named, never read: their contents are not part
@@ -2433,6 +2489,147 @@ fn pull_request_input_with(
         base,
         subjects,
     })
+}
+
+/// Most patch bytes a commit-message diff keeps: the text is cut to
+/// [`DIFF_MAX_CHARS`] characters anyway, at most four bytes each.
+const DIFF_READ_MAX_BYTES: usize = DIFF_MAX_CHARS * 4 + 1024;
+
+/// Runs a read-only `git` keeping at most `max_bytes` of its stdout.
+///
+/// The pipe is drained to the end so git finishes normally, but anything
+/// past `max_bytes` is dropped as it arrives: a 50 MB single-line file costs
+/// a few kilobytes of memory. The run is bounded by `limit`. Returns the
+/// bytes and whether they were cut.
+fn git_read_capped(
+    workspace: &Path,
+    args: &[&str],
+    limit: Duration,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), GitActionError> {
+    use std::process::Stdio;
+    let mut command = git::git_command();
+    command
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tree = git::spawn_tree(&mut command)
+        .map_err(|error| GitActionError::Git(format!("run git: {error}")))?;
+    let deadline = tree.watchdog(limit);
+    // stderr is drained on its own thread so a chatty git cannot fill that
+    // pipe while stdout is read here.
+    let stderr = tree
+        .child()
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped(pipe, 16 * 1024).0));
+    let (stdout, cut) = match tree.child().stdout.take() {
+        Some(pipe) => read_capped(pipe, max_bytes),
+        None => (Vec::new(), false),
+    };
+    let status = tree.wait();
+    let fired = deadline.fired();
+    drop(deadline);
+    let stderr = stderr
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if fired {
+        return Err(GitActionError::Git(format!(
+            "git timed out after {}s",
+            limit.as_secs()
+        )));
+    }
+    match status {
+        Ok(status) if status.success() => Ok((stdout, cut)),
+        Ok(status) => Err(GitActionError::Git(git::failure_message(status, &stderr))),
+        Err(error) => Err(GitActionError::Git(format!("wait for git: {error}"))),
+    }
+}
+
+/// Reads `pipe` to its end, keeping the first `max` bytes and dropping the
+/// rest as it arrives. Returns the kept bytes and whether any were dropped.
+fn read_capped(mut pipe: impl std::io::Read, max: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::with_capacity(max.min(64 * 1024));
+    let mut cut = false;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return (kept, cut),
+            Ok(read) => {
+                let room = max.saturating_sub(kept.len());
+                if read > room {
+                    cut = true;
+                }
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (kept, cut),
+        }
+    }
+}
+
+/// Most changed lines one file may have and still have its patch read for a
+/// commit message.
+const DIFF_FILE_MAX_LINES: u64 = 1_500;
+
+/// Most changed lines read across all files; the patch is cut to
+/// [`DIFF_MAX_CHARS`] anyway, so reading far more only costs memory.
+const DIFF_TOTAL_MAX_LINES: u64 = 4_000;
+
+/// Most files whose patch is read, which also bounds the pathspec length
+/// (Windows caps a command line at 32k characters).
+const DIFF_MAX_FILES: usize = 100;
+
+/// Which changed files a commit-message diff reads, and which it only names.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DiffPlan {
+    /// Paths whose patch is read.
+    read: Vec<String>,
+    /// `path (+added −deleted)` or `path (binary)` for files only named.
+    named: Vec<String>,
+}
+
+/// Plans a commit-message diff from `git diff --numstat -z`.
+///
+/// Records are `added<TAB>deleted<TAB>path<NUL>` (with `--no-renames` there
+/// is no rename form); a binary file counts `-`. Files are read in git's order
+/// until the total budget runs out; a binary file, a file over the per-file
+/// budget, and everything past the total are named instead.
+fn plan_diff(numstat: &[u8]) -> DiffPlan {
+    let mut plan = DiffPlan::default();
+    let mut total = 0u64;
+    for record in numstat.split(|byte| *byte == 0) {
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let mut fields = record.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = path.trim_start_matches('\n');
+        if path.is_empty() {
+            continue;
+        }
+        let (Ok(added), Ok(deleted)) = (added.parse::<u64>(), deleted.parse::<u64>()) else {
+            plan.named.push(format!("{path} (binary)"));
+            continue;
+        };
+        let lines = added + deleted;
+        if lines > DIFF_FILE_MAX_LINES
+            || total + lines > DIFF_TOTAL_MAX_LINES
+            || plan.read.len() >= DIFF_MAX_FILES
+        {
+            plan.named.push(format!("{path} (+{added} −{deleted})"));
+            continue;
+        }
+        total += lines;
+        plan.read.push(path.to_owned());
+    }
+    plan
 }
 
 /// Truncates at a character boundary and says so.

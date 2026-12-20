@@ -14,7 +14,8 @@
 //!
 //! This module never persists a token. The daemon owns storage (ADR-016).
 
-use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::time::sleep;
@@ -275,65 +276,205 @@ pub async fn poll_github_device_flow(
     }
 }
 
-/// Imports a token from the GitHub CLI.
+/// How long `gh` or `glab` may take to print a token.
 ///
-/// Only call this after the user explicitly asks to import. `hostname` selects
-/// a GHES host; `None` reads the default host.
-pub fn import_gh_token(hostname: Option<&str>) -> Result<String> {
-    let mut command = Command::new("gh");
-    command.args(["auth", "token"]);
-    if let Some(hostname) = hostname {
-        command.args(["--hostname", hostname]);
-    }
-    let output = command
-        .output()
-        .map_err(|error| ForgeError::Local(format!("run gh auth token: {error}")))?;
+/// Either can hang on a keyring unlock (Secret Service, a macOS Keychain
+/// prompt nobody sees) or a slow token refresh. The import is the user's own
+/// click, so it fails with a clear message instead of holding the request.
+pub const CLI_IMPORT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Imports a token from the GitHub CLI for one host.
+///
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `gh`. `host` comes from [`cli_host`] and is
+/// always passed, `github.com` included, so neither `GH_HOST` nor the CLI's
+/// own default can pick another instance.
+///
+/// Nothing `gh` printed reaches an error: a failed `gh` may still print a
+/// credential.
+pub async fn import_gh_token(host: &str) -> Result<String> {
+    import_gh_token_with("gh", host).await
+}
+
+pub(crate) async fn import_gh_token_with(program: &str, host: &str) -> Result<String> {
+    let output = run_cli(
+        program,
+        &["auth", "token", "--hostname", host],
+        CLI_IMPORT_TIMEOUT,
+    )
+    .await?;
     if !output.status.success() {
         return Err(ForgeError::Local(format!(
-            "gh auth token failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "gh could not read a token for {host} ({}); run `gh auth login --hostname {host}`",
+            exit_label(&output.status)
         )));
     }
     let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if token.is_empty() {
-        return Err(ForgeError::Local(
-            "gh is installed but has no token; run `gh auth login`".into(),
-        ));
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(ForgeError::Local(format!(
+            "gh has no token for {host}; run `gh auth login --hostname {host}`"
+        )));
     }
     Ok(token)
 }
 
-/// Imports a token from the GitLab CLI.
+/// Imports a token from the GitLab CLI for one host.
 ///
-/// Only call this after the user explicitly asks to import. `hostname` selects
-/// a self-hosted GitLab; `None` reads the default host.
-pub fn import_glab_token(hostname: Option<&str>) -> Result<String> {
-    let mut command = Command::new("glab");
-    command.args(["auth", "status", "--show-token"]);
-    if let Some(hostname) = hostname {
-        command.args(["--hostname", hostname]);
-    }
-    let output = command
-        .output()
-        .map_err(|error| ForgeError::Local(format!("run glab auth status: {error}")))?;
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `glab` (its OAuth tokens expire after about
+/// two hours). `host` comes from [`cli_host`] and is always passed,
+/// `gitlab.com` included, so neither `GITLAB_HOST` nor the CLI's default can
+/// pick another instance.
+///
+/// A failed `glab auth status` is a failure even when it printed a token
+/// (it does when the API check fails), and nothing it printed reaches an
+/// error. A host glab reaches over plain `http` is refused.
+pub async fn import_glab_token(host: &str) -> Result<String> {
+    import_glab_token_with("glab", host).await
+}
+
+pub(crate) async fn import_glab_token_with(program: &str, host: &str) -> Result<String> {
+    let output = run_cli(
+        program,
+        &["auth", "status", "--hostname", host, "--show-token"],
+        CLI_IMPORT_TIMEOUT,
+    )
+    .await?;
+    let login = || format!("run `glab auth login --hostname {host}`");
     if !output.status.success() {
         return Err(ForgeError::Local(format!(
-            "glab auth status failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "glab could not confirm its sign-in to {host} ({}); {}",
+            exit_label(&output.status),
+            login()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let token = text
-        .lines()
-        .filter_map(|line| line.split_once("Token:"))
-        .map(|(_, token)| token.trim())
-        .find(|token| !token.is_empty());
-    match token {
-        Some(token) => Ok(token.to_owned()),
-        None => Err(ForgeError::Local(
-            "glab is installed but reported no token; run `glab auth login`".into(),
-        )),
+    // Older glab prints `Token: <value>` on stdout; current glab prints
+    // `Token found in <source>: <value>` on stderr.
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if glab_uses_plain_http(&text) {
+        return Err(ForgeError::Local(format!(
+            "glab talks to {host} over plain http; rein imports a CLI token only for https"
+        )));
     }
+    match glab_token(&text) {
+        Some(token) => Ok(token.to_owned()),
+        None => Err(ForgeError::Local(format!(
+            "glab reported no token for {host}; {}",
+            login()
+        ))),
+    }
+}
+
+/// The token in `glab auth status --show-token` output, in either format:
+/// `Token: <value>` (older glab) or `Token found in <source>: <value>`
+/// (current glab; the source can be a Windows path with its own colon). A
+/// masked or empty value is no token.
+pub(crate) fn glab_token(text: &str) -> Option<&str> {
+    text.lines()
+        .map(|line| line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric()))
+        .filter(|line| line.starts_with("Token:") || line.starts_with("Token found"))
+        .filter_map(|line| line.rsplit_once(':').map(|(_, value)| value.trim()))
+        .find(|value| {
+            !value.is_empty()
+                && !value.chars().any(char::is_whitespace)
+                && !value.chars().all(|ch| ch == '*')
+        })
+}
+
+/// Whether glab says it makes API calls for the host over plain `http`
+/// (`API calls for <host> are made over http protocol`).
+fn glab_uses_plain_http(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.contains("API calls for")
+            && line
+                .split_once("made over ")
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with("http "))
+    })
+}
+
+/// How a CLI ended, without anything it printed.
+fn exit_label(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit status {code}"),
+        None => "ended by a signal".into(),
+    }
+}
+
+/// The host a CLI's `--hostname` takes for an account's base URL: the bare
+/// host, with a non-default port.
+///
+/// It is always passed, the cloud host included. Only an `https` base with no
+/// userinfo is accepted: a CLI credential belongs to its host's secure origin,
+/// and the CLIs store one token per host whatever the scheme, so an `http`
+/// base would send the same credential in the clear.
+pub fn cli_host(base_url: &str) -> Result<String> {
+    let url = url::Url::parse(base_url.trim())
+        .map_err(|_| ForgeError::InvalidRequest("the forge address is not a URL".into()))?;
+    if url.scheme() != "https" {
+        return Err(ForgeError::InvalidRequest(
+            "rein imports a CLI token only for an https forge address; add a token instead".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ForgeError::InvalidRequest(
+            "the forge address must not carry a user name or password".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| ForgeError::InvalidRequest("the forge address has no host".into()))?
+        .to_ascii_lowercase();
+    Ok(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// Runs a credential CLI without a terminal, prompts or colour, and kills it
+/// if it has not finished within `timeout`.
+///
+/// Async, so a CLI waiting on a keyring never blocks a runtime worker.
+pub(crate) async fn run_cli(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let mut command = cli_command(program, args);
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(ForgeError::Local(format!("run {program}: {error}"))),
+        Err(_) => Err(ForgeError::Local(format!(
+            "`{program}` did not answer within {} seconds; it may be waiting for a keyring \
+             to unlock. Unlock it and try again",
+            timeout.as_secs().max(1)
+        ))),
+    }
+}
+
+/// The command [`run_cli`] runs.
+fn cli_command(program: &str, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GLAB_NO_PROMPT", "1")
+        .env("NO_COLOR", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // The host is always named; a default-host variable must not
+        // compete with it.
+        .env_remove("GH_HOST")
+        .env_remove("GITLAB_HOST")
+        .env_remove("GL_HOST")
+        .kill_on_drop(true);
+    command
 }
 
 /// Splits the scopes string from a GitHub token response.
@@ -403,6 +544,201 @@ mod tests {
             "bad code"
         );
         assert_eq!(oauth_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn cli_hosts_are_always_named_and_only_for_https() {
+        assert_eq!(cli_host("https://github.com").unwrap(), "github.com");
+        assert_eq!(cli_host("https://GitLab.com/").unwrap(), "gitlab.com");
+        assert_eq!(
+            cli_host("https://ghe.example.com").unwrap(),
+            "ghe.example.com"
+        );
+        assert_eq!(
+            cli_host("https://gitlab.example.com:8443/").unwrap(),
+            "gitlab.example.com:8443"
+        );
+        assert_eq!(cli_host("https://gitlab.com:443").unwrap(), "gitlab.com");
+        assert!(cli_host("http://gitlab.example.com").is_err());
+        assert!(cli_host("https://user@gitlab.example.com").is_err());
+        assert!(cli_host("gitlab.example.com").is_err());
+    }
+
+    /// A secret-shaped value built at run time, never a literal.
+    fn opaque_secret() -> String {
+        format!(
+            "{}{}",
+            "oa",
+            "x".repeat(6) + &std::process::id().to_string() + "Qz9"
+        )
+    }
+
+    #[test]
+    fn glab_tokens_parse_in_both_formats() {
+        let secret = opaque_secret();
+        let old = format!(
+            "gitlab.com\n  \u{2713} Logged in to gitlab.com as alice\n  \u{2713} Token: {secret}\n"
+        );
+        assert_eq!(glab_token(&old), Some(secret.as_str()));
+        let current = format!(
+            "gitlab.com\n  \u{2713} API calls for gitlab.com are made over https protocol.\n  \u{2713} Token found in keyring: {secret}\n"
+        );
+        assert_eq!(glab_token(&current), Some(secret.as_str()));
+        let windows = format!("  \u{2713} Token found in C:\\Users\\a\\config.yml: {secret}\n");
+        assert_eq!(glab_token(&windows), Some(secret.as_str()));
+        assert_eq!(glab_token("  \u{2713} Token: **************\n"), None);
+        assert_eq!(glab_token("  x No token found\n"), None);
+        assert!(glab_uses_plain_http(
+            "  \u{2713} API calls for gitlab.local are made over http protocol."
+        ));
+        assert!(!glab_uses_plain_http(
+            "  \u{2713} API calls for gitlab.com are made over https protocol."
+        ));
+    }
+
+    /// Writes an executable fake CLI that prints `stdout`/`stderr` and exits
+    /// with `code`, recording its arguments.
+    #[cfg(unix)]
+    fn fake_cli(dir: &std::path::Path, stdout: &str, stderr: &str, code: i32) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(dir.join("out"), stdout).unwrap();
+        std::fs::write(dir.join("err"), stderr).unwrap();
+        let script = dir.join("cli");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/args'\ncat '{d}/out'\ncat '{d}/err' >&2\nexit {code}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glab_import_reads_current_stderr_output_and_names_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = opaque_secret();
+        let cli = fake_cli(
+            dir.path(),
+            "",
+            &format!("gitlab.com\n  \u{2713} Token found in keyring: {secret}\n"),
+            0,
+        );
+        let token = import_glab_token_with(&cli, "gitlab.com").await.unwrap();
+        assert_eq!(token, secret);
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["auth", "status", "--hostname", "gitlab.com", "--show-token"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cli_never_repeats_what_it_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = opaque_secret();
+        let printed =
+            format!("  x API check failed\n  \u{2713} Token found in keyring: {secret}\n");
+        let cli = fake_cli(dir.path(), "", &printed, 1);
+        let error = import_glab_token_with(&cli, "gitlab.example.com")
+            .await
+            .expect_err("a failed glab is a failure");
+        assert!(!error.to_string().contains(&secret), "{error}");
+        assert!(error.to_string().contains("exit status 1"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), &secret, &format!("error near {secret}"), 4);
+        let error = import_gh_token_with(&cli, "github.com")
+            .await
+            .expect_err("a failed gh is a failure");
+        assert!(!error.to_string().contains(&secret), "{error}");
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["auth", "token", "--hostname", "github.com"]
+        );
+    }
+
+    #[test]
+    fn a_cli_never_sees_a_default_host_variable() {
+        let command = cli_command("glab", &["auth", "status"]);
+        let removed = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for name in ["GH_HOST", "GITLAB_HOST", "GL_HOST"] {
+            assert!(removed.iter().any(|key| key == name), "{name}: {removed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glab_over_plain_http_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = opaque_secret();
+        let cli = fake_cli(
+            dir.path(),
+            &format!(
+                "  \u{2713} API calls for gitlab.local are made over http protocol.\n  \u{2713} Token: {secret}\n"
+            ),
+            "",
+            0,
+        );
+        let error = import_glab_token_with(&cli, "gitlab.local")
+            .await
+            .expect_err("http");
+        assert!(!error.to_string().contains(&secret), "{error}");
+    }
+
+    /// A CLI stuck on a keyring prompt fails within the timeout, and the
+    /// runtime keeps serving other tasks while it waits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_cli_times_out_without_blocking_the_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let error = run_cli("sh", &["-c", "sleep 30"], Duration::from_millis(400))
+            .await
+            .expect_err("timed out");
+        ticker.abort();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(ticks.load(Ordering::SeqCst) >= 5, "the runtime was blocked");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_gets_no_stdin_and_no_prompts() {
+        let output = run_cli(
+            "sh",
+            &["-c", "printf '%s' \"$GH_PROMPT_DISABLED\"; cat"],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("ran");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1");
     }
 
     #[test]

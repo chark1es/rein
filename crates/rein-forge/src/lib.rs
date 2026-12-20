@@ -49,8 +49,8 @@ pub use gitea::GiteaClient;
 pub use github::GitHubClient;
 pub use gitlab::GitLabClient;
 pub use http::{
-    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, next_link, page_of, redact,
-    token_prefixes,
+    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, MAX_BODY_BYTES, Priority, background,
+    current_priority, next_link, page_of, redact, token_prefixes,
 };
 pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, detect_repos,
@@ -272,6 +272,104 @@ pub trait Forge: Send + Sync {
     }
 }
 
+/// Opens a pull request, or returns the one an earlier attempt already
+/// opened for the same head and base.
+///
+/// Creating a PR is not idempotent on the forge: a POST that times out after
+/// the forge committed it reports a failure, and the retry is refused with
+/// "a pull request already exists". On a conflict or a network failure this
+/// looks up the PR for the head branch, inside what is left of `budget`, and
+/// reuses it only when it is the same request: open or draft, into the same
+/// base, from the head repository's owner, and with `pushed_sha` (the commit
+/// rein just pushed) as its head. GitLab, Bitbucket and Gitea list PRs from
+/// any fork by branch name, so the head commit is what tells a fork's
+/// same-named branch apart. The detail read is checked again before it is
+/// returned. Anything else returns the original error.
+pub async fn open_pr_idempotent(
+    client: &dyn Forge,
+    repo: &ForgeRepoRef,
+    request: &ForgeNewPr,
+    pushed_sha: Option<&str>,
+    budget: std::time::Duration,
+) -> Result<ForgePullRequest> {
+    let started = std::time::Instant::now();
+    // A POST that times out would otherwise spend the whole budget and leave
+    // nothing to look up the PR it may have created.
+    let reserve = (budget / 4).min(OPEN_LOOKUP_RESERVE);
+    let error = match client
+        .open_pr_within(repo, request, budget.saturating_sub(reserve))
+        .await
+    {
+        Ok(pr) => return Ok(pr),
+        Err(error @ (ForgeError::Conflict(_) | ForgeError::Network(_))) => error,
+        Err(error) => return Err(error),
+    };
+    // Without the pushed commit nothing proves a listed PR is this one.
+    let Some(pushed_sha) = pushed_sha.filter(|sha| !sha.trim().is_empty()) else {
+        return Err(error);
+    };
+    let left = budget.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(error);
+    }
+    let lookup = async {
+        let head_owner = request
+            .head_repo
+            .as_ref()
+            .map_or(repo.owner.clone(), |head| head.owner.clone());
+        let filter = ForgePrFilter::ByBranch {
+            branch: request.head.clone(),
+            owner: Some(head_owner),
+        };
+        let page = client.list_prs(repo, &filter, 1).await?;
+        let existing = page
+            .prs
+            .into_iter()
+            .find(|pr| is_same_request(pr, request, pushed_sha));
+        match existing {
+            Some(summary) => {
+                let detail = client.get_pr(repo, summary.number).await?;
+                // The PR may have been retargeted, closed or pushed to
+                // between the list and the detail read.
+                Ok(is_same_request(&detail.summary, request, pushed_sha).then_some(detail))
+            }
+            None => Ok::<_, ForgeError>(None),
+        }
+    };
+    match tokio::time::timeout(left, lookup).await {
+        Ok(Ok(Some(pr))) => {
+            tracing::info!(
+                pr = pr.summary.number,
+                "reused the pull request an earlier attempt opened"
+            );
+            Ok(pr)
+        }
+        _ => Err(error),
+    }
+}
+
+/// The part of an open's budget kept for finding a PR a timed-out POST may
+/// have created.
+const OPEN_LOOKUP_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a listed or read PR is the one `request` asked for: open or
+/// draft, the same head branch and base, and the commit rein pushed.
+fn is_same_request(
+    pr: &rein_protocol::ForgePrSummary,
+    request: &ForgeNewPr,
+    pushed_sha: &str,
+) -> bool {
+    matches!(
+        pr.state,
+        rein_protocol::ForgePrState::Open | rein_protocol::ForgePrState::Draft
+    ) && pr.head_branch == request.head
+        && pr.base_branch == request.base
+        && pr
+            .head_sha
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(pushed_sha.trim()))
+}
+
 /// Builds a client for one stored account.
 ///
 /// `token` is supplied by the daemon's secret store; it is not part of
@@ -292,6 +390,11 @@ pub fn client_for_with_budget(
             token,
             requests_per_minute,
         )?),
+        // A `glab` token may be an OAuth token, which GitLab reads only as
+        // Bearer; a pasted token keeps `PRIVATE-TOKEN`.
+        ForgeKind::GitLab if account.source == ForgeCredentialSource::GlabCli => Arc::new(
+            GitLabClient::with_bearer(&account.base_url, token, requests_per_minute)?,
+        ),
         ForgeKind::GitLab => Arc::new(GitLabClient::new(
             &account.base_url,
             token,

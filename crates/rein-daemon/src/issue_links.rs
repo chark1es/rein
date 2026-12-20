@@ -172,11 +172,28 @@ impl IssueThreadSink for ThreadTitleSink {
     }
 }
 
+/// How long a linked issue's state read by a list is reused by the next list.
+const LINKED_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many linked issues one list reads at once.
+const LINKED_READS_AT_ONCE: usize = 4;
+
 /// The service behind issue link requests.
 pub struct IssueLinkService {
     journal: Arc<dyn Journal>,
     source: Arc<dyn IssueSource>,
     sink: Arc<dyn IssueThreadSink>,
+    /// Linked issue states a list read, keyed by account, tracker scope and
+    /// issue, for [`LINKED_STATE_TTL`]. A failed read is never kept.
+    states:
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, LinkedIssueState)>>,
+}
+
+fn state_key(account_id: &str, scope: &IssueScope, issue_id: &str) -> String {
+    format!(
+        "{account_id}\u{1f}{}\u{1f}{issue_id}",
+        serde_json::to_string(scope).unwrap_or_default()
+    )
 }
 
 impl IssueLinkService {
@@ -190,6 +207,7 @@ impl IssueLinkService {
             journal,
             source,
             sink,
+            states: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -211,6 +229,7 @@ impl IssueLinkService {
             return Err(IssueLinkError::InvalidIssue("the issue id is empty".into()));
         }
         let account_id = self.source.resolve_account(account_id, scope).await?;
+        self.forget_state(&account_id, scope, issue_id);
         let state = self.read(&account_id, scope, issue_id).await?;
         // A Linear link keeps what people search for, so a failed refresh can
         // still name the issue instead of falling back to a provider UUID. A
@@ -254,7 +273,42 @@ impl IssueLinkService {
         self.journal
             .remove_issue_link(thread_id, scope, issue_id)
             .await?;
+        if let Ok(mut states) = self.states.lock() {
+            let suffix = state_key("", scope, issue_id);
+            states.retain(|key, _| !key.ends_with(&suffix));
+        }
         Ok(())
+    }
+
+    fn forget_state(&self, account_id: &str, scope: &IssueScope, issue_id: &str) {
+        if let Ok(mut states) = self.states.lock() {
+            states.remove(&state_key(account_id, scope, issue_id));
+        }
+    }
+
+    /// One linked issue's state, from a list read in the last
+    /// [`LINKED_STATE_TTL`] or from the tracker.
+    async fn read_for_list(
+        &self,
+        account_id: &str,
+        scope: &IssueScope,
+        issue_id: &str,
+    ) -> Result<LinkedIssueState, IssueLinkError> {
+        let key = state_key(account_id, scope, issue_id);
+        if let Some(state) = self.states.lock().ok().and_then(|states| {
+            states
+                .get(&key)
+                .filter(|(at, _)| at.elapsed() < LINKED_STATE_TTL)
+                .map(|(_, state)| state.clone())
+        }) {
+            return Ok(state);
+        }
+        let state = self.read(account_id, scope, issue_id).await?;
+        if let Ok(mut states) = self.states.lock() {
+            states.retain(|_, (at, _)| at.elapsed() < LINKED_STATE_TTL);
+            states.insert(key, (std::time::Instant::now(), state.clone()));
+        }
+        Ok(state)
     }
 
     /// Lists a thread's links with the latest tracker state.
@@ -265,12 +319,22 @@ impl IssueLinkService {
             ));
         }
         let records = self.journal.issue_links_for_thread(thread_id).await?;
-        let mut issues = Vec::with_capacity(records.len());
-        for record in records {
-            match self
-                .read(&record.account_id, &record.scope, &record.issue_id)
-                .await
-            {
+        // A few at a time, in the stored order: eight links used to be eight
+        // reads in a row, each able to wait out a rate limit.
+        use futures::StreamExt as _;
+        let reads = futures::stream::iter(records)
+            .map(|record| async move {
+                let read = self
+                    .read_for_list(&record.account_id, &record.scope, &record.issue_id)
+                    .await;
+                (record, read)
+            })
+            .buffered(LINKED_READS_AT_ONCE)
+            .collect::<Vec<_>>()
+            .await;
+        let mut issues = Vec::with_capacity(reads.len());
+        for (record, read) in reads {
+            match read {
                 Ok(state) => issues.push(ThreadIssue {
                     scope: record.scope,
                     issue_id: record.issue_id,
@@ -424,6 +488,10 @@ mod tests {
         fail: Mutex<bool>,
         missing: Mutex<bool>,
         forge_missing: Mutex<bool>,
+        /// How long each forge read takes, to measure how many overlap.
+        delay: Mutex<Option<std::time::Duration>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
     }
 
     impl MockSource {
@@ -439,6 +507,9 @@ mod tests {
                 fail: Mutex::new(false),
                 missing: Mutex::new(false),
                 forge_missing: Mutex::new(false),
+                delay: Mutex::new(None),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -460,6 +531,14 @@ mod tests {
             number: u32,
         ) -> Result<ForgeIssueSummary, IssueLinkError> {
             self.calls.lock().unwrap().push(format!("forge:{number}"));
+            let delay = *self.delay.lock().unwrap();
+            if let Some(delay) = delay {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+                tokio::time::sleep(delay).await;
+                self.in_flight.fetch_sub(1, SeqCst);
+            }
             if *self.forge_missing.lock().unwrap() {
                 // GitHub's own words when the number is really a pull request,
                 // through the same conversions a real forge miss takes.
@@ -735,6 +814,72 @@ mod tests {
         let error = listed[0].error.as_deref().expect("the refresh reports why");
         assert_eq!(error, "the Linear issue was not found");
         assert!(!error.contains("issue_uuid_1"));
+    }
+
+    #[tokio::test]
+    async fn a_second_list_soon_after_reuses_the_states_it_read() {
+        let (service, source, _journal) = service().await;
+        let thread = ThreadId::new("th_1");
+        let scope = IssueScope::Forge {
+            repo: source.repo.clone(),
+        };
+        for number in ["12", "13", "14"] {
+            service.link(&thread, None, &scope, number).await.unwrap();
+        }
+        source.calls.lock().unwrap().clear();
+        let first = service.list(&thread).await.unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|issue| issue.issue_id.as_str())
+                .collect::<Vec<_>>(),
+            ["12", "13", "14"],
+            "the stored order is kept"
+        );
+        assert_eq!(source.calls.lock().unwrap().len(), 3);
+        let second = service.list(&thread).await.unwrap();
+        assert_eq!(second.len(), 3);
+        assert_eq!(
+            source.calls.lock().unwrap().len(),
+            3,
+            "the second list read nothing again"
+        );
+        // Linking again reads afresh.
+        service.link(&thread, None, &scope, "12").await.unwrap();
+        service.list(&thread).await.unwrap();
+        assert_eq!(source.calls.lock().unwrap().len(), 5);
+    }
+
+    /// Nine links are read a few at a time: more than one at once, never
+    /// more than the cap, in the stored order.
+    #[tokio::test]
+    async fn a_list_reads_linked_issues_a_few_at_a_time() {
+        let (service, source, _journal) = service().await;
+        let thread = ThreadId::new("th_1");
+        let scope = IssueScope::Forge {
+            repo: source.repo.clone(),
+        };
+        let numbers = (20..29)
+            .map(|number| number.to_string())
+            .collect::<Vec<_>>();
+        for number in &numbers {
+            service.link(&thread, None, &scope, number).await.unwrap();
+        }
+        *source.delay.lock().unwrap() = Some(std::time::Duration::from_millis(60));
+        let listed = service.list(&thread).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|issue| issue.issue_id.clone())
+                .collect::<Vec<_>>(),
+            numbers,
+            "the stored order is kept"
+        );
+        assert_eq!(
+            source.peak.load(std::sync::atomic::Ordering::SeqCst),
+            LINKED_READS_AT_ONCE,
+            "reads overlap up to the cap"
+        );
     }
 
     #[tokio::test]

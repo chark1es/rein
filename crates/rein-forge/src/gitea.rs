@@ -51,6 +51,8 @@ pub struct GiteaClient {
     http: ForgeHttp,
     api: String,
     base_url: String,
+    /// Parsed PR diffs, per head and base commit.
+    diffs: crate::diff::DiffCache,
 }
 
 impl GiteaClient {
@@ -81,6 +83,7 @@ impl GiteaClient {
             http,
             api,
             base_url,
+            diffs: crate::diff::DiffCache::new(),
         })
     }
 
@@ -97,32 +100,63 @@ impl GiteaClient {
         format!("{}/pulls/{number}", self.repo_url(repo))
     }
 
+    /// Every row of a paged list, up to `max_pages` pages.
+    ///
+    /// The server may serve fewer rows per page than `limit=50` asks for
+    /// (`MAX_RESPONSE_ITEMS`), so whether another page exists comes from its
+    /// `Link` and `x-total-count` headers, or else from page one's size,
+    /// never from "fewer than 50". A page after the first that fails is an
+    /// error: a list cut short must not look complete.
     async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+        self.get_all_paged(url, max_pages)
+            .await
+            .map(|(values, _)| values)
+    }
+
+    /// [`Self::get_all`] and whether the server had more after the last
+    /// page read: a capped page size reaches `max_pages` before the list
+    /// ends, and the caller must say the list is cut rather than guess
+    /// from a row count.
+    async fn get_all_paged(&self, url: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
-        let mut page = 1;
-        while page <= max_pages {
+        let mut page_size = None;
+        for page in 1..=max_pages {
             let separator = if url.contains('?') { '&' } else { '?' };
             let current = format!("{url}{separator}limit=50&page={page}");
-            let value = match self.http.get_json(&current).await {
-                Ok(value) => value,
-                Err(error) => {
-                    if page == 1 {
-                        return Err(error);
-                    }
-                    break;
-                }
-            };
-            let Some(array) = value.as_array() else {
-                break;
-            };
+            let response = self
+                .http
+                .request(reqwest::Method::GET, &current, None, false)
+                .await?;
+            let headers = response.headers.clone();
+            let value = self.http.json(response)?;
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("Gitea returned no list".into()))?;
             let count = array.len();
             values.extend(array.iter().cloned());
-            if count < 50 {
-                break;
+            let size = *page_size.get_or_insert(count);
+            if !page_has_more(&headers, page as u32, count, Some(size), 50) {
+                return Ok((values, false));
             }
-            page += 1;
         }
-        Ok(values)
+        // The last page read said another one exists.
+        Ok((values, true))
+    }
+
+    /// One page of a PR list and whether the server has another.
+    async fn list_page(&self, url: &str, page: u32) -> Result<(Vec<Value>, bool)> {
+        let response = self
+            .http
+            .request(reqwest::Method::GET, url, None, true)
+            .await?;
+        let headers = response.headers.clone();
+        let value = self.http.json(response)?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse("Gitea returned no PR list".into()))?
+            .clone();
+        let has_more = page_has_more(&headers, page, items.len(), None, 50);
+        Ok((items, has_more))
     }
 
     async fn fetch_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<Value> {
@@ -294,16 +328,13 @@ impl Forge for GiteaClient {
         // read, by branch name and, for a request from a fork, the head
         // repository's owner.
         if matches!(filter, ForgePrFilter::Open) {
-            let value = self.http.get_json(&url).await?;
-            let items = value
-                .as_array()
-                .ok_or_else(|| ForgeError::Parse("Gitea returned no PR list".into()))?;
+            let (items, has_more) = self.list_page(&url, page).await?;
             let prs = items
                 .iter()
                 .filter_map(|item| map_pr_summary(repo, item))
                 .collect::<Vec<_>>();
             return Ok(PrPage {
-                has_more: items.len() == 50,
+                has_more,
                 prs,
                 page,
             });
@@ -317,12 +348,9 @@ impl Forge for GiteaClient {
                 "{}/pulls?state=open&limit=50&page={current_page}",
                 self.repo_url(repo)
             );
-            let value = self.http.get_json(&url).await?;
-            let Some(items) = value.as_array() else {
-                break;
-            };
-            has_more = items.len() == 50;
-            for item in items {
+            let (items, more) = self.list_page(&url, current_page).await?;
+            has_more = more;
+            for item in &items {
                 let Some(pr) = map_pr_summary(repo, item) else {
                     continue;
                 };
@@ -390,6 +418,31 @@ impl Forge for GiteaClient {
         validate_repo(repo)?;
         let per_page = per_page.clamp(1, 100);
         let page = page.max(1);
+        let pr = self.fetch_pr(repo, number).await?;
+        let key = crate::diff::diff_cache_key(
+            repo,
+            number,
+            &text(&pr["base"], "sha"),
+            &text(&pr["head"], "sha"),
+        );
+        let page_of = |files: &[ForgeFileDiff]| {
+            let (files, has_more) = crate::diff::paginate(files.to_vec(), page, per_page);
+            ForgeDiffPage {
+                repo: repo.clone(),
+                number,
+                files,
+                page,
+                per_page,
+                has_more,
+            }
+        };
+        match key.as_deref().and_then(|key| self.diffs.get(key)) {
+            Some(crate::diff::CachedDiff::Parsed(files)) => return Ok(page_of(&files)),
+            Some(crate::diff::CachedDiff::TooLarge) => {
+                return self.files_fallback(repo, number, page, per_page).await;
+            }
+            None => {}
+        }
         let url = format!("{}.diff", self.pr_url(repo, number));
         match self.http.get_text(&url).await {
             Ok((body, content_type)) => {
@@ -399,16 +452,23 @@ impl Forge for GiteaClient {
                 {
                     return self.files_fallback(repo, number, page, per_page).await;
                 }
-                let (files, has_more) =
-                    crate::diff::paginate(crate::diff::parse_unified_diff(&body), page, per_page);
-                Ok(ForgeDiffPage {
-                    repo: repo.clone(),
-                    number,
-                    files,
-                    page,
-                    per_page,
-                    has_more,
-                })
+                let parsed = std::sync::Arc::new(crate::diff::parse_unified_diff(&body));
+                drop(body);
+                if let Some(key) = key {
+                    self.diffs.put(
+                        key,
+                        crate::diff::CachedDiff::Parsed(std::sync::Arc::clone(&parsed)),
+                    );
+                }
+                Ok(page_of(&parsed))
+            }
+            // A patch past the body cap is listed file by file instead, and
+            // later pages of the same commits skip the download.
+            Err(ForgeError::TooLarge(_)) => {
+                if let Some(key) = key {
+                    self.diffs.put(key, crate::diff::CachedDiff::TooLarge);
+                }
+                self.files_fallback(repo, number, page, per_page).await
             }
             Err(ForgeError::NotFound(_)) | Err(ForgeError::Http { status: 404, .. }) => {
                 self.files_fallback(repo, number, page, per_page).await
@@ -419,24 +479,25 @@ impl Forge for GiteaClient {
 
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
-        let comments = self
-            .get_all(
+        let (comments, comments_more) = self
+            .get_all_paged(
                 &format!("{}/issues/{number}/comments", self.repo_url(repo)),
                 5,
             )
             .await?;
         let comments = comments.iter().filter_map(map_comment).collect::<Vec<_>>();
-        let reviews = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await
-            .unwrap_or_default();
-        let reviews = reviews.iter().filter_map(map_review).collect::<Vec<_>>();
-
-        let mut threads = Vec::new();
+        // Read once: the reviews and their comment threads come from the
+        // same list.
         let review_values = self
             .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
             .await
             .unwrap_or_default();
+        let reviews = review_values
+            .iter()
+            .filter_map(map_review)
+            .collect::<Vec<_>>();
+
+        let mut threads = Vec::new();
         for review in &review_values {
             let Some(review_id) = review["id"].as_u64() else {
                 continue;
@@ -458,7 +519,7 @@ impl Forge for GiteaClient {
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
-            has_more: comments.len() >= 250,
+            has_more: comments_more,
             comments,
             threads,
             reviews,
@@ -525,14 +586,16 @@ impl Forge for GiteaClient {
             "{}/commits?limit=50&verification=false&files=false",
             self.pr_url(repo, number)
         );
-        let values = self.get_all(&url, 10).await?;
+        let (values, more) = self.get_all_paged(&url, 10).await?;
         let mut commits: Vec<ForgeCommit> = values.iter().filter_map(map_commit_gh_like).collect();
         // Gitea answers newest first; the tab reads oldest first.
         commits.reverse();
         Ok(ForgeCommits {
             repo: repo.clone(),
             number,
-            truncated: values.len() >= 500,
+            // The server's own continuation signal: a capped page size means
+            // ten pages can end long before 500 rows.
+            truncated: more,
             commits,
         })
     }
@@ -683,13 +746,23 @@ impl GiteaClient {
         page: u32,
         per_page: u32,
     ) -> Result<ForgeDiffPage> {
-        let url = format!("{}/files", self.pr_url(repo, number));
-        let value = self.http.get_json(&url).await?;
+        // The server pages the list; it may hand back fewer rows than asked
+        // for (`MAX_RESPONSE_ITEMS`), so its headers say whether more exist.
+        let url = format!(
+            "{}/files?limit={per_page}&page={page}",
+            self.pr_url(repo, number)
+        );
+        let response = self
+            .http
+            .request(reqwest::Method::GET, &url, None, false)
+            .await?;
+        let headers = response.headers.clone();
+        let value = self.http.json(response)?;
         let items = value
             .as_array()
             .ok_or_else(|| ForgeError::Parse("Gitea returned no diff files".into()))?;
         let files = items.iter().map(map_file).collect::<Vec<_>>();
-        let (files, has_more) = crate::diff::paginate(files, page, per_page);
+        let has_more = page_has_more(&headers, page, files.len(), None, per_page as usize);
         Ok(ForgeDiffPage {
             repo: repo.clone(),
             number,
@@ -699,6 +772,41 @@ impl GiteaClient {
             has_more,
         })
     }
+}
+
+/// Whether a Gitea list has a page after `page`.
+///
+/// The `Link` header is the server's own answer, and a `Link` without
+/// `rel="next"` is the last page. Without one, `x-total-count` is compared
+/// with the rows read so far: `page_size` is the server's real page size when
+/// known (page one's row count); otherwise this page's count stands in for
+/// it, which can ask for one empty page but never stops early. Without either
+/// header (a server older than both), only a page as full as `requested` may
+/// have more.
+fn page_has_more(
+    headers: &reqwest::header::HeaderMap,
+    page: u32,
+    returned: usize,
+    page_size: Option<usize>,
+    requested: usize,
+) -> bool {
+    if next_link(headers).is_some() {
+        return true;
+    }
+    if headers.contains_key(reqwest::header::LINK) {
+        return false;
+    }
+    if returned == 0 {
+        return false;
+    }
+    if let Some(total) = header_u64(headers, "x-total-count") {
+        let seen = match page_size {
+            Some(size) => u64::from(page - 1) * size as u64 + returned as u64,
+            None => u64::from(page) * returned as u64,
+        };
+        return seen < total;
+    }
+    returned >= requested
 }
 
 fn urlencode(value: &str) -> String {
