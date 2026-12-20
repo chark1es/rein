@@ -162,7 +162,7 @@ export function pushRoute(route: Route): void {
   const path = withBase(routePath(route));
   if (window.location.pathname === path) return;
   // Keep boot parameters such as `?token=` and `?daemon=` across navigation;
-  // the desktop shell and the e2e harness both rely on them.
+  // the desktop and phone shells rely on them (a browser tab strips both, ADR-230).
   window.history.pushState({}, "", `${path}${window.location.search}`);
 }
 

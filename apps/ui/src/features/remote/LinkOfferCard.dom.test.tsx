@@ -4,7 +4,15 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
-const hand = vi.hoisted(() => ({ applyAddInput: vi.fn(async (_input: unknown) => undefined) }));
+const hand = vi.hoisted(() => ({
+  applyAddInput: vi.fn(async (_input: unknown) => undefined),
+  acceptDaemonLink: vi.fn(async (_offer: unknown) => undefined),
+}));
+
+vi.mock("@/lib/platform/daemonLink", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/platform/daemonLink")>();
+  return { ...actual, acceptDaemonLink: hand.acceptDaemonLink };
+});
 
 vi.mock("./addComputer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./addComputer")>();
@@ -12,6 +20,7 @@ vi.mock("./addComputer", async (importOriginal) => {
 });
 
 import "@/lib/i18n";
+import type { DaemonLinkOffer } from "@/lib/platform/daemonLink";
 import {
   currentLinkOffer,
   type DirectLinkOffer,
@@ -192,5 +201,140 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
       title: "Couldn't use that link",
       description: "This pairing link is incomplete.",
     });
+  });
+});
+
+describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230)", () => {
+  // Built at run time: secret-shaped values are never literals.
+  const token = ["token", "from", "a", "page"].join("-");
+  const DAEMON: DaemonLinkOffer = {
+    kind: "daemon",
+    raw: "daemon:ws://evil.example:47800/ws#token",
+    daemon: "ws://evil.example:47800/ws",
+    host: "evil.example:47800",
+    token,
+    tokenOnly: false,
+    current: "127.0.0.1:47800",
+    replaces: { remote: null, direct: null },
+    usesSavedToken: false,
+    replacesSavedToken: false,
+    plaintextRemote: true,
+  };
+
+  it("names the daemon in full, warns about plain ws:// and never shows the token", async () => {
+    const { container } = render(<LinkOfferCard />);
+    offer(DAEMON);
+    expect(
+      screen.getByRole("heading", { name: "Connect to the daemon at evil.example:47800?" }),
+    ).toBeTruthy();
+    expect(screen.getByText("ws://evil.example:47800/ws")).toBeTruthy();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toMatch(/not encrypted/);
+    // Told apart from the body text by the warning tone, not only by its role.
+    expect(alert.className).toBe("q-ac-offer-warning");
+    expect(screen.getByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeTruthy();
+    expect(container.innerHTML).not.toContain(token);
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+
+    const connect = screen.getByRole("button", { name: "Connect" });
+    await act(async () => {
+      fireEvent.click(connect);
+      fireEvent.click(connect);
+    });
+    expect(hand.acceptDaemonLink).toHaveBeenCalledOnce();
+    expect(hand.acceptDaemonLink).toHaveBeenCalledWith(DAEMON);
+    expect(hand.applyAddInput).not.toHaveBeenCalled();
+  });
+
+  it("asks about a new token for the daemon in use, with no warning over loopback", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      daemon: "ws://127.0.0.1:47800/ws",
+      host: "127.0.0.1:47800",
+      tokenOnly: true,
+      plaintextRemote: false,
+    });
+    expect(
+      screen.getByRole("heading", { name: "Use a new access token for 127.0.0.1:47800?" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => fireEvent.click(screen.getByRole("button", { name: "Don't connect" })));
+    expect(currentLinkOffer()).toBeNull();
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+  });
+
+  it("names the direct pairing and the rein-connect computer a yes gives way to", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      replaces: {
+        remote: { id: "m-orion", name: "orion" },
+        direct: { id: "cd".repeat(32), endpoint: "ws://192.168.1.30:47800", label: null },
+      },
+    });
+    expect(screen.getByText("In front now").nextSibling?.textContent).toBe("orion");
+    expect(screen.getByText("Paired directly").nextSibling?.textContent).toBe("192.168.1.30:47800");
+    expect(
+      screen.getByText(/orion, a computer on your rein-connect account, is in front now/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        /paired directly with 192\.168\.1\.30:47800\. Connecting forgets that pairing/,
+      ),
+    ).toBeTruthy();
+    // The plaintext daemon is not what this browser uses, so it is not named as such.
+    expect(screen.queryByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeNull();
+    expect(screen.getByText(/The link brings its own access token/)).toBeTruthy();
+  });
+
+  it("says the saved token is replaced when the link brings a new one for this daemon", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      daemon: "ws://127.0.0.1:47800/ws",
+      host: "127.0.0.1:47800",
+      plaintextRemote: false,
+      replacesSavedToken: true,
+      replaces: {
+        remote: null,
+        direct: { id: "cd".repeat(32), endpoint: "ws://192.168.1.30:47800", label: "atlas" },
+      },
+    });
+    expect(screen.getByText(/takes the place of the saved one if you connect/)).toBeTruthy();
+    expect(screen.queryByText(/it is saved only if you connect/)).toBeNull();
+  });
+
+  it("asks again when a direct pairing appeared before the yes", async () => {
+    render(<LinkOfferCard />);
+    offer(DAEMON);
+    rememberSecret(
+      "rein.secure.pin",
+      JSON.stringify({
+        endpoint: "192.168.1.30:47800",
+        daemonPublic: "cd".repeat(32),
+        label: "atlas",
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+    expect(screen.getByText(/The computer you use changed after this link opened/)).toBeTruthy();
+    expect(screen.getByText(/paired directly with atlas/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    expect(hand.acceptDaemonLink).toHaveBeenCalledOnce();
+    expect(hand.acceptDaemonLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changed: true,
+        replaces: {
+          remote: null,
+          direct: { id: "cd".repeat(32), endpoint: "192.168.1.30:47800", label: "atlas" },
+        },
+      }),
+    );
   });
 });

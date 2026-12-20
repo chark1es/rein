@@ -174,7 +174,23 @@
       "connectTitleServer": "Pair with a computer on {{server}}?",
       "machine": "Machine in the link",
       "changed": "The computer you use changed after this link opened. Read it again before you connect.",
-      "dismiss": "Don't connect"
+      "dismiss": "Don't connect",
+      "daemonTitle": "Connect to the daemon at {{host}}?",
+      "daemonTokenTitle": "Use a new access token for {{host}}?",
+      "daemonReplaces": "This browser uses {{current}} now. The link brings its own access token; it is saved only if you connect.",
+      "daemonReplacesNoToken": "This browser uses {{current}} now. The link brings no access token, so that daemon may refuse this browser. Your saved token is not sent to it.",
+      "daemonTokenReplaces": "This is the daemon this browser uses. The link brings a different access token, which takes the place of the saved one only if you connect.",
+      "daemonPlaintext": "{{host}} is not on this computer and the link uses ws://, which is not encrypted: anyone on the network in between can read what you send it.",
+      "inFront": "In front now",
+      "pairedDirectly": "Paired directly",
+      "daemonReplacesRemote": "{{name}}, a computer on your rein-connect account, is in front now. Connecting puts this daemon in front instead; {{name}} stays on your account.",
+      "daemonReplacesDirect": "This browser is paired directly with {{name}}. Connecting forgets that pairing, so going back to it takes a new pairing link.",
+      "daemonReplacesDirectUnnamed": "This browser is paired directly with a computer. Connecting forgets that pairing, so going back to it takes a new pairing link.",
+      "daemonBringsToken": "The link brings its own access token; it is saved only if you connect.",
+      "daemonBringsReplacingToken": "It is the daemon this browser uses, and the link brings a different access token, which takes the place of the saved one if you connect.",
+      "daemonBringsNoToken": "The link brings no access token, so that daemon may refuse this browser. Your saved token is not sent to it.",
+      "daemonSavedToken": "It uses the access token already saved here for the daemon on this computer.",
+      "daemonBackToDefault": "This browser uses {{current}} now. Connecting goes back to the daemon on this computer, with the access token already saved here for it."
     }
   },
   "approve": {

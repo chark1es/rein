@@ -300,16 +300,16 @@ describe.each(BUILDS)("%s opened with a `?pair=`", (_, build) => {
   });
 });
 
-describe("the page reind serves, opened with a `?pair=` and its own `?token=`", () => {
-  it("keeps the token bootstrap and still only offers the pairing", async () => {
+describe("the page reind serves, opened with a `?pair=` and a `?token=`", () => {
+  it("stores no token and still only offers the pairing (ADR-230)", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
     const token = ["boot", "token"].join("-");
     const link = pairing("ws://192.168.1.24:47800");
     const page = await boot(`/?token=${token}&pair=${encodeURIComponent(link)}`);
     expect(window.location.search).toBe("");
-    expect(page.secrets.peekSecret("rein.token")).toBe(token);
+    expect(page.secrets.peekSecret("rein.token")).toBeNull();
     expect(page.stored()).toEqual([]);
-    expect(page.config).toMatchObject({ pairing: null, secure: false, token });
+    expect(page.config).toMatchObject({ pairing: null, secure: false, token: null });
     expect(page.offers.currentLinkOffer()).toMatchObject({ kind: "direct", raw: link });
   });
 });

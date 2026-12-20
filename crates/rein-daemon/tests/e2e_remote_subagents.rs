@@ -2311,6 +2311,14 @@ async fn a_follow_up_after_an_offline_stop_is_confirmed() {
         view.agent_state == rein_protocol::AgentState::AwaitingApproval
     })
     .await;
+    // The fake asks as its session starts, before the prompt is written, and
+    // Studio writes the prompt only once the laptop has confirmed its grant.
+    // Going offline before that write lands would leave the first prompt
+    // unwritten (its confirmation goes unanswered), so the one follow-up
+    // below could never make two writes.
+    tokio::time::timeout(Duration::from_secs(20), sends.wait_for(1))
+        .await
+        .expect("the first prompt was written on Studio");
 
     // Studio drops off the account's list of reachable computers.
     let mut offline = a.as_peer();

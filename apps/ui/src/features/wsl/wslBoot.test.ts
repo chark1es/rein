@@ -7,10 +7,21 @@ const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 const TOKEN_KEY = "rein.token";
 const PINNED_DAEMON_KEY = "rein.secure.daemon-pub";
 
+/**
+ * The desktop shell writes this boot URL itself (ADR-220), so only there does
+ * the address bar choose the daemon; a browser tab only offers it (ADR-230).
+ */
+function asDesktopShell(on: boolean): void {
+  const target = window as unknown as { __TAURI_INTERNALS__?: unknown };
+  if (on) target.__TAURI_INTERNALS__ = { invoke: async () => null, transformCallback: () => 0 };
+  else delete target.__TAURI_INTERNALS__;
+}
+
 describe("WSL-only primary boot precedence over saved direct pairing (ADR-179)", () => {
   const originalUrl = window.location.href;
 
   beforeEach(() => {
+    asDesktopShell(true);
     forgetSecret(PAIRING_URI_KEY);
     forgetSecret(TOKEN_KEY);
     forgetSecret(PINNED_DAEMON_KEY);
@@ -24,6 +35,7 @@ describe("WSL-only primary boot precedence over saved direct pairing (ADR-179)",
     forgetSecret(PINNED_DAEMON_KEY);
     localStorage.clear();
     window.history.replaceState({}, "", originalUrl);
+    asDesktopShell(false);
     vi.restoreAllMocks();
   });
 
@@ -85,5 +97,18 @@ describe("WSL-only primary boot precedence over saved direct pairing (ADR-179)",
     const noToken = readBootConfig();
     expect(noToken.wslPrimary).toBeNull();
     expect(noToken.localSecure).toBe(true);
+  });
+
+  it("takes nothing from the same URL in a browser tab, which anything can link to", () => {
+    asDesktopShell(false);
+    window.history.replaceState(
+      {},
+      "",
+      "/?daemon=ws%3A%2F%2F127.0.0.1%3A47801%2Fws&token=tok-wsl-only&wsl_primary=Ubuntu",
+    );
+    const browser = readBootConfig();
+    expect(browser.wslPrimary).toBeNull();
+    expect(browser.daemonUrl).toBeNull();
+    expect(browser.token).toBeNull();
   });
 });
