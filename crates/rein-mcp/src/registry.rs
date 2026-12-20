@@ -473,6 +473,15 @@ fn revision_of(record: &ServerRecord) -> String {
     }
 }
 
+/// The columns a server is read from. Reads name them rather than `*`:
+/// SQLite re-prepares a statement whose table changed after the connection
+/// read the schema (a column added on another connection), and a `*` that
+/// grew then has more columns than sqlx counted when it prepared it. Its
+/// worker thread panicked and the read came back short, with no error
+/// (WP66).
+const SERVER_COLUMNS: &str =
+    "id, name, transport, tags, enabled, imported_from, created_at, updated_at, revision";
+
 /// SQLite-backed registry.
 pub struct SqliteRegistry {
     pool: SqlitePool,
@@ -513,6 +522,9 @@ impl SqliteRegistry {
     }
 
     async fn migrate(&self) -> Result<(), RegistryError> {
+        // A new database gets its final shape here, so opening one changes
+        // no table's columns while the pool's other connections hold the
+        // schema they read (WP66).
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS mcp_servers (\
                 id TEXT PRIMARY KEY NOT NULL,\
@@ -522,7 +534,8 @@ impl SqliteRegistry {
                 enabled TEXT NOT NULL DEFAULT '{}',\
                 imported_from TEXT,\
                 created_at TEXT NOT NULL,\
-                updated_at TEXT NOT NULL\
+                updated_at TEXT NOT NULL,\
+                revision TEXT NOT NULL DEFAULT ''\
             )",
         )
         .execute(&self.pool)
@@ -538,8 +551,9 @@ impl SqliteRegistry {
         )
         .execute(&self.pool)
         .await?;
-        // Each server's upstream revision (ADR-149). A row from before it
-        // gets one now, once, and keeps it.
+        // Each server's upstream revision (ADR-149). A database from before
+        // it gets the column, and each of its rows one now, once, and keeps
+        // it.
         let columns = sqlx::query("PRAGMA table_info(mcp_servers)")
             .fetch_all(&self.pool)
             .await?;
@@ -678,17 +692,21 @@ impl SqliteRegistry {
 #[async_trait]
 impl RegistryStore for SqliteRegistry {
     async fn list(&self) -> Result<Vec<ServerRecord>, RegistryError> {
-        let rows = sqlx::query("SELECT * FROM mcp_servers ORDER BY name ASC")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT {SERVER_COLUMNS} FROM mcp_servers ORDER BY name ASC"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(Self::row_to_record).collect()
     }
 
     async fn get(&self, name: &str) -> Result<Option<ServerRecord>, RegistryError> {
-        let row = sqlx::query("SELECT * FROM mcp_servers WHERE name = ?")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {SERVER_COLUMNS} FROM mcp_servers WHERE name = ?"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(Self::row_to_record).transpose()
     }
 
@@ -719,9 +737,12 @@ impl RegistryStore for SqliteRegistry {
     }
 
     async fn list_shares(&self) -> Result<Vec<ShareRecord>, RegistryError> {
-        let rows = sqlx::query("SELECT * FROM mcp_shares ORDER BY created_at ASC")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT server_id, machine, policy, created_at FROM mcp_shares \
+             ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter()
             .map(|row| {
                 Ok(ShareRecord {
@@ -789,7 +810,7 @@ impl RegistryStore for SqliteRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -807,6 +828,137 @@ mod tests {
         }
     }
     use rein_protocol::McpServerStatusKind;
+
+    /// Leaves every connection in `pool` holding the schema it read before
+    /// `alter` ran on another connection to the database at `path` (a
+    /// migration on another connection, or another build on the same file).
+    pub(crate) async fn stale_schema_on_every_connection(
+        pool: &SqlitePool,
+        path: &Path,
+        read: &str,
+        alter: &[&str],
+    ) {
+        let max = pool.options().get_max_connections() as usize;
+        let mut held = Vec::new();
+        for _ in 0..max {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query(read).fetch_all(&mut *conn).await.unwrap();
+            held.push(conn);
+        }
+        let other = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(path))
+            .await
+            .unwrap();
+        for statement in alter {
+            sqlx::query(statement).execute(&other).await.unwrap();
+        }
+        other.close().await;
+        drop(held);
+        // A dropped connection goes back to the pool on a task of its own.
+        for _ in 0..200 {
+            if pool.num_idle() == max {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the connections never went back to the pool");
+    }
+
+    /// WP66: SQLite re-prepares a statement whose table changed since the
+    /// connection read the schema, and `SELECT *` then has more columns than
+    /// sqlx counted when it prepared it: the sqlx worker thread panicked
+    /// ("index out of bounds: the len is 8 but the index is 8") and the read
+    /// failed. Reads name their columns, so a column added elsewhere changes
+    /// nothing.
+    #[tokio::test]
+    async fn a_column_added_on_another_connection_leaves_reads_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.db");
+        let registry = SqliteRegistry::open(&path).await.unwrap();
+        registry.put(&record("github")).await.unwrap();
+        registry
+            .put_share(&ShareRecord {
+                server_id: registry.get("github").await.unwrap().unwrap().id,
+                machine: HostId::new("host_b"),
+                policy: McpSharePolicy::default(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        stale_schema_on_every_connection(
+            &registry.pool,
+            &path,
+            "SELECT 1 FROM mcp_servers, mcp_shares LIMIT 1",
+            &[
+                "ALTER TABLE mcp_servers ADD COLUMN later TEXT",
+                "ALTER TABLE mcp_shares ADD COLUMN later TEXT",
+            ],
+        )
+        .await;
+
+        let listed = registry.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "github");
+        assert!(registry.get("github").await.unwrap().is_some());
+        assert_eq!(registry.list_shares().await.unwrap().len(), 1);
+    }
+
+    /// A registry from before servers had a revision gets one each on open,
+    /// and keeps it.
+    #[tokio::test]
+    async fn a_registry_from_before_revisions_gets_one_per_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.db");
+        let old = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE mcp_servers (\
+                id TEXT PRIMARY KEY NOT NULL,\
+                name TEXT NOT NULL UNIQUE,\
+                transport TEXT NOT NULL,\
+                tags TEXT NOT NULL DEFAULT '[]',\
+                enabled TEXT NOT NULL DEFAULT '{}',\
+                imported_from TEXT,\
+                created_at TEXT NOT NULL,\
+                updated_at TEXT NOT NULL\
+            )",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        let before = record("github");
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, name, transport, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&before.id)
+        .bind(&before.name)
+        .bind(serde_json::to_string(&before.transport).unwrap())
+        .bind(before.created_at)
+        .bind(before.updated_at)
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let registry = SqliteRegistry::open(&path).await.unwrap();
+        let revision = registry.get("github").await.unwrap().unwrap().revision;
+        assert!(!revision.is_empty());
+        registry.close().await;
+        let registry = SqliteRegistry::open(&path).await.unwrap();
+        assert_eq!(
+            registry.get("github").await.unwrap().unwrap().revision,
+            revision
+        );
+    }
 
     fn record(name: &str) -> ServerRecord {
         ServerRecord::new(
