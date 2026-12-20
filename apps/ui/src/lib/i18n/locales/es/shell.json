@@ -78,7 +78,9 @@
     "ignoredMore_other": "{{count, number}} más"
   },
   "fork": {
-    "failed": "No se pudo bifurcar ese turno."
+    "failed": "No se pudo bifurcar ese turno.",
+    "ready": "Bifurcación lista",
+    "open": "Abrir"
   },
   "mcp": {
     "saveFailed": "No se pudo guardar {{name}}.",
@@ -200,6 +202,10 @@
     "draftMoved": {
       "message": "Este borrador se movió a otro equipo.",
       "hint": "Comprueba en qué equipo empieza y vuelve a pulsar Iniciar."
+    },
+    "messageTooLong": {
+      "message": "Este mensaje es demasiado largo para enviarlo ({{size}}).",
+      "hint": "Un mensaje puede ocupar como máximo {{max}}. Adjunta el texto como archivo: pégalo en una bandeja vacía, o guárdalo y adjúntalo."
     },
     "stopped": {
       "message": "El cliente se detuvo.",
@@ -440,6 +446,10 @@
     "guardedRevertUnsupported": {
       "message": "Este ordenador no puede verificar el punto de control anterior al turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir."
+    },
+    "mcpEditsUnsupported": {
+      "message": "Este ordenador no puede comprobar los cambios hechos en otro lugar a los servidores MCP.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a guardar."
     },
     "guardedDeleteUnsupported": {
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",

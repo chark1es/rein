@@ -116,6 +116,13 @@ All notable changes to rein are recorded here. The format follows
   reconnecting gets three seconds, as does one whose connection drops while it is being read,
   instead of holding the "saved" answer for 10 to 20 seconds. The others keep the change, as
   before.
+- **The MCP server editor never brings back, overwrites or copies a server.** Saving an editor
+  opened before the server was removed elsewhere no longer recreates it, **Add** with a name that
+  is already used no longer replaces that server's command and credentials, a rename no longer
+  leaves the old server behind (or overwrites one with the new name), and a harness or computer
+  switch flipped elsewhere is no longer switched back by a save. The editor says when the server
+  is gone or changed and offers **Reload**. Older daemons keep the old save, checked against a
+  fresh list first. See [docs/mcp.md](docs/mcp.md).
 - **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
   a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
   copy), a link
@@ -604,6 +611,38 @@ All notable changes to rein are recorded here. The format follows
   proxy wrote (the rightmost `X-Forwarded-For` entry, or `REIN_CONNECT_FORWARDED_FOR_HOPS` from
   the right), not the one the client sent. A relay behind a CDN and a reverse proxy must set
   `REIN_CONNECT_FORWARDED_FOR_HOPS=2` (ADR-218).
+- **The thread view keeps the newest output in sight, and lets you read.** It follows the end
+  whenever anything below grows: the composer gaining lines or a tray, an image decoding, a code
+  block highlighting after the reply ends. Scrolling up even a little (wheel, finger, Page Up,
+  Home, the scrollbar) stops following, so the next token no longer pulls you back; reaching the
+  end, End, or the new **Jump to latest** button follows again.
+- **A late fork or side chat no longer pulls you away.** If you opened something else while a fork
+  or a side chat was being made, you stay there and a toast offers to open it. Pressing Fork twice
+  makes one fork, and a `/btw` question asked just before switching threads no longer clears the
+  other thread's box or words you typed meanwhile.
+- **Nothing you add to a message disappears without a word.** A long paste into a full attachment
+  tray now lands in the box as text, files dropped, picked or captured past the 10-file limit are
+  named in a toast, and a message over the computer's 8 MiB limit says it is too long and keeps the
+  draft instead of failing to send.
+- **A draft's small attachments survive the daemon's daily sweep.** A file up to 768 KiB keeps its
+  bytes with the draft, so reopening the draft a day or more later uploads it again instead of
+  asking you to attach it again. These copies stay within 1.5 MiB across all drafts, give way to
+  draft text and settings when the browser's storage is full, and are forgotten when you sign out.
+- **Saved threads keep saving after the browser closes their storage.** When a phone's WebView or a
+  browser closes the saved-threads database (storage pressure, site data cleared, the app put
+  away), rein opens it again instead of failing every save until a restart, and another tab's
+  upgrade is no longer blocked.
+- **A setting saved in one tab is no longer erased by another.** Shortcuts, notification switches,
+  the sidebar's project order and sorts, thread row items and per-thread tool call modes now save on
+  top of what another tab saved, and update when another tab changes them.
+- **A message sent while a thread rebuilds no longer shows twice.** After a phone cold start or a
+  reconnect that reloads a thread from scratch, the message you had just sent stayed as a second
+  bubble below the transcript; it now shows once.
+- **Chat images are downloaded once.** An image that scrolls back into view, a thread opened again
+  or a viewer paged back and forth uses the copy already downloaded this session (24 MiB on a
+  phone, 96 MiB elsewhere), an image that leaves before it loads stops downloading, and a large
+  image on a slow link fails only when no bytes arrive for 30 seconds. A phone's tray tiles draw a
+  small copy of a photo instead of decoding the whole photo.
 
 ## 2.7.0 — 2026-12-15
 

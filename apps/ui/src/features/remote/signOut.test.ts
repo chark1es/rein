@@ -196,6 +196,24 @@ describe("deleteAccount", () => {
   });
 });
 
+describe("file bytes kept with drafts", () => {
+  it("are forgotten on sign-out, while the drafts keep their references", async () => {
+    const key = "rein.attachments.v1.thread%3Ahost_a%1Fth_1";
+    const blob = { id: "ab".repeat(32), name: "shot.png", mime: "image/png", size: 3 };
+    const reference = { key: "att-1", name: "shot.png", mime: "image/png", size: 3, blob };
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ updatedAt: 1_000, items: [{ ...reference, data: "AQID" }] }),
+    );
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    await signOut();
+    expect(JSON.parse(window.localStorage.getItem(key) ?? "null")).toEqual({
+      updatedAt: 1_000,
+      items: [reference],
+    });
+  });
+});
+
 describe("saved threads", () => {
   it("are all forgotten on sign-out", async () => {
     setConnectClient({ revokeSession: async () => undefined } as never);

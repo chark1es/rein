@@ -18,8 +18,15 @@ import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideC
 import { sideChatStart } from "@/features/sideChats/sideChats";
 import type { Project, ThreadSummary } from "@/gen";
 import { sameFolder } from "@/lib/paths";
-import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
-import { LOCAL_MACHINE } from "@/lib/store/machines";
+import {
+  openWhereStarted,
+  screenMark,
+  sliceFor,
+  summaryOf,
+  threadTarget,
+  useApp,
+} from "@/lib/store/appStore";
+import { LOCAL_MACHINE, stableThreadId } from "@/lib/store/machines";
 import { ComputerMoveDialog } from "./ComputerMoveDialog";
 import { useComputerMove } from "./computerMove";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
@@ -167,11 +174,22 @@ function AskSideForm({ id }: { id: string }) {
   const submit = async () => {
     if (nothingFinished || busy || !question.trim()) return;
     setBusy(true);
+    // The dialog can be closed while the side chat starts: a person who then
+    // opened something else stays there.
+    const mark = screenMark();
+    // Named before the wait, so Open brings the thread's own computer back
+    // to the front if another one came forward meanwhile (ADR-115).
+    const { key } = threadTarget(id);
     const sideChat = await startSideChat(id, start, question);
     setBusy(false);
     if (sideChat) {
       closeSideChatAsk();
-      showSideChat(id, sideChat);
+      openWhereStarted(
+        mark,
+        sideChat,
+        { title: t("thread:sideChat.ready"), openLabel: t("thread:sideChat.open") },
+        () => showSideChat(stableThreadId(id, key), stableThreadId(sideChat, key)),
+      );
     }
   };
 

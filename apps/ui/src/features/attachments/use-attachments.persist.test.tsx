@@ -21,12 +21,22 @@ const daemon = vi.hoisted(() => ({
   commitAs: null as string | null,
   /** Binary listeners of every module copy's frame router. */
   binary: new Set<(data: ArrayBuffer) => void>(),
+  /** How many clients `getClient` handed out, and which one took each request. */
+  clients: 0,
+  via: [] as { type: string; client: number }[],
 }));
 
 vi.mock("./picker", () => ({ pickWithDesktop: () => Promise.resolve([]) }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({
+  getClient: () => {
+    daemon.clients += 1;
+    return clientNumbered(daemon.clients);
+  },
+}));
+
+function clientNumbered(number: number) {
+  return {
     onBinary: (listener: (data: ArrayBuffer) => void) => {
       daemon.binary.add(listener);
       return () => daemon.binary.delete(listener);
@@ -43,6 +53,7 @@ vi.mock("@/lib/store/appStore", () => ({
     },
     request: (request: Request) => {
       daemon.requests.push(request as { type: string });
+      daemon.via.push({ type: request.type, client: number });
       if (daemon.commitAs && request.type === "begin_upload") {
         return Promise.resolve({
           type: "upload_started",
@@ -87,8 +98,8 @@ vi.mock("@/lib/store/appStore", () => ({
       // Uploads stay in flight: the tests look at what is stored meanwhile.
       return new Promise(() => undefined);
     },
-  }),
-}));
+  };
+}
 
 type Hook = typeof import("./use-attachments");
 let latest: ReturnType<Hook["useAttachmentDrafts"]> | undefined;
@@ -155,6 +166,7 @@ beforeEach(() => {
   daemon.swept.clear();
   daemon.commitAs = null;
   daemon.binary.clear();
+  daemon.via = [];
   URL.createObjectURL = vi.fn(() => "blob:preview");
   URL.revokeObjectURL = vi.fn();
 });
@@ -322,16 +334,53 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(latest?.blockedReason).toBeNull();
     soon.unmount();
 
-    // Reopened after the daemon's sweep could have run.
+    // Reopened after the daemon's sweep could have run, and it did: the file
+    // this page still holds goes up again instead of asking for it.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
     daemon.swept.add(ID);
     render(<Probe tray={TRAY} />);
     expect(latest?.blockedReason).toBe(CHECKING);
-    await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
+    await waitFor(() => expect(requested("begin_upload")).toBe(2), SLOW);
+    await waitFor(() => expect(latest?.attachments.map((a) => a.id)).toEqual([ID]), SLOW);
     expect(requested("get_blob")).toBe(1);
-    expect(latest?.attachments).toEqual([]);
-    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+    expect(latest?.failed).toBe(false);
+    expect(latest?.blockedReason).toBeNull();
+  });
+
+  it("keeps a committed small file's bytes, and uploads them again after a sweep", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    const bytes = new Uint8Array([1, 2, 3]);
+    act(() => {
+      latest?.addFiles([new File([bytes], "paste.png", { type: "image/png" })]);
+    });
+    // Stored by reference and with its bytes.
+    await waitFor(() => expect(stored(TRAY)?.[0]?.blob).toMatchObject({ id: ID }), SLOW);
+    await waitFor(() => expect(stored(TRAY)?.[0]?.data).toBe(bytesToBase64(bytes)), SLOW);
+
+    // A reload the next day: the daemon swept the file, the draft kept it.
+    cleanup();
+    daemon.requests = [];
+    daemon.via = [];
+    daemon.swept.add(ID);
+    const NEW_ID = "ef".repeat(32);
+    daemon.commitAs = NEW_ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    const key = latest?.tasks[0]?.key;
+    const submitting = latest?.prepareSubmit();
+    const submission = await submitting;
+    // The send carries the file uploaded again, on the same chip.
+    expect(submission?.attachments.map((attachment) => attachment.id)).toEqual([NEW_ID]);
+    expect(submission?.keys).toEqual([key]);
+    expect(requested("begin_upload")).toBe(1);
+    expect(latest?.failed).toBe(false);
+    // The computer that answered the check took the upload again.
+    const checkedOn = daemon.via.find((call) => call.type === "get_blob")?.client;
+    expect(checkedOn).toBeDefined();
+    expect(daemon.via.find((call) => call.type === "begin_upload")?.client).toBe(checkedOn);
   });
 
   it("keeps a restored reference's missing thumbnail from being asked for", async () => {
@@ -406,16 +455,18 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await expect(prepare?.()).resolves.toMatchObject({ attachments: [{ id: ID }] });
     expect(requested("get_blob")).toBe(1);
 
-    // Past the window again, and the daemon has swept it meanwhile.
+    // Past the window again, and the daemon has swept it meanwhile: the
+    // submit uploads the file this page holds again and sends that.
     vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
     daemon.swept.add(ID);
     let answer: unknown;
     await act(async () => {
       answer = await prepare?.();
     });
-    expect(answer).toBeNull();
+    expect(answer).toMatchObject({ attachments: [{ id: ID }] });
     expect(requested("get_blob")).toBe(2);
-    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+    expect(requested("begin_upload")).toBe(2);
+    expect(latest?.blockedReason).toBeNull();
   });
 
   it("submits nothing while an upload is still running", async () => {

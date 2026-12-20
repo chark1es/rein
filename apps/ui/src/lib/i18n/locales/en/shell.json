@@ -77,7 +77,9 @@
     "ignoredMore_other": "{{count, number}} more"
   },
   "fork": {
-    "failed": "Couldn't fork that turn."
+    "failed": "Couldn't fork that turn.",
+    "ready": "Fork ready",
+    "open": "Open"
   },
   "mcp": {
     "saveFailed": "Couldn't save {{name}}.",
@@ -194,6 +196,10 @@
     "draftMoved": {
       "message": "This draft moved to another computer.",
       "hint": "Check which computer it starts on, then press Start again."
+    },
+    "messageTooLong": {
+      "message": "This message is too long to send ({{size}}).",
+      "hint": "A message can be at most {{max}}. Attach the text as a file instead: paste it into an empty tray, or save it and attach it."
     },
     "stopped": {
       "message": "The client stopped.",
@@ -434,6 +440,10 @@
     "guardedRevertUnsupported": {
       "message": "This computer cannot verify the pre-turn checkpoint.",
       "hint": "Update rein on that computer and try Revert again."
+    },
+    "mcpEditsUnsupported": {
+      "message": "This computer can't check MCP server edits made elsewhere.",
+      "hint": "Update rein on that computer and save again."
     },
     "guardedDeleteUnsupported": {
       "message": "This computer can't safely delete a file a turn created yet.",

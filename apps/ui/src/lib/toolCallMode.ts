@@ -15,6 +15,7 @@
 import { useSyncExternalStore } from "react";
 
 import type { TurnItem, TurnStatusOrRunning } from "@/lib/store/projection";
+import { storedSetting } from "@/lib/storedSetting";
 
 export const TOOL_CALL_MODES = ["all", "hide-successful", "hide-all", "zen"] as const;
 export type ToolCallMode = (typeof TOOL_CALL_MODES)[number];
@@ -81,13 +82,36 @@ function readThreadOverrides(store: StorageLike | null = storage()): Map<string,
   return overrides;
 }
 
-let deviceMode: ToolCallMode = readToolCallMode();
-let threadModes: Map<string, ToolCallMode> = readThreadOverrides();
 const listeners = new Set<() => void>();
 
 function notify(): void {
   for (const listener of listeners) listener();
 }
+
+// Both are kept current across tabs (`storedSetting`): a change starts from
+// what is stored now, so another tab's thread choices stay.
+const storedMode = storedSetting<ToolCallMode>({
+  key: TOOL_CALL_MODE_KEY,
+  read: () => readToolCallMode(),
+  write: (value) => storage()?.setItem(TOOL_CALL_MODE_KEY, value),
+  onChange: () => {
+    deviceMode = storedMode.get();
+    notify();
+  },
+});
+const storedThreadModes = storedSetting<Map<string, ToolCallMode>>({
+  key: THREAD_TOOL_CALL_MODES_KEY,
+  read: () => readThreadOverrides(),
+  write: (value) =>
+    storage()?.setItem(THREAD_TOOL_CALL_MODES_KEY, JSON.stringify(Object.fromEntries(value))),
+  onChange: () => {
+    threadModes = storedThreadModes.get();
+    notify();
+  },
+});
+
+let deviceMode: ToolCallMode = storedMode.get();
+let threadModes: Map<string, ToolCallMode> = storedThreadModes.get();
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
@@ -99,13 +123,8 @@ export function toolCallMode(): ToolCallMode {
 }
 
 export function setToolCallMode(next: ToolCallMode): void {
-  deviceMode = next;
-  try {
-    storage()?.setItem(TOOL_CALL_MODE_KEY, next);
-  } catch {
-    // Non-fatal: the choice still applies for this session.
-  }
-  notify();
+  // A refused write still applies for this session.
+  storedMode.update(() => next);
 }
 
 /** The mode a thread shows: its override on this device, else the device setting. */
@@ -123,21 +142,17 @@ export function threadToolCallOverride(threadId: string): ToolCallMode | null {
  * setting itself clears the override, so the thread follows later changes.
  */
 export function setThreadToolCallMode(threadId: string, next: ToolCallMode | null): void {
-  const updated = new Map(threadModes);
-  updated.delete(threadId);
-  if (next !== null && next !== deviceMode) updated.set(threadId, next);
-  while (updated.size > MAX_THREAD_OVERRIDES) {
-    const oldest = updated.keys().next().value;
-    if (oldest === undefined) break;
-    updated.delete(oldest);
-  }
-  threadModes = updated;
-  try {
-    storage()?.setItem(THREAD_TOOL_CALL_MODES_KEY, JSON.stringify(Object.fromEntries(updated)));
-  } catch {
-    // Non-fatal.
-  }
-  notify();
+  storedThreadModes.update((latest) => {
+    const updated = new Map(latest);
+    updated.delete(threadId);
+    if (next !== null && next !== deviceMode) updated.set(threadId, next);
+    while (updated.size > MAX_THREAD_OVERRIDES) {
+      const oldest = updated.keys().next().value;
+      if (oldest === undefined) break;
+      updated.delete(oldest);
+    }
+    return updated;
+  });
 }
 
 export function useToolCallMode(): ToolCallMode {
@@ -166,9 +181,8 @@ export function useThreadToolCallOverride(threadId: string): ToolCallMode | null
 
 /** Reloads both values from storage (tests). */
 export function reloadToolCallModes(): void {
-  deviceMode = readToolCallMode();
-  threadModes = readThreadOverrides();
-  notify();
+  storedMode.reload();
+  storedThreadModes.reload();
 }
 
 function hasWords(item: TurnItem): boolean {

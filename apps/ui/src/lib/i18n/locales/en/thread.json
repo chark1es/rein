@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "Thread stream",
+    "jumpToLatest": "Jump to latest",
     "sending": "Sending…",
     "sent": "Sent",
     "waiting": "Waiting for connection",
@@ -591,6 +592,8 @@
   },
   "sideChat": {
     "pick": "Side chat",
+    "ready": "Side chat ready",
+    "open": "Open",
     "newQuestion": "New side question",
     "none": "No side chats yet",
     "openAsThread": "Open as a thread",
@@ -692,5 +695,10 @@
     "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
     "removeFailed": "Remove the attachment that could not be attached.",
     "checking": "Checking the attachments are still on the computer…"
+  },
+  "attachmentsLeftOut": {
+    "title_one": "{{count, number}} file was not attached",
+    "title_other": "{{count, number}} files were not attached",
+    "description": "A message can carry {{max}} attachments. Remove one to add more."
   }
 }

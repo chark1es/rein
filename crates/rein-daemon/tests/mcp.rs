@@ -407,6 +407,97 @@ fn http_server(url: String) -> McpServerInput {
     }
 }
 
+/// WP57: the daemon says it answers the editor's `create` and `update`, and
+/// routes them to the hub: a taken name and a removed server are refused
+/// with the codes the editor reads, and nothing is written.
+#[tokio::test]
+async fn the_mcp_editor_requests_reach_the_hub_and_refuse_with_typed_codes() {
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    let hello = client
+        .request(ClientRequest::Hello {
+            protocol_version: rein_protocol::PROTOCOL_VERSION,
+            device: DeviceInfo {
+                device_id: DeviceId::new("dev_mcp"),
+                name: "mcp integration test".into(),
+                platform: "linux".into(),
+                app_version: "0.1.0".into(),
+            },
+        })
+        .await
+        .expect("hello");
+    assert!(
+        matches!(
+            hello,
+            ResponseBody::Hello {
+                mcp_edits: true,
+                ..
+            }
+        ),
+        "{hello:?}"
+    );
+
+    let input = http_server("http://127.0.0.1:9/mcp".into());
+    let server = match client
+        .mcp(McpRequest::Create {
+            input: input.clone(),
+        })
+        .await
+        .expect("create")
+    {
+        ResponseBody::McpServer { server } => server,
+        other => panic!("unexpected create response: {other:?}"),
+    };
+    let taken = client
+        .mcp(McpRequest::Create { input })
+        .await
+        .expect_err("a taken name is refused");
+    assert_eq!(taken.code, rein_protocol::ProtoErrorCode::Conflict);
+
+    let expected = rein_protocol::McpServerExpected {
+        name: server.name.clone(),
+        transport: server.transport.clone(),
+        revision: server.revision.clone(),
+    };
+    match client
+        .mcp(McpRequest::Update {
+            id: server.id.clone(),
+            expected: expected.clone(),
+            patch: rein_protocol::McpServerPatch {
+                name: Some("renamed".into()),
+                transport: None,
+            },
+        })
+        .await
+        .expect("rename")
+    {
+        ResponseBody::McpServer { server: renamed } => {
+            assert_eq!(renamed.id, server.id);
+            assert_eq!(renamed.name, "renamed");
+        }
+        other => panic!("unexpected update response: {other:?}"),
+    }
+    client
+        .mcp(McpRequest::Remove {
+            name: "renamed".into(),
+        })
+        .await
+        .expect("remove");
+    let gone = client
+        .mcp(McpRequest::Update {
+            id: server.id.clone(),
+            expected,
+            patch: rein_protocol::McpServerPatch::default(),
+        })
+        .await
+        .expect_err("a removed server is not brought back");
+    assert_eq!(gone.code, rein_protocol::ProtoErrorCode::NotFound);
+    match client.mcp(McpRequest::ListServers).await.expect("list") {
+        ResponseBody::McpServers { servers } => assert!(servers.is_empty()),
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn mcp_servers_round_trip_through_the_protocol() {
     let daemon = boot().await;

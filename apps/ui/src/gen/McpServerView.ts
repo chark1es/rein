@@ -69,4 +69,12 @@ sync?: McpServerSync,
  * (ADR-149). Older daemons omit it (clients read a missing value as
  * on); they have no apps.
  */
-apps_enabled: boolean, };
+apps_enabled: boolean, 
+/**
+ * Which upstream this is: an opaque id that changes whenever the
+ * endpoint or one of its secret values changes, and is kept by a rename
+ * (ADR-149). An editor sends it back in [`McpServerExpected`] so a save
+ * is refused when the server changed elsewhere since the editor opened.
+ * Older daemons omit it.
+ */
+revision?: string, };

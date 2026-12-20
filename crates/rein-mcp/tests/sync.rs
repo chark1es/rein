@@ -3628,3 +3628,86 @@ async fn a_sync_rename_keeps_the_upstream_revision_its_apps_are_bound_to() {
         changed.revision
     );
 }
+
+/// WP57: the editor's rename keeps the server's id, so the other machine
+/// sees a rename (the old name gone, the value kept), and an editor still
+/// open on one machine after the server was removed on another brings
+/// nothing back on either.
+#[tokio::test]
+async fn an_editor_rename_syncs_as_a_rename_and_a_stale_edit_brings_nothing_back() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .create(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+
+    let view = a.hub.server("github").await.unwrap();
+    let expected = |view: &rein_protocol::McpServerView| rein_protocol::McpServerExpected {
+        name: view.name.clone(),
+        transport: view.transport.clone(),
+        revision: view.revision.clone(),
+    };
+    a.hub
+        .update(
+            &view.id,
+            &expected(&view),
+            rein_protocol::McpServerPatch {
+                name: Some("gh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let names: Vec<String> = b
+        .hub
+        .list_servers()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|view| view.name)
+        .collect();
+    assert_eq!(names, vec!["gh".to_owned()], "renamed, not copied");
+    assert_eq!(value_of(&b, "gh").await, Some(token("a")));
+
+    // B's editor opened, then A removes the server and B hears of it.
+    let on_b = b.hub.server("gh").await.unwrap();
+    a.hub.remove("gh").await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let refused = b
+        .hub
+        .handle_request(rein_protocol::McpRequest::Update {
+            id: on_b.id.clone(),
+            expected: expected(&on_b),
+            patch: rein_protocol::McpServerPatch {
+                transport: Some(McpTransportInput::Stdio {
+                    command: "uvx".into(),
+                    args: vec!["--stdio".into()],
+                    cwd: None,
+                    env: vec![McpSecretInput {
+                        name: "TOKEN".into(),
+                        value: None,
+                    }],
+                }),
+                ..Default::default()
+            },
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(rein_mcp::hub::HubError::NotFound(_))),
+        "{:?}",
+        refused.err()
+    );
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert!(b.hub.list_servers().await.unwrap().is_empty());
+    assert!(a.hub.list_servers().await.unwrap().is_empty());
+}

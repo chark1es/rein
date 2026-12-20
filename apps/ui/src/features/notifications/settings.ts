@@ -9,6 +9,7 @@
  */
 
 import { useSyncExternalStore } from "react";
+import { storedSetting } from "@/lib/storedSetting";
 
 export type NotificationSettingKey = "approvals" | "finishedTurns" | "hostOffline";
 
@@ -51,23 +52,33 @@ function read(): NotificationSettings {
   }
 }
 
-let current: NotificationSettings =
-  typeof window === "undefined" ? { ...NOTIFICATION_DEFAULTS } : read();
-
 const listeners = new Set<() => void>();
+
+// Another tab's change is kept, and reaches this one (`storedSetting`).
+const stored = storedSetting<NotificationSettings>({
+  key: STORAGE_KEY,
+  read: () => (typeof window === "undefined" ? { ...NOTIFICATION_DEFAULTS } : read()),
+  write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
+  onChange: () => {
+    current = stored.get();
+    for (const listener of listeners) listener();
+  },
+});
+
+let current: NotificationSettings = stored.get();
 
 export function getNotificationSettings(): NotificationSettings {
   return current;
 }
 
 export function setNotificationSetting(key: NotificationSettingKey, enabled: boolean): void {
-  current = { ...current, [key]: enabled };
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
-  } catch {
-    // Non-fatal: the choice still applies for this session.
-  }
-  for (const listener of listeners) listener();
+  // A refused write still applies for this session.
+  stored.update((latest) => ({ ...latest, [key]: enabled }));
+}
+
+/** Reads the stored choices again (tests). */
+export function reloadNotificationSettings(): void {
+  stored.reload();
 }
 
 export function useNotificationSettings(): NotificationSettings {

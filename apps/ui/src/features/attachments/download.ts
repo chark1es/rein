@@ -12,7 +12,12 @@ export type DownloadedBlob = {
   thumbnail: boolean;
 };
 
-const DOWNLOAD_TIMEOUT_MS = 30_000;
+/**
+ * How long a download may go without a chunk before it counts as stalled.
+ * An idle limit, not a total one: a large original on a slow link keeps
+ * going as long as its bytes keep coming.
+ */
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 
 /**
  * Streams one blob (or its thumbnail) from the daemon.
@@ -75,6 +80,14 @@ export async function downloadBlob(
       return;
     }
 
+    const armIdle = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(
+        () => finish(new Error(i18n.t("thread:attachments.stalled"))),
+        DOWNLOAD_IDLE_TIMEOUT_MS,
+      );
+    };
+
     off = router.listen(download.stream_id, (frame) => {
       if (frame.kind !== BinaryKind.BlobChunk) return;
       if (frame.payload.length > 0) {
@@ -82,13 +95,12 @@ export async function downloadBlob(
         received += frame.payload.length;
       }
       if (received >= download.size) finish();
+      // Each chunk proves the download is alive.
+      else if (!settled) armIdle();
     });
     if (settled) return;
 
-    timer = setTimeout(
-      () => finish(new Error(i18n.t("thread:attachments.stalled"))),
-      DOWNLOAD_TIMEOUT_MS,
-    );
+    armIdle();
 
     // An empty blob has no chunk to wait for.
     if (download.size === 0) finish();
@@ -109,18 +121,6 @@ export async function blobExists(client: ReinClient, id: AttachmentId): Promise<
     if (toProtoError(error).code === "not_found") return false;
     throw error;
   }
-}
-
-/** Fetches a blob and wraps it in an object URL the UI can render. */
-export async function blobObjectUrl(
-  client: ReinClient,
-  id: AttachmentId,
-  thumbnail = false,
-): Promise<string> {
-  const download = await downloadBlob(client, id, { thumbnail });
-  return URL.createObjectURL(
-    new Blob([new Uint8Array(download.bytes).buffer], { type: download.mime }),
-  );
 }
 
 /** Downloads a blob to the user's machine through a temporary anchor. */
