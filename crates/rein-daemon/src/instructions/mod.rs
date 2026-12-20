@@ -105,8 +105,9 @@ impl InstructionDelivery {
     }
 
     /// A session started. `applied` is the live session's own answer;
-    /// `fresh` says it opened a new provider conversation, whose record is
-    /// made from this launch.
+    /// `fresh` says the conversation's record is made from this launch: a
+    /// new provider conversation, or a channel that replaces what the
+    /// conversation held (ADR-244).
     pub fn launched(&mut self, fp: Option<&str>, applied: bool, fresh: bool) {
         match fp.filter(|_| applied) {
             Some(fp) => {
@@ -599,6 +600,7 @@ impl InstructionService {
         let session = self.compose_for(project, context_window);
         let composed = &session.composed;
         let claude = harness == HarnessKind::ClaudeCode;
+        let channel = view_channel(harness, thread.and_then(|facts| facts.channel_applied));
         let thread = match thread {
             Some(facts) => {
                 let applied = facts.channel_applied.unwrap_or(claude);
@@ -626,21 +628,31 @@ impl InstructionService {
             project: session.project.clone(),
             fp: composed.fp.clone(),
             blocks: composed.blocks.clone(),
-            text: if claude {
-                composed.block.clone()
-            } else {
+            text: if channel == InstructionChannel::FirstMessage {
                 composed.fallback()
-            },
-            channel: if claude {
-                InstructionChannel::SystemPrompt
             } else {
-                InstructionChannel::FirstMessage
+                composed.block.clone()
             },
+            channel,
             harness_files: workspace
                 .map(|workspace| harness_files(harness, Path::new(workspace)))
                 .unwrap_or_default(),
             thread,
         })
+    }
+}
+
+/// How a session of `harness` takes the block (ADR-244): a live session's
+/// own answer when there is one, else the channel the harness offers when
+/// its CLI supports it. A generic ACP agent has one only if it advertises it,
+/// which only a live session knows.
+fn view_channel(harness: HarnessKind, live: Option<bool>) -> InstructionChannel {
+    use rein_harness::InstructionChannelKind as Kind;
+    match (live, rein_harness::instruction_channel_kind(harness)) {
+        (Some(false), _) | (None, None) => InstructionChannel::FirstMessage,
+        (_, Some(Kind::SystemPrompt)) | (Some(true), None) => InstructionChannel::SystemPrompt,
+        (_, Some(Kind::DeveloperContext)) => InstructionChannel::DeveloperContext,
+        (_, Some(Kind::SessionEntry)) => InstructionChannel::SessionEntry,
     }
 }
 
@@ -857,10 +869,29 @@ mod tests {
             .unwrap();
         assert!(!view.text.contains("Answer briefly."), "{}", view.text);
         assert!(view.text.contains("Rust only."));
-        assert_eq!(view.channel, InstructionChannel::FirstMessage);
+        // Codex takes the block as developer context (ADR-244).
+        assert_eq!(view.channel, InstructionChannel::DeveloperContext);
         // The service reopens with its rows.
         let reopened = InstructionService::open(service.layers.clone(), "host".into()).await;
         assert_eq!(reopened.get(&project).await.unwrap().body, "Rust only.");
+    }
+
+    #[test]
+    fn the_view_names_each_harness_channel_and_a_live_sessions_own_answer_wins() {
+        use InstructionChannel::*;
+        assert_eq!(view_channel(HarnessKind::ClaudeCode, None), SystemPrompt);
+        assert_eq!(view_channel(HarnessKind::Codex, None), DeveloperContext);
+        assert_eq!(view_channel(HarnessKind::Opencode, None), SessionEntry);
+        assert_eq!(view_channel(HarnessKind::Antigravity, None), SystemPrompt);
+        // A generic agent has one only if a live session says so.
+        assert_eq!(view_channel(HarnessKind::Acp, None), FirstMessage);
+        assert_eq!(view_channel(HarnessKind::Acp, Some(true)), SystemPrompt);
+        // An old Codex, a refusal or a failed file: the message.
+        assert_eq!(view_channel(HarnessKind::Codex, Some(false)), FirstMessage);
+        assert_eq!(
+            view_channel(HarnessKind::ClaudeCode, Some(false)),
+            FirstMessage
+        );
     }
 
     /// Titles, commit messages and pull request text are rein's own jobs:

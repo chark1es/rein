@@ -85,7 +85,9 @@
     },
     "channel": {
       "system_prompt": "Se añade al prompt del sistema de {{harness}}",
-      "first_message": "Se envía con el primer mensaje de cada sesión"
+      "first_message": "Se envía con el primer mensaje de cada sesión",
+      "developer_context": "Contexto de desarrollador en la conversación de {{harness}}, enviado con el primer turno de cada sesión",
+      "session_entry": "Se guarda con la sesión de {{harness}} como sus instrucciones"
     }
   },
   "thread": {

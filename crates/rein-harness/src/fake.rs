@@ -448,6 +448,9 @@ pub struct FakeHarness {
     /// Sessions start without their instructions, as Claude Code does when
     /// its instructions file cannot be written.
     drop_session_instructions: bool,
+    /// A non-Claude kind whose sessions take a handed block through a
+    /// native channel that replaces the conversation's (ADR-244).
+    native_instruction_channel: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     native_history: Option<NativeHistory>,
@@ -1092,6 +1095,7 @@ impl Default for FakeHarness {
             stable_instructions: None,
             suggestion_gates: None,
             drop_session_instructions: false,
+            native_instruction_channel: false,
             sent_prompts: None,
             native_history: None,
             session_settings: None,
@@ -1632,6 +1636,15 @@ impl FakeHarness {
     /// that it did not receive them.
     pub fn with_session_instructions_dropped(mut self) -> Self {
         self.drop_session_instructions = true;
+        self
+    }
+
+    /// Takes a handed instruction block through a native channel, as the
+    /// Codex, OpenCode and Antigravity adapters do (ADR-244): the session
+    /// answers `true` from `instruction_channel_applied` and
+    /// `instruction_channel_replaces` whenever it was given one.
+    pub fn with_native_instruction_channel(mut self) -> Self {
+        self.native_instruction_channel = true;
         self
     }
 
@@ -2583,11 +2596,16 @@ impl Harness for FakeHarness {
         // Like the real adapters: only a Claude Code session has a channel
         // for instructions (ADR-242); every other kind answers `false` and
         // gets them in a user message.
-        let instructions_applied = self.kind == HarnessKind::ClaudeCode
-            && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
-            && !self.drop_session_instructions;
+        let native_channel = self.native_instruction_channel
+            && self.kind != HarnessKind::ClaudeCode
+            && spec.stable_instructions.is_some();
+        let instructions_applied = native_channel
+            || (self.kind == HarnessKind::ClaudeCode
+                && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
+                && !self.drop_session_instructions);
         Ok(Box::new(FakeSession {
             instructions_applied,
+            channel_replaces: native_channel,
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
@@ -2679,6 +2697,8 @@ pub struct FakeSession {
     reject_after_history: bool,
     /// Whether the session received its session instructions.
     instructions_applied: bool,
+    /// Whether its channel replaced what the conversation held.
+    channel_replaces: bool,
     kind: HarnessKind,
     workspace: PathBuf,
     /// The id this session reported, so the daemon can tag provider boundaries
@@ -2874,6 +2894,10 @@ impl HarnessSession for FakeSession {
 
     fn instruction_channel_applied(&self) -> bool {
         self.instructions_applied
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        self.channel_replaces
     }
 
     fn session_id(&self) -> Option<String> {

@@ -85,7 +85,9 @@
     },
     "channel": {
       "system_prompt": "{{harness}} のシステムプロンプトに追加",
-      "first_message": "各セッションの最初のメッセージと一緒に送信"
+      "first_message": "各セッションの最初のメッセージと一緒に送信",
+      "developer_context": "{{harness}} の会話内の開発者コンテキスト。各セッションの最初のターンで送信",
+      "session_entry": "{{harness}} のセッションに指示として保存"
     }
   },
   "thread": {
