@@ -64,6 +64,21 @@ export type TerminalQueryParser = {
 };
 
 /** A CSI, DCS or OSC sequence reduced to what identifies it. */
+/**
+ * First answer ordinal for a query that a snapshot carried unfinished.
+ *
+ * A snapshot that ends inside a query (`ESC[6`) lets this viewer answer when
+ * the next chunk completes it (ADR-197). The viewer never parsed the queries
+ * that started before it in the same chunk, so it cannot know the query's
+ * ordinal there. It names the answer by the snapshot's position and an
+ * ordinal from this range, which no viewer that parsed the chunk raw uses:
+ * it cannot collide with another query's answer, the daemon still lets a
+ * viewer that has the chunk raw answer instead, and viewers that started
+ * from the same snapshot share it. The daemon uses the same value
+ * (`SNAPSHOT_ORDINAL_BASE` in `session.rs`).
+ */
+export const SNAPSHOT_ORDINAL_BASE = 2 ** 19;
+
 type QuerySignature =
   | {
       kind: "csi";
@@ -99,9 +114,13 @@ type ParsingChunk = {
    * chunk was parsed, with the chunk that carried its first byte. Only the
    * first hook of the chunk can be it.
    */
-  carried: { signature: QuerySignature; position: number } | null;
+  carried: { signature: QuerySignature; position: number; fromSnapshot: boolean } | null;
   /** Position of the hook currently running, or null for the chunk. */
   hookPosition: number | null;
+  /** Whether the hook currently running answers a query a snapshot carried. */
+  hookCarried: boolean;
+  /** Whether this chunk is a snapshot. */
+  snapshot: boolean;
   /**
    * A snapshot starts here: forget the output before it once its parse begins.
    *
@@ -120,6 +139,8 @@ type PendingEscape = {
   text: string;
   /** The output chunk that carried its start. */
   startPosition: number;
+  /** Whether a snapshot carried it (it began in the snapshot's tail). */
+  fromSnapshot: boolean;
 };
 
 /**
@@ -159,6 +180,8 @@ export class TerminalQueryTracker {
   private readonly chunks: ParsingChunk[] = [];
   /** Next ordinal for each chunk that has started a query. */
   private readonly ordinals = new Map<number, number>();
+  /** Next ordinal, above [`SNAPSHOT_ORDINAL_BASE`], for each snapshot's carried query. */
+  private readonly carriedOrdinals = new Map<number, number>();
   /** The sequence still open at the end of the last chunk handed in. */
   private pending: PendingEscape | null = null;
   private nextMark = 0;
@@ -194,30 +217,67 @@ export class TerminalQueryTracker {
    */
   beginChunk(seq: number, data?: Uint8Array): void {
     const snapshot = this.resetAtSeq === seq;
-    if (snapshot) this.resetAtSeq = null;
+    if (snapshot) {
+      this.resetAtSeq = null;
+      this.carriedOrdinals.delete(seq);
+    }
     let carried: ParsingChunk["carried"] = null;
     if (data) {
       // The sequence that was open before this chunk takes its start from the
       // chunk that carried its first byte; this chunk only completes it.
       const decoded = decodeUtf8(data, this.utf8, seq);
-      this.utf8 = decoded.open;
-      const scan = scanOutput(seq, decoded.text, this.pending, decoded.firstStart);
-      this.pending = scan.pending;
+      // A character the snapshot ended inside is part of its tail too.
+      this.utf8 =
+        snapshot && decoded.open?.start === seq
+          ? { ...decoded.open, fromSnapshot: true }
+          : decoded.open;
+      const scan = scanOutput(
+        seq,
+        decoded.text,
+        this.pending,
+        decoded.firstStart,
+        decoded.firstFromSnapshot,
+      );
+      // A snapshot's bytes end with the sequence the output stopped inside;
+      // it begins there, after the snapshot's leading CAN.
+      this.pending =
+        snapshot && scan.pending?.startPosition === seq
+          ? { ...scan.pending, fromSnapshot: true }
+          : scan.pending;
       carried = scan.carried;
     }
-    this.chunks.push({ seq, carried, hookPosition: null, resets: snapshot });
+    this.chunks.push({
+      seq,
+      carried,
+      hookPosition: null,
+      hookCarried: false,
+      resets: snapshot,
+      snapshot,
+    });
     this.applyDeferredReset();
+  }
+
+  /**
+   * Whether the chunk xterm is parsing (or parses next) is a snapshot.
+   *
+   * A snapshot restores focus reporting (`?1004h`), and xterm reports its
+   * focus right away when it parses that. The program asked for the report
+   * when it turned the mode on, so the controller drops it.
+   */
+  parsingSnapshot(): boolean {
+    return this.chunks[0]?.snapshot === true;
   }
 
   /** Records that xterm finished parsing the oldest outstanding chunk. */
   endChunk(): void {
     this.chunks.shift();
     this.applyDeferredReset();
-    if (this.ordinals.size > 16) {
+    for (const ordinals of [this.ordinals, this.carriedOrdinals]) {
+      if (ordinals.size <= 16) continue;
       const keep = this.pending?.startPosition;
-      for (const position of this.ordinals.keys()) {
-        if (this.ordinals.size <= 16) break;
-        if (position !== keep) this.ordinals.delete(position);
+      for (const position of ordinals.keys()) {
+        if (ordinals.size <= 16) break;
+        if (position !== keep) ordinals.delete(position);
       }
     }
   }
@@ -249,6 +309,7 @@ export class TerminalQueryTracker {
     if (!chunk) return;
     const matches = chunk.carried !== null && sameSignature(chunk.carried.signature, signature);
     chunk.hookPosition = matches && chunk.carried ? chunk.carried.position : chunk.seq;
+    chunk.hookCarried = matches && chunk.carried ? chunk.carried.fromSnapshot : false;
     chunk.carried = null;
   }
 
@@ -257,9 +318,17 @@ export class TerminalQueryTracker {
     this.applyDeferredReset();
     const chunk = this.chunks[0];
     const position = chunk?.hookPosition ?? chunk?.seq ?? 0;
-    const ordinal = this.ordinals.get(position) ?? 0;
-    this.ordinals.set(position, ordinal + 1);
-    this.expected.push({ mark: ++this.nextMark, pattern, position, ordinal });
+    // A query a snapshot carried is named from its own range: this viewer
+    // cannot count the queries that started before it in that chunk.
+    const ordinals = chunk?.hookCarried ? this.carriedOrdinals : this.ordinals;
+    const ordinal = ordinals.get(position) ?? 0;
+    ordinals.set(position, ordinal + 1);
+    this.expected.push({
+      mark: ++this.nextMark,
+      pattern,
+      position,
+      ordinal: chunk?.hookCarried ? SNAPSHOT_ORDINAL_BASE + ordinal : ordinal,
+    });
   }
 
   /**
@@ -365,19 +434,24 @@ function scanOutput(
   data: string,
   carriedIn: PendingEscape | null,
   firstStart: number | null,
+  firstFromSnapshot = false,
 ): { carried: ParsingChunk["carried"]; pending: PendingEscape | null } {
   let kind: PendingEscape["kind"] | "ground" = carriedIn?.kind ?? "ground";
   let text = carriedIn?.text ?? "";
   let startPosition = carriedIn?.startPosition ?? seq;
+  let fromSnapshot = carriedIn?.fromSnapshot ?? false;
   let truncated = false;
   let carried: ParsingChunk["carried"] = null;
   /** The chunk that began the code point currently being scanned. */
   let codePointStart = firstStart ?? seq;
+  /** Whether a snapshot's tail began that code point. */
+  let codePointFromSnapshot = firstFromSnapshot;
 
   const begin = (next: PendingEscape["kind"], initial = "\x1b", at = seq) => {
     kind = next;
     text = initial;
     startPosition = at;
+    fromSnapshot = false;
     truncated = false;
   };
   const append = (char: string) => {
@@ -391,16 +465,18 @@ function scanOutput(
   const finish = () => {
     if (startPosition !== seq && !truncated && !carried) {
       const signature = signatureOf(text);
-      if (signature) carried = { signature, position: startPosition };
+      if (signature) carried = { signature, position: startPosition, fromSnapshot };
     }
     kind = "ground";
     text = "";
+    fromSnapshot = false;
     truncated = false;
   };
   /** Abandons whatever is open without letting it match a later hook. */
   const cancel = () => {
     kind = "ground";
     text = "";
+    fromSnapshot = false;
     truncated = false;
   };
 
@@ -409,7 +485,14 @@ function scanOutput(
     // began; its sequence is named by that earlier chunk. Every later code
     // point in this chunk starts here.
     const startedIn = codePointStart;
+    const startedInSnapshot = codePointFromSnapshot;
     codePointStart = seq;
+    codePointFromSnapshot = false;
+    /** Opens a sequence with a C1 control, named where its first byte arrived. */
+    const beginC1 = (next: PendingEscape["kind"], initial: string) => {
+      begin(next, initial, startedIn);
+      fromSnapshot = startedInSnapshot;
+    };
     const code = char.codePointAt(0) ?? 0;
 
     // CAN, SUB and the C1 controls xterm executes return to ground from every
@@ -430,22 +513,21 @@ function scanOutput(
       continue;
     }
     if (code === 0x9b) {
-      begin("csi", "\x1b[", startedIn);
+      beginC1("csi", "\x1b[");
       continue;
     }
     if (code === 0x90) {
-      begin("dcs", "\x1bP", startedIn);
+      beginC1("dcs", "\x1bP");
       continue;
     }
     if (code === 0x9d) {
-      begin("osc", "\x1b]", startedIn);
+      beginC1("osc", "\x1b]");
       continue;
     }
     if (code === 0x98 || code === 0x9e || code === 0x9f) {
-      begin(
+      beginC1(
         "string",
         `\x1b${String.fromCharCode(code === 0x98 ? 0x58 : code === 0x9e ? 0x5e : 0x5f)}`,
-        startedIn,
       );
       continue;
     }
@@ -534,7 +616,7 @@ function scanOutput(
   }
 
   if (kind === "ground") return { carried, pending: null };
-  return { carried, pending: { kind, text, startPosition } };
+  return { carried, pending: { kind, text, startPosition, fromSnapshot } };
 }
 
 /** The signature of a completed escape sequence, or null for other escapes. */
@@ -606,6 +688,8 @@ type Utf8Open = {
   bytes: number[];
   /** Chunk that carried the lead byte. */
   start: number;
+  /** Whether a snapshot carried the lead byte (it ended the snapshot). */
+  fromSnapshot?: boolean;
 };
 
 /**
@@ -627,22 +711,34 @@ function decodeUtf8(
   data: Uint8Array,
   open: Utf8Open | null,
   seq: number,
-): { text: string; firstStart: number | null; open: Utf8Open | null } {
+): {
+  text: string;
+  firstStart: number | null;
+  firstFromSnapshot: boolean;
+  open: Utf8Open | null;
+} {
   let text = "";
   let firstStart: number | null = null;
+  let firstFromSnapshot = false;
   let firstDecoded = false;
   let bytes = open ? [...open.bytes] : [];
   let start = open?.start ?? seq;
+  let fromSnapshot = open?.fromSnapshot ?? false;
   let index = 0;
 
   const emit = (codepoint: number) => {
     const beganIn = start;
+    const beganInSnapshot = fromSnapshot;
     bytes = [];
     start = seq;
+    fromSnapshot = false;
     text += String.fromCodePoint(codepoint);
     if (!firstDecoded) {
       firstDecoded = true;
-      if (beganIn !== seq) firstStart = beganIn;
+      if (beganIn !== seq) {
+        firstStart = beganIn;
+        firstFromSnapshot = beganInSnapshot;
+      }
     }
   };
 
@@ -655,6 +751,7 @@ function decodeUtf8(
         // from ground on the next pass, as xterm does.
         bytes = [];
         start = seq;
+        fromSnapshot = false;
         continue;
       }
       bytes.push(byte);
@@ -666,6 +763,7 @@ function decodeUtf8(
         // The sequence is complete but illegal; xterm produces no code point.
         bytes = [];
         start = seq;
+        fromSnapshot = false;
       }
       continue;
     }
@@ -681,13 +779,15 @@ function decodeUtf8(
     }
     bytes = [byte];
     start = seq;
+    fromSnapshot = false;
     index += 1;
   }
 
   return {
     text,
     firstStart,
-    open: bytes.length > 0 ? { bytes, start } : null,
+    firstFromSnapshot,
+    open: bytes.length > 0 ? { bytes, start, fromSnapshot } : null,
   };
 }
 

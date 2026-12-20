@@ -28,11 +28,17 @@ carries the state a program set, so a full-screen program keeps working (ADR-197
   focus reports, the scroll region, the cursor's shape and visibility, the window title and the
   current colours carry over;
 - output that stopped in the middle of a colour code, a title or a multi-byte character continues
-  correctly instead of printing as text. An unfinished sequence over 4 KiB is dropped rather than
-  carried.
+  correctly instead of printing as text, on new and older apps alike. An unfinished sequence over
+  4 KiB is dropped rather than carried;
+- a device taller than the others (a desktop next to a phone) gets the cursor on the shell's line,
+  and leaving a full-screen program brings back the shell's colours and cursor;
+- a question the program asked the terminal that the screen cut in half is answered once, by one
+  device.
 
-Each terminal keeps up to 5,000 lines of scrollback, and no more than 16 MiB of it: a very wide
-terminal keeps fewer lines (about 3,500 at 200 columns, 700 at 1,000).
+Each terminal keeps up to 5,000 lines of scrollback, and its lines take up no more than about
+16 MiB: a very wide terminal keeps fewer lines (about 3,500 at 200 columns, 700 at 1,000). The
+terminal library reserves room for up to 1,000 more rows as scrollback grows, so a very wide
+terminal can use somewhat more memory than that (about 24 MB at 1,000 columns).
 
 ## The shell's environment
 
