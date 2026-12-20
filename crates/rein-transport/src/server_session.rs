@@ -11,6 +11,8 @@
 //! connection loop.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use subtle::ConstantTimeEq;
 
@@ -341,6 +343,10 @@ pub struct ServerSession {
     ///
     /// `None` for sessions opened by legacy 2.7.0 peers that omit `OpenMode`.
     engine_id: Option<u64>,
+    /// Whether the client's latest record said it inflates compressed
+    /// frames (ADR-211). Shared with the application's sender, which
+    /// compresses bulk frames only while it is set.
+    peer_inflates: Arc<AtomicBool>,
 }
 
 /// Outcome of attaching a path to a [`ServerSession`].
@@ -368,6 +374,7 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             engine_id: None,
+            peer_inflates: Arc::default(),
         })
     }
 
@@ -383,7 +390,22 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             engine_id: None,
+            peer_inflates: Arc::default(),
         }
+    }
+
+    /// Notes what the client's latest authenticated record said about
+    /// inflating compressed frames (ADR-211). The latest record decides, so
+    /// an older engine that takes the session over (a downgrade restoring a
+    /// saved ticket) stops compression from its first record on.
+    pub fn note_peer_inflates(&self, inflates: bool) {
+        self.peer_inflates.store(inflates, Ordering::Relaxed);
+    }
+
+    /// The flag [`Self::note_peer_inflates`] sets, for the application's
+    /// sender.
+    pub fn peer_inflates(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.peer_inflates)
     }
 
     /// Records the authenticated device for this session.
@@ -699,6 +721,7 @@ mod tests {
         let record = Incoming {
             kind: IncomingKind::Data,
             binary: false,
+            compressed: false,
             msg_id: 1,
             frag_index: 0,
             frag_last: true,
@@ -725,6 +748,7 @@ mod tests {
         let req1 = Incoming {
             kind: IncomingKind::Data,
             binary: false,
+            compressed: false,
             msg_id: 1,
             frag_index: 0,
             frag_last: true,
@@ -742,6 +766,7 @@ mod tests {
         let ack_reply1 = Incoming {
             kind: IncomingKind::Ack,
             binary: false,
+            compressed: false,
             msg_id: 0,
             frag_index: 0,
             frag_last: true,
@@ -793,6 +818,7 @@ mod tests {
         let req2 = Incoming {
             kind: IncomingKind::Data,
             binary: false,
+            compressed: false,
             msg_id: 2,
             frag_index: 0,
             frag_last: true,

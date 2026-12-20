@@ -155,6 +155,8 @@ pub struct SessionHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     closed: Arc<AtomicBool>,
     liveness: SessionLiveness,
+    /// Whether the client inflates compressed frames (ADR-211).
+    peer_inflates: Arc<AtomicBool>,
 }
 
 impl SessionHandle {
@@ -202,6 +204,7 @@ impl SessionHandle {
             SessionSender {
                 commands: self.commands,
                 closed: self.closed,
+                peer_inflates: self.peer_inflates,
             },
             self.frames,
         )
@@ -213,6 +216,7 @@ impl SessionHandle {
 pub struct SessionSender {
     commands: mpsc::UnboundedSender<SessionCommand>,
     closed: Arc<AtomicBool>,
+    peer_inflates: Arc<AtomicBool>,
 }
 impl SessionSender {
     /// Queues one application frame for the client.
@@ -220,6 +224,28 @@ impl SessionSender {
         self.commands
             .send(SessionCommand::Frame(frame))
             .map_err(|_| SecureError::Closed)
+    }
+
+    /// Queues one server-generated bulk frame (a thread page, the thread
+    /// list, a replayed event), compressed before it is sealed when the
+    /// client inflates and the frame is worth it (ADR-211).
+    ///
+    /// Only send through here what the daemon itself composed in bulk: never
+    /// a live token delta, and never a frame that carries a credential, so a
+    /// secret is never compressed together with text someone else chose.
+    /// Ordering with [`Self::send`] is kept: both go down the same queue.
+    pub fn send_bulk(&self, frame: AppFrame) -> Result<(), SecureError> {
+        let frame = if self.peer_inflates.load(Ordering::Relaxed) {
+            crate::compress::deflate_frame(frame)
+        } else {
+            frame
+        };
+        self.send(frame)
+    }
+
+    /// Whether bulk frames are compressed for this client right now.
+    pub fn peer_inflates(&self) -> bool {
+        self.peer_inflates.load(Ordering::Relaxed)
     }
 
     /// Closes the session and lets the peer reconcile.
@@ -1325,6 +1351,7 @@ impl SecureService {
                 attached: endpoint.liveness.subscribe(),
                 ever_live: Arc::clone(&endpoint.ever_live),
             },
+            peer_inflates: lock(&endpoint.session).peer_inflates(),
         }))
     }
 
@@ -1767,11 +1794,15 @@ impl SecureService {
                 return false;
             }
             guard.mark_seen(now);
+            guard.note_peer_inflates(record.inflates);
         }
         match record.kind {
             RecordKind::Data | RecordKind::Ack => {
                 let deliveries = {
                     let mut guard = lock(session);
+                    if guard.attached.contains(&path_id) {
+                        guard.note_peer_inflates(record.inflates);
+                    }
                     let incoming = Incoming {
                         kind: if record.kind == RecordKind::Ack {
                             IncomingKind::Ack
@@ -1779,6 +1810,7 @@ impl SecureService {
                             IncomingKind::Data
                         },
                         binary: record.binary,
+                        compressed: record.compressed,
                         msg_id: record.msg_id,
                         frag_index: record.frag_index,
                         frag_last: record.frag_last,
@@ -2041,6 +2073,8 @@ async fn send_outgoing(
     let record = Record {
         kind: RecordKind::Data,
         binary: outgoing.binary,
+        compressed: outgoing.compressed,
+        inflates: false,
         msg_id: outgoing.msg_id,
         frag_index: outgoing.frag_index,
         frag_last: outgoing.frag_last,
@@ -4391,5 +4425,197 @@ mod tests {
                 assert_eq!(reply.payload, b"reply");
             }
         }
+    }
+    /// About 64 KiB of transcript-shaped JSON: compressible like a thread page.
+    fn bulk_text() -> String {
+        let mut out = String::from(r#"{"kind":"response","id":7,"result":{"ok":{"type":"thread","events":["#);
+        let mut seq = 0u64;
+        while out.len() < 64 * 1024 {
+            out.push_str(&format!(
+                r#"{{"seq":{seq},"event":{{"type":"item_completed","thread_id":"thr_01JX","item":{{"kind":"message","text":"step {seq}: read the file and ran the tests"}}}}}},"#
+            ));
+            seq += 1;
+        }
+        out.push_str("]}}}");
+        out
+    }
+
+    /// Sends one single-fragment data record from a hand-made client.
+    async fn client_data(
+        client: &mut MemLink,
+        channel: &mut SecureChannel,
+        session: SessionId,
+        seq: u64,
+        inflates: bool,
+    ) {
+        let mut record = Record::data(false, format!("frame {seq}").into_bytes());
+        record.seq = seq;
+        record.msg_id = seq;
+        record.inflates = inflates;
+        client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Reads the daemon's data records until one application frame is whole.
+    /// `after` is the highest sequence already read: retransmits of earlier
+    /// records (this client never acks) are skipped.
+    async fn daemon_frame(
+        client: &mut MemLink,
+        channel: &mut SecureChannel,
+        after: &mut u64,
+    ) -> Vec<Record> {
+        let mut records: Vec<Record> = Vec::new();
+        loop {
+            let packet = tokio::time::timeout(Duration::from_secs(10), client.recv_packet())
+                .await
+                .expect("a record in time")
+                .unwrap()
+                .expect("link open");
+            let packet = Packet::decode(&packet).unwrap();
+            let record = Record::decode_plaintext(&channel.open(&packet.body).unwrap()).unwrap();
+            if record.kind != RecordKind::Data || record.seq <= *after {
+                continue;
+            }
+            *after = record.seq;
+            let last = record.frag_last;
+            records.push(record);
+            if last {
+                return records;
+            }
+        }
+    }
+
+    fn joined(records: &[Record]) -> Vec<u8> {
+        records.iter().flat_map(|record| record.payload.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_bulk_frame_is_compressed_only_while_the_client_says_it_inflates() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [83u8; SESSION_ID_LEN];
+        let (mut client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        welcome_token(&mut channel, &welcome.unwrap());
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, mut frames) = handle.into_parts();
+        let bulk = bulk_text();
+        let mut after = 0;
+
+        // An older client never says it inflates: bulk goes out as it is.
+        client_data(&mut client, &mut channel, session, 1, false).await;
+        frames.recv().await.expect("frame 1");
+        assert!(!sender.peer_inflates());
+        sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
+        let plain = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert!(plain.iter().all(|record| !record.compressed));
+        assert_eq!(joined(&plain), bulk.as_bytes());
+
+        // A current client does: the same frame is deflated before sealing.
+        client_data(&mut client, &mut channel, session, 2, true).await;
+        frames.recv().await.expect("frame 2");
+        assert!(sender.peer_inflates());
+        sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
+        let packed = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert!(packed.iter().all(|record| record.compressed));
+        let wire = joined(&packed);
+        assert!(wire.len() * 4 < bulk.len(), "{} of {}", wire.len(), bulk.len());
+        assert_eq!(crate::compress::inflate(&wire).unwrap(), bulk.as_bytes());
+
+        // A frame not sent as bulk (a live event) is never compressed.
+        sender.send(AppFrame::text(bulk.clone())).unwrap();
+        let live = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert!(live.iter().all(|record| !record.compressed));
+
+        // The latest record decides: an older engine that takes over stops it.
+        client_data(&mut client, &mut channel, session, 3, false).await;
+        frames.recv().await.expect("frame 3");
+        assert!(!sender.peer_inflates());
+    }
+
+    #[tokio::test]
+    async fn an_engine_receives_a_bulk_frame_inflated_in_fewer_bytes() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [84u8; SESSION_ID_LEN];
+        let (mut client_link, server_link) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_link)).await }
+        });
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let forward = |effects: Vec<Effect>| {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Send { packet, .. } => Some(packet),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for packet in forward(engine.on_path_open(path, 10).unwrap()) {
+            client_link.send_packet(packet).await.unwrap();
+        }
+        let msg2 = client_link.recv_packet().await.unwrap().expect("msg2");
+        for packet in forward(engine.on_packet(path, &msg2, 20).unwrap()) {
+            client_link.send_packet(packet).await.unwrap();
+        }
+        let Ok(AcceptOutcome::New(handle)) = accept.await.unwrap() else {
+            panic!("expected new session");
+        };
+        let (sender, mut frames) = handle.into_parts();
+        for packet in forward(engine.send(AppFrame::text("hello"), 30).unwrap()) {
+            client_link.send_packet(packet).await.unwrap();
+        }
+        assert_eq!(frames.recv().await, Some(AppFrame::text("hello")));
+        assert!(sender.peer_inflates(), "every engine record says it inflates");
+
+        let bulk = bulk_text();
+        sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
+        let mut wire = 0;
+        let frame = loop {
+            let packet = tokio::time::timeout(Duration::from_secs(10), client_link.recv_packet())
+                .await
+                .expect("a packet in time")
+                .unwrap()
+                .expect("link open");
+            wire += packet.len();
+            let delivered = engine
+                .on_packet(path, &packet, 40)
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Frame(frame) => Some(frame),
+                    _ => None,
+                });
+            if let Some(frame) = delivered {
+                break frame;
+            }
+        };
+        assert_eq!(frame, AppFrame::text(bulk.clone()));
+        assert!(wire * 4 < bulk.len(), "{wire} bytes on the wire for {}", bulk.len());
     }
 }

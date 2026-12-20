@@ -1167,6 +1167,7 @@ impl TransportEngine {
                         IncomingKind::Data
                     },
                     binary: record.binary,
+                    compressed: record.compressed,
                     msg_id: record.msg_id,
                     frag_index: record.frag_index,
                     frag_last: record.frag_last,
@@ -1322,6 +1323,8 @@ impl TransportEngine {
             let record = Record {
                 kind: RecordKind::Data,
                 binary: outgoing.binary,
+                compressed: outgoing.compressed,
+                inflates: true,
                 msg_id: outgoing.msg_id,
                 frag_index: outgoing.frag_index,
                 frag_last: outgoing.frag_last,
@@ -1342,6 +1345,8 @@ impl TransportEngine {
                         let record = Record {
                             kind: RecordKind::Data,
                             binary: outgoing.binary,
+                            compressed: outgoing.compressed,
+                            inflates: true,
                             msg_id: outgoing.msg_id,
                             frag_index: outgoing.frag_index,
                             frag_last: outgoing.frag_last,
@@ -1365,9 +1370,13 @@ impl TransportEngine {
     fn send_record(
         &mut self,
         path: PathId,
-        record: Record,
+        mut record: Record,
         effects: &mut Vec<Effect>,
     ) -> Result<(), EngineError> {
+        // Every record says this engine inflates compressed frames, so the
+        // daemon may compress bulk frames for it (ADR-211). An older daemon
+        // ignores the byte.
+        record.inflates = true;
         let plaintext = record.encode_plaintext()?;
         let runtime = self
             .paths
@@ -2365,6 +2374,8 @@ mod tests {
             let rec = Record {
                 kind: RecordKind::Data,
                 binary: false,
+                compressed: false,
+                inflates: false,
                 msg_id: seq,
                 frag_index: 0,
                 frag_last: true,
@@ -2465,6 +2476,8 @@ mod tests {
             let rec = Record {
                 kind: RecordKind::Data,
                 binary: false,
+                compressed: false,
+                inflates: false,
                 msg_id: seq,
                 frag_index: 0,
                 frag_last: true,

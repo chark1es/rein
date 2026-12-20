@@ -3723,6 +3723,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "keyring",
+ "miniz_oxide 0.9.1",
  "rein-protocol",
  "serde",
  "serde_json",
