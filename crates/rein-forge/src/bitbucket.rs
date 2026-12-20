@@ -26,10 +26,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
     ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeIssue, ForgeIssueComment,
-    ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind,
-    ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState, ForgePrSummary, ForgePullRequest,
-    ForgeRepoRef, ForgeReview, ForgeReviewComment, ForgeReviewState, ForgeReviewThread,
+    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
+    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
+    ForgeIssueUpdate, ForgeKind, ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState,
+    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
+    ForgeReviewState, ForgeReviewThread,
 };
 use serde_json::{Value, json};
 
@@ -58,6 +59,8 @@ pub struct BitbucketClient {
     /// distant page costs one lookup rather than a map sized by the page
     /// number.
     cursors: Mutex<LearnedCursors>,
+    /// Parsed PR diffs, per head and base commit.
+    diffs: crate::diff::DiffCache,
 }
 
 /// Learned page URLs: a sparse, bounded LRU.
@@ -144,6 +147,7 @@ impl BitbucketClient {
             base_url,
             username,
             cursors: Mutex::new(LearnedCursors::default()),
+            diffs: crate::diff::DiffCache::new(),
         })
     }
 
@@ -267,6 +271,36 @@ impl BitbucketClient {
                 .filter(|next| crate::http::same_origin(next, &self.api));
         }
         Some((additions, deletions, files))
+    }
+
+    /// One page of a PR's files from the diffstat, without their lines: the
+    /// Code tab's answer for a patch too large to read.
+    async fn diffstat_page(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        page: u32,
+        per_page: u32,
+    ) -> Result<ForgeDiffPage> {
+        let url = format!(
+            "{}/diffstat?pagelen={per_page}&page={page}",
+            self.pr_url(repo, number)
+        );
+        let value = self.http.get_json(&url).await?;
+        let values = value["values"]
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse("Bitbucket returned no diffstat".into()))?;
+        let files = values.iter().filter_map(map_diffstat_file).collect();
+        let has_more = optional_text(&value, "next")
+            .is_some_and(|next| crate::http::same_origin(&next, &self.api));
+        Ok(ForgeDiffPage {
+            repo: repo.clone(),
+            number,
+            files,
+            page,
+            per_page,
+            has_more,
+        })
     }
 
     async fn commit_count(&self, repo: &ForgeRepoRef, number: u32) -> Option<u32> {
@@ -510,8 +544,44 @@ impl Forge for BitbucketClient {
         validate_repo(repo)?;
         let per_page = per_page.clamp(1, 100);
         let page = page.max(1);
+        let pr = self.fetch_pr(repo, number).await?;
+        let key = crate::diff::diff_cache_key(
+            repo,
+            number,
+            &text(&pr["destination"]["commit"], "hash"),
+            &text(&pr["source"]["commit"], "hash"),
+        );
+        match key.as_deref().and_then(|key| self.diffs.get(key)) {
+            Some(crate::diff::CachedDiff::Parsed(files)) => {
+                let (files, has_more) = crate::diff::paginate(files.to_vec(), page, per_page);
+                return Ok(ForgeDiffPage {
+                    repo: repo.clone(),
+                    number,
+                    files,
+                    page,
+                    per_page,
+                    has_more,
+                });
+            }
+            Some(crate::diff::CachedDiff::TooLarge) => {
+                return self.diffstat_page(repo, number, page, per_page).await;
+            }
+            None => {}
+        }
         let url = format!("{}/diff", self.pr_url(repo, number));
-        let (body, content_type) = self.http.get_text(&url).await?;
+        let (body, content_type) = match self.http.get_text(&url).await {
+            Ok(read) => read,
+            // A patch past the body cap is listed from the diffstat instead:
+            // every file, without its lines. Later pages of the same commits
+            // skip the download.
+            Err(ForgeError::TooLarge(_)) => {
+                if let Some(key) = key {
+                    self.diffs.put(key, crate::diff::CachedDiff::TooLarge);
+                }
+                return self.diffstat_page(repo, number, page, per_page).await;
+            }
+            Err(error) => return Err(error),
+        };
         // Some proxies negotiate a JSON wrapper around the same patch.
         let patch = if content_type
             .as_deref()
@@ -525,8 +595,15 @@ impl Forge for BitbucketClient {
         } else {
             body
         };
-        let (files, has_more) =
-            crate::diff::paginate(crate::diff::parse_unified_diff(&patch), page, per_page);
+        let parsed = std::sync::Arc::new(crate::diff::parse_unified_diff(&patch));
+        drop(patch);
+        if let Some(key) = key {
+            self.diffs.put(
+                key,
+                crate::diff::CachedDiff::Parsed(std::sync::Arc::clone(&parsed)),
+            );
+        }
+        let (files, has_more) = crate::diff::paginate(parsed.to_vec(), page, per_page);
         Ok(ForgeDiffPage {
             repo: repo.clone(),
             number,
@@ -1024,6 +1101,34 @@ fn root_comment<'a>(
         }
     }
     Some(value)
+}
+
+/// One diffstat row as a file without its lines.
+fn map_diffstat_file(value: &Value) -> Option<ForgeFileDiff> {
+    let new_path = optional_text(&value["new"], "path");
+    let old_path = optional_text(&value["old"], "path");
+    let path = new_path.clone().or_else(|| old_path.clone())?;
+    let status = match value["status"].as_str().unwrap_or_default() {
+        "added" => ForgeFileStatus::Added,
+        "removed" => ForgeFileStatus::Deleted,
+        "renamed" => ForgeFileStatus::Renamed,
+        _ => ForgeFileStatus::Modified,
+    };
+    Some(ForgeFileDiff {
+        previous_path: (status == ForgeFileStatus::Renamed)
+            .then_some(old_path)
+            .flatten()
+            .filter(|old| *old != path),
+        path,
+        status,
+        additions: value["lines_added"].as_u64().unwrap_or(0) as u32,
+        deletions: value["lines_removed"].as_u64().unwrap_or(0) as u32,
+        // No lines: the patch was too large to read, which `patch: None`
+        // says, as it does for a file the forge will not inline.
+        patch: None,
+        binary: false,
+        truncated: false,
+    })
 }
 
 fn map_commit(value: &Value) -> Option<ForgeCommit> {

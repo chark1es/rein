@@ -42,7 +42,8 @@ before this setting exists keeps the message mode as it is instead of turning it
 
 Only the request's own data is sent:
 
-- **Commit message**: the diff that would be committed (12,000-character cap) and up to 20 recent
+- **Commit message**: the diff that would be committed (12,000-character cap; binary and very
+  large files are named with their line counts instead of read) and up to 20 recent
   commit subjects. Binary files are named by git, never read. With *Include unstaged* on, the diff
   is against `HEAD` and untracked files are listed by name; their contents are not sent.
 - **Pull request**: the commit subjects and bodies against the base branch (8,000-character cap)

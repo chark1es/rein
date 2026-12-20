@@ -104,6 +104,29 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
+  host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
+  at another host stops with an error, and no request ever carries an account's token to a host
+  other than its forge.
+- **Background PR polls no longer spend your rate limit.** GitHub's REST, GraphQL and search
+  limits are counted apart; watches and the checks poller stop while a tenth of the quota is left
+  and never make your own clicks wait. A corporate proxy's 403 is no longer mistaken for a rate
+  limit.
+- **Importing a token from `gh` or `glab` works for GitHub Enterprise and self-hosted GitLab**, no
+  longer hangs on a locked keyring (it stops after 15 seconds), and an expired glab login is
+  refreshed from glab on its own. The CLI is always pinned to the account's https host, a refreshed
+  token must belong to the same user, nothing a CLI prints reaches an error, and a glab OAuth login
+  now works with GitLab.
+- **Opening a pull request after a timeout finds the one already opened** (drafts included)
+  instead of failing with "already exists", and never takes a fork's PR from a branch of the same
+  name.
+- **Each PR poll costs less**: list reads are revalidated, the PR and its reviews are read once,
+  and a missing branch-protection rule is remembered. Bitbucket and Gitea read a PR's diff once
+  for all its pages and list a too-large one by file; Gitea lists no longer stop early on servers
+  that cap the page size.
+- **Commit-message text skips huge files**, naming a large lockfile or dump instead of reading it
+  and keeping only what it needs of a one-line minified file, and a thread's linked issues load
+  together.
 - **Desktop updates are found within the hour, even after the laptop slept.** The app checks
   hourly by the wall clock instead of every four awake hours, tries a failed check again two
   minutes later, and a check that fails (no Wi-Fi yet after waking) no longer takes away an update
