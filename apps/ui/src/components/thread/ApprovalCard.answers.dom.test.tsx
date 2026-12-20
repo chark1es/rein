@@ -404,3 +404,65 @@ describe("ApprovalCard options and asker", () => {
     expect(document.querySelector(".q-ask-sub")).toBeNull();
   });
 });
+
+describe("ApprovalCard after an answer was cut off (ADR-210)", () => {
+  const command: ApprovalItem = {
+    kind: "approval",
+    itemId: "approval:c1",
+    approvalId: "c1",
+    approvalKind: "command",
+    prompt: "pnpm test",
+    options: [],
+    questions: [],
+    subagentId: null,
+    nativeSubagent: null,
+  };
+
+  function seedState(status: "sending" | "unclear" | "pending", online: boolean): void {
+    seed(command);
+    const state = getState();
+    const log = state.logs[thread.thread_id];
+    if (!log) throw new Error("seeded log");
+    store.setState({
+      ...state,
+      connection: { ...state.connection, status: online ? "online" : "connecting" },
+      logs: { [thread.thread_id]: { ...log, approvals: { c1: { status } } } },
+    });
+  }
+
+  const decisionButtons = (container: HTMLElement) => [
+    screen.getByRole("button", { name: "Deny" }) as HTMLButtonElement,
+    container.querySelector('[data-approval-action="approve"]') as HTMLButtonElement,
+  ];
+
+  for (const status of ["unclear", "sending"] as const) {
+    it(`says an answer left ${status} may already have arrived while offline, with the controls off`, () => {
+      seedState(status, false);
+      const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+      expect(container.querySelector("[data-approval-unclear]")?.textContent).toBe(
+        "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
+      );
+      // "Nothing runs until you do" would not be true.
+      expect(screen.queryByText(/Nothing runs until you do/)).toBeNull();
+      for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+    });
+  }
+
+  it("still says nothing runs while offline when no answer went out", () => {
+    seedState("pending", false);
+    const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(screen.getByText(/Nothing runs until you do/)).toBeTruthy();
+    expect(container.querySelector("[data-approval-unclear]")).toBeNull();
+    for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+  });
+
+  it("lets an unclear card be answered again once connected", () => {
+    seedState("unclear", true);
+    const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(container.querySelector("[data-approval-unclear]")).toBeTruthy();
+    const [, approve] = decisionButtons(container);
+    expect(approve?.disabled).toBe(false);
+    if (approve) fireEvent.click(approve);
+    expect(respondApproval).toHaveBeenCalledWith(thread.thread_id, "c1", "approve", undefined);
+  });
+});

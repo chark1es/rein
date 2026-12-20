@@ -200,6 +200,7 @@
     "more_other": "+{{count, number}} más",
     "now": "ahora",
     "reconnect": "Reconecta para aprobar o denegar. No se ejecuta nada hasta entonces.",
+    "mayNotHaveSent": "Puede que tu respuesta no se haya enviado. Esta tarjeta desaparece si llegó; responde de nuevo si sigue aquí.",
     "alwaysAllow": "Permitir siempre",
     "notAvailable": "Aún no disponible",
     "deny": "Denegar",

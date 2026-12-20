@@ -469,7 +469,18 @@ daemon_now?: string,
  * older daemon omits it and cannot parse them, so a client's editor
  * falls back to `upsert` there.
  */
-mcp_edits?: boolean, } | { "type": "host_update", 
+mcp_edits?: boolean, 
+/**
+ * A thread action, a Stop or an approval answer may be sent again
+ * after a dropped connection (ADR-210): the daemon runs a request
+ * wrapped in `once` at most once per action id and answers later
+ * copies with the first one's answer, ignores a Stop whose
+ * `turn_id` is no longer the running turn, and answers a repeat of
+ * an approval answer it already took with `Ack`. An older daemon
+ * omits it, and a client then never sends `once` or resends any of
+ * them.
+ */
+idempotent_actions?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
