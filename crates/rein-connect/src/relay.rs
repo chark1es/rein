@@ -46,8 +46,8 @@ pub mod credentials;
 pub mod outbox;
 
 pub use credentials::{
-    CREDENTIAL_CLOSE_CODE, CredentialEnd, recheck_credentials, spawn_credential_recheck,
-    spawn_family_revocations,
+    CREDENTIAL_CLOSE_CODE, CredentialEnd, CredentialWatch, recheck_credentials,
+    spawn_credential_recheck, spawn_family_revocations,
 };
 
 pub use outbox::{
@@ -1974,7 +1974,7 @@ async fn upgrade_inner(
     state.relay.wait_at_auth_gate().await;
     state.rate.check(
         "relay_connect",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.relay_connects_per_minute,
         Duration::from_secs(60),
     )?;
@@ -2476,7 +2476,7 @@ where
     // Watched from before the socket registers, so a family revoked from
     // here on ends it (ADR-218); one revoked earlier is caught by the
     // re-check below.
-    let ended = state
+    let (credential_watch, ended) = state
         .relay
         .watch_credential(connection, authed.session.family_id);
     state.relay.registration_checkpoint().await;
@@ -2514,7 +2514,7 @@ where
             .await;
         // Its queue is released, so the writer sends a close and ends.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
-        state.relay.forget_credential(connection);
+        drop(credential_watch);
         tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
         return SocketEnd::Released;
     }
@@ -2616,7 +2616,7 @@ where
         }
     };
     let last_seen_at = reader.last_inbound_at();
-    state.relay.forget_credential(connection);
+    drop(credential_watch);
     if state.relay.shutting_down() || end == SocketEnd::CredentialEnded {
         // The writer owes this socket its 1012, or its credential close: let
         // it finish that bounded close instead of aborting it mid-send.
@@ -2735,6 +2735,12 @@ const RELAY_LOG_QUEUE_CAPACITY: usize = 64;
 
 enum RelayLogOp {
     TouchDevice(Uuid),
+    /// Records whether a daemon's hello offered account links (ADR-097),
+    /// written here rather than in the read loop (ADR-218).
+    AccountLinks {
+        machine_id: Uuid,
+        enabled: bool,
+    },
     Audit {
         user_id: Option<Uuid>,
         device_id: Option<Uuid>,
@@ -2754,6 +2760,14 @@ fn spawn_relay_log_writer(
             match op {
                 RelayLogOp::TouchDevice(device_id) => {
                     let _ = store.touch_device(device_id).await;
+                }
+                RelayLogOp::AccountLinks {
+                    machine_id,
+                    enabled,
+                } => {
+                    if let Err(error) = store.set_machine_account_links(machine_id, enabled).await {
+                        tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
+                    }
                 }
                 RelayLogOp::Audit {
                     user_id,
@@ -3498,15 +3512,17 @@ async fn dispatch(
                     .await;
                 // Kept per machine, so it holds while the daemon is offline. A
                 // change links or unlinks the account's devices and sends the
-                // daemon a fresh snapshot (ADR-097).
+                // daemon a fresh snapshot (ADR-097). Written in order by the
+                // socket's own writer, so this loop never waits on the query;
+                // it waits only if that bounded queue is full (ADR-218).
                 if live && let Some(machine_id) = authed.device.machine_id {
-                    if let Err(error) = state
-                        .store
-                        .set_machine_account_links(machine_id, account_links)
-                        .await
-                    {
-                        tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
-                    }
+                    let _ = work
+                        .log_tx
+                        .send(RelayLogOp::AccountLinks {
+                            machine_id,
+                            enabled: account_links,
+                        })
+                        .await;
                 }
             }
             Ok(())
@@ -6688,6 +6704,27 @@ mod tests {
         other_task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn an_aborted_socket_task_stops_watching_its_sign_in() {
+        // Its family must not be re-checked for good after the task is gone,
+        // whichever way it ended.
+        let state = inert_state();
+        let phone = authed("mobile");
+        let device = phone.device.id;
+        let (mut socket, task) = spawn_peer(&state, phone);
+        connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+        assert_eq!(state.relay.watched_sockets(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            state.relay.watched_sockets(),
+            0,
+            "the aborted socket is still watched"
+        );
+        assert!(state.relay.watched_families().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_blocked_database_never_holds_up_a_daemons_sessions() {
         // A database that accepts connections and never answers: every query
@@ -6863,6 +6900,37 @@ mod tests {
         assert_eq!(queue.len(), 1, "the capped frame is not waiting");
         drop(socket);
         task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hello_never_holds_up_the_daemons_other_frames_on_a_slow_database() {
+        // The hello records the daemon's account-link support in the
+        // database; that write must not stall the socket (ADR-218).
+        let (state, silent) = silent_database_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        echo(&mut socket, "ready").await;
+        let hello = RelayFrame {
+            conn_id: String::new(),
+            kind: RelayFrameKind::Hello,
+            payload: serde_json::to_vec(&rein_protocol::RelayHello {
+                features: vec![rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS.to_owned()],
+            })
+            .unwrap(),
+        };
+        let started = Instant::now();
+        socket.inbound.unbounded_send(Ok(text(&hello))).unwrap();
+        echo(&mut socket, "after-hello").await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the read loop waited on the database"
+        );
+        drop(socket);
+        task.await.unwrap();
+        drop(silent);
     }
 
     #[tokio::test(start_paused = true)]

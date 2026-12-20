@@ -122,10 +122,15 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
 /// and one device's proofs never take room from another's: each device holds
 /// at most [`REPLAY_PARTITION_CAP`] proofs, and one that sends more is refused
 /// on its own (one cache for the whole relay let a single signed-in device
-/// fill it and have every request relay-wide refused as a replay). The whole
-/// cache is also capped at [`REPLAY_CACHE_CAP`]; past it only devices already
-/// holding [`REPLAY_FAIR_SHARE`] proofs are refused, so a quiet device still
-/// gets in.
+/// fill it and have every request relay-wide refused as a replay). Past
+/// [`REPLAY_CACHE_CAP`] proofs in all, only devices holding fewer than
+/// [`REPLAY_FAIR_SHARE`] are let in, from a reserve of
+/// [`REPLAY_QUIET_RESERVE`]; at [`REPLAY_CACHE_HARD_CAP`] every new proof is
+/// refused. The cache therefore never holds more than
+/// [`REPLAY_CACHE_HARD_CAP`] proofs, about 35 MB at roughly 120 bytes each
+/// (a 64-byte signature, its key and the map's own overhead), plus one
+/// device id per partition, and a partition only exists while it holds a
+/// proof.
 ///
 /// Expired entries are swept at most once every [`REPLAY_SWEEP_SECS`], not on
 /// every request: a busy relay used to walk the whole map per request once it
@@ -152,8 +157,13 @@ struct ReplayState {
 pub const REPLAY_TTL_SECS: i64 = 300;
 /// The shortest gap between two sweeps of expired proofs.
 pub const REPLAY_SWEEP_SECS: i64 = 10;
-/// The most proofs held at once across every device (about 30 MB).
+/// Past this many proofs across every device, only quiet devices are let in.
 pub const REPLAY_CACHE_CAP: usize = 262_144;
+/// Room past [`REPLAY_CACHE_CAP`] kept for devices holding fewer than
+/// [`REPLAY_FAIR_SHARE`] proofs.
+pub const REPLAY_QUIET_RESERVE: usize = 32_768;
+/// The most proofs held at once, ever (about 35 MB).
+pub const REPLAY_CACHE_HARD_CAP: usize = REPLAY_CACHE_CAP + REPLAY_QUIET_RESERVE;
 /// The most proofs one device may have remembered at once: over 13 signed
 /// requests a second, every second, for the whole TTL.
 pub const REPLAY_PARTITION_CAP: usize = 4_096;
@@ -193,8 +203,12 @@ impl ReplayCache {
             );
             return false;
         }
+        if state.total >= REPLAY_CACHE_HARD_CAP {
+            tracing::warn!("proof replay cache is full; refusing a proof");
+            return false;
+        }
         if state.total >= REPLAY_CACHE_CAP && held >= REPLAY_FAIR_SHARE {
-            tracing::warn!("proof replay cache is full; refusing a busy device's proof");
+            tracing::warn!("proof replay cache is nearly full; refusing a busy device's proof");
             return false;
         }
         state
@@ -206,14 +220,12 @@ impl ReplayCache {
         true
     }
 
-    /// Number of cached proofs, for tests.
-    #[cfg(test)]
+    /// Number of cached proofs.
     pub fn len(&self) -> usize {
         self.inner.lock().expect("replay cache poisoned").total
     }
 
     /// Whether the cache holds no proofs.
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -426,6 +438,23 @@ mod tests {
         let later = now + REPLAY_TTL_SECS + 1;
         assert!(cache.first_use("busy-0", "one-more", later, later));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn the_cache_never_holds_more_than_its_hard_cap() {
+        let cache = ReplayCache::default();
+        let now = 1_000_000;
+        {
+            let mut state = cache.inner.lock().unwrap();
+            state.total = REPLAY_CACHE_HARD_CAP - 1;
+            state.last_sweep = now;
+        }
+        // A quiet device takes the reserve's last place...
+        assert!(cache.first_use("quiet-1", "p", now, now));
+        assert_eq!(cache.len(), REPLAY_CACHE_HARD_CAP);
+        // ...and then no device gets one, however quiet.
+        assert!(!cache.first_use("quiet-2", "p", now, now));
+        assert_eq!(cache.len(), REPLAY_CACHE_HARD_CAP);
     }
 
     #[test]

@@ -85,24 +85,41 @@ impl CredentialBook {
     }
 }
 
+/// Keeps one socket's sign-in watched; dropping it stops the watch, however
+/// the socket's task ends (returned, panicked or aborted).
+#[derive(Debug)]
+#[must_use = "the watch ends when this is dropped"]
+pub struct CredentialWatch {
+    hub: Arc<RelayHub>,
+    connection: Uuid,
+}
+
+impl Drop for CredentialWatch {
+    fn drop(&mut self) {
+        self.hub.credentials.sockets().remove(&self.connection);
+    }
+}
+
 impl RelayHub {
-    /// Starts watching one socket's sign-in. The receiver turns `Some` once
-    /// the family is revoked or runs out; the socket's writer then closes it.
+    /// Starts watching one socket's sign-in until the returned guard is
+    /// dropped. The receiver turns `Some` once the family is revoked or runs
+    /// out; the socket's writer then closes it.
     pub fn watch_credential(
-        &self,
+        self: &Arc<Self>,
         connection: Uuid,
         family_id: Uuid,
-    ) -> watch::Receiver<Option<CredentialEnd>> {
+    ) -> (CredentialWatch, watch::Receiver<Option<CredentialEnd>>) {
         let (ended, receiver) = watch::channel(None);
         self.credentials
             .sockets()
             .insert(connection, Watched { family_id, ended });
-        receiver
-    }
-
-    /// Stops watching a socket that ended.
-    pub fn forget_credential(&self, connection: Uuid) {
-        self.credentials.sockets().remove(&connection);
+        (
+            CredentialWatch {
+                hub: Arc::clone(self),
+                connection,
+            },
+            receiver,
+        )
     }
 
     /// Ends every socket signed in under one of `families`. Returns how many
@@ -219,11 +236,11 @@ mod tests {
 
     #[test]
     fn only_the_named_families_sockets_end_and_each_once() {
-        let hub = RelayHub::new();
+        let hub = Arc::new(RelayHub::new());
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let first = hub.watch_credential(Uuid::now_v7(), a);
-        let second = hub.watch_credential(Uuid::now_v7(), a);
-        let other = hub.watch_credential(Uuid::now_v7(), b);
+        let (_first_watch, first) = hub.watch_credential(Uuid::now_v7(), a);
+        let (_second_watch, second) = hub.watch_credential(Uuid::now_v7(), a);
+        let (_other_watch, other) = hub.watch_credential(Uuid::now_v7(), b);
         assert_eq!(hub.watched_families().len(), 2);
         assert_eq!(hub.end_families(&[a], CredentialEnd::Revoked), 2);
         assert_eq!(*first.borrow(), Some(CredentialEnd::Revoked));
@@ -236,11 +253,11 @@ mod tests {
 
     #[test]
     fn a_forgotten_socket_is_no_longer_watched() {
-        let hub = RelayHub::new();
+        let hub = Arc::new(RelayHub::new());
         let connection = Uuid::now_v7();
         let family = Uuid::now_v7();
-        let ended = hub.watch_credential(connection, family);
-        hub.forget_credential(connection);
+        let (watch, ended) = hub.watch_credential(connection, family);
+        drop(watch);
         assert_eq!(hub.watched_sockets(), 0);
         assert_eq!(hub.end_families(&[family], CredentialEnd::Revoked), 0);
         assert_eq!(*ended.borrow(), None);

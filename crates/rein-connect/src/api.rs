@@ -523,11 +523,19 @@ impl FromRequestParts<AppState> for Authed {
     }
 }
 
-/// The caller's address as rate limits key it, honouring `X-Forwarded-For`
-/// only when configured: an IPv4 address, or an IPv6 address's /64
-/// (ADR-218).
+/// The caller's address, honouring `X-Forwarded-For` only when configured.
+/// It is what a sign-in stores; rate limits count the caller under
+/// [`ClientIp::rate_key`] (ADR-218).
 #[derive(Clone, Debug)]
 pub struct ClientIp(pub String);
+
+impl ClientIp {
+    /// The key rate limits count this caller under: an IPv4 address as is,
+    /// an IPv6 address by its /64 (ADR-218).
+    pub fn rate_key(&self) -> String {
+        rate_key_of(&self.0)
+    }
+}
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = std::convert::Infallible;
@@ -544,12 +552,18 @@ fn ip_from(headers: &HeaderMap, extensions: &axum::http::Extensions, state: &App
     if state.config.trust_forwarded_for
         && let Some(forwarded) = forwarded_client(headers, state.config.forwarded_for_hops)
     {
-        return rate_key(forwarded);
+        return forwarded.to_string();
     }
     extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| rate_key(addr.ip()))
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// [`rate_key`] for an address as [`ip_from`] wrote it; anything that is not
+/// an address is its own key.
+fn rate_key_of(ip: &str) -> String {
+    ip.parse().map(rate_key).unwrap_or_else(|_| ip.to_owned())
 }
 
 /// The client address a chain of `hops` trusted proxies recorded (ADR-218).
@@ -627,7 +641,7 @@ async fn api_rate_limit(
     let ip = ip_from(request.headers(), request.extensions(), &state);
     state.rate.check(
         "api",
-        &ip,
+        &rate_key_of(&ip),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -754,7 +768,7 @@ async fn auth_start(
 ) -> Result<Json<LoginStartResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -800,7 +814,7 @@ async fn auth_complete(
 ) -> Result<Json<LoginCompleteResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1081,7 +1095,7 @@ async fn device_start(
 ) -> Result<Json<DeviceGrantStartResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1118,7 +1132,7 @@ async fn device_poll(
 ) -> Result<Json<DeviceGrantPollResponse>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1482,7 +1496,7 @@ fn check_computer_code_budget(
     if by_code {
         state.rate.check(
             "device_approve_ip",
-            &client.0,
+            &client.rate_key(),
             limit,
             Duration::from_secs(60),
         )?;
@@ -1593,7 +1607,7 @@ async fn refresh(
 ) -> Result<Json<ConnectSessionTokens>> {
     state.rate.check(
         "auth",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -1870,7 +1884,7 @@ async fn delete_account(
 ) -> Result<StatusCode> {
     state.rate.check(
         "account_delete",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
@@ -2565,7 +2579,7 @@ async fn create_pairing(
 ) -> Result<Json<PairingCreateResponse>> {
     state.rate.check(
         "pairing",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.pairing_per_hour,
         Duration::from_secs(60 * 60),
     )?;
@@ -2583,7 +2597,7 @@ async fn claim_pairing(
 ) -> Result<Json<PairingClaimResponse>> {
     state.rate.check(
         "pairing",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.pairing_per_hour,
         Duration::from_secs(60 * 60),
     )?;
@@ -2609,7 +2623,7 @@ async fn claim_pairing_code(
     )?;
     state
         .rate
-        .check("pairing_code_ip", &client.0, limit, window)?;
+        .check("pairing_code_ip", &client.rate_key(), limit, window)?;
     let response = pairing::claim_by_code(&state, &authed, request).await?;
     Ok(Json(response))
 }
@@ -3366,7 +3380,7 @@ async fn guest_page(
     }
     state.rate.check(
         "guest_page",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -3709,7 +3723,7 @@ async fn guest_proxy(
 ) -> Result<Response> {
     state.rate.check(
         "guest_http",
-        &client.0,
+        &client.rate_key(),
         state.config.rate_limits.per_ip_per_minute,
         Duration::from_secs(60),
     )?;
@@ -4603,6 +4617,17 @@ mod tests {
         let mut garbage = HeaderMap::new();
         garbage.insert("x-forwarded-for", "not-an-address".parse().unwrap());
         assert_eq!(forwarded_client(&garbage, 1), None);
+    }
+
+    #[test]
+    fn a_client_keeps_its_own_address_and_is_rate_limited_by_its_64() {
+        // What a sign-in stores is the caller's own address; only the rate
+        // limiter groups an IPv6 /64.
+        let client = ClientIp("2001:db8:1:2:aaaa::1".to_owned());
+        assert_eq!(client.0, "2001:db8:1:2:aaaa::1");
+        assert_eq!(client.rate_key(), "2001:db8:1:2::/64");
+        assert_eq!(ClientIp("192.0.2.1".into()).rate_key(), "192.0.2.1");
+        assert_eq!(ClientIp("unknown".into()).rate_key(), "unknown");
     }
 
     #[test]
