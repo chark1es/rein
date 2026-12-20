@@ -1110,6 +1110,71 @@ mod tests {
         }
     }
 
+    /// Makes every reader connection read the schema, then adds `column` to
+    /// `workflow_runs` from another connection, so each reader holds a stale
+    /// schema when it next prepares a statement.
+    async fn make_every_reader_stale(store: &Store, path: &Path, column: &str) {
+    let max = store.pool.options().get_max_connections() as usize;
+    let mut held = Vec::new();
+    for _ in 0..max {
+        let mut conn = store.pool.acquire().await.unwrap();
+        sqlx::query("SELECT 1 FROM workflow_runs LIMIT 1")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        held.push(conn);
+    }
+    let other = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(path))
+        .await
+        .unwrap();
+    sqlx::query(&format!("ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"))
+        .execute(&other)
+        .await
+        .unwrap();
+    other.close().await;
+    drop(held);
+    // A dropped connection goes back to the pool on a task of its own.
+    for _ in 0..200 {
+        if store.pool.num_idle() == max {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.pool.num_idle(), max);
+    }
+
+    /// SQLite re-prepares a statement whose table changed after its
+    /// connection read the schema. A `*` that grew then has more columns than
+    /// sqlx counted at prepare time, which panicked the connection's worker
+    /// and dropped the read's rows. Run reads name their columns, so a column
+    /// added by another connection (an upgrade) leaves them working.
+    #[tokio::test]
+    async fn a_column_added_on_another_connection_leaves_run_reads_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.db");
+        let store = Store::open(&path).await.unwrap();
+        store
+            .insert_run(&run("a", WorkflowRunStatus::Queued, 1))
+            .await
+            .unwrap();
+
+        // Each read runs first after its own column change, so no earlier
+        // read has refreshed the connection it lands on.
+        let id = WorkflowRunId("a".into());
+        make_every_reader_stale(&store, &path, "later_run").await;
+        assert_eq!(store.run(&id).await.unwrap().unwrap().run_id, id);
+        make_every_reader_stale(&store, &path, "later_active").await;
+        assert_eq!(store.active_runs().await.unwrap().len(), 1);
+        make_every_reader_stale(&store, &path, "later_runs").await;
+        assert_eq!(store.runs(Some("w"), 10).await.unwrap().len(), 1);
+        make_every_reader_stale(&store, &path, "later_all").await;
+        assert_eq!(store.runs(None, 10).await.unwrap().len(), 1);
+        make_every_reader_stale(&store, &path, "later_queued").await;
+        assert_eq!(store.oldest_queued("w").await.unwrap().unwrap().run_id, id);
+    }
+
     #[tokio::test]
     async fn a_cancel_wins_over_a_late_step_result() {
         let store = Store::in_memory().await.unwrap();

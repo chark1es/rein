@@ -1554,31 +1554,54 @@ mod tests {
 
         // Every pooled connection reads the schema; then another connection
         // adds a column to each table.
+        make_every_connection_stale(
+            &store,
+            &path,
+            &[
+                "meter_usage",
+                "meter_limits",
+                "meter_schedules",
+                "meter_price_overrides",
+            ],
+            "later",
+        )
+        .await;
+
+        assert_eq!(store.all_rows().await.unwrap().len(), 1);
+        assert_eq!(store.unsynced(10).await.unwrap().len(), 1);
+        assert_eq!(store.limits(10).await.unwrap().len(), 1);
+        assert_eq!(store.schedules().await.unwrap().len(), 2);
+        assert!(store.schedule("s1").await.unwrap().is_some());
+        assert_eq!(store.due_schedules(now).await.unwrap().len(), 2);
+        assert_eq!(store.price_overrides().await.unwrap().len(), 1);
+    }
+
+    /// Makes every pooled connection read the schema, then adds `column` to
+    /// each table from another connection, so each pooled connection holds a
+    /// stale schema when it next prepares a statement.
+    async fn make_every_connection_stale(
+        store: &MeterStore,
+        path: &std::path::Path,
+        tables: &[&str],
+        column: &str,
+    ) {
         let max = store.pool.options().get_max_connections() as usize;
         let mut held = Vec::new();
         for _ in 0..max {
             let mut conn = store.pool.acquire().await.unwrap();
-            sqlx::query(
-                "SELECT 1 FROM meter_usage, meter_limits, meter_schedules, \
-                 meter_price_overrides LIMIT 1",
-            )
-            .fetch_all(&mut *conn)
-            .await
-            .unwrap();
+            sqlx::query(&format!("SELECT 1 FROM {} LIMIT 1", tables.join(", ")))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
             held.push(conn);
         }
         let other = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .connect_with(SqliteConnectOptions::new().filename(path))
             .await
             .unwrap();
-        for table in [
-            "meter_usage",
-            "meter_limits",
-            "meter_schedules",
-            "meter_price_overrides",
-        ] {
-            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN later TEXT"))
+        for table in tables {
+            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
                 .execute(&other)
                 .await
                 .unwrap();
@@ -1593,28 +1616,55 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(store.pool.num_idle(), max);
+    }
 
-        assert_eq!(store.all_rows().await.unwrap().len(), 1);
-        assert_eq!(store.unsynced(10).await.unwrap().len(), 1);
-        assert_eq!(store.limits(10).await.unwrap().len(), 1);
-        assert_eq!(store.schedules().await.unwrap().len(), 2);
-        assert!(store.schedule("s1").await.unwrap().is_some());
-        assert_eq!(store.due_schedules(now).await.unwrap().len(), 2);
-        assert!(
-            store
-                .finish_schedule(&schedule("s1", "th_1"), ResumeState::Fired, None)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .cancel_schedule(&ThreadId::new("th_2"))
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(store.price_overrides().await.unwrap().len(), 1);
+    /// The schedule updates return the row they wrote. Each runs first after
+    /// its own column change, so no earlier read has refreshed the schema of
+    /// the connection it lands on.
+    #[tokio::test]
+    async fn schedule_updates_return_their_row_after_a_column_is_added_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        let store = MeterStore::connect(&path).await.unwrap();
+        let now = Utc::now();
+        let schedule = |id: &str, thread: &str| ResumeSchedule {
+            schedule_id: id.into(),
+            thread_id: ThreadId::new(thread),
+            scheduled_at: now,
+            resume_at: now - chrono::Duration::seconds(5),
+            attempt: 0,
+            state: ResumeState::Scheduled,
+            reason: "reset".into(),
+            prompt: "continue".into(),
+            mode_ceiling: None,
+            grant: None,
+            failover: None,
+            last_error: None,
+        };
+        store
+            .upsert_schedule(&schedule("s1", "th_1"))
+            .await
+            .unwrap();
+        store
+            .upsert_schedule(&schedule("s2", "th_2"))
+            .await
+            .unwrap();
+
+        make_every_connection_stale(&store, &path, &["meter_schedules"], "later_a").await;
+        let finished = store
+            .finish_schedule(&schedule("s1", "th_1"), ResumeState::Fired, None)
+            .await
+            .unwrap()
+            .expect("finish_schedule returns the row it wrote");
+        assert_eq!(finished.state, ResumeState::Fired);
+
+        make_every_connection_stale(&store, &path, &["meter_schedules"], "later_b").await;
+        let cancelled = store
+            .cancel_schedule(&ThreadId::new("th_2"))
+            .await
+            .unwrap()
+            .expect("cancel_schedule returns the row it wrote");
+        assert_eq!(cancelled.state, ResumeState::Cancelled);
     }
 
     #[tokio::test]

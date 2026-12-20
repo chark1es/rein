@@ -176,8 +176,10 @@ otherwise load it lazily (see below).
   never reads `SELECT *` or `RETURNING *`. SQLite re-prepares a statement whose table changed
   after its connection read the schema, and a `*` that grew then has more columns than sqlx
   counted when it prepared it: sqlx's worker thread panics and the read comes back short with no
-  error. New databases are created in their final shape, so opening one changes no columns while
-  other connections are open (WP66).
+  error. This applies to every table that gains columns, on old and new files alike: a fresh
+  meter or guest database still adds columns when it opens. Only `mcp_servers` is created in its
+  final shape. A source-scan test (`crates/rein-core/tests/sqlite_reads_name_columns.rs`) fails
+  on a new wildcard in the SQLite stores (WP66).
 
 ## Keeping the startup bundle small
 
