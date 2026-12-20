@@ -176,11 +176,26 @@ release (or the app-specific `plugins.updater.endpoints` override).
 
 ### What the app does with it
 
-The desktop shell calls the endpoint 15 seconds after launch and then every
-four hours (Settings → General → About has a toggle and a **Check for updates**
-button). When `latest.json` names a newer version the app shows "rein X.Y.Z is
-available" with **Restart to update** and **Later**; installing downloads the
-signed bundle, verifies it against `plugins.updater.pubkey`, and relaunches.
+The desktop shell calls the endpoint 15 seconds after launch and then once an
+hour by the wall clock, so a laptop that slept through the hour checks within a
+minute of waking (Settings → General → About has a toggle and a **Check for updates**
+button). A check that fails (no network yet after login or wake) is tried once
+more two minutes later, and it never takes away an update already offered or
+downloaded. When `latest.json` names a newer version the app downloads the
+signed bundle in the background to `updates/` in its cache folder, verifies it
+against `plugins.updater.pubkey`, and shows "rein X.Y.Z is available" with
+**Restart to update** and **Later**. The download stays on disk, not in memory,
+until you restart; if the OS cleared the cache meanwhile, restarting downloads
+it again first. Installing verifies the file again and relaunches.
+
+Before the installer starts, the app stops its daemon, its SSH forwards and
+the WSL daemons it supervises, so none of them outlives a Windows install
+(where the installer ends the app without its usual exit). If the installer
+does not start, they come back. On Windows, opening rein from the Start menu
+while the installer is still running leaves the installer alone and exits; the
+installer opens the new version when it is done. When the app cannot tell
+whether the installer still runs, it waits five minutes before saying the
+update did not apply.
 
 On Windows the install itself is silent for the NSIS installer
 (`rein_<version>_x64-setup.exe`, the per-user default): the app passes `/S

@@ -30,6 +30,10 @@ rein-port-forward = { path = "../../../crates/rein-port-forward" }
 rein-shell-env = { path = "../../../crates/rein-shell-env" }
 # The size-capped log file, shared with reind (ADR-127).
 rein-log-file = { path = "../../../crates/rein-log-file" }
+# The update download streams to a file (the updater plugin's own download
+# keeps the whole bundle in memory). Already in the tree through the plugin,
+# whose TLS features it shares.
+reqwest = { version = "0.13.5", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 semver = "1.0.28"

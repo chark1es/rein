@@ -26,7 +26,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -344,6 +344,9 @@ pub struct WslManager {
     windows_host: String,
     signed_release: bool,
     stopping: AtomicBool,
+    /// Goes up when supervision resumes after a stop, so a supervisor loop
+    /// from before the stop ends instead of running beside the new one.
+    supervisor_generation: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -364,6 +367,7 @@ impl WslManager {
             windows_host,
             signed_release,
             stopping: AtomicBool::new(false),
+            supervisor_generation: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 available,
                 discovery: RestartBackoff::default(),
@@ -1852,6 +1856,23 @@ impl WslManager {
     }
 }
 
+impl WslManager {
+    /// Undoes [`WslManager::stop_supervised`]: an update install that stopped
+    /// the supervised daemons did not start. The caller starts a new
+    /// supervisor ([`spawn_background_reconcile`]), which brings them back;
+    /// the old one ends on its next tick.
+    pub fn resume_supervised(&self) {
+        self.supervisor_generation.fetch_add(1, Ordering::SeqCst);
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a supervisor started in `generation` should keep going.
+    fn supervising(&self, generation: u64) -> bool {
+        !self.stopping.load(Ordering::SeqCst)
+            && self.supervisor_generation.load(Ordering::SeqCst) == generation
+    }
+}
+
 /// Tauri managed state wrapping [`WslState`].
 pub struct WslState {
     pub manager: Arc<WslManager>,
@@ -1879,6 +1900,10 @@ impl WslState {
 
     pub fn stop_supervised(&self) {
         self.manager.stop_supervised();
+    }
+
+    pub fn resume_supervised(&self) {
+        self.manager.resume_supervised();
     }
 }
 
@@ -1969,6 +1994,7 @@ pub fn is_wsl_only_active(app: &AppHandle) -> bool {
 ///    systemd keepalives) with bounded backoff until the app quits.
 pub fn spawn_background_reconcile(app: AppHandle) {
     let manager = app.state::<WslState>().manager.clone();
+    let generation = manager.supervisor_generation.load(Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         let snap = manager.refresh();
         emit_state(&app, &snap);
@@ -1978,9 +2004,9 @@ pub fn spawn_background_reconcile(app: AppHandle) {
         manager.upgrade_idle_managed(&|next| emit_state(&app, next));
 
         let mut tick_count: u64 = 0;
-        while !manager.stopping.load(Ordering::SeqCst) {
+        while manager.supervising(generation) {
             std::thread::sleep(SUPERVISOR_TICK);
-            if manager.stopping.load(Ordering::SeqCst) {
+            if !manager.supervising(generation) {
                 break;
             }
             manager.supervise_managed_once(Instant::now(), &|next| emit_state(&app, next));
@@ -2777,6 +2803,30 @@ mod tests {
         assert!(mgr.connect_endpoint(name, &|_| {}).is_err());
         assert!(!mgr.snapshot().distros[0].verified);
         mgr.stop_supervised();
+    }
+
+    #[test]
+    fn supervision_resumes_after_an_install_that_did_not_start() {
+        let runner = FakeWslRunner::new(sample_distros());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner,
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        let before = mgr.supervisor_generation.load(Ordering::SeqCst);
+        assert!(mgr.supervising(before));
+        mgr.stop_supervised();
+        assert!(!mgr.supervising(before));
+        mgr.resume_supervised();
+        let after = mgr.supervisor_generation.load(Ordering::SeqCst);
+        assert!(mgr.supervising(after), "a new supervisor runs");
+        assert!(
+            !mgr.supervising(before),
+            "the one from before the stop ends instead of running beside it"
+        );
     }
 
     #[test]

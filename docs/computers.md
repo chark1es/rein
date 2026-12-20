@@ -39,6 +39,18 @@ does the same at start. Set `REIN_NO_SHELL_ENV=1` to turn it off.
 If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
 minute between reloads and shows a short note meanwhile.
 
+No log rein writes grows without limit. The desktop app's own log (`shell.log` in its log folder)
+is capped at 512 KB with one older file beside it. A daemon run as a macOS launch agent writes
+`~/Library/Logs/rein/reind.log`, and one an SSH add started in the background (where no service
+manager runs) writes `~/.rein/reind.log`; each is capped at 10 MB with `reind.log.1` and
+`reind.log.2` beside it, and only output that bypasses the log, such as a crash before it opens,
+goes to `reind.err.log`. A launch agent installed by an earlier release switches over the next time
+`reind service install` runs (updating the computer from another rein over SSH does that). Run `reind serve --log-file <path>` (or set `REIN_LOG_FILE`) to do the
+same anywhere; a systemd service logs to the journal, which rotates on its own. When a file is
+held open by another program (an editor or a virus scanner on Windows), it is copied aside and
+emptied instead of moved, and the older files are kept. A `reind.log` an earlier release let grow
+past 40 MB is emptied once when the daemon starts.
+
 ## One inbox
 
 The sidebar, and the phone's inbox, show every connected computer's threads and projects

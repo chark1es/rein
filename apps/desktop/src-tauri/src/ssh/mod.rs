@@ -59,12 +59,15 @@ pub struct SshState {
 }
 
 impl SshState {
-    /// Stops every forward: the app is quitting, or entered demo mode.
-    pub fn stop_all(&self) {
+    /// Stops every forward: the app is quitting, installing an update, or
+    /// entered demo mode. Returns how many were running.
+    pub fn stop_all(&self) -> usize {
         let forwards = lock(&self.forwards).take_all();
+        let count = forwards.len();
         for forward in forwards {
             forward.stop();
         }
+        count
     }
 }
 
@@ -243,7 +246,7 @@ pub async fn ssh_forwards_run(app: AppHandle) -> Result<(), Failure> {
 #[tauri::command]
 pub async fn ssh_forwards_stop(app: AppHandle) -> Result<(), Failure> {
     blocking(move || {
-        app.state::<SshState>().stop_all();
+        let _ = app.state::<SshState>().stop_all();
         Ok(())
     })
     .await

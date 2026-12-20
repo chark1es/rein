@@ -1,25 +1,33 @@
 //! Desktop app updates (ADR-043), following t3code's desktop updater.
 //!
-//! - The shell checks 15 s after launch and then every four hours while the
-//!   auto-check toggle is on. A check that cannot run is logged; a failed
-//!   background check keeps an update that is already downloaded.
-//! - When a check finds a newer release, the shell downloads and verifies it
-//!   in the background and keeps the bytes in memory. Nothing installs on its
-//!   own: the view offers "Restart to update" and the person chooses when.
+//! - The shell checks 15 s after launch and then hourly by the wall clock
+//!   while the auto-check toggle is on, so a laptop that slept checks soon
+//!   after it wakes; a failed check is tried once more two minutes later
+//!   (`CheckSchedule`, t3code #47132). A failed check keeps an update that is
+//!   already downloaded or offered.
+//! - When a check finds a newer release, the shell downloads it to a file in
+//!   the app's cache folder and verifies it; memory keeps only the path
+//!   (`update_files`). Nothing installs on its own: the view offers "Restart
+//!   to update" and the person chooses when.
 //! - Installing re-checks first (a release published since the download
-//!   replaces it), records `{fromVersion, targetVersion}`, stops the local
-//!   daemon and waits for it (`DaemonState::stop_for_update`), then hands the
-//!   bytes to the installer and relaunches. On the next launch a record whose
+//!   replaces it), downloads again when the file is gone, records
+//!   `{fromVersion, targetVersion, startedAtMs}`, stops the local daemon and
+//!   waits for it (`DaemonState::stop_for_update`), stops the SSH forwards and
+//!   supervised WSL daemons (`owned_children`), then hands the file's bytes to
+//!   the installer and relaunches. On the next launch a record whose
 //!   `fromVersion` is still the running version means the update did not
-//!   apply, and the view says so.
-//! - If the install fails, the daemon is started again, the quitting flag is
-//!   cleared and the error is reported; the app keeps working.
+//!   apply, and the view says so. On Windows, a launch while the installer
+//!   still runs exits instead, and one that cannot tell waits five minutes
+//!   before saying so (t3code #52091).
+//! - If the install fails, the daemon and the other children are started
+//!   again, the quitting flag is cleared and the error is reported; the app
+//!   keeps working.
 //!
 //! Check, download and install are single-flight. The view only renders: it
 //! calls the `app_update_*` commands and listens for one `rein://update-state`
 //! event that carries the whole [`UpdateStatus`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,18 +37,28 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use crate::daemon::{self, DaemonState};
 use crate::diagnostics;
 use crate::lifecycle::Quitting;
+use crate::owned_children;
 use crate::shutdown::UpdateStopError;
 use crate::stall;
 use crate::tray;
+use crate::update_files;
 use crate::update_machine::{
-    self as machine, Action, InstallAdmission, InstallOrigin, InstallRecord, UpdateStatus,
+    self as machine, Action, CheckSchedule, InstallAdmission, InstallOrigin, InstallRecord,
+    InstallRecordState, UpdateStatus,
 };
 
 /// Wait this long after launch so the window and daemon get the first seconds.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 
-/// Time between automatic checks.
-const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+/// How often the background loop asks whether a check is due
+/// ([`CheckSchedule::due`] decides by the wall clock).
+const CHECK_TICK: Duration = Duration::from_secs(60);
+
+/// The folder in the app's cache that holds the downloaded update.
+const UPDATE_DIR: &str = "updates";
+
+/// What the download says it is. Generic on purpose.
+const USER_AGENT: &str = "rein-desktop-updater";
 
 /// A check that has not answered by now counts as failed, so the re-check
 /// before an install can never hold up the restart for long.
@@ -57,6 +75,10 @@ const INSTALL_FAILED: &str = "The update could not be installed.";
 /// Shell-owned updater state.
 pub struct UpdateState {
     inner: Mutex<Inner>,
+    /// This launch found the Windows installer of its update still running.
+    installer_running: bool,
+    /// An install may still be running and nothing told: decide then.
+    recheck_after: Option<Duration>,
 }
 
 struct Inner {
@@ -67,6 +89,8 @@ struct Inner {
     download: Option<Downloaded>,
     /// The action in flight, if any.
     action: Option<Action>,
+    /// When the next background check is due.
+    schedule: CheckSchedule,
 }
 
 impl Inner {
@@ -78,10 +102,12 @@ impl Inner {
     }
 }
 
+/// A verified download, kept on disk; the bytes are read back only to
+/// install.
 struct Downloaded {
     version: String,
     update: Update,
-    bytes: Vec<u8>,
+    path: PathBuf,
 }
 
 impl UpdateState {
@@ -91,8 +117,27 @@ impl UpdateState {
         let current = app.package_info().version.to_string();
         let enabled = updater_enabled(app);
         let mut status = machine::initial(current.clone(), enabled, true);
+        // Downloads live only as long as the process that verified them.
+        if let Some(dir) = update_dir(app) {
+            update_files::prune(&dir, None);
+        }
+        let mut installer_running = false;
+        let mut recheck_after = None;
         if let Some(path) = install_record_path(app) {
-            status.not_applied_version = machine::read_not_applied(&path, &current);
+            match machine::read_install_record(&path, &current, now_ms(), install_grace_ms()) {
+                InstallRecordState::Clear => {}
+                InstallRecordState::NotApplied(version) => {
+                    status.not_applied_version = Some(version);
+                }
+                InstallRecordState::MayBeInstalling {
+                    target,
+                    remaining_ms,
+                } => match installer_state(app, &target) {
+                    Some(true) => installer_running = true,
+                    Some(false) => status.not_applied_version = Some(target),
+                    None => recheck_after = Some(Duration::from_millis(remaining_ms)),
+                },
+            }
         }
         if let Some(version) = &status.not_applied_version {
             diagnostics::warn(&format!(
@@ -108,8 +153,16 @@ impl UpdateState {
                 pending: None,
                 download: None,
                 action: None,
+                schedule: CheckSchedule::default(),
             }),
+            installer_running,
+            recheck_after,
         }
+    }
+
+    /// Whether this launch should leave the running installer alone.
+    pub fn installer_running(&self) -> bool {
+        self.installer_running
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -136,6 +189,70 @@ fn updater_enabled(app: &AppHandle) -> bool {
         .unwrap_or_default()
         .trim();
     !key.is_empty() && !key.starts_with("__") && app.updater().is_ok()
+}
+
+/// How long an old-version launch gives a running installer. Only the
+/// Windows installer runs after the app has exited; elsewhere the new bundle
+/// is in place before the relaunch.
+fn install_grace_ms() -> u64 {
+    if cfg!(windows) {
+        machine::INSTALL_APPLY_GRACE_MS
+    } else {
+        0
+    }
+}
+
+/// Whether the Windows installer of `version` is still running; `None` when
+/// that cannot be told.
+#[cfg(windows)]
+fn installer_state(app: &AppHandle, version: &str) -> Option<bool> {
+    update_files::installer_running(
+        &std::env::temp_dir(),
+        &app.package_info().name,
+        version,
+        update_files::open_for_writing,
+    )
+}
+
+#[cfg(not(windows))]
+fn installer_state(_app: &AppHandle, _version: &str) -> Option<bool> {
+    None
+}
+
+/// After a launch that could not tell whether the installer still runs:
+/// once the grace has passed, an install that still did not apply is
+/// reported.
+pub fn recheck_pending_install(app: &AppHandle) {
+    let Some(delay) = app.state::<UpdateState>().recheck_after else {
+        return;
+    };
+    diagnostics::info("an update install may still be running; checking again later");
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let Some(path) = install_record_path(&handle) else {
+            return;
+        };
+        let current = handle.package_info().version.to_string();
+        if let InstallRecordState::NotApplied(version) =
+            machine::read_install_record(&path, &current, now_ms(), install_grace_ms())
+        {
+            diagnostics::warn(&format!(
+                "the update to {version} did not apply; still running {current}"
+            ));
+            update_status(&handle, |status| UpdateStatus {
+                not_applied_version: Some(version),
+                ..status.clone()
+            });
+        }
+    });
+}
+
+fn update_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_cache_dir()
+        .ok()
+        .map(|directory| directory.join(UPDATE_DIR))
 }
 
 fn install_record_path(app: &AppHandle) -> Option<PathBuf> {
@@ -224,6 +341,7 @@ async fn check_held(app: &AppHandle) -> Option<Update> {
     let (status, offer) = {
         let state = app.state::<UpdateState>();
         let mut inner = state.lock();
+        inner.schedule.record(checked_at, outcome.is_err());
         let offer = match outcome {
             Ok(Some(update)) => {
                 inner.apply(|status| offered(status, &update, checked_at));
@@ -247,9 +365,90 @@ async fn check_held(app: &AppHandle) -> Option<Update> {
     offer
 }
 
-/// Downloads and verifies `update`, run by whoever holds the action slot,
-/// keeping the bytes in memory. Returns the version now ready; a download
-/// already here stays ready when this one fails.
+/// The HTTP client for `update`'s download, with the proxy and timeout the
+/// updater was configured with, as the plugin's own download uses them.
+///
+/// TLS comes from the plugin's reqwest features; its `check`, which always
+/// runs before a download, installs the crypto provider.
+fn download_client(update: &Update) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().user_agent(USER_AGENT);
+    if let Some(timeout) = update.timeout {
+        builder = builder.timeout(timeout);
+    }
+    if update.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(proxy) = &update.proxy {
+        let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(|error| error.to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| error.to_string())
+}
+
+/// Streams `update` into a file in `dir`, verifies its signature, and
+/// returns the verified file. Memory holds one chunk at a time while it
+/// downloads, and the whole bundle only for the moment of the check. A
+/// download that fails or is dropped leaves no file behind.
+async fn fetch_to_disk(
+    update: &Update,
+    dir: &Path,
+    mut on_chunk: impl FnMut(usize, Option<u64>),
+) -> Result<PathBuf, String> {
+    use reqwest::header::{ACCEPT, CONTENT_LENGTH, HeaderValue};
+
+    update_files::prepare_dir(dir).map_err(|error| error.to_string())?;
+    let mut part = update_files::PartFile::create(update_files::part_path(dir, &update.version))
+        .map_err(|error| error.to_string())?;
+
+    let mut headers = update.headers.clone();
+    if !headers.contains_key(ACCEPT) {
+        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+    }
+    let mut response = download_client(update)?
+        .get(update.download_url.clone())
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the download answered with status {}",
+            response.status()
+        ));
+    }
+    let total = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        on_chunk(chunk.len(), total);
+        part.write(&chunk).map_err(|error| error.to_string())?;
+    }
+    let written = part.finish().map_err(|error| error.to_string())?;
+
+    // The plugin verifies a buffer; read the file back once, off the async
+    // threads, and keep it only when the signature holds.
+    let verifier = update.clone();
+    let ready = update_files::ready_path(dir, &update.version);
+    tauri::async_runtime::spawn_blocking(move || {
+        let verified = std::fs::read(&written)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| verifier.verify(&bytes).map_err(|error| error.to_string()));
+        if let Err(error) = verified {
+            let _ = std::fs::remove_file(&written);
+            return Err(error);
+        }
+        update_files::publish(&written, &ready).map_err(|error| error.to_string())?;
+        Ok(ready)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Downloads and verifies `update` to disk, run by whoever holds the action
+/// slot (so one download at a time). Returns the version now ready; a
+/// download already here stays ready when this one fails, and its file is
+/// removed once a newer one has replaced it.
 ///
 /// A download that receives nothing for [`stall::DOWNLOAD_STALL`] fails like
 /// any other, so a dead connection cannot hold the action slot forever.
@@ -260,36 +459,41 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
     let mut received = 0_u64;
     let mut last_percent = Some(0);
     let progress = stall::Progress::new();
-    let download = update.download(
-        |chunk, total| {
-            progress.touch();
-            received = received.saturating_add(chunk as u64);
-            let percent = machine::percent(received, total);
-            if percent != last_percent {
-                last_percent = percent;
-                update_status(app, |status| machine::on_download_progress(status, percent));
+    let result = match update_dir(app) {
+        None => Err("the app has no cache folder".to_owned()),
+        Some(dir) => {
+            let download = fetch_to_disk(&update, &dir, |chunk, total| {
+                progress.touch();
+                received = received.saturating_add(chunk as u64);
+                let percent = machine::percent(received, total);
+                if percent != last_percent {
+                    last_percent = percent;
+                    update_status(app, |status| machine::on_download_progress(status, percent));
+                }
+            });
+            match stall::until_stalled(download, &progress, stall::DOWNLOAD_STALL).await {
+                Ok(downloaded) => downloaded,
+                Err(stalled) => Err(stalled.to_string()),
             }
-        },
-        || {},
-    );
-    let result = match stall::until_stalled(download, &progress, stall::DOWNLOAD_STALL).await {
-        Ok(downloaded) => downloaded.map_err(|error| error.to_string()),
-        Err(stalled) => Err(stalled.to_string()),
+        }
     };
 
     let (status, ready) = {
         let state = app.state::<UpdateState>();
         let mut inner = state.lock();
         let ready = match result {
-            Ok(bytes) => {
+            Ok(path) => {
                 diagnostics::info(&format!("downloaded rein {}", update.version));
                 let version = update.version.clone();
                 inner.apply(|status| machine::on_download_complete(status, &version));
-                inner.download = Some(Downloaded {
+                let replaced = inner.download.replace(Downloaded {
                     version: version.clone(),
                     update,
-                    bytes,
+                    path: path.clone(),
                 });
+                if let Some(older) = replaced.filter(|older| older.path != path) {
+                    let _ = std::fs::remove_file(&older.path);
+                }
                 Ok(version)
             }
             Err(error) => {
@@ -383,8 +587,21 @@ async fn reserve_install(app: &AppHandle, expected: Option<&str>) -> Option<Stri
     }
 }
 
-/// Stops the daemon, installs the bytes of `authorized` and relaunches. The
-/// caller holds the install action; it is released on every way out.
+/// The update to download again when the file of the `authorized` download
+/// is gone (an OS cache clean-up; t3code #42035).
+fn lost_download(app: &AppHandle, authorized: &str) -> Option<Update> {
+    let state = app.state::<UpdateState>();
+    let inner = state.lock();
+    inner
+        .download
+        .as_ref()
+        .filter(|download| download.version == authorized && !download.path.is_file())
+        .map(|download| download.update.clone())
+}
+
+/// Stops the daemon, installs the downloaded file of `authorized` and
+/// relaunches. The caller holds the install action; it is released on every
+/// way out.
 async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
     let downloaded = {
         let state = app.state::<UpdateState>();
@@ -413,6 +630,21 @@ async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
         download
     };
 
+    // Read back before anything is stopped: a file that is gone leaves the
+    // daemon running.
+    let path = downloaded.path.clone();
+    let read = tauri::async_runtime::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read.map_err(|error| error.to_string()));
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            diagnostics::warn(&format!("the downloaded update could not be read: {error}"));
+            return recover_failed_install(app, None, downloaded, None);
+        }
+    };
+
     diagnostics::info(&format!(
         "stopping reind before installing rein {}",
         downloaded.version
@@ -436,7 +668,7 @@ async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
             "not installing rein {}: {error}",
             downloaded.version
         ));
-        return recover_failed_install(app, None, downloaded);
+        return recover_failed_install(app, None, downloaded, None);
     }
 
     // Written as late as possible, right before the installer: an app that
@@ -447,6 +679,7 @@ async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
         let record = InstallRecord {
             from_version: app.package_info().version.to_string(),
             target_version: downloaded.version.clone(),
+            started_at_ms: Some(now_ms()),
         };
         if let Err(error) = machine::write_install_record(path, &record) {
             diagnostics::warn(&format!("could not record the update install: {error}"));
@@ -456,8 +689,14 @@ async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
     diagnostics::info(&format!("installing rein {}", downloaded.version));
     // Windows: the plugin starts the installer and exits this process inside
     // `install`, skipping `RunEvent::Exit`; that is why the daemon was
-    // stopped above. Elsewhere the new bundle is in place when this returns.
-    match downloaded.update.install(&downloaded.bytes) {
+    // stopped above, and why the SSH forwards and supervised WSL daemons stop
+    // here. Elsewhere the new bundle is in place when this returns.
+    let installed = machine::install_with_children_stopped(
+        || owned_children::stop(app),
+        || downloaded.update.install(&bytes),
+    );
+    drop(bytes);
+    match installed {
         Ok(()) => {
             diagnostics::info("update installed; relaunching");
             // Goes through `RunEvent::Exit`: the handoff is set, the sidecar
@@ -466,9 +705,9 @@ async fn install_held(app: &AppHandle, authorized: &str) -> UpdateStatus {
             // a restart, and `lib.rs` defers only other exit requests.
             app.restart()
         }
-        Err(error) => {
+        Err((error, children)) => {
             diagnostics::warn(&format!("update install failed: {error}"));
-            recover_failed_install(app, record_path, downloaded)
+            recover_failed_install(app, record_path, downloaded, Some(children))
         }
     }
 }
@@ -483,6 +722,7 @@ fn recover_failed_install(
     app: &AppHandle,
     record_path: Option<PathBuf>,
     downloaded: Downloaded,
+    children: Option<owned_children::Stopped>,
 ) -> UpdateStatus {
     if let Some(path) = &record_path {
         machine::remove_install_record(path);
@@ -507,6 +747,10 @@ fn recover_failed_install(
             published = Some(status);
         },
         || {
+            // The SSH forwards and WSL daemons the install stopped.
+            if let Some(children) = children {
+                owned_children::resume(app, children);
+            }
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 if !daemon::restart_after_failed_install(&handle).await {
@@ -522,16 +766,22 @@ fn recover_failed_install(
     published.unwrap_or_else(|| app.state::<UpdateState>().snapshot())
 }
 
-/// Checks on launch and then every four hours while the toggle is on.
+/// Checks on launch and then whenever [`CheckSchedule`] says one is due
+/// (hourly by the wall clock, and once more after a failure) while the
+/// toggle is on.
 pub fn spawn_background_checks(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
-            let auto_check = app.state::<UpdateState>().snapshot().auto_check;
-            if auto_check && !quitting(&app) {
+            let due = {
+                let state = app.state::<UpdateState>();
+                let inner = state.lock();
+                inner.status.auto_check && inner.schedule.due(now_ms())
+            };
+            if due && !quitting(&app) {
                 run_check(&app, true).await;
             }
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            tokio::time::sleep(CHECK_TICK).await;
         }
     });
 }
@@ -599,6 +849,12 @@ pub(crate) async fn install_admitted(
                     authorized = version;
                 }
             }
+        }
+    }
+    if let Some(update) = lost_download(app, &authorized) {
+        diagnostics::info("the downloaded update is gone; downloading it again");
+        if let Ok(version) = download_held(app, update).await {
+            authorized = version;
         }
     }
 
