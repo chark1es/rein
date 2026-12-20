@@ -16604,6 +16604,92 @@ tool call before making it; one that does not makes every in-turn remember a sug
 fails safe. The conflict link is written without a revision bump (bookkeeping about both notes), so
 WP10 must enqueue both rows when it adds the outbox.
 
+## ADR-241: Memory retrieval: identifier-aware lexical lists, a multiplicative prior, an injection gate that can return nothing, and an eval set
+
+**Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (ranking) and ADR-087
+(the relevant tier). Second ADR of the system-prompt/memory program (ADR-240..249); design converged in council
+round 5 (DESIGN §3.5, DL-06, DL-23, DL-24, DL-26, DL-44).
+
+Phase 1 OR-ed up to 24 words and let any single match into the relevant tier, so a prompt
+mentioning "test" or "store" pulled in whatever said "test" or "store", while `MemoryStore` missed a
+note about the "memory store" and `snooze_test` missed `snoozetest`. Its prior was additive in
+effect (importance, priority, verification, usefulness), so a pinned note could outrank the right
+answer. Retrieval has to be good at identifiers, paths and error strings (most coding prompts),
+and it has to be able to say "nothing here".
+
+- **Store (`0004_retrieval.sql`).** `memories.search_text` holds the spellings `unicode61` misses
+  (camel-case parts, joined snake/kebab forms; `tokens.rs`, shared with the journal index of
+  ADR-246). `memory_fts` is rebuilt with `search_text` as a fourth column. `memory_fts_tri` is a
+  contentless trigram index (`contentless_delete = 1`, SQLite ≥ 3.43, bundled 3.46) over title,
+  identifier forms and anchors of **live** notes only: an edit, an archive or a delete removes the
+  row. `memory_anchors` holds mechanically extracted paths, symbols, commands, errors and URLs
+  (`anchors.rs`; conservative: bare tool words only for unambiguous tools, `make` only in code, a
+  list of product names that are not symbols, `:12`/`#L10` stripped). The store writes anchors and
+  `search_text` in the note's own write transaction; triggers keep both FTS tables and delete
+  anchors with the note. All of it is derived, local and never synced; anchors are not editable
+  (DL-21). A store from before 0004 is filled by an idempotent backfill at open, a batch of 200 per
+  transaction, resuming from `memory_meta.retrieval_backfill_seq` and finished at
+  `retrieval_version`. `memory_fts_vocab` exists for inspection only.
+- **Query.** Words and identifiers (`MemoryStore` searches `("memorystore" OR ("memory" AND
+  "store"))`), anchors, and identifier-like substrings. IDF is BM25's
+  `ln(1 + (N − df + 0.5)/(df + 0.5))` with N and df over **active** notes in the caller's scope
+  set, from a per-scope cache counted once under the writer lock and kept current by every
+  commit's deltas (a commit that changed notes another way clears it). A prompt drops words in more
+  than 25 % of those notes when N ≥ 8; a search keeps them (BM25 already ranks them low).
+- **Lists and rank.** Anchors (exact, and a path by `/`-suffix either way or under the thread's
+  directory) weight 1.5; words weight 1.0 (every term first, any term for what that missed; BM25
+  title 3, body 1, tags 0.5, search_text 1); trigrams weight 0.6. RRF with k = 20, times a
+  **bounded multiplicative prior**: `max(0.1, 1 + 0.25·pinned + 0.15·(person ∨ accepted) +
+  0.15·project + 0.15·recency(max(updated, last used), half-life 60 d) − 0.15·(unused agent note)
+  − 0.10·external_ctx)`. Importance, priority, verification and usefulness votes are not read;
+  injection and read counts never raise rank. One note per content hash; a superseded note gives
+  way to its head.
+- **Inject mode (the relevant tier).** Live notes only (active, not expired, not superseded, no
+  `valid_to`, not the older side of an open pair; the newer side says "(conflicts with m…)"). The
+  **gate**: an anchor hit, or matched terms covering at least half of the IDF of the prompt's five
+  rarest terms that are either ≥ 2 terms with summed IDF ≥ 4.0 or one title term with IDF ≥ 2.5;
+  and a score ≥ 0.5 × the best qualified note (including ones the session already has, which are
+  then skipped). At most 5 items (2 per anchor set), 1,000 tokens (or the Settings budget, lower),
+  clamped to 5 % of the window; zero is a valid answer. A prompt starting with `/` skips retrieval.
+  `RELEVANT_TIER_DEFAULT_ON` (DL-23) sends the tier with every plain prompt; set to false it goes
+  with a session's first prompt only.
+- **Missing-file guard (DL-06).** Only for unpinned **project** notes in the relevant tier, and only
+  their repository-relative path anchors (no leading `/`, `~`, drive letter, no `..`, no glob
+  characters, a directory in the path, not under `target`, `node_modules`, `dist`, `build`,
+  `.git`), stat'ed under the repository top level of the thread's project. All gone: held back and
+  `files_missing_at` set (bookkeeping, no generation move); any present: cleared. Core never filters
+  on it and renders "(may be out of date: a file it names is gone)".
+- **Core and title index.** Core packs project notes into 55 % of its budget and global notes into
+  45 %, spilling what either leaves. The title index query (DL-24) lists up to 20 non-core active
+  project notes, not superseded, not the older side of a pair, by `max(last_used_at, updated_at)`,
+  cut to 300 tokens; WP04 delivers it behind `TITLE_INDEX_DEFAULT_ON`.
+- **Near duplicates** now count anchors: candidates come from the word index and from notes sharing
+  an anchor, and A in `max(J, 0.6·T + 0.4·A)` is the anchor-set Jaccard.
+- **Eval set.** `crates/rein-memory/tests/eval/` (215 notes: three projects, a monorepo, a 5-note
+  project, global; 150 queries of six types plus 10 guard cases) runs in CI and fails below
+  identifier+path recall@5 0.90, error 0.85, concept 0.60, injection precision 0.80, above 10 %
+  off-topic false injection or 400 mean injected tokens (with the title index counted on every
+  prompt while `TITLE_INDEX_DEFAULT_ON`). At merge: recall 1.00 / 1.00 / 1.00, paraphrase 0.64,
+  precision 0.92, off-topic 4 %, 43 relevant + 256 index tokens per prompt.
+
+**Deviation from DESIGN §3.5, measured.** As written, the gate injected at precision 0.45 and 44 %
+of off-topic prompts ("what time is it in Tokyo" → "Works in US Pacific time"): in a scope of about
+a hundred notes every English word in under ten of them has IDF ≥ 2.5, so one title word was
+enough. The coverage condition (half the IDF mass of the prompt's five rarest terms) is the one
+added rule; the 4.0 / 2.5 / 0.5 constants are unchanged.
+
+**Embeddings stay out** (DESIGN §3.5 gate): they would be considered only if concept + paraphrase
+recall@5 falls below 0.70 while identifier + path stay ≥ 0.90, and a hybrid prototype lifts
+concept recall by ≥ 0.15 without lowering injection precision below 0.80 (today 0.82). Ambient
+anchors (DL-44) stay deferred.
+
+**Consequences.** Small scopes inject only on anchors: with five notes no word is rare enough,
+which the eval's small project pins down. Long prompts inject mostly on anchors too, since word
+evidence has to cover their rarest terms. The guard stats a few paths per prompt on the turn path,
+and the first prompt after the daemon starts counts each scope once (a 10,000-note store stays
+inside the turn deadline after that). Tools (`memory_search`) use Tool mode: no gate, the caller's
+filter, every list.
+
 ## ADR-242: Your instructions for every harness: two layers, rein core last, a fingerprint per conversation
 
 **Status:** Accepted. First package of the system prompt, memory and compaction program (ADR-240..249).

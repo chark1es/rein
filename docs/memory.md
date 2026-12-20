@@ -9,7 +9,8 @@ identity), [ADR-087](decisions.md#adr-087-memory-reaches-a-turn-as-framed-data-b
 (injection) and [ADR-088](decisions.md#adr-088-memory-tools-act-for-the-callers-own-scopes-agents-propose-the-person-decides)
 (tools and authorization). Model v2 ([ADR-240](decisions.md#adr-240-memory-model-v2-two-scopes-four-kinds-derived-handles-one-secret-pipeline-and-the-7-day-lineage-rule))
 replaces the scopes, kinds, write rules and tools described below; the system-prompt/memory
-program (ADR-240 to ADR-249) builds retrieval, delivery and sync on it.
+program (ADR-240 to ADR-249) builds retrieval, delivery and sync on it. Retrieval v2 is
+[ADR-241](decisions.md#adr-241-memory-retrieval-identifier-aware-lexical-lists-a-multiplicative-prior-an-injection-gate-that-can-return-nothing-and-an-eval-set).
 
 ## Turning it on
 
@@ -33,6 +34,11 @@ Writes go one at a time. Each one takes SQLite's write lock as it starts (`BEGIN
 a write that finds the lock held, by a write that just failed and is still being rolled back or by
 another program with `memory.db` open, waits up to five seconds instead of failing with
 "database is locked".
+
+Retrieval keeps derived data next to the notes, written in each note's own write transaction and
+never synced: `search_text` (the identifier spellings), the anchors in `memory_anchors`, and a
+substring index (`memory_fts_tri`) over live notes. A store from before this data is filled in
+once, in batches, when the daemon opens it; an interrupted fill resumes where it stopped.
 
 ## Scopes and kinds
 
@@ -151,13 +157,55 @@ once more right before it reaches a model; a hit is held back and noted in Setti
 Two tiers, each inside its own token budget (a note that does not fit is skipped, never cut):
 
 - **Core** (default 800 tokens): pinned notes, notes you wrote and notes you accepted, about you
-  and in the project; project first. Sent once per harness session.
-- **Relevant** (default 1,500 tokens): notes whose words match the prompt, ranked. Sent with the
-  prompt, and only ones the session has not had at the same revision.
+  and in the project; pinned first, then project before global, then the newest. Project notes get
+  55 % of the budget and global notes 45 %, and whatever one side leaves unused goes to the other.
+  Sent once per harness session. A core note is never dropped because a file it names is gone; it
+  says "(may be out of date: a file it names is gone)" instead.
+- **Relevant** (at most 5 notes and 1,000 tokens, or the Settings budget when that is lower):
+  notes the prompt gives evidence for, sent with
+  the prompt, and only ones the session has not had at the same revision. **Most prompts get
+  none**: the tier is gated, and nothing is sent when nothing qualifies.
 
 Both budgets are capped at 5 % of the model's context window when the harness reports one. A new
 session (a fresh start, a resume after the old one was lost, a rate-limit fresh session, a
 harness switch, a rewind), a compaction and a daemon restart all start the core tier again.
+
+### How the relevant tier is chosen (ADR-241)
+
+Retrieval is lexical and calls no model. A prompt that starts with `/` skips it.
+
+1. **Query.** The prompt is split into words and identifiers. `MemoryStore` also searches
+   `memory store`, `snooze_test` also `snoozetest`, and the other way round (notes store the extra
+   spellings in `search_text`). Paths, symbols, commands (`cargo test`, `` `make check` ``),
+   errors (`E0502`, `SQLITE_BUSY`, `database is locked`, a quoted message) and URLs become
+   **anchors**. Words in more than a quarter of the notes you can see (when there are at least 8)
+   are dropped.
+2. **Three lists**, each limited to the thread's project and your global notes in SQL: notes
+   sharing an anchor (a path also matches by suffix, so `store.rs` finds
+   `crates/rein-memory/src/store.rs`, and under the thread's directory); a word search that wants
+   every term first and any term after; and a substring search for identifiers.
+3. **Rank.** The lists are fused (`Σ weight / (20 + rank)`, anchors 1.5, words 1.0, substrings 0.6)
+   and multiplied by a bounded prior: pinned, yours or accepted, project scope and recent use raise
+   it; an agent's note nobody used or one written after reading outside content lowers it. How
+   often a note was injected never raises it.
+4. **Gate.** A note qualifies with an anchor hit, or with matched words that cover at least half of
+   the prompt's rarest terms and are either two uncommon words or one rare word in its title. It
+   must also score at least half of the best note. Only live notes take part: not suggested,
+   superseded, expired or the older side of an open conflict pair. At most two notes with the same
+   anchors are sent.
+5. **Missing files.** For an unpinned project note, the repository-relative paths it names (no `/`,
+   `~` or drive letter, no `..`, no wildcards, not under `target`, `node_modules`, `dist`, `build`
+   or `.git`, and with a directory) are checked under the repository. If **all** of them are gone
+   the note is held back and marked, which the Memory page's "May be out of date" filter shows; as
+   soon as one is back, the mark clears. Global and pinned notes are never checked.
+
+The **title index** (up to 20 project notes that are not core, most recently used or changed
+first, at most 300 tokens) is chosen without the prompt; the turn-channel bundle delivers it.
+
+The thresholds are measured, not guessed: `crates/rein-memory/tests/eval.rs` runs about 150
+labelled queries over about 200 notes in CI and fails if identifier and path recall@5 drop below
+0.90, error recall below 0.85, concept recall below 0.60, injection precision below 0.80, more than
+10 % of off-topic prompts inject anything, or the mean injected tokens pass 400.
 
 The block looks like this, in front of your prompt; the transcript keeps only what you typed:
 
@@ -188,8 +236,7 @@ A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's 
 its first prompt share the same deadline (git's probe included). The check right before a block is
 written asks git once more, under its own 150 ms, since the turn's deadline is often spent by
 then (a session start, a checkpoint); a check that cannot finish sends no block and is counted
-apart from retrieval timeouts. Retrieval is keyword search only and calls no model; a
-slow or failing store means the turn goes without memory, and Settings → Memory shows the count
+apart from retrieval timeouts. A slow or failing store means the turn goes without memory, and Settings → Memory shows the count
 and the last problem. If Claude's instructions file cannot be written, Claude starts without it,
 the failure is counted, and the first prompt carries the core tier instead.
 
@@ -292,6 +339,15 @@ memory at all.
 
 ## Tests
 
+- `cargo test -p rein-memory --test eval -- --nocapture`: the retrieval eval and its per-type
+  table (ADR-241).
+- `cargo test -p rein-memory retrieve:: anchors:: tokens::`: identifier spellings, anchor
+  extraction, the three lists, the gate (evidence, half the best score, 5 items, the session's own
+  notes, two per anchor set, `/` prompts), "database is locked" above a pinned note edited today,
+  a vague prompt injecting nothing, the missing-file guard's cases, small-N IDF, document
+  frequencies following every write, trigram rows leaving on edit and archive, a resumable
+  backfill, the core split, the title index, near duplicates counting shared anchors, and a
+  10,000-note query inside the turn deadline.
 - `cargo test -p rein-memory`: store CRUD and revisions, migrations from empty and re-open, the
   0003 migration from a phase-1 fixture (kinds, machine notes and tombstones to global +
   `local_only`, acceptance backfill), FTS search and hostile queries, scope filtering before ranking,
