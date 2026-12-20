@@ -632,8 +632,10 @@ impl Ssh {
     ///
     /// Every attempt writes and stages under names of its own, so two
     /// desktops (or two aliases of one host) adding it at once never delete
-    /// or hash each other's copy. Copies an attempt left behind more than a
-    /// day ago (an app that quit mid-upload) are cleared first.
+    /// or hash each other's copy. A copy that fails is deleted when the host
+    /// can still be reached; copies an attempt left behind more than a day
+    /// ago (an app that quit mid-upload, a link that dropped) are cleared
+    /// when the next upload to that host starts.
     pub fn upload(
         &self,
         target: &SshTarget,
@@ -648,25 +650,32 @@ impl Ssh {
         let attempt = super::store::new_id();
         let part = format!("reind.part.{attempt}");
         let staged = format!("reind.staged.{attempt}");
-        let prepare = format!(
-            "umask 077\nmkdir -p \"$HOME/{dir}\" || exit 1\n\
-             find \"$HOME/{dir}\" -maxdepth 1 -type f \\( -name 'reind.part*' -o -name 'reind.staged*' \\) -mtime +0 -exec rm -f {{}} + 2>/dev/null\n\
-             exit 0\n"
-        );
-        let prepared = self.script(target, &prepare, QUICK_TIMEOUT)?;
+        let prepared = self.script(target, &prepare_script(), QUICK_TIMEOUT)?;
         if prepared.code != Some(0) {
             return Err(Failure::new(FailureKind::InstallFailed, prepared.stderr));
         }
         // A plain redirect every login shell (sh, bash, zsh, fish, tcsh)
         // reads the same way; the bytes are the standard input.
-        let copied = self.exec(
-            target,
-            &format!("cat > ~/{dir}/{part}"),
-            Some(binary),
-            UPLOAD_TIMEOUT,
-        )?;
-        if copied.code != Some(0) {
-            return Err(Failure::new(FailureKind::InstallFailed, copied.stderr));
+        let copied = self
+            .exec(
+                target,
+                &format!("cat > ~/{dir}/{part}"),
+                Some(binary),
+                UPLOAD_TIMEOUT,
+            )
+            .and_then(|copied| {
+                if copied.code == Some(0) {
+                    Ok(copied)
+                } else {
+                    Err(Failure::new(FailureKind::InstallFailed, copied.stderr))
+                }
+            });
+        if let Err(failure) = copied {
+            // Tens of megabytes per retry otherwise, for a day. Best effort:
+            // a link that is gone leaves it to the next upload's clean-up.
+            let script = format!("rm -f \"$HOME/{dir}/{part}\"\n");
+            let _ = self.script(target, &script, DISCARD_TIMEOUT);
+            return Err(failure);
         }
         let finish = format!(
             "f=\"$HOME/{dir}/{part}\"\n\
@@ -858,6 +867,37 @@ impl Ssh {
             cancel: None,
         })
     }
+}
+
+/// How long deleting a failed upload's copy may take.
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How old a copy another upload left must be before an upload deletes it,
+/// in minutes: a day.
+const ABANDONED_AFTER_MINUTES: u32 = 24 * 60;
+
+/// The script an upload runs first: makes the install folder and deletes the
+/// copies earlier uploads abandoned there more than a day ago.
+///
+/// Only rein's own names are matched: the old fixed `reind.part` and
+/// `reind.staged`, and the `.<16 hex>` ones each attempt makes now. A
+/// person's `reind.staged.backup` or `reind.partial` is never touched.
+///
+/// The age is `-mmin +1440`, which GNU, BSD/macOS and BusyBox `find` all read
+/// as "more than 1440 minutes". `-mtime +0` is not portable: BSD/macOS round
+/// a file's age up to whole days, so there it matched a copy a second old,
+/// and an upload deleted another's copy mid-write. A `find` without `-mmin`
+/// fails, and then nothing is deleted.
+fn prepare_script() -> String {
+    let dir = probe::INSTALL_DIR;
+    let hex = "[0-9a-f]".repeat(16);
+    format!(
+        "umask 077\nmkdir -p \"$HOME/{dir}\" || exit 1\n\
+         find \"$HOME/{dir}\" -maxdepth 1 -type f \\( -name reind.part -o -name reind.staged \
+         -o -name 'reind.part.{hex}' -o -name 'reind.staged.{hex}' \\) \
+         -mmin +{ABANDONED_AFTER_MINUTES} -exec rm -f {{}} + 2>/dev/null\n\
+         exit 0\n"
+    )
 }
 
 /// The last line of `text` that reads as a `T`.
@@ -1381,34 +1421,111 @@ mod tests {
                 home = home.display(),
             ),
         );
-        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
-        for name in [
+        let now = std::time::SystemTime::now();
+        let old = now - Duration::from_secs(3 * 24 * 3600);
+        // Minutes old: another upload's copy, mid-write or not yet moved.
+        // BSD/macOS `find -mtime +0` matched these.
+        let fresh = now - Duration::from_secs(10 * 60);
+        let abandoned = [
             "reind.part",
-            "reind.part.dead",
-            "reind.staged.dead",
-            "reind.part.busy",
+            "reind.staged",
+            "reind.part.0123456789abcdef",
+            "reind.staged.fedcba9876543210",
+        ];
+        let kept_old = [
             "reind",
+            // The person's own files that only look like rein's.
+            "reind.staged.backup",
+            "reind.partial",
+            "reind.part.dead",
+            "reind.part.0123abcd",
+            "reind.part.0123456789abcdef.bak",
+            "reind.part.0123456789ABCDEF",
+            "reind.stagedcopy",
+        ];
+        let kept_fresh = [
+            "reind.part.1111222233334444",
+            "reind.staged.5555666677778888",
+        ];
+        for (names, at) in [
+            (&abandoned[..], old),
+            (&kept_old[..], old),
+            (&kept_fresh[..], fresh),
         ] {
-            let file = std::fs::File::create(bin.join(name)).unwrap();
-            if name != "reind.part.busy" {
-                file.set_modified(old).unwrap();
+            for name in names {
+                std::fs::File::create(bin.join(name))
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
             }
         }
         let target = SshTarget::parse("box").unwrap();
-        ssh.upload(
-            &target,
-            b"binary-a".to_vec(),
-            "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
-        )
-        .unwrap();
+        let HostBinary::Staged(staged) = ssh
+            .upload(
+                &target,
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            )
+            .unwrap()
+        else {
+            panic!("a staged binary");
+        };
         let mut left: Vec<String> = std::fs::read_dir(&bin)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| !name.starts_with("reind.staged."))
             .collect();
         left.sort();
-        // Another upload's fresh copy and the installed reind stay.
-        assert_eq!(left, ["reind", "reind.part.busy"]);
+        let mut expected: Vec<String> = kept_old
+            .iter()
+            .chain(&kept_fresh)
+            .map(|name| (*name).to_owned())
+            .chain([staged])
+            .collect();
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn the_clean_up_age_reads_the_same_on_every_find() {
+        // The test above runs GNU find only. BSD/macOS find rounds `-mtime`
+        // ages up to whole days, so `-mtime +0` matched a second-old copy
+        // there; `-mmin +1440` means "over a day" on GNU, BSD and BusyBox.
+        let script = prepare_script();
+        assert!(script.contains("-mmin +1440"), "{script}");
+        assert!(!script.contains("-mtime"), "{script}");
+        assert!(!script.contains('*'), "rein's names only: {script}");
+    }
+
+    #[test]
+    fn a_failed_copy_deletes_its_part() {
+        // A link that drops mid-copy left tens of megabytes behind per retry.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(probe::INSTALL_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\nexport HOME={home}\n\
+                 case \"$last\" in 'cat >'*) sh -c \"$last\"; echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255;; esac\n\
+                 exec sh -c \"$last\"",
+                home = home.display(),
+            ),
+        );
+        let target = SshTarget::parse("box").unwrap();
+        let failure = ssh
+            .upload(
+                &target,
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            )
+            .unwrap_err();
+        assert!(failure.detail.contains("Broken pipe"), "{}", failure.detail);
+        let left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
