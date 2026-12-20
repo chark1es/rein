@@ -8878,10 +8878,7 @@ async fn a_tail_read_and_its_older_pages_join_into_the_whole_thread() {
 
     let (whole, none) = read_window(&mut client, &thread_id, None, None).await;
     assert_eq!(none, None, "a plain read leaves nothing out");
-    assert_eq!(
-        prompts_in(&whole),
-        ["turn 0", "turn 1", "turn 2", "turn 3"]
-    );
+    assert_eq!(prompts_in(&whole), ["turn 0", "turn 1", "turn 2", "turn 3"]);
 
     let (tail, earlier) = read_window(&mut client, &thread_id, Some(2), None).await;
     let earlier = earlier.expect("the tail leaves older turns out");
@@ -8893,7 +8890,10 @@ async fn a_tail_read_and_its_older_pages_join_into_the_whole_thread() {
     let below = below.expect("turn 0 is still older");
     assert!(below < earlier, "the cut moves down");
     assert_eq!(prompts_in(&page), ["turn 1"]);
-    assert!(page.iter().all(|wire| below <= wire.seq && wire.seq < earlier));
+    assert!(
+        page.iter()
+            .all(|wire| below <= wire.seq && wire.seq < earlier)
+    );
     let (oldest, end) = read_window(&mut client, &thread_id, Some(1), Some(below)).await;
     assert_eq!(end, None, "nothing is left below the first turn");
     assert_eq!(prompts_in(&oldest), ["turn 0"]);
