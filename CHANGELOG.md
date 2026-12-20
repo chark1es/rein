@@ -128,8 +128,9 @@ All notable changes to rein are recorded here. The format follows
   to the index under its lock. rein now reads through a private copy of the index and replaces the
   real one only for an instant when no other git holds the lock. New worktrees refresh their index
   once, so later reads stop re-reading every file, and rein's own git never starts Git's automatic
-  garbage collection in your repository; what rein fetches is repacked now and then instead
-  (ADR-207).
+  garbage collection in your repository; what rein fetches is repacked now and then instead, unless
+  you turned automatic gc off or the repository keeps a multi-pack-index. The reads run no
+  repository hooks and follow your `diff.renames` and `diff.ignoreSubmodules` settings (ADR-207).
 - **Full-screen programs keep working when you open a terminal on another device or it catches
   up.** Opening a running terminal, or a resync after falling behind, now restores the alternate
   screen (so the shell's scrollback survives vim, htop, less or an agent CLI and returns when it

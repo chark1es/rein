@@ -2854,6 +2854,11 @@ fn status_and_commit_input_reads_never_write_the_index() {
 
 /// Another git holding `index.lock` (an agent's `git add`) neither fails
 /// the read nor loses its lock.
+///
+/// A regression guard: it passes before ADR-207 too, because porcelain
+/// `git diff` silently skips its optional index write while the lock is
+/// held. The swap's own guard is tested in `index_refresh`
+/// (`a_held_lock_is_left_alone_and_the_read_still_works`).
 #[test]
 fn a_held_index_lock_does_not_fail_a_status_read() {
     let repo = Repo::new();
@@ -2942,4 +2947,89 @@ fn working_tree_reads_match_porcelain_diff() {
                 .any(|path| path.ends_with("a.txt") || path.contains("crlf"))
         );
     }
+}
+
+/// A nested repository committed as a gitlink, then moved on by one commit,
+/// so the work tree's submodule differs from the index's.
+fn add_moved_gitlink(repo: &Repo) {
+    let nested = repo.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested");
+    let nested_git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&nested)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    nested_git(&["init", "-q"]);
+    nested_git(&["config", "user.name", "rein test"]);
+    nested_git(&["config", "user.email", "test@example.invalid"]);
+    nested_git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(nested.join("n.txt"), "one\n").expect("write");
+    nested_git(&["add", "n.txt"]);
+    nested_git(&["commit", "-qm", "one"]);
+    repo.git(&["add", "nested"]);
+    repo.git(&["commit", "-m", "Add a gitlink"]);
+    std::fs::write(nested.join("n.txt"), "two\n").expect("write");
+    nested_git(&["commit", "-qam", "two"]);
+}
+
+/// Porcelain `git diff` applies `diff.renames` (on by default) and
+/// `diff.ignoreSubmodules` by itself; plumbing does not. A moved file staged
+/// with `add -N` is one rename, as porcelain shows it, and a submodule the
+/// config ignores is left out of the status, the commit's change list and
+/// the commit input.
+#[test]
+fn working_tree_reads_follow_the_rename_and_submodule_config() {
+    let repo = Repo::new();
+    let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
+    repo.write("long.txt", &body);
+    repo.git(&["add", "long.txt"]);
+    repo.git(&["commit", "-m", "A long file"]);
+    add_moved_gitlink(&repo);
+    std::fs::rename(repo.path().join("long.txt"), repo.path().join("moved.txt")).expect("move");
+    repo.git(&["add", "-N", "moved.txt"]);
+    git::hold_swaps(repo.path());
+    let porcelain = |args: &[&str]| name_status_paths(repo.try_git(args).stdout);
+    let unstaged = || status_blocking(repo.path()).expect("status").unstaged.paths;
+
+    let default = unstaged();
+    assert_eq!(default, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(default, ["moved.txt", "nested"]);
+
+    repo.git(&["config", "diff.ignoreSubmodules", "all"]);
+    let ignored = unstaged();
+    assert_eq!(ignored, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(ignored, ["moved.txt"]);
+    let changes: Vec<String> = commit_changes_blocking(repo.path(), true, None)
+        .expect("changes")
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    assert_eq!(
+        changes,
+        porcelain(&[
+            "diff",
+            "HEAD",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--relative"
+        ])
+    );
+    assert!(!changes.contains(&"nested".to_owned()), "{changes:?}");
+    let input = commit_input_blocking(repo.path(), true, None).expect("input");
+    assert!(!input.diff.contains("nested"), "{}", input.diff);
+    assert!(!input.diff.contains("Subproject"), "{}", input.diff);
+
+    repo.git(&["config", "diff.renames", "false"]);
+    let unpaired = unstaged();
+    assert_eq!(unpaired, porcelain(&["diff", "--relative", "--name-status", "-z"]));
+    assert_eq!(unpaired, ["long.txt", "moved.txt"]);
 }

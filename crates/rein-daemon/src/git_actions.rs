@@ -491,14 +491,17 @@ fn commit_changes_blocking(
         "--name-status"
     };
     args.extend([format, "-z", "--no-renames", "--relative"]);
+    if let Some(index) = &read_index {
+        args.extend(index.worktree_args());
+    }
     if let Some(paths) = &paths {
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
     }
     let output = worktree_bytes(workspace, read_index.as_ref(), &args, INPUT_TIMEOUT)?;
     let mut changes = Vec::new();
-    if read_index.is_some() {
-        for record in git::content_changes(workspace, &output, INPUT_TIMEOUT) {
+    if let Some(index) = &read_index {
+        for record in git::content_changes(workspace, index, &output) {
             if let Some(path) = utf8_path(&record.path) {
                 changes.push((fallback::Change::from_status(record.status), path));
             }
@@ -703,7 +706,9 @@ fn worktree_diff_command(index: Option<&git::ReadIndex>, plumbing: &'static str)
 }
 
 /// [`git_bytes`] for a read of the working tree: through `index` when there
-/// is one (see [`worktree_diff_command`]).
+/// is one (see [`worktree_diff_command`]), within what is left of the budget
+/// its refresh was given, so the refresh and the read together take no
+/// longer than `limit`.
 fn worktree_bytes(
     workspace: &Path,
     index: Option<&git::ReadIndex>,
@@ -711,7 +716,7 @@ fn worktree_bytes(
     limit: Duration,
 ) -> Result<Vec<u8>, GitActionError> {
     match index {
-        Some(index) => git::run_bytes_with_index(workspace, index.path(), args, limit)
+        Some(index) => git::run_bytes_with_index(workspace, index.path(), args, index.remaining())
             .map_err(GitActionError::Git),
         None => git_bytes(workspace, args, limit),
     }
@@ -947,17 +952,17 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
     // Plumbing through a refreshed private index: porcelain `git diff` saves
     // its stat refresh under `index.lock` even with optional locks off, and
     // an agent's `git add` or `commit` then fails on that lock (ADR-207).
+    // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
+    // porcelain applies by itself, so they are passed along.
     let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
     let unstaged = match &read_index {
         Some(index) => {
-            let raw = git::run_bytes_with_index(
-                workspace,
-                index.path(),
-                &["diff-files", "--relative", "--raw", "-z"],
-                STATUS_TIMEOUT,
-            )
-            .map_err(GitActionError::Git)?;
-            git::content_changes(workspace, &raw, STATUS_TIMEOUT)
+            let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
+            args.extend(index.rename_args());
+            args.extend(index.worktree_args());
+            let raw = git::run_bytes_with_index(workspace, index.path(), &args, index.remaining())
+                .map_err(GitActionError::Git)?;
+            git::content_changes(workspace, index, &raw)
                 .into_iter()
                 .filter_map(|record| utf8_path(&record.path))
                 .collect()
@@ -2360,6 +2365,9 @@ fn commit_input_blocking(
         "--no-renames",
         "--relative",
     ]);
+    if let Some(index) = &read_index {
+        args.extend(index.worktree_args());
+    }
     // Plan from the per-file line counts first: a staged lockfile rewrite,
     // SQL dump or minified bundle is named, never read into memory only to
     // be cut to the first 12k characters.

@@ -12,23 +12,50 @@
 //! renaming it into place, so the refresh lands on a new file under the
 //! private name and the real index is never written. At most every
 //! [`SWAP_INTERVAL`] the refreshed copy is swapped in (t3code #49875), so later
-//! reads stop re-hashing: only while nobody holds `index.lock` and the index
-//! is unchanged, holding the lock for one link and one rename.
+//! reads stop re-hashing: only while nobody holds `index.lock`, the index is
+//! unchanged and the copy stages exactly what the index stages, holding the
+//! lock for one link and one rename. No refresh runs a repository hook.
+//!
+//! A refresh that fails or runs out of time still leaves the private copy as
+//! it was, so the read goes through it unrefreshed and [`content_changes`]
+//! drops what only the stat data says changed. Porcelain is used only when no
+//! private copy can be made at all.
 //!
 //! A new worktree's index gets one refresh right after its checkout
 //! ([`refresh_new_checkout`], t3code #21341), before anyone else uses it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{command, path_output, run_raw_command};
+use super::{command, path_output, run_raw_command, run_raw_command_with_input};
 
 /// The shortest time between two swaps into one index.
 pub(crate) const SWAP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The largest index a refresh is swapped into. Before a swap both versions
+/// are listed in full and compared, which costs about the index's size in
+/// memory twice over; past this, reads keep refreshing their private copy.
+const MAX_SWAP_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest file [`content_changes`] reads to tell a stat-only change
+/// from an edit. A larger one keeps its record, as an edit.
+const MAX_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most bytes one [`content_changes`] call reads, over every file.
+const MAX_HASH_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most symbolic links one [`content_changes`] call compares.
+const MAX_LINKS: usize = 256;
+
+/// A hooks directory that cannot exist: no repository hook runs.
+#[cfg(not(windows))]
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+#[cfg(windows)]
+const NO_HOOKS: &str = "core.hooksPath=NUL";
 
 /// Config for every refresh, after the daemon's own ([`super::NO_MONITOR_CONFIG`]
 /// turns the untracked cache off, and a later `-c` wins):
@@ -37,12 +64,18 @@ pub(crate) const SWAP_INTERVAL: Duration = Duration::from_secs(10);
 ///   is, rather than dropping it from the refreshed copy;
 /// - `splitIndex.sharedIndexExpire=never`: with a split index the real index
 ///   keeps naming its shared index until the swap, which may never happen,
-///   so the refresh must not expire it.
-const REFRESH_CONFIG: [&str; 4] = [
+///   so the refresh must not expire it;
+/// - no hooks ([`NO_HOOKS`]): `update-index` runs a repository's
+///   `post-index-change` hook after it writes, with `GIT_INDEX_FILE` naming
+///   the private copy, and a hook that stages a file there would change what
+///   the swap installs. Porcelain reads ran no hook either.
+const REFRESH_CONFIG: [&str; 6] = [
     "-c",
     "core.untrackedCache=keep",
     "-c",
     "splitIndex.sharedIndexExpire=never",
+    "-c",
+    NO_HOOKS,
 ];
 
 /// What tells two versions of an index apart: git writes a new file and
@@ -67,18 +100,144 @@ impl Stamp {
     }
 }
 
+/// How `diff.renames` asks porcelain `git diff` to pair files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renames {
+    Off,
+    On,
+    Copies,
+}
+
+/// The diff config porcelain `git diff` reads itself and plumbing ignores,
+/// so a plumbing read lists what porcelain listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiffPolicy {
+    /// `diff.renames` (on unless set false, as in git since 2.9).
+    renames: Renames,
+    /// `diff.ignoreSubmodules`, as the option that applies it (none for
+    /// `none` or unset: plumbing then honours each submodule's own `ignore`).
+    ignore_submodules: &'static [&'static str],
+    /// `core.autocrlf` is `true` or `input`: any text file may be converted.
+    autocrlf: bool,
+}
+
+impl DiffPolicy {
+    /// When the config cannot be read: git's defaults, and every file treated
+    /// as one git may convert (which only costs a read).
+    const UNKNOWN: Self = Self {
+        renames: Renames::On,
+        ignore_submodules: &[],
+        autocrlf: true,
+    };
+
+    fn read(dir: &Path, limit: Duration) -> Self {
+        let mut config = command(dir);
+        config.args([
+            "config",
+            "--get-regexp",
+            r"^(diff\.(renames|ignoresubmodules)|core\.autocrlf)$",
+        ]);
+        match run_raw_command(&mut config, limit) {
+            Ok((status, stdout, _)) if status.success() => {
+                Self::parse(&String::from_utf8_lossy(&stdout))
+            }
+            // None of them is set.
+            Ok((status, _, _)) if status.code() == Some(1) => Self::parse(""),
+            _ => Self::UNKNOWN,
+        }
+    }
+
+    /// `git config --get-regexp` output: one `key value` line per setting
+    /// (lower-case keys), a bare `key` for a value-less boolean, the last
+    /// one winning.
+    fn parse(text: &str) -> Self {
+        let mut policy = Self {
+            renames: Renames::On,
+            ignore_submodules: &[],
+            autocrlf: false,
+        };
+        for line in text.lines() {
+            let (key, value) = match line.split_once(' ') {
+                Some((key, value)) => (key, Some(value.trim())),
+                None => (line.trim(), None),
+            };
+            let lower = value.map(str::to_ascii_lowercase);
+            match key {
+                "diff.renames" => {
+                    policy.renames = match lower.as_deref() {
+                        Some("copies" | "copy") => Renames::Copies,
+                        Some(value) if config_false(value) => Renames::Off,
+                        _ => Renames::On,
+                    };
+                }
+                "diff.ignoresubmodules" => {
+                    policy.ignore_submodules = match lower.as_deref() {
+                        Some("untracked") => &["--ignore-submodules=untracked"],
+                        Some("dirty") => &["--ignore-submodules=dirty"],
+                        Some("all") => &["--ignore-submodules=all"],
+                        _ => &[],
+                    };
+                }
+                "core.autocrlf" => {
+                    policy.autocrlf = match lower.as_deref() {
+                        None => true,
+                        Some("input") => true,
+                        Some(value) => !config_false(value),
+                    };
+                }
+                _ => {}
+            }
+        }
+        policy
+    }
+}
+
+/// Whether git reads a boolean config value as false.
+fn config_false(value: &str) -> bool {
+    matches!(value, "" | "false" | "no" | "off") || value.parse::<i64>() == Ok(0)
+}
+
 /// A private, refreshed copy of a checkout's index for one read. Point a
 /// working-tree read at it with `GIT_INDEX_FILE` ([`ReadIndex::path`]). The
 /// file is removed when this is dropped.
 #[derive(Debug)]
 pub(crate) struct ReadIndex {
     path: PathBuf,
+    /// The refresh finished; otherwise the copy is the index as it was, and
+    /// every stat-dirty entry reads as changed until [`content_changes`]
+    /// looks at its content.
+    refreshed: bool,
+    /// The end of the budget the read was given.
+    deadline: Instant,
+    policy: DiffPolicy,
 }
 
 impl ReadIndex {
     /// The copy, for `GIT_INDEX_FILE`.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// What is left of the read's budget, for the reads through the copy:
+    /// together they take no longer than the one porcelain read they replace.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Options for every plumbing read of the working tree: the
+    /// `diff.ignoreSubmodules` porcelain applies by itself.
+    pub(crate) fn worktree_args(&self) -> &'static [&'static str] {
+        self.policy.ignore_submodules
+    }
+
+    /// The rename detection porcelain `git diff` applies by itself
+    /// (`diff.renames`): a moved file staged with `add -N` is one rename.
+    pub(crate) fn rename_args(&self) -> &'static [&'static str] {
+        match self.policy.renames {
+            Renames::Off => &[],
+            Renames::On => &["-M"],
+            Renames::Copies => &["-C"],
+        }
     }
 }
 
@@ -116,59 +275,133 @@ fn private_path(index: &Path) -> PathBuf {
     with_suffix(index, &format!(".rein-read-{}-{n}", std::process::id()))
 }
 
-/// A refreshed private copy of `dir`'s index, for one working-tree read.
-///
-/// `None` when the checkout has no index yet, its git directory cannot take
-/// a copy (a read-only mount, where git could not save a refresh either), or
-/// the refresh did not finish within `limit`. The caller then reads the
-/// porcelain way, which is what git itself would do there.
-///
-/// A refresh that exits with an error still counts: `update-index --refresh`
-/// exits 1 for an unmerged entry ("needs merge") after refreshing every other
-/// entry.
-pub(crate) fn refreshed_index(dir: &Path, limit: Duration) -> Option<ReadIndex> {
-    let started = Instant::now();
-    let index = index_path(dir, limit)?;
-    let before = Stamp::of(&index).ok()?;
-    let read = ReadIndex {
-        path: private_path(&index),
-    };
-    let linked = match std::fs::hard_link(&index, &read.path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // A copy a crashed daemon with this same process id left.
-            let _ = std::fs::remove_file(&read.path);
-            std::fs::hard_link(&index, &read.path).is_ok()
-        }
-        Err(_) => false,
-    };
-    // A filesystem without hard links (FAT, some network shares) gets a
-    // copy: still private, but it is never swapped in.
-    if !linked && std::fs::copy(&index, &read.path).is_err() {
-        return None;
+/// Copies `index` to the new file `to` with the index's own mtime, read from
+/// the open file. Git re-reads an entry stamped in the index's second or
+/// later ("racily clean"); a copy stamped now would make an edit from the
+/// second the index was written read as clean. An error when that mtime
+/// cannot be kept exactly (a filesystem with coarser timestamps).
+fn copy_keeping_mtime(index: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(index)?;
+    let modified = source.metadata()?.modified()?;
+    {
+        let mut copy = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        std::io::copy(&mut source, &mut copy)?;
+        copy.set_modified(modified)?;
     }
-    // The copy is the index named before only if nothing replaced it while
-    // it was taken; a link is the same file, so it is that version anyway.
-    let linked_stamp = if linked {
-        Stamp::of(&read.path).ok()?
-    } else {
-        before
+    if std::fs::metadata(to)?.modified()? != modified {
+        return Err(std::io::Error::other("the copy's mtime could not be kept"));
+    }
+    Ok(())
+}
+
+/// A fault a test injects into [`refreshed_index`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The filesystem takes no hard links: the read copies the index.
+    NoHardLinks,
+    /// The refresh runs out of time at once.
+    Timeout,
+    /// Something holds the copy's lock, so the refresh dies (exit 128).
+    LockedCopy,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: injects `fault` into this thread's later reads.
+#[cfg(test)]
+pub(crate) fn inject(fault: Option<Fault>) {
+    FAULT.with(|cell| cell.set(fault));
+}
+
+#[cfg(test)]
+fn fault() -> Option<Fault> {
+    FAULT.with(std::cell::Cell::get)
+}
+
+/// A refreshed private copy of `dir`'s index, for one working-tree read
+/// within `budget`.
+///
+/// The refresh takes at most half the budget, so the reads through the copy
+/// ([`ReadIndex::remaining`]) still have time when it runs out. A refresh
+/// that runs out of time or fails leaves the copy unrefreshed, and the read
+/// still goes through it: it never falls back to a porcelain read, which
+/// would save its refresh to the real index under `index.lock`. Exit 1 is
+/// not a failure: `update-index --refresh` exits 1 for an unmerged entry
+/// ("needs merge") after refreshing and writing every other entry.
+///
+/// `None` only when no copy can be made: the checkout has no index yet, or
+/// its git directory takes neither a hard link nor a copy that keeps the
+/// index's mtime (a read-only mount, where git could not save a refresh
+/// either). The caller then reads the porcelain way.
+pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
+    let started = Instant::now();
+    let refresh_by = started + budget / 2;
+    let left = || refresh_by.saturating_duration_since(Instant::now());
+    let index = index_path(dir, left())?;
+    let policy = DiffPolicy::read(dir, left());
+    let path = private_path(&index);
+    // A copy a crashed daemon with this same process id left behind.
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(with_suffix(&path, ".lock"));
+    let mut read = ReadIndex {
+        path,
+        refreshed: false,
+        deadline: started + budget,
+        policy,
     };
+    #[cfg(test)]
+    let links = fault() != Some(Fault::NoHardLinks);
+    #[cfg(not(test))]
+    let links = true;
+    // A filesystem without hard links (FAT, some network shares) gets a
+    // copy: still private, but it is never swapped in. A link is the same
+    // file as the index, so it is the version it was linked from.
+    let linked = if links && std::fs::hard_link(&index, &read.path).is_ok() {
+        Some(Stamp::of(&read.path).ok())
+    } else {
+        copy_keeping_mtime(&index, &read.path).ok()?;
+        None
+    };
+    #[cfg(test)]
+    if fault() == Some(Fault::LockedCopy) {
+        std::fs::write(with_suffix(&read.path, ".lock"), "held").expect("lock the copy");
+    }
+    #[cfg(test)]
+    let limit = if fault() == Some(Fault::Timeout) {
+        Duration::ZERO
+    } else {
+        left()
+    };
+    #[cfg(not(test))]
+    let limit = left();
     let mut refresh = command(dir);
     refresh
         .env("GIT_INDEX_FILE", &read.path)
         .args(REFRESH_CONFIG)
         .args(["update-index", "-q", "--ignore-submodules", "--refresh"]);
-    run_raw_command(&mut refresh, limit.saturating_sub(started.elapsed())).ok()?;
-    if linked {
-        save_refresh(&index, linked_stamp, &read.path);
+    read.refreshed = match run_raw_command(&mut refresh, limit) {
+        Ok((status, _, _)) => matches!(status.code(), Some(0 | 1)),
+        Err(_) => false,
+    };
+    if !read.refreshed {
+        tracing::debug!("a status read's index refresh did not finish; reading unrefreshed");
+    }
+    if let (true, Some(Some(stamp))) = (read.refreshed, linked) {
+        save_refresh(dir, &index, stamp, &read.path, left());
     }
     Some(read)
 }
 
 /// Swaps the refreshed copy at `refreshed` into `index` when that is safe and
 /// due. `linked` is the index as it was when the copy was linked.
-fn save_refresh(index: &Path, linked: Stamp, refreshed: &Path) {
+fn save_refresh(dir: &Path, index: &Path, linked: Stamp, refreshed: &Path, limit: Duration) {
     let Ok(after) = Stamp::of(refreshed) else {
         return;
     };
@@ -179,10 +412,16 @@ fn save_refresh(index: &Path, linked: Stamp, refreshed: &Path) {
     // A stat refresh never changes the size. A size change means git added
     // or dropped an extension (fsmonitor data, a format change), which is
     // not this read's to make.
-    if after.size != linked.size {
+    if after.size != linked.size || after.size > MAX_SWAP_INDEX_BYTES {
         return;
     }
     if !swap_due(index) {
+        return;
+    }
+    // A refresh rewrites only stat data. Anything else that changed in the
+    // copy must never reach the index, so the copy has to stage exactly what
+    // the index stages: the same paths, modes, blobs, stages and flags.
+    if !same_entries(dir, index, refreshed, limit) {
         return;
     }
     let lock = with_suffix(index, ".lock");
@@ -192,12 +431,41 @@ fn save_refresh(index: &Path, linked: Stamp, refreshed: &Path) {
         return;
     }
     // Under the lock nobody else may replace the index; it must still be
-    // the version the copy was refreshed from.
+    // the version the copy was refreshed from (and listed above).
     let swapped =
         Stamp::of(index).is_ok_and(|now| now == linked) && std::fs::rename(&lock, index).is_ok();
     if !swapped {
         let _ = std::fs::remove_file(&lock);
     }
+}
+
+/// Whether the index files `a` and `b` stage the same entries, from one
+/// `ls-files --stage -v` listing of each (path, mode, blob, stage, and the
+/// assume-unchanged and skip-worktree tags). An empty or failed listing
+/// counts as different.
+fn same_entries(dir: &Path, a: &Path, b: &Path, limit: Duration) -> bool {
+    let started = Instant::now();
+    let list = |index: &Path| {
+        let mut listing = command(dir);
+        // `:/` lists the whole index from a subfolder too; an inherited
+        // literal-pathspec setting would make it match nothing, which the
+        // empty check below refuses anyway.
+        listing
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS")
+            .env("GIT_INDEX_FILE", index)
+            .args(["ls-files", "--stage", "-v", "-z", "--", ":/"]);
+        match run_raw_command(&mut listing, limit.saturating_sub(started.elapsed())) {
+            Ok((status, stdout, _)) if status.success() && !stdout.is_empty() => Some(stdout),
+            _ => None,
+        }
+    };
+    let Some(first) = list(a) else {
+        return false;
+    };
+    list(b).is_some_and(|second| second == first)
 }
 
 /// When each index last had a refresh swapped in.
@@ -345,60 +613,49 @@ fn parse_raw(out: &[u8]) -> Vec<RawRecord> {
 }
 
 /// The records of a working-tree plumbing diff (`diff-files` or
-/// `diff-index <commit>`, with `--raw -z`, run in `dir`) whose content really
-/// changed, as porcelain `git diff` decides it.
+/// `diff-index <commit>`, with `--raw -z --relative`, run in `dir` through
+/// `index`) whose content really changed, as porcelain `git diff` decides it.
 ///
-/// A refresh only re-hashes a stat-dirty file whose size still matches the
-/// index. One whose size changed but whose content did not, once git's
-/// conversion is applied (an LF file rewritten with CRLF line endings under
-/// `text=auto`), stays listed as modified. Porcelain `git diff` re-reads such
-/// files and drops them, so this asks `git hash-object` for each modified
-/// regular file's content id the same way, in one call, and drops the ones
-/// that match. When git cannot say, the record is kept.
-pub(crate) fn content_changes(dir: &Path, raw: &[u8], limit: Duration) -> Vec<RawRecord> {
+/// After a refresh, a file that is still listed with its content unknown
+/// changed size. Without a conversion that is an edit, but with one (an LF
+/// file rewritten with CRLF line endings under `text=auto`) the content may
+/// be the same. Porcelain `git diff` re-reads such files and drops them, so
+/// this asks `git hash-object` for the content id of each file git converts
+/// (`git check-attr`, or `core.autocrlf`) in one call, and drops the ones
+/// that match. Without a refresh every stat-dirty file is listed, so every
+/// listed file is hashed, and each symbolic link's target is compared with
+/// its blob. A file too large to read here ([`MAX_HASH_FILE_BYTES`]), a path
+/// `hash-object` cannot take literally, or anything git cannot say keeps its
+/// record.
+pub(crate) fn content_changes(dir: &Path, index: &ReadIndex, raw: &[u8]) -> Vec<RawRecord> {
     let mut records = parse_raw(raw);
     let unknown = |oid: &[u8]| oid.iter().all(|byte| *byte == b'0');
-    let regular = |mode: &[u8]| mode == b"100644" || mode == b"100755";
-    let candidates: Vec<usize> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            record.status == b'M'
-                && record.src_mode == record.dst_mode
-                && regular(&record.src_mode)
-                && !unknown(&record.src_oid)
-                && unknown(&record.dst_oid)
-                && !record.path.contains(&b'\n')
-        })
-        .map(|(at, _)| at)
-        .collect();
-    if candidates.is_empty() {
-        return records;
-    }
-    let mut input = Vec::new();
-    for &at in &candidates {
-        input.extend_from_slice(&records[at].path);
-        input.push(b'\n');
-    }
-    let mut hash = command(dir);
-    hash.args(["hash-object", "--stdin-paths"]);
-    let Ok((status, stdout, _)) = super::run_raw_command_with_input(&mut hash, Some(&input), limit)
-    else {
-        return records;
+    let listed = |mode: fn(&[u8]) -> bool| -> Vec<usize> {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                record.status == b'M'
+                    && record.src_mode == record.dst_mode
+                    && mode(&record.src_mode)
+                    && !unknown(&record.src_oid)
+                    && unknown(&record.dst_oid)
+            })
+            .map(|(at, _)| at)
+            .collect()
     };
-    let ids: Vec<&[u8]> = stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .collect();
-    if !status.success() || ids.len() != candidates.len() {
+    let files = listed(|mode: &[u8]| mode == b"100644" || mode == b"100755");
+    let links = if index.refreshed {
+        // A refresh re-reads a link whose stat data changed.
+        Vec::new()
+    } else {
+        listed(|mode: &[u8]| mode == b"120000")
+    };
+    let mut same = same_files(dir, index, &records, files);
+    same.extend(same_links(dir, index, &records, &links));
+    if same.is_empty() {
         return records;
     }
-    let same: std::collections::HashSet<usize> = candidates
-        .iter()
-        .zip(ids)
-        .filter(|(at, id)| records[**at].src_oid.as_slice() == *id)
-        .map(|(at, _)| *at)
-        .collect();
     let mut at = 0;
     records.retain(|_| {
         let keep = !same.contains(&at);
@@ -406,6 +663,235 @@ pub(crate) fn content_changes(dir: &Path, raw: &[u8], limit: Duration) -> Vec<Ra
         keep
     });
     records
+}
+
+/// `path`, relative to `dir`, as a path on disk.
+fn worktree_path(dir: &Path, path: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let relative = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
+    #[cfg(not(unix))]
+    let relative = std::str::from_utf8(path).ok()?;
+    Some(dir.join(relative))
+}
+
+/// Which of `candidates` (regular files) hold the content their record's
+/// source blob holds.
+fn same_files(
+    dir: &Path,
+    index: &ReadIndex,
+    records: &[RawRecord],
+    mut candidates: Vec<usize>,
+) -> HashSet<usize> {
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    if index.refreshed && !index.policy.autocrlf {
+        if let Some(converted) = converted(dir, records, &candidates, index.remaining()) {
+            candidates.retain(|at| converted.contains(at));
+        }
+    }
+    let mut total = 0_u64;
+    candidates.retain(|&at| {
+        let Some(size) = worktree_path(dir, &records[at].path)
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| meta.len())
+        else {
+            return false;
+        };
+        if size > MAX_HASH_FILE_BYTES || total + size > MAX_HASH_TOTAL_BYTES {
+            return false;
+        }
+        total += size;
+        true
+    });
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    // `hash-object --stdin-paths` reads each line as a path from the top of
+    // the work tree, whatever the working directory, C-unquotes a line that
+    // starts with `"` and drops a CR before the newline.
+    let Some(prefix) = show_prefix(dir, index.remaining()) else {
+        return HashSet::new();
+    };
+    let mut input = Vec::new();
+    let mut sent = Vec::new();
+    for at in candidates {
+        let mut path = prefix.clone();
+        path.extend_from_slice(&records[at].path);
+        if path.first() == Some(&b'"') || path.last() == Some(&b'\r') || path.contains(&b'\n') {
+            continue;
+        }
+        input.extend_from_slice(&path);
+        input.push(b'\n');
+        sent.push(at);
+    }
+    if sent.is_empty() {
+        return HashSet::new();
+    }
+    let mut hash = command(dir);
+    hash.args(["hash-object", "--stdin-paths"]);
+    let Ok((status, stdout, _)) =
+        run_raw_command_with_input(&mut hash, Some(&input), index.remaining())
+    else {
+        return HashSet::new();
+    };
+    let ids: Vec<&[u8]> = stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !status.success() || ids.len() != sent.len() {
+        return HashSet::new();
+    }
+    sent.into_iter()
+        .zip(ids)
+        .filter(|(at, id)| records[*at].src_oid.as_slice() == *id)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The working directory's path from the top of the work tree (`sub/`, or
+/// empty at the top).
+fn show_prefix(dir: &Path, limit: Duration) -> Option<Vec<u8>> {
+    let mut prefix = command(dir);
+    prefix.args(["rev-parse", "--show-prefix"]);
+    let (status, mut stdout, _) = run_raw_command(&mut prefix, limit).ok()?;
+    if !status.success() {
+        return None;
+    }
+    if stdout.last() == Some(&b'\n') {
+        stdout.pop();
+    }
+    Some(stdout)
+}
+
+/// The attributes under which git converts a file's content when it reads
+/// it: line endings, a clean filter, `$Id$` expansion or an encoding.
+const CONVERSION_ATTRIBUTES: [&str; 6] = [
+    "text",
+    "eol",
+    "crlf",
+    "filter",
+    "ident",
+    "working-tree-encoding",
+];
+
+/// Which of `candidates` git converts, from one `git check-attr` call (paths
+/// relative to `dir`, as `check-attr` takes them). `None` when git cannot
+/// say.
+fn converted(
+    dir: &Path,
+    records: &[RawRecord],
+    candidates: &[usize],
+    limit: Duration,
+) -> Option<HashSet<usize>> {
+    let mut input = Vec::new();
+    for &at in candidates {
+        input.extend_from_slice(&records[at].path);
+        input.push(0);
+    }
+    let mut check = command(dir);
+    check
+        .args(["check-attr", "--stdin", "-z"])
+        .args(CONVERSION_ATTRIBUTES);
+    let (status, stdout, _) = run_raw_command_with_input(&mut check, Some(&input), limit).ok()?;
+    if !status.success() {
+        return None;
+    }
+    // `<path>\0<attribute>\0<value>\0`, attribute by attribute, path by path.
+    let fields: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    let width = CONVERSION_ATTRIBUTES.len();
+    if fields.len() < candidates.len() * width * 3 {
+        return None;
+    }
+    let mut converted = HashSet::new();
+    for (n, &at) in candidates.iter().enumerate() {
+        for triple in fields[n * width * 3..(n + 1) * width * 3].chunks(3) {
+            if triple[0] != records[at].path.as_slice() {
+                return None;
+            }
+            if triple[2] != b"unspecified" && triple[2] != b"unset" {
+                converted.insert(at);
+            }
+        }
+    }
+    Some(converted)
+}
+
+/// Which of `candidates` (symbolic links) still point where their record's
+/// source blob says, from one `git cat-file --batch` call for the blobs.
+#[cfg(unix)]
+fn same_links(
+    dir: &Path,
+    index: &ReadIndex,
+    records: &[RawRecord],
+    candidates: &[usize],
+) -> HashSet<usize> {
+    use std::os::unix::ffi::OsStrExt;
+    let targets: Vec<(usize, Vec<u8>)> = candidates
+        .iter()
+        .filter_map(|&at| {
+            let target = std::fs::read_link(worktree_path(dir, &records[at].path)?).ok()?;
+            Some((at, target.as_os_str().as_bytes().to_vec()))
+        })
+        .take(MAX_LINKS)
+        .collect();
+    if targets.is_empty() {
+        return HashSet::new();
+    }
+    let mut input = Vec::new();
+    for (at, _) in &targets {
+        input.extend_from_slice(&records[*at].src_oid);
+        input.push(b'\n');
+    }
+    let mut batch = command(dir);
+    batch.args(["cat-file", "--batch"]);
+    let Ok((status, stdout, _)) =
+        run_raw_command_with_input(&mut batch, Some(&input), index.remaining())
+    else {
+        return HashSet::new();
+    };
+    if !status.success() {
+        return HashSet::new();
+    }
+    let mut same = HashSet::new();
+    let mut rest = stdout.as_slice();
+    for (at, target) in targets {
+        // `<oid> blob <size>\n<content>\n`, or `<oid> missing\n`.
+        let Some(end) = rest.iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        let mut words = header.split(' ').skip(1);
+        let size = match (words.next(), words.next()) {
+            (Some("blob"), Some(size)) => size.parse::<usize>().ok(),
+            (Some("missing"), None) => continue,
+            _ => None,
+        };
+        let Some(size) = size else {
+            break;
+        };
+        if rest.len() < size + 1 {
+            break;
+        }
+        if rest[..size] == target[..] {
+            same.insert(at);
+        }
+        rest = &rest[size + 1..];
+    }
+    same
+}
+
+/// Windows links are kept as changes: their targets are not compared here.
+#[cfg(not(unix))]
+fn same_links(
+    _dir: &Path,
+    _index: &ReadIndex,
+    _records: &[RawRecord],
+    _candidates: &[usize],
+) -> HashSet<usize> {
+    HashSet::new()
 }
 
 /// Test-only: no read swaps a refresh into `dir`'s index for the next
@@ -574,7 +1060,7 @@ mod tests {
         run(repo, ["add", "b.txt"]).expect("add");
         let staged = std::fs::read(&index).expect("read");
 
-        save_refresh(&index, linked, &private);
+        save_refresh(repo, &index, linked, &private, Duration::from_secs(10));
         let _ = std::fs::remove_file(&private);
 
         assert_eq!(
@@ -615,7 +1101,7 @@ mod tests {
             .map(|record| record.path)
             .collect();
         assert!(listed.contains(&b"crlf.txt".to_vec()), "{listed:?}");
-        let changed: Vec<_> = content_changes(repo, &raw, Duration::from_secs(10))
+        let changed: Vec<_> = content_changes(repo, &read, &raw)
             .into_iter()
             .map(|record| String::from_utf8(record.path).expect("utf8"))
             .collect();
@@ -670,5 +1156,295 @@ mod tests {
                 "f{n}.txt is racily clean: index {index_second}, file {file_second}"
             );
         }
+    }
+
+    /// The unstaged paths a status read finds through a fresh private index
+    /// from `workspace`, and whether its refresh finished.
+    fn unstaged_through(workspace: &Path) -> (Vec<String>, bool) {
+        let read = refreshed_index(workspace, Duration::from_secs(20)).expect("private index");
+        let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
+        args.extend(read.rename_args());
+        args.extend(read.worktree_args());
+        let raw = run_bytes_with_index(workspace, read.path(), &args, read.remaining())
+            .expect("diff-files");
+        let mut paths: Vec<String> = content_changes(workspace, &read, &raw)
+            .into_iter()
+            .map(|record| String::from_utf8(record.path).expect("utf8"))
+            .collect();
+        paths.sort();
+        (paths, read.refreshed)
+    }
+
+    /// Gives `path` the mtime `secs` after the epoch, content unchanged.
+    fn touch_at(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .expect("set mtime");
+    }
+
+    /// Whether a private copy or its lock is left beside `index`.
+    fn private_files_left(index: &Path) -> Vec<String> {
+        std::fs::read_dir(index.parent().expect("git dir"))
+            .expect("list")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("rein-read"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn write_hook(repo: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = repo.join(".git/hooks").join(name);
+        std::fs::create_dir_all(hook.parent().expect("hooks")).expect("hooks dir");
+        std::fs::write(&hook, body).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// `update-index` runs `post-index-change` after it writes. No refresh a
+    /// read or a new checkout makes may run a repository hook.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_runs_no_repository_hook() {
+        let dir = touched_repo();
+        let repo = dir.path();
+        let marker = repo.join("hook-ran");
+        write_hook(
+            repo,
+            "post-index-change",
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+
+        let (paths, refreshed) = unstaged_through(repo);
+        assert!(refreshed);
+        assert_eq!(paths, ["b.txt"]);
+        touch_at(&repo.join("a.txt"), 1_100_000_000);
+        refresh_new_checkout(repo, Duration::from_secs(10));
+        assert!(!marker.exists(), "a refresh ran the repository's hook");
+
+        // The hook is live: the person's own refresh runs it.
+        touch_at(&repo.join("a.txt"), 1_200_000_000);
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["update-index", "-q", "--refresh"])
+            .output()
+            .expect("git");
+        assert!(output.status.success() || output.status.code() == Some(1));
+        assert!(marker.exists(), "the hook never runs; the test proves nothing");
+    }
+
+    /// A hook that stages a file during the refresh would stage it in the
+    /// private copy, and the swap would install it: the work-tree version
+    /// replaced what the person staged. Hooks never run, and a swap never
+    /// changes what is staged.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_stages_a_file_cannot_change_what_is_staged() {
+        let dir = touched_repo();
+        let repo = dir.path();
+        // `edit` staged and `next` in the work tree: the same length, so a
+        // re-stage keeps the index's size.
+        std::fs::write(repo.join("f.txt"), "edit\n").expect("write");
+        run(repo, ["add", "f.txt"]).expect("add");
+        std::fs::write(repo.join("f.txt"), "next\n").expect("write");
+        touch_at(&repo.join("f.txt"), 1_100_000_000);
+        let staged = run(repo, ["ls-files", "--stage", "f.txt"]).expect("ls-files");
+        write_hook(repo, "post-index-change", "#!/bin/sh\ngit add f.txt\n");
+
+        let (paths, _) = unstaged_through(repo);
+
+        assert_eq!(paths, ["b.txt", "f.txt"]);
+        assert_eq!(
+            run(repo, ["ls-files", "--stage", "f.txt"]).expect("ls-files"),
+            staged,
+            "the read changed what is staged"
+        );
+    }
+
+    /// The swap guard compares what both versions stage, not only their
+    /// size: a copy that stages another blob in the same space is never
+    /// swapped in.
+    #[test]
+    fn a_copy_that_stages_something_else_is_never_swapped_in() {
+        let dir = touched_repo();
+        let repo = dir.path();
+        let index = index_of(repo);
+        let private = private_path(&index);
+        std::fs::hard_link(&index, &private).expect("link");
+        let linked = Stamp::of(&private).expect("stamp");
+        let mut stage = command(repo);
+        stage
+            .env("GIT_INDEX_FILE", &private)
+            .args(REFRESH_CONFIG)
+            .args(["add", "b.txt"]);
+        let (status, _, stderr) =
+            run_raw_command(&mut stage, Duration::from_secs(10)).expect("add");
+        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            Stamp::of(&private).expect("stamp").size,
+            linked.size,
+            "the copy changed size; the test would pass on the size check alone"
+        );
+        let before = std::fs::read(&index).expect("read");
+
+        save_refresh(repo, &index, linked, &private, Duration::from_secs(10));
+        let _ = std::fs::remove_file(&private);
+
+        assert_eq!(std::fs::read(&index).expect("read"), before);
+        assert!(!with_suffix(&index, ".lock").exists());
+    }
+
+    /// Without hard links the read copies the index. The copy keeps the
+    /// index's mtime, so git still re-reads an entry stamped in the index's
+    /// second: with `core.checkStat=minimal` an equal-length edit in that
+    /// second is otherwise invisible.
+    #[test]
+    fn a_copied_index_keeps_its_mtime_so_an_edit_in_its_second_is_seen() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path();
+        run(repo, ["init", "-q"]).expect("init");
+        run(repo, ["config", "core.checkStat", "minimal"]).expect("config");
+        let file = repo.join("f.txt");
+        let second = 1_500_000_000;
+        std::fs::write(&file, "aaaa\n").expect("write");
+        touch_at(&file, second);
+        run(repo, ["add", "f.txt"]).expect("add");
+        // Overwritten with the same length in the second the index was
+        // written.
+        std::fs::write(&file, "bbbb\n").expect("write");
+        touch_at(&file, second);
+        let index = index_of(repo);
+        touch_at(&index, second);
+        let before = std::fs::read(&index).expect("read");
+
+        inject(Some(Fault::NoHardLinks));
+        let read = refreshed_index(repo, Duration::from_secs(20));
+        inject(None);
+        let read = read.expect("a copy");
+        assert_eq!(unstaged(repo, Some(read.path())), "f.txt");
+        drop(read);
+
+        assert_eq!(std::fs::read(&index).expect("read"), before);
+        assert!(private_files_left(&index).is_empty());
+    }
+
+    /// A refresh that runs out of time, or dies (another process holds the
+    /// copy's lock: exit 128), still leaves a valid copy. The read goes
+    /// through it unrefreshed, never through porcelain against the real
+    /// index, and drops the files and links whose content did not change.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_that_times_out_or_dies_still_reads_through_the_copy() {
+        for fault in [Fault::Timeout, Fault::LockedCopy] {
+            let dir = touched_repo();
+            let repo = dir.path();
+            std::os::unix::fs::symlink("a.txt", repo.join("link")).expect("symlink");
+            run(repo, ["add", "link"]).expect("add");
+            run(repo, ["commit", "-qm", "link"]).expect("commit");
+            // Recreated: new stat data, same target.
+            std::fs::remove_file(repo.join("link")).expect("remove");
+            std::os::unix::fs::symlink("a.txt", repo.join("link")).expect("symlink");
+            touch_at(&repo.join("a.txt"), 1_100_000_000);
+            hold_swaps(repo);
+            let index = index_of(repo);
+            let before = std::fs::read(&index).expect("read");
+
+            inject(Some(fault));
+            let (paths, refreshed) = unstaged_through(repo);
+            inject(None);
+
+            assert!(!refreshed, "{fault:?}: the failed refresh counted");
+            assert_eq!(paths, ["b.txt"], "{fault:?}");
+            assert_eq!(std::fs::read(&index).expect("read"), before, "{fault:?}");
+            assert!(private_files_left(&index).is_empty(), "{fault:?}");
+        }
+    }
+
+    /// `hash-object --stdin-paths` reads paths from the top of the work tree
+    /// and C-unquotes a leading `"`. A subfolder read hashes its own file,
+    /// not a same-named twin at the top; a name starting with `"` is never
+    /// read as another file and never aborts the call for the rest.
+    #[cfg(unix)]
+    #[test]
+    fn hash_object_reads_the_listed_file_and_never_a_twin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path();
+        run(repo, ["init", "-q"]).expect("init");
+        std::fs::create_dir(repo.join("sub")).expect("sub");
+        std::fs::write(repo.join(".gitattributes"), "* text=auto\n").expect("write");
+        for name in ["file", "sub/file", "\"file\""] {
+            std::fs::write(repo.join(name), "same\n").expect("write");
+        }
+        std::fs::write(repo.join("\"q"), "q\n").expect("write");
+        std::fs::write(repo.join("crlf.txt"), "one\ntwo\n").expect("write");
+        run(repo, ["add", "."]).expect("add");
+        std::fs::write(repo.join("sub/file"), "same, but longer\n").expect("write");
+        std::fs::write(repo.join("\"file\""), "same plus\n").expect("write");
+        // Line-ending flips: the same content once converted.
+        std::fs::write(repo.join("\"q"), "q\r\n").expect("write");
+        std::fs::write(repo.join("crlf.txt"), "one\r\ntwo\r\n").expect("write");
+        hold_swaps(repo);
+
+        assert_eq!(unstaged_through(&repo.join("sub")).0, ["file"]);
+        // `"q` cannot be passed literally, so it keeps its record; the
+        // CRLF-only change to `crlf.txt` is still dropped.
+        assert_eq!(
+            unstaged_through(repo).0,
+            ["\"file\"", "\"q", "sub/file"]
+        );
+    }
+
+    /// After a refresh only a file git converts can be listed with its
+    /// content unchanged, so only those are read.
+    #[test]
+    fn only_files_git_converts_are_hashed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path();
+        run(repo, ["init", "-q"]).expect("init");
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt text=auto\n*.bin -text\n*.lfs filter=lfs\n",
+        )
+        .expect("write");
+        let zero = "0".repeat(40);
+        let oid = "1".repeat(40);
+        let raw: String = ["a.txt", "b.bin", "c.dat", "d.lfs"]
+            .iter()
+            .map(|path| format!(":100644 100644 {oid} {zero} M\0{path}\0"))
+            .collect();
+        let records = parse_raw(raw.as_bytes());
+        let converted =
+            converted(repo, &records, &[0, 1, 2, 3], Duration::from_secs(10)).expect("attrs");
+        let mut converted: Vec<usize> = converted.into_iter().collect();
+        converted.sort_unstable();
+        assert_eq!(converted, [0, 3]);
+    }
+
+    #[test]
+    fn diff_config_is_read_as_porcelain_reads_it() {
+        let parse = |text: &str| {
+            let policy = DiffPolicy::parse(text);
+            (policy.renames, policy.ignore_submodules, policy.autocrlf)
+        };
+        let none: &[&str] = &[];
+        assert_eq!(parse(""), (Renames::On, none, false));
+        assert_eq!(parse("diff.renames false\n").0, Renames::Off);
+        assert_eq!(parse("diff.renames 0\n").0, Renames::Off);
+        assert_eq!(parse("diff.renames copies\n").0, Renames::Copies);
+        assert_eq!(parse("diff.renames\n").0, Renames::On);
+        assert_eq!(parse("diff.renames false\ndiff.renames yes\n").0, Renames::On);
+        assert_eq!(
+            parse("diff.ignoresubmodules all\n").1,
+            ["--ignore-submodules=all"]
+        );
+        assert_eq!(parse("diff.ignoresubmodules dirty\n").1, ["--ignore-submodules=dirty"]);
+        assert_eq!(parse("diff.ignoresubmodules none\n").1, none);
+        assert!(parse("core.autocrlf input\n").2);
+        assert!(parse("core.autocrlf true\n").2);
+        assert!(!parse("core.autocrlf false\n").2);
     }
 }
