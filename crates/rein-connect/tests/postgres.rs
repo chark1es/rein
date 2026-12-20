@@ -9799,3 +9799,596 @@ async fn signing_in_again_keeps_a_rename_made_while_signed_out() {
         "Desk"
     );
 }
+
+// ---------------------------------------------------------------------------
+// WP34: push delivery is concurrent, durable and superseded (ADR-219).
+// ---------------------------------------------------------------------------
+
+/// A relay configuration whose FCM and APNs both point at `server`.
+fn push_config(server: &MockServer) -> Config {
+    use p256::pkcs8::EncodePrivateKey as _;
+    let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let pem = key
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .expect("encode PKCS#8 PEM")
+        .to_string();
+    Config {
+        fcm_service_account: Some(service_account(server, "demo")),
+        fcm_token_url: format!("{}/token", server.uri()),
+        fcm_url: server.uri(),
+        apns_key: Some(pem),
+        apns_key_id: Some("KEYID12345".to_string()),
+        apns_team_id: Some("TEAM123456".to_string()),
+        apns_url: server.uri(),
+        apns_topic: "dev.spwnd.rein".to_string(),
+        ..Config::default()
+    }
+}
+
+async fn fcm_token_ok(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "test-access-token",
+            "expires_in": 3600,
+        })))
+        .mount(server)
+        .await;
+}
+
+/// An alert service with an outbox over both senders of `config`, its group
+/// window closed by hand.
+fn outbox_service(
+    state: &AppState,
+    config: &Config,
+    envelope: &rein_connect::crypto::Envelope,
+    request_timeout: Duration,
+) -> Arc<AlertService> {
+    Arc::new(
+        AlertService::new(
+            state.store.clone(),
+            Arc::new(
+                FcmClient::new(config, reqwest::Client::new())
+                    .with_request_timeout(request_timeout),
+            ),
+            Arc::new(
+                rein_connect::apns::ApnsClient::new(config, reqwest::Client::new())
+                    .with_request_timeout(request_timeout),
+            ),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        )
+        .manual_flush()
+        .with_outbox(envelope.clone()),
+    )
+}
+
+fn test_envelope() -> rein_connect::crypto::Envelope {
+    rein_connect::crypto::Envelope::new(random_bytes(32).try_into().expect("32 bytes"))
+}
+
+async fn register_phone(state: &AppState, phone: &Actor, token: &str, platform: &str) {
+    state
+        .store
+        .register_push_device(
+            phone.user.id,
+            &phone.device.id.to_string(),
+            token,
+            platform,
+            (platform == "android").then_some("dev.spwnd.rein"),
+            Some("1.1.0"),
+        )
+        .await
+        .expect("register the phone");
+}
+
+async fn outbox_rows(state: &AppState, user_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM push_outbox WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(state.store.pool())
+        .await
+        .expect("count outbox rows")
+}
+
+/// FCM requests that carried `token`.
+async fn fcm_requests_for(server: &MockServer, token: &str) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.url.path().ends_with("messages:send"))
+        .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
+        .filter(|body| body["message"]["token"] == token)
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn one_hung_phone_never_holds_up_the_others_and_is_tried_once() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    // The first phone's route hangs past the request deadline.
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .and(body_string_contains("hung-fcm-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "x"}))
+                .set_delay(Duration::from_secs(4)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"})))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let hung = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let fine = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    // Registered first, so a one-by-one delivery would wait on it first.
+    register_phone(&state, &hung, "hung-fcm-token", "android").await;
+    register_phone(&state, &fine, "fine-fcm-token", "android").await;
+    let service = outbox_service(&state, &config, &test_envelope(), Duration::from_secs(2));
+
+    service
+        .ingest(
+            hung.user.id,
+            alert_activity(
+                &ThreadId::new_uuid_v7(),
+                AgentAlertState::Approval,
+                Utc::now(),
+                "ask",
+            ),
+        )
+        .await;
+    let flushing = {
+        let service = Arc::clone(&service);
+        let user = hung.user.id;
+        tokio::spawn(async move { service.flush(user).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        fcm_requests_for(&server, "fine-fcm-token").await.len(),
+        1,
+        "the second phone waited on the first phone's hung request"
+    );
+    flushing.await.expect("flush");
+    // A request with no answer may have reached FCM: it is never sent again,
+    // and nothing waits in the outbox for it.
+    assert_eq!(
+        fcm_requests_for(&server, "hung-fcm-token").await.len(),
+        1,
+        "a timed-out send was tried again and could show twice"
+    );
+    assert_eq!(outbox_rows(&state, hung.user.id).await, 0);
+    assert_eq!(service.retry_due().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_provider_blip_is_retried_from_postgres_after_a_restart_and_delivered_once() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    // Two answers of 503 asking for a one-second wait, then FCM recovers.
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("retry-after", "1")
+                .set_body_string("unavailable"),
+        )
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"})))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    register_phone(&state, &phone, "blip-fcm-token", "android").await;
+    let envelope = test_envelope();
+    let service = outbox_service(&state, &config, &envelope, Duration::from_secs(5));
+
+    let thread = ThreadId::new_uuid_v7();
+    service
+        .ingest(
+            phone.user.id,
+            alert_activity(&thread, AgentAlertState::Approval, Utc::now(), "ask"),
+        )
+        .await;
+    service.flush(phone.user.id).await;
+    assert_eq!(fcm_requests_for(&server, "blip-fcm-token").await.len(), 1);
+    assert_eq!(
+        outbox_rows(&state, phone.user.id).await,
+        1,
+        "a 503 lost the alert instead of keeping it for another attempt"
+    );
+    // The alert is stored sealed: no thread title in Postgres.
+    let readable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_outbox
+         WHERE user_id = $1 AND position(convert_to('Thread ask', 'UTF8') in ciphertext) > 0",
+    )
+    .bind(phone.user.id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(readable, 0, "the outbox stored the thread title readable");
+
+    // Not due yet: Retry-After asked for a second.
+    assert_eq!(service.retry_due().await, 0);
+
+    // The relay restarts: a new service with the same KEK picks it up.
+    drop(service);
+    let restarted = outbox_service(&state, &config, &envelope, Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(restarted.retry_due().await, 1);
+    assert_eq!(
+        outbox_rows(&state, phone.user.id).await,
+        1,
+        "still waiting after the second 503"
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(restarted.retry_due().await, 1);
+    assert_eq!(outbox_rows(&state, phone.user.id).await, 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        restarted.retry_due().await,
+        0,
+        "a delivered alert was sent again"
+    );
+
+    let sends = fcm_requests_for(&server, "blip-fcm-token").await;
+    assert_eq!(sends.len(), 3, "two 503s and one delivery");
+    for send in &sends {
+        assert_eq!(send["message"]["data"]["state"], "approval");
+        assert_eq!(send["message"]["data"]["thread_id"], thread.to_string());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn expired_and_abandoned_retries_are_dropped_unsent() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"})))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let first = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let second = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    register_phone(&state, &first, "expired-fcm-token", "android").await;
+    register_phone(&state, &second, "abandoned-fcm-token", "android").await;
+    let service = outbox_service(&state, &config, &test_envelope(), Duration::from_secs(5));
+    service
+        .ingest(
+            first.user.id,
+            alert_activity(
+                &ThreadId::new_uuid_v7(),
+                AgentAlertState::Input,
+                Utc::now(),
+                "ask",
+            ),
+        )
+        .await;
+    service.flush(first.user.id).await;
+    assert_eq!(outbox_rows(&state, first.user.id).await, 2);
+    // One ran out of time; the other's send started on a relay that stopped
+    // before FCM answered, so FCM may have taken it.
+    let pool = state.store.pool();
+    sqlx::query(
+        "UPDATE push_outbox SET next_attempt_at = now(), expires_at = now() - interval '1 second'
+         WHERE push_device_id = (SELECT id FROM push_devices WHERE token = 'expired-fcm-token')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE push_outbox SET next_attempt_at = now(),
+                sending_until = now() - interval '1 second'
+         WHERE push_device_id = (SELECT id FROM push_devices WHERE token = 'abandoned-fcm-token')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let before = server.received_requests().await.unwrap().len();
+    assert_eq!(service.retry_due().await, 0);
+    assert_eq!(outbox_rows(&state, first.user.id).await, 0);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before,
+        "an expired or abandoned alert was sent"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_approval_answered_while_it_waits_is_never_sent() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"})))
+        .mount(&server)
+        .await;
+    // Apple is down for the iPhone's first attempt.
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path_regex("^/3/device/"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+            "reason": "ServiceUnavailable",
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path_regex("^/3/device/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let user = android.user.id;
+    register_phone(&state, &android, "answered-fcm-token", "android").await;
+    let iphone_token = apns_device_token();
+    register_phone(&state, &iphone, &iphone_token, "ios").await;
+    let service = outbox_service(&state, &config, &test_envelope(), Duration::from_secs(5));
+    let machine = Uuid::now_v7();
+
+    // Answered inside the group window: the approval never leaves; the turn
+    // that runs again does (Android only).
+    let quick = ThreadId::new_uuid_v7();
+    service
+        .ingest_from(
+            user,
+            Some(machine),
+            alert_activity(&quick, AgentAlertState::Approval, Utc::now(), "q-ask"),
+        )
+        .await;
+    service
+        .ingest_from(
+            user,
+            Some(machine),
+            alert_activity(&quick, AgentAlertState::Working, Utc::now(), "q-run"),
+        )
+        .await;
+    service.flush(user).await;
+    let states: Vec<String> = fcm_requests_for(&server, "answered-fcm-token")
+        .await
+        .iter()
+        .map(|body| {
+            body["message"]["data"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec!["working"],
+        "an approval answered inside the window still buzzed"
+    );
+    let apns_path = format!("/3/device/{iphone_token}");
+    let apns_sends = |requests: Vec<wiremock::Request>| {
+        requests
+            .into_iter()
+            .filter(|request| request.url.path() == apns_path)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        apns_sends(server.received_requests().await.unwrap()).is_empty(),
+        "the iPhone was told about an approval already answered"
+    );
+
+    // Asked and sent: Android takes it, Apple is down for the iPhone, so it
+    // waits in the outbox. Then the approval is answered: the turn runs again,
+    // and the waiting iPhone alert is dropped rather than sent late.
+    let slow = ThreadId::new_uuid_v7();
+    service
+        .ingest_from(
+            user,
+            Some(machine),
+            alert_activity(&slow, AgentAlertState::Approval, Utc::now(), "s-ask"),
+        )
+        .await;
+    service.flush(user).await;
+    let first = apns_sends(server.received_requests().await.unwrap());
+    assert_eq!(first.len(), 1);
+    // The iPhone alert names its thread for APNs, so the thread's next
+    // alert replaces it on the lock screen.
+    assert_eq!(
+        first[0].headers["apns-collapse-id"],
+        rein_connect::alerts::thread_key(&machine.to_string(), slow.as_str()).as_str()
+    );
+    assert!(first[0].headers.get("apns-id").is_some());
+    assert_eq!(outbox_rows(&state, user).await, 1);
+    service
+        .ingest_from(
+            user,
+            Some(machine),
+            alert_activity(&slow, AgentAlertState::Working, Utc::now(), "s-run"),
+        )
+        .await;
+    service.flush(user).await;
+    assert_eq!(
+        outbox_rows(&state, user).await,
+        0,
+        "the answered approval still waited to be sent"
+    );
+    sqlx::query("UPDATE push_outbox SET next_attempt_at = now() WHERE user_id = $1")
+        .bind(user)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(service.retry_due().await, 0);
+    assert_eq!(
+        apns_sends(server.received_requests().await.unwrap()).len(),
+        1,
+        "the iPhone got the answered approval late"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_token_apns_keeps_refusing_is_marked_dead_after_a_day_and_swept() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path_regex("^/3/device/"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "reason": "BadDeviceToken",
+        })))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let token = apns_device_token();
+    register_phone(&state, &phone, &token, "ios").await;
+    let service = outbox_service(&state, &config, &test_envelope(), Duration::from_secs(5));
+    let user = phone.user.id;
+    let pool = state.store.pool();
+    let ask = |label: &str| {
+        alert_activity(
+            &ThreadId::new_uuid_v7(),
+            AgentAlertState::Approval,
+            Utc::now(),
+            label,
+        )
+    };
+
+    // Three refusals inside a day are not enough: a relay pointed at the
+    // wrong APNs host for an hour must not silence every iPhone.
+    for label in ["one", "two", "three"] {
+        service.ingest(user, ask(label)).await;
+        service.flush(user).await;
+    }
+    assert_eq!(state.store.push_devices(user).await.unwrap().len(), 1);
+    let strikes: i32 =
+        sqlx::query_scalar("SELECT token_strikes FROM push_devices WHERE token = $1")
+            .bind(&token)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(strikes, 3);
+    assert_eq!(
+        outbox_rows(&state, user).await,
+        0,
+        "a refused token was kept for a retry"
+    );
+
+    // The first refusal was more than a day ago: the next one marks it dead.
+    sqlx::query(
+        "UPDATE push_devices SET first_strike_at = now() - interval '25 hours' WHERE token = $1",
+    )
+    .bind(&token)
+    .execute(pool)
+    .await
+    .unwrap();
+    service.ingest(user, ask("four")).await;
+    service.flush(user).await;
+    assert!(
+        state.store.push_devices(user).await.unwrap().is_empty(),
+        "a dead token is still sent alerts"
+    );
+    let before = server.received_requests().await.unwrap().len();
+    service.ingest(user, ask("five")).await;
+    service.flush(user).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+
+    // Registering again (a new install, or the app fixed) clears it.
+    register_phone(&state, &phone, &token, "ios").await;
+    assert_eq!(state.store.push_devices(user).await.unwrap().len(), 1);
+    sqlx::query(
+        "UPDATE push_devices SET token_strikes = 9, first_strike_at = now() - interval '2 days',
+                dead_at = now() WHERE token = $1",
+    )
+    .bind(&token)
+    .execute(pool)
+    .await
+    .unwrap();
+    // The retention sweep deletes a dead registration.
+    let swept = state.store.sweep_push_devices(None).await.unwrap();
+    assert!(swept >= 1);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_devices WHERE token = $1")
+        .bind(&token)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_delivery_clears_a_tokens_strikes() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path_regex("^/3/device/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let token = apns_device_token();
+    register_phone(&state, &phone, &token, "ios").await;
+    let pool = state.store.pool();
+    sqlx::query(
+        "UPDATE push_devices SET token_strikes = 2, first_strike_at = now() - interval '2 hours'
+         WHERE token = $1",
+    )
+    .bind(&token)
+    .execute(pool)
+    .await
+    .unwrap();
+    let service = outbox_service(&state, &config, &test_envelope(), Duration::from_secs(5));
+    service
+        .ingest(
+            phone.user.id,
+            alert_activity(
+                &ThreadId::new_uuid_v7(),
+                AgentAlertState::Completed,
+                Utc::now(),
+                "done",
+            ),
+        )
+        .await;
+    service.flush(phone.user.id).await;
+    let (strikes, first): (i32, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT token_strikes, first_strike_at FROM push_devices WHERE token = $1")
+            .bind(&token)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(strikes, 0);
+    assert!(first.is_none());
+}

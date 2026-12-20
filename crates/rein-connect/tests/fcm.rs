@@ -13,7 +13,7 @@ use rein_connect::push::{FcmClient, PushMessage, PushPlatform, SendError};
 use rsa::RsaPrivateKey;
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn service_account(server: &MockServer, project: &str) -> String {
     let key = RsaPrivateKey::new(&mut rand_core::OsRng, 2048).expect("generate RSA key");
@@ -142,49 +142,137 @@ async fn unregistered_tokens_are_reported_for_deletion() {
     assert_eq!(error, SendError::Unregistered);
 }
 
-struct Flaky {
-    calls: AtomicUsize,
-}
-
-impl Respond for Flaky {
-    fn respond(&self, _request: &Request) -> ResponseTemplate {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            ResponseTemplate::new(429).set_body_string("quota")
-        } else {
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"}))
-        }
+fn android() -> PushMessage<'static> {
+    PushMessage {
+        token: "device-token",
+        platform: PushPlatform::Android,
+        package_name: None,
+        data: data(),
     }
 }
 
-#[tokio::test]
-async fn a_429_is_retried_with_backoff() {
-    let server = MockServer::start().await;
-    token_mock(&server).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/projects/demo/messages:send"))
-        .respond_with(Flaky {
-            calls: AtomicUsize::new(0),
-        })
-        .mount(&server)
-        .await;
-    let client = client(&server, Some(String::new()), "demo");
-    client
-        .send(&PushMessage {
-            token: "device-token",
-            platform: PushPlatform::Android,
-            package_name: None,
-            data: data(),
-        })
-        .await
-        .expect("retry after 429");
-    let sends = server
+async fn message_sends(server: &MockServer) -> usize {
+    server
         .received_requests()
         .await
         .expect("requests")
         .into_iter()
         .filter(|request| request.url.path().ends_with("messages:send"))
-        .count();
-    assert_eq!(sends, 2);
+        .count()
+}
+
+#[tokio::test]
+async fn a_429_is_handed_back_with_its_retry_after_and_sent_once() {
+    // The alert service retries from its outbox, minutes apart if FCM asks;
+    // retrying here a few hundred milliseconds later only spent the quota
+    // (ADR-219).
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "42")
+                .set_body_string("quota"),
+        )
+        .mount(&server)
+        .await;
+    let client = client(&server, Some(String::new()), "demo");
+    let error = client.send(&android()).await.expect_err("429");
+    assert!(
+        matches!(
+            error,
+            SendError::Retry { after: Some(after), .. } if after == std::time::Duration::from_secs(42)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(message_sends(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_5xx_is_worth_another_try_later() {
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+        .mount(&server)
+        .await;
+    let client = client(&server, Some(String::new()), "demo");
+    let error = client.send(&android()).await.expect_err("503");
+    assert!(
+        matches!(error, SendError::Retry { after: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(message_sends(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_send_that_timed_out_is_never_sent_again() {
+    // FCM may have taken a request whose answer never came back, and it does
+    // not drop a second copy: sending it again could show the alert twice.
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "x"}))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .mount(&server)
+        .await;
+    let client = client(&server, Some(String::new()), "demo")
+        .with_request_timeout(std::time::Duration::from_millis(300));
+    let error = client.send(&android()).await.expect_err("timed out");
+    assert!(matches!(error, SendError::Failed(_)), "{error:?}");
+    assert_eq!(
+        message_sends(&server).await,
+        1,
+        "a timed-out send was retried"
+    );
+}
+
+#[tokio::test]
+async fn a_connection_that_never_opened_is_worth_another_try() {
+    // Nothing reached FCM, so trying again cannot duplicate the alert.
+    let config = Config {
+        public_base_url: "http://localhost:8787".to_string(),
+        database_url: "postgres://localhost/rein".to_string(),
+        kek: rein_connect::crypto::random_b64(32),
+        signing_key: Some(rein_connect::crypto::random_b64(32)),
+        allow_insecure: true,
+        fcm_service_account: Some(service_account(&MockServer::start().await, "demo")),
+        fcm_token_url: "http://127.0.0.1:1/token".to_string(),
+        fcm_url: "http://127.0.0.1:1".to_string(),
+        ..Config::default()
+    };
+    let client = FcmClient::new(
+        &config,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    );
+    let error = client.send(&android()).await.expect_err("nothing listens");
+    assert!(matches!(error, SendError::Retry { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_token_from_another_firebase_project_is_a_strike() {
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "details": [{"errorCode": "SENDER_ID_MISMATCH"}],
+            }
+        })))
+        .mount(&server)
+        .await;
+    let client = client(&server, Some(String::new()), "demo");
+    let error = client.send(&android()).await.expect_err("mismatch");
+    assert!(matches!(error, SendError::BadToken(_)), "{error:?}");
 }
 
 #[tokio::test]
@@ -322,9 +410,11 @@ async fn sends_waiting_on_a_failed_token_exchange_share_its_failure() {
         }));
     }
     for join in joins {
+        // Google's token endpoint answered 503 before any alert left, so the
+        // alert service may try again later (ADR-219).
         assert!(matches!(
             join.await.expect("join"),
-            Err(SendError::Failed(_))
+            Err(SendError::Retry { .. })
         ));
     }
     // One exchange failed and every send waiting on it got that answer, so

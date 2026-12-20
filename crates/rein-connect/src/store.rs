@@ -211,6 +211,54 @@ pub struct PushDeviceRow {
     pub created_at: DateTime<Utc>,
     /// Last registration or rotation.
     pub updated_at: DateTime<Utc>,
+    /// Times the provider refused this token for the app since it last took
+    /// an alert (ADR-219).
+    pub token_strikes: i32,
+}
+
+/// One alert waiting for another attempt in the push outbox (ADR-219), with
+/// the registration it is for.
+#[derive(Clone, Debug)]
+pub struct PushRetryRow {
+    /// Row id; also the alert's `apns-id`.
+    pub id: Uuid,
+    /// Owner.
+    pub user_id: Uuid,
+    /// The registration it goes to.
+    pub device: PushDeviceRow,
+    /// The alert's thread key, or empty.
+    pub thread_key: String,
+    /// `attention`, `finished`, `working` or `device`.
+    pub kind: String,
+    /// The sealed alert fields.
+    pub sealed: SealedSecret,
+    /// Attempts made so far, this one included.
+    pub attempts: i32,
+    /// When the relay stops trying.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// An alert to keep for another attempt (ADR-219).
+#[derive(Clone, Debug)]
+pub struct NewPushRetry<'a> {
+    /// The alert's id, the same on every attempt.
+    pub id: Uuid,
+    /// Owner.
+    pub user_id: Uuid,
+    /// The registration it goes to.
+    pub push_device_id: Uuid,
+    /// The alert's thread key, or empty.
+    pub thread_key: &'a str,
+    /// `attention`, `finished`, `working` or `device`.
+    pub kind: &'a str,
+    /// The sealed alert fields.
+    pub sealed: &'a SealedSecret,
+    /// Attempts made so far.
+    pub attempts: i32,
+    /// When to try next.
+    pub next_attempt_at: DateTime<Utc>,
+    /// When to give up.
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A machine row.
@@ -1214,7 +1262,8 @@ impl Store {
     }
 
     /// Deletes push registrations no alert can use (ADR-218): those whose
-    /// device is removed or gone, at any age, and, when `stale_before` is
+    /// device is removed or gone, or whose token the provider kept refusing
+    /// (marked dead, ADR-219), at any age, and, when `stale_before` is
     /// set, those the app has not renewed since then. Alerts already skip the
     /// first kind (`push_devices`); the rows only kept a token for good.
     pub async fn sweep_push_devices(&self, stale_before: Option<DateTime<Utc>>) -> Result<u64> {
@@ -1223,16 +1272,16 @@ impl Store {
                 "WITH picked AS (
                      SELECT p.id FROM push_devices p
                      WHERE p.updated_at < $1
-                       AND NOT EXISTS (
+                       AND (p.dead_at IS NOT NULL OR NOT EXISTS (
                            SELECT 1 FROM devices d
-                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL))
                      LIMIT $2),
                  done AS (
                      DELETE FROM push_devices AS p USING picked
                      WHERE p.id = picked.id
-                       AND NOT EXISTS (
+                       AND (p.dead_at IS NOT NULL OR NOT EXISTS (
                            SELECT 1 FROM devices d
-                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL))
                      RETURNING 1)
                  SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                 Utc::now(),
@@ -2065,9 +2114,10 @@ impl Store {
              (id, user_id, device_id, token, platform, package_name, app_version)
              VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (user_id, device_id) DO UPDATE SET
-                 token = $4, platform = $5, package_name = $6, app_version = $7, updated_at = now()
+                 token = $4, platform = $5, package_name = $6, app_version = $7, updated_at = now(),
+                 token_strikes = 0, first_strike_at = NULL, dead_at = NULL
              RETURNING id, user_id, device_id, token, platform, package_name, app_version,
-                       created_at, updated_at",
+                       created_at, updated_at, token_strikes",
         )
         .bind(Uuid::now_v7())
         .bind(user_id)
@@ -2107,14 +2157,15 @@ impl Store {
     ///
     /// A device whose `revoked_at` is set never receives an alert even if a
     /// registration row survived (revocation deletes it; this is the second
-    /// line of defence).
+    /// line of defence). A registration marked dead (ADR-219) gets none
+    /// either.
     pub async fn push_devices(&self, user_id: Uuid) -> Result<Vec<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT p.id, p.user_id, p.device_id, p.token, p.platform, p.package_name,
-                    p.app_version, p.created_at, p.updated_at
+                    p.app_version, p.created_at, p.updated_at, p.token_strikes
              FROM push_devices p
              JOIN devices d ON d.id::text = p.device_id
-             WHERE p.user_id = $1 AND d.revoked_at IS NULL
+             WHERE p.user_id = $1 AND d.revoked_at IS NULL AND p.dead_at IS NULL
              ORDER BY p.created_at",
         )
         .bind(user_id)
@@ -2130,7 +2181,7 @@ impl Store {
     ) -> Result<Option<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT id, user_id, device_id, token, platform, package_name, app_version,
-                    created_at, updated_at
+                    created_at, updated_at, token_strikes
              FROM push_devices WHERE user_id = $1 AND device_id = $2",
         )
         .bind(user_id)
@@ -2168,6 +2219,230 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(claimed.unwrap_or(false))
+    }
+
+    /// Keeps an alert for another attempt (ADR-219).
+    ///
+    /// A waiting alert for the same thread on the same registration is
+    /// replaced: only the thread's latest state is worth sending.
+    pub async fn queue_push_retry(&self, retry: NewPushRetry<'_>) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if !retry.thread_key.is_empty() {
+            sqlx::query(
+                "DELETE FROM push_outbox
+                 WHERE push_device_id = $1 AND thread_key = $2 AND id <> $3",
+            )
+            .bind(retry.push_device_id)
+            .bind(retry.thread_key)
+            .bind(retry.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO push_outbox
+             (id, user_id, push_device_id, thread_key, kind, dek_nonce, wrapped_dek, nonce,
+              ciphertext, attempts, next_attempt_at, expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             ON CONFLICT (id) DO UPDATE SET
+                 attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
+                 sending_until = NULL",
+        )
+        .bind(retry.id)
+        .bind(retry.user_id)
+        .bind(retry.push_device_id)
+        .bind(retry.thread_key)
+        .bind(retry.kind)
+        .bind(&retry.sealed.dek_nonce)
+        .bind(&retry.sealed.wrapped_dek)
+        .bind(&retry.sealed.nonce)
+        .bind(&retry.sealed.ciphertext)
+        .bind(retry.attempts)
+        .bind(retry.next_attempt_at)
+        .bind(retry.expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Drops waiting alerts a newer alert replaces (ADR-219): every waiting
+    /// alert of the account for one of `thread_keys`, on any registration.
+    /// An alert being sent right now is left to finish.
+    pub async fn supersede_push_retries(
+        &self,
+        user_id: Uuid,
+        thread_keys: &[String],
+    ) -> Result<u64> {
+        if thread_keys.is_empty() {
+            return Ok(0);
+        }
+        Ok(sqlx::query(
+            "DELETE FROM push_outbox
+             WHERE user_id = $1 AND thread_key = ANY($2) AND thread_key <> ''
+               AND sending_until IS NULL",
+        )
+        .bind(user_id)
+        .bind(thread_keys)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Takes up to `limit` waiting alerts that are due, marking them as being
+    /// sent until `lease` from now so no other relay sends them too.
+    ///
+    /// Alerts past their expiry, and alerts whose send started and never
+    /// answered (the relay stopped mid-send, so the provider may have taken
+    /// it), are deleted first: neither is sent again.
+    pub async fn claim_push_retries(
+        &self,
+        lease: std::time::Duration,
+        limit: i64,
+    ) -> Result<Vec<PushRetryRow>> {
+        sqlx::query("DELETE FROM push_outbox WHERE expires_at <= now() OR sending_until < now()")
+            .execute(&self.pool)
+            .await?;
+        let lease = Duration::from_std(lease).unwrap_or(Duration::seconds(60));
+        let rows = sqlx::query(
+            "WITH due AS (
+                 SELECT o.id FROM push_outbox o
+                 WHERE o.sending_until IS NULL AND o.next_attempt_at <= now()
+                 ORDER BY o.next_attempt_at
+                 LIMIT $1
+                 FOR UPDATE SKIP LOCKED)
+             UPDATE push_outbox o
+                SET sending_until = now() + $2::interval, attempts = o.attempts + 1
+               FROM due, push_devices p
+              WHERE o.id = due.id AND p.id = o.push_device_id
+             RETURNING o.id, o.user_id, o.thread_key, o.kind, o.dek_nonce, o.wrapped_dek,
+                       o.nonce, o.ciphertext, o.attempts, o.expires_at,
+                       p.id AS p_id, p.user_id AS p_user_id, p.device_id, p.token, p.platform,
+                       p.package_name, p.app_version, p.created_at, p.updated_at,
+                       p.token_strikes, p.dead_at",
+        )
+        .bind(limit)
+        .bind(format!("{} milliseconds", lease.num_milliseconds().max(1)))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut claimed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let dead: Option<DateTime<Utc>> = row.try_get("dead_at")?;
+            let id: Uuid = row.try_get("id")?;
+            if dead.is_some() {
+                self.finish_push_retry(id).await?;
+                continue;
+            }
+            claimed.push(PushRetryRow {
+                id,
+                user_id: row.try_get("user_id")?,
+                thread_key: row.try_get("thread_key")?,
+                kind: row.try_get("kind")?,
+                sealed: SealedSecret {
+                    dek_nonce: row.try_get("dek_nonce")?,
+                    wrapped_dek: row.try_get("wrapped_dek")?,
+                    nonce: row.try_get("nonce")?,
+                    ciphertext: row.try_get("ciphertext")?,
+                },
+                attempts: row.try_get("attempts")?,
+                expires_at: row.try_get("expires_at")?,
+                device: PushDeviceRow {
+                    id: row.try_get("p_id")?,
+                    user_id: row.try_get("p_user_id")?,
+                    device_id: row.try_get("device_id")?,
+                    token: row.try_get("token")?,
+                    platform: row.try_get("platform")?,
+                    package_name: row.try_get("package_name")?,
+                    app_version: row.try_get("app_version")?,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                    token_strikes: row.try_get("token_strikes")?,
+                },
+            });
+        }
+        Ok(claimed)
+    }
+
+    /// Removes an alert from the outbox: delivered, given up, or replaced.
+    pub async fn finish_push_retry(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM push_outbox WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Puts a claimed alert back to wait until `next_attempt_at`.
+    pub async fn reschedule_push_retry(
+        &self,
+        id: Uuid,
+        next_attempt_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE push_outbox SET sending_until = NULL, next_attempt_at = $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(next_attempt_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// When the next waiting alert is due, if any is waiting.
+    pub async fn next_push_retry_at(&self) -> Result<Option<DateTime<Utc>>> {
+        Ok(sqlx::query_scalar(
+            "SELECT min(next_attempt_at) FROM push_outbox WHERE sending_until IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Counts one refusal of a registration's token (ADR-219), and marks the
+    /// registration dead once it has `strikes` of them spread over at least
+    /// `span`. Returns whether it is dead now; a dead registration's waiting
+    /// alerts are dropped with it.
+    pub async fn strike_push_device(
+        &self,
+        id: Uuid,
+        strikes: i32,
+        span: std::time::Duration,
+    ) -> Result<bool> {
+        let span = Duration::from_std(span).unwrap_or(Duration::days(1));
+        let dead: Option<bool> = sqlx::query_scalar(
+            "UPDATE push_devices SET
+                 token_strikes = token_strikes + 1,
+                 first_strike_at = COALESCE(first_strike_at, now()),
+                 dead_at = CASE
+                     WHEN dead_at IS NULL AND token_strikes + 1 >= $2
+                          AND COALESCE(first_strike_at, now()) <= now() - $3::interval
+                     THEN now() ELSE dead_at END
+             WHERE id = $1
+             RETURNING dead_at IS NOT NULL",
+        )
+        .bind(id)
+        .bind(strikes)
+        .bind(format!("{} milliseconds", span.num_milliseconds().max(0)))
+        .fetch_optional(&self.pool)
+        .await?;
+        let dead = dead.unwrap_or(false);
+        if dead {
+            sqlx::query("DELETE FROM push_outbox WHERE push_device_id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(dead)
+    }
+
+    /// Clears a registration's strikes once the provider took an alert for it.
+    pub async fn clear_push_strikes(&self, id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE push_devices SET token_strikes = 0, first_strike_at = NULL
+             WHERE id = $1 AND token_strikes > 0",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Marks a device seen.

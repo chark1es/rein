@@ -24,14 +24,126 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use rein_protocol::{AgentActivity, AgentAlertState};
-use tokio::sync::{Mutex, oneshot};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex, Notify, oneshot};
 use uuid::Uuid;
 
-use crate::apns::ApnsClient;
+use crate::apns::{ApnsClient, ApnsHeaders};
+use crate::crypto::Envelope;
 use crate::push::{FcmClient, PushMessage, PushPlatform, SendError};
-use crate::store::{PushDeviceRow, Store};
+use crate::store::{NewPushRetry, PushDeviceRow, PushRetryRow, Store};
+
+/// How many phones one delivery sends to at once (ADR-219).
+const MAX_CONCURRENT_SENDS: usize = 10;
+
+/// The most one attempt at one phone may take, token exchange included.
+///
+/// Each provider request has its own shorter deadline; this bounds the whole
+/// attempt, so a phone whose route hangs holds up nothing past it.
+pub const DEVICE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many attempts one alert gets, the first included.
+const MAX_ATTEMPTS: i32 = 8;
+
+/// How many refusals of a token, spread over at least [`DEAD_TOKEN_SPAN`],
+/// mark its registration dead (ADR-219).
+const DEAD_TOKEN_STRIKES: i32 = 3;
+
+/// The least time a token's refusals must span before it is marked dead, so
+/// a relay briefly pointed at the wrong APNs host cannot silence every phone.
+const DEAD_TOKEN_SPAN: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many due retries the outbox takes at once.
+const OUTBOX_BATCH: i64 = 50;
+
+/// How long past an attempt's deadline a claimed retry stays claimed.
+const OUTBOX_LEASE_MARGIN: Duration = Duration::from_secs(30);
+
+/// The longest the outbox loop sleeps without looking.
+const OUTBOX_POLL: Duration = Duration::from_secs(30);
+
+/// What an alert is about, for the outbox (ADR-219).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertKind {
+    /// Approval, input or a limit: the agent waits for the person.
+    Attention,
+    /// Completed or failed.
+    Finished,
+    /// An Android Live Update for a running turn.
+    Working,
+    /// A new sign-in to the account.
+    Device,
+}
+
+impl AlertKind {
+    fn of(state: AgentAlertState) -> Self {
+        if state == AgentAlertState::Working {
+            Self::Working
+        } else if state.needs_attention() {
+            Self::Attention
+        } else {
+            Self::Finished
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Attention => "attention",
+            Self::Finished => "finished",
+            Self::Working => "working",
+            Self::Device => "device",
+        }
+    }
+
+    /// How long the relay keeps trying. A person still waited on stays worth
+    /// telling for longer than a finish, which providers themselves only hold
+    /// five minutes; a running turn's frame is soon out of date.
+    fn lifetime(self) -> chrono::Duration {
+        match self {
+            Self::Attention | Self::Device => chrono::Duration::minutes(10),
+            Self::Finished => chrono::Duration::minutes(5),
+            Self::Working => chrono::Duration::minutes(2),
+        }
+    }
+}
+
+/// One alert ready to send to each phone.
+struct Outgoing {
+    data: BTreeMap<String, String>,
+    kind: AlertKind,
+    /// The thread it is for, or empty for a group or a sign-in.
+    thread_key: String,
+}
+
+impl Outgoing {
+    fn from_alert(alert: &PushAlert) -> Self {
+        Self {
+            data: alert.data(),
+            kind: AlertKind::of(alert.state),
+            thread_key: if alert.thread_id.is_empty() {
+                String::new()
+            } else {
+                thread_key(&alert.machine_id, &alert.thread_id)
+            },
+        }
+    }
+}
+
+/// A short stable name for one thread on one computer (ADR-219).
+///
+/// It is the APNs collapse id of the thread's alerts and the outbox's thread
+/// key: ASCII, 33 bytes (APNs allows 64), and it names neither id outright.
+pub fn thread_key(machine_id: &str, thread_id: &str) -> String {
+    let digest = Sha256::digest(format!("{machine_id}\n{thread_id}").as_bytes());
+    let mut key = String::with_capacity(33);
+    key.push('t');
+    for byte in &digest[..16] {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
 
 /// The most title text one notification line carries.
 const MAX_LINE_CHARS: usize = 120;
@@ -72,6 +184,30 @@ impl MachineActivity {
     /// Whether `other` is a transition of the same thread on the same computer.
     fn same_thread(&self, other: &Self) -> bool {
         self.activity.thread_id == other.activity.thread_id && self.machine_id == other.machine_id
+    }
+
+    /// This thread's [`thread_key`].
+    fn thread_key(&self) -> String {
+        thread_key(
+            &self
+                .machine_id
+                .map(|machine| machine.to_string())
+                .unwrap_or_default(),
+            self.activity.thread_id.as_str(),
+        )
+    }
+
+    /// Whether `newer`, a later transition, makes this one not worth sending
+    /// (ADR-219).
+    ///
+    /// Anything later on the same thread answers a request for the person: an
+    /// approval answered on the desktop is followed by `working`, a finish or
+    /// another request. A finish is replaced only by a later finish; it is not
+    /// dropped for the next turn's start, which must follow it (ADR-053).
+    fn superseded_by(&self, newer: &Self) -> bool {
+        self.same_thread(newer)
+            && (self.state.needs_attention()
+                || (self.state.is_terminal() && newer.state.is_terminal()))
     }
 }
 
@@ -495,7 +631,9 @@ fn take_window(
 ///
 /// The whole group goes out early rather than only the thread's entry, so an
 /// iPhone still gets the finish (it has no Live Update to protect) and the
-/// other threads in the group are not split into a second alert.
+/// other threads in the group are not split into a second alert. The
+/// thread's own request for the person, if the group holds one, is dropped:
+/// the turn starting again means it was answered.
 fn take_group_with(
     pending: &mut HashMap<Uuid, PendingGroup>,
     user_id: Uuid,
@@ -510,7 +648,34 @@ fn take_group_with(
     if !holds_thread {
         return None;
     }
-    pending.remove(&user_id).map(|group| group.activities)
+    // The turn started again, so a request for the person in the same group
+    // was answered: only its finish, if any, still goes out (ADR-219).
+    let mut activities = pending.remove(&user_id)?.activities;
+    activities.retain(|queued| !queued.superseded_by(activity));
+    (!activities.is_empty()).then_some(activities)
+}
+
+/// Drops queued transitions that `newer` replaces (ADR-219).
+///
+/// A worker behind a slow provider would otherwise send an approval that was
+/// answered while it waited. Each thread's own latest job still goes.
+fn supersede_queued(queue: &mut VecDeque<DeliveryJob>, newer: &[&MachineActivity]) {
+    let replaced = |queued: &MachineActivity| newer.iter().any(|next| queued.superseded_by(next));
+    for job in queue.iter_mut() {
+        match job {
+            DeliveryJob::Flush { activities, .. } => activities.retain(|queued| !replaced(queued)),
+            DeliveryJob::Working { before, .. } => {
+                if let Some(group) = before {
+                    group.retain(|queued| !replaced(queued));
+                    if group.is_empty() {
+                        *before = None;
+                    }
+                }
+            }
+            #[cfg(test)]
+            DeliveryJob::Panic => {}
+        }
+    }
 }
 
 /// Makes room in a full delivery queue without reordering it.
@@ -692,6 +857,13 @@ pub struct AlertService {
     workers: StdMutex<HashMap<Uuid, AccountQueue>>,
     /// The token the next delivery worker gets.
     next_worker: AtomicU64,
+    /// Seals alerts kept for another attempt; without it there is no outbox
+    /// and a failed attempt is only logged (ADR-219).
+    envelope: Option<Envelope>,
+    /// Wakes the outbox loop when an alert is queued for another attempt.
+    outbox_wake: Notify,
+    /// The most one attempt at one phone may take.
+    device_deadline: Duration,
     /// How many transitions reached `ingest`, so a relay test can prove a
     /// gated frame never got this far.
     #[cfg(test)]
@@ -718,9 +890,32 @@ impl AlertService {
             next_window: AtomicU64::new(0),
             workers: StdMutex::new(HashMap::new()),
             next_worker: AtomicU64::new(1),
+            envelope: None,
+            outbox_wake: Notify::new(),
+            device_deadline: DEVICE_DEADLINE,
             #[cfg(test)]
             ingested: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The same service with a durable outbox (ADR-219).
+    ///
+    /// An alert a provider did not take for a reason worth another try (a
+    /// 429, a 5xx, a connection that never opened) is sealed with `envelope`
+    /// and kept in Postgres, then tried again with backoff until it is
+    /// delivered, replaced by a newer alert for its thread, or expires.
+    /// [`Self::spawn_outbox`] runs the retries.
+    pub fn with_outbox(mut self, envelope: Envelope) -> Self {
+        self.envelope = Some(envelope);
+        self
+    }
+
+    /// The same service with another per-phone deadline, so a test need not
+    /// wait out the real one.
+    #[doc(hidden)]
+    pub fn with_device_deadline(mut self, deadline: Duration) -> Self {
+        self.device_deadline = deadline;
+        self
     }
 
     /// The same service with the flush left to the caller.
@@ -880,6 +1075,18 @@ impl AlertService {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let queue = workers.entry(user_id).or_default();
+        match &job {
+            DeliveryJob::Flush { activities, .. } => {
+                supersede_queued(&mut queue.jobs, &activities.iter().collect::<Vec<_>>());
+            }
+            DeliveryJob::Working { activity, before } => {
+                let mut newer: Vec<&MachineActivity> = before.iter().flatten().collect();
+                newer.push(activity);
+                supersede_queued(&mut queue.jobs, &newer);
+            }
+            #[cfg(test)]
+            DeliveryJob::Panic => {}
+        }
         if queue.jobs.len() >= MAX_QUEUED_JOBS {
             bound_queue(&mut queue.jobs);
         }
@@ -984,6 +1191,10 @@ impl AlertService {
         if alerts.is_empty() {
             return;
         }
+        // Every thread in the batch has a newer state now, so an older alert
+        // for it still waiting for another attempt is not worth sending.
+        self.supersede_retries(user_id, activities.iter().map(MachineActivity::thread_key))
+            .await;
         let devices = match self.store.push_devices(user_id).await {
             Ok(devices) => devices,
             Err(error) => {
@@ -991,16 +1202,8 @@ impl AlertService {
                 return;
             }
         };
-        for alert in alerts {
-            let Some((last, rest)) = devices.split_last() else {
-                break;
-            };
-            let data = alert.data();
-            for device in rest {
-                self.send_data(device, data.clone()).await;
-            }
-            self.send_data(last, data).await;
-        }
+        let outgoing: Vec<Outgoing> = alerts.iter().map(Outgoing::from_alert).collect();
+        self.deliver(user_id, &devices, &outgoing).await;
     }
 
     /// Sends one turn-start update to this account's Android phones.
@@ -1009,8 +1212,12 @@ impl AlertService {
     /// record at all: its `working` state would otherwise become a visible
     /// alert for a turn that has not finished. An Android build older than
     /// [`LIVE_UPDATES_MIN_APP_VERSION`] is skipped for the same reason
-    /// (ADR-053).
+    /// (ADR-053). A turn that runs again answers whatever the thread asked,
+    /// so an alert for it still waiting for another attempt is dropped for
+    /// every phone, an iPhone's included (ADR-219).
     async fn deliver_working(&self, user_id: Uuid, activity: &MachineActivity) {
+        self.supersede_retries(user_id, std::iter::once(activity.thread_key()))
+            .await;
         if !self.fcm.configured() {
             return;
         }
@@ -1022,18 +1229,12 @@ impl AlertService {
                 return;
             }
         };
-        let eligible: Vec<&PushDeviceRow> = devices
-            .iter()
-            .filter(|device| device_shows_live_updates(device))
+        let eligible: Vec<PushDeviceRow> = devices
+            .into_iter()
+            .filter(device_shows_live_updates)
             .collect();
-        let Some((&last, rest)) = eligible.split_last() else {
-            return;
-        };
-        let data = alert.data();
-        for &device in rest {
-            self.send_data(device, data.clone()).await;
-        }
-        self.send_data(last, data).await;
+        self.deliver(user_id, &eligible, &[Outgoing::from_alert(&alert)])
+            .await;
     }
 
     /// Tells the account's other phones that a device signed in (ADR-121).
@@ -1050,53 +1251,358 @@ impl AlertService {
                 return;
             }
         };
-        let data = new_sign_in_data(sign_in);
         let own = sign_in.device_id.to_string();
-        for device in devices.iter().filter(|device| device.device_id != own) {
-            self.send_data(device, data.clone()).await;
+        let others: Vec<PushDeviceRow> = devices
+            .into_iter()
+            .filter(|device| device.device_id != own)
+            .collect();
+        let alert = Outgoing {
+            data: new_sign_in_data(sign_in),
+            kind: AlertKind::Device,
+            thread_key: String::new(),
+        };
+        self.deliver(sign_in.user_id, &others, &[alert]).await;
+    }
+
+    /// Drops waiting retries for these threads (ADR-219). Only a relay with
+    /// an outbox has any.
+    async fn supersede_retries(&self, user_id: Uuid, keys: impl Iterator<Item = String>) {
+        if self.envelope.is_none() {
+            return;
+        }
+        let mut keys: Vec<String> = keys.collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if let Err(error) = self.store.supersede_push_retries(user_id, &keys).await {
+            tracing::warn!(%error, "could not drop push retries a newer alert replaces");
         }
     }
 
-    /// Delivers one data payload to one phone.
-    async fn send_data(&self, device: &PushDeviceRow, data: BTreeMap<String, String>) {
+    /// Sends `alerts` to every phone in `devices` (ADR-219).
+    ///
+    /// Phones are sent to at the same time, at most [`MAX_CONCURRENT_SENDS`]
+    /// at once, so one whose provider route hangs costs only its own
+    /// delivery; each phone still gets its alerts in order. An alert a phone's
+    /// provider did not take, for a reason worth another try, waits in the
+    /// outbox.
+    async fn deliver(&self, user_id: Uuid, devices: &[PushDeviceRow], alerts: &[Outgoing]) {
+        if alerts.is_empty() {
+            return;
+        }
+        let fcm = self.fcm.configured();
+        let apns = self.apns.configured();
+        futures::stream::iter(
+            devices
+                .iter()
+                .filter(|device| platform_has_sender(device_platform(device), fcm, apns)),
+        )
+        .for_each_concurrent(MAX_CONCURRENT_SENDS, |device| async move {
+            for alert in alerts {
+                let id = Uuid::now_v7();
+                let result = self
+                    .send_once(device, &alert.data, &alert.thread_key, id)
+                    .await;
+                let expires_at = Utc::now() + alert.kind.lifetime();
+                if let Some(next) = self.settle(device, result, 1, expires_at).await {
+                    self.queue_retry(user_id, device, alert, id, next, expires_at)
+                        .await;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Makes one attempt at one alert for one phone, within
+    /// [`DEVICE_DEADLINE`].
+    async fn send_once(
+        &self,
+        device: &PushDeviceRow,
+        data: &BTreeMap<String, String>,
+        thread_key: &str,
+        id: Uuid,
+    ) -> Result<(), SendError> {
         let platform = device_platform(device);
         if !platform_has_sender(platform, self.fcm.configured(), self.apns.configured()) {
             // This phone's platform has no sender on this relay. The other
             // platform's phones still get their alert.
-            return;
+            return Err(SendError::Disabled);
         }
         let message = PushMessage {
             token: &device.token,
             platform,
             package_name: device.package_name.as_deref(),
-            data,
+            data: data.clone(),
         };
-        let result = match platform {
-            PushPlatform::Android => self.fcm.send(&message).await,
-            PushPlatform::Ios => {
-                self.apns
-                    .send_to_app(message.token, message.package_name, &message.apns_payload())
-                    .await
+        let send = async {
+            match platform {
+                PushPlatform::Android => self.fcm.send(&message).await,
+                PushPlatform::Ios => {
+                    let headers = ApnsHeaders {
+                        // A later alert for the thread replaces this one on
+                        // the phone rather than stacking beside it.
+                        collapse_id: (!thread_key.is_empty()).then(|| thread_key.to_string()),
+                        apns_id: Some(id),
+                    };
+                    self.apns
+                        .send_alert(
+                            message.token,
+                            message.package_name,
+                            &message.apns_payload(),
+                            &headers,
+                        )
+                        .await
+                }
             }
         };
+        match tokio::time::timeout(self.device_deadline, send).await {
+            Ok(result) => result,
+            // No answer in time: the provider may have taken it, so it is
+            // not sent again (ADR-219).
+            Err(_) => Err(SendError::Failed(
+                "the push provider did not answer in time".to_string(),
+            )),
+        }
+    }
+
+    /// Records what one attempt means for the registration, and returns when
+    /// to try again, if the alert is worth another attempt.
+    async fn settle(
+        &self,
+        device: &PushDeviceRow,
+        result: Result<(), SendError>,
+        attempts: i32,
+        expires_at: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let platform = device_platform(device).as_str();
         match result {
-            Ok(()) => {}
+            Ok(()) => {
+                if device.token_strikes > 0
+                    && let Err(error) = self.store.clear_push_strikes(device.id).await
+                {
+                    tracing::warn!(%error, "could not clear a push registration's strikes");
+                }
+                None
+            }
             Err(SendError::Unregistered) => {
                 if let Err(error) = self.store.delete_push_device_by_token(&device.token).await {
                     tracing::warn!(%error, "could not delete an unregistered token");
                 }
+                None
             }
-            Err(SendError::Disabled) => {}
+            Err(SendError::Disabled) => None,
+            Err(SendError::BadToken(error)) => {
+                match self
+                    .store
+                    .strike_push_device(device.id, DEAD_TOKEN_STRIKES, DEAD_TOKEN_SPAN)
+                    .await
+                {
+                    Ok(true) => tracing::warn!(
+                        %error,
+                        device = %device.id,
+                        platform,
+                        "the push provider keeps refusing this phone's token; it gets no more alerts until it registers again"
+                    ),
+                    Ok(false) => tracing::warn!(
+                        %error,
+                        device = %device.id,
+                        platform,
+                        "the push provider refused this phone's token"
+                    ),
+                    Err(store) => tracing::warn!(%store, "could not count a refused push token"),
+                }
+                None
+            }
+            Err(SendError::Retry { reason, after }) => {
+                let next = Utc::now() + retry_delay(attempts, after);
+                if self.envelope.is_some() && attempts < MAX_ATTEMPTS && next < expires_at {
+                    tracing::info!(
+                        error = %reason,
+                        device = %device.id,
+                        platform,
+                        attempts,
+                        "push delivery will be tried again"
+                    );
+                    Some(next)
+                } else {
+                    tracing::warn!(
+                        error = %reason,
+                        device = %device.id,
+                        platform,
+                        attempts,
+                        "push delivery failed; giving up"
+                    );
+                    None
+                }
+            }
             Err(SendError::Failed(error)) => {
                 tracing::warn!(
                     %error,
                     device = %device.id,
-                    platform = platform.as_str(),
+                    platform,
                     "push delivery failed"
                 );
+                None
             }
         }
     }
+
+    /// Keeps an alert in the outbox for its next attempt.
+    async fn queue_retry(
+        &self,
+        user_id: Uuid,
+        device: &PushDeviceRow,
+        alert: &Outgoing,
+        id: Uuid,
+        next_attempt_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) {
+        let Some(envelope) = &self.envelope else {
+            return;
+        };
+        let sealed = match serde_json::to_string(&alert.data)
+            .map_err(|error| error.to_string())
+            .and_then(|plain| {
+                envelope
+                    .seal_str(&plain, &outbox_aad(id, device.id))
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                tracing::warn!(%error, "could not seal a push retry");
+                return;
+            }
+        };
+        let queued = self
+            .store
+            .queue_push_retry(NewPushRetry {
+                id,
+                user_id,
+                push_device_id: device.id,
+                thread_key: &alert.thread_key,
+                kind: alert.kind.as_str(),
+                sealed: &sealed,
+                attempts: 1,
+                next_attempt_at,
+                expires_at,
+            })
+            .await;
+        match queued {
+            Ok(()) => self.outbox_wake.notify_one(),
+            Err(error) => tracing::warn!(%error, "could not keep a push alert for another attempt"),
+        }
+    }
+
+    /// Sends the outbox's due alerts once; returns how many it took.
+    ///
+    /// Public so tests can drive the outbox without waiting for its loop.
+    pub async fn retry_due(&self) -> usize {
+        let Some(envelope) = &self.envelope else {
+            return 0;
+        };
+        let rows = match self
+            .store
+            .claim_push_retries(self.device_deadline + OUTBOX_LEASE_MARGIN, OUTBOX_BATCH)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the push outbox");
+                return 0;
+            }
+        };
+        let taken = rows.len();
+        futures::stream::iter(rows)
+            .for_each_concurrent(MAX_CONCURRENT_SENDS, |row| async move {
+                self.retry_one(envelope, row).await;
+            })
+            .await;
+        taken
+    }
+
+    async fn retry_one(&self, envelope: &Envelope, row: PushRetryRow) {
+        let data = envelope
+            .open_str(&row.sealed, &outbox_aad(row.id, row.device.id))
+            .ok()
+            .and_then(|plain| serde_json::from_str::<BTreeMap<String, String>>(&plain).ok());
+        let next = match data {
+            Some(data) => {
+                let result = self
+                    .send_once(&row.device, &data, &row.thread_key, row.id)
+                    .await;
+                self.settle(&row.device, result, row.attempts, row.expires_at)
+                    .await
+            }
+            None => {
+                // Sealed under another key (the KEK changed) or damaged: it
+                // can never be sent.
+                tracing::warn!(device = %row.device.id, "dropped a push retry that cannot be opened");
+                None
+            }
+        };
+        let stored = match next {
+            Some(next) => self.store.reschedule_push_retry(row.id, next).await,
+            None => self.store.finish_push_retry(row.id).await,
+        };
+        if let Err(error) = stored {
+            tracing::warn!(%error, "could not update the push outbox");
+        }
+    }
+
+    /// Starts the outbox loop, when this service has an outbox.
+    ///
+    /// It sends due alerts as they come due, and wakes early when a new one
+    /// is queued. Alerts a previous run of the relay left waiting are picked
+    /// up on start.
+    pub fn spawn_outbox(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        self.envelope.as_ref()?;
+        let service = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            loop {
+                if service.retry_due().await > 0 {
+                    continue;
+                }
+                let wait = match service.store.next_push_retry_at().await {
+                    Ok(Some(at)) => (at - Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                        .min(OUTBOX_POLL),
+                    Ok(None) => OUTBOX_POLL,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the push outbox");
+                        OUTBOX_POLL
+                    }
+                };
+                if wait.is_zero() {
+                    // Due now, but claimed by an attempt still answering.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = service.outbox_wake.notified() => {}
+                }
+            }
+        }))
+    }
+}
+
+/// The additional data a sealed outbox row is bound to, so a row cannot be
+/// moved to another registration.
+fn outbox_aad(id: Uuid, push_device_id: Uuid) -> Vec<u8> {
+    format!("rein-push-outbox\n{id}\n{push_device_id}").into_bytes()
+}
+
+/// How long to wait before attempt `attempts + 1` (ADR-219).
+///
+/// The provider's `Retry-After` wins when it sent one; otherwise the wait
+/// grows 2 s, 8 s, 30 s, 1 min, then every 2 min.
+fn retry_delay(attempts: i32, after: Option<Duration>) -> chrono::Duration {
+    const STEPS: [u64; 5] = [2, 8, 30, 60, 120];
+    let step = STEPS[(attempts.max(1) as usize - 1).min(STEPS.len() - 1)];
+    let wait = after
+        .unwrap_or(Duration::from_secs(step))
+        .max(Duration::from_secs(1));
+    chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::seconds(120))
 }
 
 #[cfg(test)]
@@ -1185,6 +1691,7 @@ mod tests {
             app_version: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            token_strikes: 0,
         }
     }
 
@@ -1850,6 +2357,176 @@ mod tests {
         let workers = service.workers.lock().unwrap();
         assert_eq!(workers[&user_id].worker, Some(42));
         assert_eq!(workers[&user_id].jobs.len(), 1);
+    }
+
+    #[test]
+    fn a_turn_start_drops_its_threads_request_from_the_collecting_group() {
+        let user = Uuid::now_v7();
+        let ask = activity(AgentAlertState::Approval, "ask");
+        let done = activity(AgentAlertState::Completed, "done");
+        let mut run = ask.clone();
+        run.state = AgentAlertState::Working;
+        let mut pending: HashMap<Uuid, PendingGroup> = HashMap::new();
+        let group = pending.entry(user).or_default();
+        group.push(ask.clone(), false, || 0);
+        group.push(done.clone(), false, || 0);
+        // The approval was answered (the turn runs again); the other thread's
+        // finish still goes out with it.
+        let taken = take_group_with(&mut pending, user, &run).expect("the group");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].thread_id, done.thread_id);
+
+        // A group that only held the answered request sends nothing.
+        let group = pending.entry(user).or_default();
+        group.push(ask, false, || 0);
+        assert!(take_group_with(&mut pending, user, &run).is_none());
+        assert!(!pending.contains_key(&user));
+    }
+
+    #[test]
+    fn a_finish_in_the_group_still_goes_before_the_next_turn() {
+        // ADR-053: the finish of one turn is sent before the next turn's
+        // Live Update, not dropped for it.
+        let user = Uuid::now_v7();
+        let done = activity(AgentAlertState::Completed, "done");
+        let mut run = done.clone();
+        run.state = AgentAlertState::Working;
+        let mut pending: HashMap<Uuid, PendingGroup> = HashMap::new();
+        pending
+            .entry(user)
+            .or_default()
+            .push(done.clone(), false, || 0);
+        let taken = take_group_with(&mut pending, user, &run).expect("the group");
+        assert_eq!(taken, vec![done]);
+    }
+
+    #[test]
+    fn a_newer_transition_replaces_queued_ones_for_its_thread() {
+        let ask = activity(AgentAlertState::Approval, "ask");
+        let done = activity(AgentAlertState::Completed, "done");
+        let other = activity(AgentAlertState::Input, "other");
+        let mut queue: VecDeque<DeliveryJob> = VecDeque::from([
+            DeliveryJob::Flush {
+                activities: vec![ask.clone(), done.clone(), other.clone()],
+                done: Vec::new(),
+            },
+            DeliveryJob::Working {
+                activity: activity(AgentAlertState::Working, "w"),
+                before: Some(vec![ask.clone()]),
+            },
+        ]);
+        // The approval was answered: anything later on the thread says so.
+        let mut run = ask.clone();
+        run.state = AgentAlertState::Working;
+        supersede_queued(&mut queue, &[&run]);
+        let DeliveryJob::Flush { activities, .. } = &queue[0] else {
+            panic!("a flush")
+        };
+        assert_eq!(activities, &vec![done.clone(), other.clone()]);
+        let DeliveryJob::Working { before, .. } = &queue[1] else {
+            panic!("a working update")
+        };
+        assert!(before.is_none(), "an emptied group is no group");
+
+        // A finish is replaced only by a later finish, never by the next
+        // turn's start or request (ADR-053).
+        let mut again = done.clone();
+        again.state = AgentAlertState::Approval;
+        let mut start = done.clone();
+        start.state = AgentAlertState::Working;
+        supersede_queued(&mut queue, &[&again, &start]);
+        let DeliveryJob::Flush { activities, .. } = &queue[0] else {
+            panic!("a flush")
+        };
+        assert_eq!(activities, &vec![done.clone(), other.clone()]);
+        let mut failed = done.clone();
+        failed.state = AgentAlertState::Failed;
+        supersede_queued(&mut queue, &[&failed]);
+        let DeliveryJob::Flush { activities, .. } = &queue[0] else {
+            panic!("a flush")
+        };
+        assert_eq!(activities, &vec![other]);
+    }
+
+    #[tokio::test]
+    async fn queueing_a_newer_transition_prunes_the_account_queue() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // Hold the queue: a worker that never runs.
+        service.workers.lock().unwrap().insert(
+            user_id,
+            AccountQueue {
+                jobs: VecDeque::new(),
+                worker: Some(0),
+            },
+        );
+        let ask = activity(AgentAlertState::Approval, "ask");
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: vec![ask.clone()],
+                done: Vec::new(),
+            },
+        );
+        let mut run = ask;
+        run.state = AgentAlertState::Working;
+        service.enqueue(
+            user_id,
+            DeliveryJob::Working {
+                activity: run,
+                before: None,
+            },
+        );
+        let workers = service.workers.lock().unwrap();
+        let DeliveryJob::Flush { activities, .. } = &workers[&user_id].jobs[0] else {
+            panic!("a flush")
+        };
+        assert!(
+            activities.is_empty(),
+            "an approval answered while the queue waited is still queued"
+        );
+    }
+
+    #[test]
+    fn a_thread_key_is_short_stable_and_per_computer() {
+        let key = thread_key("machine-a", "thread-1");
+        assert_eq!(key.len(), 33);
+        assert!(key.len() <= 64, "APNs collapse ids are at most 64 bytes");
+        assert!(key.starts_with('t'));
+        assert!(key.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        assert_eq!(key, thread_key("machine-a", "thread-1"));
+        assert_ne!(key, thread_key("machine-b", "thread-1"));
+        assert_ne!(key, thread_key("machine-a", "thread-2"));
+        assert!(!key.contains("thread-1"));
+    }
+
+    #[test]
+    fn retries_back_off_and_honour_retry_after() {
+        let secs = |attempts, after| retry_delay(attempts, after).num_seconds();
+        assert_eq!(secs(1, None), 2);
+        assert_eq!(secs(2, None), 8);
+        assert_eq!(secs(3, None), 30);
+        assert_eq!(secs(4, None), 60);
+        assert_eq!(secs(5, None), 120);
+        assert_eq!(secs(9, None), 120);
+        // The provider's own wait wins, longer or shorter.
+        assert_eq!(secs(1, Some(Duration::from_secs(300))), 300);
+        assert_eq!(secs(4, Some(Duration::from_secs(5))), 5);
+        // Never a busy loop.
+        assert_eq!(secs(1, Some(Duration::ZERO)), 1);
+    }
+
+    #[test]
+    fn each_alert_kind_has_its_own_lifetime() {
+        assert_eq!(
+            AlertKind::of(AgentAlertState::Approval),
+            AlertKind::Attention
+        );
+        assert_eq!(AlertKind::of(AgentAlertState::Limit), AlertKind::Attention);
+        assert_eq!(AlertKind::of(AgentAlertState::Failed), AlertKind::Finished);
+        assert_eq!(AlertKind::of(AgentAlertState::Working), AlertKind::Working);
+        assert!(AlertKind::Attention.lifetime() > AlertKind::Finished.lifetime());
+        assert!(AlertKind::Finished.lifetime() > AlertKind::Working.lifetime());
     }
 
     #[test]
