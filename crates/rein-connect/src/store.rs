@@ -2345,6 +2345,7 @@ impl Store {
                  JOIN unnest($2::text[], $3::text[]) AS m(thread_id, transition)
                    ON s.thread_id = m.thread_id AND s.transition = m.transition
                  WHERE s.user_id = $1
+                 ORDER BY s.thread_id
                  FOR UPDATE OF s",
             )
             .bind(alert.user_id)
