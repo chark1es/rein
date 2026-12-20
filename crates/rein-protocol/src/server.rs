@@ -573,6 +573,17 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         mcp_edits: bool,
+        /// A thread action, a Stop or an approval answer may be sent again
+        /// after a dropped connection (ADR-210): the daemon runs a request
+        /// wrapped in `once` at most once per action id and answers later
+        /// copies with the first one's answer, ignores a Stop whose
+        /// `turn_id` is no longer the running turn, and answers a repeat of
+        /// an approval answer it already took with `Ack`. An older daemon
+        /// omits it, and a client then never sends `once` or resends any of
+        /// them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        idempotent_actions: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -2604,10 +2615,14 @@ mod tests {
                 fs_search_cancel,
                 daemon_now,
                 mcp_edits,
+                idempotent_actions,
                 ..
             } => {
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
+                // ... and would refuse a repeated approval answer and stop
+                // whatever runs now on a repeated Stop (ADR-210).
+                assert!(!idempotent_actions);
                 assert_eq!(daemon_machine_id, None);
                 // ... and says nothing of its clock: the client compares on its own.
                 assert_eq!(daemon_now, None);

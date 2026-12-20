@@ -35,6 +35,8 @@
   },
   "threadActions": {
     "theHost": "el host",
+    "mayNotHaveSent": "Puede que esto no haya llegado a {{host}}.",
+    "mayNotHaveSentHint": "Si llegó, el hilo se actualiza aquí. Si no cambia nada, vuelve a intentarlo.",
     "settle": "No se pudo resolver el hilo en {{host}}.",
     "pin": "No se pudo fijar el hilo en {{host}}.",
     "unpin": "No se pudo desfijar el hilo en {{host}}.",
@@ -60,7 +62,8 @@
   "approval": {
     "approveFailed": "No se pudo enviar la aprobación a {{host}}.",
     "denyFailed": "No se pudo enviar la denegación a {{host}}.",
-    "stillPending": "La aprobación sigue pendiente."
+    "stillPending": "La aprobación sigue pendiente.",
+    "noLongerPending": "La aprobación ya no espera respuesta."
   },
   "rewind": {
     "fellBack": "El rebobinado pasó a una sesión nueva",
@@ -757,7 +760,13 @@
     "failed_unpin_other": "Se desfijaron {{done, number}} de {{count, number}} hilos",
     "failedOn_one": "{{count, number}} hilo de {{computer}} no cambió.",
     "failedOn_many": "{{count, number}} hilos de {{computer}} no cambiaron.",
-    "failedOn_other": "{{count, number}} hilos de {{computer}} no cambiaron."
+    "failedOn_other": "{{count, number}} hilos de {{computer}} no cambiaron.",
+    "unclear_one": "Puede que {{count, number}} hilo no haya cambiado",
+    "unclear_many": "Puede que {{count, number}} hilos no hayan cambiado",
+    "unclear_other": "Puede que {{count, number}} hilos no hayan cambiado",
+    "unclearOn_one": "Puede que la petición para {{count, number}} hilo no haya llegado a {{computer}}.",
+    "unclearOn_many": "Puede que la petición para {{count, number}} hilos no haya llegado a {{computer}}.",
+    "unclearOn_other": "Puede que la petición para {{count, number}} hilos no haya llegado a {{computer}}."
   },
   "capture": {
     "attached": "Ventana adjuntada",

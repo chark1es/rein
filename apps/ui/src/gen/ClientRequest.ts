@@ -318,7 +318,16 @@ enabled: boolean, } | { "type": "interrupt",
 /**
  * Thread whose turn should stop.
  */
-thread_id: ThreadId, } | { "type": "force_stop_agent", 
+thread_id: ThreadId, 
+/**
+ * The running turn the person saw when they pressed Stop (ADR-210).
+ * While another turn runs, the Stop is answered `Ack` and stops
+ * nothing, so a Stop resent after a reconnect never stops the turn
+ * that took its place. A daemon that reports
+ * `hello.idempotent_actions` honours it; an older one ignores it.
+ * Absent: whatever runs now is stopped, as before.
+ */
+turn_id?: TurnId, } | { "type": "force_stop_agent", 
 /**
  * Thread whose agent should stop.
  */
@@ -2598,4 +2607,12 @@ request_id: string,
 /**
  * Save the values, or decline.
  */
-answer: SecretAnswer, } | { "type": "ping" };
+answer: SecretAnswer, } | { "type": "ping" } | { "type": "once", 
+/**
+ * Client-chosen id, the same on every copy of one action.
+ */
+action_id: string, 
+/**
+ * The action.
+ */
+request: ClientRequest, };

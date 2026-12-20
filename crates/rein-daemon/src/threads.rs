@@ -657,6 +657,7 @@ impl Drop for WorktreeRollback {
     }
 }
 
+pub(crate) mod action_ledger;
 mod context;
 mod extras;
 mod goals;
@@ -665,6 +666,7 @@ mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
+mod resolved_approvals;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -1275,6 +1277,12 @@ struct Inner {
     /// Threads whose wait the person ended with Stop, until the phone alert
     /// reads it.
     waits_stopped: std::sync::Mutex<HashSet<String>>,
+    /// Approval answers taken recently, so a client's resend of the same
+    /// answer after a dropped connection is answered `Ok` (ADR-210).
+    resolved_approvals: std::sync::Mutex<resolved_approvals::ResolvedApprovals>,
+    /// Thread actions clients sent wrapped in `once`, by action id, so a
+    /// resent copy gets the first copy's answer and runs nothing (ADR-210).
+    action_ledger: Arc<std::sync::Mutex<action_ledger::ActionLedger>>,
     /// When the auto-settle sweep last ran.
     last_settlement_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
     /// When the tick last compacted the journal's replaced summaries.
@@ -7232,6 +7240,8 @@ impl ThreadManager {
             retiring_sessions: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             reaper_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
+            resolved_approvals: std::sync::Mutex::new(Default::default()),
+            action_ledger: Arc::new(std::sync::Mutex::new(Default::default())),
             last_settlement_sweep: std::sync::Mutex::new(None),
             last_compaction: std::sync::Mutex::new(None),
             compacting: AtomicBool::new(false),
@@ -13552,7 +13562,7 @@ impl ThreadManager {
             }
             if was_running {
                 // rein's own stop, not the person's: it marks nothing.
-                if self.request_stop(handle.clone(), None).await.is_err() {
+                if self.request_stop(handle.clone(), None, None).await.is_err() {
                     continue;
                 }
                 let mut ended = false;
@@ -13863,21 +13873,44 @@ impl ThreadManager {
     /// that arrives after its turn ended is a no-op: it must not cancel the
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        self.interrupt_observed(thread_id, None).await
+    }
+
+    /// [`Self::interrupt`] for the turn the person saw running (ADR-210).
+    ///
+    /// When that turn no longer runs, nothing is stopped or marked and the
+    /// answer is still `Ok`: the person's turn already ended, and this is a
+    /// Stop resent after a dropped connection, which must not stop the turn
+    /// that took its place or end a wait that began since. A Stop that names
+    /// no turn stops whatever runs, or ends a wait, as before (ADR-078).
+    pub async fn interrupt_observed(
+        &self,
+        thread_id: &ThreadId,
+        observed: Option<&TurnId>,
+    ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         // The person's Stop: nothing rein would start on its own (a
         // subagent's wake) starts here until they write again (ADR-225).
         // Marked before the stop, so a wake that comes due while it lands
         // is held back too, and taken back if the Stop is refused.
-        let previous = handle
-            .lock()
-            .await
-            .meta
-            .restart
-            .stopped_at
-            .replace(self.now());
-        if let Err(error) = self.request_stop(handle.clone(), None).await {
-            handle.lock().await.meta.restart.stopped_at = previous;
-            return Err(error);
+        let previous = {
+            let mut record = handle.lock().await;
+            if stale_stop(&record, observed) {
+                return Ok(());
+            }
+            record.meta.restart.stopped_at.replace(self.now())
+        };
+        match self.request_stop(handle.clone(), None, observed).await {
+            Ok(true) => {}
+            // Another turn started between the two locks: leave it alone.
+            Ok(false) => {
+                handle.lock().await.meta.restart.stopped_at = previous;
+                return Ok(());
+            }
+            Err(error) => {
+                handle.lock().await.meta.restart.stopped_at = previous;
+                return Err(error);
+            }
         }
         if previous.is_none() {
             // Not every Stop writes the thread (one that lands while the
@@ -13898,7 +13931,7 @@ impl ThreadManager {
     /// [`Self::interrupt`], it leaves no Stop mark on the thread (ADR-225).
     pub(crate) async fn stop_for_rein(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        self.request_stop(handle, None).await
+        self.request_stop(handle, None, None).await.map(|_| ())
     }
 
     /// Whether the person pressed Stop on `thread_id` and has not sent it a
@@ -13910,24 +13943,31 @@ impl ThreadManager {
         }
     }
 
+    /// Asks the running turn to stop, or ends a wait. `Ok(false)` when
+    /// `observed` names a turn that no longer runs (ADR-210): nothing was
+    /// done.
     async fn request_stop(
         &self,
         handle: ThreadHandle,
         restart: Option<&TurnId>,
-    ) -> Result<(), ManagerError> {
+        observed: Option<&TurnId>,
+    ) -> Result<bool, ManagerError> {
         let mut record = handle.lock().await;
+        if stale_stop(&record, observed) {
+            return Ok(false);
+        }
         if let Some(expected) = restart
             && record
                 .active
                 .as_ref()
                 .is_none_or(|active| &active.turn_id != expected)
         {
-            return Ok(());
+            return Ok(true);
         }
         let Some(active) = record.active.as_ref() else {
             let thread_id = record.meta.thread_id.clone();
             drop(record);
-            return self.stop_waiting(&handle, &thread_id).await;
+            return self.stop_waiting(&handle, &thread_id).await.map(|()| true);
         };
         let dispatch = active.dispatch.clone();
         if dispatch.stopping.swap(true, Ordering::SeqCst) {
@@ -13938,7 +13978,7 @@ impl ThreadManager {
                 record.meta.restart.queue_held = true;
                 self.inner.emit(&mut record, vec![], vec![]).await?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let turn_id = active.turn_id.clone();
         let outcome = dispatch.stop();
@@ -13952,7 +13992,7 @@ impl ThreadManager {
         if outcome == StopOutcome::StoppedBeforeSend || !live {
             drop(record);
             self.finish_stopped_turn(handle, turn_id).await;
-            return Ok(());
+            return Ok(true);
         }
         let manager = self.clone();
         let target = handle.clone();
@@ -13987,7 +14027,7 @@ impl ThreadManager {
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             tracing::warn!(%error, "could not publish Stop request");
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A restart has committed its follow-up before interrupting the observed turn.
@@ -14011,7 +14051,9 @@ impl ThreadManager {
                 record.restart_steer = Some(message_id.clone());
             }
         }
-        self.request_stop(handle.clone(), Some(expected)).await.ok();
+        self.request_stop(handle.clone(), Some(expected), None)
+            .await
+            .ok();
     }
 
     /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
@@ -14206,6 +14248,12 @@ impl ThreadManager {
         option_id: Option<String>,
         by_device: Option<DeviceId>,
     ) -> Result<(), ManagerError> {
+        // What the person chose, before an option maps it: a resend of the
+        // same choice after a dropped connection is answered `Ok` (ADR-210).
+        let asked = resolved_approvals::Answer {
+            decision,
+            option_id: option_id.clone(),
+        };
         let handle = self.inner.handle(thread_id).await?;
         // A subagent on another computer asked: the answer goes there, over
         // the peer link, and the card comes down once that computer took it
@@ -14229,23 +14277,35 @@ impl ThreadManager {
                 .get(&owner.approval_id)
                 .is_some_and(|pending| pending.remote.is_some())
         {
-            return Box::pin(self.respond_approval(
+            Box::pin(self.respond_approval(
                 &owner.thread_id,
                 &owner.approval_id,
                 decision,
                 option_id,
                 by_device,
             ))
-            .await;
+            .await?;
+            // The id the client answered is the copy's: a resend of the same
+            // answer on it is `Ok` too (ADR-210).
+            self.resolved_approvals()
+                .remember(thread_id, approval_id, asked);
+            return Ok(());
         }
         let (remote, decision) = {
             let record = handle.lock().await;
             let pending = record.pending_approvals.get(approval_id);
+            // Its copies on the ancestors, read now: the other computer's
+            // update can take them down before the answer comes back.
             let remote = pending.and_then(|pending| {
-                pending
-                    .remote
-                    .clone()
-                    .map(|subagent| (subagent, pending.provider_id.clone()))
+                pending.remote.clone().map(|subagent| {
+                    let copies: Vec<ForwardedApproval> = pending
+                        .forward
+                        .iter()
+                        .chain(&pending.also)
+                        .cloned()
+                        .collect();
+                    (subagent, pending.provider_id.clone(), copies)
+                })
             });
             let decision = pending.map_or(decision, |pending| {
                 decided_by_option(
@@ -14257,18 +14317,25 @@ impl ThreadManager {
             });
             (remote, decision)
         };
-        if let Some((subagent, remote_id)) = remote {
-            return self
-                .respond_remote_approval(
-                    thread_id,
-                    approval_id,
-                    &subagent,
-                    &remote_id,
-                    decision,
-                    option_id,
-                    by_device,
-                )
-                .await;
+        if let Some((subagent, remote_id, copies)) = remote {
+            self.respond_remote_approval(
+                thread_id,
+                approval_id,
+                &subagent,
+                &remote_id,
+                decision,
+                option_id,
+                by_device,
+            )
+            .await?;
+            // The other computer took it: a resend of the same answer, on this
+            // card or any of its copies, is `Ok`.
+            let mut memory = self.resolved_approvals();
+            for copy in &copies {
+                memory.remember(&copy.thread_id, &copy.approval_id, asked.clone());
+            }
+            memory.remember(thread_id, approval_id, asked);
+            return Ok(());
         }
         // Which record owns the live harness session, and which approval ids
         // does each side of the mirror use?
@@ -14277,9 +14344,10 @@ impl ThreadManager {
         let (is_owner, target_thread) = {
             let record = handle.lock().await;
             let Some(pending) = record.pending_approvals.get(approval_id) else {
-                return Err(ManagerError::NotFound(format!(
-                    "approval {approval_id} is not pending on thread {thread_id}"
-                )));
+                drop(record);
+                return self
+                    .answer_again(thread_id, approval_id, asked, by_device)
+                    .await;
             };
             match (&pending.forward, pending.mirror) {
                 (Some(owner), true) => (false, owner.thread_id.clone()),
@@ -14312,9 +14380,12 @@ impl ThreadManager {
         let (pending, target_approval, target_provider, target_generation, copies) = {
             let mut record = handle.lock().await;
             let Some(pending) = record.pending_approvals.remove(approval_id) else {
-                return Err(ManagerError::NotFound(format!(
-                    "approval {approval_id} is not pending on thread {thread_id}"
-                )));
+                // Another answer took it while this one waited for the gates.
+                drop(record);
+                drop(_answers);
+                return self
+                    .answer_again(thread_id, approval_id, asked, by_device)
+                    .await;
             };
             let target_approval = if is_owner {
                 approval_id.to_owned()
@@ -14374,6 +14445,10 @@ impl ThreadManager {
                 copies,
             )
         };
+
+        // From here a resend of the same answer waits for this one instead of
+        // being refused; the guard forgets it again unless the harness took it.
+        let answering = AnsweringGuard::begin(self, thread_id, approval_id, asked.clone());
 
         // Test-only interleaving point: the cue has left the map and the gates
         // are held, but the answer has not reached the session yet.
@@ -14439,6 +14514,18 @@ impl ThreadManager {
                 })
             }
             Some(Ok(())) => {
+                // The harness took it: every id of this card now answers a
+                // resend of the same choice with `Ok`.
+                answering.answered();
+                {
+                    let mut memory = self.resolved_approvals();
+                    if target_thread != *thread_id || target_approval != approval_id {
+                        memory.remember(&target_thread, &target_approval, asked.clone());
+                    }
+                    for copy in &copies {
+                        memory.remember(&copy.thread_id, &copy.approval_id, asked.clone());
+                    }
+                }
                 let mut target_record = target.lock().await;
                 target_record.pending_approvals.remove(&target_approval);
                 let kind = pending.kind;
@@ -14484,6 +14571,61 @@ impl ThreadManager {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Claims one copy of a client action sent wrapped in `once` (ADR-210):
+    /// `key` names the sending device and its action id, `fingerprint` the
+    /// request it wraps.
+    pub(crate) fn claim_action(&self, key: String, fingerprint: String) -> action_ledger::Claim {
+        action_ledger::claim(&self.inner.action_ledger, key, fingerprint)
+    }
+
+    /// The recently taken approval answers (ADR-210).
+    fn resolved_approvals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, resolved_approvals::ResolvedApprovals> {
+        self.inner
+            .resolved_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Answers an approval that is no longer pending (ADR-210): `Ok` when
+    /// this daemon already took the same answer, the outcome of that answer
+    /// when it is still on its way, and "not pending" otherwise (another
+    /// choice, an answer from before a restart, or a card that went away).
+    async fn answer_again(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        asked: resolved_approvals::Answer,
+        by_device: Option<DeviceId>,
+    ) -> Result<(), ManagerError> {
+        let repeat = self
+            .resolved_approvals()
+            .check(thread_id, approval_id, &asked);
+        match repeat {
+            resolved_approvals::Repeat::Answered => Ok(()),
+            resolved_approvals::Repeat::Answering(mut first) => {
+                // Closed when the first answer finished, whichever way: ask
+                // again, which reads it as taken or finds the card back.
+                let _ = first.changed().await;
+                Box::pin(self.respond_approval(
+                    thread_id,
+                    approval_id,
+                    asked.decision,
+                    asked.option_id,
+                    by_device,
+                ))
+                .await
+            }
+            resolved_approvals::Repeat::Different => Err(ManagerError::NotFound(format!(
+                "approval {approval_id} on thread {thread_id} was already answered with another choice"
+            ))),
+            resolved_approvals::Repeat::Unknown => Err(ManagerError::NotFound(format!(
+                "approval {approval_id} is not pending on thread {thread_id}"
+            ))),
         }
     }
 
@@ -28052,6 +28194,64 @@ fn refuse_dropped_approvals(
 ///
 /// The harness's request ids are only unique inside one session, so they are
 /// never shown to clients: a daemon-minted id is what a client answers.
+/// Whether a Stop for the `observed` turn came after that turn ended
+/// (ADR-210): it must not stop a newer turn, nor end a wait the person never
+/// saw (a subagent's, or a goal's next turn). A Stop on a Waiting thread names
+/// no turn (the summary has no running one), so it is never stale and still
+/// ends the wait (ADR-078).
+fn stale_stop(record: &ThreadRecord, observed: Option<&TurnId>) -> bool {
+    observed.is_some_and(|observed| {
+        record
+            .active
+            .as_ref()
+            .is_none_or(|active| &active.turn_id != observed)
+    })
+}
+
+/// An approval answer on its way to the harness (ADR-210). Dropped without
+/// [`Self::answered`], it forgets the answer, so a resend answers the card
+/// again; either way a resend waiting on it wakes.
+struct AnsweringGuard<'a> {
+    manager: &'a ThreadManager,
+    thread_id: ThreadId,
+    approval_id: String,
+    answered: bool,
+    _wake: tokio::sync::watch::Sender<()>,
+}
+
+impl<'a> AnsweringGuard<'a> {
+    fn begin(
+        manager: &'a ThreadManager,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        asked: resolved_approvals::Answer,
+    ) -> Self {
+        let wake = manager
+            .resolved_approvals()
+            .begin(thread_id, approval_id, asked);
+        Self {
+            manager,
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.to_owned(),
+            answered: false,
+            _wake: wake,
+        }
+    }
+
+    /// The harness took the answer.
+    fn answered(mut self) {
+        self.answered = true;
+    }
+}
+
+impl Drop for AnsweringGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .resolved_approvals()
+            .finish(&self.thread_id, &self.approval_id, self.answered);
+    }
+}
+
 fn approval_cue_id() -> String {
     let id = ThreadId::new_uuid_v7();
     let suffix = id
@@ -28663,6 +28863,7 @@ mod tests {
     mod extras;
     mod goals;
     mod groups;
+    mod idempotent_actions;
     mod lifecycle;
     mod moves;
     mod peer_grants;
@@ -64417,12 +64618,29 @@ mod tests {
         let new_cue = approval_cue(&handle, "7").await;
         assert_ne!(old_cue, new_cue, "each cue has its own client-facing id");
 
-        // A client that still holds the old cue answers a retired id.
-        let refused = manager
+        // A client that still holds the old cue answers a retired id. The
+        // same answer again is a resend of one already taken (ADR-210): it is
+        // answered Ok and touches nothing else.
+        manager
             .respond_approval(
                 &created.thread_id,
                 &old_cue,
                 ApprovalDecision::Approve,
+                None,
+                None,
+            )
+            .await
+            .expect("a resend of the answer the old cue took");
+        assert!(
+            handle.lock().await.pending_approvals.contains_key(&new_cue),
+            "the old answer resolved the new agent's cue"
+        );
+        // Another choice for the retired cue is refused.
+        let refused = manager
+            .respond_approval(
+                &created.thread_id,
+                &old_cue,
+                ApprovalDecision::Deny,
                 None,
                 None,
             )

@@ -3265,6 +3265,12 @@ class MockDaemon {
 
   private handle(frame: ClientFrame): void {
     const { body } = frame;
+    // The demo never drops a connection, so a `once` copy is the first and
+    // only one: it runs as the action it carries (ADR-210).
+    if (body.type === "once") {
+      this.handle({ id: frame.id, body: body.request });
+      return;
+    }
     if (
       this.holdLists &&
       body.type !== "hello" &&
@@ -3327,6 +3333,7 @@ class MockDaemon {
           // The demo daemon runs in this tab, on this device's clock.
           daemon_now: new Date().toISOString(),
           mcp_edits: true,
+          idempotent_actions: true,
         });
         return;
       case "force_stop_agent": {
@@ -4228,6 +4235,9 @@ class MockDaemon {
             (event): event is Extract<Event, { type: "turn_started" }> =>
               event.type === "turn_started",
           );
+        // A Stop for a turn that already ended leaves the newer one running,
+        // as the daemon does (ADR-210).
+        if (turn && body.turn_id !== undefined && body.turn_id !== turn.turn_id) return;
         if (turn) {
           this.emit(body.thread_id, {
             type: "turn_completed",

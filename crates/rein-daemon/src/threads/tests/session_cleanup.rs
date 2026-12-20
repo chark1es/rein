@@ -20,7 +20,7 @@ pub(super) fn running_tool(id: &str, started_at: DateTime<Utc>) -> rein_protocol
     }
 }
 
-fn approval(provider_id: &str, kind: ApprovalKind) -> HarnessEvent {
+pub(super) fn approval(provider_id: &str, kind: ApprovalKind) -> HarnessEvent {
     HarnessEvent::ApprovalRequested {
         approval_id: provider_id.into(),
         kind,
@@ -32,7 +32,7 @@ fn approval(provider_id: &str, kind: ApprovalKind) -> HarnessEvent {
 }
 
 /// A turn whose prompt reached the fake session and that stays running.
-async fn running_thread(
+pub(super) async fn running_thread(
     harness: FakeHarness,
 ) -> (
     ThreadManager,

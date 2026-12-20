@@ -290,7 +290,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     .filter((item): item is ApprovalItem => item.kind === "approval")
     .filter((item) => {
       const status = log?.approvals?.[item.approvalId]?.status ?? "pending";
-      return status === "pending" || status === "sending" || status === "error";
+      return (
+        status === "pending" || status === "sending" || status === "error" || status === "unclear"
+      );
     });
   const firstApproval = pendingApprovals[0];
   const hostName = host?.name ?? summary.host;
@@ -493,6 +495,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                     thread={summary}
                     hostName={hostName}
                     approval={firstApproval}
+                    unclear={log?.approvals?.[firstApproval.approvalId]?.status === "unclear"}
                     onReview={() => setApprovalSheetOpen(true)}
                   />
                 ) : null}
