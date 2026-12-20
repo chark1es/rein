@@ -2613,6 +2613,7 @@ impl Connection {
                             guarded_revert: true,
                             fs_search_cancel: true,
                             ping: true,
+                            daemon_now: Some(chrono::Utc::now()),
                         })
                     }
                 }

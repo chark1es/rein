@@ -116,6 +116,7 @@ import {
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
+  threadDaemonNow,
   threadLifecycleSupported,
   togglePanel,
   togglePin,
@@ -306,7 +307,13 @@ export function CommandPalette() {
   const currentGroup = groupsHere ? (current?.group ?? null) : null;
   const lifecycle = useWhileOpen((state) => threadLifecycleSupported(state));
   const now = Date.now();
-  const currentMenu = current ? threadMenuModel(current, { now, lifecycle }) : null;
+  const currentMenu = current
+    ? threadMenuModel(current, {
+        now,
+        lifecycle,
+        daemonNow: threadDaemonNow(current.thread_id, now),
+      })
+    : null;
   const configuredSnooze = useSnoozePresets();
   const snoozePresets = resolveSnoozePresets(new Date(now), configuredSnooze);
 

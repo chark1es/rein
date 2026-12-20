@@ -40,6 +40,7 @@ import {
   snoozeThread,
   steerOldestQueued,
   summaryOf,
+  threadDaemonNow,
   togglePanel,
   togglePanelMaximized,
   togglePin,
@@ -200,7 +201,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
         void wakeThread(thread.thread_id);
         return true;
       }
-      if (!canSnooze(thread, Date.now())) return false;
+      if (!canSnooze(thread, threadDaemonNow(thread.thread_id, Date.now(), state))) return false;
       {
         // The soonest configured option, as the menus list it first (T3).
         const preset = firstSnoozePreset(new Date(), currentSnoozePresets());

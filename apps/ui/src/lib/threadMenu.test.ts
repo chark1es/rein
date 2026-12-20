@@ -169,4 +169,16 @@ describe("threadMenuModel", () => {
     expect(old.pin).toBe("pin");
     expect(old.snooze).toBe("snooze");
   });
+
+  it("disables Snooze on the daemon's clock, not this device's", () => {
+    // The thread's daemon runs 5 minutes behind this device: a message it
+    // stamped 6 minutes ago by this device's clock arrived one minute ago on
+    // its own, and it refuses a snooze until its turn starts.
+    const sent = thread({ last_user_message_at: new Date(NOW - 6 * 60_000).toISOString() });
+    expect(threadMenuModel(sent, { now: NOW, lifecycle: true }).snoozeDisabled).toBe(false);
+    expect(
+      threadMenuModel(sent, { now: NOW, lifecycle: true, daemonNow: NOW - 5 * 60_000 })
+        .snoozeDisabled,
+    ).toBe(true);
+  });
 });
