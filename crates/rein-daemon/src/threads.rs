@@ -946,6 +946,9 @@ pub struct ThreadSnapshot {
     pub next_seq: u64,
     /// Whether more events follow this page.
     pub more: bool,
+    /// Older events exist below this sequence: a tail-first read left them
+    /// out (ADR-229).
+    pub earlier: Option<u64>,
 }
 
 /// Manager failures, mapped to protocol errors at the server boundary.
@@ -16035,6 +16038,7 @@ impl ThreadManager {
             events,
             next_seq,
             more: false,
+            earlier: None,
         })
     }
 
@@ -16095,6 +16099,69 @@ impl ThreadManager {
             events,
             next_seq: through.unwrap_or(since_seq),
             more,
+            earlier: None,
+        })
+    }
+
+    /// A tail-first read of a thread (ADR-229): its events in
+    /// `(since_seq, before_seq)`, starting at its newest `tail_turns` turns
+    /// when that is asked, as one page within `limits` or whole.
+    ///
+    /// The answer's `earlier` names where older events end when the tail
+    /// left some out. A first read of the newest turns also carries the
+    /// thread's older guest messages that still wait: their card sits above
+    /// the composer, not in a turn.
+    pub async fn get_thread_window(
+        &self,
+        thread_id: &ThreadId,
+        since_seq: u64,
+        before_seq: Option<u64>,
+        tail_turns: Option<u32>,
+        limits: Option<(usize, usize)>,
+        skip_summaries: bool,
+    ) -> Result<ThreadSnapshot, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let summary = {
+            let record = handle.lock().await;
+            record.summary(&self.inner.options.settings, self.now())
+        };
+        let journal = &self.inner.journal;
+        let internal = |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
+        let mut after = since_seq;
+        let mut earlier = None;
+        if let Some(turns) = tail_turns.filter(|turns| *turns > 0) {
+            if let Some(cut) = journal
+                .tail_cut(thread_id, since_seq, before_seq, turns as usize)
+                .await
+                .map_err(internal)?
+            {
+                after = cut;
+                earlier = Some(cut.saturating_add(1));
+            }
+        }
+        let page = journal
+            .read_window(thread_id, after, before_seq, limits, skip_summaries)
+            .await
+            .map_err(internal)?;
+        let mut events = page.events;
+        if let Some(below) = earlier
+            && before_seq.is_none()
+            && summary.pending_guest_requests > 0
+        {
+            let mut waiting = journal
+                .unresolved_guest_requests(thread_id, below)
+                .await
+                .map_err(internal)?;
+            waiting.retain(|event| event.seq > since_seq);
+            waiting.append(&mut events);
+            events = waiting;
+        }
+        Ok(ThreadSnapshot {
+            summary,
+            events,
+            next_seq: page.through.unwrap_or(after),
+            more: page.more,
+            earlier,
         })
     }
 
@@ -27735,7 +27802,8 @@ impl Inner {
         });
     }
 
-    /// One compaction pass: replaced summaries below the horizon, in batches.
+    /// One compaction pass below the horizon, in batches: replaced summaries,
+    /// then the streamed text of settled replies (ADR-229).
     async fn compact_journal(&self) {
         let head = match self.journal.head().await {
             Ok(head) => head,
@@ -27771,6 +27839,28 @@ impl Inner {
         }
         if removed > 0 {
             tracing::debug!(removed, through, "compacted replaced thread summaries");
+        }
+        // Settled replies' streamed text, below the same horizon (ADR-229).
+        let mut removed = 0;
+        for _ in 0..COMPACTION_BATCHES {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            match self.journal.compact_deltas(through, COMPACTION_BATCH).await {
+                Ok(batch) => {
+                    removed += batch.removed;
+                    if batch.walked < COMPACTION_BATCH as u64 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not compact the journal's streamed text");
+                    break;
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(removed, through, "compacted settled replies' streamed text");
         }
     }
 

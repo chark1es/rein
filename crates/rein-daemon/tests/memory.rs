@@ -328,6 +328,8 @@ impl Client {
                 thread_id: thread_id.clone(),
                 since_seq: 0,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await
             .expect("get thread");
@@ -1051,6 +1053,8 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
                 thread_id: check_thread.clone(),
                 since_seq: u64::MAX,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await
             .unwrap()

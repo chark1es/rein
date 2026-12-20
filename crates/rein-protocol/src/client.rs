@@ -140,6 +140,21 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         skip_summaries: bool,
+        /// Read only the newest this many turns (ADR-229).
+        ///
+        /// The answer starts at a point where no turn was running, at or
+        /// after `since_seq`, and its `earlier` names the sequence older
+        /// events end below. Only a daemon whose `hello` reports
+        /// `thread_tail` reads it; an older one sends the whole range.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tail_turns: Option<u32>,
+        /// Read only events below this sequence (ADR-229): a page of older
+        /// turns, with `tail_turns`, or the rest of one, from `since_seq`.
+        /// Only a daemon whose `hello` reports `thread_tail` reads it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        before_seq: Option<u64>,
     },
     /// Create a thread and enqueue its first turn.
     CreateThread {
@@ -4209,6 +4224,8 @@ mod tests {
             thread_id,
             since_seq: 0,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         };
         let blob = ClientRequest::GetBlob {
             id: AttachmentId::from_content(b"x"),

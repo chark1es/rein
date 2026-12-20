@@ -2615,6 +2615,7 @@ impl Connection {
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
+                            thread_tail: true,
                         })
                     }
                 }
@@ -2710,6 +2711,8 @@ impl Connection {
                     thread_id,
                     since_seq,
                     skip_summaries,
+                    tail_turns,
+                    before_seq,
                 } => {
                     // A paired transport refuses a frame over 512 KiB and
                     // closes the session. A long replay therefore comes in
@@ -2717,7 +2720,21 @@ impl Connection {
                     // at one page, so each ask reads only that page. A single
                     // event that is itself larger is carried whole in its own
                     // page and split into wire chunks on the way out.
-                    let page = if self.frame_limit().is_some() {
+                    let page = if tail_turns.is_some() || before_seq.is_some() {
+                        // A tail-first read (ADR-229), paged the same way.
+                        self.state
+                            .manager
+                            .get_thread_window(
+                                &thread_id,
+                                since_seq,
+                                before_seq,
+                                tail_turns,
+                                self.frame_limit()
+                                    .map(|_| (THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
+                                skip_summaries,
+                            )
+                            .await
+                    } else if self.frame_limit().is_some() {
                         self.state
                             .manager
                             .get_thread_page(
@@ -2748,6 +2765,7 @@ impl Connection {
                             .collect(),
                         next_seq: snapshot.next_seq,
                         more: snapshot.more,
+                        earlier: snapshot.earlier,
                     })
                     .map_err(crate::threads::ManagerError::into_proto)
                 }

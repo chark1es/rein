@@ -980,6 +980,128 @@ pub struct GlobalGap {
     pub cut_short: bool,
 }
 
+/// Finds where a tail-first read starts (ADR-229), fed one thread's rows
+/// newest first. See [`Journal::tail_cut`].
+///
+/// A candidate cut sits just after a `turn_completed` row where no turn was
+/// running: every completion read so far has had its start read too. It is
+/// kept only once the stretch down to the next such point holds no row of a
+/// turn above it. A prompt queued while another turn ran was journaled inside
+/// that run, so it always falls in the stretch it is checked against.
+#[derive(Debug)]
+struct TailScan {
+    /// Turns the tail must hold at least.
+    turns: usize,
+    /// Turns whose start was read.
+    started: HashSet<String>,
+    /// Turns whose completion was read but not yet their start.
+    running: HashSet<String>,
+    /// Turns with a row above the candidate (or above the scan, without one).
+    tail: HashSet<String>,
+    /// Turns with a row between the candidate and the scan.
+    below: HashSet<String>,
+    /// The lowest message a rewind in the tail removed: the cut goes below it.
+    must_reach: Option<u64>,
+    /// The same for rewinds between the candidate and the scan.
+    below_must_reach: Option<u64>,
+    /// The cut being checked.
+    candidate: Option<u64>,
+}
+
+impl TailScan {
+    fn new(turns: usize) -> Self {
+        Self {
+            turns: turns.max(1),
+            started: HashSet::new(),
+            running: HashSet::new(),
+            tail: HashSet::new(),
+            below: HashSet::new(),
+            must_reach: None,
+            below_must_reach: None,
+            candidate: None,
+        }
+    }
+
+    /// Reads one row. `rewound` is the sequence of the message a
+    /// `thread_rewound` row removed. Returns the cut once it is certain.
+    fn row(
+        &mut self,
+        seq: u64,
+        kind: &str,
+        turn: Option<&str>,
+        rewound: Option<u64>,
+    ) -> Option<u64> {
+        if kind == "turn_completed" && self.running.is_empty() {
+            // The point just after this row is quiet.
+            if let Some(cut) = self.candidate {
+                return Some(cut);
+            }
+            if self.started.len() >= self.turns && self.must_reach.is_none_or(|m| seq < m) {
+                self.candidate = Some(seq);
+                self.below.clear();
+                self.below_must_reach = None;
+            }
+        }
+        if let Some(turn) = turn {
+            if self.candidate.is_some() && self.tail.contains(turn) {
+                // A turn in the tail has a row below the cut: give it up, and
+                // everything read since belongs to the tail.
+                self.candidate = None;
+                self.tail.extend(self.below.drain());
+                self.must_reach = min_some(self.must_reach, self.below_must_reach.take());
+            }
+            if self.candidate.is_some() {
+                self.below.insert(turn.to_owned());
+            } else {
+                self.tail.insert(turn.to_owned());
+            }
+            match kind {
+                "turn_started" => {
+                    self.running.remove(turn);
+                    self.started.insert(turn.to_owned());
+                }
+                "turn_completed" => {
+                    self.running.insert(turn.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(rewound) = rewound {
+            if self.candidate.is_some() {
+                self.below_must_reach = min_some(self.below_must_reach, Some(rewound));
+            } else {
+                self.must_reach = min_some(self.must_reach, Some(rewound));
+            }
+        }
+        None
+    }
+
+    /// The cut once every row was read: the candidate, if one held.
+    fn finish(self) -> Option<u64> {
+        self.candidate
+    }
+}
+
+fn min_some(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+/// Rows a [`Journal::tail_cut`] scan reads per statement.
+const TAIL_SCAN_BATCH: i64 = 512;
+
+/// What one [`Journal::compact_deltas`] pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeltaCompaction {
+    /// Completed messages walked (the pass is done when this is below its
+    /// limit).
+    pub walked: u64,
+    /// Streamed delta rows removed.
+    pub removed: u64,
+}
+
 /// The `type` tags of the events a connection may leave out for threads it
 /// does not follow (ADR-114): a thread's transcript detail.
 pub const TRANSCRIPT_DETAIL_TYPES: [&str; 4] =
@@ -1720,6 +1842,97 @@ pub trait Journal: Send + Sync {
         Ok(0)
     }
 
+    /// Folds the streamed text of finished replies (ADR-229).
+    ///
+    /// Walks up to `limit` completed messages at or below `through` that no
+    /// earlier pass walked. For each one whose final text is journaled, every
+    /// `message_delta` row of that reply except its first is removed: the
+    /// completed item already carries the whole text, and every reader (the
+    /// clients' fold, the transcript rebuild, handoff and search) replaces
+    /// the streamed text with it. The first delta stays so the reply keeps
+    /// its place and time among the turn's tool calls. A reply whose final
+    /// text is empty keeps its deltas, since handoff then reads them.
+    async fn compact_deltas(
+        &self,
+        _through: u64,
+        _limit: usize,
+    ) -> Result<DeltaCompaction, JournalError> {
+        Ok(DeltaCompaction::default())
+    }
+
+    /// Where a tail-first read of `thread_id` starts (ADR-229): the sequence
+    /// after which the newest `turns` turns of the events in
+    /// `(after, before)` lie, or `None` when that is the whole range.
+    ///
+    /// The cut sits just after a turn's completion where no turn was running
+    /// and no turn after it has a row before it, so each turn's rows, its
+    /// queued prompt included, land on one side. A rewind after the cut
+    /// always finds the message it removed after the cut too. A journal
+    /// that cannot tell reads the whole range.
+    async fn tail_cut(
+        &self,
+        _thread_id: &ThreadId,
+        _after: u64,
+        _before: Option<u64>,
+        _turns: usize,
+    ) -> Result<Option<u64>, JournalError> {
+        Ok(None)
+    }
+
+    /// A thread's events in `(after, before)`, as one page within
+    /// `limits` (most events, most bytes) or whole, with or without its
+    /// summaries (ADR-229).
+    async fn read_window(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        before: Option<u64>,
+        limits: Option<(usize, usize)>,
+        skip_summaries: bool,
+    ) -> Result<TranscriptPage, JournalError> {
+        let below = |event: &WireEvent| before.is_none_or(|before| event.seq < before);
+        let (events, through, more) = match limits {
+            Some((max_events, max_bytes)) => {
+                let page = self
+                    .read_wire_page(thread_id, after, max_events, max_bytes)
+                    .await?;
+                let whole = page.events.iter().all(below);
+                let events: Vec<WireEvent> = page.events.into_iter().filter(below).collect();
+                let through = events.last().map(|event| event.seq);
+                (events, through, page.more && whole)
+            }
+            None => {
+                let events: Vec<WireEvent> = self
+                    .read_wire_since(thread_id, after)
+                    .await?
+                    .into_iter()
+                    .filter(below)
+                    .collect();
+                let through = events.last().map(|event| event.seq);
+                (events, through, false)
+            }
+        };
+        Ok(TranscriptPage {
+            events: events
+                .into_iter()
+                .filter(|event| !skip_summaries || !is_summary_event(&event.event))
+                .collect(),
+            more,
+            through,
+        })
+    }
+
+    /// The guest messages of `thread_id` below `below` still waiting for the
+    /// owner (ADR-229). A tail-first read sends them with its newest turns,
+    /// since the card above the composer must not wait for older pages.
+    async fn unresolved_guest_requests(
+        &self,
+        _thread_id: &ThreadId,
+        _below: u64,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        Ok(Vec::new())
+    }
+
     /// The SQLite pool backing this journal, when it has one.
     ///
     /// Guest links live in the same database file as the thread journal
@@ -1916,6 +2129,8 @@ pub struct SqliteJournal {
     counts: std::sync::Arc<WriteCounts>,
     /// Whether this journal has made sure the summary index exists.
     summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this journal has made sure the streamed-delta index exists.
+    delta_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A pause the next append takes after its commit (tests).
     #[cfg(test)]
     after_commit: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CommitPause>>>>,
@@ -1989,6 +2204,7 @@ impl SqliteJournal {
             written: Default::default(),
             counts: Default::default(),
             summary_index: Default::default(),
+            delta_index: Default::default(),
             #[cfg(test)]
             after_commit: Default::default(),
             #[cfg(test)]
@@ -3274,6 +3490,99 @@ fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -
     }
 }
 
+/// Where [`Journal::compact_deltas`] stopped, in `daemon_journal_meta`.
+const DELTAS_COMPACTED_THROUGH: &str = "deltas_compacted_through";
+
+/// One batch of [`Journal::compact_deltas`] inside the caller's transaction.
+async fn compact_deltas_on(
+    conn: &mut sqlx::SqliteConnection,
+    through: u64,
+    limit: usize,
+) -> Result<DeltaCompaction, JournalError> {
+    let after: i64 = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM daemon_journal_meta WHERE key = ?",
+    )
+    .bind(DELTAS_COMPACTED_THROUGH)
+    .fetch_optional(&mut *conn)
+    .await?
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(0);
+    let through = i64::try_from(through).unwrap_or(i64::MAX);
+    if after >= through {
+        return Ok(DeltaCompaction::default());
+    }
+    // The completed messages walk their own partial index (ADR-110) in
+    // sequence order, so a pass reads only finished messages, never the
+    // deltas between them.
+    let completed = sqlx::query(
+        "SELECT seq, thread_id,
+                json_extract(event_json, '$.turn_id') AS turn_id,
+                json_extract(event_json, '$.item.item_id') AS item_id,
+                json_extract(event_json, '$.item.text') <> '' AS has_text
+           FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_messages
+          WHERE json_extract(event_json, '$.type') = 'item_completed'
+            AND json_extract(event_json, '$.item.kind') = 'message'
+            AND seq > ?1 AND seq <= ?2
+          ORDER BY seq
+          LIMIT ?3",
+    )
+    .bind(after)
+    .bind(through)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut done = DeltaCompaction::default();
+    let mut last = after;
+    for row in completed {
+        let seq: i64 = row.try_get("seq")?;
+        last = seq;
+        done.walked += 1;
+        let has_text: Option<i64> = row.try_get("has_text")?;
+        let (Some(turn_id), Some(item_id)) = (
+            row.try_get::<Option<String>, _>("turn_id")?,
+            row.try_get::<Option<String>, _>("item_id")?,
+        ) else {
+            continue;
+        };
+        if has_text != Some(1) {
+            continue;
+        }
+        let thread_id: String = row.try_get("thread_id")?;
+        // Every delta of this reply in this turn before its completion, but
+        // the first. Matching the turn too keeps a provider that reuses item
+        // ids across turns from losing another reply's first delta.
+        done.removed += sqlx::query(
+            "DELETE FROM daemon_wire_events WHERE seq IN (
+                 SELECT seq FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_deltas
+                  WHERE thread_id = ?1
+                    AND json_extract(event_json, '$.item_id') = ?2
+                    AND json_extract(event_json, '$.type') = 'message_delta'
+                    AND seq < ?3
+                    AND json_extract(event_json, '$.turn_id') = ?4
+                  ORDER BY seq
+                  LIMIT -1 OFFSET 1)",
+        )
+        .bind(&thread_id)
+        .bind(&item_id)
+        .bind(seq)
+        .bind(&turn_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    }
+    if last > after {
+        sqlx::query(
+            "INSERT INTO daemon_journal_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(DELTAS_COMPACTED_THROUGH)
+        .bind(last.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(done)
+}
+
 /// The summaries at or below `?1` that a newer summary of the same thread
 /// replaced, at most `?2` of them (ADR-124).
 ///
@@ -3306,6 +3615,170 @@ impl Journal for SqliteJournal {
         .rows_affected();
         WriteCounts::add(&self.counts.pruned_wire_events, removed);
         Ok(removed)
+    }
+
+    async fn tail_cut(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        before: Option<u64>,
+        turns: usize,
+    ) -> Result<Option<u64>, JournalError> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let mut below = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
+        let mut scan = TailScan::new(turns);
+        // Newest first, a batch at a time, so a long thread is read only as
+        // far back as its tail reaches. Only the tags are parsed.
+        loop {
+            let rows = sqlx::query(
+                "SELECT seq,
+                        json_extract(event_json, '$.type') AS kind,
+                        json_extract(event_json, '$.turn_id') AS turn_id,
+                        json_extract(event_json, '$.before_item_id') AS rewound
+                   FROM daemon_wire_events
+                  WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3
+                  ORDER BY seq DESC
+                  LIMIT ?4",
+            )
+            .bind(thread_id.as_str())
+            .bind(after)
+            .bind(below)
+            .bind(TAIL_SCAN_BATCH)
+            .fetch_all(&self.reader)
+            .await?;
+            let fetched = rows.len();
+            for row in rows {
+                let seq: i64 = row.try_get("seq")?;
+                below = seq;
+                let kind: Option<String> = row.try_get("kind")?;
+                let turn: Option<String> = row.try_get("turn_id")?;
+                let rewound = match row.try_get::<Option<String>, _>("rewound")? {
+                    Some(item_id) if kind.as_deref() == Some("thread_rewound") => {
+                        self.message_seq(thread_id, &item_id).await?
+                    }
+                    _ => None,
+                };
+                if let Some(cut) = scan.row(
+                    u64::try_from(seq).unwrap_or(0),
+                    kind.as_deref().unwrap_or(""),
+                    turn.as_deref(),
+                    rewound,
+                ) {
+                    return Ok(Some(cut));
+                }
+            }
+            if fetched < TAIL_SCAN_BATCH as usize {
+                return Ok(scan.finish());
+            }
+        }
+    }
+
+    async fn read_window(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        before: Option<u64>,
+        limits: Option<(usize, usize)>,
+        skip_summaries: bool,
+    ) -> Result<TranscriptPage, JournalError> {
+        let before = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
+        let (max_events, max_bytes) = limits.unwrap_or((usize::MAX, usize::MAX));
+        let rows = self
+            .page_rows_below(
+                thread_id,
+                after,
+                before,
+                max_events.min(i64::MAX as usize),
+                max_bytes.min(i64::MAX as usize),
+                skip_summaries,
+            )
+            .await?;
+        let mut more = false;
+        let mut through = None;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.stopped {
+                more = true;
+                continue;
+            }
+            through = Some(row.seq);
+            if row.skipped {
+                continue;
+            }
+            let Some(event_json) = row.event_json else {
+                continue;
+            };
+            events.push(WireEvent {
+                seq: row.seq,
+                thread_id: thread_id.clone(),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(TranscriptPage {
+            events,
+            more,
+            through,
+        })
+    }
+
+    async fn unresolved_guest_requests(
+        &self,
+        thread_id: &ThreadId,
+        below: u64,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        let rows = sqlx::query(
+            "SELECT asked.seq, asked.event_json
+               FROM daemon_wire_events AS asked
+              WHERE asked.thread_id = ?1
+                AND asked.seq < ?2
+                AND json_extract(asked.event_json, '$.type') = 'guest_requested'
+                AND NOT EXISTS (
+                  SELECT 1 FROM daemon_wire_events AS resolved
+                   WHERE json_extract(resolved.event_json, '$.request_id')
+                         = json_extract(asked.event_json, '$.request.request_id')
+                     AND json_extract(resolved.event_json, '$.type') = 'guest_request_resolved')
+              ORDER BY asked.seq",
+        )
+        .bind(thread_id.as_str())
+        .bind(i64::try_from(below).unwrap_or(i64::MAX))
+        .fetch_all(&self.reader)
+        .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let event_json: String = row.try_get("event_json")?;
+            events.push(WireEvent {
+                seq: u64::try_from(seq).unwrap_or(0),
+                thread_id: thread_id.clone(),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(events)
+    }
+
+    async fn compact_deltas(
+        &self,
+        through: u64,
+        limit: usize,
+    ) -> Result<DeltaCompaction, JournalError> {
+        self.ensure_delta_index().await?;
+        // One write transaction per batch: the cursor moves with the rows it
+        // covers, so a crash or a second daemon never skips or repeats a
+        // stretch. `BEGIN IMMEDIATE` takes the write lock up front instead of
+        // upgrading a read, which `busy_timeout` cannot wait out.
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        match compact_deltas_on(&mut conn, through, limit).await {
+            Ok(done) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
+                Ok(done)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(error)
+            }
+        }
     }
 
     fn sql_pool(&self) -> Option<&SqlitePool> {
@@ -5186,6 +5659,27 @@ impl SqliteJournal {
         max_bytes: usize,
         skip_summaries: bool,
     ) -> Result<Vec<PageRow>, JournalError> {
+        self.page_rows_below(
+            thread_id,
+            after,
+            i64::MAX,
+            max_events,
+            max_bytes,
+            skip_summaries,
+        )
+        .await
+    }
+
+    /// [`Self::page_rows`] over the events below `before` only (ADR-229).
+    async fn page_rows_below(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        before: i64,
+        max_events: usize,
+        max_bytes: usize,
+        skip_summaries: bool,
+    ) -> Result<Vec<PageRow>, JournalError> {
         // With `skip_summaries`, a `thread_upserted` row is walked (so the
         // page's end moves past it) but costs nothing against either limit
         // and its text is not selected. A page only stops once it holds one
@@ -5207,7 +5701,7 @@ impl SqliteJournal {
                            FROM daemon_wire_events
                           WHERE thread_id = ?1
                             AND seq = (SELECT MIN(seq) FROM daemon_wire_events
-                                        WHERE thread_id = ?1 AND seq > ?2)) AS first
+                                        WHERE thread_id = ?1 AND seq > ?2 AND seq < ?6)) AS first
                  UNION ALL
                  SELECT next.seq,
                         page.used + CASE WHEN next.skip THEN 0
@@ -5228,7 +5722,7 @@ impl SqliteJournal {
                            FROM daemon_wire_events
                           WHERE thread_id = ?1) AS next
                      ON next.seq = (SELECT MIN(seq) FROM daemon_wire_events
-                                     WHERE thread_id = ?1 AND seq > page.seq)
+                                     WHERE thread_id = ?1 AND seq > page.seq AND seq < ?6)
                   WHERE page.stopped = 0
              )
              SELECT page.seq, events.event_json, page.stopped, page.skipped
@@ -5245,6 +5739,7 @@ impl SqliteJournal {
         .bind(max_bytes as i64)
         .bind(max_events as i64)
         .bind(skip_summaries)
+        .bind(before)
         .fetch_all(&self.reader)
         .await?;
 
@@ -5418,6 +5913,44 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
         self.summary_index.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// The sequence of the completed message `item_id` in `thread_id`,
+    /// through the item index.
+    async fn message_seq(
+        &self,
+        thread_id: &ThreadId,
+        item_id: &str,
+    ) -> Result<Option<u64>, JournalError> {
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(seq) FROM daemon_wire_events
+              WHERE json_extract(event_json, '$.item.item_id') = ?2
+                AND json_extract(event_json, '$.type') = 'item_completed'
+                AND thread_id = ?1",
+        )
+        .bind(thread_id.as_str())
+        .bind(item_id)
+        .fetch_one(&self.reader)
+        .await?;
+        Ok(seq.and_then(|seq| u64::try_from(seq).ok()))
+    }
+
+    /// Builds the streamed-delta index on first use, in the background
+    /// compaction, for the same reason as the summary index: on an older
+    /// daemon's large journal the build parses every row (ADR-229).
+    async fn ensure_delta_index(&self) -> Result<(), JournalError> {
+        if self.delta_index.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_deltas
+             ON daemon_wire_events (thread_id, json_extract(event_json, '$.item_id'), seq)
+             WHERE json_extract(event_json, '$.type') = 'message_delta'",
+        )
+        .execute(&self.pool)
+        .await?;
+        self.delta_index.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -6325,6 +6858,395 @@ mod tests {
                 >= 2,
             "{details:?}"
         );
+    }
+
+    /// One turn of a synthetic long thread (ADR-229): a prompt, a reply
+    /// streamed in `deltas` chunks around a tool call, its completion, and
+    /// the turn's end. `reply_id` lets a test reuse an item id across turns.
+    fn long_turn(thread: &ThreadId, turn: usize, deltas: usize, reply_id: &str) -> Vec<Event> {
+        let turn_id = TurnId::new(format!("turn_{turn}"));
+        let started_at = Utc::now();
+        let mut events = vec![
+            Event::ItemCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn_id.clone(),
+                item: Item::Message {
+                    item_id: format!("prompt_{turn}"),
+                    role: rein_protocol::MessageRole::User,
+                    text: format!("question {turn}"),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            },
+            Event::TurnStarted {
+                thread_id: thread.clone(),
+                turn_id: turn_id.clone(),
+                started_at,
+                harness: None,
+            },
+        ];
+        let mut text = String::new();
+        for index in 0..deltas {
+            let chunk = format!("word{index} ");
+            text.push_str(&chunk);
+            events.push(Event::MessageDelta {
+                thread_id: thread.clone(),
+                turn_id: turn_id.clone(),
+                item_id: reply_id.to_owned(),
+                text: chunk,
+            });
+            if index == deltas / 2 {
+                events.push(Event::ToolCall {
+                    thread_id: thread.clone(),
+                    turn_id: turn_id.clone(),
+                    tool_call: rein_protocol::ToolCall {
+                        tool_call_id: format!("call_{turn}"),
+                        name: "Bash".into(),
+                        status: rein_protocol::ToolCallStatus::Completed,
+                        summary: "ls".into(),
+                        input: None,
+                        output: Some("a.txt".into()),
+                        started_at,
+                        completed_at: Some(started_at),
+                        stats: None,
+                        is_command: None,
+                        mcp_app: None,
+                    },
+                });
+            }
+        }
+        events.push(Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: turn_id.clone(),
+            item: Item::Message {
+                item_id: reply_id.to_owned(),
+                role: rein_protocol::MessageRole::Assistant,
+                text,
+                attachments: Vec::new(),
+            },
+            at: None,
+        });
+        events.push(Event::TurnCompleted {
+            thread_id: thread.clone(),
+            turn_id,
+            usage: Usage::default(),
+            status: rein_protocol::TurnStatus::Completed,
+            changes: None,
+            goal_continues: false,
+        });
+        events
+    }
+
+    /// The streamed deltas of `item_id` in `turn` the journal still holds.
+    async fn deltas_left(journal: &SqliteJournal, thread: &ThreadId, turn: &str, item_id: &str) -> usize {
+        journal
+            .read_wire_since(thread, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|wire| {
+                matches!(&wire.event, Event::MessageDelta { turn_id, item_id: id, .. }
+                    if turn_id.as_str() == turn && id == item_id)
+            })
+            .count()
+    }
+
+    async fn compact_all_deltas(journal: &SqliteJournal, through: u64, limit: usize) -> u64 {
+        let mut removed = 0;
+        loop {
+            let batch = journal.compact_deltas(through, limit).await.unwrap();
+            removed += batch.removed;
+            if batch.walked < limit as u64 {
+                return removed;
+            }
+        }
+    }
+
+    /// A settled reply keeps one delta and its completed text; the rebuilt
+    /// transcript is identical, and a reply that never finished or finished
+    /// with no text keeps every delta (ADR-229).
+    #[tokio::test]
+    async fn compacting_deltas_keeps_every_transcript_and_one_delta_per_reply() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_fold");
+        let meta = meta("th_fold");
+        for turn in 0..20 {
+            journal
+                .append(&meta, &[], &long_turn(&thread, turn, 10, &format!("reply_{turn}")))
+                .await
+                .unwrap();
+        }
+        // A reply cut off before its completion, and one whose completion
+        // carries no text (handoff then reads the deltas).
+        let mut cut = long_turn(&thread, 20, 10, "reply_20");
+        cut.truncate(cut.len() - 2);
+        let mut empty = long_turn(&thread, 21, 10, "reply_21");
+        let at = empty.len() - 2;
+        if let Event::ItemCompleted {
+            item: Item::Message { text, .. },
+            ..
+        } = &mut empty[at]
+        {
+            text.clear();
+        }
+        journal.append(&meta, &[], &cut).await.unwrap();
+        journal.append(&meta, &[], &empty).await.unwrap();
+
+        let before = journal.read_journaled_turns(&thread).await.unwrap();
+        let head = journal.head().await.unwrap();
+        assert_eq!(compact_all_deltas(&journal, head, 7).await, 20 * 9);
+        assert_eq!(journal.write_counts().pruned_wire_events, 20 * 9);
+        assert_eq!(journal.read_journaled_turns(&thread).await.unwrap(), before);
+        assert_eq!(journal.head().await.unwrap(), head, "the head never moves");
+        for turn in 0..20 {
+            let reply = format!("reply_{turn}");
+            assert_eq!(deltas_left(&journal, &thread, &format!("turn_{turn}"), &reply).await, 1);
+        }
+        assert_eq!(deltas_left(&journal, &thread, "turn_20", "reply_20").await, 10);
+        assert_eq!(deltas_left(&journal, &thread, "turn_21", "reply_21").await, 10);
+        // The cursor remembers the walk: nothing is read twice.
+        assert_eq!(
+            journal.compact_deltas(head, 7).await.unwrap(),
+            DeltaCompaction::default()
+        );
+    }
+
+    /// Replies above the horizon wait for a later pass, which resumes where
+    /// the last one stopped; an item id a provider reuses in another turn
+    /// keeps that turn's first delta (ADR-229).
+    #[tokio::test]
+    async fn compacting_deltas_waits_for_the_horizon_and_keeps_reused_ids_apart() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_reuse");
+        let meta = meta("th_reuse");
+        journal
+            .append(&meta, &[], &long_turn(&thread, 0, 6, "msg"))
+            .await
+            .unwrap();
+        let horizon = journal.head().await.unwrap();
+        journal
+            .append(&meta, &[], &long_turn(&thread, 1, 6, "msg"))
+            .await
+            .unwrap();
+        let before = journal.read_journaled_turns(&thread).await.unwrap();
+
+        assert_eq!(compact_all_deltas(&journal, horizon, 100).await, 5);
+        assert_eq!(deltas_left(&journal, &thread, "turn_0", "msg").await, 1);
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "msg").await, 6, "above the horizon");
+
+        let head = journal.head().await.unwrap();
+        assert_eq!(compact_all_deltas(&journal, head, 100).await, 5);
+        assert_eq!(deltas_left(&journal, &thread, "turn_0", "msg").await, 1);
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "msg").await, 1);
+        assert_eq!(journal.read_journaled_turns(&thread).await.unwrap(), before);
+    }
+
+    /// Feeds `rows` (oldest first) to a [`TailScan`] newest first.
+    fn scan(rows: &[(u64, &str, Option<&str>, Option<u64>)], turns: usize) -> Option<u64> {
+        let mut scan = TailScan::new(turns);
+        for (seq, kind, turn, rewound) in rows.iter().rev() {
+            if let Some(cut) = scan.row(*seq, kind, *turn, *rewound) {
+                return Some(cut);
+            }
+        }
+        scan.finish()
+    }
+
+    /// Rows of `count` turns run one after the other, from `first` on.
+    fn plain_turns(first: u64, count: usize) -> Vec<(u64, &'static str, Option<&'static str>, Option<u64>)> {
+        const IDS: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
+        let mut rows = Vec::new();
+        let mut seq = first;
+        for turn in IDS.iter().take(count) {
+            for kind in ["item_completed", "turn_started", "message_delta", "turn_completed"] {
+                rows.push((seq, kind, Some(*turn), None));
+                seq += 1;
+            }
+            rows.push((seq, "thread_upserted", None, None));
+            seq += 1;
+        }
+        rows
+    }
+
+    /// The tail starts just after the completion before its newest turns,
+    /// and a thread with no more turns than asked is read whole (ADR-229).
+    #[test]
+    fn a_tail_cut_lands_after_a_quiet_completion() {
+        let rows = plain_turns(1, 5);
+        // Each turn is five rows: t3 starts at 16, after t2's end at 14 and
+        // its summary at 15.
+        assert_eq!(scan(&rows, 2), Some(14));
+        assert_eq!(scan(&rows, 4), Some(4));
+        assert_eq!(scan(&rows, 5), None, "the whole thread");
+        assert_eq!(scan(&rows, 9), None);
+    }
+
+    /// A prompt queued while an earlier turn ran was journaled inside that
+    /// run: the cut moves below the run, so the prompt stays with its turn.
+    #[test]
+    fn a_tail_cut_keeps_a_queued_prompt_with_its_turn() {
+        let rows = [
+            (1, "item_completed", Some("v"), None),
+            (2, "turn_started", Some("v"), None),
+            (3, "turn_completed", Some("v"), None),
+            (4, "item_completed", Some("w"), None),
+            (5, "turn_started", Some("w"), None),
+            (6, "item_completed", Some("x"), None), // x queued behind w
+            (7, "message_delta", Some("w"), None),
+            (8, "turn_completed", Some("w"), None),
+            (9, "turn_started", Some("x"), None),
+            (10, "turn_completed", Some("x"), None),
+        ];
+        assert_eq!(scan(&rows, 1), Some(3), "w comes along with x");
+        // A late row of a settled turn after the cut does the same.
+        let late = [
+            (1, "item_completed", Some("v"), None),
+            (2, "turn_started", Some("v"), None),
+            (3, "turn_completed", Some("v"), None),
+            (4, "item_completed", Some("w"), None),
+            (5, "turn_started", Some("w"), None),
+            (6, "turn_completed", Some("w"), None),
+            (7, "item_completed", Some("x"), None),
+            (8, "turn_started", Some("x"), None),
+            (9, "item_completed", Some("w"), None), // a late steer of w
+            (10, "turn_completed", Some("x"), None),
+        ];
+        assert_eq!(scan(&late, 1), Some(3));
+    }
+
+    /// A rewind in the tail finds the message it removed in the tail too,
+    /// or the turns it cut would come back with an older page.
+    #[test]
+    fn a_tail_cut_goes_below_the_message_a_rewind_removed() {
+        let mut rows = plain_turns(1, 4);
+        // Rewound to t1's prompt (seq 6), then t4 ran.
+        rows.push((21, "thread_rewound", None, Some(6)));
+        for (offset, kind) in ["item_completed", "turn_started", "turn_completed"].iter().enumerate() {
+            rows.push((22 + offset as u64, kind, Some("t9"), None));
+        }
+        assert_eq!(scan(&rows, 1), Some(4), "the cut is before t1's prompt");
+    }
+
+    /// Reads a thread's events from `cut` to `before` in pages of `limit`.
+    async fn window_pages(
+        journal: &SqliteJournal,
+        thread: &ThreadId,
+        after: u64,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Vec<WireEvent> {
+        let mut events = Vec::new();
+        let mut after = after;
+        loop {
+            let page = journal
+                .read_window(thread, after, before, Some((limit, usize::MAX)), false)
+                .await
+                .unwrap();
+            events.extend(page.events);
+            after = page.through.unwrap_or(after);
+            if !page.more {
+                return events;
+            }
+        }
+    }
+
+    /// A tail-first read returns the newest turns, and paging back with
+    /// `before` returns exactly the rest: nothing twice, nothing missed,
+    /// whatever the page size (ADR-229).
+    #[tokio::test]
+    async fn a_tail_read_starts_at_the_newest_turns_and_pages_back_without_gaps() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_tail");
+        let other = ThreadId::new("th_other");
+        for turn in 0..10 {
+            journal
+                .append(&meta("th_tail"), &[], &long_turn(&thread, turn, 4, &format!("r{turn}")))
+                .await
+                .unwrap();
+            journal
+                .append(&meta("th_other"), &[], &long_turn(&other, turn, 2, "o"))
+                .await
+                .unwrap();
+        }
+        let whole = journal.read_wire_since(&thread, 0).await.unwrap();
+        let turns_of = |events: &[WireEvent]| -> Vec<String> {
+            let mut turns: Vec<String> = Vec::new();
+            for wire in events {
+                if let Event::TurnStarted { turn_id, .. } = &wire.event {
+                    turns.push(turn_id.as_str().to_owned());
+                }
+            }
+            turns
+        };
+
+        let cut = journal.tail_cut(&thread, 0, None, 3).await.unwrap().expect("a cut");
+        let tail = window_pages(&journal, &thread, cut, None, 4).await;
+        assert_eq!(turns_of(&tail), ["turn_7", "turn_8", "turn_9"]);
+        assert!(matches!(&tail[0].event, Event::ItemCompleted { item: Item::Message { role: rein_protocol::MessageRole::User, .. }, .. }), "the tail starts at a prompt");
+
+        let older_cut = journal
+            .tail_cut(&thread, 0, Some(cut + 1), 3)
+            .await
+            .unwrap()
+            .expect("an older cut");
+        let older = window_pages(&journal, &thread, older_cut, Some(cut + 1), 3).await;
+        assert_eq!(turns_of(&older), ["turn_4", "turn_5", "turn_6"]);
+        assert!(older.iter().all(|wire| wire.seq <= cut));
+
+        assert_eq!(journal.tail_cut(&thread, 0, Some(older_cut + 1), 6).await.unwrap(), None);
+        let oldest = window_pages(&journal, &thread, 0, Some(older_cut + 1), 7).await;
+        assert_eq!(turns_of(&oldest), ["turn_0", "turn_1", "turn_2", "turn_3"]);
+
+        let mut joined = oldest;
+        joined.extend(older);
+        joined.extend(tail);
+        assert_eq!(joined, whole, "the pages join into the whole thread");
+
+        // A whole window (no limits) agrees with the pages.
+        let page = journal
+            .read_window(&thread, older_cut, Some(cut + 1), None, false)
+            .await
+            .unwrap();
+        assert!(!page.more);
+        assert_eq!(turns_of(&page.events), ["turn_4", "turn_5", "turn_6"]);
+    }
+
+    /// Only the guest messages still waiting are carried with a tail.
+    #[tokio::test]
+    async fn waiting_guest_requests_below_a_cut_are_found() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_guest");
+        let asked = |id: &str| Event::GuestRequested {
+            thread_id: thread.clone(),
+            request: rein_protocol::guest::GuestRequest {
+                request_id: id.into(),
+                thread_id: thread.clone(),
+                text: format!("guest {id}"),
+                attachments: Vec::new(),
+                created_at: Utc::now(),
+            },
+        };
+        journal
+            .append(
+                &meta("th_guest"),
+                &[],
+                &[
+                    asked("g_waiting"),
+                    asked("g_sent"),
+                    Event::GuestRequestResolved {
+                        thread_id: thread.clone(),
+                        request_id: "g_sent".into(),
+                        sent: true,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let head = journal.head().await.unwrap();
+        let waiting = journal.unresolved_guest_requests(&thread, head + 1).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(matches!(&waiting[0].event, Event::GuestRequested { request, .. } if request.request_id == "g_waiting"));
+        assert!(journal.unresolved_guest_requests(&thread, waiting[0].seq).await.unwrap().is_empty());
     }
 
     async fn has_summary_index(journal: &SqliteJournal) -> bool {
