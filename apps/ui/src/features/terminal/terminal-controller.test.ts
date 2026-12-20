@@ -12,6 +12,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import type { TransportHandlers } from "@/lib/client/types";
 import { i18n } from "@/lib/i18n";
 import type { TerminalShellChoice } from "./terminal-controller";
+import { SNAPSHOT_ORDINAL_BASE } from "./terminal-reply";
 
 /**
  * xterm is replaced by a fake that records the callbacks the controller
@@ -172,6 +173,7 @@ function fakeClient(
   startSeq = 0,
   requests: Array<Record<string, unknown>> = [],
   exit: TerminalExit | null = null,
+  snapshot = "",
 ) {
   return {
     getSnapshot: () => ({ status: "online" }),
@@ -187,7 +189,7 @@ function fakeClient(
         return {
           type: "terminal_attached",
           terminal: exit ? { ...TERMINAL_INFO, alive: false, exit } : TERMINAL_INFO,
-          snapshot: "",
+          snapshot,
           start_seq: startSeq,
         };
       }
@@ -221,12 +223,16 @@ async function startController(
     client?: ReinClient;
     /** The terminal had already exited when it was attached. */
     exit?: TerminalExit;
+    /** The inline snapshot in the attach reply. */
+    snapshot?: string;
   } = {},
 ) {
   const controller = new TerminalController();
   const binary: BinarySink = { handler: null };
   await controller.start({
-    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests, extra.exit ?? null),
+    client:
+      extra.client ??
+      fakeClient(sent, binary, startSeq, extra.requests, extra.exit ?? null, extra.snapshot),
     threadId: null,
     host: "host_test",
     cwd: "/tmp",
@@ -689,6 +695,48 @@ describe("terminal controller query replies", () => {
     term.finishWrite();
     term.input("\x1b[?25;2$y");
     expect(sent.map((frame) => frame.seq)).toEqual([ptyInputReplySeq(5, 0), 0]);
+    controller.dispose();
+  });
+
+  it("names a query an inline attach snapshot carried like a resync does", async () => {
+    // The snapshot at 5 ends inside a cursor query (`ESC[6`) and chunk 6
+    // completes it. Parsed outside the tracker, the answer would be named
+    // (6, 0) and collide with the device-attributes query chunk 6 starts.
+    const sent: BinaryFrame[] = [];
+    const { controller, term, binary } = await startController(sent, 5, {
+      snapshot: "\x18\x1b[0mrein$ \x1b[0m\x1b[7G\x1b[6",
+    });
+    expect(term.written.at(-1)).toContain("rein$");
+    term.finishWrite();
+
+    pushOutput(binary, 6, "n\x1b[c");
+    expect(term.query({ final: "n" }, [6])).toBe(false);
+    term.input("\x1b[1;7R");
+    expect(term.query({ final: "c" }, [0])).toBe(false);
+    term.input("\x1b[?1;2c");
+    term.finishWrite();
+
+    expect(sent.map((frame) => [frame.seq, payload(frame)])).toEqual([
+      [ptyInputReplySeq(5, SNAPSHOT_ORDINAL_BASE), "\x1b[1;7R"],
+      [ptyInputReplySeq(6, 0), "\x1b[?1;2c"],
+    ]);
+    controller.dispose();
+  });
+
+  it("drops the focus report a snapshot's focus mode triggers", async () => {
+    const sent: BinaryFrame[] = [];
+    const { controller, term, binary } = await startController(sent, 0);
+
+    // xterm reports focus as it parses `?1004h`; the program had that report
+    // when it set the mode, from the viewer that saw it.
+    pushSnapshot(binary, 5, "\x18\x1b[0m\x1b[?1004h");
+    term.input("\x1b[O");
+    term.finishWrite();
+    expect(sent).toEqual([]);
+
+    // Live, a focus change is the person's and goes through.
+    term.input("\x1b[I");
+    expect(sent.map((frame) => [frame.seq, payload(frame)])).toEqual([[0, "\x1b[I"]]);
     controller.dispose();
   });
 
@@ -1158,12 +1206,13 @@ describe("terminal controller query replies", () => {
       historyPart(link.binary, 39, 0, 7);
       historyPart(link.binary, 40, 0, 3);
       expect(term.resets).toBe(0);
-      expect(term.written).toEqual([""]);
+      // The first attach's reply had no inline snapshot, so nothing was written.
+      expect(term.written).toEqual([]);
       expect(term.options.disableStdin).toBe(true);
       historyPart(link.binary, 40, 3, 7);
       historyPart(link.binary, 40, 0, 7);
       expect(term.resets).toBe(1);
-      expect(term.written).toEqual(["", "history"]);
+      expect(term.written).toEqual(["history"]);
       expect(term.options.disableStdin).toBe(false);
       term.finishWrite();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1255,12 +1304,7 @@ describe("terminal controller query replies", () => {
       pushOutput(link.binary, 41, "last");
       link.exit();
       await flush();
-      expect(term.written).toEqual([
-        "",
-        "history",
-        "last",
-        expect.stringContaining("[process exited"),
-      ]);
+      expect(term.written).toEqual(["history", "last", expect.stringContaining("[process exited")]);
       expect(controller.currentStatus.phase).toBe("exited");
       controller.dispose();
     });
