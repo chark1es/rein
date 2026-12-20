@@ -488,6 +488,10 @@ mod tests {
         fail: Mutex<bool>,
         missing: Mutex<bool>,
         forge_missing: Mutex<bool>,
+        /// How long each forge read takes, to measure how many overlap.
+        delay: Mutex<Option<std::time::Duration>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
     }
 
     impl MockSource {
@@ -503,6 +507,9 @@ mod tests {
                 fail: Mutex::new(false),
                 missing: Mutex::new(false),
                 forge_missing: Mutex::new(false),
+                delay: Mutex::new(None),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -524,6 +531,14 @@ mod tests {
             number: u32,
         ) -> Result<ForgeIssueSummary, IssueLinkError> {
             self.calls.lock().unwrap().push(format!("forge:{number}"));
+            let delay = *self.delay.lock().unwrap();
+            if let Some(delay) = delay {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+                tokio::time::sleep(delay).await;
+                self.in_flight.fetch_sub(1, SeqCst);
+            }
             if *self.forge_missing.lock().unwrap() {
                 // GitHub's own words when the number is really a pull request,
                 // through the same conversions a real forge miss takes.
@@ -833,6 +848,38 @@ mod tests {
         service.link(&thread, None, &scope, "12").await.unwrap();
         service.list(&thread).await.unwrap();
         assert_eq!(source.calls.lock().unwrap().len(), 5);
+    }
+
+    /// Nine links are read a few at a time: more than one at once, never
+    /// more than the cap, in the stored order.
+    #[tokio::test]
+    async fn a_list_reads_linked_issues_a_few_at_a_time() {
+        let (service, source, _journal) = service().await;
+        let thread = ThreadId::new("th_1");
+        let scope = IssueScope::Forge {
+            repo: source.repo.clone(),
+        };
+        let numbers = (20..29)
+            .map(|number| number.to_string())
+            .collect::<Vec<_>>();
+        for number in &numbers {
+            service.link(&thread, None, &scope, number).await.unwrap();
+        }
+        *source.delay.lock().unwrap() = Some(std::time::Duration::from_millis(60));
+        let listed = service.list(&thread).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|issue| issue.issue_id.clone())
+                .collect::<Vec<_>>(),
+            numbers,
+            "the stored order is kept"
+        );
+        assert_eq!(
+            source.peak.load(std::sync::atomic::Ordering::SeqCst),
+            LINKED_READS_AT_ONCE,
+            "reads overlap up to the cap"
+        );
     }
 
     #[tokio::test]

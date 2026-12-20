@@ -247,6 +247,8 @@ struct Revalidating {
     body: Value,
     etag: &'static str,
     link: Option<String>,
+    /// How many `304`s it answered.
+    not_modified: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl wiremock::Respond for Revalidating {
@@ -257,6 +259,8 @@ impl wiremock::Respond for Revalidating {
             .and_then(|value| value.to_str().ok())
             == Some(self.etag);
         if matches {
+            self.not_modified
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return ResponseTemplate::new(304).insert_header("etag", self.etag);
         }
         let mut response = json_body(self.body.clone()).insert_header("etag", self.etag);
@@ -274,6 +278,7 @@ async fn revalidating(server: &MockServer, at: &str, body: Value, etag: &'static
             body,
             etag,
             link: None,
+            not_modified: Default::default(),
         })
         .mount(server)
         .await;
@@ -446,12 +451,14 @@ async fn a_revalidated_first_page_still_leads_to_the_next() {
         "{}/api/v3/repos/acme/widget/pulls/7/commits/page2",
         server.uri()
     );
+    let page_one_304s = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Mock::given(method("GET"))
         .and(path("/api/v3/repos/acme/widget/pulls/7/commits"))
         .respond_with(Revalidating {
             body: json!([commit("a1")]),
             etag: "\"p1\"",
             link: Some(format!("<{page2}>; rel=\"next\"")),
+            not_modified: std::sync::Arc::clone(&page_one_304s),
         })
         .mount(&server)
         .await;
@@ -467,6 +474,11 @@ async fn a_revalidated_first_page_still_leads_to_the_next() {
     let first = client.list_commits(&repo, 7).await.expect("first");
     let second = client.list_commits(&repo, 7).await.expect("second");
     assert_eq!(first.commits.len(), 2);
+    assert_eq!(
+        page_one_304s.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "page one was revalidated with a 304"
+    );
     assert_eq!(second.commits.len(), 2, "the 304 hid page two");
 }
 
@@ -1012,4 +1024,199 @@ async fn a_timed_out_open_finds_the_pr_it_created_in_the_same_call() {
     .expect("found after the timeout");
     assert_eq!(pr.summary.number, 7);
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+// ---------------------------------------------------------------------------
+// An oversized patch is downloaded once per commit pair
+// ---------------------------------------------------------------------------
+
+/// Serves `body` with the head commit `head` currently holds.
+struct WithHead {
+    head: std::sync::Arc<std::sync::Mutex<String>>,
+    body: fn(&str) -> Value,
+}
+
+impl wiremock::Respond for WithHead {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        json_body((self.body)(&self.head.lock().unwrap()))
+    }
+}
+
+/// Page two of an oversized Bitbucket patch goes straight to the diffstat;
+/// a new head commit downloads the patch again.
+#[tokio::test]
+async fn bitbucket_an_oversized_patch_is_not_downloaded_again_for_page_two() {
+    let server = MockServer::start().await;
+    let api = "/2.0/repositories/acme/widget/pullrequests/7";
+    let head = std::sync::Arc::new(std::sync::Mutex::new("aaaa3333".to_owned()));
+    Mock::given(method("GET"))
+        .and(path(api))
+        .respond_with(WithHead {
+            head: std::sync::Arc::clone(&head),
+            body: bitbucket_pr,
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{api}/diff")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("x".repeat(rein_forge::MAX_BODY_BYTES + 1)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{api}/diffstat")))
+        .respond_with(json_body(json!({
+            "values": [{
+                "status": "modified", "lines_added": 1, "lines_removed": 1,
+                "old": {"path": "a.sql"}, "new": {"path": "a.sql"}
+            }],
+            "page": 1, "pagelen": 1
+        })))
+        .mount(&server)
+        .await;
+    let client = BitbucketClient::new(&server.uri(), &token(), None, 120).expect("client");
+    let repo = repo(ForgeKind::Bitbucket, &server.uri());
+    client.get_diff(&repo, 7, 1, 1).await.expect("page one");
+    client.get_diff(&repo, 7, 2, 1).await.expect("page two");
+    assert_eq!(count(&server, &format!("{api}/diff")).await, 1);
+    assert_eq!(count(&server, &format!("{api}/diffstat")).await, 2);
+    *head.lock().unwrap() = "aaaa4444".into();
+    client.get_diff(&repo, 7, 1, 1).await.expect("after a push");
+    assert_eq!(
+        count(&server, &format!("{api}/diff")).await,
+        2,
+        "a new head reads the patch again"
+    );
+}
+
+fn gitea_pr_with(head: &str) -> Value {
+    json!({
+        "number": 5, "title": "Fix", "state": "open", "user": {"login": "alice"},
+        "head": {"ref": "alice/fix", "sha": head},
+        "base": {"ref": "main", "sha": "def456"},
+        "updated_at": "2024-05-01T12:00:00Z",
+        "html_url": "https://gitea.example.test/acme/widget/pulls/5",
+    })
+}
+
+#[tokio::test]
+async fn gitea_an_oversized_patch_is_not_downloaded_again_for_page_two() {
+    let server = MockServer::start().await;
+    let api = "/api/v1/repos/acme/widget/pulls/5";
+    let head = std::sync::Arc::new(std::sync::Mutex::new("abc777".to_owned()));
+    Mock::given(method("GET"))
+        .and(path(api))
+        .respond_with(WithHead {
+            head: std::sync::Arc::clone(&head),
+            body: gitea_pr_with,
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{api}.diff")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("x".repeat(rein_forge::MAX_BODY_BYTES + 1)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{api}/files")))
+        .respond_with(
+            json_body(
+                json!([{"filename": "a.sql", "status": "changed", "additions": 1, "deletions": 1}]),
+            )
+            .insert_header("x-total-count", "3"),
+        )
+        .mount(&server)
+        .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), &token(), 120).expect("client");
+    let repo = repo(ForgeKind::Gitea, &server.uri());
+    client.get_diff(&repo, 5, 1, 1).await.expect("page one");
+    client.get_diff(&repo, 5, 2, 1).await.expect("page two");
+    assert_eq!(count(&server, &format!("{api}.diff")).await, 1);
+    assert_eq!(count(&server, &format!("{api}/files")).await, 2);
+    *head.lock().unwrap() = "abc888".into();
+    client.get_diff(&repo, 5, 1, 1).await.expect("after a push");
+    assert_eq!(count(&server, &format!("{api}.diff")).await, 2);
+}
+
+/// A server capped at 20 rows a page with 205 commits: the ten pages read
+/// hold 200, and the list says it was cut.
+#[tokio::test]
+async fn gitea_a_capped_page_size_still_reports_a_cut_commit_list() {
+    let server = MockServer::start().await;
+    let api = "/api/v1/repos/acme/widget/pulls/5/commits";
+    for page in 1..=11usize {
+        let start = (page - 1) * 20;
+        let rows = (start..(start + 20).min(205)).map(gitea_commit).collect();
+        Mock::given(method("GET"))
+            .and(path(api))
+            .and(query_param("page", page.to_string().as_str()))
+            .respond_with(json_body(Value::Array(rows)).insert_header("x-total-count", "205"))
+            .mount(&server)
+            .await;
+    }
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), &token(), 120).expect("client");
+    let commits = client
+        .list_commits(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .expect("commits");
+    assert_eq!(commits.commits.len(), 200);
+    assert!(commits.truncated, "200 of 205 is not the whole list");
+    assert_eq!(count(&server, api).await, 10);
+
+    // Exactly what ten capped pages hold is the whole list.
+    let server = MockServer::start().await;
+    for page in 1..=10usize {
+        let start = (page - 1) * 20;
+        Mock::given(method("GET"))
+            .and(path(api))
+            .and(query_param("page", page.to_string().as_str()))
+            .respond_with(
+                json_body(Value::Array(
+                    (start..start + 20).map(gitea_commit).collect(),
+                ))
+                .insert_header("x-total-count", "200"),
+            )
+            .mount(&server)
+            .await;
+    }
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), &token(), 120).expect("client");
+    let commits = client
+        .list_commits(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .expect("commits");
+    assert_eq!(commits.commits.len(), 200);
+    assert!(!commits.truncated);
+}
+
+#[tokio::test]
+async fn gitea_a_capped_page_size_still_reports_more_comments() {
+    let server = MockServer::start().await;
+    let api = "/api/v1/repos/acme/widget/issues/5/comments";
+    for page in 1..=6usize {
+        let start = (page - 1) * 20;
+        let rows = (start..(start + 20).min(105))
+            .map(|id| {
+                json!({
+                    "id": id, "body": "note", "user": {"login": "alice"},
+                    "created_at": "2024-05-01T10:00:00Z", "updated_at": "2024-05-01T10:00:00Z",
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(api))
+            .and(query_param("page", page.to_string().as_str()))
+            .respond_with(json_body(Value::Array(rows)).insert_header("x-total-count", "105"))
+            .mount(&server)
+            .await;
+    }
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), &token(), 120).expect("client");
+    let page = client
+        .list_comments(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .expect("comments");
+    assert_eq!(page.comments.len(), 100);
+    assert!(page.has_more, "100 of 105 is not the whole list");
 }
