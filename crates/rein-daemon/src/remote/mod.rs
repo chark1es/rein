@@ -319,6 +319,10 @@ pub fn authorize_scopes(
     request: &rein_protocol::ClientRequest,
 ) -> Result<(), rein_protocol::ProtoError> {
     use rein_protocol::ClientRequest::*;
+    // A `once` copy is checked as the request it wraps (ADR-210).
+    if let Once { request, .. } = request {
+        return authorize_scopes(devices, origin, request);
+    }
     authorize_scope(devices, origin, request.required_scope())?;
     if matches!(
         request,

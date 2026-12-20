@@ -666,6 +666,7 @@ pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
 mod resolved_approvals;
+pub(crate) mod action_ledger;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -1279,6 +1280,9 @@ struct Inner {
     /// Approval answers taken recently, so a client's resend of the same
     /// answer after a dropped connection is answered `Ok` (ADR-210).
     resolved_approvals: std::sync::Mutex<resolved_approvals::ResolvedApprovals>,
+    /// Thread actions clients sent wrapped in `once`, by action id, so a
+    /// resent copy gets the first copy's answer and runs nothing (ADR-210).
+    action_ledger: Arc<std::sync::Mutex<action_ledger::ActionLedger>>,
     /// When the auto-settle sweep last ran.
     last_settlement_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
     /// When the tick last compacted the journal's replaced summaries.
@@ -7237,6 +7241,7 @@ impl ThreadManager {
             reaper_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             resolved_approvals: std::sync::Mutex::new(Default::default()),
+            action_ledger: Arc::new(std::sync::Mutex::new(Default::default())),
             last_settlement_sweep: std::sync::Mutex::new(None),
             last_compaction: std::sync::Mutex::new(None),
             compacting: AtomicBool::new(false),
@@ -13873,10 +13878,11 @@ impl ThreadManager {
 
     /// [`Self::interrupt`] for the turn the person saw running (ADR-210).
     ///
-    /// While another turn runs, nothing is stopped or marked and the answer
-    /// is still `Ok`: the person's turn already ended, and this is a Stop
-    /// resent after a dropped connection, which must not stop the turn that
-    /// took its place. With no turn running it ends a wait as before.
+    /// When that turn no longer runs, nothing is stopped or marked and the
+    /// answer is still `Ok`: the person's turn already ended, and this is a
+    /// Stop resent after a dropped connection, which must not stop the turn
+    /// that took its place or end a wait that began since. A Stop that names
+    /// no turn stops whatever runs, or ends a wait, as before (ADR-078).
     pub async fn interrupt_observed(
         &self,
         thread_id: &ThreadId,
@@ -13938,8 +13944,8 @@ impl ThreadManager {
     }
 
     /// Asks the running turn to stop, or ends a wait. `Ok(false)` when
-    /// `observed` names a turn that no longer runs while another one does
-    /// (ADR-210): nothing was done.
+    /// `observed` names a turn that no longer runs (ADR-210): nothing was
+    /// done.
     async fn request_stop(
         &self,
         handle: ThreadHandle,
@@ -14271,23 +14277,35 @@ impl ThreadManager {
                 .get(&owner.approval_id)
                 .is_some_and(|pending| pending.remote.is_some())
         {
-            return Box::pin(self.respond_approval(
+            Box::pin(self.respond_approval(
                 &owner.thread_id,
                 &owner.approval_id,
                 decision,
                 option_id,
                 by_device,
             ))
-            .await;
+            .await?;
+            // The id the client answered is the copy's: a resend of the same
+            // answer on it is `Ok` too (ADR-210).
+            self.resolved_approvals()
+                .remember(thread_id, approval_id, asked);
+            return Ok(());
         }
         let (remote, decision) = {
             let record = handle.lock().await;
             let pending = record.pending_approvals.get(approval_id);
+            // Its copies on the ancestors, read now: the other computer's
+            // update can take them down before the answer comes back.
             let remote = pending.and_then(|pending| {
-                pending
-                    .remote
-                    .clone()
-                    .map(|subagent| (subagent, pending.provider_id.clone()))
+                pending.remote.clone().map(|subagent| {
+                    let copies: Vec<ForwardedApproval> = pending
+                        .forward
+                        .iter()
+                        .chain(&pending.also)
+                        .cloned()
+                        .collect();
+                    (subagent, pending.provider_id.clone(), copies)
+                })
             });
             let decision = pending.map_or(decision, |pending| {
                 decided_by_option(
@@ -14299,7 +14317,7 @@ impl ThreadManager {
             });
             (remote, decision)
         };
-        if let Some((subagent, remote_id)) = remote {
+        if let Some((subagent, remote_id, copies)) = remote {
             self.respond_remote_approval(
                 thread_id,
                 approval_id,
@@ -14310,9 +14328,13 @@ impl ThreadManager {
                 by_device,
             )
             .await?;
-            // The other computer took it: a resend of the same answer is `Ok`.
-            self.resolved_approvals()
-                .remember(thread_id, approval_id, asked);
+            // The other computer took it: a resend of the same answer, on this
+            // card or any of its copies, is `Ok`.
+            let mut memory = self.resolved_approvals();
+            for copy in &copies {
+                memory.remember(&copy.thread_id, &copy.approval_id, asked.clone());
+            }
+            memory.remember(thread_id, approval_id, asked);
             return Ok(());
         }
         // Which record owns the live harness session, and which approval ids
@@ -14550,6 +14572,13 @@ impl ThreadManager {
                 Ok(())
             }
         }
+    }
+
+    /// Claims one copy of a client action sent wrapped in `once` (ADR-210):
+    /// `key` names the sending device and its action id, `fingerprint` the
+    /// request it wraps.
+    pub(crate) fn claim_action(&self, key: String, fingerprint: String) -> action_ledger::Claim {
+        action_ledger::claim(&self.inner.action_ledger, key, fingerprint)
     }
 
     /// The recently taken approval answers (ADR-210).
@@ -28165,15 +28194,17 @@ fn refuse_dropped_approvals(
 ///
 /// The harness's request ids are only unique inside one session, so they are
 /// never shown to clients: a daemon-minted id is what a client answers.
-/// Whether a Stop for the `observed` turn came after that turn ended and
-/// another one started (ADR-210): it must not stop the newer turn. A Stop
-/// that names no turn, or finds no turn running, is never stale.
+/// Whether a Stop for the `observed` turn came after that turn ended
+/// (ADR-210): it must not stop a newer turn, nor end a wait the person never
+/// saw (a subagent's, or a goal's next turn). A Stop on a Waiting thread names
+/// no turn (the summary has no running one), so it is never stale and still
+/// ends the wait (ADR-078).
 fn stale_stop(record: &ThreadRecord, observed: Option<&TurnId>) -> bool {
     observed.is_some_and(|observed| {
         record
             .active
             .as_ref()
-            .is_some_and(|active| &active.turn_id != observed)
+            .is_none_or(|active| &active.turn_id != observed)
     })
 }
 
