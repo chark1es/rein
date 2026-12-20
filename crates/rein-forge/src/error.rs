@@ -82,6 +82,9 @@ pub enum ForgeError {
     /// A local filesystem or git operation failed.
     #[error("{0}")]
     Local(String),
+    /// The forge's answer is larger than rein reads.
+    #[error("{0}")]
+    TooLarge(String),
 }
 
 fn retry_suffix(retry_after_secs: Option<u64>) -> String {

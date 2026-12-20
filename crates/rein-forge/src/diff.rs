@@ -181,6 +181,77 @@ pub fn paginate(files: Vec<ForgeFileDiff>, page: u32, per_page: u32) -> (Vec<For
     (files[start..end].to_vec(), end < files.len())
 }
 
+/// Parsed pull-request diffs, kept per head and base commit.
+///
+/// Bitbucket and Gitea serve a PR's diff as one unified patch. The Code tab
+/// asks for it a page of files at a time, and parsing the whole patch for
+/// every page made a 300-file PR download and parse it ten times. A patch
+/// past the body cap is remembered too, so later pages go straight to the
+/// file list instead of downloading 32 MB again. The key holds both commits,
+/// so a force-push or a moved base reads afresh.
+pub(crate) struct DiffCache {
+    entries: std::sync::Mutex<std::collections::VecDeque<(String, CachedDiff)>>,
+}
+
+/// What one PR's patch came to.
+#[derive(Clone)]
+pub(crate) enum CachedDiff {
+    /// The parsed files.
+    Parsed(std::sync::Arc<Vec<ForgeFileDiff>>),
+    /// The patch was over the body cap; list the files another way.
+    TooLarge,
+}
+
+/// Parsed diffs one client keeps.
+const DIFF_CACHE_ENTRIES: usize = 6;
+
+impl DiffCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    /// What is stored under `key`, marked most recently used.
+    pub(crate) fn get(&self, key: &str) -> Option<CachedDiff> {
+        let mut entries = self.entries.lock().ok()?;
+        let position = entries.iter().position(|(stored, _)| stored == key)?;
+        let entry = entries.remove(position)?;
+        let diff = entry.1.clone();
+        entries.push_back(entry);
+        Some(diff)
+    }
+
+    /// Stores a result, dropping the least recently used one.
+    pub(crate) fn put(&self, key: String, diff: CachedDiff) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.retain(|(stored, _)| *stored != key);
+        while entries.len() >= DIFF_CACHE_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back((key, diff));
+    }
+}
+
+/// The cache key for one PR's diff between two commits; `None` when either
+/// commit is unknown, so nothing is reused on a guess.
+pub(crate) fn diff_cache_key(
+    repo: &rein_protocol::ForgeRepoRef,
+    number: u32,
+    base_sha: &str,
+    head_sha: &str,
+) -> Option<String> {
+    (!base_sha.is_empty() && !head_sha.is_empty()).then(|| {
+        format!(
+            "{}/{}#{number}@{base_sha}..{head_sha}",
+            repo.owner.to_ascii_lowercase(),
+            repo.repo.to_ascii_lowercase()
+        )
+    })
+}
+
 /// Builds a unified diff for one file from its old and new contents.
 ///
 /// Azure DevOps returns PR changes as per-file contents rather than a patch,
