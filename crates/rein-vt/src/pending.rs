@@ -446,11 +446,11 @@ fn decode(raw: &[u8]) -> Option<u32> {
         }
         [lead, b1, b2] => {
             let code = (u32::from(lead & 0x0F) << 12) | (rest(b1) << 6) | rest(b2);
-            (code >= 0x800 && !(0xD800..=0xDFFF).contains(&code) && code != 0xFEFF)
-                .then_some(code)
+            (code >= 0x800 && !(0xD800..=0xDFFF).contains(&code) && code != 0xFEFF).then_some(code)
         }
         [lead, b1, b2, b3] => {
-            let code = (u32::from(lead & 0x07) << 18) | (rest(b1) << 12) | (rest(b2) << 6) | rest(b3);
+            let code =
+                (u32::from(lead & 0x07) << 18) | (rest(b1) << 12) | (rest(b2) << 6) | rest(b3);
             (0x1_0000..=0x10_FFFF).contains(&code).then_some(code)
         }
         _ => None,
@@ -552,7 +552,10 @@ mod tests {
         assert_eq!(scanned(&[b"\x1b]0;title\x1b"]).tail(), b"\x1b");
         assert!(scanned(&[b"\x1b]0;title\x1b\\"]).tail().is_empty());
         assert!(scanned(&[b"\x1b]0;title\x18"]).tail().is_empty());
-        assert_eq!(scanned(&[b"\x1b]0;caf\xc3\xa9"]).tail(), "\x1b]0;café".as_bytes());
+        assert_eq!(
+            scanned(&[b"\x1b]0;caf\xc3\xa9"]).tail(),
+            "\x1b]0;café".as_bytes()
+        );
     }
 
     #[test]
@@ -581,11 +584,7 @@ mod tests {
         // goes on.
         assert_eq!(scanned(&[b"\x1b]2;a\x9cb"]).tail(), b"\x1b]2;ab");
         // Other C1 controls end the sequence.
-        assert!(
-            scanned(&["\x1b[3\u{85}".as_bytes()])
-                .tail()
-                .is_empty()
-        );
+        assert!(scanned(&["\x1b[3\u{85}".as_bytes()]).tail().is_empty());
         // A non-ASCII character aborts an APC, as in xterm.js.
         assert!(scanned(&["\x1b_abc日".as_bytes()]).tail().is_empty());
         // Inside a CSI it aborts the CSI.

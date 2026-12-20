@@ -447,14 +447,15 @@ impl SnapshotGrid {
         };
         let cursor = &screen.cursor;
         let column = cursor.point.column;
-        let wrap_cell = (cursor.input_needs_wrap && mode.contains(TermMode::LINE_WRAP)).then(|| {
-            let cell = &screen[cursor.point.line][column];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && column.0 > 0 {
-                (column - 1, &screen[cursor.point.line][column - 1])
-            } else {
-                (column, cell)
-            }
-        });
+        let wrap_cell =
+            (cursor.input_needs_wrap && mode.contains(TermMode::LINE_WRAP)).then(|| {
+                let cell = &screen[cursor.point.line][column];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && column.0 > 0 {
+                    (column - 1, &screen[cursor.point.line][column - 1])
+                } else {
+                    (column, cell)
+                }
+            });
         let column = wrap_cell.map_or(column, |(column, _)| column);
         match placement {
             // The shell's screen without a region: the client's cursor sits
@@ -764,7 +765,7 @@ impl Style {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum ColorKey {
     #[default]
     Default,
@@ -1177,15 +1178,24 @@ mod tests {
             &[b"plain\r\n\x1b[31m", b"\x1b[?1049h\x1b[32mgreen"],
             b"\x1b[?1049lX",
         );
-        assert_eq!(ColorKey::from(cell_with(&client, 'X').fg), ColorKey::Indexed(1));
+        assert_eq!(
+            ColorKey::from(cell_with(&client, 'X').fg),
+            ColorKey::Indexed(1)
+        );
         // The program's screen is drawn from the default pen, not the shell's.
         let mut model = AlacrittyVt::new(20, 4);
         feed(&mut model, "\x1b[31m\x1b[?1049h\x1b[0mplain");
         let mut client = replayed(&mut model);
-        assert_eq!(cell_with(&client, 'p').fg, Color::Named(NamedColor::Foreground));
+        assert_eq!(
+            cell_with(&client, 'p').fg,
+            Color::Named(NamedColor::Foreground)
+        );
         feed(&mut model, "\x1b[?1049lX");
         feed(&mut client, "\x1b[?1049lX");
-        assert_eq!(ColorKey::from(cell_with(&client, 'X').fg), ColorKey::Indexed(1));
+        assert_eq!(
+            ColorKey::from(cell_with(&client, 'X').fg),
+            ColorKey::Indexed(1)
+        );
         assert_eq!(text(&mut client), text(&mut model));
     }
 

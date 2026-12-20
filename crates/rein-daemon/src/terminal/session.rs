@@ -3383,11 +3383,8 @@ mod tests {
             let session = output_session();
             session.push_output(b"caf\xc3");
             let (tx, mut rx) = mpsc::channel(8);
-            let viewer = Viewer::for_connection(
-                tx,
-                Some(rein_transport::DEFAULT_MAX_FRAME_BYTES),
-                parts,
-            );
+            let viewer =
+                Viewer::for_connection(tx, Some(rein_transport::DEFAULT_MAX_FRAME_BYTES), parts);
             let mut attached = crate::terminal::attach_viewer(
                 session.clone(),
                 1,
@@ -3446,7 +3443,10 @@ mod tests {
             );
             parsed.extend_from_slice(&frame.payload);
             let text = String::from_utf8(parsed).expect("the client decodes every character");
-            assert!(text.contains("caf") && text.ends_with("Gé!"), "parts={parts}: {text:?}");
+            assert!(
+                text.contains("caf") && text.ends_with("Gé!"),
+                "parts={parts}: {text:?}"
+            );
 
             // A later chunk carries nothing extra.
             session.push_output(b"x");
@@ -5000,7 +5000,10 @@ mod tests {
         let session = output_session();
         session.push_output(b"\x1b[5n\x1b[6");
         let snapshot = session.snapshot();
-        assert!(snapshot.ansi.ends_with(b"\x1b[6"), "the snapshot carries the query");
+        assert!(
+            snapshot.ansi.ends_with(b"\x1b[6"),
+            "the snapshot carries the query"
+        );
         let carried = at(snapshot.seq, SNAPSHOT_ORDINAL_BASE);
         assert_eq!(snapshot.seq, 1);
 

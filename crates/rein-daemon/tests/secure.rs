@@ -1897,7 +1897,10 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
     // keeps fewer than the 6,000 lines printed, so the oldest ones are gone.
     // The screen's last row is the empty line after the final newline.
     let kept = rein_vt::scrollback_lines(160) + 24;
-    assert!(kept < 6_000, "the test must print more than the terminal keeps");
+    assert!(
+        kept < 6_000,
+        "the test must print more than the terminal keeps"
+    );
     let oldest_kept = 6_000 + 2 - kept;
     let near_oldest = format!("line {} ", oldest_kept + 10);
     let trimmed = format!("line {} ", oldest_kept - 10);
@@ -1927,7 +1930,10 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
             // is JSON text, which the daemon splits into frames that fit.
             assert!(snapshot.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
             assert!(snapshot.contains(&near_oldest) && snapshot.contains("line 6000 "));
-            assert!(!snapshot.contains(&trimmed), "lines past the bound are trimmed");
+            assert!(
+                !snapshot.contains(&trimmed),
+                "lines past the bound are trimmed"
+            );
         } else {
             assert!(snapshot.is_empty());
             let mut joined = Vec::new();
