@@ -49,6 +49,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Long threads open fast, on every device.** Opening a thread you have not read on this device
+  now loads its newest 20 turns first; older turns load as you scroll up, behind a quiet **Show
+  earlier messages** line. Before, a new phone, a cleared browser or the web app read every event
+  of the thread before showing the last message. The computer also stops keeping every streamed
+  piece of a finished reply once its whole text is saved, so the journal grows about half as fast
+  and older threads cost less to read. Computers that are not updated yet still send whole
+  threads (ADR-229).
+
 - **Typing and streaming cost the thread view less.** The thread view, its header and the
   composer are compiled by the React Compiler (annotation mode, ADR-215): a keystroke no longer
   redraws the model, effort and permission pickers, and a streamed token no longer redraws the

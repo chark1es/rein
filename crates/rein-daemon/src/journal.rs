@@ -7218,7 +7218,7 @@ mod tests {
         let thread = ThreadId::new("th_guest");
         let asked = |id: &str| Event::GuestRequested {
             thread_id: thread.clone(),
-            request: rein_protocol::guest::GuestRequest {
+            request: rein_protocol::GuestRequest {
                 request_id: id.into(),
                 thread_id: thread.clone(),
                 text: format!("guest {id}"),
@@ -7247,6 +7247,80 @@ mod tests {
         assert_eq!(waiting.len(), 1);
         assert!(matches!(&waiting[0].event, Event::GuestRequested { request, .. } if request.request_id == "g_waiting"));
         assert!(journal.unresolved_guest_requests(&thread, waiting[0].seq).await.unwrap().is_empty());
+    }
+
+    /// Reads a thread the way a relay client does, in framed pages of the
+    /// server's size (256 KiB, 4096 events), and returns (bytes, pages).
+    async fn framed_read(
+        journal: &SqliteJournal,
+        thread: &ThreadId,
+        after: u64,
+        before: Option<u64>,
+    ) -> (usize, usize) {
+        let (mut bytes, mut pages, mut after) = (0, 0, after);
+        loop {
+            let page = journal
+                .read_window(thread, after, before, Some((4096, 256 * 1024)), true)
+                .await
+                .unwrap();
+            pages += 1;
+            bytes += page
+                .events
+                .iter()
+                .map(|wire| serde_json::to_string(&wire.event).unwrap().len())
+                .sum::<usize>();
+            after = page.through.unwrap_or(after);
+            if !page.more {
+                return (bytes, pages);
+            }
+        }
+    }
+
+    /// The before/after numbers for ADR-229: a 2,000-turn thread opened
+    /// whole as before, and opened at its newest 20 turns after compaction.
+    /// Run with `cargo test -p rein-daemon --lib measure_long_thread_open
+    /// -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn measure_long_thread_open() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_measure");
+        let meta = meta("th_measure");
+        for turn in 0..2_000 {
+            journal
+                .append(&meta, &[], &long_turn(&thread, turn, 60, &format!("r{turn}")))
+                .await
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let (before_bytes, before_pages) = framed_read(&journal, &thread, 0, None).await;
+        let before_time = started.elapsed();
+
+        let head = journal.head().await.unwrap();
+        let compacting = std::time::Instant::now();
+        let mut removed = 0;
+        loop {
+            let batch = journal.compact_deltas(head, 2_000).await.unwrap();
+            removed += batch.removed;
+            if batch.walked < 2_000 {
+                break;
+            }
+        }
+        let compact_time = compacting.elapsed();
+        let (whole_bytes, whole_pages) = framed_read(&journal, &thread, 0, None).await;
+
+        let started = std::time::Instant::now();
+        let cut = journal.tail_cut(&thread, 0, None, 20).await.unwrap().expect("a cut");
+        let (tail_bytes, tail_pages) = framed_read(&journal, &thread, cut, None).await;
+        let tail_time = started.elapsed();
+        println!(
+            "2000 turns x 60 deltas: before {before_bytes} B in {before_pages} pages, {before_time:?}; \
+             compaction removed {removed} rows in {compact_time:?}; \
+             whole after compaction {whole_bytes} B in {whole_pages} pages; \
+             newest 20 turns {tail_bytes} B in {tail_pages} page(s), {tail_time:?}"
+        );
+        assert!(tail_bytes * 50 < before_bytes);
+        assert_eq!(tail_pages, 1);
     }
 
     async fn has_summary_index(journal: &SqliteJournal) -> bool {
