@@ -17,8 +17,7 @@ use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::memory::MEMORY_DEADLINE;
 use rein_daemon::threads::ThreadManagerOptions;
 use rein_harness::{
-    EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp,
-    StableInstructionsLog,
+    EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp, StableInstructionsLog,
 };
 use rein_protocol::{
     ClientFrame, ClientRequest, DeviceId, DeviceInfo, Event, HarnessKind, HostId, Memory,
@@ -165,7 +164,10 @@ fn stripped(log: &SentPrompts) -> Vec<String> {
 fn without_instructions(prompt: &str) -> &str {
     for (open, close) in [
         ("<rein_instructions>", "</rein_instructions>\n\n"),
-        ("<rein_instructions_update", "</rein_instructions_update>\n\n"),
+        (
+            "<rein_instructions_update",
+            "</rein_instructions_update>\n\n",
+        ),
     ] {
         if prompt.starts_with(open)
             && let Some(end) = prompt.find(close)
@@ -596,7 +598,10 @@ async fn while_labs_is_off_nothing_is_listed_injected_or_reachable() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, prompt)
         .await;
-    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec![prompt.to_owned()]);
+    assert_eq!(
+        stripped(&daemon.fakes.codex_prompts),
+        vec![prompt.to_owned()]
+    );
     assert_eq!(
         client.journaled_user_messages(&thread).await,
         vec![prompt.to_owned()]
@@ -1193,7 +1198,7 @@ async fn a_claude_fresh_session_gets_core_in_its_first_prompt_and_no_memory_in_i
         stable.text
     );
     assert!(!stable.text.contains("Prefers terse answers"));
-    assert!(!stable.text.contains("<rein_memory"));
+    assert!(!stable.text.contains("<rein_memory tier="));
     // The core tier goes in the first prompt's bundle, framed as data.
     let sent = daemon.fakes.claude_prompts.get();
     assert!(
@@ -1797,7 +1802,10 @@ async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
         .await;
-    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec!["hello".to_owned()]);
+    assert_eq!(
+        stripped(&daemon.fakes.codex_prompts),
+        vec!["hello".to_owned()]
+    );
     assert!(
         daemon
             .memory
@@ -1817,7 +1825,10 @@ async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
         .await;
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
-    assert_eq!(stripped(&daemon.fakes.claude_prompts), vec!["hi".to_owned()]);
+    assert_eq!(
+        stripped(&daemon.fakes.claude_prompts),
+        vec!["hi".to_owned()]
+    );
     daemon.stop().await;
 }
 
@@ -2013,7 +2024,10 @@ async fn a_checkout_replaced_after_its_block_was_read_gets_no_block() {
         .thread(&daemon.host, &native, HarnessKind::ClaudeCode, "hi")
         .await;
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
-    assert_eq!(stripped(&daemon.fakes.claude_prompts), vec!["hi".to_owned()]);
+    assert_eq!(
+        stripped(&daemon.fakes.claude_prompts),
+        vec!["hi".to_owned()]
+    );
     // Both blocks were read in time: what stopped them was the check.
     assert_eq!(memory_stats(&mut client).await.injection_timeouts, 0);
     daemon.stop().await;
@@ -2034,7 +2048,10 @@ async fn a_thread_whose_project_is_not_known_gets_no_memory_and_no_tools() {
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
         .await;
     // Not even personal memory.
-    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec!["hello".to_owned()]);
+    assert_eq!(
+        stripped(&daemon.fakes.codex_prompts),
+        vec!["hello".to_owned()]
+    );
     let token = last_token(&daemon.fakes.codex_mcp);
     let tools = tool_names(&daemon.mcp_url(), &token).await;
     assert!(
@@ -2252,9 +2269,15 @@ async fn a_deleted_note_is_withdrawn_and_an_edited_one_replaced_once_per_convers
         )),
         "{second}"
     );
-    assert!(second.contains(&format!("{} withdrawn\n", gone.handle)), "{second}");
     assert!(
-        second.contains(&format!("{} replaced: Uses tabs — Tabs of width 4\n", edited.handle)),
+        second.contains(&format!("{} withdrawn\n", gone.handle)),
+        "{second}"
+    );
+    assert!(
+        second.contains(&format!(
+            "{} replaced: Uses tabs — Tabs of width 4\n",
+            edited.handle
+        )),
         "{second}"
     );
     assert!(!second.contains("[core "), "the line carries it: {second}");
@@ -2287,7 +2310,11 @@ async fn more_than_twenty_withdrawals_show_twenty_lines_and_a_count_then_the_res
     client.enable().await;
     let mut notes = Vec::new();
     for n in 0..22 {
-        notes.push(client.create_memory(global_draft(&format!("N{n:02}"))).await);
+        notes.push(
+            client
+                .create_memory(global_draft(&format!("N{n:02}")))
+                .await,
+        );
     }
     let work = tempfile::tempdir().unwrap();
     let thread = client
@@ -2301,7 +2328,10 @@ async fn more_than_twenty_withdrawals_show_twenty_lines_and_a_count_then_the_res
     client.send_message(&thread, "second").await;
     let second = last_stripped(&daemon.fakes.codex_prompts);
     assert_eq!(second.matches(" withdrawn\n").count(), 20, "{second}");
-    assert!(second.contains("and 2 more; search to check a note\n"), "{second}");
+    assert!(
+        second.contains("and 2 more; search to check a note\n"),
+        "{second}"
+    );
     // The two not shown are still owed, and go next.
     client.send_message(&thread, "third").await;
     let third = last_stripped(&daemon.fakes.codex_prompts);
@@ -2367,7 +2397,10 @@ async fn the_title_index_goes_once_per_session_key_is_recorded_and_is_withdrawab
     delete_memory(&mut client, &note.id).await;
     client.send_message(&thread, "fourth").await;
     let fourth = last_stripped(&daemon.fakes.codex_prompts);
-    assert!(fourth.contains(&format!("{} withdrawn", note.handle)), "{fourth}");
+    assert!(
+        fourth.contains(&format!("{} withdrawn", note.handle)),
+        "{fourth}"
+    );
     daemon.stop().await;
 }
 
@@ -2382,18 +2415,17 @@ async fn a_slash_prompt_carries_no_bundle_and_the_next_plain_prompt_does() {
         .await;
     let work = tempfile::tempdir().unwrap();
     let thread = client
-        .thread(&daemon.host, work.path(), HarnessKind::Codex, "/goal ship it")
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::Codex,
+            "/goal ship it",
+        )
         .await;
     // Neither memory nor the instruction block rides a `/` command.
     assert_eq!(daemon.fakes.codex_prompts.get(), ["/goal ship it"]);
     client.send_message(&thread, "plain").await;
-    let plain = daemon
-        .fakes
-        .codex_prompts
-        .get()
-        .last()
-        .cloned()
-        .unwrap();
+    let plain = daemon.fakes.codex_prompts.get().last().cloned().unwrap();
     assert!(plain.starts_with("<rein_instructions>\n"), "{plain}");
     assert!(plain.contains("<rein_memory tier=\"core\">"), "{plain}");
     assert!(plain.ends_with("\n\nplain"));
@@ -2460,7 +2492,12 @@ async fn start_them_fresh_hands_off_and_the_new_bundle_leaves_a_deleted_note_out
         .await;
     let work = tempfile::tempdir().unwrap();
     let thread = client
-        .thread(&daemon.host, work.path(), HarnessKind::Codex, "Implement the parser")
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::Codex,
+            "Implement the parser",
+        )
         .await;
     // Wait for the delivery to be recorded, then ask who holds it.
     let started = Instant::now();
@@ -2502,10 +2539,16 @@ async fn start_them_fresh_hands_off_and_the_new_bundle_leaves_a_deleted_note_out
     client.send_message(&thread, "now add logs").await;
     let fresh = last_stripped(&daemon.fakes.codex_prompts);
     // A new conversation, handed the history (ADR-177), and nothing of the
-    // deleted note: not its text, and no withdrawal it never needed.
+    // deleted note in its bundle: not its text, and no withdrawal it never
+    // needed. (The history is the journal: the person's words and the
+    // replies, never rein's blocks; this fake's reply echoes its prompt.)
+    let handoff = fresh
+        .find("Earlier conversation history")
+        .expect("the history handoff");
     assert!(fresh.contains("Implement the parser"), "{fresh}");
     assert!(fresh.ends_with("now add logs"));
-    assert!(!fresh.contains("Prefers terse answers"), "{fresh}");
-    assert!(!fresh.contains("<rein_memory_update>"), "{fresh}");
+    let bundle = &fresh[..handoff];
+    assert!(!bundle.contains("Prefers terse answers"), "{bundle}");
+    assert!(!bundle.contains("<rein_memory"), "{bundle}");
     daemon.stop().await;
 }

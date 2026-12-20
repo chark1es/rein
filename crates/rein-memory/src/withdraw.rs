@@ -220,7 +220,10 @@ fn judge(
 }
 
 /// The notes with these ids, whatever their status.
-async fn load(store: &MemoryStore, ids: &[MemoryId]) -> Result<HashMap<MemoryId, Memory>, MemoryError> {
+async fn load(
+    store: &MemoryStore,
+    ids: &[MemoryId],
+) -> Result<HashMap<MemoryId, Memory>, MemoryError> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(200) {
         let mut builder: QueryBuilder<'_, Sqlite> =
@@ -270,9 +273,8 @@ pub async fn title_index(
         ") AND NOT (m.conflicts_with IS NOT NULL AND EXISTS (SELECT 1 FROM memories o \
          WHERE o.id = m.conflicts_with AND o.status = 'active' AND o.updated_at > m.updated_at))",
     );
-    builder.push(
-        " ORDER BY MAX(COALESCE(m.last_used_at, ''), m.updated_at) DESC, m.id DESC LIMIT ",
-    );
+    builder
+        .push(" ORDER BY MAX(COALESCE(m.last_used_at, ''), m.updated_at) DESC, m.id DESC LIMIT ");
     // Room for the excluded core notes, which are filtered below.
     let wanted = limit.saturating_add(u32::try_from(exclude.len()).unwrap_or(u32::MAX));
     builder.push_bind(i64::from(wanted.clamp(1, 400)));
@@ -324,13 +326,14 @@ pub async fn deliveries(
 /// note, locally. Bookkeeping only: it never changes what a block holds.
 pub async fn not_relevant(store: &MemoryStore, memory_id: &MemoryId) -> Result<bool, MemoryError> {
     let mut tx = store.begin_write().await?;
-    let done = sqlx::query("UPDATE memories SET not_useful_count = not_useful_count + 1 WHERE id = ?")
-        .bind(memory_id.as_str())
-        .execute(&mut **tx)
-        .await
-        .map_err(store_error)?
-        .rows_affected()
-        > 0;
+    let done =
+        sqlx::query("UPDATE memories SET not_useful_count = not_useful_count + 1 WHERE id = ?")
+            .bind(memory_id.as_str())
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?
+            .rows_affected()
+            > 0;
     tx.commit_bookkeeping().await?;
     Ok(done)
 }
@@ -392,7 +395,11 @@ mod tests {
 
     async fn note(store: &MemoryStore, title: &str) -> Memory {
         store
-            .insert(new(MemoryScopeKind::Global, "global", title), &Actor::User, "written in rein")
+            .insert(
+                new(MemoryScopeKind::Global, "global", title),
+                &Actor::User,
+                "written in rein",
+            )
             .await
             .unwrap()
     }
@@ -546,7 +553,11 @@ mod tests {
                 .is_empty()
         );
         // Who holds a note, and the person's feedback.
-        let one = store.get(&ids[0], &Access::Everything).await.unwrap().unwrap();
+        let one = store
+            .get(&ids[0], &Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         store
             .record_injections(&[record(&one, MemoryTier::Index, MemoryDelivery::Prompt)])
             .await
@@ -555,7 +566,11 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].0, ThreadId::new("t1"));
         assert!(not_relevant(&store, &ids[0]).await.unwrap());
-        let after = store.get(&ids[0], &Access::Everything).await.unwrap().unwrap();
+        let after = store
+            .get(&ids[0], &Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(after.not_useful_count, 1);
     }
 }

@@ -33,9 +33,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use super::external::{EXTERNAL_WAIT, TurnReader};
-use super::inject::{
-    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedMemory,
-};
+use super::inject::{MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedMemory};
 use super::scope::{ProjectResolver, RESOLVE_WAIT};
 use super::settings::MemorySettingsStore;
 use crate::projects::ProjectService;

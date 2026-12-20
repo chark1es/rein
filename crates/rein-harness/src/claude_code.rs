@@ -2663,7 +2663,11 @@ mod tests {
         assert!(!snapshot_off_supported("unknown"));
         let mut spec = spec(Path::new("/tmp"));
         let plain = session_args(&spec, None, None);
-        assert!(!plain.iter().any(|arg| arg.starts_with("--system-prompt-snapshot")));
+        assert!(
+            !plain
+                .iter()
+                .any(|arg| arg.starts_with("--system-prompt-snapshot"))
+        );
         spec.env_overrides
             .insert(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.into(), "1".into());
         let args = session_args(&spec, None, None);

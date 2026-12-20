@@ -230,8 +230,7 @@ pub async fn finish(
         live,
     } = input;
     let first_of_session = already.is_empty();
-    let owed: Vec<withdraw::Withdrawal> =
-        withdraw::pending(store, &request.thread_id, request.since, live)
+    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, live)
             .await?
             .into_iter()
             // Already sent in this session key, before its row was written.
@@ -274,7 +273,10 @@ pub async fn finish(
         .partition(|item| item.tier == MemoryTier::Core);
     slots.core = tier_block(
         MemoryTier::Core,
-        &core.iter().map(|item| item.entry.clone()).collect::<Vec<_>>(),
+        &core
+            .iter()
+            .map(|item| item.entry.clone())
+            .collect::<Vec<_>>(),
     );
     for item in &core {
         entries.push(PreparedEntry {

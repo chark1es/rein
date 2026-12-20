@@ -20720,15 +20720,7 @@ impl Inner {
         // an agent for nobody would leave a session no turn asked for, and a
         // failure would be blamed on whichever turn arrived next. The slot
         // returns to `None`, so a Send that arrives now starts its own session.
-        let (
-            harness,
-            snapshot,
-            mut spec,
-            generation,
-            turn,
-            started_settings,
-            launch_revision,
-        ) = {
+        let (harness, snapshot, mut spec, generation, turn, started_settings, launch_revision) = {
             let mut record = handle.lock().await;
             if record.closed || self.closed.load(Ordering::Relaxed) {
                 drop(record);

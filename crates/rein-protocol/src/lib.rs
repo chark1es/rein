@@ -192,11 +192,12 @@ pub use mcp_sync::{
 };
 pub use memory::{
     Memory, MemoryAuthor, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDeliveries,
-    MemoryDelivery, MemoryDeliveryThread, MemoryDraft, MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection,
-    MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProposal,
-    MemoryRequest, MemoryReviewDecision, MemoryRevision, MemoryScope, MemoryScopeInput,
-    MemoryScopeKind, MemorySettings, MemorySettingsUpdate, MemorySettingsView,
-    MemoryStartedFresh, MemoryStats, MemoryStatus, MemoryThreadView, MemoryTier, MemoryVerification,
+    MemoryDelivery, MemoryDeliveryThread, MemoryDraft, MemoryExport, MemoryExportRevision,
+    MemoryFilter, MemoryId, MemoryInjection, MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch,
+    MemoryProject, MemoryProposal, MemoryRequest, MemoryReviewDecision, MemoryRevision,
+    MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings, MemorySettingsUpdate,
+    MemorySettingsView, MemoryStartedFresh, MemoryStats, MemoryStatus, MemoryThreadView,
+    MemoryTier, MemoryVerification,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{

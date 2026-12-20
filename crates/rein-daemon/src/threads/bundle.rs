@@ -172,7 +172,11 @@ pub(super) fn wants_snapshot_off(delivery: &InstructionDelivery, current: &Compo
 /// - A spawn without it (an older CLI, or one downgraded after snapshot-off
 ///   was used) runs on the record: the in-band update fires when that is
 ///   not the current block.
-pub(super) fn snapshot_launched(delivery: &mut InstructionDelivery, fresh: bool, snapshot_off: bool) {
+pub(super) fn snapshot_launched(
+    delivery: &mut InstructionDelivery,
+    fresh: bool,
+    snapshot_off: bool,
+) {
     if fresh {
         delivery.snapshot_fp = delivery.effective_fp.clone();
         return;
@@ -328,7 +332,10 @@ mod tests {
         };
         let text = "  Fix the build\n\nthanks ";
         let sent = bundle.apply(text, Some("History…\nMy next message:\n"));
-        let at = |needle: &str| sent.find(needle).unwrap_or_else(|| panic!("{needle}: {sent}"));
+        let at = |needle: &str| {
+            sent.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {sent}"))
+        };
         let order = [
             at("<rein_instructions>"),
             at("<rein_memory_update>"),
@@ -361,7 +368,8 @@ mod tests {
         assert_eq!(instruction_slot(&delivery, true, &layer, "k"), None);
         // The same record, but this session has no channel: the block goes
         // in the message.
-        let fallback = instruction_slot(&InstructionDelivery::default(), false, &layer, "k").unwrap();
+        let fallback =
+            instruction_slot(&InstructionDelivery::default(), false, &layer, "k").unwrap();
         assert!(fallback.starts_with("<rein_instructions>\n"), "{fallback}");
         assert!(fallback.contains(crate::instructions::core_text::FALLBACK_FRAMING));
         // No channel, empty layers, memory off: nothing at all.

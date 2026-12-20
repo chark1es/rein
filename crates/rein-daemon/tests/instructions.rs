@@ -925,12 +925,20 @@ async fn a_new_cli_resumes_on_the_current_block_and_asks_for_it_on_every_later_s
     let new_cli = |fake: FakeHarness| fake.with_snapshot_off_support(true);
     let daemon = boot_with(dir.path(), new_cli).await;
     let mut client = Client::connect(&daemon).await;
-    saved(client.put(InstructionLayerRef::Global, "X rule.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "X rule.", None)
+            .await,
+    );
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
         .await;
     assert_eq!(snapshot_asks(&daemon), [false], "a fresh start never asks");
-    saved(client.put(InstructionLayerRef::Global, "Y rule.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Y rule.", None)
+            .await,
+    );
     daemon.stop().await;
 
     // Resumed with a changed block: the flag, and no update text.
@@ -940,10 +948,17 @@ async fn a_new_cli_resumes_on_the_current_block_and_asks_for_it_on_every_later_s
     assert_eq!(snapshot_asks(&daemon), [true]);
     assert_eq!(last(&daemon.claude_prompts), "resumed");
     // The file is read once at launch: an edit now goes in-band.
-    saved(client.put(InstructionLayerRef::Global, "Z rule.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Z rule.", None)
+            .await,
+    );
     client.send(&thread, "mid-process").await;
     let update = last(&daemon.claude_prompts);
-    assert!(update.starts_with(UPDATE) && update.contains("Z rule."), "{update}");
+    assert!(
+        update.starts_with(UPDATE) && update.contains("Z rule."),
+        "{update}"
+    );
     daemon.stop().await;
 
     // Every later spawn of this conversation asks again, even with the
@@ -966,18 +981,29 @@ async fn an_old_cli_runs_on_the_recorded_block_until_a_compaction_records_the_la
     let work = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
-    saved(client.put(InstructionLayerRef::Global, "X rule.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "X rule.", None)
+            .await,
+    );
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
         .await;
-    saved(client.put(InstructionLayerRef::Global, "Y rule.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Y rule.", None)
+            .await,
+    );
     daemon.stop().await;
 
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     client.send(&thread, "resumed").await;
     let update = last(&daemon.claude_prompts);
-    assert!(update.starts_with(UPDATE) && update.contains("Y rule."), "{update}");
+    assert!(
+        update.starts_with(UPDATE) && update.contains("Y rule."),
+        "{update}"
+    );
     assert_eq!(snapshot_asks(&daemon), [true], "asked, but this CLI cannot");
     daemon.claude_injector.emit(HarnessEvent::ContextUsage {
         used_tokens: 1_000,
@@ -1005,7 +1031,11 @@ async fn a_compaction_re_sends_the_in_band_block_on_the_next_plain_prompt() {
     let work = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
-    saved(client.put(InstructionLayerRef::Global, "Be brief.", None).await);
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
         .await;

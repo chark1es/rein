@@ -180,7 +180,10 @@ pub fn compose(input: &ComposeInput<'_>) -> Composed {
     // restored from history, or one holding a value that became a secret
     // card since) is skipped, not sent.
     let holds_secret = |body: &str| {
-        detect(body).is_some() || input.live.is_some_and(|live| live.contains_live_secret(body))
+        detect(body).is_some()
+            || input
+                .live
+                .is_some_and(|live| live.contains_live_secret(body))
     };
     if global.is_some_and(holds_secret) {
         global = None;
