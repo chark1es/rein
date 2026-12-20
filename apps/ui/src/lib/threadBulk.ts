@@ -179,6 +179,11 @@ export type BulkOutcome = {
   /** The threads the daemons accepted, in the order they were asked for. */
   done: string[];
   failed: BulkFailure[];
+  /**
+   * The threads whose request was written but got no answer: each may have
+   * changed, and shows it if it did (ADR-210). Never counted as failed.
+   */
+  unclear: BulkFailure[];
 };
 
 /**
@@ -190,7 +195,7 @@ export type BulkOutcome = {
 export async function runPerComputer(
   ids: readonly string[],
   machineOf: (id: string) => string | null,
-  run: (id: string) => Promise<{ ok: boolean; message?: string }>,
+  run: (id: string) => Promise<{ ok: boolean; message?: string; unclear?: boolean }>,
 ): Promise<BulkOutcome> {
   const queues = new Map<string | null, string[]>();
   for (const id of ids) {
@@ -201,23 +206,26 @@ export async function runPerComputer(
   }
   const accepted = new Set<string>();
   const failed: BulkFailure[] = [];
+  const unclear: BulkFailure[] = [];
   await Promise.all(
     [...queues].map(async ([machine, queue]) => {
       for (const id of queue) {
-        let answer: { ok: boolean; message?: string };
+        let answer: { ok: boolean; message?: string; unclear?: boolean };
         try {
           answer = await run(id);
         } catch (error) {
           answer = { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
         if (answer.ok) accepted.add(id);
-        else failed.push({ id, machine, message: answer.message ?? "" });
+        else (answer.unclear ? unclear : failed).push({ id, machine, message: answer.message ?? "" });
       }
     }),
   );
   const order = new Map(ids.map((id, index) => [id, index]));
-  failed.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
-  return { done: ids.filter((id) => accepted.has(id)), failed };
+  const byOrder = (a: BulkFailure, b: BulkFailure) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
+  failed.sort(byOrder);
+  unclear.sort(byOrder);
+  return { done: ids.filter((id) => accepted.has(id)), failed, unclear };
 }
 
 /**

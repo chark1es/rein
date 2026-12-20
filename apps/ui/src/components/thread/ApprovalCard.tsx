@@ -85,6 +85,9 @@ function ApprovalCardBody({
   const blocked = connection !== "online" || !hostOnline;
   const sending = status === "sending";
   const waiting = blocked || sending;
+  // An answer that went out may have arrived: "Nothing runs until you do"
+  // would not be true, offline or not (ADR-210).
+  const uncertain = status === "unclear" || (blocked && sending);
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
@@ -163,15 +166,16 @@ function ApprovalCardBody({
         </>
       )}
       <div className="q-ask-f">
-        {blocked ? (
-          <span className="q-faint" style={{ fontSize: 12 }}>
-            {t("approval.reconnect")}
-          </span>
-        ) : status === "unclear" ? (
+        {uncertain ? (
           // The answer was written, but the connection dropped before the
-          // reply: the card clears itself if it arrived (ADR-210).
+          // reply: it may already have reached the agent, offline too. The
+          // card clears itself if it arrived (ADR-210).
           <span className="q-faint" style={{ fontSize: 12 }} data-approval-unclear>
             {t("approval.mayNotHaveSent")}
+          </span>
+        ) : blocked ? (
+          <span className="q-faint" style={{ fontSize: 12 }}>
+            {t("approval.reconnect")}
           </span>
         ) : isQuestion || isPlan ? null : (
           <Tip label={t("approval.notAvailable")}>

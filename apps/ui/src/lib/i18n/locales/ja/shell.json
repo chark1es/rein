@@ -62,7 +62,8 @@
   "approval": {
     "approveFailed": "{{host}} に承認を送信できませんでした。",
     "denyFailed": "{{host}} に拒否を送信できませんでした。",
-    "stillPending": "承認はまだ保留中です。"
+    "stillPending": "承認はまだ保留中です。",
+    "noLongerPending": "この承認はもう回答を待っていません。"
   },
   "rewind": {
     "fellBack": "巻き戻しは新しいセッションに切り替わりました",
@@ -717,7 +718,9 @@
     "failed_wake_other": "{{count, number}} 件中 {{done, number}} 件のスレッドのスヌーズを解除しました",
     "failed_pin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドをピン留めしました",
     "failed_unpin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドのピン留めを外しました",
-    "failedOn_other": "{{computer}} の {{count, number}} 件のスレッドは変わりませんでした。"
+    "failedOn_other": "{{computer}} の {{count, number}} 件のスレッドは変わりませんでした。",
+    "unclear_other": "{{count, number}} 件のスレッドが変わっていない可能性があります",
+    "unclearOn_other": "{{computer}} に {{count, number}} 件のスレッドへのリクエストが届かなかった可能性があります。"
   },
   "capture": {
     "attached": "ウィンドウを添付しました",

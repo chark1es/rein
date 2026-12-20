@@ -62,7 +62,8 @@
   "approval": {
     "approveFailed": "无法向 {{host}} 发送批准。",
     "denyFailed": "无法向 {{host}} 发送拒绝。",
-    "stillPending": "审批仍在等待中。"
+    "stillPending": "审批仍在等待中。",
+    "noLongerPending": "这项审批已不再等待回答。"
   },
   "rewind": {
     "fellBack": "回退改用了新的会话",
@@ -717,7 +718,9 @@
     "failed_wake_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消稍后提醒",
     "failed_pin_other": "{{count, number}} 个对话中有 {{done, number}} 个已置顶",
     "failed_unpin_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消置顶",
-    "failedOn_other": "{{computer}} 上有 {{count, number}} 个对话没有变化。"
+    "failedOn_other": "{{computer}} 上有 {{count, number}} 个对话没有变化。",
+    "unclear_other": "{{count, number}} 个对话可能没有变化",
+    "unclearOn_other": "{{count, number}} 个对话的请求可能没有送达 {{computer}}。"
   },
   "capture": {
     "attached": "已附加窗口",

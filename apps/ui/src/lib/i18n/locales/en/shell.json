@@ -62,7 +62,8 @@
   "approval": {
     "approveFailed": "Couldn't send Go to {{host}}.",
     "denyFailed": "Couldn't send Hold to {{host}}.",
-    "stillPending": "The approval is still pending."
+    "stillPending": "The approval is still pending.",
+    "noLongerPending": "The approval is no longer waiting for an answer."
   },
   "rewind": {
     "fellBack": "The rewind fell back to a fresh session",
@@ -738,7 +739,11 @@
     "failed_unpin_one": "The thread was not unpinned",
     "failed_unpin_other": "{{done, number}} of {{count, number}} threads unpinned",
     "failedOn_one": "{{count, number}} thread on {{computer}} did not change.",
-    "failedOn_other": "{{count, number}} threads on {{computer}} did not change."
+    "failedOn_other": "{{count, number}} threads on {{computer}} did not change.",
+    "unclear_one": "{{count, number}} thread may not have changed",
+    "unclear_other": "{{count, number}} threads may not have changed",
+    "unclearOn_one": "The request for {{count, number}} thread may not have reached {{computer}}.",
+    "unclearOn_other": "The request for {{count, number}} threads may not have reached {{computer}}."
   },
   "capture": {
     "attached": "Window attached",

@@ -81,6 +81,7 @@ import {
   openedThreadsForTests,
   openNewThread,
   openThread,
+  pendingApprovalIn,
   pinThread,
   planRewind,
   requestUnpin,
@@ -90,6 +91,7 @@ import {
   restoreHeldReplies,
   retryUnsentMessage,
   rewindThread,
+  runBulkThreadAction,
   sendMessage,
   sendQueuedNow,
   setThreadAutoSettle,
@@ -1532,6 +1534,166 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     expect(sentBodies()).toEqual([
       { type: "interrupt", thread_id: "thread_stop", turn_id: "turn_seen" },
     ]);
+  });
+
+  /** A page of `get_thread` for `threadId` with `events`. */
+  const page = (threadId: string, events: unknown[]) => ({
+    type: "thread",
+    summary: threadSummary({ threadId, host: "atlas" }),
+    events,
+    next_seq: events.length,
+    more: false,
+  });
+  const requested = (threadId: string, seq: number) => ({
+    seq,
+    event: {
+      type: "approval_requested",
+      thread_id: threadId,
+      turn_id: "turn_1",
+      approval_id: "ap_1",
+      kind: "command",
+      prompt: "run the tests?",
+      options: [],
+    },
+  });
+  const resolved = (threadId: string, seq: number) => ({
+    seq,
+    event: {
+      type: "approval_resolved",
+      thread_id: threadId,
+      approval_id: "ap_1",
+      option_id: null,
+      by_device: null,
+    },
+  });
+
+  it("keep an answer that became unclear while a catch-up ran, not the sending state it began with", async () => {
+    seedThread("thread_catchup");
+    let dropAnswer: (error: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          dropAnswer = reject;
+        }),
+    );
+    const answering = respondApproval("thread_catchup", "ap_1", "approve");
+    expect(approvalStatus("thread_catchup")).toBe("sending");
+    // A catch-up starts from the log as it is now: the card is `sending`.
+    let finishPage: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPage = resolve;
+        }),
+    );
+    const loading = loadThread("thread_catchup", 0);
+    // The answer's reply is lost: the card says so.
+    dropAnswer(dropped());
+    await answering;
+    expect(approvalStatus("thread_catchup")).toBe("unclear");
+    // The catch-up's empty replay must not put it back on `sending`.
+    finishPage(page("thread_catchup", []));
+    await loading;
+    expect(approvalStatus("thread_catchup")).toBe("unclear");
+    expect(pendingApprovalIn(getState().logs.thread_catchup)).toBe("ap_1");
+  });
+
+  it("keep an unclear card on a fresh reload while it is pending, and settle it when the replay resolved it", async () => {
+    seedThread("thread_fresh");
+    fake.request.mockRejectedValueOnce(dropped());
+    await respondApproval("thread_fresh", "ap_1", "approve");
+    expect(approvalStatus("thread_fresh")).toBe("unclear");
+
+    fake.request.mockResolvedValueOnce(page("thread_fresh", [requested("thread_fresh", 1)]));
+    await loadThread("thread_fresh", 0, { fresh: true });
+    expect(approvalStatus("thread_fresh")).toBe("unclear");
+
+    fake.request.mockResolvedValueOnce(
+      page("thread_fresh", [requested("thread_fresh", 1), resolved("thread_fresh", 2)]),
+    );
+    await loadThread("thread_fresh", 0, { fresh: true });
+    expect(approvalStatus("thread_fresh")).toBe("resolved");
+  });
+
+  it("say nothing when a refused resend finds its card already resolved by the replay", async () => {
+    seedThread("thread_replay_first");
+    const toastsBefore = shownToasts().length;
+    fake.request.mockImplementationOnce(async () => {
+      store.setState(
+        applyEvent(getState(), resolved("thread_replay_first", 1) as EventEnvelope),
+      );
+      throw new ReinRequestError(protoError("not_found", "approval ap_1 is not pending"));
+    });
+    await respondApproval("thread_replay_first", "ap_1", "approve");
+    expect(approvalStatus("thread_replay_first")).toBe("resolved");
+    expect(shownToasts()).toHaveLength(toastsBefore);
+  });
+
+  it("never call a card the daemon no longer has still pending, and settle it when the replay comes after", async () => {
+    seedThread("thread_refused_first");
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(protoError("not_found", "approval ap_1 is not pending")),
+    );
+    await respondApproval("thread_refused_first", "ap_1", "approve");
+    const toast = lastToast();
+    expect(toast).toMatchObject({ title: "Couldn't send Go to atlas.", variant: "error" });
+    expect(toast?.description).toContain("no longer waiting for an answer");
+    expect(toast?.description).not.toContain("still pending");
+    expect(approvalStatus("thread_refused_first")).toBe("error");
+    store.setState(applyEvent(getState(), resolved("thread_refused_first", 1) as EventEnvelope));
+    expect(approvalStatus("thread_refused_first")).toBe("resolved");
+  });
+
+  it("report a bulk action cut off by a drop as a note, never as threads that did not change", async () => {
+    for (const id of ["bulk_a", "bulk_b"]) seedThread(id);
+    fake.request.mockImplementation(async (body: unknown) => {
+      if ((body as { thread_id?: string }).thread_id === "bulk_b") throw dropped();
+      return { type: "ack" };
+    });
+    try {
+      const toastsBefore = shownToasts().length;
+      const done = await runBulkThreadAction("pin", ["bulk_a", "bulk_b"]);
+      expect([...done]).toEqual(["bulk_a"]);
+      const shown = shownToasts().slice(toastsBefore);
+      expect(shown.filter((toast) => toast.variant === "error")).toEqual([]);
+      expect(shown.some((toast) => toast.title.includes("pinned"))).toBe(false);
+      expect(shown.at(-1)).toMatchObject({
+        variant: "info",
+        title: "1 thread may not have changed",
+      });
+      expect(shown.at(-1)?.description).toContain(
+        "The request for 1 thread may not have reached the host.",
+      );
+    } finally {
+      fake.request.mockImplementation(async () => fake.response.current);
+    }
+  });
+
+  it("report a mixed bulk batch's refusals as failed and its unknown outcomes apart", async () => {
+    for (const id of ["mix_a", "mix_b", "mix_c"]) seedThread(id);
+    fake.request.mockImplementation(async (body: unknown) => {
+      const id = (body as { thread_id?: string }).thread_id;
+      if (id === "mix_b") throw dropped();
+      if (id === "mix_c") {
+        throw new ReinRequestError(protoError("conflict", "it is moving to another computer"));
+      }
+      return { type: "ack" };
+    });
+    try {
+      const toastsBefore = shownToasts().length;
+      await runBulkThreadAction("pin", ["mix_a", "mix_b", "mix_c"]);
+      const shown = shownToasts().slice(toastsBefore);
+      const failed = shown.find((toast) => toast.variant === "error");
+      const unclear = shown.find((toast) => toast.variant === "info");
+      // One refused: "1 of 3 pinned", and only that one counted as unchanged.
+      expect(failed?.title).toBe("1 of 3 threads pinned");
+      expect(failed?.description).toContain("1 thread on the host did not change.");
+      expect(failed?.description).toContain("it is moving to another computer");
+      expect(failed?.description).not.toContain("may not have reached");
+      expect(unclear?.title).toBe("1 thread may not have changed");
+    } finally {
+      fake.request.mockImplementation(async () => fake.response.current);
+    }
   });
 });
 
