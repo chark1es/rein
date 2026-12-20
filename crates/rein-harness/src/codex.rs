@@ -3745,9 +3745,11 @@ done
         assert_eq!(errors(&events), 0, "{events:?}");
         assert_eq!(retries(&events), vec![(Some(1), Some(5))]);
         assert_eq!(native_turns(&events), vec!["turn-1", "turn-2"]);
-        assert!(events.iter().any(
-            |event| matches!(event, HarnessEvent::TextDelta { text } if text == "done")
-        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::TextDelta { text } if text == "done"))
+        );
 
         let starts = fake.turn_starts();
         assert_eq!(starts.len(), 2, "{starts:?}");
@@ -3766,8 +3768,7 @@ done
     /// Five retries at most; then the turn fails with Codex's own words.
     #[tokio::test]
     async fn capacity_retries_end_after_five_with_the_failure() {
-        let mut fake =
-            Fake::start(r#"fail "turn-$n""#, ":", Duration::from_millis(5)).await;
+        let mut fake = Fake::start(r#"fail "turn-$n""#, ":", Duration::from_millis(5)).await;
         let events = fake.until_completed().await;
         assert_eq!(
             retries(&events),

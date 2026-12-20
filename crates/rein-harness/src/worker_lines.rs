@@ -92,13 +92,13 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(64);
         let mut lines = Lines::protocol(reader, Default::default());
         writer.write_all(b"{\"method\":").await.unwrap();
-        let cut = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            lines.next_line(),
-        )
-        .await;
+        let cut =
+            tokio::time::timeout(std::time::Duration::from_millis(50), lines.next_line()).await;
         assert!(cut.is_err(), "half a line is not a line");
-        writer.write_all(b"\"turn/started\"}\nnext\n").await.unwrap();
+        writer
+            .write_all(b"\"turn/started\"}\nnext\n")
+            .await
+            .unwrap();
         assert_eq!(
             lines.next_line().await.unwrap().as_deref(),
             Some("{\"method\":\"turn/started\"}")

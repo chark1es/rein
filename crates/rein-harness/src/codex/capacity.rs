@@ -22,9 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::transport::Transport;
-use super::{
-    REQUEST_TIMEOUT, SharedState, encode_frame, id_key, lock, send_interrupt,
-};
+use super::{REQUEST_TIMEOUT, SharedState, encode_frame, id_key, lock, send_interrupt};
 use crate::{HarnessEvent, TransportCloseKind};
 use rein_protocol::AgentState;
 
@@ -284,6 +282,9 @@ mod tests {
             panic!("a retry notice");
         };
         assert!(message.contains("at capacity"), "{message}");
-        assert_eq!((attempt, max_attempts, delay_ms), (Some(2), Some(5), Some(4_000)));
+        assert_eq!(
+            (attempt, max_attempts, delay_ms),
+            (Some(2), Some(5), Some(4_000))
+        );
     }
 }
