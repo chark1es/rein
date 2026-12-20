@@ -71,6 +71,7 @@ import {
   setThreadContinueAfterRestart,
   snoozeThread,
   threadArrangeSupported,
+  threadDaemonNow,
   threadLifecycleFor,
   unsettleThread,
   useApp,
@@ -110,7 +111,8 @@ export function ThreadMenuItems({
   const arrange = useApp((state) => threadArrangeSupported(state));
   // A subagent's child is never continued on its own: its parent decides.
   const restarts = useApp((state) => restartContinueSupported(state)) && !thread.parent_thread_id;
-  const model = threadMenuModel(thread, { now, lifecycle });
+  const daemonNow = useApp((state) => threadDaemonNow(thread.thread_id, now, state));
+  const model = threadMenuModel(thread, { now, lifecycle, daemonNow });
   const configured = useSnoozePresets();
   const presets = useMemo(() => resolveSnoozePresets(new Date(now), configured), [now, configured]);
   const snoozeLabel = useSnoozeLabel();

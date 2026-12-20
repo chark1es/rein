@@ -54,6 +54,7 @@ import { type CommandId, isApplePlatform } from "@/lib/keybindings";
 import {
   openThread,
   prefetchThread,
+  threadDaemonNow,
   threadLifecycleFor,
   unsettleThread,
   useApp,
@@ -336,6 +337,9 @@ function ThreadRowView({
   // The row's own computer decides what it offers (ADR-115): another
   // computer's daemon may be older or newer than the one in front.
   const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
+  // The list's clock on this thread's own daemon's clock, for the times that
+  // daemon stamped (its last activity, the queued-turn window).
+  const daemonNow = useApp((state) => threadDaemonNow(thread.thread_id, now, state));
   // Picked for a bulk action (ADR-146); a row re-renders only when its own
   // answer changes.
   const picked = useThreadPicked(thread.thread_id);
@@ -357,7 +361,7 @@ function ThreadRowView({
     : resumeAt && limited
       ? t("row.resumes", { time: absoluteTime(resumeAt) })
       : t(`row.status.${status.key}`, { rate: status.rate, what: status.what });
-  const model = threadMenuModel(thread, { now, lifecycle });
+  const model = threadMenuModel(thread, { now, lifecycle, daemonNow });
   // The harness shows as its logo at the end of line 2, so its name no longer
   // crowds out the project and branch.
   // The computer names itself already; its host is said only when it is
@@ -533,7 +537,7 @@ function ThreadRowView({
                 />
               ) : null}
               <RowLoadMark rowId={thread.thread_id} />
-              <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
+              <span className="q-row-time q-num">{formatAge(thread.last_activity, daemonNow)}</span>
             </span>
             <span className="q-row-l2">
               {machine ? (

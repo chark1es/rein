@@ -160,6 +160,20 @@ describe("planBulk", () => {
     expect(result.pin).toEqual(["t_1@@machine:desk", "t_1@@machine:laptop"]);
   });
 
+  it("measures each thread's queued-turn window on its own daemon's clock", () => {
+    // The laptop's clock runs 5 minutes behind this device's. A message it
+    // stamped a minute ago (its clock) is still about to start its turn
+    // there, so its daemon would refuse a snooze; this device's clock alone
+    // would call it 6 minutes old and offer Snooze.
+    const sent = idle({
+      thread_id: "t_1",
+      last_user_message_at: new Date(NOW - 6 * 60_000).toISOString(),
+    });
+    const target = { id: "t_1@@machine:laptop", thread: sent, lifecycle: true };
+    expect(planBulk([target], { now: NOW }).snooze).toEqual(["t_1@@machine:laptop"]);
+    expect(planBulk([{ ...target, daemonNow: NOW - 5 * 60_000 }], { now: NOW }).snooze).toEqual([]);
+  });
+
   it("leaves out of Snooze a thread with a guest message waiting", () => {
     const guest = idle({ thread_id: "guest", pending_guest_requests: 1 });
     expect(plan([guest]).snooze).toEqual([]);

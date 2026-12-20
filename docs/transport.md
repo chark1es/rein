@@ -849,6 +849,16 @@ probe and its latency figure use `ping` with such a daemon, so a slow forge
 call or search no longer makes a live link look dead. With an older daemon the
 probe asks `list_hosts`, which waits its turn, and the paragraph below applies.
 
+A daemon's `hello` carries its clock (`daemon_now`). The client keeps the
+offset from its own clock, nearest zero within the hello's round trip, and
+compares that daemon's timestamps on it (a thread's age, the queued-turn
+window that decides whether Snooze is offered). A live `turn_started` stamped
+later than the offset allows raises it: a WSL or VM clock that caught up
+after its host slept is corrected without a new hello. Replayed events never
+move it. A daemon that omits `daemon_now` leaves the client on its own clock.
+The liveness probe (`ping`) carries no time; it answers `Ack`, which older
+clients expect.
+
 A `list_threads` answer names the journal head the daemon read before the
 summaries (`head_seq`). The app folds any events that arrived before the
 answer, then keeps each row it holds from an event above that head instead of

@@ -58,6 +58,7 @@ vi.mock("@/lib/store/appStore", () => ({
   setThreadAutoSettle: vi.fn(),
   snoozeThread: vi.fn(),
   threadLifecycleSupported: () => true,
+  threadDaemonNow: (_id: string, now: number) => now,
   toggleSettle: vi.fn(),
   wakeThread: vi.fn(),
   togglePanel: vi.fn(),
