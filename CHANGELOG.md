@@ -98,6 +98,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **The MCP server editor never brings back, overwrites or copies a server.** Saving an editor
+  opened before the server was removed elsewhere no longer recreates it, **Add** with a name that
+  is already used no longer replaces that server's command and credentials, a rename no longer
+  leaves the old server behind (or overwrites one with the new name), and a harness or computer
+  switch flipped elsewhere is no longer switched back by a save. The editor says when the server
+  is gone or changed and offers **Reload**. Older daemons keep the old save, checked against a
+  fresh list first. See [docs/mcp.md](docs/mcp.md).
+
 - **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
   a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
   copy), a link
