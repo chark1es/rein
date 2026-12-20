@@ -49,6 +49,7 @@ const MAX_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_HASH_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The most symbolic links one [`content_changes`] call compares.
+#[cfg(unix)]
 const MAX_LINKS: usize = 256;
 
 /// A hooks directory that cannot exist: no repository hook runs.
@@ -1160,6 +1161,7 @@ mod tests {
 
     /// The unstaged paths a status read finds through a fresh private index
     /// from `workspace`, and whether its refresh finished.
+    #[cfg(unix)]
     fn unstaged_through(workspace: &Path) -> (Vec<String>, bool) {
         let read = refreshed_index(workspace, Duration::from_secs(20)).expect("private index");
         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
