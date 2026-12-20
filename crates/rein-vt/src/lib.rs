@@ -10,16 +10,20 @@
 //! every byte the process ever wrote.
 //!
 //! Snapshot rules (ADR-007, T3 Code §4, ADR-197):
-//! - the primary grid is serialised first: scrollback, then the screen;
-//! - under a full-screen program, `ESC[?1049h` and the alternate screen follow,
-//!   so the shell's scrollback survives and the program's exit restores it;
+//! - a CAN first, so a viewer's parser abandons a sequence the output before
+//!   the snapshot left open without acting on it;
+//! - the primary grid is serialised next: scrollback, then the screen;
+//! - under a full-screen program the shell's cursor and pen are placed,
+//!   `ESC[?1049h` saves them, and the alternate screen follows, so the shell's
+//!   scrollback survives and the program's exit restores it;
 //! - then the state a program set: scroll region, input modes (cursor keys,
 //!   keypad, mouse, focus, bracketed paste), wrap/origin/insert, cursor
 //!   visibility and style, and the title;
 //! - the cursor is placed last, followed by the pen (current colours) and the
 //!   escape sequence or UTF-8 character the output stopped in the middle of;
 //! - at most [`MAX_SCROLLBACK_LINES`] lines and [`MAX_SNAPSHOT_BYTES`] bytes,
-//!   trimming the oldest lines first.
+//!   trimming the oldest lines first, then the full-screen program's lowest
+//!   rows; the state is always kept.
 //!
 //! A snapshot is bytes, not text: the unfinished tail may end inside a UTF-8
 //! character, which the next output chunk completes.
@@ -55,11 +59,13 @@ pub const CRATE_NAME: &str = "rein-vt";
 /// A wide terminal keeps fewer lines; see [`scrollback_lines`].
 pub const MAX_SCROLLBACK_LINES: usize = 5_000;
 
-/// Memory one terminal's scrollback may use (16 MiB).
+/// Cells one terminal's scrollback may retain, in bytes (16 MiB).
 ///
 /// `alacritty_terminal` stores every row at full width, so a line cap alone
 /// let a 1,000-column terminal keep about 120 MB (t3code #9748 bounds history
-/// by bytes for the same reason).
+/// by bytes for the same reason). This budgets the retained lines; the
+/// backend also allocates up to 1,000 rows ahead as its ring grows, so the
+/// allocation can be larger.
 pub const SCROLLBACK_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum size of one serialised snapshot, in bytes (8 MiB).
@@ -102,14 +108,22 @@ pub fn scrollback_lines(cols: u16) -> usize {
 
 /// A snapshot as text, for a channel that only carries strings.
 ///
-/// A character still split at the very end is left out: the next output
-/// chunk carries the rest, so a client shows at most one replacement
-/// character. Any other invalid byte becomes U+FFFD.
+/// A character still split at the very end is left out (see
+/// [`snapshot_text_and_rest`]). Any other invalid byte becomes U+FFFD.
 pub fn snapshot_text(bytes: Vec<u8>) -> String {
+    snapshot_text_and_rest(bytes).0
+}
+
+/// A snapshot as text, and the leading bytes of a character still split at
+/// its very end.
+///
+/// Text cannot carry those bytes. A sender that puts them in front of the
+/// next output it sends as bytes lets the client decode the character whole.
+pub fn snapshot_text_and_rest(bytes: Vec<u8>) -> (String, Vec<u8>) {
     match String::from_utf8(bytes) {
-        Ok(text) => text,
+        Ok(text) => (text, Vec::new()),
         Err(error) => {
-            let bytes = error.into_bytes();
+            let mut bytes = error.into_bytes();
             let mut end = bytes.len();
             for back in 1..=bytes.len().min(3) {
                 let start = bytes.len() - back;
@@ -121,7 +135,8 @@ pub fn snapshot_text(bytes: Vec<u8>) -> String {
                     break;
                 }
             }
-            String::from_utf8_lossy(&bytes[..end]).into_owned()
+            let rest = bytes.split_off(end);
+            (String::from_utf8_lossy(&bytes).into_owned(), rest)
         }
     }
 }
@@ -214,24 +229,33 @@ impl AlacrittyVt {
         self.term.grid().cursor.point
     }
 
+    /// Copies the shell's grid from under a full-screen program.
+    ///
+    /// `alacritty_terminal` only exposes the active grid, so the primary grid
+    /// is reached by swapping it in and back again. Swapping in again clears
+    /// the alternate grid and copies the primary cursor into it, so the copy
+    /// taken first is put back. The one lasting effect is that the primary
+    /// grid's saved cursor becomes its cursor; entering the alternate screen
+    /// set it so, and [`TerminalModel::resize`] keeps it so (see there), so
+    /// the swap changes nothing.
+    fn primary_under_alternate(&mut self) -> (Grid<Cell>, Grid<Cell>) {
+        let alternate = self.term.grid().clone();
+        self.term.swap_alt();
+        let primary = self.term.grid().clone();
+        self.term.swap_alt();
+        *self.term.grid_mut() = alternate.clone();
+        (primary, alternate)
+    }
+
     /// Copies the current state so rendering can proceed while new bytes
     /// arrive.
     ///
-    /// Takes `&mut self` because `alacritty_terminal` only exposes the active
-    /// grid: under a full-screen program the primary grid (the shell and its
-    /// scrollback) is reached by swapping it in for the copy and back again.
+    /// Takes `&mut self` because under a full-screen program the primary grid
+    /// (the shell and its scrollback) is reached by swapping grids.
     pub fn capture(&mut self) -> SnapshotGrid {
         let mode = *self.term.mode();
         let (primary, alternate) = if mode.contains(TermMode::ALT_SCREEN) {
-            let alternate = self.term.grid().clone();
-            self.term.swap_alt();
-            let primary = self.term.grid().clone();
-            // Swapping in again clears the alternate grid and copies the
-            // primary cursor into it, so put the copy back. The primary grid's
-            // saved cursor becomes its cursor, which is what entering the
-            // alternate screen set it to.
-            self.term.swap_alt();
-            *self.term.grid_mut() = alternate.clone();
+            let (primary, alternate) = self.primary_under_alternate();
             (primary, Some(alternate))
         } else {
             (self.term.grid().clone(), None)
@@ -242,9 +266,10 @@ impl AlacrittyVt {
             alternate,
             mode,
             cursor_style,
+            blink: self.pending.blink(),
             title: TerminalModel::title(self),
             region: self.pending.region(),
-            pending: self.pending.tail().to_vec(),
+            pending: self.pending.tail(),
         }
     }
 }
@@ -257,6 +282,8 @@ pub struct SnapshotGrid {
     alternate: Option<Grid<Cell>>,
     mode: TermMode,
     cursor_style: CursorStyle,
+    /// Cursor blinking a program set with `?12h` / `?12l`.
+    blink: Option<bool>,
     title: Option<String>,
     /// The scroll region, when it is not the whole screen.
     region: Option<(usize, usize)>,
@@ -266,12 +293,16 @@ pub struct SnapshotGrid {
 
 impl SnapshotGrid {
     /// Renders at most the requested bytes, trimming the oldest lines first.
+    ///
+    /// Under a full-screen program whose screen alone does not fit, the
+    /// shell's lines all go and then the program's lowest rows, but the state
+    /// after them (modes, cursor, the unfinished sequence) is always kept.
     pub fn render_capped(&self, max_bytes: usize) -> Vec<u8> {
         let max_bytes = max_bytes.min(MAX_SNAPSHOT_BYTES);
         let grid = &self.primary;
         let total_lines = (grid.bottommost_line().0 - grid.topmost_line().0 + 1) as usize;
         let keep = total_lines.min(MAX_SCROLLBACK_LINES);
-        let rendered = self.render(keep);
+        let rendered = self.render(keep, usize::MAX);
         if rendered.len() <= max_bytes {
             return rendered;
         }
@@ -285,25 +316,44 @@ impl SnapshotGrid {
         let mut high = keep.max(fewest);
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            if self.render(mid).len() <= max_bytes {
+            if self.render(mid, usize::MAX).len() <= max_bytes {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        let final_render = self.render(low);
+        let final_render = self.render(low, usize::MAX);
         if final_render.len() <= max_bytes {
-            final_render
-        } else {
-            // Even a single line is too large (a viewer asked for 1000 columns
-            // and the line is full of wide characters). Cut on a char boundary.
-            truncate_on_char_boundary(final_render, max_bytes)
+            return final_render;
         }
+        if let Some(alternate) = &self.alternate {
+            // The program's screen alone is too large (a 1,000-column screen
+            // with a colour per cell). Keep whole rows from the top, never
+            // the state behind them.
+            let mut low = 0;
+            let mut high = alternate.screen_lines();
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                if self.render(0, mid).len() <= max_bytes {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            let rows = self.render(0, low);
+            if rows.len() <= max_bytes {
+                return rows;
+            }
+        }
+        // Even the state does not fit (a viewer asked for a tiny budget, or a
+        // single line full of wide characters). Cut on a char boundary.
+        truncate_on_char_boundary(final_render, max_bytes)
     }
 
-    /// Renders the newest `lines` lines of the primary grid, the alternate
-    /// screen if one is active, and the terminal state.
-    fn render(&self, lines: usize) -> Vec<u8> {
+    /// Renders the newest `lines` lines of the primary grid, the first
+    /// `alternate_rows` rows of the alternate screen if one is active, and
+    /// the terminal state.
+    fn render(&self, lines: usize, alternate_rows: usize) -> Vec<u8> {
         let primary = &self.primary;
         let bottom = primary.bottommost_line();
         let last_column = primary.last_column();
@@ -312,6 +362,10 @@ impl SnapshotGrid {
             ((primary.columns() + 8) * (lines + screen.screen_lines())).max(64),
         );
         let mut style = Style::default();
+        // xterm's `reset()` keeps its parser, so a viewer may still be inside
+        // a sequence the output before this snapshot left open. CAN abandons
+        // it without acting on it; ESC would end an OSC or DCS and run it.
+        out.push('\x18');
         out.push_str("\x1b[0m");
 
         let start = Line(bottom.0 - lines as i32 + 1);
@@ -326,25 +380,27 @@ impl SnapshotGrid {
         if lines > 0 {
             reset_style(&mut out, &mut style);
         }
-        // A client shows the newest screen-height of what it was sent. When
-        // fewer lines than that fit the budget they sit at the top instead, so
-        // rows are counted from the first line sent.
+        // When fewer lines than a screen fit the budget they sit at the top
+        // of the client, so rows are counted from the first line sent.
         let offset = if lines > 0 { start.0.max(0) } else { 0 };
 
         if let Some(alternate) = &self.alternate {
-            // Entering the alternate screen saves the cursor, and leaving it
-            // restores the shell's screen with the cursor where it was.
+            // Entering the alternate screen saves the cursor and the pen, and
+            // leaving it restores the shell's screen with both as they were.
             if lines > 0 {
                 let point = primary.cursor.point;
-                push_cup(
-                    &mut out,
-                    (point.line.0 - offset).max(0) + 1,
-                    point.column.0 + 1,
-                );
+                push_cursor_up(&mut out, bottom.0 - point.line.0, point.column.0 + 1);
+            }
+            let pen = Style::of(&primary.cursor.template);
+            if pen != Style::default() {
+                write_sgr(&mut out, pen);
             }
             out.push_str("\x1b[?1049h");
+            // xterm keeps the pen across the switch; the program's screen is
+            // drawn from the default.
+            reset_style(&mut out, &mut style);
             let last_column = alternate.last_column();
-            for row in 0..alternate.screen_lines() {
+            for row in 0..alternate.screen_lines().min(alternate_rows) {
                 let line = Line(row as i32);
                 if line_is_blank(alternate, line, last_column) {
                     continue;
@@ -353,9 +409,9 @@ impl SnapshotGrid {
                 render_line(alternate, line, last_column, &mut style, &mut out);
             }
             reset_style(&mut out, &mut style);
-            self.render_state(&mut out, alternate, 0);
+            self.render_state(&mut out, alternate, Placement::Screen);
         } else {
-            self.render_state(&mut out, primary, offset);
+            self.render_state(&mut out, primary, Placement::Primary { bottom, offset });
         }
 
         let mut bytes = out.into_bytes();
@@ -365,12 +421,15 @@ impl SnapshotGrid {
 
     /// Appends the state a program set, then the cursor and the pen.
     ///
-    /// `offset` is the model line shown on the client's first row. Only modes
-    /// xterm.js implements are restored.
-    fn render_state(&self, out: &mut String, screen: &Grid<Cell>, offset: i32) {
+    /// Only modes xterm.js implements are restored.
+    fn render_state(&self, out: &mut String, screen: &Grid<Cell>, placement: Placement) {
         let mode = self.mode;
         // The region and origin mode only line up with the screen when the
         // client shows the model's screen rows.
+        let offset = match placement {
+            Placement::Screen => 0,
+            Placement::Primary { offset, .. } => offset,
+        };
         let aligned = offset == 0;
         let region = self.region.filter(|_| aligned);
         if let Some((top, bottom)) = region {
@@ -387,24 +446,36 @@ impl SnapshotGrid {
             0
         };
         let cursor = &screen.cursor;
-        let row = (cursor.point.line.0 - offset - origin_top).max(0) + 1;
         let column = cursor.point.column;
-        if cursor.input_needs_wrap && mode.contains(TermMode::LINE_WRAP) {
-            // The cursor waits past the last column for the next character to
-            // wrap. Printing the last cell again puts the client in the same
-            // state, which no cursor movement can.
+        let wrap_cell = (cursor.input_needs_wrap && mode.contains(TermMode::LINE_WRAP)).then(|| {
             let cell = &screen[cursor.point.line][column];
-            let (column, cell) = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && column.0 > 0 {
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && column.0 > 0 {
                 (column - 1, &screen[cursor.point.line][column - 1])
             } else {
                 (column, cell)
-            };
-            push_cup(out, row, column.0 + 1);
+            }
+        });
+        let column = wrap_cell.map_or(column, |(column, _)| column);
+        match placement {
+            // The shell's screen without a region: the client's cursor sits
+            // on the last line sent, so move from there. That holds whatever
+            // the client's height; the daemon sizes the terminal to the
+            // smallest viewer, and a taller one shows more lines above.
+            Placement::Primary { bottom, .. } if region.is_none() && !origin => {
+                push_cursor_up(out, bottom.0 - cursor.point.line.0, column.0 + 1);
+            }
+            _ => {
+                let row = (cursor.point.line.0 - offset - origin_top).max(0) + 1;
+                push_cup(out, row, column.0 + 1);
+            }
+        }
+        if let Some((_, cell)) = wrap_cell {
+            // The cursor waits past the last column for the next character to
+            // wrap. Printing the last cell again puts the client in the same
+            // state, which no cursor movement can.
             write_sgr(out, Style::of(cell));
             push_cell(out, cell);
             write_sgr(out, Style::default());
-        } else {
-            push_cup(out, row, column.0 + 1);
         }
 
         let mut set: Vec<u16> = Vec::new();
@@ -423,9 +494,6 @@ impl SnapshotGrid {
         }
         if mode.contains(TermMode::FOCUS_IN_OUT) {
             set.push(1004);
-        }
-        if mode.contains(TermMode::UTF8_MOUSE) {
-            set.push(1005);
         }
         if mode.contains(TermMode::SGR_MOUSE) {
             set.push(1006);
@@ -453,9 +521,12 @@ impl SnapshotGrid {
                 shape: CursorShape::HollowBlock,
                 blinking,
             } => {
-                // No program chose a shape; `?12h` turned blinking on.
-                if blinking {
-                    out.push_str("\x1b[?12h");
+                // No program chose a shape. A client's own default may blink
+                // or not, so only an explicit `?12h` or `?12l` is restored.
+                match self.blink.or(blinking.then_some(true)) {
+                    Some(true) => out.push_str("\x1b[?12h"),
+                    Some(false) => out.push_str("\x1b[?12l"),
+                    None => {}
                 }
             }
             CursorStyle { shape, blinking } => {
@@ -517,6 +588,14 @@ impl TerminalModel for AlacrittyVt {
         // region.
         self.term.resize(DimensionsPair::new(cols, rows));
         self.pending.resize(usize::from(rows));
+        if self.alternate_screen() {
+            // Reflow moves the shell's cursor and its saved cursor apart (a
+            // cursor waiting to wrap is advanced, the saved copy is not).
+            // Entering the alternate screen made them equal, and a capture
+            // makes them equal again; doing it here, on every resize, means a
+            // snapshot never changes how the terminal goes on.
+            let _ = self.primary_under_alternate();
+        }
     }
 
     fn snapshot(&mut self) -> Vec<u8> {
@@ -613,6 +692,24 @@ fn truncate_on_char_boundary(mut bytes: Vec<u8>, max: usize) -> Vec<u8> {
 /// Moves the cursor to a one-based row and column.
 fn push_cup(out: &mut String, row: i32, column: usize) {
     let _ = write!(out, "\x1b[{row};{column}H");
+}
+
+/// Moves the cursor `up` lines and to a one-based column.
+fn push_cursor_up(out: &mut String, up: i32, column: usize) {
+    if up > 0 {
+        let _ = write!(out, "\x1b[{up}A");
+    }
+    let _ = write!(out, "\x1b[{column}G");
+}
+
+/// Where the cursor's row is counted from.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// The alternate screen, drawn from the client's top row.
+    Screen,
+    /// The shell's screen after `offset`'s lines were sent, ending at
+    /// `bottom`.
+    Primary { bottom: Line, offset: i32 },
 }
 
 /// One `CSI ? … h` or `l` for every listed DEC private mode.
@@ -891,7 +988,7 @@ mod tests {
         assert!(snapshot.contains("hello"));
         assert!(snapshot.contains("world"));
         // Cursor is on row 2 (zero-based 1), column 5.
-        assert!(snapshot.contains("\x1b[2;6H"), "{snapshot:?}");
+        assert_eq!(replayed(&mut model).cursor(), (5, 1));
     }
 
     #[test]
@@ -997,6 +1094,117 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_after_a_resize_under_a_full_screen_program_changes_nothing() {
+        // Reflow advances the shell's cursor off the old margin but leaves
+        // its saved cursor waiting to wrap; a capture must not tell them
+        // apart from a model nobody watched.
+        let script = |model: &mut AlacrittyVt| {
+            feed(model, "12345");
+            feed(model, "\x1b[?1049hprogram");
+            model.resize(8, 4);
+        };
+        let mut watched = AlacrittyVt::new(5, 4);
+        let mut untouched = AlacrittyVt::new(5, 4);
+        script(&mut watched);
+        script(&mut untouched);
+        let _ = watched.snapshot();
+        for model in [&mut watched, &mut untouched] {
+            feed(model, "\x1b[?1049l\x1b8X");
+        }
+        assert_eq!(text(&mut watched), text(&mut untouched));
+        assert_eq!(watched.cursor(), untouched.cursor());
+        // A resize back and another snapshot change nothing either.
+        for model in [&mut watched, &mut untouched] {
+            feed(model, "\x1b[?1049hagain");
+            model.resize(5, 4);
+        }
+        let _ = watched.snapshot();
+        for model in [&mut watched, &mut untouched] {
+            feed(model, "\x1b[?1049l\x1b8Y");
+        }
+        assert_eq!(text(&mut watched), text(&mut untouched));
+        assert_eq!(watched.cursor(), untouched.cursor());
+    }
+
+    #[test]
+    fn a_taller_viewer_gets_the_cursor_on_the_shell_s_line() {
+        // The daemon sizes the terminal to the smallest viewer; a desktop
+        // taller than the phone shows more lines above the screen.
+        let mut model = AlacrittyVt::new(20, 3);
+        feed(&mut model, "a\r\nb\r\nc\r\nd\r\nprompt$ ");
+        for rows in [3, 5, 8] {
+            let mut client = AlacrittyVt::new(20, rows);
+            client.feed(&model.snapshot());
+            let (column, row) = client.cursor();
+            assert_eq!(column, 8, "rows={rows}");
+            let grid = client.term.grid();
+            let line: String = (0..grid.columns())
+                .map(|column| grid[Line(i32::from(row))][Column(column)].c)
+                .collect();
+            assert_eq!(line.trim_end(), "prompt$", "rows={rows}");
+        }
+        // More history than the tall viewer's height scrolls it to the bottom.
+        let mut long = AlacrittyVt::new(20, 3);
+        for index in 0..20 {
+            feed(&mut long, &format!("line-{index}\r\n"));
+        }
+        feed(&mut long, "prompt$ ");
+        let mut client = AlacrittyVt::new(20, 6);
+        client.feed(&long.snapshot());
+        assert_eq!(client.cursor(), (8, 5));
+
+        // Under a full-screen program, leaving it returns to the prompt.
+        feed(&mut model, "\x1b[?1049h\x1b[2;2Hprogram");
+        for rows in [3, 5] {
+            let mut client = AlacrittyVt::new(20, rows);
+            client.feed(&model.snapshot());
+            client.feed(b"\x1b[?1049lX");
+            let (column, row) = client.cursor();
+            let grid = client.term.grid();
+            let line: String = (0..grid.columns())
+                .map(|column| grid[Line(i32::from(row))][Column(column)].c)
+                .collect();
+            assert_eq!(line.trim_end(), "prompt$ X", "rows={rows}");
+            assert_eq!(column, 9, "rows={rows}");
+        }
+    }
+
+    #[test]
+    fn leaving_a_full_screen_program_restores_the_shell_s_pen() {
+        let client = assert_continues(
+            20,
+            4,
+            &[b"plain\r\n\x1b[31m", b"\x1b[?1049h\x1b[32mgreen"],
+            b"\x1b[?1049lX",
+        );
+        assert_eq!(ColorKey::from(cell_with(&client, 'X').fg), ColorKey::Indexed(1));
+        // The program's screen is drawn from the default pen, not the shell's.
+        let mut model = AlacrittyVt::new(20, 4);
+        feed(&mut model, "\x1b[31m\x1b[?1049h\x1b[0mplain");
+        let mut client = replayed(&mut model);
+        assert_eq!(cell_with(&client, 'p').fg, Color::Named(NamedColor::Foreground));
+        feed(&mut model, "\x1b[?1049lX");
+        feed(&mut client, "\x1b[?1049lX");
+        assert_eq!(ColorKey::from(cell_with(&client, 'X').fg), ColorKey::Indexed(1));
+        assert_eq!(text(&mut client), text(&mut model));
+    }
+
+    #[test]
+    fn a_snapshot_starts_by_cancelling_an_open_sequence() {
+        // A viewer's xterm keeps its parser across `reset()`. Had the output
+        // before the snapshot left a DECRQSS open, a leading ESC would end
+        // it and xterm would answer; CAN abandons it.
+        let mut model = AlacrittyVt::new(20, 3);
+        assert!(model.snapshot().starts_with(b"\x18\x1b[0m"));
+        feed(&mut model, "\x1bP$qm");
+        let snapshot = model.snapshot();
+        assert!(snapshot.starts_with(b"\x18"));
+        assert!(snapshot.ends_with(b"\x1bP$qm"));
+        // xterm.js aborts an open OSC or DCS on CAN without running it; the
+        // UI's terminal-reply tests check that against a real xterm.
+    }
+
+    #[test]
     fn modes_survive_a_snapshot() {
         let mut model = AlacrittyVt::new(40, 12);
         feed(&mut model, "shell\r\n");
@@ -1034,11 +1242,13 @@ mod tests {
     #[test]
     fn the_other_mouse_and_cursor_modes_survive_a_snapshot() {
         for setup in [
-            "\x1b[?1000h\x1b[?1005h",
+            "\x1b[?1000h",
             "\x1b[?1003h",
             "\x1b[2 q",
             "\x1b[?12h",
+            "\x1b[?12l",
             "\x1b[4 q\x1b[?12h",
+            "\x1b[4 q\x1b[?12l",
         ] {
             let mut model = AlacrittyVt::new(20, 4);
             feed(&mut model, setup);
@@ -1052,7 +1262,33 @@ mod tests {
         }
         // A fresh terminal adds no state at all.
         let mut fresh = AlacrittyVt::new(20, 4);
-        assert_eq!(fresh.snapshot(), b"\x1b[0m\r\n\r\n\r\n\x1b[0m\x1b[1;1H");
+        assert_eq!(
+            fresh.snapshot(),
+            b"\x18\x1b[0m\r\n\r\n\r\n\x1b[0m\x1b[3A\x1b[1G"
+        );
+        // xterm.js 6 does not implement UTF-8 mouse encoding, so it is not
+        // written.
+        let mut utf8_mouse = AlacrittyVt::new(20, 4);
+        feed(&mut utf8_mouse, "\x1b[?1000;1005h");
+        let snapshot = text(&mut utf8_mouse);
+        assert!(snapshot.contains("\x1b[?1000h") && !snapshot.contains("1005"));
+    }
+
+    #[test]
+    fn an_explicitly_steady_cursor_stays_steady() {
+        // Without a shape, `?12l` is the program's choice; a client whose
+        // own default blinks must be told.
+        let mut steady = AlacrittyVt::new(20, 4);
+        feed(&mut steady, "\x1b[?12l");
+        assert!(text(&mut steady).contains("\x1b[?12l"));
+        let mut blinking = AlacrittyVt::new(20, 4);
+        feed(&mut blinking, "\x1b[?12l\x1b[?12h");
+        let snapshot = text(&mut blinking);
+        assert!(snapshot.contains("\x1b[?12h") && !snapshot.contains("\x1b[?12l"));
+        // Unset, the client keeps its own default.
+        let mut unset = AlacrittyVt::new(20, 4);
+        feed(&mut unset, "\x1b[?12l\x1b[0 q");
+        assert!(!text(&mut unset).contains("?12"));
     }
 
     #[test]
@@ -1246,6 +1482,41 @@ mod tests {
     }
 
     #[test]
+    fn a_full_screen_program_larger_than_the_budget_keeps_its_state() {
+        let mut model = AlacrittyVt::new(80, 8);
+        feed(&mut model, "shell\r\n");
+        feed(&mut model, "\x1b[?1049h\x1b[?1000;2004h");
+        // Every cell its own colour, so each row is large.
+        for row in 0..8 {
+            let mut line = format!("\x1b[{};1H\x1b[0mR{row}", row + 1);
+            for column in 2..80 {
+                line.push_str(&format!("\x1b[38;2;{row};{column};9mx"));
+            }
+            feed(&mut model, &line);
+        }
+        feed(&mut model, "\x1b[4;6H\x1b]0;unfinished");
+        let grid = model.capture();
+        let state = grid.render(0, 0);
+        let screen = grid.render(0, usize::MAX);
+        assert!(screen.len() > state.len() + 1_000);
+        let budget = state.len() + (screen.len() - state.len()) / 2;
+        let capped = grid.render_capped(budget);
+        assert!(capped.len() <= budget);
+        let capped_text = String::from_utf8(capped.clone()).unwrap();
+        // The first rows are whole, the last are gone, and the state after
+        // them survives: mouse, paste, the cursor and the unfinished title.
+        assert!(capped_text.contains("R0") && !capped_text.contains("R7"));
+        assert!(capped_text.contains("\x1b[?1000;2004h"));
+        assert!(capped.ends_with(b"\x1b]0;unfinished"));
+        let mut client = AlacrittyVt::new(80, 8);
+        client.feed(&capped);
+        assert_eq!(client.cursor(), model.cursor());
+        assert_eq!(*client.term.mode(), *model.term.mode());
+        client.feed(b"\x07");
+        assert_eq!(client.title().as_deref(), Some("unfinished"));
+    }
+
+    #[test]
     fn wide_characters_are_not_duplicated() {
         let mut model = AlacrittyVt::new(20, 4);
         feed(&mut model, "日本語");
@@ -1261,5 +1532,15 @@ mod tests {
         assert_eq!(snapshot_text(bytes), "ok \u{fffd} ");
         assert_eq!(snapshot_text("日本語".as_bytes().to_vec()), "日本語");
         assert_eq!(snapshot_text(b"\x1b]0;ti".to_vec()), "\x1b]0;ti");
+        let mut split = b"caf".to_vec();
+        split.push("é".as_bytes()[0]);
+        assert_eq!(
+            snapshot_text_and_rest(split),
+            ("caf".to_owned(), "é".as_bytes()[..1].to_vec())
+        );
+        assert_eq!(
+            snapshot_text_and_rest(b"ok".to_vec()),
+            ("ok".to_owned(), Vec::new())
+        );
     }
 }
