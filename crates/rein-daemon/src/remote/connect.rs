@@ -1291,11 +1291,17 @@ impl ConnectClient {
         Ok(lenient_machines(machines))
     }
 
-    /// Builds the authenticated `/relay` WebSocket URL.
+    /// Builds the authenticated `/relay` WebSocket URL for a client that
+    /// reads only JSON frames.
     ///
     /// The proof is in the query string because WebSocket clients cannot set
     /// arbitrary headers from a browser; the daemon is native but uses the same
     /// shape as the web client.
+    ///
+    /// The URL does not ask for binary `data` frames: a socket that asks gets
+    /// them as binary messages, which a JSON-only reader would skip. The
+    /// daemon's own relay link reads both and uses
+    /// [`Self::binary_relay_websocket_url`] (ADR-211).
     pub async fn relay_websocket_url(&self) -> Result<String> {
         let base = self.base_url()?;
         let token = self.fresh_access_token().await?;
@@ -1328,11 +1334,20 @@ impl ConnectClient {
             // relay fails closed for a marked socket whose hello is late, and
             // keeps the legacy upload path only for a socket without it.
             query.append_pair("hello", "1");
-            // This daemon reads `data` frames as binary messages, and sends
-            // its own that way once the relay has (ADR-211). An older relay
-            // ignores the parameter and keeps JSON.
-            query.append_pair(rein_protocol::RELAY_BINARY_QUERY, "1");
         }
+        Ok(url.to_string())
+    }
+
+    /// [`Self::relay_websocket_url`] for a socket that reads `data` frames as
+    /// binary messages and sends its own that way once the relay has
+    /// (ADR-211). Only a caller that decodes binary frames may ask; an older
+    /// relay ignores the parameter and keeps JSON. The proof covers the
+    /// method and path, not the query, so adding it changes nothing there.
+    pub async fn binary_relay_websocket_url(&self) -> Result<String> {
+        let mut url = url::Url::parse(&self.relay_websocket_url().await?)
+            .context("the relay URL just built")?;
+        url.query_pairs_mut()
+            .append_pair(rein_protocol::RELAY_BINARY_QUERY, "1");
         Ok(url.to_string())
     }
 
@@ -3197,11 +3212,19 @@ mod tests {
             (stamp - (Utc::now().timestamp() + AHEAD)).abs() <= 5,
             "the next relay proof is dated with the time the refresh answer gave"
         );
-        // The socket asks for binary data frames (ADR-211).
-        assert!(
+        // Only a caller that reads binary data frames asks for them
+        // (ADR-211): the shared URL stays JSON for the JSON-only clients.
+        let asks_binary = |url: &url::Url| {
             url.query_pairs()
-                .any(|(name, value)| name == "binary" && value == "1"),
-            "{url}"
+                .any(|(name, value)| name == "binary" && value == "1")
+        };
+        assert!(!asks_binary(&url), "{url}");
+        let binary =
+            url::Url::parse(&client.binary_relay_websocket_url().await.expect("url")).unwrap();
+        assert!(asks_binary(&binary), "{binary}");
+        assert!(
+            binary.query_pairs().any(|(name, _)| name == "proof"),
+            "the binary URL is the same authenticated URL"
         );
         server.verify().await;
     }

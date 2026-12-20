@@ -1210,8 +1210,10 @@ impl RelayDial for WebSocketDial {
         if !client.is_logged_in() {
             return Err(DialFailure::NotSignedIn);
         }
+        // The daemon's link reads binary data frames, so it asks for them
+        // (ADR-211); every other relay client keeps the JSON URL.
         let url = client
-            .relay_websocket_url()
+            .binary_relay_websocket_url()
             .await
             .map_err(|error| session_failure(client, &error))?;
         let dialled = tokio::time::timeout(
