@@ -1658,7 +1658,10 @@ mod tests {
             .collect();
         porcelain.sort();
         assert_eq!(listed, porcelain);
-        assert_eq!(exact, num_stat(repo, &range, false, None).expect("porcelain numstat"));
+        assert_eq!(
+            exact,
+            num_stat(repo, &range, false, None).expect("porcelain numstat")
+        );
         assert_eq!(renamed.as_deref(), Some("moved.txt"));
         let paths: Vec<&str> = listed.iter().map(|(path, ..)| path.as_str()).collect();
         assert_eq!(paths, ["docs/edit.txt", "gone.txt", "renamed.txt"]);

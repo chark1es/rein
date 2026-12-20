@@ -1186,7 +1186,8 @@ fn commit_input_bounds_a_huge_single_line_file_by_bytes() {
         "dist/app.min.js",
     ];
     let (patch, cut) =
-        git_read_capped(repo.path(), None, &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES).expect("read");
+        git_read_capped(repo.path(), None, &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES)
+            .expect("read");
     assert!(cut, "the patch was not cut");
     assert_eq!(patch.len(), DIFF_READ_MAX_BYTES);
 
@@ -2826,7 +2827,11 @@ fn status_and_commit_input_reads_never_write_the_index() {
 
     let status = status_blocking(repo.path()).expect("status");
     assert_eq!(status.unstaged.paths, vec!["b.txt".to_owned()]);
-    assert_eq!(index_state(&repo), before, "the status read wrote the index");
+    assert_eq!(
+        index_state(&repo),
+        before,
+        "the status read wrote the index"
+    );
 
     let changes = commit_changes_blocking(repo.path(), true, None).expect("changes");
     let paths: Vec<_> = changes.iter().map(|(_, path)| path.as_str()).collect();
@@ -2834,9 +2839,17 @@ fn status_and_commit_input_reads_never_write_the_index() {
     let input = commit_input_blocking(repo.path(), true, None).expect("input");
     assert!(input.diff.contains("unstaged"), "{}", input.diff);
     assert!(!input.diff.contains("a.txt"), "{}", input.diff);
-    let named = commit_input_blocking(repo.path(), false, Some(&["a.txt".to_owned(), "b.txt".to_owned()]));
+    let named = commit_input_blocking(
+        repo.path(),
+        false,
+        Some(&["a.txt".to_owned(), "b.txt".to_owned()]),
+    );
     assert!(named.expect("named input").diff.contains("b.txt"));
-    assert_eq!(index_state(&repo), before, "a commit input read wrote the index");
+    assert_eq!(
+        index_state(&repo),
+        before,
+        "a commit input read wrote the index"
+    );
 }
 
 /// Another git holding `index.lock` (an agent's `git add`) neither fails
@@ -2899,8 +2912,14 @@ fn working_tree_reads_match_porcelain_diff() {
             assert!(output.status.success());
             name_status_paths(output.stdout)
         };
-        let mut want_changes =
-            porcelain(&["diff", "HEAD", "--name-status", "-z", "--no-renames", "--relative"]);
+        let mut want_changes = porcelain(&[
+            "diff",
+            "HEAD",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--relative",
+        ]);
         want_changes.extend(nul_paths(
             Command::new("git")
                 .arg("-C")
@@ -2917,6 +2936,10 @@ fn working_tree_reads_match_porcelain_diff() {
             workspace.display()
         );
         assert_eq!(changes, want_changes, "{}", workspace.display());
-        assert!(!unstaged.iter().any(|path| path.ends_with("a.txt") || path.contains("crlf")));
+        assert!(
+            !unstaged
+                .iter()
+                .any(|path| path.ends_with("a.txt") || path.contains("crlf"))
+        );
     }
 }

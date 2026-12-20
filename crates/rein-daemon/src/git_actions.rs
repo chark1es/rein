@@ -2369,18 +2369,21 @@ fn commit_input_blocking(
         numstat.push("--");
         numstat.extend(paths.iter().map(String::as_str));
     }
-    let plan = plan_diff(&worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT).map_err(
-        |error| match error {
-            GitActionError::Git(message) => {
-                GitActionError::Git(format!("could not read the diff: {message}"))
-            }
-            other => other,
-        },
-    )?);
+    let plan = plan_diff(
+        &worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT).map_err(
+            |error| match error {
+                GitActionError::Git(message) => {
+                    GitActionError::Git(format!("could not read the diff: {message}"))
+                }
+                other => other,
+            },
+        )?,
+    );
     let diff = if plan.read.is_empty() {
         String::new()
     } else {
-        args.push("--");
+        // Plumbing prints raw records unless asked for the patch.
+        args.extend(["-p", "--"]);
         args.extend(plan.read.iter().map(String::as_str));
         // Line counts do not bound bytes: a one-line minified bundle or JSON
         // dump counts `+1`. The read keeps only what the message can use and
@@ -2392,7 +2395,7 @@ fn commit_input_blocking(
             INPUT_TIMEOUT,
             DIFF_READ_MAX_BYTES,
         )
-            .map_err(|error| match error {
+        .map_err(|error| match error {
             GitActionError::Git(message) => {
                 GitActionError::Git(format!("could not read the diff: {message}"))
             }

@@ -17,11 +17,9 @@ use serde_json::Value;
 mod index_refresh;
 mod repack;
 
-pub(crate) use index_refresh::{
-    RawRecord, ReadIndex, content_changes, refresh_new_checkout, refreshed_index,
-};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
+pub(crate) use index_refresh::{ReadIndex, content_changes, refresh_new_checkout, refreshed_index};
 pub(crate) use repack::repack_fetched_objects_when_due;
 
 /// Deadline for every git call the observation watcher makes.

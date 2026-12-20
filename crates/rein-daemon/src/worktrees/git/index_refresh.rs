@@ -382,8 +382,7 @@ pub(crate) fn content_changes(dir: &Path, raw: &[u8], limit: Duration) -> Vec<Ra
     }
     let mut hash = command(dir);
     hash.args(["hash-object", "--stdin-paths"]);
-    let Ok((status, stdout, _)) =
-        super::run_raw_command_with_input(&mut hash, Some(&input), limit)
+    let Ok((status, stdout, _)) = super::run_raw_command_with_input(&mut hash, Some(&input), limit)
     else {
         return records;
     };
@@ -461,10 +460,13 @@ mod tests {
 
     fn unstaged(repo: &Path, index: Option<&Path>) -> String {
         let out = match index {
-            Some(index) => {
-                run_bytes_with_index(repo, index, &["diff-files", "--name-only"], Duration::from_secs(10))
-                    .expect("diff-files")
-            }
+            Some(index) => run_bytes_with_index(
+                repo,
+                index,
+                &["diff-files", "--name-only"],
+                Duration::from_secs(10),
+            )
+            .expect("diff-files"),
             None => run(repo, ["diff-files", "--name-only"])
                 .expect("diff-files")
                 .into_bytes(),
@@ -480,7 +482,10 @@ mod tests {
         // Without a refresh, plumbing reports the touched file too.
         assert_eq!(unstaged(repo, None), "a.txt\nb.txt");
         hold_swaps(repo);
-        let before = (Stamp::of(&index).expect("stamp"), std::fs::read(&index).expect("read"));
+        let before = (
+            Stamp::of(&index).expect("stamp"),
+            std::fs::read(&index).expect("read"),
+        );
 
         let read = refreshed_index(repo, Duration::from_secs(10)).expect("refreshed");
         assert_eq!(unstaged(repo, Some(read.path())), "b.txt");
@@ -489,7 +494,10 @@ mod tests {
 
         assert!(!private.exists(), "the private copy was left behind");
         assert_eq!(
-            (Stamp::of(&index).expect("stamp"), std::fs::read(&index).expect("read")),
+            (
+                Stamp::of(&index).expect("stamp"),
+                std::fs::read(&index).expect("read")
+            ),
             before,
             "the checkout's index was written"
         );
@@ -506,13 +514,17 @@ mod tests {
         drop(read);
 
         assert_ne!(Stamp::of(&index).expect("stamp"), before, "not swapped in");
-        assert_eq!(unstaged(repo, None), "b.txt", "the swapped index is not refreshed");
-        assert!(!with_suffix(&index, ".lock").exists(), "index.lock left behind");
-        // The index git sees is whole: the commit still lists both files.
         assert_eq!(
-            run(repo, ["ls-files"]).expect("ls-files"),
-            "a.txt\nb.txt"
+            unstaged(repo, None),
+            "b.txt",
+            "the swapped index is not refreshed"
         );
+        assert!(
+            !with_suffix(&index, ".lock").exists(),
+            "index.lock left behind"
+        );
+        // The index git sees is whole: the commit still lists both files.
+        assert_eq!(run(repo, ["ls-files"]).expect("ls-files"), "a.txt\nb.txt");
     }
 
     #[test]
@@ -522,7 +534,10 @@ mod tests {
         let index = index_of(repo);
         let lock = with_suffix(&index, ".lock");
         std::fs::write(&lock, "held by another git").expect("lock");
-        let before = (Stamp::of(&index).expect("stamp"), std::fs::read(&index).expect("read"));
+        let before = (
+            Stamp::of(&index).expect("stamp"),
+            std::fs::read(&index).expect("read"),
+        );
 
         let read = refreshed_index(repo, Duration::from_secs(10)).expect("refreshed");
         assert_eq!(unstaged(repo, Some(read.path())), "b.txt");
@@ -533,7 +548,10 @@ mod tests {
             "held by another git"
         );
         assert_eq!(
-            (Stamp::of(&index).expect("stamp"), std::fs::read(&index).expect("read")),
+            (
+                Stamp::of(&index).expect("stamp"),
+                std::fs::read(&index).expect("read")
+            ),
             before
         );
     }
@@ -559,8 +577,15 @@ mod tests {
         save_refresh(&index, linked, &private);
         let _ = std::fs::remove_file(&private);
 
-        assert_eq!(std::fs::read(&index).expect("read"), staged, "the staged change was lost");
-        assert!(!with_suffix(&index, ".lock").exists(), "index.lock left behind");
+        assert_eq!(
+            std::fs::read(&index).expect("read"),
+            staged,
+            "the staged change was lost"
+        );
+        assert!(
+            !with_suffix(&index, ".lock").exists(),
+            "index.lock left behind"
+        );
     }
 
     #[test]
@@ -585,7 +610,10 @@ mod tests {
         )
         .expect("diff-files");
         // The refresh alone keeps the CRLF file: its size changed.
-        let listed: Vec<_> = parse_raw(&raw).into_iter().map(|record| record.path).collect();
+        let listed: Vec<_> = parse_raw(&raw)
+            .into_iter()
+            .map(|record| record.path)
+            .collect();
         assert!(listed.contains(&b"crlf.txt".to_vec()), "{listed:?}");
         let changed: Vec<_> = content_changes(repo, &raw, Duration::from_secs(10))
             .into_iter()
@@ -604,7 +632,12 @@ mod tests {
         let records = parse_raw(raw.as_bytes());
         let summary: Vec<_> = records
             .iter()
-            .map(|record| (record.status, String::from_utf8_lossy(&record.path).into_owned()))
+            .map(|record| {
+                (
+                    record.status,
+                    String::from_utf8_lossy(&record.path).into_owned(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,

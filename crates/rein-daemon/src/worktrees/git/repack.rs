@@ -169,10 +169,7 @@ mod tests {
         );
         assert_eq!(object_counts(""), (0, 0));
         assert_eq!(parse_version("git version 2.47.3\n"), Some((2, 47)));
-        assert_eq!(
-            parse_version("git version 2.47.1.windows.1"),
-            Some((2, 47))
-        );
+        assert_eq!(parse_version("git version 2.47.1.windows.1"), Some((2, 47)));
         assert_eq!(
             parse_version("git version 2.39.5 (Apple Git-154)"),
             Some((2, 39))
@@ -189,9 +186,7 @@ mod tests {
             std::fs::write(repo.join(format!("f{n}")), format!("{n}\n")).expect("write");
         }
         run(repo, ["add", "."]).expect("add");
-        let loose = || {
-            object_counts(&run(repo, ["count-objects", "-v"]).expect("count")).1
-        };
+        let loose = || object_counts(&run(repo, ["count-objects", "-v"]).expect("count")).1;
         assert_eq!(loose(), 3);
         // Within the limits: nothing happens.
         assert_eq!(repack_if_crowded(repo, 50, 3), Ok(false));
@@ -244,7 +239,11 @@ mod tests {
         };
         assert!(plain(&["add", "."]).status.success());
         assert!(plain(&["commit", "-qm", "c"]).status.success());
-        assert_eq!(packs(), 1, "plain git did not auto-gc; the test proves nothing");
+        assert_eq!(
+            packs(),
+            1,
+            "plain git did not auto-gc; the test proves nothing"
+        );
     }
 
     #[test]
