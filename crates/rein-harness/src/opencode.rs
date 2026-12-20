@@ -1348,6 +1348,10 @@ async fn handshake(
     Ok(applied)
 }
 
+/// How long the instruction entry PUT may take before the session starts
+/// without it (ADR-244).
+const INSTRUCTION_ENTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The block for the session's instruction entry: only one the daemon handed
 /// over (DL-56), and only on an OpenCode whose experimental entries API was
 /// checked ([`crate::instruction_channel::OPENCODE_MIN_VERSION`]).
@@ -1381,7 +1385,9 @@ async fn put_instructions(
     let reply = http
         .put(url)
         .basic_auth("opencode", Some(password))
-        .timeout(REQUEST_TIMEOUT)
+        // An experimental route with a working fallback: it never holds a
+        // session start for long.
+        .timeout(INSTRUCTION_ENTRY_TIMEOUT)
         .json(&json!({ "value": block }))
         .send()
         .await;

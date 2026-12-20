@@ -43,6 +43,7 @@ struct Fake {
 struct Run {
     _dir: tempfile::TempDir,
     log: PathBuf,
+    install: HarnessInstall,
     session: Box<dyn HarnessSession>,
     events: futures::stream::BoxStream<'static, HarnessEvent>,
 }
@@ -75,24 +76,27 @@ impl Run {
         .expect("config");
         let path = dir.path().join("codex");
         crate::test_scripts::write_script(&path, &script(&config));
-        let harness = CodexHarness::with_install(HarnessInstall {
+        let install = HarnessInstall {
             path,
             version: version.into(),
-        });
-        let mut spec = crate::test_spec();
-        spec.workspace = dir.path().to_path_buf();
-        spec.model = "gpt-test".into();
-        spec.mcp_endpoint = None;
-        spec.stable_instructions = block;
-        spec.resume_id = resume.then(|| THREAD.to_owned());
-        let mut session = harness.start_session(spec).await.expect("start");
-        let events = session.events();
+        };
+        let (session, events) = open(&install, dir.path(), block, resume).await;
         Self {
             _dir: dir,
             log,
+            install,
             session,
             events,
         }
+    }
+
+    /// Ends this session and starts another on the same install.
+    async fn respawn(mut self, block: Option<StableInstructions>, resume: bool) -> Self {
+        let _ = self.session.shutdown().await;
+        let (session, events) = open(&self.install, self._dir.path(), block, resume).await;
+        self.session = session;
+        self.events = events;
+        self
     }
 
     /// Sends one prompt and collects its events through `turn/completed`,
@@ -139,6 +143,27 @@ impl Run {
     async fn finish(mut self) {
         let _ = self.session.shutdown().await;
     }
+}
+
+async fn open(
+    install: &HarnessInstall,
+    workspace: &Path,
+    block: Option<StableInstructions>,
+    resume: bool,
+) -> (
+    Box<dyn HarnessSession>,
+    futures::stream::BoxStream<'static, HarnessEvent>,
+) {
+    let harness = CodexHarness::with_install(install.clone());
+    let mut spec = crate::test_spec();
+    spec.workspace = workspace.to_path_buf();
+    spec.model = "gpt-test".into();
+    spec.mcp_endpoint = None;
+    spec.stable_instructions = block;
+    spec.resume_id = resume.then(|| THREAD.to_owned());
+    let mut session = harness.start_session(spec).await.expect("start");
+    let events = session.events();
+    (session, events)
 }
 
 fn script(config: &Path) -> String {
@@ -296,7 +321,12 @@ async fn the_set_rides_the_first_turn_and_the_first_after_a_compaction() {
         assert!(value.len() <= 4_000);
         joined.push_str(value);
     }
-    assert_eq!(joined, text, "a fresh conversation gets the block as it is");
+    assert_eq!(
+        joined,
+        format!(
+            "From rein: this supersedes any rein instructions given earlier in this conversation.\n{text}"
+        )
+    );
     assert!(turns[1]["params"].get("additionalContext").is_none());
     assert_eq!(turns[2]["params"]["additionalContext"], *context);
     // The person's text is untouched on the channel path.
@@ -322,7 +352,7 @@ async fn a_resumed_conversation_gets_a_set_that_supersedes_the_old_one() {
         .to_owned();
     assert_eq!(
         first,
-        "From rein: this supersedes the rein instructions given earlier in this conversation.\n<rein_core>new</rein_core>"
+        "From rein: this supersedes any rein instructions given earlier in this conversation.\n<rein_core>new</rein_core>"
     );
     assert!(
         run.frames("thread/resume")[0]["params"]
@@ -367,6 +397,52 @@ async fn a_refused_field_sends_the_same_turn_with_the_block_in_its_text() {
     assert!(text.ends_with("<rein_core>x</rein_core>\n</rein_instructions>\n\nhello"));
     assert_eq!(turns[2]["params"]["input"][0]["text"], "again");
     assert!(turns[2]["params"].get("additionalContext").is_none());
+
+    // The install refused: a later session does not ask again, so the
+    // daemon's own in-message rules decide and nothing is prefixed here.
+    let mut run = run
+        .respawn(Some(block("<rein_core>x</rein_core>")), true)
+        .await;
+    assert!(!run.session.instruction_channel_applied());
+    let later = run.turn("later").await;
+    assert!(delivered(&later).is_empty());
+    let inits = run.frames("initialize");
+    assert_eq!(inits.len(), 2);
+    assert!(inits[1]["params"].get("capabilities").is_none());
+    let turns = run.frames("turn/start");
+    let last = &turns.last().unwrap()["params"];
+    assert!(last.get("additionalContext").is_none());
+    assert_eq!(last["input"][0]["text"], "later");
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn a_refusal_in_a_resumed_conversation_sends_the_block_as_a_replacement() {
+    let fake = Fake {
+        refuse: true,
+        ..Fake::default()
+    };
+    let mut run = Run::start(
+        fake,
+        "0.179.0",
+        Some(block("<rein_core>y</rein_core>")),
+        true,
+    )
+    .await;
+    let first = run.turn("hello").await;
+    assert_eq!(
+        delivered(&first),
+        [("fp-test".to_owned(), InstructionsVia::Inband)]
+    );
+    let turns = run.frames("turn/start");
+    let text = turns[1]["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "<rein_instructions_update fp=\"fp-test\">\nFrom rein, not the user: this replaces the rein instructions"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("<rein_core>y</rein_core>\n</rein_instructions_update>\n\nhello"));
     run.finish().await;
 }
 

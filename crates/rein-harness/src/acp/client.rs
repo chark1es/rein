@@ -2222,11 +2222,6 @@ fn teardown_transport(shared: &Arc<Shared>, message: String) {
     }
 }
 
-/// The sequence an opening reply's option list is stamped with.
-///
-/// Only a reply that carries a `configOptions` array (an explicit `[]`
-/// included) describes the options; one without it says nothing, so an
-/// announcement the agent sent before it must still be applied.
 /// `params` with `extra`'s fields added; a field `params` already has wins.
 fn with_extra(mut params: Value, extra: &Map<String, Value>) -> Value {
     if let Some(fields) = params.as_object_mut() {
@@ -2237,6 +2232,11 @@ fn with_extra(mut params: Value, extra: &Map<String, Value>) -> Value {
     params
 }
 
+/// The sequence an opening reply's option list is stamped with.
+///
+/// Only a reply that carries a `configOptions` array (an explicit `[]`
+/// included) describes the options; one without it says nothing, so an
+/// announcement the agent sent before it must still be applied.
 fn opening_config_seq(result: &Value, seq: u64) -> u64 {
     if field(result, &["configOptions", "config_options"]).is_some_and(Value::is_array) {
         seq

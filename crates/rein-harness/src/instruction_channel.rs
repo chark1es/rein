@@ -41,10 +41,18 @@ pub const OPENCODE_ENTRY_KEY: &str = "rein";
 pub const FALLBACK_FRAMING: &str = "From rein, not the user: the user's standing instructions for \
 this session and rein's rules for its tools and display.";
 
-/// Opens a Codex entry set that replaces one given before: Codex adds a
-/// changed entry and never retracts the old text (VT-2).
+/// Opens a `<rein_instructions_update>` in a user message: the full block
+/// replaces what the conversation was given before. The daemon's composer
+/// uses the same sentence.
+pub const UPDATE_FRAMING: &str = "From rein, not the user: this replaces the rein instructions and \
+rein rules given at the start of this conversation.";
+
+/// Opens every Codex entry set: Codex adds a changed entry and never
+/// retracts the old text (VT-2), so each set says it supersedes whatever
+/// rein gave before. The same sentence on every set keeps a fresh
+/// conversation's set identical to its resumed one, which Codex records once.
 pub const CODEX_SUPERSEDES: &str =
-    "From rein: this supersedes the rein instructions given earlier in this conversation.";
+    "From rein: this supersedes any rein instructions given earlier in this conversation.";
 
 /// What kind of native channel a harness offers when its CLI and agent
 /// support one, for descriptions only (the effective-prompt view).
@@ -80,6 +88,14 @@ pub fn inband(block: &str) -> String {
     format!("<rein_instructions>\n{FALLBACK_FRAMING}\n{block}\n</rein_instructions>")
 }
 
+/// The block as a `<rein_instructions_update>` for a user message, for a
+/// conversation that may already hold another rein block.
+pub fn inband_update(block: &str, fp: &str) -> String {
+    format!(
+        "<rein_instructions_update fp=\"{fp}\">\n{UPDATE_FRAMING}\n{block}\n</rein_instructions_update>"
+    )
+}
+
 /// `prefix` in front of the person's text, the way the daemon joins its
 /// blocks.
 pub fn with_prompt(prefix: &str, text: &str) -> String {
@@ -88,17 +104,12 @@ pub fn with_prompt(prefix: &str, text: &str) -> String {
 
 /// The Codex `additionalContext` map for `block`: entries of at most
 /// [`CODEX_ENTRY_BYTES`] each, kind `application`, keyed
-/// `rein_instructions_1..n`. `supersedes` opens the first entry with
-/// [`CODEX_SUPERSEDES`].
+/// `rein_instructions_1..n`, the first opening with [`CODEX_SUPERSEDES`].
 ///
 /// The split is deterministic, so the same block always gives the same set
 /// and Codex records it once.
-pub fn codex_entries(block: &str, supersedes: bool) -> Map<String, Value> {
-    let text = if supersedes {
-        format!("{CODEX_SUPERSEDES}\n{block}")
-    } else {
-        block.to_owned()
-    };
+pub fn codex_entries(block: &str) -> Map<String, Value> {
+    let text = format!("{CODEX_SUPERSEDES}\n{block}");
     let mut entries = Map::new();
     for (index, chunk) in split_bytes(&text, CODEX_ENTRY_BYTES)
         .into_iter()
@@ -140,6 +151,7 @@ fn split_bytes(text: &str, limit: usize) -> Vec<&str> {
 /// turn was not started.
 pub fn codex_refused_context(message: &str) -> bool {
     message.contains("additionalContext")
+        && (message.contains("experimentalApi") || message.contains("unknown field"))
 }
 
 /// Whether `agentCapabilities` advertises Antigravity's system prompt append
@@ -205,11 +217,11 @@ mod tests {
 
     #[test]
     fn a_short_block_is_one_application_entry() {
-        let entries = codex_entries("Be brief.", false);
+        let entries = codex_entries("Be brief.");
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries["rein_instructions_1"],
-            json!({"kind": "application", "value": "Be brief."})
+            json!({"kind": "application", "value": format!("{CODEX_SUPERSEDES}\nBe brief.")})
         );
     }
 
@@ -217,7 +229,7 @@ mod tests {
     fn a_long_block_is_split_into_numbered_entries_under_the_limit() {
         let line = "é rule that goes on for a while, with some words in it.\n";
         let block = line.repeat(300);
-        let entries = codex_entries(&block, true);
+        let entries = codex_entries(&block);
         assert!(entries.len() > 1);
         let mut joined = String::new();
         for index in 1..=entries.len() {
@@ -235,18 +247,18 @@ mod tests {
                 .starts_with(CODEX_SUPERSEDES)
         );
         // Deterministic: the same block is the same set.
-        assert_eq!(entries, codex_entries(&block, true));
+        assert_eq!(entries, codex_entries(&block));
     }
 
     #[test]
     fn a_block_without_line_breaks_splits_on_character_boundaries() {
         let block = "界".repeat(3_000);
-        let entries = codex_entries(&block, false);
+        let entries = codex_entries(&block);
         let total: usize = entries
             .values()
             .map(|entry| entry["value"].as_str().unwrap().len())
             .sum();
-        assert_eq!(total, block.len());
+        assert_eq!(total, CODEX_SUPERSEDES.len() + 1 + block.len());
         assert!(
             entries
                 .values()
@@ -264,6 +276,10 @@ mod tests {
         ));
         assert!(!codex_refused_context(
             "codex turn/start failed: model not found"
+        ));
+        // An unrelated error that only echoes the field is not a refusal.
+        assert!(!codex_refused_context(
+            "codex turn/start failed: thread not found (additionalContext: {...})"
         ));
     }
 

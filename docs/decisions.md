@@ -16680,15 +16680,18 @@ live checks on 2026-12-19 (VT-2, VT-3, VT-5, VT-6) settled which ones work:
   at `initialize`, which only a session with a block (or a sampling session) asks for. The set goes
   with the first turn after every spawn and the first turn after any compaction (a
   `contextCompaction` item or `thread/compacted` on the root thread): Codex records an identical set
-  once, so re-sending is free. A changed set **adds** and never retracts the old text, so a resumed
-  or forked conversation's set opens with "From rein: this supersedes the rein instructions given
-  earlier in this conversation." (a fresh conversation's does not, which costs one duplicate on its
-  first resume). When Codex refuses the field (`-32600 "turn/start.additionalContext requires
+  once, so re-sending is free. A changed set **adds** and never retracts the old text, so every set
+  opens with "From rein: this supersedes any rein instructions given earlier in this conversation."
+  The same sentence on fresh and resumed sets keeps them byte-identical, so only a real change adds
+  a copy. When Codex refuses the field (`-32600 "turn/start.additionalContext requires
   experimentalApi capability"`, or an unknown-field error naming it) the turn was not started, so the
-  adapter sends the same turn again without it and with `<rein_instructions>` (ADR-242's framing
-  sentence, now defined in `rein-harness` and reused by the daemon) in front of the first text
-  input, reports `Inband`, and answers `false` for the rest of the session. `developerInstructions`
-  is never used: it is ignored on resume.
+  adapter sends the same turn again without it and with the block in front of the first text input:
+  `<rein_instructions>` in a fresh conversation, `<rein_instructions_update>` in a resumed one (it
+  may hold an earlier rein block); both framing sentences are now defined in `rein-harness` and
+  reused by the daemon. It reports `Inband` and answers `false` for the rest of the session. The
+  refusal is remembered per Codex install and version for the daemon's lifetime, so later sessions
+  ask for no channel and the daemon's in-message rules decide, instead of each spawn re-sending the
+  full block. `developerInstructions` is never used: it is ignored on resume.
 - **OpenCode ≥ 2.6.4: the session's `rein` instruction entry.** `PUT
   /api/experimental/session/{id}/instructions/entries/rein` with `{"value": block}` (204) on every
   session open. It is stored with the session, survives compaction and server restarts, and OpenCode

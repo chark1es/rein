@@ -7,41 +7,66 @@
 //! first turn after any compaction: Codex records an identical set once
 //! (VT-2), so a re-send costs nothing. A Codex that refuses the field gets the
 //! same turn again with the block in its text, and the channel is off for the
-//! rest of the session.
+//! rest of the session and for every later session of that install.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
 use crate::StableInstructions;
 use crate::instruction_channel::{
-    CODEX_MIN_VERSION, codex_entries, codex_refused_context, inband, with_prompt,
+    CODEX_MIN_VERSION, codex_entries, codex_refused_context, inband, inband_update, with_prompt,
 };
+
+/// The Codex installs (path and version) that refused `additionalContext`
+/// in this process. Their later sessions use no channel, so the daemon's
+/// in-message rules decide alone and a refusal is not repeated, with a full
+/// block in the message, on every spawn.
+fn refusing_installs() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static REFUSED: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    REFUSED.get_or_init(Mutex::default)
+}
+
+fn install_refused(path: &Path, version: &str) -> bool {
+    refusing_installs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&(path.to_path_buf(), version.to_owned()))
+}
 
 /// The instruction channel of one Codex session.
 #[derive(Debug)]
 pub(super) struct CodexChannel {
     block: StableInstructions,
+    /// The install, remembered if it refuses the field.
+    install: (PathBuf, String),
     /// Whether this conversation may already hold another rein block (it was
-    /// resumed or forked), so the set says it supersedes it.
-    supersedes: bool,
+    /// resumed or forked), so a refused set goes in the message as an update.
+    resumed: bool,
     /// Codex refused the field; the block went in a message instead.
     refused: bool,
 }
 
 impl CodexChannel {
-    /// The channel for a session, or `None` when there is no block or the
-    /// CLI predates `additionalContext`.
+    /// The channel for a session, or `None` when there is no block, the CLI
+    /// predates `additionalContext`, or this install already refused it.
     pub(super) fn new(
         block: Option<&StableInstructions>,
+        path: &Path,
         version: &str,
         resumed: bool,
     ) -> Option<Self> {
         let block = block?;
-        if !crate::versions::at_least(version, CODEX_MIN_VERSION) {
+        if !crate::versions::at_least(version, CODEX_MIN_VERSION) || install_refused(path, version)
+        {
             return None;
         }
         Some(Self {
             block: block.clone(),
-            supersedes: resumed,
+            install: (path.to_path_buf(), version.to_owned()),
+            resumed,
             refused: false,
         })
     }
@@ -58,7 +83,7 @@ impl CodexChannel {
 
     /// The `additionalContext` map for a turn that is due one.
     pub(super) fn entries(&self) -> Option<Map<String, Value>> {
-        (!self.refused).then(|| codex_entries(&self.block.text, self.supersedes))
+        (!self.refused).then(|| codex_entries(&self.block.text))
     }
 
     /// Whether `message` (a failed `turn/start`) is Codex refusing the field.
@@ -67,14 +92,26 @@ impl CodexChannel {
         !self.refused && codex_refused_context(message)
     }
 
-    /// Turns the channel off and rewrites `params` for the re-send: no
+    /// Turns the channel off, for this session and every later one of the
+    /// install, and rewrites `params` for the re-send: no
     /// `additionalContext`, and the block in front of the first text input.
+    /// A resumed conversation may hold an earlier rein block, so it gets the
+    /// update form, which says it replaces it.
     pub(super) fn refuse(&mut self, params: &mut Value) {
         self.refused = true;
+        refusing_installs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(self.install.clone());
         if let Some(fields) = params.as_object_mut() {
             fields.remove("additionalContext");
         }
-        prepend_text(params, &inband(&self.block.text));
+        let block = if self.resumed {
+            inband_update(&self.block.text, &self.block.fp)
+        } else {
+            inband(&self.block.text)
+        };
+        prepend_text(params, &block);
     }
 }
 
@@ -124,53 +161,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_block_or_an_old_codex_has_no_channel() {
-        assert!(CodexChannel::new(None, "0.179.0", false).is_none());
-        assert!(CodexChannel::new(Some(&block()), "0.178.9", false).is_none());
-        assert!(CodexChannel::new(Some(&block()), "test", false).is_none());
-        assert!(CodexChannel::new(Some(&block()), "0.179.0", false).is_some());
-        assert!(CodexChannel::new(Some(&block()), "0.180.1-alpha.2", false).is_some());
+    fn channel(path: &str, version: &str, resumed: bool) -> Option<CodexChannel> {
+        CodexChannel::new(Some(&block()), Path::new(path), version, resumed)
     }
 
     #[test]
-    fn a_resumed_conversation_says_the_set_supersedes_the_earlier_one() {
-        let fresh = CodexChannel::new(Some(&block()), "0.179.0", false).unwrap();
-        let resumed = CodexChannel::new(Some(&block()), "0.179.0", true).unwrap();
-        let first = |channel: &CodexChannel| {
-            channel.entries().unwrap()["rein_instructions_1"]["value"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        assert_eq!(first(&fresh), "<rein_core>x</rein_core>");
-        assert!(first(&resumed).starts_with(
-            "From rein: this supersedes the rein instructions given earlier in this conversation.\n"
+    fn no_block_or_an_old_codex_has_no_channel() {
+        assert!(CodexChannel::new(None, Path::new("/c/none"), "0.179.0", false).is_none());
+        assert!(channel("/c/old", "0.178.9", false).is_none());
+        assert!(channel("/c/test", "test", false).is_none());
+        assert!(channel("/c/ok", "0.179.0", false).is_some());
+        assert!(channel("/c/ok", "0.180.1-alpha.2", false).is_some());
+    }
+
+    #[test]
+    fn a_fresh_and_a_resumed_set_are_the_same_so_codex_records_one() {
+        let fresh = channel("/c/same", "0.179.0", false).unwrap();
+        let resumed = channel("/c/same", "0.179.0", true).unwrap();
+        assert_eq!(fresh.entries(), resumed.entries());
+        assert_eq!(
+            fresh.entries().unwrap()["rein_instructions_1"]["value"],
+            "From rein: this supersedes any rein instructions given earlier in this conversation.\n<rein_core>x</rein_core>"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_remembered_for_the_install_and_version() {
+        let mut first = channel("/c/refuses", "0.179.0", false).unwrap();
+        let mut params = json!({"input": [{"type": "text", "text": "hi"}]});
+        first.refuse(&mut params);
+        assert!(channel("/c/refuses", "0.179.0", false).is_none());
+        // Another version, or another install, is asked again.
+        assert!(channel("/c/refuses", "0.180.0", false).is_some());
+        assert!(channel("/c/other", "0.179.0", false).is_some());
+    }
+
+    #[test]
+    fn a_refusal_in_a_resumed_conversation_says_it_replaces_the_earlier_block() {
+        let mut resumed = channel("/c/resumed-refusal", "0.179.0", true).unwrap();
+        let mut params = json!({"input": [{"type": "text", "text": "hi"}]});
+        resumed.refuse(&mut params);
+        let text = params["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(
+            "<rein_instructions_update fp=\"fp1\">\nFrom rein, not the user: this replaces"
         ));
+        assert!(text.ends_with("</rein_instructions_update>\n\nhi"));
     }
 
     #[test]
     fn a_refusal_moves_the_block_into_the_first_text_input() {
-        let mut channel = CodexChannel::new(Some(&block()), "0.179.0", false).unwrap();
+        let mut refusing = channel("/c/refusal", "0.179.0", false).unwrap();
         let mut params = json!({
             "threadId": "t",
             "input": [{"type": "localImage", "path": "/a.png"}, {"type": "text", "text": "hi"}],
-            "additionalContext": channel.entries().unwrap(),
+            "additionalContext": refusing.entries().unwrap(),
         });
-        assert!(channel.refused_by(
+        assert!(refusing.refused_by(
             "codex turn/start failed: turn/start.additionalContext requires experimentalApi capability"
         ));
-        channel.refuse(&mut params);
+        refusing.refuse(&mut params);
         assert!(params.get("additionalContext").is_none());
         let text = params["input"][1]["text"].as_str().unwrap();
         assert!(text.starts_with("<rein_instructions>\nFrom rein, not the user:"));
         assert!(text.ends_with("</rein_instructions>\n\nhi"));
-        assert!(!channel.applied());
-        assert!(channel.entries().is_none());
-        assert!(!channel.refused_by("additionalContext again"));
+        assert!(!refusing.applied());
+        assert!(refusing.entries().is_none());
+        assert!(!refusing.refused_by("additionalContext requires experimentalApi"));
 
         let mut bare = json!({"input": [{"type": "mention", "name": "a", "path": "/a"}]});
-        CodexChannel::new(Some(&block()), "0.179.0", false)
+        channel("/c/bare", "0.179.0", false)
             .unwrap()
             .refuse(&mut bare);
         assert_eq!(bare["input"][0]["type"], "text");

@@ -279,6 +279,7 @@ impl Harness for CodexHarness {
         // handed over, on a Codex that has `additionalContext`.
         let channel = CodexChannel::new(
             spec.stable_instructions.as_ref(),
+            &install.path,
             &install.version,
             spec.resume_id.as_deref().is_some_and(|id| !id.is_empty()),
         );
@@ -1160,7 +1161,7 @@ impl HarnessSession for CodexSession {
     }
 
     fn instruction_channel_replaces(&self) -> bool {
-        // A changed set says it supersedes the one given before.
+        // Every set says it supersedes the one given before.
         self.instruction_channel_applied()
     }
 
