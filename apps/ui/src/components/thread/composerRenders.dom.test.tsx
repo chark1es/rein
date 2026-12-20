@@ -137,6 +137,12 @@ afterEach(() => {
  * text changed, and the stream never hears about the composer's state.
  */
 describe("typing render budget", () => {
+  // The budgets below assume the shipped, compiled code. The plugin compiles
+  // only for the client consumer, which jsdom tests are (ADR-215).
+  it("runs the compiled Composer", () => {
+    expect(String(Composer)).toContain("react.memo_cache_sentinel");
+  });
+
   it("types 20 characters without redrawing the pickers or the stream", () => {
     const history = foldEvents(
       createThreadLog(),

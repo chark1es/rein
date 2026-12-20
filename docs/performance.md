@@ -101,7 +101,8 @@ otherwise load it lazily (see below).
   component and hook), so a keystroke redraws the composer's text, not its pickers, and a streamed
   token does not redraw the composer. A compiled component must not read anything mutable during
   render, since the compiler caches a plain call on its arguments: use `useLatest` for a value a
-  callback needs later, a store selector rather than `getState()`, `useNow` rather than
+  callback needs later, a store selector (as `useProxyModels`) rather than a read of a store's
+  state, `useNow` rather than
   `Date.now()`, `useShortcutTitle` for a shortcut in a title and `useFormat()` for figures and
   times. Hand memoisation elsewhere (turn items, sidebar rows and their comparators) is unchanged.
 - **A new block restyles only itself.** No stylesheet puts a `:has()` on the app's root

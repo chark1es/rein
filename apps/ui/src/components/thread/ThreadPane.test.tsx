@@ -157,6 +157,7 @@ vi.mock("@/features/proxy/proxyStore", () => ({
   useProxy: () => undefined,
   proxyOverrideFor: () => null,
   proxyModelsFor: () => [],
+  useProxyModels: () => () => [],
 }));
 
 vi.mock("@/features/subagents/DelegateDialog", () => ({

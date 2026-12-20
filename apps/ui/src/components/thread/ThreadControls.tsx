@@ -9,7 +9,7 @@ import { type ModelPickerGroup, modelOptions } from "@/features/models/ModelPick
 import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
 import { agentNamesNoModels, shownModel } from "@/features/models/modelChoice";
 import { catalogKey, detectedModel, listDetecting, useModels } from "@/features/models/modelStore";
-import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
+import { useProxyCatalog, useProxyModels } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
@@ -103,6 +103,7 @@ export function ThreadControls({
   "use memo";
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
+  const proxyModelsFor = useProxyModels();
   useHarnessVersions();
   useAcpAgents();
   const rows = useHarnesses((value) => value.rows);

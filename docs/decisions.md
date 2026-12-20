@@ -15733,7 +15733,9 @@ the stream's rows and the sidebar (ADR-114, WP20, WP21) but not these.
    no Babel in the build, and the build stays as fast. Only a component or hook that opens with
    `"use memo"` is compiled. Everything else, including the custom `memo` comparators
    (`sameRowProps`, `sameToolGroup`) and memoised turn items, is left exactly as written, so
-   nothing is memoised twice. Vitest uses the same plugin, so tests run the shipped code.
+   nothing is memoised twice. Vitest uses the same plugin, so jsdom tests run the shipped code;
+   the plugin skips the SSR consumer, which node-environment tests are, so a covered component is
+   rendered only in jsdom tests (`composerRenders.dom.test.tsx` asserts `Composer` is compiled).
 2. **Stage one: the thread view.** `ThreadPane`, `ThreadHeader`, `Composer` and `ThreadControls`
    are compiled in full. They load in the lazy thread-view chunks, so the startup bundle is
    unchanged (509.9 KB gzip with and without the compiler); the `ThreadPane` chunk grows from 32.6 to 42.7 KB
@@ -15747,8 +15749,9 @@ the stream's rows and the sidebar (ADR-114, WP20, WP21) but not these.
    directive. A function the compiler must not touch says `"use no memo"` and why.
 4. **Render-time reads go through hooks.** The compiler caches a plain call on its arguments, so a
    read of something mutable during render would freeze. In covered files: a ref written during
-   render becomes `useLatest` (synced in a layout effect, `hooks/use-latest.ts`); `getState()` in
-   render becomes a store selector; `Date.now()` in a label becomes `useNow`; a shortcut in a title
+   render becomes `useLatest` (synced in a layout effect, `hooks/use-latest.ts`); the proxy models
+   `ThreadControls` lists come from `useProxyModels`, which subscribes to the profiles and
+   catalogues, not from a read of the store's module state; `Date.now()` in a label becomes `useNow`; a shortcut in a title
    becomes `useShortcutTitle`, which redraws on a rebind; the goal-support cache is read by
    `useCachedGoalSupport`, which runs every render; a time in the active language comes from
    `useFormat()`, whose functions are new for each language; `composerCommands` takes the language
