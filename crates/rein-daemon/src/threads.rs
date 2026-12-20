@@ -64587,12 +64587,29 @@ mod tests {
         let new_cue = approval_cue(&handle, "7").await;
         assert_ne!(old_cue, new_cue, "each cue has its own client-facing id");
 
-        // A client that still holds the old cue answers a retired id.
-        let refused = manager
+        // A client that still holds the old cue answers a retired id. The
+        // same answer again is a resend of one already taken (ADR-210): it is
+        // answered Ok and touches nothing else.
+        manager
             .respond_approval(
                 &created.thread_id,
                 &old_cue,
                 ApprovalDecision::Approve,
+                None,
+                None,
+            )
+            .await
+            .expect("a resend of the answer the old cue took");
+        assert!(
+            handle.lock().await.pending_approvals.contains_key(&new_cue),
+            "the old answer resolved the new agent's cue"
+        );
+        // Another choice for the retired cue is refused.
+        let refused = manager
+            .respond_approval(
+                &created.thread_id,
+                &old_cue,
+                ApprovalDecision::Deny,
                 None,
                 None,
             )
