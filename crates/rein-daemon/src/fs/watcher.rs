@@ -41,8 +41,9 @@ use rein_protocol::FsChangeKind;
 
 use super::paths::FsError;
 
-/// Directory names whose contents are never watched or reported.
-const IGNORED_DIRS: [&str; 2] = [".git", "node_modules"];
+/// Directory names whose contents are never watched or reported. The
+/// worktree trash holds checkouts on their way out (ADR-208).
+const IGNORED_DIRS: [&str; 3] = [".git", "node_modules", crate::worktrees::trash::TRASH_DIR];
 
 /// Whether the entry `name` inside `parent` is left out of watching: an
 /// [`IGNORED_DIRS`] name anywhere, or `target` beside a `Cargo.toml`.
@@ -656,6 +657,7 @@ mod tests {
                     .join("target")
                     .join("debug"),
                 root.join("web").join(".git").join("HEAD"),
+                root.join(".rein-trash").join("0123").join("main.rs"),
                 root.join("targets.md"),
                 // No Cargo.toml beside it: an ordinary folder.
                 root.join("site").join("target").join("index.html"),

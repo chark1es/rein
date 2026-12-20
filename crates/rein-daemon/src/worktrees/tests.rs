@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::store::{StoredAccess, StoredWorktree};
 use super::{
-    BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT, NESTED_SCAN_UNKNOWN,
+    AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT, NESTED_SCAN_UNKNOWN,
     RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace, WorktreeTracker, branch_tip, compute,
     compute_listing, delete_owned_branch, execute, git, is_busy, nested_checkout, open_snapshot,
     preflight, prepare, run_clear_entry, select_entries,
@@ -104,11 +104,28 @@ fn entry(path: &Path, repo: &Path, branch: Option<&str>, owned: bool) -> Tracked
 }
 
 /// The two blocking phases of a clear, for the unit tests below.
+///
+/// The fixture's folder (the data dir's parent, which holds every fixture
+/// worktree) is a trash root, so these clears take the move-aside path
+/// (ADR-208) and every semantic test below covers it.
 fn clear_one(entry: &TrackedWorktree, force: bool, data_dir: &Path) -> Result<ClearOne, String> {
     let commons = git::CommonDirs::default();
     let plan = preflight(entry, force, &commons)?;
     let prepared = prepare(entry, force, &commons)?;
-    execute(entry, force, data_dir, &plan, &prepared, &commons)
+    execute(
+        entry,
+        force,
+        data_dir,
+        &fixture_trash_roots(data_dir),
+        &plan,
+        &prepared,
+        &commons,
+    )
+}
+
+/// The trash roots [`clear_one`] uses: the fixture's own folder.
+fn fixture_trash_roots(data_dir: &Path) -> Vec<PathBuf> {
+    data_dir.parent().map(Path::to_path_buf).into_iter().collect()
 }
 
 fn subagent_view(
@@ -1886,6 +1903,121 @@ fn output_collection_is_bounded_when_a_descendant_holds_the_pipes() {
     );
 }
 
+/// Whether git still lists a worktree at `path`.
+fn registered(repo: &Path, path: &Path) -> bool {
+    git::list_worktrees(repo)
+        .expect("list")
+        .iter()
+        .any(|worktree| git::norm(&worktree.path) == git::norm(path))
+}
+
+/// Waits until the fixture's trash folder holds nothing (the background
+/// delete finished).
+fn wait_for_empty_trash(root: &Path) {
+    let trash = root.join(super::trash::TRASH_DIR);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::fs::read_dir(&trash).is_ok_and(|mut entries| entries.next().is_some()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the moved checkout was never deleted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A folder `git worktree remove` cannot delete (read-only) no longer leaves
+/// a half-deleted checkout with its registration gone: the checkout is moved
+/// aside whole, its registration dropped, and the folder deleted after
+/// (ADR-208, t3code #53508). Fails on a build that deletes in place.
+#[cfg(unix)]
+#[test]
+fn a_checkout_with_a_read_only_folder_is_removed_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-readonly", "readonly-branch");
+    let locked = linked.join("locked");
+    std::fs::create_dir(&locked).expect("folder");
+    std::fs::write(locked.join("cache.bin"), "x").expect("file");
+    std::fs::write(linked.join(".env.local"), "TOKEN=kept").expect("ignored file");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let target = entry(&linked, &fixture.repo, Some("readonly-branch"), false);
+
+    let outcome = clear_one(&target, true, &fixture.data_dir());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!linked.exists(), "the checkout is gone from its path");
+    assert!(
+        !registered(&fixture.repo, &linked),
+        "the registration is dropped"
+    );
+    wait_for_empty_trash(fixture.root.path());
+}
+
+/// A write git's own check catches after the move puts the checkout back
+/// whole, ignored files and registration included.
+#[test]
+fn a_refused_removal_puts_the_checkout_back_with_every_file() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-putback", "putback-branch");
+    std::fs::write(fixture.repo.join(".git/info/exclude"), ".env.local\n").expect("exclude");
+    std::fs::write(linked.join(".env.local"), "TOKEN=kept").expect("ignored file");
+    let target = entry(&linked, &fixture.repo, Some("putback-branch"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, false, &commons).expect("preflight");
+    let prepared = prepare(&target, false, &commons).expect("prepare");
+    AFTER_MOVE_ASIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
+            std::fs::write(moved.join("late.txt"), "written by a turn").expect("late write");
+        }));
+    });
+    let outcome = execute(
+        &target,
+        false,
+        &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
+        &plan,
+        &prepared,
+        &commons,
+    );
+    AFTER_MOVE_ASIDE.with(|hook| hook.borrow_mut().take());
+    assert_eq!(outcome.err().as_deref(), Some("has uncommitted changes"));
+    assert!(linked.join("late.txt").is_file(), "the late write is kept");
+    assert!(linked.join(".env.local").is_file(), "ignored files are kept");
+    assert!(linked.join("README.md").is_file(), "tracked files are kept");
+    assert!(registered(&fixture.repo, &linked), "the registration is kept");
+    assert!(
+        git::status(&linked, Duration::from_secs(30)).is_ok(),
+        "the checkout still works"
+    );
+}
+
+/// A checkout outside rein's folders is never given a trash folder beside it:
+/// it is removed in place, as before.
+#[test]
+fn a_checkout_outside_reins_folders_is_removed_in_place() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-inplace", "inplace-branch");
+    let target = entry(&linked, &fixture.repo, Some("inplace-branch"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, false, &commons).expect("preflight");
+    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let outcome = execute(
+        &target,
+        false,
+        &fixture.data_dir(),
+        &[],
+        &plan,
+        &prepared,
+        &commons,
+    );
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!linked.exists());
+    assert!(!registered(&fixture.repo, &linked));
+    assert!(
+        !fixture.root.path().join(super::trash::TRASH_DIR).exists(),
+        "no trash folder was made beside it"
+    );
+}
+
 #[test]
 fn git_refusing_a_dirty_checkout_reads_as_uncommitted_changes() {
     let fixture = Fixture::new();
@@ -1901,6 +2033,7 @@ fn git_refusing_a_dirty_checkout_reads_as_uncommitted_changes() {
             &entries[0],
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &super::Preflight { branch: None },
             &prepared,
             &Default::default(),
@@ -2397,6 +2530,7 @@ fn a_checkout_switched_to_another_branch_before_execute_is_kept() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -2431,6 +2565,7 @@ fn a_checkout_detached_and_moved_away_before_execute_keeps_its_registration() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -2759,6 +2894,7 @@ done"#,
         &own,
         false,
         &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
         &super::Preflight { branch: None },
         &prepared,
         &Default::default(),
@@ -3078,6 +3214,7 @@ fn a_nested_worktree_registered_just_before_execute_is_detected() {
         &target,
         false,
         &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
         &plan,
         &prepared,
         &Default::default(),
@@ -3249,6 +3386,7 @@ fn a_checkout_that_reappears_before_execute_gets_every_check() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -3293,6 +3431,7 @@ fn an_assume_unchanged_edit_just_before_execute_is_kept() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -3330,6 +3469,7 @@ fn a_missing_registration_whose_last_ref_goes_before_execute_is_kept() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -3607,6 +3747,7 @@ fn a_recreated_owned_checkout_without_a_branch_is_refused_even_with_force() {
                 &own,
                 force,
                 &fixture.data_dir(),
+                &fixture_trash_roots(&fixture.data_dir()),
                 &plan,
                 &prepared,
                 &Default::default()
@@ -3875,6 +4016,7 @@ fn a_filesystem_monitor_that_reports_nothing_hides_no_edit() {
             &target,
             false,
             &fixture.data_dir(),
+            &fixture_trash_roots(&fixture.data_dir()),
             &plan,
             &prepared,
             &Default::default()
@@ -5290,6 +5432,7 @@ fn an_operation_started_after_prepare_is_caught_before_removal() {
         &target,
         false,
         &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
         &plan,
         &prepared,
         &commons,

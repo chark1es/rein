@@ -1118,6 +1118,7 @@ impl DaemonBuilder {
             .map_err(|error| anyhow::anyhow!("open the worktree tracker: {error}"))?,
         );
         worktrees.set_schedule_service(Arc::clone(&schedules));
+        worktrees.set_settings(Arc::clone(&worktree_settings));
         worktrees.start();
         schedules.start();
 

@@ -142,6 +142,8 @@ export const WORKTREE_SKIP_REASONS = {
     "its repository could not be found",
     "git timed out",
     "registration left in place",
+    // A rename into the trash failed before anything was removed (ADR-208).
+    "could not move the checkout aside",
     "the checkout was recreated during the clear",
     "not a registered worktree",
     "is a thread workspace",
