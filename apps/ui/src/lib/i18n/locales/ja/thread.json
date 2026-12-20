@@ -113,7 +113,10 @@
       "routedWithoutModelHint": "スレッドのモデル選択からモデルを選び、もう一度送信してください。",
       "cronsEnded_other": "エージェントのセッションが終了し、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
       "cronsEndedCeiling_other": "アイドル状態のエージェントのセッションを {{hours, number}} 時間後に終了したため、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
-      "cronsEndedHint": "これらはそのセッション内にだけ存在していました。まだ必要な場合は、エージェントにもう一度スケジュールするよう依頼してください。"
+      "cronsEndedHint": "これらはそのセッション内にだけ存在していました。まだ必要な場合は、エージェントにもう一度スケジュールするよう依頼してください。",
+      "harnessUpdating": "このコンピューターで {{harness}} を更新しています。更新が終わるとこのターンが始まります。",
+      "harnessUpdateTooLong": "このコンピューターでの {{harness}} の更新がまだ続いているため、このターンは始まりませんでした。",
+      "harnessUpdateTooLongHint": "更新が終わったら、もう一度メッセージを送信してください。"
     },
     "failed": "ターンが失敗しました。これ以降は実行されていません。",
     "interrupted": "ターンが中断されました。これ以降は実行されていません。",

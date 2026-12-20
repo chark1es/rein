@@ -1,6 +1,20 @@
 import type { TFunction } from "i18next";
 
 /**
+ * The harness a turn waits for, when an error row is only the notice that
+ * its CLI is being updated (crates/rein-daemon/src/harness_versions.rs
+ * `update_wait_notice`, ADR-227). Such a row is not a failure: it is shown
+ * quietly, never asks for attention, and goes once its turn has ended.
+ */
+export function harnessUpdateWait(message: string): string | null {
+  const waiting =
+    /^(.+) is being updated on this computer\. This turn starts once the update finishes\.$/.exec(
+      message,
+    );
+  return waiting?.[1] ?? null;
+}
+
+/**
  * A thread error row in the person's language, when the daemon's wording is
  * one the UI knows.
  *
@@ -51,6 +65,22 @@ export function localizeThreadError(
           ? t("turn.errors.cronsEnded", { count })
           : t("turn.errors.cronsEndedCeiling", { count, hours: Number(crons[1]) }),
       hint: t("turn.errors.cronsEndedHint"),
+    };
+  }
+  // crates/rein-daemon/src/harness_versions.rs `update_wait_notice` and
+  // `update_wait_failed` (ADR-227).
+  const waiting = harnessUpdateWait(message);
+  if (waiting !== null) {
+    return { message: t("turn.errors.harnessUpdating", { harness: waiting }), hint: null };
+  }
+  const tooLong =
+    /^The (.+) update on this computer is still running, so this turn did not start\.$/.exec(
+      message,
+    );
+  if (tooLong) {
+    return {
+      message: t("turn.errors.harnessUpdateTooLong", { harness: tooLong[1] }),
+      hint: t("turn.errors.harnessUpdateTooLongHint"),
     };
   }
   return { message, hint };

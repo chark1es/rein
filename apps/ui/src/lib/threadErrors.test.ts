@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
-import { localizeThreadError } from "./threadErrors";
+import { readFileSync } from "node:fs";
+import { harnessUpdateWait, localizeThreadError } from "./threadErrors";
 
 const t = i18n.getFixedT("en", "thread");
 
@@ -97,3 +98,58 @@ describe("localizeThreadError", () => {
     });
   });
 });
+
+describe("a turn waiting for its CLI's update (ADR-227)", () => {
+  const waiting =
+    "Claude Code is being updated on this computer. This turn starts once the update finishes.";
+  const tooLong =
+    "The Claude Code update on this computer is still running, so this turn did not start.";
+
+  it("tells the wait notice apart from failures", () => {
+    expect(harnessUpdateWait(waiting)).toBe("Claude Code");
+    expect(harnessUpdateWait(tooLong)).toBeNull();
+    expect(harnessUpdateWait("the transport closed")).toBeNull();
+  });
+
+  it("matches the daemon's own wording", () => {
+    const source = readFileSync(
+      new URL("../../../../crates/rein-daemon/src/harness_versions.rs", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain(
+      '" is being updated on this computer. This turn starts once the update finishes."',
+    );
+    expect(source).toContain(
+      '"The {} update on this computer is still running, so this turn did not start."',
+    );
+    expect(source).toContain('"Send the message again once the update finishes."');
+  });
+
+  it("is shown in the person's language", async () => {
+    expect(localizeThreadError(waiting, null, t)).toEqual({ message: waiting, hint: null });
+    expect(
+      localizeThreadError(tooLong, "Send the message again once the update finishes.", t),
+    ).toEqual({ message: tooLong, hint: "Send the message again once the update finishes." });
+    const previous = localePreference();
+    try {
+      for (const locale of ["ja", "es", "zh-CN"] as const) {
+        await setLocalePreference(locale);
+        await ensureNamespaces(["thread"]);
+        const local = i18n.getFixedT(locale, "thread");
+        const shown = localizeThreadError(waiting, null, local);
+        expect(shown.message).toBe(local("turn.errors.harnessUpdating", { harness: "Claude Code" }));
+        expect(shown.message).not.toBe(waiting);
+        expect(shown.message).toContain("Claude Code");
+        const failed = localizeThreadError(tooLong, "Send the message again once the update finishes.", local);
+        expect(failed.message).toBe(
+          local("turn.errors.harnessUpdateTooLong", { harness: "Claude Code" }),
+        );
+        expect(failed.hint).toBe(local("turn.errors.harnessUpdateTooLongHint"));
+        expect(failed.message).not.toBe(tooLong);
+      }
+    } finally {
+      await setLocalePreference(previous);
+    }
+  });
+});
+

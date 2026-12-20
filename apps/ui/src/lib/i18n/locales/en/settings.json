@@ -963,7 +963,7 @@
     "queued": "Waiting for the update before it to finish.",
     "notStarted": "Not started: the connection dropped before its turn. Update it again once the machine is back.",
     "notStartedSkipped": "Not started: this machine stopped taking updates from this device before its turn.",
-    "timedOut": "No word from this update in 17 minutes. Check again to see how it went.",
+    "timedOut": "This update stopped reporting back. Check again to see how it went.",
     "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
     "machines": {
       "connectedMachine": "the connected machine",
