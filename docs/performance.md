@@ -10,6 +10,10 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | --- | --- | --- |
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, an earlier reply or tool call of its own long turn, or anything for a thread that is not on screen; or an agent state change redraws a turn that is not running. |
+| Typing and the composer | `apps/ui/src/components/thread/composerRenders.dom.test.tsx` | Typing 20 characters redraws the model and permission pickers or any turn of the stream, or 20 streamed tokens through `ThreadPane` redraw the composer (ADR-215). |
+| React Compiler coverage | `apps/ui/src/reactCompilerCoverage.test.ts` | The compiler bails out of a component in a covered file, skips one marked `"use memo"`, or a component or hook in a covered file has no directive (ADR-215). |
+| Thread views released | `apps/ui/scripts/memory-retention.mjs` (`bun run --cwd apps/ui memory`, CI on the site's mock build) | After six demo threads are opened for eight rounds and a forced garbage collection, live DOM nodes grew by more than 1,500 or the JS heap by more than 4 MB (ADR-215). |
+| Chunk import cycles | `chunkCycleGuardPlugin` in `apps/ui/vite.config.ts`, tested by `apps/ui/src/chunkCycles.test.ts` | The built chunks import each other in a cycle; `vite build` fails. |
 | Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change or a selection change redraws a row it does not concern. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
 | Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
@@ -92,6 +96,15 @@ otherwise load it lazily (see below).
   parsed once whatever its brackets. `micromark-extension-gfm-footnote` is patched (`patches/`,
   which every `bun install` needs, the site image included) so a long run of `]` parses in linear
   time.
+- **The thread view is compiled (ADR-215).** `ThreadPane`, `ThreadHeader`, `Composer` and
+  `ThreadControls` go through the React Compiler in annotation mode (a `"use memo"` directive per
+  component and hook), so a keystroke redraws the composer's text, not its pickers, and a streamed
+  token does not redraw the composer. A compiled component must not read anything mutable during
+  render, since the compiler caches a plain call on its arguments: use `useLatest` for a value a
+  callback needs later, a store selector (as `useProxyModels`) rather than a read of a store's
+  state, `useNow` rather than
+  `Date.now()`, `useShortcutTitle` for a shortcut in a title and `useFormat()` for figures and
+  times. Hand memoisation elsewhere (turn items, sidebar rows and their comparators) is unchanged.
 - **A new block restyles only itself.** No stylesheet puts a `:has()` on the app's root
   (`.q-app`, the phone's `.q-ph`, `#root`, `body`, `html`): Chromium (the Windows and Android webviews, the web app in Chrome)
   re-checks such a root on every insertion and, not knowing which rule changed, restyles every

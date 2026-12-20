@@ -23,7 +23,7 @@ import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
-import { absoluteTime } from "@/lib/format";
+import { useFormat } from "@/lib/format";
 import { isUnread, isWorking } from "@/lib/inbox";
 import { onPhonePanel } from "@/lib/phonePanels";
 import {
@@ -61,6 +61,7 @@ function WaitingForTurn({
   host: string;
   harness: string;
 }) {
+  "use memo";
   const { t } = useTranslation(["thread", "common"]);
   const glyph = glyphForAgentState("thinking");
   return (
@@ -94,6 +95,8 @@ function WaitingForTurn({
 }
 
 export function ThreadPane({ threadId }: { threadId: string }) {
+  "use memo";
+  const format = useFormat();
   const { t } = useTranslation(["thread", "common"]);
   const summary = useApp((state) => state.threads[threadId]);
   const host = useApp((state) => state.hosts[summary?.host ?? ""]);
@@ -272,8 +275,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const offline = stale || !hostOnline;
   const seenAt =
     lastSyncAt !== null
-      ? absoluteTime(new Date(lastSyncAt).toISOString())
-      : absoluteTime(host?.last_seen ?? summary.last_activity);
+      ? format.time(new Date(lastSyncAt).toISOString())
+      : format.time(host?.last_seen ?? summary.last_activity);
   const turns = log?.turns ?? [];
   const pending = log?.pending ?? [];
   const waiting =
@@ -395,13 +398,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   <dt>{t("pane.host")}</dt>
                   <dd>{hostName}</dd>
                   <dt>{t("pane.lastSeen")}</dt>
-                  <dd className="q-num">
-                    {absoluteTime(host?.last_seen ?? summary.last_activity)}
-                  </dd>
+                  <dd className="q-num">{format.time(host?.last_seen ?? summary.last_activity)}</dd>
                   <dt>{t("pane.status")}</dt>
                   <dd>{threadError.code.replace(/_/g, " ")}</dd>
                   <dt>{t("pane.lastEvent")}</dt>
-                  <dd className="q-num">{absoluteTime(summary.last_activity)}</dd>
+                  <dd className="q-num">{format.time(summary.last_activity)}</dd>
                 </dl>
                 <button
                   type="button"

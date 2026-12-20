@@ -15717,6 +15717,67 @@ every failure read as the same "ended the turn without a reply".
 - Not ported: t3code's auto-resume of a transport drop with "continue", the verification link in
   the row, the file-identity check across the turn, and reading a steered prompt's own span.
 
+## ADR-215: The thread view compiles with the React Compiler, opt-in per component
+
+**Status:** Accepted (2026-12-19). Ports t3code #20114 (native compiler), #20380 (typing and
+streaming render budgets), #36390 (retention test) and #25295 (chunk cycle guard). Builds on
+ADR-114 and the hand memoisation of WP20/WP21.
+
+**Problem.** The composer's text lives in its own state, so every keystroke redrew all of
+`Composer.tsx` (about 1,500 lines) with its pickers, mic, tray and goal chip. Worse, `ThreadPane`
+reads the thread's log, so every streamed token redrew it, and it handed the composer a new element
+each time: the whole composer and its pickers redrew once per token too. Hand memoisation fixed
+the stream's rows and the sidebar (ADR-114, WP20, WP21) but not these.
+
+**Decision.**
+
+1. **The React Compiler runs natively in annotation mode.** `@vitejs/plugin-react` gets
+   `compiler: { compilationMode: "annotation" }`, backed by `oxc-transform-react` pinned at
+   `0.156.0` (the newest in the plugin's peer range, published 2026-10-27), not the Babel plugin:
+   no Babel in the build, and the build stays as fast. Only a component or hook that opens with
+   `"use memo"` is compiled. Everything else, including the custom `memo` comparators
+   (`sameRowProps`, `sameToolGroup`) and memoised turn items, is left exactly as written, so
+   nothing is memoised twice. Vitest uses the same plugin, so jsdom tests run the shipped code;
+   the plugin skips the SSR consumer, which node-environment tests are, so a covered component is
+   rendered only in jsdom tests (`composerRenders.dom.test.tsx` asserts `Composer` is compiled).
+2. **Stage one: the thread view.** `ThreadPane`, `ThreadHeader`, `Composer` and `ThreadControls`
+   are compiled in full. They load in the lazy thread-view chunks, so the startup bundle is
+   unchanged (509.9 KB gzip with and without the compiler); the `ThreadPane` chunk grows from 32.6 to 42.7 KB
+   gzip and `ThreadHeader`'s from 9.4 to 13.1 KB. The sidebar and inbox (`Sidebar.tsx`,
+   `ThreadSections`, `PhoneInbox`, `ThreadGroupBlock`) compile cleanly too, but they are in the
+   startup bundle and would add about 10 KB gzip to it, past its 520 KB budget; they wait for a
+   startup diet.
+3. **A coverage test keeps it honest.** `reactCompilerCoverage.test.ts` compiles each covered file
+   and fails when the compiler bails out of an annotated function, when an annotated function was
+   not compiled (infer mode must compile as many), or when a top-level component or hook has no
+   directive. A function the compiler must not touch says `"use no memo"` and why.
+4. **Render-time reads go through hooks.** The compiler caches a plain call on its arguments, so a
+   read of something mutable during render would freeze. In covered files: a ref written during
+   render becomes `useLatest` (synced in a layout effect, `hooks/use-latest.ts`); the proxy models
+   `ThreadControls` lists come from `useProxyModels`, which subscribes to the profiles and
+   catalogues, not from a read of the store's module state; `Date.now()` in a label becomes `useNow`; a shortcut in a title
+   becomes `useShortcutTitle`, which redraws on a rebind; the goal-support cache is read by
+   `useCachedGoalSupport`, which runs every render; a time in the active language comes from
+   `useFormat()`, whose functions are new for each language; `composerCommands` takes the language
+   so its memo rebuilds the labels. `try`/`finally` (which the compiler cannot compile) becomes
+   `.finally()`. Tests that changed a summary in place now replace it, as the store does.
+5. **Budgets.** `composerRenders.dom.test.tsx`: typing 20 characters redraws the pickers and the
+   stream 0 times (20 before), and streaming 20 tokens through `ThreadPane` redraws the composer
+   0 times (20 before).
+6. **Retention.** `scripts/memory-retention.mjs` (`bun run memory`, run in CI on the site's mock
+   build) opens six demo threads for eight rounds, forces a garbage collection over the DevTools
+   protocol and fails when live DOM nodes grow by more than 1,500 or the heap by more than 4 MB.
+   A view kept on purpose adds about 16,000 nodes and fails it.
+7. **No chunk import cycles.** A build plugin fails `vite build` when the emitted chunks import
+   each other in a cycle, which can run a chunk before what it imports exists and blank the app
+   (`findChunkCycle`, tested in `chunkCycles.test.ts`).
+
+**Consequences.** A helper that reads `i18n` directly (for example `goalActionLabel`) is cached on
+its own inputs in a compiled component, so after a language switch it keeps the old language until
+its inputs change. The language picker lives in Settings, where the thread view is not mounted, so
+the view is rebuilt in the new language when you come back. Widening the compiled set means adding
+`"use memo"`, fixing what the coverage test reports, and checking the file for mutable reads.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099

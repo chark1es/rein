@@ -199,6 +199,7 @@ vi.mock("@/features/proxy/proxyStore", () => ({
   useProxy: () => undefined,
   proxyOverrideFor: () => null,
   proxyModelsFor: () => [],
+  useProxyModels: () => () => [],
 }));
 
 /** Send and go to next: the planned move, and whether the thread is still open. */

@@ -29,7 +29,11 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
-import { cachedGoalSupport, loadHarnessCommandList } from "@/features/composer/menuSources";
+import {
+  cachedGoalSupport,
+  loadHarnessCommandList,
+  useCachedGoalSupport,
+} from "@/features/composer/menuSources";
 import { GoalChip } from "@/features/goals/GoalChip";
 import {
   goalActionLabel,
@@ -56,6 +60,7 @@ import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import { DictationButton } from "@/features/voice/DictationButton";
 import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { canStopTurn, isTurnRunning } from "@/lib/agent";
 import { useFollowUpBehavior } from "@/lib/chatSettings";
@@ -80,7 +85,7 @@ import {
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
 import { useActiveLocale } from "@/lib/i18n";
-import { chordFromEvent, matchCommand, titleWithShortcut } from "@/lib/keybindings";
+import { chordFromEvent, matchCommand, useShortcutTitle } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
   MAX_STASHES,
@@ -155,6 +160,7 @@ function removeSentReferences(key: string, sent: readonly ComposerReference[]): 
 }
 
 export function Composer({ summary }: { summary: ThreadSummary }) {
+  "use memo";
   const { t } = useTranslation(["composer", "common", "thread"]);
   const focusNonce = useApp((state) => state.ui.focusComposerNonce);
   const connection = useApp((state) => state.connection.status);
@@ -193,8 +199,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * A Save's answer may arrive after the person opened another message; it
    * belongs to the edit that submitted it and must not close the new one.
    */
-  const editingRef = useRef(editing);
-  editingRef.current = editing;
+  const editingRef = useLatest(editing);
   /**
    * The edit buffer's revision, counted from the edit's own text.
    *
@@ -217,7 +222,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     (summary.turn_controls?.steer_ready ?? true);
   // `defaultAction` is set below, once `writable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
-  const beginEditRef = useRef<(message: QueuedMessage) => void>(() => {});
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
   const queued = useApp((state) => state.queues[summary.thread_id]?.queued);
@@ -225,8 +229,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const isPhone = useIsPhone();
   /** For the frame callbacks that size the box after the render that asked. */
-  const phoneRef = useRef(isPhone);
-  phoneRef.current = isPhone;
+  const phoneRef = useLatest(isPhone);
   /**
    * The revision of the text this composer is showing: set when the draft is
    * loaded, when it is written, and when another tab's change is adopted.
@@ -260,7 +263,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // language switch must rebuild it.
   const language = useActiveLocale();
   const threadExtras = useThreadExtras();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: language changes the labels composerCommands reads.
   const commands = useMemo(
     () =>
       composerCommands(summary, {
@@ -269,6 +271,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         phone: isPhone,
         openPhonePanel,
         sideChats: threadExtras,
+        language,
       }),
     [summary, terminalOpen, view, isPhone, language, threadExtras],
   );
@@ -495,6 +498,25 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     attachReason,
   );
 
+  // The harness's prediction of the next message (ADR-143), offered only in an
+  // empty box with nothing in the way: no running turn, no queued message open
+  // for editing, a daemon in reach.
+  const suggestion = useOfferedSuggestion(summary, {
+    empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
+    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+  });
+  /**
+   * Whether the empty box's placeholder is words to read rather than a plain
+   * "Reply to …": an offered suggestion, or on a phone why the box can't send
+   * now (offline, the reply waits in the outbox). Those wrap and count for the
+   * phone's layout like text; a plain placeholder stays one line. A ref, so a
+   * frame callback from an earlier render measures what is on screen now.
+   */
+  const placeholderWords = useLatest(
+    suggestion.text !== null || (isPhone && disabledReason !== null),
+  );
+  const placeholderIsWords = () => placeholderWords.current;
+
   /**
    * The phone's two layouts (ADR-165): one row while the text fits a line,
    * the text over a toolbar row once it wraps. The ref answers at once, the
@@ -579,8 +601,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // at the new width, from measurements made for it. A width change that the
   // layout's own switch caused is only noted, so the two never chase each
   // other.
-  const autosizeRef = useRef(autosize);
-  autosizeRef.current = autosize;
+  const autosizeRef = useLatest(autosize);
   /** The phone's mic, whose width changes while it listens (its timer). */
   const micRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -634,24 +655,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     };
   }, [isPhone]);
 
-  // The harness's prediction of the next message (ADR-143), offered only in an
-  // empty box with nothing in the way: no running turn, no queued message open
-  // for editing, a daemon in reach.
-  const suggestion = useOfferedSuggestion(summary, {
-    empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !writable || sending || newThreadOpen,
-  });
-  const suggestionShown = useRef(false);
-  suggestionShown.current = suggestion.text !== null;
-  /**
-   * Whether the empty box's placeholder is words to read rather than a plain
-   * "Reply to …": an offered suggestion, or on a phone why the box can't send
-   * now (offline, the reply waits in the outbox). Those wrap and count for the
-   * phone's layout like text; a plain placeholder stays one line.
-   */
-  const reasonShown = useRef(false);
-  reasonShown.current = isPhone && disabledReason !== null;
-  const placeholderIsWords = () => suggestionShown.current || reasonShown.current;
   // A phone has no Tab or Escape key: it is told about the button instead.
   const announceWords = useCallback(
     (words: string) =>
@@ -692,7 +695,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * Puts the offered suggestion in the box, ready to edit or send. `draft` is
    * what the box holds besides it: a phone's accepting space is not a draft.
    */
-  const acceptSuggestion = (draft: string = ref.current?.value ?? text) => {
+  const acceptSuggestion = (given?: string) => {
+    const draft = given !== undefined ? given : (ref.current?.value ?? text);
     const accepted = suggestionToAccept(suggestion.text, draft);
     if (accepted === null) return;
     editor.reset();
@@ -707,9 +711,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     });
   };
 
+  const showText = box.show;
   const update = useCallback(
     (value: string) => {
-      box.show(value);
+      showText(value);
       // While editing a queued message the box holds that message, not the
       // thread's draft; the draft stays in storage untouched for Cancel.
       if (!editing) {
@@ -718,7 +723,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         editRevision.current += 1;
       }
     },
-    [summary.host, summary.thread_id, editing, box.show],
+    [summary.host, summary.thread_id, editing, showText],
   );
 
   // A rewind (or a quote) hands back text. The draft that was already in the
@@ -809,17 +814,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       flushDrafts();
       goalSending.current = true;
       setSending(true);
-      let goal: Awaited<ReturnType<typeof sendAsGoal>>;
-      try {
-        goal = await sendAsGoal(
-          summary,
-          typed,
-          async () => (await loadHarnessCommandList(commandTarget)).goals,
-        );
-      } finally {
+      // `.finally`, not try/finally, which the React Compiler cannot compile.
+      const goal = await sendAsGoal(
+        summary,
+        typed,
+        async () => (await loadHarnessCommandList(commandTarget)).goals,
+      ).finally(() => {
         goalSending.current = false;
         setSending(false);
-      }
+      });
       if (goal === "done") {
         const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
         const stillShowing =
@@ -990,7 +993,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       autosize();
     });
   };
-  beginEditRef.current = beginEdit;
+  const beginEditRef = useLatest(beginEdit);
 
   /** Leaves edit mode and either restores the draft or hands the text back. */
   const endEdit = useCallback(
@@ -1004,7 +1007,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // message, and that text is what the person's thread really has.
       const stored = readThreadDraftEntry(summary.host, summary.thread_id);
       if (restoreDraft) {
-        box.show(stored.text);
+        showText(stored.text);
         revision.current = stored.revision;
         return;
       }
@@ -1013,16 +1016,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // composer only when there was no draft to restore and something was
       // actually changed; otherwise the draft wins and the edit is dropped.
       if (stored.text.trim().length > 0 || text === current.originalText) {
-        box.show(stored.text);
+        showText(stored.text);
         revision.current = stored.revision;
         return;
       }
       // The changed text becomes the draft, so a recall opened over the
       // message closes: a send must clear what it sent.
-      box.show(text);
+      showText(text);
       revision.current = writeThreadDraft(summary.host, summary.thread_id, text);
     },
-    [editing, text, summary.host, summary.thread_id, box.show],
+    [editing, text, summary.host, summary.thread_id, showText],
   );
 
   const saveEdit = async () => {
@@ -1201,6 +1204,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // The button does what the chord does in an empty box: bring back the
   // newest. With text in the box the chord stashes instead, so the button
   // waits until the box is empty.
+  const stashTitle = useShortcutTitle(t("stash.restoreTitle"), "composer.stash");
+  const attachTitle = useShortcutTitle(t("attach.label"), "composer.attach");
   const stashButton =
     stashes.length > 0 && !editing ? (
       <button
@@ -1210,7 +1215,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         disabled={
           text.trim().length > 0 || attachments.attachments.length > 0 || references.length > 0
         }
-        title={titleWithShortcut(t("stash.restoreTitle"), "composer.stash")}
+        title={stashTitle}
         aria-label={t("stash.restoreTitle")}
       >
         <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -1222,9 +1227,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       </button>
     ) : null;
 
+  // Destructured: `attachments.inputRef` read in JSX would make the React
+  // Compiler treat the whole `attachments` object as a ref (ADR-215).
+  const { inputRef: fileInputRef } = attachments;
   const hiddenInput = (
     <input
-      ref={attachments.inputRef}
+      ref={fileInputRef}
       type="file"
       multiple
       accept={FILE_ACCEPT}
@@ -1270,8 +1278,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !editing && attachments.attachments.length === 0 && references.length === 0
       ? parseGoalCommand(text)
       : null;
+  const goalSupport = useCachedGoalSupport(commandTarget);
   const goalAction =
-    boxGoal !== null && (summary.goal != null || cachedGoalSupport(commandTarget) !== false)
+    boxGoal !== null && (summary.goal != null || goalSupport !== false)
       ? {
           label: goalActionLabel(boxGoal),
           stops: running && goalStopsTurn(boxGoal, summary.goal),
@@ -1523,7 +1532,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             onClick={attachments.openPicker}
             aria-label={t("attach.label")}
-            title={attachReason ?? titleWithShortcut(t("attach.label"), "composer.attach")}
+            title={attachReason ?? attachTitle}
             className="q-ibtn"
           >
             <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
