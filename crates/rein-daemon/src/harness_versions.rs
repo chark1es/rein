@@ -2684,7 +2684,9 @@ mod tests {
         let runner = Arc::new(AnswerRunner {
             answer: Box::new(|_| {
                 (
-                    vec!["curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 120 seconds"],
+                    vec![
+                        "curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 120 seconds",
+                    ],
                     1,
                 )
             }),
@@ -2716,7 +2718,9 @@ mod tests {
             .iter()
             .find(|command| command.args.first().is_some_and(|arg| arg == "upgrade"))
             .expect("brew upgrade ran");
-        let curlrc = data.path().join(rein_harness::versions::HOMEBREW_CURLRC_FILE);
+        let curlrc = data
+            .path()
+            .join(rein_harness::versions::HOMEBREW_CURLRC_FILE);
         assert!(
             upgrade
                 .env
@@ -3230,7 +3234,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         runner.gate.add_permits(1);
-        assert!(waiter.await.expect("waiter"), "the wait ends with the install");
+        assert!(
+            waiter.await.expect("waiter"),
+            "the wait ends with the install"
+        );
         assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
         assert!(!gate.updating(HarnessKind::Codex));
     }

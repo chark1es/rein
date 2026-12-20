@@ -4280,7 +4280,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/chark1es/rein/releases/latest"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_raw(r#"{"tag_name":"v9.9.9"}"#, "application/json"),
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"tag_name":"v9.9.9"}"#, "application/json"),
             )
             .mount(&server)
             .await;
@@ -4426,7 +4427,9 @@ mod tests {
                 let _ = socket.write_all(rest).await;
             } else {
                 let _ = socket
-                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").as_bytes())
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").as_bytes(),
+                    )
                     .await;
                 let _ = socket.write_all(&served_copy(0)).await;
             }
@@ -4445,7 +4448,10 @@ mod tests {
         .expect("the resumed download succeeds");
         assert_eq!(bytes, body);
         let start = server.await.unwrap();
-        assert!(start > 0, "the reconnect resumed with Range from byte {start}");
+        assert!(
+            start > 0,
+            "the reconnect resumed with Range from byte {start}"
+        );
     }
 
     /// The trickle test's body from `start`, built the same way.

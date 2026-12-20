@@ -18909,7 +18909,9 @@ impl Inner {
             if tokio::time::Instant::now() >= deadline {
                 record.session = SessionSlot::None;
                 let end = TurnEnd::failed(
-                    format!("The {name} update on this computer is still running, so this turn did not start."),
+                    format!(
+                        "The {name} update on this computer is still running, so this turn did not start."
+                    ),
                     Some("Send the message again once the update finishes.".into()),
                     true,
                 );

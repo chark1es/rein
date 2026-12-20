@@ -1101,11 +1101,7 @@ pub fn with_homebrew_curlrc(
     curlrc: &Path,
     inherited: Option<&std::ffi::OsStr>,
 ) -> UpdateCommand {
-    let set = inherited.is_some()
-        || command
-            .env
-            .iter()
-            .any(|(key, _)| key == "HOMEBREW_CURLRC");
+    let set = inherited.is_some() || command.env.iter().any(|(key, _)| key == "HOMEBREW_CURLRC");
     if !set && curlrc.is_absolute() {
         command
             .env
@@ -2852,9 +2848,15 @@ mod tests {
                 &brew,
                 "curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 120 seconds",
             ),
-            (&brew, "curl: (28) Connection timed out after 30001 milliseconds"),
+            (
+                &brew,
+                "curl: (28) Connection timed out after 30001 milliseconds",
+            ),
             (&npm, "npm error code ESOCKETTIMEDOUT"),
-            (&npm, "npm error network timeout at: https://registry.npmjs.org/@openai%2fcodex"),
+            (
+                &npm,
+                "npm error network timeout at: https://registry.npmjs.org/@openai%2fcodex",
+            ),
             (&npm, "npm error code ERR_SOCKET_TIMEOUT"),
         ] {
             assert_eq!(
@@ -2877,7 +2879,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&curlrc).expect("meta").permissions().mode();
+            let mode = std::fs::metadata(&curlrc)
+                .expect("meta")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o077, 0, "owner only: {mode:o}");
         }
         // Written once: a second update finds it as it is.
@@ -2915,10 +2920,7 @@ mod tests {
         );
         assert!(env(&theirs).is_empty());
         // Applied twice, it is still set once.
-        assert_eq!(
-            env(&with_homebrew_curlrc(limited, &curlrc, None)).len(),
-            1
-        );
+        assert_eq!(env(&with_homebrew_curlrc(limited, &curlrc, None)).len(), 1);
         // Homebrew reads only an absolute path as a file.
         assert!(env(&with_homebrew_curlrc(command, Path::new("curlrc"), None)).is_empty());
     }
