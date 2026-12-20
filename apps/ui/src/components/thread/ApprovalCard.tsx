@@ -170,7 +170,12 @@ function ApprovalCardBody({
           // The answer was written, but the connection dropped before the
           // reply: it may already have reached the agent, offline too. The
           // card clears itself if it arrived (ADR-210).
-          <span className="q-faint" style={{ fontSize: 12 }} data-approval-unclear>
+          // Its own row, so Deny and Approve stay side by side below it.
+          <span
+            className="q-faint"
+            style={{ fontSize: 12, flexBasis: "100%" }}
+            data-approval-unclear
+          >
             {t("approval.mayNotHaveSent")}
           </span>
         ) : blocked ? (
