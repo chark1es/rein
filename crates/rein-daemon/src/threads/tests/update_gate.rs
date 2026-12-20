@@ -152,7 +152,8 @@ async fn a_launch_a_stop_settled_still_holds_the_update_off() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let host = HostId::new("host_test");
     let (claude, start) = FakeHarness::new().with_start_gate();
-    let manager = open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+    let manager =
+        open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
     let gate = UpdateGate::new();
     manager.set_update_gate(gate.clone());
     let mut events = manager.subscribe();
@@ -193,7 +194,8 @@ async fn a_stop_while_waiting_for_an_update_releases_the_startup() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let host = HostId::new("host_test");
     let (claude, sessions) = FakeHarness::new().with_session_count();
-    let manager = open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+    let manager =
+        open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
     let gate = UpdateGate::new();
     manager.set_update_gate(gate.clone());
     let mut events = manager.subscribe();
@@ -277,7 +279,10 @@ async fn a_wait_past_the_limit_fails_the_turn_retryable_and_the_queue_moves_on()
     };
     assert_eq!(first_status, TurnStatus::Failed);
     let (message, hint, retryable) = failure.expect("the turn says why");
-    assert!(message.contains("update on this computer is still running"), "{message}");
+    assert!(
+        message.contains("update on this computer is still running"),
+        "{message}"
+    );
     assert!(hint.is_some_and(|hint| hint.contains("once the update finishes")));
     assert!(retryable);
 
@@ -374,9 +379,9 @@ async fn a_promoted_turn_gets_its_own_update_wait() {
     )
     .await;
     assert!(
-        !seen
-            .iter()
-            .any(|event| matches!(event, Event::TurnCompleted { turn_id, .. } if turn_id == &promoted)),
+        !seen.iter().any(
+            |event| matches!(event, Event::TurnCompleted { turn_id, .. } if turn_id == &promoted)
+        ),
         "the promoted turn did not inherit the first turn's deadline: {seen:?}"
     );
 

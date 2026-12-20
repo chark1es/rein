@@ -1044,16 +1044,18 @@ impl HarnessVersionService {
         // its turn: its process may not have started yet.
         let gate = self.gate.close(kind);
         let launching = self.gate.launching(kind).then(|| {
-            format!(
-                "{name} is starting a session. Wait for it to start, then try again."
-            )
+            format!("{name} is starting a session. Wait for it to start, then try again.")
         });
         let refused = match launching {
             Some(message) => Some(message),
-            None => self.check_turn(kind).await.err().map(|error| match error.hint {
-                Some(hint) => format!("{} {hint}", error.message),
-                None => error.message,
-            }),
+            None => self
+                .check_turn(kind)
+                .await
+                .err()
+                .map(|error| match error.hint {
+                    Some(hint) => format!("{} {hint}", error.message),
+                    None => error.message,
+                }),
         };
         if let Some(message) = refused {
             drop(gate);
@@ -3466,10 +3468,20 @@ mod tests {
             .expect("accepted");
         until(|| runner.started().len() == 1).await;
         // While it installs, no launch of Codex is granted.
-        assert!(service.update_gate().try_launch(HarnessKind::Codex).is_none());
+        assert!(
+            service
+                .update_gate()
+                .try_launch(HarnessKind::Codex)
+                .is_none()
+        );
         runner.gate.add_permits(1);
         assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
-        assert!(service.update_gate().try_launch(HarnessKind::Codex).is_some());
+        assert!(
+            service
+                .update_gate()
+                .try_launch(HarnessKind::Codex)
+                .is_some()
+        );
         drop(other);
     }
 
@@ -3479,12 +3491,10 @@ mod tests {
     /// A session start's look for a CLI, counted: it finds this test binary.
     fn a_start_detection(_budget: Duration) -> rein_harness::versions::Probed {
         START_DETECTS.fetch_add(1, Ordering::SeqCst);
-        rein_harness::versions::Probed::plain(rein_harness::Detection::Installed(
-            HarnessInstall {
-                path: std::env::current_exe().expect("this test binary"),
-                version: "1.0.0".into(),
-            },
-        ))
+        rein_harness::versions::Probed::plain(rein_harness::Detection::Installed(HarnessInstall {
+            path: std::env::current_exe().expect("this test binary"),
+            version: "1.0.0".into(),
+        }))
     }
 
     /// A session that waited for an update reads the CLI again when the gate

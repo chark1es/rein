@@ -19178,9 +19178,7 @@ impl Inner {
                 noticed = Some(turn_id);
             }
             // Short slices, so a Stop, a promotion or shutdown is noticed.
-            let slice = limit
-                .saturating_sub(waited)
-                .min(Duration::from_millis(250));
+            let slice = limit.saturating_sub(waited).min(Duration::from_millis(250));
             gate.wait_until_done(kind, slice).await;
         }
     }

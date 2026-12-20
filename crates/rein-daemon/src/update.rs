@@ -217,9 +217,7 @@ impl Partial {
 
 /// A response's `If-Range` validator: a strong `ETag` (a weak one may not be
 /// used there), else `Last-Modified`.
-fn range_validator(
-    headers: &reqwest::header::HeaderMap,
-) -> Option<reqwest::header::HeaderValue> {
+fn range_validator(headers: &reqwest::header::HeaderMap) -> Option<reqwest::header::HeaderValue> {
     if let Some(etag) = headers.get(reqwest::header::ETAG)
         && !etag.as_bytes().starts_with(b"W/")
     {

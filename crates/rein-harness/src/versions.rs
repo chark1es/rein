@@ -2976,12 +2976,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let theirs = dir.path().join(HOMEBREW_CURLRC_FILE);
         std::fs::write(&theirs, "proxy = http://their-proxy:3128\n").expect("theirs");
-        let command = with_homebrew_stall_limit(
-            brew_upgrade(),
-            dir.path(),
-            Some(theirs.as_os_str()),
-        )
-        .expect("left alone");
+        let command =
+            with_homebrew_stall_limit(brew_upgrade(), dir.path(), Some(theirs.as_os_str()))
+                .expect("left alone");
         assert!(
             !command.env.iter().any(|(key, _)| key == "HOMEBREW_CURLRC"),
             "{:?}",
@@ -3007,7 +3004,10 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!other.path().join(HOMEBREW_CURLRC_FILE).exists(), "nothing written");
+        assert!(
+            !other.path().join(HOMEBREW_CURLRC_FILE).exists(),
+            "nothing written"
+        );
 
         // Not set: rein's own file, written and named.
         let command = with_homebrew_stall_limit(brew_upgrade(), other.path(), None).expect("set");
