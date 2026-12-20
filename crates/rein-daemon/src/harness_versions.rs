@@ -20,9 +20,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rein_harness::versions::{
     CACHE_TTL, REGISTRY_TIMEOUT, RegistryClient, UNKNOWN_TTL, UpdateCommand, UpdateLine,
-    UpdateRunner, brew_info_command, detect_update_method, failure_reason, is_newer,
-    parse_brew_info, parse_version, reason_text, registry_package, update_command,
-    with_pnpm_version,
+    UpdateRunner, brew_info_command, detect_update_method, failure_reason, homebrew_curlrc,
+    is_newer, parse_brew_info, parse_version, reason_text, registry_package, update_command,
+    with_homebrew_curlrc, with_pnpm_version,
 };
 use rein_harness::{Detection, HarnessInstall};
 use rein_protocol::{
@@ -36,12 +36,96 @@ use crate::harnesses::HarnessCatalog;
 use crate::hosts::HostInventory;
 use crate::threads::ThreadManager;
 
-/// The longest one package-manager install may run (ADR-138). Past it the
-/// install's whole process tree is killed, its `finished` says so, and the
-/// machine's install slot goes to the next one: a hung `npm i -g` must not
-/// block every later update on this machine. Generous, because a slow
-/// network legitimately takes minutes.
-pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long one package-manager install runs before its log says it is still
+/// running (ADR-138, ADR-227). rein does not stop it then: by this point npm
+/// or Homebrew may have moved the working CLI aside, and killing it partway
+/// can leave the tool missing (t3code #42171). A dead download ends through
+/// the package manager's own stall limits instead
+/// ([`rein_harness::versions::update_command`]).
+pub const INSTALL_NOTICE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The longest one install may run before its whole process tree is killed
+/// and the machine's install slot goes to the next one. Only a leak guard for
+/// an installer that hangs without any network wait; a slow but working
+/// install finishes long before it.
+pub const INSTALL_CEILING: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How long a session waits for an update of its CLI to finish before its
+/// turn fails, retryable (ADR-227). A real install takes seconds to a few
+/// minutes.
+pub const UPDATE_WAIT_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The harnesses whose CLI an update is replacing right now (ADR-227,
+/// t3code #55391).
+///
+/// Closed right before the package manager runs and opened once it has
+/// exited, so a session that would launch the CLI mid-install waits instead
+/// of starting a missing or half-written binary. One daemon serves a
+/// machine, so an in-process gate is enough.
+///
+/// The update closes the gate before it checks for active turns, and a turn
+/// is active before its session checks the gate. So either the update sees
+/// the turn and is refused, or the session sees the gate and waits.
+#[derive(Clone)]
+pub struct UpdateGate {
+    updating: Arc<tokio::sync::watch::Sender<HashSet<HarnessKind>>>,
+}
+
+impl Default for UpdateGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpdateGate {
+    /// A gate with nothing updating.
+    pub fn new() -> Self {
+        Self {
+            updating: Arc::new(tokio::sync::watch::channel(HashSet::new()).0),
+        }
+    }
+
+    /// Whether `kind`'s CLI is being replaced right now.
+    pub fn updating(&self, kind: HarnessKind) -> bool {
+        self.updating.borrow().contains(&kind)
+    }
+
+    /// Waits until `kind` is not updating, at most `limit`. `true` once it
+    /// is not.
+    pub async fn wait_until_done(&self, kind: HarnessKind, limit: Duration) -> bool {
+        let mut updates = self.updating.subscribe();
+        matches!(
+            tokio::time::timeout(limit, updates.wait_for(|set| !set.contains(&kind))).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Marks `kind` updating until the returned guard drops.
+    pub(crate) fn close(&self, kind: HarnessKind) -> UpdateGateGuard {
+        self.updating.send_modify(|set| {
+            set.insert(kind);
+        });
+        UpdateGateGuard {
+            gate: self.clone(),
+            kind,
+        }
+    }
+}
+
+/// `kind` stays updating while this lives.
+pub(crate) struct UpdateGateGuard {
+    gate: UpdateGate,
+    kind: HarnessKind,
+}
+
+impl Drop for UpdateGateGuard {
+    fn drop(&mut self) {
+        let kind = self.kind;
+        self.gate.updating.send_modify(|set| {
+            set.remove(&kind);
+        });
+    }
+}
 
 /// How long `pnpm --version` may take before a pnpm update goes ahead
 /// without the flags a newer pnpm needs.
@@ -261,8 +345,16 @@ pub struct HarnessVersionService {
     /// One package-manager install at a time on this machine, whichever
     /// device asked (ADR-138), shared with vendor installs (ADR-161).
     installs: Arc<MachineInstalls>,
-    /// How long one install may run ([`INSTALL_TIMEOUT`]).
-    install_timeout: Duration,
+    /// When a running install's log says it is still running
+    /// ([`INSTALL_NOTICE_AFTER`]).
+    install_notice: Duration,
+    /// How long one install may run at most ([`INSTALL_CEILING`]).
+    install_ceiling: Duration,
+    /// The harnesses being replaced right now, which new sessions wait for.
+    gate: UpdateGate,
+    /// rein's data folder, where Homebrew's download limits are written
+    /// ([`homebrew_curlrc`]); `None` runs Homebrew without them.
+    data_dir: Option<std::path::PathBuf>,
     /// The vendor installer `InstallHarness` runs for a missing harness,
     /// offered on its row (ADR-161).
     installers: Installers,
@@ -300,9 +392,43 @@ impl HarnessVersionService {
             updates,
             running: Mutex::new(HashSet::new()),
             installs: MachineInstalls::new(),
-            install_timeout: INSTALL_TIMEOUT,
+            install_notice: INSTALL_NOTICE_AFTER,
+            install_ceiling: INSTALL_CEILING,
+            gate: UpdateGate::new(),
+            data_dir: None,
             installers: platform_installers(),
         }
+    }
+
+    /// The same service writing its files (Homebrew's download limits) into
+    /// rein's data folder `dir`.
+    pub fn with_data_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
+    }
+
+    /// Gives a Homebrew upgrade's curl a stall limit (ADR-227), so a dead
+    /// download fails on its own instead of holding the install.
+    fn with_stall_limit(&self, command: UpdateCommand) -> UpdateCommand {
+        let Some(dir) = &self.data_dir else {
+            return command;
+        };
+        match homebrew_curlrc(dir) {
+            Ok(curlrc) => with_homebrew_curlrc(
+                command,
+                &curlrc,
+                std::env::var_os("HOMEBREW_CURLRC").as_deref(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not write Homebrew's download limits; updating without them");
+                command
+            }
+        }
+    }
+
+    /// The gate sessions check before they launch a harness CLI (ADR-227).
+    pub fn update_gate(&self) -> UpdateGate {
+        self.gate.clone()
     }
 
     /// The same service with other installers, for tests.
@@ -318,10 +444,11 @@ impl HarnessVersionService {
         Arc::clone(&self.installs)
     }
 
-    /// The same service with a shorter install limit, for tests.
+    /// The same service with shorter install limits, for tests.
     #[cfg(test)]
-    fn with_install_timeout(mut self, limit: Duration) -> Self {
-        self.install_timeout = limit;
+    fn with_install_limits(mut self, notice: Duration, ceiling: Duration) -> Self {
+        self.install_notice = notice;
+        self.install_ceiling = ceiling;
         self
     }
 
@@ -791,6 +918,8 @@ impl HarnessVersionService {
                 newer.as_deref(),
                 version.as_deref(),
             )
+        } else if homebrew {
+            self.with_stall_limit(command)
         } else {
             command
         };
@@ -813,10 +942,42 @@ impl HarnessVersionService {
                 line: line.text,
             });
         };
-        // Dropping the run past the limit kills its whole tree
-        // (`ProcessUpdateRunner`).
-        let result =
-            tokio::time::timeout(self.install_timeout, self.runner.run(&command, &on_line)).await;
+        // From here until the package manager has exited and the result is
+        // read, a session that would start this CLI waits (ADR-227). The gate
+        // closes before the turn check: a turn that started since the check
+        // above is either seen here, or its session sees the gate.
+        let gate = self.gate.close(kind);
+        if let Err(error) = self.check_turn(kind).await {
+            drop(gate);
+            return fail(
+                Some(from),
+                Some(HarnessUpdateReason::TurnRunning),
+                match error.hint {
+                    Some(hint) => format!("{} {hint}", error.message),
+                    None => error.message,
+                },
+            );
+        }
+        // The install is not stopped partway (ADR-227): past the notice its
+        // log says it is still running, and only the leak-guard ceiling
+        // drops the run, which kills its whole tree (`ProcessUpdateRunner`).
+        let mut run = self.runner.run(&command, &on_line);
+        let result = match tokio::time::timeout(self.install_notice, &mut run).await {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                let _ = self.updates.send(HarnessUpdateEvent::Output {
+                    harness: kind,
+                    stream: rein_protocol::HarnessOutputStream::Stdout,
+                    line: still_running(kind, self.install_notice),
+                });
+                tokio::time::timeout(
+                    self.install_ceiling.saturating_sub(self.install_notice),
+                    &mut run,
+                )
+                .await
+            }
+        };
+        drop(run);
         let lines = output
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -832,7 +993,7 @@ impl HarnessVersionService {
             Err(_) => fail(
                 Some(from),
                 Some(HarnessUpdateReason::TimedOut),
-                timed_out(kind, self.install_timeout),
+                timed_out(kind, self.install_ceiling),
             ),
             Ok(Err(error)) => fail(
                 Some(from),
@@ -940,7 +1101,8 @@ struct UpdateEnd {
     to_version: Option<String>,
 }
 
-fn display_name(kind: HarnessKind) -> &'static str {
+/// The harness's name in rein's own messages.
+pub(crate) fn display_name(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::ClaudeCode => "Claude Code",
         HarnessKind::Codex => "Codex",
@@ -948,6 +1110,15 @@ fn display_name(kind: HarnessKind) -> &'static str {
         HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Acp => "ACP agents",
     }
+}
+
+/// The log line of an install still running at the notice (ADR-227).
+fn still_running(kind: HarnessKind, after: Duration) -> String {
+    format!(
+        "The {} update is still running after {} minutes. rein does not stop an installer partway, so the tool keeps working; it finishes or fails on its own.",
+        display_name(kind),
+        after.as_secs().div_ceil(60).max(1)
+    )
 }
 
 /// The `finished` message of an install stopped at the time limit.
@@ -2501,6 +2672,65 @@ mod tests {
         assert_eq!(outcome, Some(HarnessUpdateOutcome::NotFound));
     }
 
+    /// A Homebrew upgrade runs with curl's stall limit from rein's data
+    /// folder, so a dead download ends with Homebrew's own error (ADR-227).
+    #[tokio::test]
+    async fn a_homebrew_upgrade_gets_a_download_stall_limit() {
+        if running_as_root() || std::env::var_os("HOMEBREW_CURLRC").is_some() {
+            return; // Homebrew rows are manual under root; theirs would win.
+        }
+        let data = tempfile::tempdir().expect("tempdir");
+        let path = "/opt/homebrew/Cellar/codex/0.168.0/bin/codex";
+        let runner = Arc::new(AnswerRunner {
+            answer: Box::new(|_| {
+                (
+                    vec!["curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 120 seconds"],
+                    1,
+                )
+            }),
+            calls: StdMutex::new(Vec::new()),
+        });
+        let service = Arc::new(
+            HarnessVersionService::new(
+                Arc::new(StaticHarnessCatalog::with(Arc::new(MovableHarness {
+                    kind: HarnessKind::Codex,
+                    path: PathBuf::from(path),
+                    version: Arc::new(StdMutex::new(Some("0.168.0".to_string()))),
+                }))),
+                Arc::new(FixedRegistry(Some("0.169.0"))),
+                runner.clone(),
+                Arc::new(Busy(false)),
+            )
+            .with_data_dir(data.path().to_path_buf()),
+        );
+        let mut events = service.subscribe();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, _, reason, message) = finished_with(&mut events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(reason, Some(HarnessUpdateReason::RegistryUnreachable));
+        let calls = runner.calls.lock().expect("calls").clone();
+        let upgrade = calls
+            .iter()
+            .find(|command| command.args.first().is_some_and(|arg| arg == "upgrade"))
+            .expect("brew upgrade ran");
+        let curlrc = data.path().join(rein_harness::versions::HOMEBREW_CURLRC_FILE);
+        assert!(
+            upgrade
+                .env
+                .contains(&("HOMEBREW_CURLRC".to_string(), curlrc.display().to_string())),
+            "{:?}",
+            upgrade.env
+        );
+        assert!(
+            std::fs::read_to_string(&curlrc)
+                .expect("written")
+                .contains("speed-time")
+        );
+    }
+
     /// A Homebrew row offers what Homebrew would install, not npm's newer
     /// version it cannot deliver yet.
     #[tokio::test]
@@ -2805,27 +3035,35 @@ mod tests {
                 }),
                 Arc::new(Busy(false)),
             )
-            .with_install_timeout(Duration::from_millis(50)),
+            .with_install_limits(Duration::from_millis(10), Duration::from_millis(50)),
         );
         let mut events = service.subscribe();
         service
             .start_update(HarnessKind::Codex)
             .await
             .expect("codex starts");
+        let mut still_running = false;
         let message = loop {
-            if let HarnessUpdateEvent::Finished {
-                harness,
-                ok,
-                message,
-                ..
-            } = events.recv().await.expect("event")
-            {
-                assert_eq!(harness, HarnessKind::Codex);
-                assert!(!ok);
-                break message;
+            match events.recv().await.expect("event") {
+                HarnessUpdateEvent::Output { line, .. } if line.contains("still running") => {
+                    still_running = true;
+                }
+                HarnessUpdateEvent::Finished {
+                    harness,
+                    ok,
+                    message,
+                    ..
+                } => {
+                    assert_eq!(harness, HarnessKind::Codex);
+                    assert!(!ok);
+                    break message;
+                }
+                _ => {}
             }
         };
+        assert!(still_running, "the log said it was still running first");
         assert!(message.contains("did not finish"), "{message}");
+        assert!(!service.gate.updating(HarnessKind::Codex));
         // The run was dropped (the real runner kills its tree then), and
         // the slot and the harness are free for the next request.
         assert!(dropped.load(Ordering::SeqCst));
@@ -2888,5 +3126,155 @@ mod tests {
         assert_eq!(second.expect_err("refused").code, ProtoErrorCode::Conflict);
         assert!(runner.started().is_empty());
         assert!(service.running.lock().await.is_empty());
+    }
+
+    /// One Codex install over a gated runner, with the given limits.
+    fn gated_codex(
+        busy: Arc<dyn TurnBusy>,
+        notice: Duration,
+    ) -> (
+        Arc<HarnessVersionService>,
+        Arc<GatedRunner>,
+        broadcast::Receiver<HarnessUpdateEvent>,
+    ) {
+        let catalog = StaticHarnessCatalog::with(Arc::new(ProbeHarness {
+            kind: HarnessKind::Codex,
+            install: Some(install("0.168.0")),
+        }));
+        let runner = Arc::new(GatedRunner {
+            started: StdMutex::new(Vec::new()),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let service = Arc::new(
+            HarnessVersionService::on_disk(
+                Arc::new(catalog),
+                Arc::new(FixedRegistry(Some("9.9.9"))),
+                runner.clone(),
+                busy,
+            )
+            .with_install_limits(notice, Duration::from_secs(60)),
+        );
+        let events = service.subscribe();
+        (service, runner, events)
+    }
+
+    /// An install that outlives the notice is not killed partway (t3code
+    /// #42171): it holds the machine's slot and finishes as an update.
+    #[tokio::test]
+    async fn a_slow_install_is_never_stopped_partway() {
+        let (service, runner, mut events) =
+            gated_codex(Arc::new(Busy(false)), Duration::from_millis(20));
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        let line = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("event") {
+                    HarnessUpdateEvent::Output { line, .. } => break line,
+                    HarnessUpdateEvent::Finished { message, .. } => {
+                        panic!("the install was ended at the notice: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a still-running line");
+        assert!(line.contains("still running"), "{line}");
+        assert!(line.contains("does not stop"), "{line}");
+        // Still installing: the slot and the harness stay taken.
+        assert!(service.installs.slot.try_lock().is_err());
+        assert_eq!(service.installs.in_flight(), 1);
+        assert!(service.gate.updating(HarnessKind::Codex));
+
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        assert!(!service.gate.updating(HarnessKind::Codex));
+        assert_eq!(service.installs.in_flight(), 0);
+    }
+
+    /// The gate is closed for exactly the harness being installed, and only
+    /// while its package manager runs (ADR-227).
+    #[tokio::test]
+    async fn the_update_gate_is_closed_only_while_the_installer_runs() {
+        let (service, runner, mut events) =
+            gated_codex(Arc::new(Busy(false)), Duration::from_secs(60));
+        let gate = service.update_gate();
+        assert!(!gate.updating(HarnessKind::Codex));
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        assert!(gate.updating(HarnessKind::Codex));
+        assert!(!gate.updating(HarnessKind::ClaudeCode));
+        assert!(
+            !gate
+                .wait_until_done(HarnessKind::Codex, Duration::from_millis(20))
+                .await
+        );
+        assert!(
+            gate.wait_until_done(HarnessKind::ClaudeCode, Duration::from_millis(20))
+                .await,
+            "another harness never waits"
+        );
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gate.wait_until_done(HarnessKind::Codex, Duration::from_secs(10))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        runner.gate.add_permits(1);
+        assert!(waiter.await.expect("waiter"), "the wait ends with the install");
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        assert!(!gate.updating(HarnessKind::Codex));
+    }
+
+    /// Busy from its `from`-th question on.
+    struct BusyFrom {
+        calls: std::sync::atomic::AtomicUsize,
+        from: usize,
+    }
+
+    #[async_trait]
+    impl TurnBusy for BusyFrom {
+        async fn harness_busy(&self, _kind: HarnessKind) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst) >= self.from
+        }
+    }
+
+    /// A turn that started after the update took the slot, but before the
+    /// gate closed, is seen by the check made after closing it: the update is
+    /// refused and the gate opens again.
+    #[tokio::test]
+    async fn a_turn_that_starts_as_the_gate_closes_refuses_the_update() {
+        // Asked when the request arrives, when the slot is taken, and once
+        // the gate is closed: the turn starts between the last two.
+        let busy = Arc::new(BusyFrom {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            from: 2,
+        });
+        let (service, runner, mut events) = gated_codex(busy.clone(), Duration::from_secs(60));
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let reason = loop {
+            if let HarnessUpdateEvent::Finished { ok, reason, .. } =
+                events.recv().await.expect("event")
+            {
+                assert!(!ok);
+                break reason;
+            }
+        };
+        assert_eq!(reason, Some(HarnessUpdateReason::TurnRunning));
+        assert!(runner.started().is_empty(), "nothing was installed");
+        assert_eq!(busy.calls.load(Ordering::SeqCst), 3);
+        assert!(!service.update_gate().updating(HarnessKind::Codex));
     }
 }

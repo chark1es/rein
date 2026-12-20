@@ -1256,6 +1256,9 @@ struct Inner {
     /// the daemon (ADR-064/065); suggested prompts skip one that is close
     /// (ADR-143).
     limit_gauge: std::sync::OnceLock<Arc<dyn AccountLimitGauge>>,
+    /// The harnesses whose CLI an update is replacing, installed once by the
+    /// daemon; a session start waits while its harness is in it (ADR-227).
+    update_gate: std::sync::OnceLock<crate::harness_versions::UpdateGate>,
     /// How many working subagent children each parent has, by thread id, as
     /// the last tick counted them.
     working_children: std::sync::Mutex<HashMap<String, u32>>,
@@ -7226,6 +7229,7 @@ impl ThreadManager {
             agent_servers: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
             limit_gauge: std::sync::OnceLock::new(),
+            update_gate: std::sync::OnceLock::new(),
             working_children: std::sync::Mutex::new(HashMap::new()),
             idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
             last_idle_check: std::sync::Mutex::new(None),
@@ -7873,6 +7877,13 @@ impl ThreadManager {
     /// later calls are ignored.
     pub fn set_limit_gauge(&self, gauge: Arc<dyn AccountLimitGauge>) {
         let _ = self.inner.limit_gauge.set(gauge);
+    }
+
+    /// Installs the gate harness updates close while they replace a CLI;
+    /// a session start waits for it (ADR-227). Called once by daemon
+    /// assembly.
+    pub fn set_update_gate(&self, gate: crate::harness_versions::UpdateGate) {
+        let _ = self.inner.update_gate.set(gate);
     }
 
     /// Adds a hook told whenever a thread settles (guest links, watches).
@@ -18827,6 +18838,89 @@ impl Inner {
         }
     }
 
+    /// Waits, before a session starts, while an update replaces the CLI the
+    /// thread's harness runs (ADR-227, t3code #55391).
+    ///
+    /// The turn is already active here, so an update that closes the gate
+    /// after this check sees the turn and is refused. While waiting, the
+    /// thread says why in a quiet row of its own. `false` when this startup
+    /// no longer owns the slot (a Stop, restart or shutdown), or when the
+    /// update outlasted [`crate::harness_versions::UPDATE_WAIT_LIMIT`] and
+    /// the turn failed, retryable.
+    async fn wait_for_harness_update(
+        self: &Arc<Self>,
+        handle: &ThreadHandle,
+        generation: u64,
+    ) -> bool {
+        let Some(gate) = self.update_gate.get().cloned() else {
+            return true;
+        };
+        let (kind, thread_id) = {
+            let record = handle.lock().await;
+            (record.meta.harness, record.meta.thread_id.clone())
+        };
+        if !gate.updating(kind) {
+            return true;
+        }
+        let name = crate::harness_versions::display_name(kind);
+        tracing::info!(%thread_id, harness = name, "waiting for the harness update to finish");
+        let wire = vec![Event::Error {
+            thread_id: Some(thread_id.clone()),
+            message: format!(
+                "{name} is being updated on this computer. This turn starts once the update finishes."
+            ),
+            hint: None,
+            retryable: false,
+        }];
+        {
+            let _guard = self.emit_lock.lock().await;
+            match self.journal.append_wire(&thread_id, &wire).await {
+                Ok(seqs) => self.broadcast(&thread_id, &wire, &seqs),
+                Err(error) => {
+                    tracing::warn!(%error, "could not record a wait for a harness update");
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + crate::harness_versions::UPDATE_WAIT_LIMIT;
+        loop {
+            // Short slices, so a Stop or shutdown is noticed while waiting.
+            let slice = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(500));
+            let done = gate.wait_until_done(kind, slice).await;
+            let mut record = handle.lock().await;
+            if record.closed
+                || self.closed.load(Ordering::Relaxed)
+                || !record.session.is_starting(generation)
+            {
+                return false;
+            }
+            if done {
+                return true;
+            }
+            let Some(turn_id) = record
+                .active
+                .as_ref()
+                .map(|active| active.dispatch.turn_id.clone())
+            else {
+                record.session = SessionSlot::None;
+                return false;
+            };
+            if tokio::time::Instant::now() >= deadline {
+                record.session = SessionSlot::None;
+                let end = TurnEnd::failed(
+                    format!("The {name} update on this computer is still running, so this turn did not start."),
+                    Some("Send the message again once the update finishes.".into()),
+                    true,
+                );
+                self.settle_turn_locked(&mut record, &turn_id, end).await;
+                drop(record);
+                self.spawn_advance(handle.clone());
+                return false;
+            }
+        }
+    }
+
     /// Drops a native id the harness said is gone, when no retry could carry
     /// the turn that found out (ADR-200).
     ///
@@ -20641,6 +20735,11 @@ impl Inner {
                     }
                 }
             }
+        }
+        // An update is replacing this harness's CLI: wait for it rather than
+        // launch a missing or half-written binary (ADR-227).
+        if !self.wait_for_harness_update(&handle, generation).await {
+            return;
         }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
@@ -28672,6 +28771,7 @@ mod tests {
     mod session_lifetime;
     mod startup_report;
     mod suggestions;
+    mod update_gate;
     mod watchdog;
     mod write_path;
 

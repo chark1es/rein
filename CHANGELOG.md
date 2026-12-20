@@ -104,6 +104,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
+  `reind update` or an update started from another device: rein retries it up to three times and
+  resumes a broken or very slow download where it left off. An agent-tool update that takes longer
+  than 15 minutes is no longer killed partway, which could leave the tool missing; Homebrew
+  downloads now give up on their own when the network stops. While Claude Code, Codex or OpenCode
+  is being updated, a new turn on that tool waits for the update to finish, and says so, instead of
+  starting a half-installed program (ADR-227).
 - **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
   or Antigravity takes too long to report its version as a thread starts (the first run after an
   update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives
