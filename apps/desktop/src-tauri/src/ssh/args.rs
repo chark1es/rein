@@ -14,12 +14,20 @@
 //!   back into this computer and a `tmux attach` setup does not get in the way;
 //! - ends the options with `--`, so the destination is never an option.
 //!
-//! ControlMaster is left to the person's config for commands: a host behind
-//! 2FA works once they open a master connection in a terminal. A forward
-//! never becomes a master or a mux client by accident: a direct one opts out
-//! of multiplexing, and one through a live master holds a session open and
-//! cancels its exact forward when it ends (`mux_forward_args`, `cancel_args`),
-//! as T3 Code does (`packages/ssh/src/tunnel.ts`).
+//! A command uses the person's live master when there is one (their
+//! `ControlPath`), so a host behind 2FA works once they open a master in a
+//! terminal, but it never becomes a master itself (`ControlMaster=no`,
+//! `ControlPersist=no`). rein ends each of its calls with everything in its
+//! process group (`process`), and a master it created would leave its
+//! `ProxyCommand` or `ProxyJump` helper in that group while the person's own
+//! sessions came to depend on it: a timed-out call would then cut them off.
+//! An existing master is the person's, outside rein's group, and stays
+//! untouched.
+//!
+//! A forward never becomes a master or a mux client by accident: a direct one
+//! opts out of multiplexing, and one through a live master holds a session
+//! open and cancels its exact forward when it ends (`mux_forward_args`,
+//! `cancel_args`), as T3 Code does (`packages/ssh/src/tunnel.ts`).
 
 use std::path::Path;
 
@@ -28,11 +36,13 @@ use super::target::SshTarget;
 /// How long `ssh` may take to connect before it gives up, in seconds.
 pub const CONNECT_TIMEOUT_SECS: u32 = 10;
 
-/// Seconds between keep-alives on a forward. A link that stops answering
-/// for `ALIVE_INTERVAL_SECS × ALIVE_COUNT` seconds (after sleep, a network
-/// change) ends, and the shell dials again.
+/// Seconds between keep-alives on every call that opens a session. A link
+/// that stops answering for `ALIVE_INTERVAL_SECS × ALIVE_COUNT` seconds
+/// (after sleep, a network change) ends the call with exit 255: a forward is
+/// dialed again, and an upload or a pairing fails in about a minute instead
+/// of waiting out its whole budget.
 pub const ALIVE_INTERVAL_SECS: u32 = 15;
-/// Unanswered keep-alives before a forward ends.
+/// Unanswered keep-alives before a call ends.
 pub const ALIVE_COUNT: u32 = 3;
 
 /// Which known-hosts files a call checks besides the person's own, which it
@@ -64,6 +74,9 @@ fn quoted_list(paths: &[String]) -> String {
 
 /// The options every rein call carries.
 ///
+/// `ConnectTimeout` bounds only the connection's setup; the keep-alives end an
+/// authenticated connection whose traffic is black-holed.
+///
 /// rein's file goes in `GlobalKnownHostsFile`, after the global files the
 /// person's config names: their own `UserKnownHostsFile` is never re-read or
 /// rewritten, so a key that changed against it is still reported as changed.
@@ -73,6 +86,8 @@ pub fn common_options(known: &KnownHosts) -> Vec<String> {
     [
         "BatchMode=yes".to_owned(),
         format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
+        format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
+        format!("ServerAliveCountMax={ALIVE_COUNT}"),
         "StrictHostKeyChecking=yes".to_owned(),
         format!("GlobalKnownHostsFile={}", quoted_list(&files)),
         "UpdateHostKeys=no".to_owned(),
@@ -94,8 +109,17 @@ pub fn resolve_args(target: &SshTarget) -> Vec<String> {
 
 /// Runs `remote` on the host. A script goes on standard input to `sh -s`,
 /// so it never passes through the person's login shell's quoting.
+///
+/// A live master is used as a client, but the call never starts one: see the
+/// module notes. Options given here win over the person's config.
 pub fn exec_args(target: &SshTarget, known: &KnownHosts, remote: &str) -> Vec<String> {
-    let mut args = vec!["-T".to_owned()];
+    let mut args = vec![
+        "-T".to_owned(),
+        "-o".to_owned(),
+        "ControlMaster=no".to_owned(),
+        "-o".to_owned(),
+        "ControlPersist=no".to_owned(),
+    ];
     args.extend(common_options(known));
     args.push("--".into());
     args.push(target.as_str().into());
@@ -214,10 +238,6 @@ pub fn forward_args(
         "ControlPath=none".to_owned(),
         "-o".to_owned(),
         "ControlPersist=no".to_owned(),
-        "-o".to_owned(),
-        format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
-        "-o".to_owned(),
-        format!("ServerAliveCountMax={ALIVE_COUNT}"),
         "-L".to_owned(),
         forward_spec(local_port, remote_host, remote_port),
     ];
@@ -314,6 +334,105 @@ mod tests {
         assert_eq!(args.len(), separator + 3);
         // No option sits after the separator.
         assert!(args[separator + 1..].iter().all(|arg| arg != "-o"));
+    }
+
+    #[test]
+    fn every_session_ends_when_the_link_stops_answering() {
+        // An upload or a pairing over a link that went silent (sleep, a
+        // network change) ends in about a minute, like a forward, instead of
+        // waiting out its whole budget.
+        let target = SshTarget::parse("me@box").unwrap();
+        let exec = exec_args(&target, &known(), "cat > ~/.rein/bin/reind.part");
+        let forward = forward_args(&target, &known(), 52011, "127.0.0.1", 47800);
+        for args in [&exec, &forward] {
+            let options = option_values(args);
+            for expected in [
+                "ConnectTimeout=10",
+                "ServerAliveInterval=15",
+                "ServerAliveCountMax=3",
+            ] {
+                assert_eq!(
+                    options.iter().filter(|option| **option == expected).count(),
+                    1,
+                    "{expected} once in {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_uses_a_live_master_but_never_starts_one() {
+        // A master rein started would keep its proxy helper in rein's
+        // process group, which a timed-out call ends, cutting off every
+        // session the person had multiplexed through it since.
+        let target = SshTarget::parse("me@box").unwrap();
+        let args = exec_args(&target, &known(), "sh -s");
+        let options = option_values(&args);
+        assert!(options.contains(&"ControlMaster=no"), "{args:?}");
+        assert!(options.contains(&"ControlPersist=no"), "{args:?}");
+        // The person's ControlPath is left alone, so a live master (a host
+        // behind 2FA) is still used.
+        assert!(
+            options
+                .iter()
+                .all(|option| !option.starts_with("ControlPath=")),
+            "{args:?}"
+        );
+    }
+
+    /// The real `ssh`, when this computer has one: the options rein passes
+    /// win over a config that would make the call a persistent master, and
+    /// the config's `ProxyJump` and `ControlPath` still apply.
+    #[cfg(unix)]
+    #[test]
+    fn the_persons_control_master_config_cannot_make_a_call_a_master() {
+        let Ok(found) = std::process::Command::new("ssh").arg("-V").output() else {
+            eprintln!("no ssh here: skipped");
+            return;
+        };
+        if !found.status.success() {
+            eprintln!("no working ssh here: skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host box\n  ControlMaster auto\n  ControlPersist yes\n  ControlPath /tmp/rein-test-cm-%r@%h:%p\n  ProxyJump jump.example\n",
+        )
+        .unwrap();
+        let target = SshTarget::parse("box").unwrap();
+        let mut args = vec![
+            "-G".to_owned(),
+            "-F".to_owned(),
+            config.display().to_string(),
+        ];
+        args.extend(exec_args(&target, &known(), "sh -s"));
+        let output = std::process::Command::new("ssh")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let resolved = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = resolved.lines().collect();
+        for expected in [
+            "controlmaster false",
+            "controlpersist no",
+            "proxyjump jump.example",
+        ] {
+            assert!(lines.contains(&expected), "{expected} in {resolved}");
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("controlpath /tmp/rein-test-cm-")),
+            "{resolved}"
+        );
     }
 
     #[test]

@@ -120,6 +120,20 @@ All notable changes to rein are recorded here. The format follows
   not sent to a phone removed meanwhile or for a computer switched off meanwhile; a finish is never
   sent past the completion cutoff; and a sign-in alert is not sent again once its code is no longer
   the one waiting.
+- **Computers added over SSH connect over slow links and clean up after themselves.** A computer
+  about a second of round trip away now connects: SSH's own sign-in no longer counts against the
+  time reind has to answer, and each check through the tunnel gets seconds, not two, and never
+  more than its budget. Waking this computer from sleep now checks every tunnel within a few
+  seconds, even one that shows as connected: one that still answers is kept instead of replaced
+  (and dropping the app's connection), and one that doesn't is dialed again within about 40
+  seconds. Every SSH call sends keep-alives, so an install over a link that died fails in about a
+  minute rather than ten (a call through your own `ControlMaster` connection follows that
+  connection's keep-alive settings). A timed-out or failed call or a closed tunnel also ends its
+  `ProxyCommand` helper instead of leaving it running (or hanging the call); on Windows each `ssh`
+  runs in a job object that ends with it. rein no longer starts a shared SSH connection of its
+  own, so ending its calls never closes yours. Two adds of one computer at once no longer spoil
+  each other's upload; a failed upload deletes its copy, and the next add to that computer clears
+  rein's own copies left there more than a day ago, never a file of yours.
 - **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
   host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
   at another host stops with an error, and no request ever carries an account's token to a host
@@ -710,6 +724,11 @@ All notable changes to rein are recorded here. The format follows
   phone, 96 MiB elsewhere), an image that leaves before it loads stops downloading, and a large
   image on a slow link fails only when no bytes arrive for 30 seconds. A phone's tray tiles draw a
   small copy of a photo instead of decoding the whole photo.
+- **A Claude message is never silently skipped.** Each message rein writes to Claude Code now
+  carries its own id, so a message sent again onto a resumed conversation cannot match one Claude
+  already has and be skipped. If Claude still marks a message done without running it, the turn
+  fails at once with "Send it again to retry" instead of staying Working until the 15-minute
+  silence check (ADR-214).
 
 ## 2.7.0 — 2026-12-15
 

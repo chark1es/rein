@@ -15717,6 +15717,53 @@ every failure read as the same "ended the turn without a reply".
 - Not ported: t3code's auto-resume of a transport drop with "continue", the verification link in
   the row, the file-identity check across the turn, and reading a steered prompt's own span.
 
+## ADR-214: Every Claude prompt write gets its own uuid, and a prompt Claude never ran fails its turn
+
+**Status:** Accepted (2026-12-19). Ports t3code #16897. Leaves the truncating resume
+(`--resume-session-at`) and ADR-201's watchdog as they are.
+
+**Problem.** rein tagged each Claude prompt with its turn id as the user message's `uuid`. Claude
+Code skips a prompt whose uuid its transcript already holds. Checked against Claude Code 2.1.353:
+resuming a session and writing a prompt under a uuid from that session gets back only the prompt's
+echo (`isReplay`) and a `command_lifecycle` `completed`. There is no `queued` or `started`, no
+`init` and no `result`, and with stdin open the process then stays silent. rein took the echo as
+the start of the turn and waited for a result that never came, until ADR-201's 15-minute watchdog.
+A fresh uuid on the same resumed session runs normally. On current main no path writes the same
+turn twice after the CLI could have stored it (a requeue only ever resends a dispatch whose write
+failed or never happened), so this was not reachable, but any later path that resends an accepted
+prompt onto its resumed conversation would hang the same way.
+
+**Decision.**
+
+1. **A fresh uuid per write.** The Claude adapter writes a new uuid on every tagged prompt instead
+   of the daemon's tag. The daemon's tag still means "record a boundary for this prompt". The
+   boundary a rewind reads (`ProviderTurnRecord.last_message_id`) already comes from the adapter's
+   own chain tracking, which now holds the uuid that was really written. Steers already got a fresh
+   uuid each.
+2. **A prompt Claude completes without starting fails.** The adapter keeps the uuids of the tagged
+   prompts it wrote whose `command_lifecycle` has not said `started` (and that no `result` names).
+   When `completed` arrives for one of them, that prompt's turn fails at once: one retryable
+   `Error` ("Claude took this message but never ran it. Send it again to retry.") and a `Failed`
+   completion, with the echo's open turn closed. `started`, `cancelled`, `discarded` or `refused`,
+   or a `result` naming the prompt, forget it. A CLI that writes no lifecycle frames is unchanged.
+
+**Consequences.**
+
+- The transcript's user message uuids no longer equal rein's turn ids. Nothing reads them back
+  that way: rewinds use the recorded boundary, and an imported conversation never takes a native
+  rewind.
+- Checked against the real CLI: slash commands (`/cost`, `/context`, `/goal`) also go `queued`,
+  `started`, then `completed` after their `result`, so the backstop does not fire on them.
+- A prompt Claude never ran (or whose write failed) leaves the conversation chain: each pending
+  prompt keeps the chain entry before it, and that entry becomes the boundary again. A skipped
+  uuid names an older transcript entry or nothing, so a later rewind cut there would drop kept
+  turns. When nothing came before it (the first prompt of a process), the next prompt has no
+  native boundary.
+- The failed turn reports zero cost and duration of its own, so the daemon never copies the
+  previous turn's cost into it. With a Stop pending, the turn settles as stopped with no retry
+  error, and a prompt dropped behind a turn Claude started by itself stops counting as waiting,
+  so a later Stop is not carried onto the next prompt.
+
 ## ADR-215: The thread view compiles with the React Compiler, opt-in per component
 
 **Status:** Accepted (2026-12-19). Ports t3code #20114 (native compiler), #20380 (typing and
