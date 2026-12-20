@@ -649,7 +649,10 @@ mod tests {
 
         let stopping = Instant::now();
         forward.stop();
-        assert!(stopping.elapsed() < Duration::from_secs(3), "stop is prompt");
+        assert!(
+            stopping.elapsed() < Duration::from_secs(3),
+            "stop is prompt"
+        );
         for stop in daemons.lock().unwrap().iter() {
             stop.store(true, Ordering::SeqCst);
         }
@@ -740,7 +743,10 @@ mod tests {
             )),
             "{states:?}"
         );
-        assert!(failed_after >= Duration::from_millis(800), "{failed_after:?}");
+        assert!(
+            failed_after >= Duration::from_millis(800),
+            "{failed_after:?}"
+        );
     }
 
     #[test]
