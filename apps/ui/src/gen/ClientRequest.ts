@@ -2607,4 +2607,12 @@ request_id: string,
 /**
  * Save the values, or decline.
  */
-answer: SecretAnswer, } | { "type": "ping" };
+answer: SecretAnswer, } | { "type": "ping" } | { "type": "once", 
+/**
+ * Client-chosen id, the same on every copy of one action.
+ */
+action_id: string, 
+/**
+ * The action.
+ */
+request: ClientRequest, };
