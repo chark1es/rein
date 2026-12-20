@@ -1,0 +1,14 @@
+[package]
+name = "rein-log-file"
+# Spelled out rather than inherited: the desktop shell is not in this
+# workspace and uses this crate by path (like rein-shell-env).
+version = "2.7.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/chark1es/rein"
+description = "A size-capped log file that keeps a few backups, for reind and the desktop shell"
+publish = false
+
+[dev-dependencies]
+tempfile = "3.27.0"

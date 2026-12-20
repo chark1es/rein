@@ -68,6 +68,19 @@ impl RateLimiter {
         self.check_at(bucket, key, limit, window, Instant::now())
     }
 
+    /// Like [`RateLimiter::check`], but a refusal says exactly how long until
+    /// the window has room again, for a caller that waits instead of
+    /// answering 429.
+    pub fn try_check(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window: Duration,
+    ) -> std::result::Result<u32, Duration> {
+        self.try_check_at(bucket, key, limit, window, Instant::now())
+    }
+
     fn check_at(
         &self,
         bucket: &str,
@@ -76,6 +89,20 @@ impl RateLimiter {
         window: Duration,
         now: Instant,
     ) -> Result<u32> {
+        self.try_check_at(bucket, key, limit, window, now)
+            .map_err(|retry| AppError::rate_limited(retry.as_secs().max(1)))
+    }
+
+    /// [`RateLimiter::try_check`] at a given time. The relay's activity cap
+    /// passes tokio's clock, so a test with paused time moves its window.
+    pub(crate) fn try_check_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window: Duration,
+        now: Instant,
+    ) -> std::result::Result<u32, Duration> {
         if limit == 0 {
             return Ok(u32::MAX);
         }
@@ -96,7 +123,7 @@ impl RateLimiter {
         }
         if !buckets.map.contains_key(&composite) && buckets.map.len() >= MAX_BUCKETS {
             tracing::warn!(bucket, "rate limiter is full; refusing a new key");
-            return Err(AppError::rate_limited(SWEEP_EVERY.as_secs().max(1)));
+            return Err(SWEEP_EVERY);
         }
 
         let entry = buckets.map.entry(composite).or_insert(Bucket {
@@ -111,8 +138,7 @@ impl RateLimiter {
         }
         if entry.count >= limit {
             let elapsed = now.saturating_duration_since(entry.window_start);
-            let retry = window.saturating_sub(elapsed).as_secs().max(1);
-            return Err(AppError::rate_limited(retry));
+            return Err(window.saturating_sub(elapsed).max(Duration::from_millis(1)));
         }
         entry.count += 1;
         Ok(limit.saturating_sub(entry.count))
@@ -151,6 +177,26 @@ mod tests {
             limiter
                 .check("b", "5.6.7.8", 2, Duration::from_secs(60))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_refusal_says_how_long_until_the_window_has_room() {
+        let limiter = RateLimiter::new();
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        assert_eq!(limiter.try_check_at("a", "m", 1, minute, start), Ok(0));
+        let later = start + Duration::from_millis(45_500);
+        assert_eq!(
+            limiter.try_check_at("a", "m", 1, minute, later),
+            Err(Duration::from_millis(14_500))
+        );
+        // The HTTP form rounds the same wait to whole seconds.
+        let error = limiter.check_at("a", "m", 1, minute, later).unwrap_err();
+        assert_eq!(error.status().as_u16(), 429);
+        assert_eq!(
+            limiter.try_check_at("a", "m", 1, minute, start + minute),
+            Ok(0)
         );
     }
 

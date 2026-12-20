@@ -35,9 +35,9 @@ mod keychain;
 mod leftovers;
 mod legacy;
 mod lifecycle;
-mod log_file;
 mod main_view;
 mod navigation_guard;
+mod owned_children;
 mod platform;
 mod port_forward;
 mod preview;
@@ -52,6 +52,7 @@ mod stall;
 mod takeover;
 mod title_bar;
 mod tray;
+mod update_files;
 mod update_machine;
 mod updates;
 mod window_chrome;
@@ -385,6 +386,16 @@ pub fn run() {
             renderer::watch(&handle);
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
+            // Opened from the Start menu while the Windows installer is still
+            // replacing this version: leave it alone, before any daemon or
+            // window starts and holds its files. The installer opens the new
+            // version when it is done.
+            if handle.state::<UpdateState>().installer_running() {
+                diagnostics::info(
+                    "the update installer is still running; leaving it to open the new version",
+                );
+                std::process::exit(0);
+            }
             // Reads persisted WSL settings before daemon::bootstrap decides
             // whether WSL-only mode is active (ADR-179).
             app.manage(wsl::WslState::new(&handle));
@@ -480,7 +491,13 @@ pub fn run() {
             // demo mode.
 
             tauri::async_runtime::spawn(async move {
-                daemon::bootstrap(handle).await;
+                // The same decision as the "did not apply" notice: while a
+                // Windows update install may still be running and nothing
+                // could tell, no daemon starts (an old reind.exe would hold
+                // files the installer replaces).
+                if updates::settle_pending_install(&handle).await {
+                    daemon::bootstrap(handle).await;
+                }
             });
 
             Ok(())
@@ -524,10 +541,9 @@ pub fn run() {
         // double the wait); after an update install the sidecar is gone and
         // this returns at once.
         RunEvent::Exit => {
-            // The SSH forwards this shell owns go with it (ADR-142).
-            handle.state::<ssh::SshState>().stop_all();
-            // Desktop-supervised non-systemd WSL daemons go with it (ADR-179).
-            handle.state::<wsl::WslState>().stop_supervised();
+            // The SSH forwards this shell owns (ADR-142) and the
+            // desktop-supervised non-systemd WSL daemons (ADR-179) go with it.
+            let _ = owned_children::stop(handle);
             let quitting = handle.state::<Quitting>();
             quitting.request_exit();
             if quitting.exit_stop_needed() {

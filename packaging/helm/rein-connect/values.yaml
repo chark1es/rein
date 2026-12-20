@@ -75,6 +75,18 @@ config:
   webDir: ""
   allowInsecure: "true"
   trustForwardedFor: "false"
+  # Proxies in front of the relay that append to X-Forwarded-For: the ingress
+  # controller alone is 1, a CDN in front of it makes 2. Every path to the
+  # relay must pass through that many trusted proxies (ADR-218).
+  forwardedForHops: "1"
+  # Thread activity one computer may turn into phone alerts per minute.
+  rateActivityPerMinute: "120"
+  # Days a removed device, and a computer with none left, is kept.
+  revokedDeviceRetentionDays: "30"
+  # Days a push registration the app has not renewed is kept.
+  pushDeviceRetentionDays: "270"
+  # How often open relay sockets' sign-ins are re-checked; "0" turns it off.
+  relayCredentialRecheckSecs: "300"
   # JSON array; see docs/self-hosting.md for the provider object.
   oidcProviders: "[]"
   sessionTtlSecs: "600"
