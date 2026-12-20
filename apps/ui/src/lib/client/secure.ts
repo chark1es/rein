@@ -18,11 +18,7 @@ import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
-import {
-  decodeBinaryRelayData,
-  encodeBinaryRelayData,
-  withBinaryRelayFrames,
-} from "./relayFrames";
+import { decodeBinaryRelayData, encodeBinaryRelayData, withBinaryRelayFrames } from "./relayFrames";
 import { emitRelayMachineRenamed, emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";

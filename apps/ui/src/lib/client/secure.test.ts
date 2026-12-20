@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
-
+import { decodeBinaryRelayData, encodeBinaryRelayData } from "./relayFrames";
 import {
   ACTIVE_TICK_WINDOW_MS,
   createSecureTransportFactory,
@@ -22,7 +22,6 @@ import {
   rotateDeviceIdentity,
   type SecureTransport,
 } from "./secure";
-import { decodeBinaryRelayData, encodeBinaryRelayData } from "./relayFrames";
 
 const secrets = vi.hoisted(() => {
   const store = new Map<string, string>();
