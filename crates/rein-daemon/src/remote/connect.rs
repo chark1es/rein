@@ -1276,9 +1276,14 @@ impl ConnectClient {
     }
 
     /// The machines owned by the signed-in user.
+    ///
+    /// A machine or host connect describes with a value this build does not
+    /// know (a newer host kind) is left out, not the whole list.
     pub async fn machines(&self) -> Result<Vec<rein_protocol::MachineSummary>> {
-        self.authorized_json(Method::GET, "/v1/machines", None::<&()>)
-            .await
+        let machines: Vec<serde_json::Value> = self
+            .authorized_json(Method::GET, "/v1/machines", None::<&()>)
+            .await?;
+        Ok(lenient_machines(machines))
     }
 
     /// Builds the authenticated `/relay` WebSocket URL.
@@ -1708,6 +1713,65 @@ impl ConnectClient {
 /// Connect's account-limits route (ADR-065).
 const ACCOUNT_LIMITS_PATH: &str = "/v1/account-limits";
 
+/// Reads each machine on its own, leaving out a host this build cannot read
+/// (and a machine that is unreadable even without its hosts), so one value
+/// from a newer connect or daemon does not hide every computer.
+fn lenient_machines(machines: Vec<serde_json::Value>) -> Vec<rein_protocol::MachineSummary> {
+    let mut skipped = 0usize;
+    let list = machines
+        .into_iter()
+        .filter_map(|mut machine| {
+            let hosts = match machine.as_object_mut().map(|object| object.remove("hosts")) {
+                Some(Some(serde_json::Value::Array(hosts))) => hosts,
+                _ => Vec::new(),
+            };
+            if let Some(object) = machine.as_object_mut() {
+                object.insert("hosts".into(), serde_json::Value::Array(Vec::new()));
+            }
+            let Ok(mut summary) = serde_json::from_value::<rein_protocol::MachineSummary>(machine)
+            else {
+                skipped += 1;
+                return None;
+            };
+            summary.hosts = hosts
+                .into_iter()
+                .filter_map(|host| {
+                    let host = serde_json::from_value(host).ok();
+                    skipped += usize::from(host.is_none());
+                    host
+                })
+                .collect();
+            Some(summary)
+        })
+        .collect();
+    if skipped > 0 {
+        tracing::debug!(skipped, "left out machine entries this rein cannot read");
+    }
+    list
+}
+
+/// Logs what a lenient account-limits read left out, once per change, so a
+/// background poll every few minutes does not repeat the same line.
+fn note_account_limit_skips(skips: &rein_protocol::LenientSkips) {
+    static LAST: std::sync::Mutex<Option<rein_protocol::LenientSkips>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref() == Some(skips) || (last.is_none() && skips.is_empty()) {
+        return;
+    }
+    if !skips.is_empty() {
+        tracing::warn!(
+            machines = skips.machines,
+            machine_names = ?skips.machine_names,
+            items = skips.items,
+            "left out account limits this rein cannot read (another computer runs a newer rein)"
+        );
+    }
+    *last = Some(skips.clone());
+}
+
 /// Fixed words for a failed account-limits call, which the service logs.
 ///
 /// Only a status number survives: a refresh's error body, a transport error
@@ -1757,10 +1821,14 @@ impl RemoteLimits for ConnectClient {
 
     async fn fetch(&self) -> std::result::Result<Vec<AccountLimitsMachineSnapshot>, RemoteError> {
         let response = self.account_limits_call(Method::GET, None).await?;
-        let snapshots: AccountLimitsSnapshots = response
-            .json()
-            .await
-            .map_err(|_| RemoteError::Failed("rein-connect sent an unreadable reply".into()))?;
+        let unreadable = || RemoteError::Failed("rein-connect sent an unreadable reply".into());
+        let bytes = response.bytes().await.map_err(|_| unreadable())?;
+        // A computer on a newer rein may report a harness, state or window
+        // kind this build does not know: leave out only those items, so the
+        // other computers' limits still show.
+        let (snapshots, skips) =
+            AccountLimitsSnapshots::from_slice_lenient(&bytes).map_err(|_| unreadable())?;
+        note_account_limit_skips(&skips);
         Ok(snapshots.machines)
     }
 }
@@ -2648,6 +2716,78 @@ mod tests {
                 && request.headers.contains_key("x-h4rn-nonce")
                 && request.method == wiremock::http::Method::PUT
         }));
+    }
+
+    /// A host kind this build does not know leaves out only that host; the
+    /// machine and every other machine are still listed.
+    #[test]
+    fn a_machine_list_with_an_unknown_host_kind_keeps_the_rest() {
+        let machines = vec![
+            serde_json::json!({"id": "m-1", "name": "desk", "online": true,
+            "last_seen": null, "daemon_device_id": null,
+            "hosts": [
+                {"id": "h-1", "name": "desk", "kind": "host", "distro": null},
+                {"id": "h-2", "name": "box", "kind": "container", "distro": null}
+            ]}),
+            serde_json::json!({"id": "m-2", "name": "laptop", "online": false,
+                "last_seen": null, "daemon_device_id": null,
+                "hosts": [{"id": "h-3", "name": "laptop", "kind": "host", "distro": null}]}),
+            serde_json::json!({"id": "m-3"}),
+        ];
+        assert!(
+            serde_json::from_value::<Vec<rein_protocol::MachineSummary>>(serde_json::Value::Array(
+                machines.clone()
+            ))
+            .is_err(),
+            "the strict read rejects the whole list"
+        );
+        let list = lenient_machines(machines);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].hosts.len(), 1);
+        assert_eq!(list[0].hosts[0].id, "h-1");
+        assert_eq!(list[1].name, "laptop");
+    }
+
+    /// One computer on a newer rein reports a window kind this one does not
+    /// know: the fetch still answers every computer, leaving out only that
+    /// window (it used to fail as "an unreadable reply").
+    #[tokio::test]
+    async fn account_limits_from_a_newer_computer_leave_the_others_readable() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let connect = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/account-limits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "machines": [
+                    {"machine_id": "m-2", "machine_name": "orion",
+                     "received_at": "2026-12-02T12:00:00Z",
+                     "report": {"sources": [{"id": "local", "accounts": [
+                         {"id": "codex", "harness": "codex", "windows": [
+                             {"id": "five_hour", "kind": "session", "used_percent": 30.0}
+                         ]}
+                     ]}]}},
+                    {"machine_id": "m-3", "machine_name": "vega",
+                     "received_at": "2026-12-02T12:00:00Z",
+                     "report": {"sources": [{"id": "local", "accounts": [
+                         {"id": "codex", "harness": "codex", "windows": [
+                             {"id": "five_hour", "kind": "session", "used_percent": 31.0},
+                             {"id": "fortnight", "kind": "fortnight", "used_percent": 2.0}
+                         ]}
+                     ]}]}}
+                ]
+            })))
+            .mount(&connect)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = signed_in_client(dir.path(), &connect.uri());
+        let machines = RemoteLimits::fetch(&client).await.expect("fetch");
+        assert_eq!(machines.len(), 2);
+        assert_eq!(machines[0].machine_name, "orion");
+        let vega = &machines[1].report.sources[0].accounts[0];
+        assert_eq!(vega.windows.len(), 1, "only the unknown window is left out");
+        assert_eq!(vega.windows[0].used_percent, Some(31.0));
     }
 
     #[tokio::test]
