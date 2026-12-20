@@ -15,6 +15,7 @@ import type {
   Memory,
   MemoryAuthor,
   MemoryDeleteScope,
+  MemoryDeliveryThread,
   MemoryDraft,
   MemoryExport,
   MemoryFilter,
@@ -29,6 +30,7 @@ import type {
   MemorySettings,
   MemorySettingsUpdate,
   MemorySettingsView,
+  MemoryStartedFresh,
   MemoryStats,
   MemoryThreadView,
   ProtoError,
@@ -536,6 +538,27 @@ export async function reviewMemory(
   } finally {
     setPending(`${id}:review`, false);
   }
+}
+
+// ----- delivery (ADR-243) -----------------------------------------------------------
+
+/** The live threads whose conversation was shown a memory, newest first. */
+export async function loadDeliveries(id: MemoryId): Promise<MemoryDeliveryThread[]> {
+  return expect(await send({ type: "deliveries", id }), "memory_deliveries").deliveries.threads;
+}
+
+/**
+ * Start them fresh: each idle thread's next turn starts a new conversation,
+ * handed the history, so a note's old text leaves it.
+ */
+export async function startThreadsFresh(threadIds: string[]): Promise<MemoryStartedFresh> {
+  return expect(await send({ type: "start_fresh", thread_ids: threadIds }), "memory_started_fresh")
+    .result;
+}
+
+/** The person says a note a thread was shown did not fit it (local feedback). */
+export async function markNotRelevant(id: MemoryId, threadId: string): Promise<void> {
+  expect(await send({ type: "not_relevant", id, thread_id: threadId }), "memory_feedback");
 }
 
 // ----- threads ---------------------------------------------------------------------

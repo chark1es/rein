@@ -114,7 +114,9 @@
   },
   "tier": {
     "core": "Básica",
-    "relevant": "Relevante"
+    "relevant": "Relevante",
+    "index": "Índice de títulos",
+    "update": "Actualización"
   },
   "reason": {
     "pinned": "Fijada",
@@ -173,7 +175,7 @@
   },
   "delete": {
     "title": "¿Eliminar esta memoria?",
-    "body": "Los agentes dejan de recibirla y ninguno puede volver a guardar la misma nota en este ámbito. El historial de los hilos no se toca."
+    "body": "Los agentes dejan de recibirla y ninguno puede volver a guardar la misma nota en este ámbito."
   },
   "suggestion": {
     "label": "Te espera",
@@ -353,5 +355,28 @@
     "suggested": "Enviada a memoria para que la revises:",
     "undo": "Deshacer",
     "undone": "Quitada de la memoria:"
+  },
+  "delivery": {
+    "title": "Enviada a hilos",
+    "count_one": "Enviada a {{count, number}} hilo activo",
+    "count_other": "Enviada a {{count, number}} hilos activos",
+    "none": "Ningún hilo activo tiene esta nota ahora.",
+    "lead": "Los hilos que ya recibieron esta nota la conservan en su historial hasta que se compacten o empiecen de nuevo.",
+    "working": "Trabajando",
+    "startCount_one": "Empezar {{count, number}} hilo de nuevo",
+    "startCount_other": "Empezar {{count, number}} hilos de nuevo",
+    "started_one": "{{count, number}} hilo empieza de nuevo con su próximo mensaje.",
+    "started_other": "{{count, number}} hilos empiezan de nuevo con su próximo mensaje.",
+    "skipped_one": "{{count, number}} hilo está ocupado. Vuelve a intentarlo cuando esté libre.",
+    "skipped_other": "{{count, number}} hilos están ocupados. Vuelve a intentarlo cuando estén libres.",
+    "deleteAndFresh_one": "Eliminar y empezar {{count, number}} hilo de nuevo",
+    "deleteAndFresh_other": "Eliminar y empezar {{count, number}} hilos de nuevo",
+    "unpinTitle": "¿Desfijar esta memoria?",
+    "unpinBody": "Las sesiones nuevas solo la reciben cuando encaja con un mensaje.",
+    "unpinAndFresh_one": "Desfijar y empezar {{count, number}} hilo de nuevo",
+    "unpinAndFresh_other": "Desfijar y empezar {{count, number}} hilos de nuevo",
+    "notRelevant": "No es relevante",
+    "notRelevantDone": "Anotado para esta memoria.",
+    "handle": "Identificador {{handle}}"
   }
 }

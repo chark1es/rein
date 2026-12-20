@@ -259,13 +259,15 @@ describe("a memory's detail", () => {
     expect(navigate).toHaveBeenCalledWith({ kind: "thread", threadId: "thr_a" });
   });
 
-  it("deletes after a confirmation that says thread history is untouched", async () => {
+  it("deletes after a confirmation that says threads keep what they were shown", async () => {
     await turnOn();
     render(<MemoryPage path="/memory/mem_04" />);
     await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     const confirm = await screen.findByRole("alertdialog");
-    expect(confirm.textContent).toContain("Thread history is not touched.");
+    expect(confirm.textContent).toContain(
+      "Threads that already received this note keep it in their history until they compact or start fresh.",
+    );
     fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(requests.some((request) => request.type === "delete")).toBe(true));
     expect(getMemoryState().missing.mem_04).toBe(true);
@@ -294,6 +296,57 @@ describe("a memory's detail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(getMemoryState().items.mem_05?.status).toBe("archived"));
     expect(await screen.findByRole("button", { name: "Restore" })).toBeTruthy();
+  });
+});
+
+describe("who holds a memory (ADR-243)", () => {
+  it("lists the live threads that were sent it and starts them fresh", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_01" />);
+    expect(await screen.findByRole("heading", { name: "Sent to 1 live thread" })).toBeTruthy();
+    const section = screen.getByRole("region", { name: "Sent to 1 live thread" });
+    expect(section.textContent).toContain("A thread");
+    expect(section.textContent).toContain(
+      "Threads that already received this note keep it in their history until they compact or start fresh.",
+    );
+    fireEvent.click(within(section).getByRole("button", { name: "Start 1 thread fresh" }));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "start_fresh")).toBe(true),
+    );
+    const started = requests.find((request) => request.type === "start_fresh");
+    expect(started).toEqual({ type: "start_fresh", thread_ids: ["thr_a"] });
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "Sent to 1 live thread" })).toBeNull(),
+    );
+  });
+
+  it("offers to start holders fresh from the delete and unpin dialogs", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_01" />);
+    await screen.findByRole("heading", { name: "Sent to 1 live thread" });
+    fireEvent.click(screen.getByRole("button", { name: "Unpin" }));
+    const unpin = await screen.findByRole("alertdialog");
+    expect(unpin.textContent).toContain("Unpin this memory?");
+    expect(unpin.textContent).toContain(
+      "keep it in their history until they compact or start fresh",
+    );
+    fireEvent.click(within(unpin).getByRole("button", { name: "Unpin and start 1 thread fresh" }));
+    await waitFor(() => expect(getMemoryState().items.mem_01?.pinned).toBe(false));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "start_fresh")).toBe(true),
+    );
+  });
+
+  it("deletes without a fresh-start offer when no live thread holds the note", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_04" />);
+    await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "deliveries")).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(within(confirm).queryByRole("button", { name: /start .* fresh/i })).toBeNull();
   });
 });
 
@@ -434,6 +487,14 @@ describe("the thread's memory popover", () => {
     expect(document.body.textContent).toContain("Keywords: auth, flaky, fixture");
     expect(document.body.textContent).toContain("38 tokens");
     expect(document.body.textContent).toContain("Saved by this thread");
+    // Each note with its handle, and local feedback (ADR-243).
+    expect(document.body.textContent).toContain("mqqqq01");
+    const notRelevant = screen.getAllByRole("button", { name: "Not relevant" });
+    expect(notRelevant.length).toBeGreaterThan(0);
+    fireEvent.click(notRelevant[0] as HTMLElement);
+    await waitFor(() =>
+      expect(requests).toContainEqual({ type: "not_relevant", id: "mem_01", thread_id: "thr_a" }),
+    );
     fireEvent.click(screen.getByRole("switch", { name: "Use memory in this thread" }));
     expect(await screen.findByText(/This thread gets no memories/)).toBeTruthy();
   });

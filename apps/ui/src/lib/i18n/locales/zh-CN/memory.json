@@ -106,7 +106,9 @@
   },
   "tier": {
     "core": "基础",
-    "relevant": "相关"
+    "relevant": "相关",
+    "index": "标题索引",
+    "update": "更新"
   },
   "reason": {
     "pinned": "已置顶",
@@ -165,7 +167,7 @@
   },
   "delete": {
     "title": "删除这条记忆？",
-    "body": "智能体将不再收到它，也无法在此范围内再次保存相同的笔记。对话历史不受影响。"
+    "body": "智能体将不再收到它，也无法在此范围内再次保存相同的笔记。"
   },
   "suggestion": {
     "label": "等你处理",
@@ -327,5 +329,28 @@
     "suggested": "已提交记忆，等你审核：",
     "undo": "撤销",
     "undone": "已从记忆中移除："
+  },
+  "delivery": {
+    "title": "已发送的对话",
+    "count_one": "已发送到 {{count, number}} 个活动对话",
+    "count_other": "已发送到 {{count, number}} 个活动对话",
+    "none": "目前没有活动对话包含这条笔记。",
+    "lead": "已经收到这条笔记的对话会把它保留在历史中，直到它们压缩上下文或重新开始。",
+    "working": "运行中",
+    "startCount_one": "让 {{count, number}} 个对话重新开始",
+    "startCount_other": "让 {{count, number}} 个对话重新开始",
+    "started_one": "{{count, number}} 个对话会在下一条消息时重新开始。",
+    "started_other": "{{count, number}} 个对话会在下一条消息时重新开始。",
+    "skipped_one": "{{count, number}} 个对话正忙，请在空闲时再试。",
+    "skipped_other": "{{count, number}} 个对话正忙，请在空闲时再试。",
+    "deleteAndFresh_one": "删除并让 {{count, number}} 个对话重新开始",
+    "deleteAndFresh_other": "删除并让 {{count, number}} 个对话重新开始",
+    "unpinTitle": "取消置顶这条记忆？",
+    "unpinBody": "新的会话只会在它与提示相关时收到它。",
+    "unpinAndFresh_one": "取消置顶并让 {{count, number}} 个对话重新开始",
+    "unpinAndFresh_other": "取消置顶并让 {{count, number}} 个对话重新开始",
+    "notRelevant": "不相关",
+    "notRelevantDone": "已为这条记忆记下。",
+    "handle": "标识 {{handle}}"
   }
 }
