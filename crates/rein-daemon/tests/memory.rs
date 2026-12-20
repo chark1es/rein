@@ -786,7 +786,7 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
         "memory_remember",
         json!({
             "title": "Run the integration suite with make check",
-            "body": "make check runs the database migrations first",
+            "body": "`make check` runs the database migrations first",
             "kind": "convention",
             "scope": "project"
         }),
@@ -798,7 +798,9 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
     assert!(handle.starts_with('m') && handle.len() == 7, "{handle}");
     let memory_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
 
-    let prompt = "How do I run the integration suite?";
+    // The command is the evidence the relevant tier's gate needs (ADR-241):
+    // a one-note store has no rare words.
+    let prompt = "How do I run the integration suite with `make check`?";
     let codex = client
         .thread(&daemon.host, project.path(), HarnessKind::Codex, prompt)
         .await;
@@ -1795,7 +1797,7 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
         .await;
     // An agent's unaccepted note, so only a matching prompt's block
     // carries it.
-    agent_written(&daemon, "Zebra deploys run on Fridays").await;
+    agent_written(&daemon, "Zebra deploys run zebra_deploy.sh on Fridays").await;
     let work = tempfile::tempdir().unwrap();
     daemon.memory.turn_off_during_next_prompt_check_for_tests();
     let thread = client
@@ -1803,7 +1805,7 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
             &daemon.host,
             work.path(),
             HarnessKind::ClaudeCode,
-            "When do zebra deploys run",
+            "When does zebra_deploy.sh run",
         )
         .await;
     let instructions = daemon.fakes.claude_instructions.get();
@@ -1820,7 +1822,7 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
     );
     assert_eq!(
         daemon.fakes.claude_prompts.get(),
-        vec!["When do zebra deploys run".to_owned()],
+        vec!["When does zebra_deploy.sh run".to_owned()],
         "the prompt was written once, with no block"
     );
     assert!(
