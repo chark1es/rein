@@ -16,10 +16,10 @@ use serde_json::json;
 
 use super::store::{StoredAccess, StoredWorktree};
 use super::{
-    AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT, NESTED_SCAN_UNKNOWN,
-    RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace, WorktreeTracker, branch_tip, compute,
-    compute_listing, delete_owned_branch, execute, git, is_busy, nested_checkout, open_snapshot,
-    preflight, prepare, run_clear_entry, select_entries,
+    AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT,
+    NESTED_SCAN_UNKNOWN, RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace, WorktreeTracker,
+    branch_tip, compute, compute_listing, delete_owned_branch, execute, git, is_busy,
+    nested_checkout, open_snapshot, preflight, prepare, run_clear_entry, select_entries,
 };
 use crate::harnesses::StaticHarnessCatalog;
 use crate::journal::{Journal, SqliteJournal};
@@ -125,7 +125,11 @@ fn clear_one(entry: &TrackedWorktree, force: bool, data_dir: &Path) -> Result<Cl
 
 /// The trash roots [`clear_one`] uses: the fixture's own folder.
 fn fixture_trash_roots(data_dir: &Path) -> Vec<PathBuf> {
-    data_dir.parent().map(Path::to_path_buf).into_iter().collect()
+    data_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect()
 }
 
 fn subagent_view(
@@ -1913,6 +1917,7 @@ fn registered(repo: &Path, path: &Path) -> bool {
 
 /// Waits until the fixture's trash folder holds nothing (the background
 /// delete finished).
+#[cfg(unix)]
 fn wait_for_empty_trash(root: &Path) {
     let trash = root.join(super::trash::TRASH_DIR);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1981,9 +1986,15 @@ fn a_refused_removal_puts_the_checkout_back_with_every_file() {
     AFTER_MOVE_ASIDE.with(|hook| hook.borrow_mut().take());
     assert_eq!(outcome.err().as_deref(), Some("has uncommitted changes"));
     assert!(linked.join("late.txt").is_file(), "the late write is kept");
-    assert!(linked.join(".env.local").is_file(), "ignored files are kept");
+    assert!(
+        linked.join(".env.local").is_file(),
+        "ignored files are kept"
+    );
     assert!(linked.join("README.md").is_file(), "tracked files are kept");
-    assert!(registered(&fixture.repo, &linked), "the registration is kept");
+    assert!(
+        registered(&fixture.repo, &linked),
+        "the registration is kept"
+    );
     assert!(
         git::status(&linked, Duration::from_secs(30)).is_ok(),
         "the checkout still works"

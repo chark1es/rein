@@ -1096,25 +1096,11 @@ impl LockRetry {
     }
 }
 
-/// Runs a git write, trying again while `retry_on` finds a lock it may wait
-/// out (ADR-194). For writes that need no check between tries. Returns the
-/// last run as it ended; a lock still held is never removed, only reported.
-pub(crate) fn run_write_command(
-    mut make: impl FnMut() -> Command,
-    retry_on: fn(&RawOutput) -> Option<HeldLock>,
-    limit: Duration,
-) -> Result<RawOutput, String> {
-    let mut retry = LockRetry::new(limit);
-    loop {
-        let output = run_raw_command(&mut make(), retry.remaining())?;
-        if !retry.again(retry_on(&output).is_some()) {
-            return Ok(output);
-        }
-    }
-}
-
-/// [`run_write_command`] for a long write ([`run_long_write`]): the tries
-/// share `ceiling`, and `cancel` ends the one running.
+/// Runs a long git write ([`run_long_write`]), trying again while `retry_on`
+/// finds a lock it may wait out (ADR-194). For writes that need no check
+/// between tries. The tries share `ceiling`, and `cancel` ends the one
+/// running. Returns the last run as it ended; a lock still held is never
+/// removed, only reported.
 pub(crate) fn run_long_write_command(
     mut make: impl FnMut() -> Command,
     retry_on: fn(&RawOutput) -> Option<HeldLock>,
@@ -4900,13 +4886,14 @@ pub(crate) mod network_unix_tests {
     }
 
     fn submodule_update(dir: &Path) -> RawOutput {
-        run_write_command(
+        run_long_write_command(
             || {
                 let mut command = command(dir);
                 command.args(["submodule", "update", "--init"]);
                 command
             },
             submodule_registration_lock,
+            &crate::process_tree::Cancel::new(),
             Duration::from_secs(20),
         )
         .expect("ran")

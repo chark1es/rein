@@ -4215,7 +4215,10 @@ exec git "$@"
         test_hooks::STEP_LIMIT.with(|limit| limit.set(None));
         let created = created.expect("a slow checkout hook finishes");
         assert!(ran.is_file(), "the hook ran to its end");
-        assert!(created.path.join("README.md").is_file(), "the files are there");
+        assert!(
+            created.path.join("README.md").is_file(),
+            "the files are there"
+        );
         created.keep();
     }
 

@@ -23,9 +23,9 @@ pub mod create;
 pub(crate) mod git;
 pub mod settings;
 mod store;
-pub(crate) mod trash;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trash;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -2923,11 +2923,15 @@ fn drop_registration(repo: &Path, path: &Path, force: bool) -> Result<(), String
     })
 }
 
+/// Test-only: a hook given the folder a clear moved a checkout to.
+#[cfg(test)]
+type MoveAsideHook = Box<dyn FnOnce(&Path)>;
+
 #[cfg(test)]
 thread_local! {
     /// Test-only: runs once on this thread right after a clear moved a
     /// checkout aside, with the folder it moved to.
-    pub(crate) static AFTER_MOVE_ASIDE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+    pub(crate) static AFTER_MOVE_ASIDE: std::cell::RefCell<Option<MoveAsideHook>> =
         std::cell::RefCell::new(None);
 }
 
