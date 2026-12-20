@@ -1753,7 +1753,9 @@ pub(crate) fn lenient_machines(
             };
             let primary = hosts
                 .iter()
-                .position(|host| host.get("kind").and_then(serde_json::Value::as_str) == Some("host"))
+                .position(|host| {
+                    host.get("kind").and_then(serde_json::Value::as_str) == Some("host")
+                })
                 .or_else(|| (!hosts.is_empty()).then_some(0));
             let mut read = Vec::with_capacity(hosts.len());
             for (index, host) in hosts.into_iter().enumerate() {
@@ -2865,7 +2867,10 @@ mod tests {
 
         let on = &list[1];
         assert_eq!(on.hosts.len(), 1, "the unknown secondary is left out");
-        assert!(on.main_host_enabled(), "a secondary never decides the machine");
+        assert!(
+            on.main_host_enabled(),
+            "a secondary never decides the machine"
+        );
 
         assert!(!list[2].main_host_enabled(), "an unreadable switch is off");
     }
@@ -2894,9 +2899,10 @@ mod tests {
         assert!(lenient_me(serde_json::json!({"devices": []})).is_err());
     }
 
-    /// One computer on a newer rein reports a window kind this one does not
-    /// know: the fetch still answers every computer, leaving out only that
-    /// window (it used to fail as "an unreadable reply").
+    /// One computer on a newer rein reports a window kind and an account
+    /// state this one does not know: the fetch still answers every computer
+    /// (it used to fail as "an unreadable reply"). The window shows as
+    /// `other`; only the account it cannot read is left out.
     #[tokio::test]
     async fn account_limits_from_a_newer_computer_leave_the_others_readable() {
         use wiremock::matchers::{method, path};
@@ -2920,7 +2926,8 @@ mod tests {
                          {"id": "codex", "harness": "codex", "windows": [
                              {"id": "five_hour", "kind": "session", "used_percent": 31.0},
                              {"id": "fortnight", "kind": "fortnight", "used_percent": 2.0}
-                         ]}
+                         ]},
+                         {"id": "claude_code", "harness": "claude_code", "state": "paused"}
                      ]}]}}
                 ]
             })))
@@ -2931,9 +2938,17 @@ mod tests {
         let machines = RemoteLimits::fetch(&client).await.expect("fetch");
         assert_eq!(machines.len(), 2);
         assert_eq!(machines[0].machine_name, "orion");
-        let vega = &machines[1].report.sources[0].accounts[0];
-        assert_eq!(vega.windows.len(), 1, "only the unknown window is left out");
-        assert_eq!(vega.windows[0].used_percent, Some(31.0));
+        let vega = &machines[1].report.sources[0];
+        assert_eq!(
+            vega.accounts.len(),
+            1,
+            "only the unknown account is left out"
+        );
+        assert!(vega.partial, "a listing that lost an account is partial");
+        let windows = &vega.accounts[0].windows;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].used_percent, Some(31.0));
+        assert_eq!(windows[1].kind, rein_protocol::LimitWindowKind::Other);
     }
 
     #[tokio::test]

@@ -2625,7 +2625,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("claude");
         crate::test_scripts::write_script(&path, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
-        assert_eq!(probe_version(&path, crate::versions::VERSION_TIMEOUT), Ok(Some("2.1.323".to_owned())));
+        assert_eq!(
+            probe_version(&path, crate::versions::VERSION_TIMEOUT),
+            Ok(Some("2.1.323".to_owned()))
+        );
     }
 
     #[test]

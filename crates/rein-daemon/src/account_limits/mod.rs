@@ -2666,7 +2666,10 @@ mod tests {
         expire(&service);
         let report = service.report(true).await;
         assert!(
-            report.sources.iter().all(|source| source.accounts.is_empty()),
+            report
+                .sources
+                .iter()
+                .all(|source| source.accounts.is_empty()),
             "nothing is listed for an uninstalled CLI"
         );
         assert!(!service.lock().local_good.contains_key(&HarnessKind::Codex));

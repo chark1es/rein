@@ -2471,7 +2471,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("codex");
         crate::test_scripts::write_script(&path, "#!/bin/sh\necho 'codex-cli 0.168.0'\n");
-        assert_eq!(probe_version(&path, crate::versions::VERSION_TIMEOUT), Ok(Some("0.168.0".to_owned())));
+        assert_eq!(
+            probe_version(&path, crate::versions::VERSION_TIMEOUT),
+            Ok(Some("0.168.0".to_owned()))
+        );
     }
 
     #[test]

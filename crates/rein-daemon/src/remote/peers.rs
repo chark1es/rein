@@ -387,14 +387,18 @@ mod tests {
             .iter()
             .filter_map(|peer| peer.machine_id.as_deref())
             .collect();
-        assert!(!ids.contains(&"machine_b"), "a switched-off machine: {ids:?}");
+        assert!(
+            !ids.contains(&"machine_b"),
+            "a switched-off machine: {ids:?}"
+        );
         assert!(ids.contains(&"machine_c"), "an unknown secondary: {ids:?}");
         // machine_a itself is switched off, so it has no peers.
         assert!(peers_from(&me, &machines, Some("machine_a")).is_empty());
 
         // machine_a's own switch survives: its host stays disabled.
         let catalog = std::sync::Arc::new(crate::harnesses::StaticHarnessCatalog::new());
-        let inventory = HostInventory::detect(catalog).with_local(HostId::new("host_atlas"), "atlas");
+        let inventory =
+            HostInventory::detect(catalog).with_local(HostId::new("host_atlas"), "atlas");
         let mine = machines
             .iter()
             .find(|machine| machine.id == "machine_a")

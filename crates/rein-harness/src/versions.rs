@@ -259,10 +259,7 @@ pub fn probe_first(
         match probe(&path) {
             Ok(Some(version)) => {
                 return Probed {
-                    detection: crate::Detection::Installed(crate::HarnessInstall {
-                        path,
-                        version,
-                    }),
+                    detection: crate::Detection::Installed(crate::HarnessInstall { path, version }),
                     timed_out,
                 };
             }
@@ -1621,12 +1618,12 @@ mod tests {
     /// A fake detection: `BINARY` answers `VERSION` unless it is gone.
     fn installed_or_missing(path: Option<PathBuf>, version: &str) -> Probed {
         match path {
-            Some(path) if path.is_file() => Probed::plain(crate::Detection::Installed(
-                crate::HarnessInstall {
+            Some(path) if path.is_file() => {
+                Probed::plain(crate::Detection::Installed(crate::HarnessInstall {
                     path,
                     version: version.into(),
-                },
-            )),
+                }))
+            }
             _ => Probed::plain(crate::Detection::Missing),
         }
     }

@@ -725,10 +725,7 @@ mod tests {
             vec![proxy(
                 "p",
                 Some("hub-1"),
-                vec![
-                    account("c1", None, 10.0, 0),
-                    account("c2", None, 20.0, 0),
-                ],
+                vec![account("c1", None, 10.0, 0), account("c2", None, 20.0, 0)],
             )],
         );
         let newer_report = lenient(serde_json::json!({"sources": [{
