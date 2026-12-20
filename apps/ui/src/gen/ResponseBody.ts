@@ -469,7 +469,13 @@ daemon_now?: string,
  * older daemon omits it and cannot parse them, so a client's editor
  * falls back to `upsert` there.
  */
-mcp_edits?: boolean, } | { "type": "host_update", 
+mcp_edits?: boolean, 
+/**
+ * The daemon reads `GetThread`'s `tail_turns` and `before_seq` and
+ * answers with `earlier` (ADR-229). An older daemon omits it, and a
+ * client reads a thread from its start.
+ */
+thread_tail?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -519,7 +525,14 @@ next_seq: number,
  * replay arrives in pages; ask again from `next_seq` while this is
  * true. Older daemons never set it, and an unset value means no more.
  */
-more: boolean, } | { "type": "thread_created", 
+more: boolean, 
+/**
+ * Older events exist below this sequence (ADR-229): the answer to a
+ * `tail_turns` ask left them out. Ask with it as `before_seq` to
+ * read the turns before. Absent when nothing older is left out, and
+ * from a daemon that predates it.
+ */
+earlier?: number, } | { "type": "thread_created", 
 /**
  * New thread id.
  */

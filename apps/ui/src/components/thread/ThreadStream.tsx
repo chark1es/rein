@@ -10,7 +10,12 @@ import { harnessLabel } from "@/lib/entities";
 import { absoluteTime, formatCost, formatTokens } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
-import { discardUnsentMessage, retryUnsentMessage, useApp } from "@/lib/store/appStore";
+import {
+  discardUnsentMessage,
+  loadEarlierTurns,
+  retryUnsentMessage,
+  useApp,
+} from "@/lib/store/appStore";
 import type { MessageItem, PendingMessage, StreamTurn } from "@/lib/store/projection";
 import { isRealTurn } from "@/lib/store/projection";
 import {
@@ -29,6 +34,8 @@ import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 const ROW_ESTIMATE = 160;
 /** Space below the last row, in px. */
 const STREAM_PADDING_END = 20;
+/** Room above the first row for the earlier-messages line (ADR-229), in px. */
+const EARLIER_ROW = 44;
 
 type Row =
   | { kind: "turn"; turn: StreamTurn; key: string }
@@ -200,7 +207,19 @@ export function ThreadStream({
   const host = `${front ?? ""}\u0000${summary.host}`;
   const place = useRef(recallPlace(host, threadId)).current;
   const isPhone = useIsPhone();
-  const paddingStart = isPhone ? 8 : 28;
+  // A log read from its newest turns (ADR-229) has older turns to offer: a
+  // quiet line sits in the space above the first row and loads them when it
+  // comes into view, so the rows' indices never move.
+  const earlierState = useApp((state) => {
+    const log = state.logs[threadId];
+    if (log?.earlier === undefined) return "none";
+    return log.earlierFailed ? "failed" : log.loadingEarlier ? "loading" : "ready";
+  });
+  const earlier = earlierState !== "none";
+  const loadingEarlier = earlierState === "loading";
+  const earlierFailed = earlierState === "failed";
+  const basePadding = isPhone ? 8 : 28;
+  const paddingStart = basePadding + (earlier ? EARLIER_ROW : 0);
 
   const editingId = useApp((state) => state.ui.queuedEdit?.messageId ?? null);
   const queuedEditThread = useApp((state) => state.ui.queuedEdit?.threadId ?? null);
@@ -368,6 +387,41 @@ export function ThreadStream({
     return () => window.removeEventListener("rein:turn", handler);
   }, [realTurns, virtualizer, follow]);
 
+  // Older turns arrive above the reader: the row they were reading keeps its
+  // place on screen instead of being pushed down by what was added.
+  const firstRow = useRef<{ key: string; start: number } | null>(null);
+  useLayoutEffect(() => {
+    const previous = firstRow.current;
+    const first = rows[0];
+    if (previous && first && first.key !== previous.key && !follow.following) {
+      const index = rows.findIndex((row) => row.key === previous.key);
+      const start = index > 0 ? virtualizer.measurementsCache[index]?.start : undefined;
+      if (start !== undefined && start !== previous.start) {
+        virtualizer.scrollToOffset((virtualizer.scrollOffset ?? 0) + start - previous.start);
+      }
+    }
+    firstRow.current = first
+      ? { key: first.key, start: virtualizer.measurementsCache[0]?.start ?? paddingStart }
+      : null;
+  });
+
+  // The earlier line loads the turns before once it scrolls into view.
+  const earlierRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const element = earlierRef.current;
+    const root = scrollRef.current;
+    if (!earlier || loadingEarlier || earlierFailed || !element || !root) return;
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadEarlierTurns(threadId);
+      },
+      { root, rootMargin: "400px 0px 0px 0px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [earlier, loadingEarlier, earlierFailed, threadId]);
+
   // Find in thread brings its current match's row on screen; the bar then
   // marks and centres the match itself (ADR-110).
   useEffect(() => {
@@ -388,6 +442,36 @@ export function ThreadStream({
         className="q-col q-col-v"
         style={{ height: virtualizer.getTotalSize(), position: "relative" }}
       >
+        {earlier ? (
+          <div
+            ref={earlierRef}
+            className="q-stream-earlier"
+            style={{ top: basePadding, height: EARLIER_ROW }}
+          >
+            {earlierFailed ? (
+              <span role="alert">
+                {t("stream.earlierFailed")}{" "}
+                <button
+                  type="button"
+                  className="q-stream-earlier-btn"
+                  onClick={() => void loadEarlierTurns(threadId)}
+                >
+                  {t("stream.earlierRetry")}
+                </button>
+              </span>
+            ) : loadingEarlier ? (
+              <span aria-live="polite">{t("stream.loadingEarlier")}</span>
+            ) : (
+              <button
+                type="button"
+                className="q-stream-earlier-btn"
+                onClick={() => void loadEarlierTurns(threadId)}
+              >
+                {t("stream.earlier")}
+              </button>
+            )}
+          </div>
+        ) : null}
         {virtualizer.getVirtualItems().map((item) => {
           const row = rows[item.index];
           if (!row) return null;

@@ -14,7 +14,7 @@ const virtual = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ ui: { queuedEdit: null }, queues: {} }),
+    selector({ ui: { queuedEdit: null }, queues: {}, logs: {} }),
 }));
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => false,
@@ -34,6 +34,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     cancelScroll: virtual.cancelScroll,
     scrollOffset: 0,
     takeSnapshot: () => [],
+    measurementsCache: [],
   }),
 }));
 

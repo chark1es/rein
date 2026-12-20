@@ -27,6 +27,8 @@ const fake = vi.hoisted(() => {
     cursor: () => ({ journalId: null, seq: 0 }),
     // Whether the daemon deduplicates a resent message (ADR-093).
     clientMessageIds: true,
+    // Whether the daemon reads a thread's newest turns first (ADR-229).
+    threadTail: false,
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };
@@ -54,6 +56,7 @@ import { setLocalePreference } from "@/lib/i18n";
 import { inboxForState, threadSection } from "@/lib/inbox";
 import { buildListItems, planDrop, resolveDropTarget } from "@/lib/threadDrop";
 import { resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
+import { longThreadEvents } from "@/test/longThread";
 import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
@@ -65,6 +68,7 @@ import {
   flushEvents,
   forkThread,
   getState,
+  loadEarlierTurns,
   loadThread,
   loadThreadQueue,
   loadThreads,
@@ -100,6 +104,7 @@ import {
   steerQueuedMessage,
   store,
   syncQueueWithSummary,
+  TAIL_TURNS,
   threadArrangeSupported,
   togglePin,
   unpinThread,
@@ -107,7 +112,7 @@ import {
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
 import { setHeldReplyStorageForTests } from "./heldReplies";
-import { createThreadLog } from "./projection";
+import { createThreadLog, foldEvents } from "./projection";
 
 function hostSummary(hostId: string): HostSummary {
   return {
@@ -3027,5 +3032,113 @@ describe("the send outbox (ADR-093)", () => {
     discardUnsentMessage(threadId, pending()[0]?.id ?? "");
 
     expect(pending()).toHaveLength(0);
+  });
+});
+
+describe("tail-first thread reads (ADR-229)", () => {
+  const threadId = "tail_thread";
+  const entries = longThreadEvents(threadId, { turns: 6, deltasPerTurn: 3, toolsPerTurn: 1 });
+  const cut =
+    entries.find(
+      ({ event }) => event.type === "turn_completed" && event.turn_id === "turn_3",
+    )?.seq ?? 0;
+  const summary = threadSummary({ threadId, host: "tail_host" });
+  const page = (events: typeof entries, extra: { earlier?: number } = {}) => ({
+    type: "thread",
+    summary,
+    events,
+    next_seq: events.at(-1)?.seq ?? 0,
+    more: false,
+    ...extra,
+  });
+  const turnIds = () =>
+    (getState().logs[threadId]?.turns ?? []).map((turn) => turn.id).filter((id) => !id.startsWith("cue:"));
+
+  beforeEach(() => {
+    fake.response.current = null;
+    fake.request.mockReset();
+    fake.client.threadTail = true;
+    seedHosts([]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+  });
+  afterEach(() => {
+    fake.client.threadTail = false;
+    vi.useRealTimers();
+  });
+
+  it("opens at the newest turns, then puts the turns before in front", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    expect(fake.request.mock.calls[0]?.[0]).toMatchObject({
+      type: "get_thread",
+      since_seq: 0,
+      tail_turns: TAIL_TURNS,
+    });
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+    expect(getState().logs[threadId]?.earlier).toBe(cut + 1);
+
+    fake.request.mockResolvedValueOnce(page(entries.filter(({ seq }) => seq <= cut)));
+    await loadEarlierTurns(threadId);
+    expect(fake.request.mock.calls[1]?.[0]).toMatchObject({
+      since_seq: 0,
+      before_seq: cut + 1,
+      tail_turns: TAIL_TURNS,
+    });
+    const log = getState().logs[threadId];
+    expect(log?.earlier).toBeUndefined();
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(log?.turns).toEqual(foldEvents(createThreadLog(), entries).turns);
+    expect(log?.nextSeq).toBe(entries.at(-1)?.seq);
+  });
+
+  it("reads the whole thread from a daemon that cannot read its tail", async () => {
+    fake.client.threadTail = false;
+    fake.request.mockResolvedValueOnce(page(entries));
+    await loadThread(threadId, 0, { fresh: true });
+    expect(fake.request.mock.calls[0]?.[0]).not.toHaveProperty("tail_turns");
+    expect(getState().logs[threadId]?.earlier).toBeUndefined();
+  });
+
+  it("keeps the cut and offers a retry when the older page fails", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    fake.request.mockRejectedValueOnce(new Error("offline"));
+    await loadEarlierTurns(threadId);
+    const log = getState().logs[threadId];
+    expect(log?.earlierFailed).toBe(true);
+    expect(log?.loadingEarlier).toBeUndefined();
+    expect(log?.earlier).toBe(cut + 1);
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+  });
+
+  it("drops an older page that a reload made stale", async () => {
+    fake.request.mockResolvedValueOnce(
+      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+    );
+    await loadThread(threadId, 0, { fresh: true });
+    let answer: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const loading = loadEarlierTurns(threadId);
+    // Meanwhile a reload read a newer tail with another cut.
+    const reloaded = getState().logs[threadId];
+    if (!reloaded) throw new Error("no log");
+    store.setState({
+      ...getState(),
+      logs: { ...getState().logs, [threadId]: { ...reloaded, loadingEarlier: false, earlier: cut + 50 } },
+    });
+    answer(page(entries.filter(({ seq }) => seq <= cut)));
+    await loading;
+    expect(turnIds()).toEqual(["turn_4", "turn_5"]);
+    expect(getState().logs[threadId]?.earlier).toBe(cut + 50);
   });
 });

@@ -253,6 +253,15 @@ export type ThreadLog = {
   held?: Array<{ seq: number; event: Event }>;
   /** More live events arrived during the load than are held; it reads the gap again. */
   heldOverflow?: boolean;
+  /**
+   * Older events exist below this sequence (ADR-229): the log was read from
+   * its newest turns, and the stream offers the turns before on scroll.
+   */
+  earlier?: number;
+  /** The turns before `earlier` are being read. */
+  loadingEarlier?: boolean;
+  /** The last read of the turns before `earlier` failed; the stream offers a retry. */
+  earlierFailed?: boolean;
 };
 
 export function createThreadLog(): ThreadLog {
@@ -493,6 +502,76 @@ export function foldEvents(
     writable(draft).nextSeq = seq;
   }
   return draft.log;
+}
+
+/**
+ * Puts the turns read before a log's `earlier` cut in front of it (ADR-229).
+ *
+ * `older` is the fold of the events below the cut alone. The daemon cuts
+ * where no turn was running and keeps every rewind with the message it
+ * removed, so the two folds join as one fold of the whole range would. A
+ * turn found on both sides (a settled turn's late row after the cut) keeps
+ * its place and the items of both. Guest messages and in-flight sends are
+ * the log's own: a tail read already carried every guest message still
+ * waiting. `earlier` is the cut below the older turns, if any is left.
+ */
+export function prependEarlier(
+  older: ThreadLog,
+  log: ThreadLog,
+  earlier: number | undefined,
+): ThreadLog {
+  const later = new Map(log.turns.map((turn, index) => [turn.id, index]));
+  const joined = new Set<string>();
+  const turns: StreamTurn[] = [];
+  for (const turn of older.turns) {
+    if (log.cutTurns.includes(turn.id)) continue;
+    const index = later.get(turn.id);
+    if (index === undefined) {
+      turns.push(turn);
+    } else {
+      turns.push(joinTurn(turn, log.turns[index] as StreamTurn));
+      joined.add(turn.id);
+    }
+  }
+  // A provider switch after the cut names the harness every turn before it
+  // ran on, as its fold would have marked them.
+  const firstSwitch = log.turns
+    .flatMap((turn) => (turn.divider ? turn.items : []))
+    .find((item): item is HarnessSwitchItem => item.kind === "harness_switch");
+  if (firstSwitch) {
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index] as StreamTurn;
+      if (!turn.divider && !turn.harness) turns[index] = { ...turn, harness: firstSwitch.from };
+    }
+  }
+  for (const turn of log.turns) if (!joined.has(turn.id)) turns.push(turn);
+  const { earlier: _earlier, loadingEarlier: _loading, earlierFailed: _failed, ...rest } = log;
+  return {
+    ...rest,
+    turns,
+    approvals: { ...older.approvals, ...log.approvals },
+    cutTurns: [...older.cutTurns.filter((id) => !log.cutTurns.includes(id)), ...log.cutTurns],
+    ...(earlier === undefined ? {} : { earlier }),
+  };
+}
+
+/** One turn read on both sides of a cut: its older copy, then what came after. */
+function joinTurn(older: StreamTurn, later: StreamTurn): StreamTurn {
+  const items = [...older.items];
+  for (const item of later.items) {
+    const index = items.findIndex((candidate) => candidate.itemId === item.itemId);
+    if (index >= 0) items[index] = item;
+    else items.push(item);
+  }
+  return {
+    ...later,
+    ...older,
+    items,
+    // A settled turn never runs again; a late row only looked like it did.
+    status: older.status === "running" ? later.status : older.status,
+    usage: later.usage ?? older.usage,
+    changes: later.changes ?? older.changes,
+  };
 }
 
 function foldInto(draft: Draft, event: Event, at: string): void {

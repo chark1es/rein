@@ -84,7 +84,11 @@
     "retry": "重试",
     "discard": "丢弃",
     "imported": "从 {{harness}} 导入 · {{time}}",
-    "finished": "完成于 {{time}} · {{duration}} · {{tokens}} token · 约 {{cost}}"
+    "finished": "完成于 {{time}} · {{duration}} · {{tokens}} token · 约 {{cost}}",
+    "earlier": "显示更早的消息",
+    "loadingEarlier": "正在加载更早的消息…",
+    "earlierFailed": "无法加载更早的消息。",
+    "earlierRetry": "重试"
   },
   "turn": {
     "actions": "回合操作",

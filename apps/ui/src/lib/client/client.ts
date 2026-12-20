@@ -1226,6 +1226,8 @@ export class ReinClient {
   private fsSearchCancelSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
+  /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
+  private threadTailSupported = false;
   /**
    * Whether the daemon answers `ping` ahead of running requests
    * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
@@ -1636,6 +1638,15 @@ export class ReinClient {
    */
   get mcpEdits(): boolean {
     return this.mcpEditsSupported;
+  }
+
+  /**
+   * Whether the daemon last reached answers `get_thread` with `tail_turns`
+   * and `before_seq` (ADR-229), so a long thread opens at its newest turns.
+   * `false` before the first hello and for an older daemon.
+   */
+  get threadTail(): boolean {
+    return this.threadTailSupported;
   }
 
   /**
@@ -2207,6 +2218,7 @@ export class ReinClient {
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
+      this.threadTailSupported = hello.thread_tail ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

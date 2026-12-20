@@ -125,7 +125,22 @@ since_seq: number,
  * field ignores it and sends them, so a client must still accept
  * them.
  */
-skip_summaries?: boolean, } | { "type": "create_thread", 
+skip_summaries?: boolean, 
+/**
+ * Read only the newest this many turns (ADR-229).
+ *
+ * The answer starts at a point where no turn was running, at or
+ * after `since_seq`, and its `earlier` names the sequence older
+ * events end below. Only a daemon whose `hello` reports
+ * `thread_tail` reads it; an older one sends the whole range.
+ */
+tail_turns?: number, 
+/**
+ * Read only events below this sequence (ADR-229): a page of older
+ * turns, with `tail_turns`, or the rest of one, from `since_seq`.
+ * Only a daemon whose `hello` reports `thread_tail` reads it.
+ */
+before_seq?: number, } | { "type": "create_thread", 
 /**
  * Host that runs the harness.
  */

@@ -140,6 +140,7 @@ import {
   foldEvents,
   isRealTurn,
   type PendingMessage,
+  prependEarlier,
   type StreamTurn,
   type ThreadLog,
   withoutDeliveredPending,
@@ -4542,6 +4543,11 @@ export async function loadThread(
     const since = fresh ? 0 : sinceSeq;
     let log = fresh ? createThreadLog() : liveLog(existing);
     let pages = 0;
+    // A log built from nothing starts at the thread's newest turns when the
+    // daemon can read them first; older turns load as the reader scrolls up
+    // (ADR-229). An older daemon sends the whole thread, as before.
+    const tail = since === 0 && log.turns.length === 0 && app.threadTail;
+    let earlier: number | undefined;
     // A paired session receives a long replay in pages that each fit one
     // transport frame. Keep asking from the last sequence until the daemon
     // says there is nothing more; an older daemon answers everything at once.
@@ -4554,7 +4560,9 @@ export async function loadThread(
         // them; the answer's own summary is current. An older daemon ignores
         // the flag and sends them anyway (ADR-101).
         skip_summaries: true,
+        ...(tail && pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
       });
+      if (tail && pages === 0) earlier = page.earlier;
       // One draft per page: each turn is copied once, however many of the
       // page's events touch it (ADR-114).
       log = foldEvents(log, page.events);
@@ -4577,6 +4585,7 @@ export async function loadThread(
           loading: false,
           loaded: true,
           ...(overflowed ? { cached: true } : {}),
+          ...(earlier === undefined ? {} : { earlier }),
         };
         setState({
           ...current,
@@ -4623,6 +4632,71 @@ export async function loadThread(
       logs,
       threadErrors: { ...current.threadErrors, [threadId]: proto },
     });
+  }
+}
+
+/** How many turns a thread opens with, and each older page adds (ADR-229). */
+export const TAIL_TURNS = 20;
+
+/**
+ * Reads the turns before a log's `earlier` cut and puts them in front of it
+ * (ADR-229): the newest {@link TAIL_TURNS} of them, with a new cut below
+ * when older ones remain.
+ *
+ * The answer is used only while the log still ends its older side at the
+ * same cut; a reload in the meantime (a new tail) makes it stale.
+ */
+export async function loadEarlierTurns(threadId: ThreadId): Promise<void> {
+  const state = getState();
+  const log = state.logs[threadId];
+  const before = log?.earlier;
+  if (!log || before === undefined || log.loadingEarlier || log.loading || !log.loaded) return;
+  const app = getClient();
+  const generation = viewGeneration;
+  const { earlierFailed: _failed, ...ready } = log;
+  setState({ ...state, logs: { ...state.logs, [threadId]: { ...ready, loadingEarlier: true } } });
+  /** Clears the in-flight mark on the log still showing this cut. */
+  const settle = (failed: boolean) => {
+    const current = getState();
+    const onScreen = current.logs[threadId];
+    if (!onScreen?.loadingEarlier || onScreen.earlier !== before) return;
+    const { loadingEarlier: _loading, ...rest } = onScreen;
+    setState({
+      ...current,
+      logs: { ...current.logs, [threadId]: failed ? { ...rest, earlierFailed: true } : rest },
+    });
+  };
+  try {
+    let older = createThreadLog();
+    let cursor = 0;
+    let earlier: number | undefined;
+    for (let pages = 0; ; pages += 1) {
+      const page = await app.request({
+        type: "get_thread",
+        thread_id: threadId,
+        since_seq: cursor,
+        before_seq: before,
+        skip_summaries: true,
+        ...(pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
+      });
+      // A cut must move down, or the line would ask for the same page again.
+      if (pages === 0 && page.earlier !== undefined && page.earlier < before) {
+        earlier = page.earlier;
+      }
+      older = foldEvents(older, page.events);
+      cursor = Math.max(cursor, page.next_seq);
+      if (generation !== viewGeneration || app !== client) return settle(false);
+      if (!page.more || pages > 10_000) break;
+    }
+    const current = getState();
+    const onScreen = current.logs[threadId];
+    if (!onScreen || onScreen.earlier !== before) return settle(false);
+    setState({
+      ...current,
+      logs: { ...current.logs, [threadId]: prependEarlier(older, onScreen, earlier) },
+    });
+  } catch {
+    settle(true);
   }
 }
 

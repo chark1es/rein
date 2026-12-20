@@ -370,8 +370,11 @@ export function savedLogFrom(
     for (let index = from; index < sized.length; index += 1) total += sized[index]?.bytes ?? 0;
     return total;
   };
-  const whole = jsonBytes({ ...base, turns: [], truncated: false }) + turnsBytes(0);
-  if (whole <= budget) return { log: { ...base, turns, truncated: false }, bytes: whole };
+  // A log read from its newest turns (ADR-229) is already missing the
+  // older ones, so it is saved as cut short and reloads whole.
+  const partial = log.earlier !== undefined;
+  const whole = jsonBytes({ ...base, turns: [], truncated: partial }) + turnsBytes(0);
+  if (whole <= budget) return { log: { ...base, turns, truncated: partial }, bytes: whole };
 
   // Keep the newest turns that fit.
   const fixed = jsonBytes({ ...base, turns: [], truncated: true });
