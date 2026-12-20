@@ -662,6 +662,31 @@ async fn document_frequencies_follow_every_write() {
 }
 
 #[tokio::test]
+async fn a_count_abandoned_at_the_deadline_still_finishes() {
+    let (_dir, store) = file_store().await;
+    filler(&store, 30).await;
+    store.forget_term_stats();
+    // The turn gives up at once; the count goes on without it.
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_micros(1),
+        term_stats(&store, &access(), &["relay".into()]),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the count took no time at all");
+    for _ in 0..200 {
+        if store
+            .stats
+            .lookup(&scope_keys(&access()), &["relay".into()])
+            .is_some()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the abandoned count never finished");
+}
+
+#[tokio::test]
 async fn editing_and_archiving_a_note_removes_its_trigram_rows() {
     let (_dir, store) = file_store().await;
     let memory = add(&store, project_note("SnoozeWidget renders twice", "")).await;

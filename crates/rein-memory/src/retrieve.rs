@@ -319,11 +319,25 @@ async fn term_stats(
         if let Some(found) = store.stats.lookup(&keys, terms) {
             return Ok(found);
         }
-        for key in &keys {
-            count_scope(store, key).await?;
+        // Every scope is counted on its own task, all started before any
+        // is awaited: a turn that gives up at its deadline must not throw
+        // the counts away, or a large store would start them again on
+        // every turn and never finish.
+        let counts: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let store = store.clone();
+                let key = key.clone();
+                tokio::spawn(async move { count_scope(&store, &key).await })
+            })
+            .collect();
+        for count in counts {
+            count
+                .await
+                .map_err(|error| MemoryError::Store(format!("counting terms: {error}")))??;
         }
     }
-    // A clear raced every recount: count without the cache.
+    // Writes cleared the counts three times over: no IDF this once.
     Ok((0, vec![0; terms.len()]))
 }
 

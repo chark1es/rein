@@ -16686,8 +16686,9 @@ anchors (DL-44) stay deferred.
 **Consequences.** Small scopes inject only on anchors: with five notes no word is rare enough,
 which the eval's small project pins down. Long prompts inject mostly on anchors too, since word
 evidence has to cover their rarest terms. The guard stats a few paths per prompt on the turn path,
-and the first prompt after the daemon starts counts each scope once (a 10,000-note store stays
-inside the turn deadline after that). Tools (`memory_search`) use Tool mode: no gate, the caller's
+and the first prompt after the daemon starts counts each scope once. On 10,000 notes (release
+build, loaded box) that count took 329 ms and every query after it at most 45 ms; the count runs
+on its own task, so a turn that gives up at its 150 ms deadline does not throw it away. Tools (`memory_search`) use Tool mode: no gate, the caller's
 filter, every list.
 
 ## ADR-242: Your instructions for every harness: two layers, rein core last, a fingerprint per conversation
