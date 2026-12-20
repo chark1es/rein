@@ -569,11 +569,11 @@ fn add_blocking(
             let version = latest.clone()?;
             let (bytes, sha256) = ssh.fetch_release(&release_target, &version)?;
             steps.step(Event::Fetched);
-            ssh.upload(target, bytes, &sha256)?;
+            let staged = ssh.upload(target, bytes, &sha256)?;
             steps.step(Event::Uploaded);
             // Moved into place by reind on the host, in the same step that
             // checks the daemon it would replace is idle (`start_and_mint`).
-            HostBinary::Staged
+            staged
         }
     };
     let offer = start_and_mint(ssh, target, &binary, steps)?;
@@ -594,7 +594,7 @@ fn add_blocking(
             .map(|elapsed| elapsed.as_secs() as i64)
             .unwrap_or_default(),
         binary: match &binary {
-            HostBinary::Ours | HostBinary::Staged => None,
+            HostBinary::Ours | HostBinary::Staged(_) => None,
             HostBinary::At(path) => Some(path.clone()),
         },
     };

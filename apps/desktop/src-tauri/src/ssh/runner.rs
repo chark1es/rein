@@ -277,9 +277,10 @@ pub fn health(port: u16, timeout: Duration) -> Option<String> {
 pub enum HostBinary {
     /// rein's own `~/.rein/bin/reind`.
     Ours,
-    /// A verified release uploaded beside it (`reind.staged`), moved into
-    /// place only once nothing it replaces is busy.
-    Staged,
+    /// A verified release uploaded beside it under a name of its own
+    /// (`reind.staged.<attempt>`, [`Ssh::upload`]), moved into place only
+    /// once nothing it replaces is busy.
+    Staged(String),
     /// One the person installed, by absolute path.
     At(String),
 }
@@ -289,7 +290,7 @@ impl HostBinary {
     pub fn shell_word(&self) -> String {
         match self {
             Self::Ours => format!("\"$HOME/{}/reind\"", probe::INSTALL_DIR),
-            Self::Staged => format!("\"$HOME/{}/reind.staged\"", probe::INSTALL_DIR),
+            Self::Staged(name) => format!("\"$HOME/{}/{name}\"", probe::INSTALL_DIR),
             Self::At(path) => sh_quote(path),
         }
     }
@@ -637,16 +638,34 @@ impl Ssh {
         Ok((bytes, fetched.sha256))
     }
 
-    /// Copies a verified binary to `~/.rein/bin/reind.staged` on the host
-    /// ([`HostBinary::Staged`]). The host checks the hash before it keeps the
-    /// copy; [`Ssh::start_and_mint`] moves it into place.
-    pub fn upload(&self, target: &SshTarget, binary: Vec<u8>, sha256: &str) -> Result<(), Failure> {
+    /// Copies a verified binary to `~/.rein/bin/reind.staged.<attempt>` on
+    /// the host and returns it ([`HostBinary::Staged`]). The host checks the
+    /// hash before it keeps the copy; [`Ssh::start_and_mint`] moves it into
+    /// place.
+    ///
+    /// Every attempt writes and stages under names of its own, so two
+    /// desktops (or two aliases of one host) adding it at once never delete
+    /// or hash each other's copy. Copies an attempt left behind more than a
+    /// day ago (an app that quit mid-upload) are cleared first.
+    pub fn upload(
+        &self,
+        target: &SshTarget,
+        binary: Vec<u8>,
+        sha256: &str,
+    ) -> Result<HostBinary, Failure> {
         if sha256.len() != 64 || !sha256.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Err(Failure::new(FailureKind::InstallFailed, "bad checksum"));
         }
         let dir = probe::INSTALL_DIR;
-        let prepare =
-            format!("umask 077\nmkdir -p \"$HOME/{dir}\" && rm -f \"$HOME/{dir}/reind.part\"\n");
+        // Hex only, so it is one shell word as it is.
+        let attempt = super::store::new_id();
+        let part = format!("reind.part.{attempt}");
+        let staged = format!("reind.staged.{attempt}");
+        let prepare = format!(
+            "umask 077\nmkdir -p \"$HOME/{dir}\" || exit 1\n\
+             find \"$HOME/{dir}\" -maxdepth 1 -type f \\( -name 'reind.part*' -o -name 'reind.staged*' \\) -mtime +0 -exec rm -f {{}} + 2>/dev/null\n\
+             exit 0\n"
+        );
         let prepared = self.script(target, &prepare, QUICK_TIMEOUT)?;
         if prepared.code != Some(0) {
             return Err(Failure::new(FailureKind::InstallFailed, prepared.stderr));
@@ -655,7 +674,7 @@ impl Ssh {
         // reads the same way; the bytes are the standard input.
         let copied = self.exec(
             target,
-            &format!("cat > ~/{dir}/reind.part"),
+            &format!("cat > ~/{dir}/{part}"),
             Some(binary),
             UPLOAD_TIMEOUT,
         )?;
@@ -663,11 +682,11 @@ impl Ssh {
             return Err(Failure::new(FailureKind::InstallFailed, copied.stderr));
         }
         let finish = format!(
-            "f=\"$HOME/{dir}/reind.part\"\n\
+            "f=\"$HOME/{dir}/{part}\"\n\
              if command -v sha256sum >/dev/null 2>&1; then s=$(sha256sum \"$f\" | cut -d ' ' -f 1)\n\
              elif command -v shasum >/dev/null 2>&1; then s=$(shasum -a 256 \"$f\" | cut -d ' ' -f 1)\n\
              else s=none; fi\n\
-             if [ \"$s\" = {expected} ]; then chmod 700 \"$f\" && mv -f \"$f\" \"$HOME/{dir}/reind.staged\" && echo installed\n\
+             if [ \"$s\" = {expected} ]; then chmod 700 \"$f\" && mv -f \"$f\" \"$HOME/{dir}/{staged}\" && echo installed\n\
              else rm -f \"$f\"; echo \"mismatch $s\"; fi\n",
             expected = sh_quote(&sha256.to_ascii_lowercase()),
         );
@@ -677,7 +696,7 @@ impl Ssh {
             .lines()
             .any(|line| line.trim() == "installed")
         {
-            Ok(())
+            Ok(HostBinary::Staged(staged))
         } else {
             Err(Failure::new(
                 FailureKind::InstallFailed,
@@ -703,7 +722,7 @@ impl Ssh {
     ) -> Result<Minted, Failure> {
         let upgrade = match (upgrade, binary) {
             (false, _) => String::new(),
-            (true, HostBinary::Staged) => {
+            (true, HostBinary::Staged(_)) => {
                 format!(" --upgrade --install-to {}", HostBinary::Ours.shell_word())
             }
             (true, _) => " --upgrade".to_owned(),
@@ -753,9 +772,11 @@ impl Ssh {
     }
 
     /// Deletes a staged release that will not be used.
-    pub fn discard_staged(&self, target: &SshTarget) {
-        let script = format!("rm -f \"$HOME/{}/reind.staged\"\n", probe::INSTALL_DIR);
-        let _ = self.script(target, &script, QUICK_TIMEOUT);
+    pub fn discard_staged(&self, target: &SshTarget, staged: &HostBinary) {
+        if let HostBinary::Staged(_) = staged {
+            let script = format!("rm -f {}\n", staged.shell_word());
+            let _ = self.script(target, &script, QUICK_TIMEOUT);
+        }
     }
 
     /// Makes sure `binary`'s reind answers on the host, starting it or
@@ -772,7 +793,7 @@ impl Ssh {
         target: &SshTarget,
         binary: &HostBinary,
     ) -> Result<Offer, Failure> {
-        let staged = *binary == HostBinary::Staged;
+        let staged = matches!(binary, HostBinary::Staged(_));
         let minted = self.mint(target, binary, START_WAIT_SECS, true);
         let failure = match minted {
             Ok(Minted::Offer(offer)) => return Ok(offer),
@@ -789,14 +810,14 @@ impl Ssh {
             ),
             Ok(Minted::Busy(busy)) => {
                 if staged && !busy.replaced {
-                    self.discard_staged(target);
+                    self.discard_staged(target, binary);
                 }
                 return Err(Failure::new(FailureKind::DaemonBusy, busy.problem()));
             }
             Err(failure) => failure,
         };
         if staged {
-            self.discard_staged(target);
+            self.discard_staged(target, binary);
         }
         Err(failure)
     }
@@ -1131,7 +1152,9 @@ mod tests {
             0,
         );
         let target = SshTarget::parse("box").unwrap();
-        let offer = ssh.start_and_mint(&target, &HostBinary::Staged).unwrap();
+        let offer = ssh
+            .start_and_mint(&target, &HostBinary::Staged("reind.staged.0a1b".into()))
+            .unwrap();
         assert_eq!(offer.uri, "rein://pair?new");
         assert_eq!(
             calls(dir.path()).len(),
@@ -1140,7 +1163,7 @@ mod tests {
         );
         let script = std::fs::read_to_string(dir.path().join("script")).unwrap();
         assert!(
-            script.contains("reind.staged\" pair --ssh"),
+            script.contains("reind.staged.0a1b\" pair --ssh"),
             "the staged release does it: {script}"
         );
         assert!(
@@ -1194,7 +1217,7 @@ mod tests {
             let ssh = host_answering(dir.path(), answer, 5);
             let target = SshTarget::parse("box").unwrap();
             let failure = ssh
-                .start_and_mint(&target, &HostBinary::Staged)
+                .start_and_mint(&target, &HostBinary::Staged("reind.staged.0a1b".into()))
                 .unwrap_err();
             assert_eq!(failure.kind, FailureKind::DaemonBusy, "{answer}");
             assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
@@ -1292,6 +1315,113 @@ mod tests {
             ssh.upload(&target, b"binary".to_vec(), "not-a-hash")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn two_uploads_to_one_host_at_once_both_land_whole() {
+        // Two desktops (or two aliases of one host) add it at once. With one
+        // shared `reind.part`, one's clean-up deleted the other's copy
+        // mid-write, or both wrote the same file, and the hash check failed.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let arrived = dir.path().join("arrived");
+        std::fs::create_dir_all(&arrived).unwrap();
+        // Runs each remote command on a fake home. Both copies are written
+        // before either upload goes on, so their steps interleave.
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\n\
+                 export HOME={home}\n\
+                 case \"$last\" in 'cat >'*) sh -c \"$last\" || exit 1\n\
+                   touch {arrived}/$$\n\
+                   n=0; while [ $n -lt 200 ]; do set -- {arrived}/*; [ $# -ge 2 ] && break; sleep 0.05; n=$((n+1)); done\n\
+                   exit 0;; esac\n\
+                 exec sh -c \"$last\"",
+                home = home.display(),
+                arrived = arrived.display(),
+            ),
+        );
+        let uploads = [
+            (
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            ),
+            (
+                b"binary-b".to_vec(),
+                "c19071f0c029f1a0ec6522cd09848a66b5c1eca6ebd723a868a42332ba1f998e",
+            ),
+        ]
+        .map(|(bytes, sha256)| {
+            let ssh = ssh.clone();
+            std::thread::spawn(move || {
+                let target = SshTarget::parse("box").unwrap();
+                ssh.upload(&target, bytes.clone(), sha256)
+                    .map(|staged| (staged, bytes))
+            })
+        });
+        let bin = home.join(probe::INSTALL_DIR);
+        let mut names = Vec::new();
+        for upload in uploads {
+            let (staged, bytes) = upload.join().unwrap().expect("both uploads land");
+            let HostBinary::Staged(name) = staged else {
+                panic!("a staged binary");
+            };
+            assert_eq!(std::fs::read(bin.join(&name)).unwrap(), bytes, "{name}");
+            names.push(name);
+        }
+        assert_ne!(names[0], names[1]);
+        // Nothing half-written is left.
+        let left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("reind.part"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn an_upload_clears_copies_abandoned_more_than_a_day_ago_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(probe::INSTALL_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\nexport HOME={home}\nexec sh -c \"$last\"",
+                home = home.display(),
+            ),
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        for name in [
+            "reind.part",
+            "reind.part.dead",
+            "reind.staged.dead",
+            "reind.part.busy",
+            "reind",
+        ] {
+            let file = std::fs::File::create(bin.join(name)).unwrap();
+            if name != "reind.part.busy" {
+                file.set_modified(old).unwrap();
+            }
+        }
+        let target = SshTarget::parse("box").unwrap();
+        ssh.upload(
+            &target,
+            b"binary-a".to_vec(),
+            "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+        )
+        .unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("reind.staged."))
+            .collect();
+        left.sort();
+        // Another upload's fresh copy and the installed reind stay.
+        assert_eq!(left, ["reind", "reind.part.busy"]);
     }
 
     #[test]
