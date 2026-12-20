@@ -138,12 +138,12 @@ function isGuardedRevert(body: ClientRequest): boolean {
   return (body.type === "fs_write" || body.type === "fs_delete") && body.revert !== undefined;
 }
 
-/** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
 /** The MCP editor's add-only and guarded-update requests (`hello.mcp_edits`). */
 function isMcpEdit(body: ClientRequest): boolean {
   return body.type === "mcp" && (body.request.type === "create" || body.request.type === "update");
 }
 
+/** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
 function isGuardedDelete(body: ClientRequest): boolean {
   return body.type === "fs_delete" && body.base_etag !== undefined;
 }

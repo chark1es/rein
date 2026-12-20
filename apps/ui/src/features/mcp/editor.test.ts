@@ -71,28 +71,36 @@ function refuse(code: "conflict" | "not_found", message: string): Promise<Respon
 
 /**
  * A daemon with one registry. `edits` says whether it answers `create` and
- * `update` (a current daemon) or only `upsert` by name (an older one).
+ * `update` (a current daemon) or only `upsert` by name (an older one, whose
+ * views carry no `revision`).
  */
-function fakeDaemon(initial: McpServerView[]) {
-  let servers = [...initial];
+function fakeDaemon(initial: McpServerView[], edits = true) {
+  const shape = (entry: McpServerView): McpServerView => {
+    if (edits) return entry;
+    const { revision: _revision, ...older } = entry;
+    return older;
+  };
+  let servers = initial.map(shape);
   let revision = 1;
   const requests: McpRequest[] = [];
   const respond = (request: McpRequest): Promise<ResponseBody> => {
     requests.push(request);
     switch (request.type) {
       case "list_servers":
-        return Promise.resolve({ type: "mcp_servers", servers: [...servers] });
+        return Promise.resolve({ type: "mcp_servers", servers: servers.map(shape) });
       case "upsert": {
         const existing = servers.find((entry) => entry.name === request.input.name);
         revision += 1;
-        const saved = view({
-          id: existing?.id ?? `srv_${request.input.name}`,
-          name: request.input.name,
-          transport: asView(request.input.transport),
-          tags: request.input.tags,
-          enabled: request.input.enabled,
-          revision: `rev_${revision}`,
-        });
+        const saved = shape(
+          view({
+            id: existing?.id ?? `srv_${request.input.name}`,
+            name: request.input.name,
+            transport: asView(request.input.transport),
+            tags: request.input.tags,
+            enabled: request.input.enabled,
+            revision: `rev_${revision}`,
+          }),
+        );
         servers = [...servers.filter((entry) => entry.name !== saved.name), saved];
         return Promise.resolve({ type: "mcp_server", server: saved });
       }
@@ -150,7 +158,7 @@ function fakeDaemon(initial: McpServerView[]) {
     },
     /** Another device or tab changes the registry. */
     elsewhere(next: (current: McpServerView[]) => McpServerView[]) {
-      servers = next(servers);
+      servers = next(servers).map(shape);
     },
   };
 }
@@ -185,7 +193,7 @@ describe.each([
   ["an older daemon", false],
 ])("the MCP editor with %s", (_label, edits) => {
   it("never brings back a server removed elsewhere while the editor was open", async () => {
-    const daemon = fakeDaemon([view()]);
+    const daemon = fakeDaemon([view()], edits);
     await open(daemon, edits);
     const base = getMcpState().servers[0] as McpServerView;
 
@@ -199,7 +207,7 @@ describe.each([
   });
 
   it("does not point an old editor at a new server that took the name", async () => {
-    const daemon = fakeDaemon([view()]);
+    const daemon = fakeDaemon([view()], edits);
     await open(daemon, edits);
     const base = getMcpState().servers[0] as McpServerView;
 
@@ -212,7 +220,7 @@ describe.each([
 
   it("refuses a save over a server reconfigured elsewhere and keeps that version", async () => {
     const elsewhere = { ...STDIO, command: "docker" };
-    const daemon = fakeDaemon([view()]);
+    const daemon = fakeDaemon([view()], edits);
     await open(daemon, edits);
     const base = getMcpState().servers[0] as McpServerView;
 
@@ -228,7 +236,7 @@ describe.each([
   });
 
   it("keeps an enable switch flipped elsewhere while the editor was open", async () => {
-    const daemon = fakeDaemon([view()]);
+    const daemon = fakeDaemon([view()], edits);
     await open(daemon, edits);
     const base = getMcpState().servers[0] as McpServerView;
     const off = { by_harness: [{ harness: "codex" as const, enabled: false }], by_machine: [] };
@@ -245,7 +253,7 @@ describe.each([
   });
 
   it("refuses Add with a name already taken and replaces nothing", async () => {
-    const daemon = fakeDaemon([view()]);
+    const daemon = fakeDaemon([view()], edits);
     await open(daemon, edits);
 
     const result = await createMcpServer({
@@ -259,6 +267,20 @@ describe.each([
     expect(daemon.servers).toHaveLength(1);
     expect(daemon.servers[0]?.transport).toEqual(STDIO);
     expect(daemon.requests.some((request) => request.type === "upsert")).toBe(false);
+  });
+
+  it("writes nothing when Save is pressed on an unchanged form", async () => {
+    const daemon = fakeDaemon([view()], edits);
+    await open(daemon, edits);
+    const base = getMcpState().servers[0] as McpServerView;
+
+    const result = await updateMcpServer(base, { name: "GitHub" });
+
+    expect(result.ok && result.server.id).toBe("srv_github");
+    expect(
+      daemon.requests.filter((request) => request.type === "update" || request.type === "upsert"),
+    ).toEqual([]);
+    expect(daemon.servers).toEqual([base]);
   });
 });
 

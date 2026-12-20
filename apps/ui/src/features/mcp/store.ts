@@ -425,6 +425,11 @@ export async function updateMcpServer(
         set({ servers: replaceServer(response.server), checkedAt: Date.now() });
         return { ok: true, server: response.server } as const;
       }
+      if (rename === undefined && !patch.transport) {
+        // Save on an unchanged form: nothing to write or sync.
+        const live = state.servers.find((server) => server.id === base.id) ?? base;
+        return { ok: true, server: live } as const;
+      }
       const response = await send({
         type: "update",
         id: base.id,

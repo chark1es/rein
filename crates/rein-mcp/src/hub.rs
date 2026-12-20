@@ -1203,6 +1203,14 @@ impl McpHub {
         if stale {
             return Err(HubError::Changed(existing.name.clone()));
         }
+        if patch.name.is_none() && patch.transport.is_none() {
+            // Save on an unchanged form: nothing is written, and sync is not
+            // told of a change that did not happen.
+            let shares = self.registry.list_shares().await?;
+            let view = self.view_for(&existing, &shares).await;
+            drop(_edit);
+            return Ok(self.annotated(view).await);
+        }
         let name = patch
             .name
             .as_deref()
@@ -3807,6 +3815,77 @@ mod tests {
             Some(secret_value("a")),
             "a secret given no value keeps the stored one"
         );
+    }
+
+    /// Counts the changes the hub reports to sync.
+    #[derive(Default)]
+    struct CountingSync(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl SyncHook for CountingSync {
+        async fn local_change(&self, _server_id: &str) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn annotate(&self, _views: &mut Vec<McpServerView>) {}
+        async fn status(&self) -> rein_protocol::McpSyncStatus {
+            unimplemented!("not used by the editor tests")
+        }
+        async fn confirm(&self, _: &str, _: &str, _: bool) -> Result<(), HubError> {
+            unimplemented!("not used by the editor tests")
+        }
+        async fn resolve(
+            &self,
+            _: &str,
+            _: rein_protocol::McpSyncResolution,
+        ) -> Result<(), HubError> {
+            unimplemented!("not used by the editor tests")
+        }
+    }
+
+    /// Save on an unchanged form sends an empty patch: the server is not
+    /// written again and sync is not told it changed.
+    #[tokio::test]
+    async fn an_empty_patch_writes_and_syncs_nothing() {
+        let (hub, _) = editor_hub().await;
+        let view = hub
+            .create(stdio("github", "npx", Some(secret_value("a"))))
+            .await
+            .unwrap();
+        let sync = Arc::new(CountingSync::default());
+        let hook: Arc<dyn SyncHook> = sync.clone();
+        hub.set_sync(Arc::downgrade(&hook));
+        let before = hub.registry().get("github").await.unwrap().unwrap();
+
+        let saved = hub
+            .update(
+                &view.id,
+                &expected_of(&view),
+                rein_protocol::McpServerPatch::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(saved.id, view.id);
+        assert_eq!(saved.revision, view.revision);
+        let after = hub.registry().get("github").await.unwrap().unwrap();
+        assert_eq!(
+            after.updated_at, before.updated_at,
+            "the row is not rewritten"
+        );
+        assert_eq!(sync.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A real change is still written and reported.
+        hub.update(
+            &view.id,
+            &expected_of(&saved),
+            rein_protocol::McpServerPatch {
+                transport: Some(command_change("uvx")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Two editors open on one server, or one open while another computer
