@@ -31,6 +31,7 @@
 //! outbox ends at once instead of draining its backlog.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
@@ -63,6 +64,19 @@ pub const MIN_QUEUE_BYTES: usize = 64 * 1024;
 /// wire (base64 payload in JSON).
 pub fn frame_cost(frame: &RelayFrame) -> usize {
     frame.payload.len().div_ceil(3) * 4 + frame.conn_id.len() + 64
+}
+
+/// What one charged frame costs a socket that writes data frames as binary
+/// messages (ADR-211): a data frame costs exactly its binary size, `kind`
+/// and `conn_id` length bytes, the `conn_id` and the payload. Any other
+/// frame, and a data frame that goes as JSON anyway, costs [`frame_cost`].
+pub fn frame_cost_on(frame: &RelayFrame, binary_data: bool) -> usize {
+    let id = frame.conn_id.len();
+    if binary_data && frame.kind == RelayFrameKind::Data && (1..=MAX_CONN_ID_BYTES).contains(&id) {
+        frame.payload.len() + id + 2
+    } else {
+        frame_cost(frame)
+    }
 }
 
 /// Which lane, and which reserve, an event uses.
@@ -157,6 +171,9 @@ pub struct SendBudget {
     freed: Notify,
     /// Wakes the writer when the socket is let go while senders remain.
     gone: Notify,
+    /// The socket writes data frames as binary messages, so they are charged
+    /// at their binary size (ADR-211). Set once, before the socket is used.
+    binary_data: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -187,7 +204,24 @@ impl SendBudget {
             state: Mutex::default(),
             freed: Notify::new(),
             gone: Notify::new(),
+            binary_data: AtomicBool::new(false),
         })
+    }
+
+    /// What `frame` costs this socket: see [`frame_cost_on`].
+    pub fn cost(&self, frame: &RelayFrame) -> usize {
+        frame_cost_on(frame, self.binary_data.load(Ordering::Relaxed))
+    }
+
+    /// The lane `event` uses on this socket, with a data frame charged at
+    /// the size this socket writes it.
+    fn lane(&self, event: &RelayServerEvent) -> Lane {
+        match (lane_of(event), event) {
+            (Lane::Data { .. }, RelayServerEvent::Frame { frame }) => Lane::Data {
+                cost: self.cost(frame),
+            },
+            (lane, _) => lane,
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -508,7 +542,7 @@ impl PeerSender {
         if self.is_closed() {
             return Enqueued::Gone;
         }
-        match lane_of(&event) {
+        match self.budget.lane(&event) {
             Lane::Control => match self.control.try_send(event) {
                 Ok(()) => Enqueued::Queued,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -581,7 +615,7 @@ impl PeerSender {
         if self.is_closed() {
             return Err(Enqueued::Gone);
         }
-        let Lane::Data { cost } = lane_of(event) else {
+        let Lane::Data { cost } = self.budget.lane(event) else {
             return Ok(Reservation {
                 sender: self,
                 cost: None,
@@ -611,7 +645,7 @@ impl PeerSender {
         if self.is_closed() {
             return Err((Enqueued::Gone, frame));
         }
-        let cost = frame_cost(&frame);
+        let cost = self.budget.cost(&frame);
         if !self.budget.try_charge(cost) {
             return Err((Enqueued::Dropped, frame));
         }
@@ -644,9 +678,11 @@ impl PeerSender {
 
 impl Outbox {
     /// Writes this socket's data frames as binary messages: its peer asked
-    /// for them with `binary=1` on its `/relay` URL (ADR-211).
+    /// for them with `binary=1` on its `/relay` URL (ADR-211). They are then
+    /// charged at their binary size, not their base64 JSON size.
     pub fn with_binary_data(mut self, binary: bool) -> Self {
         self.binary_data = binary;
+        self.budget.binary_data.store(binary, Ordering::Relaxed);
         self
     }
 
@@ -764,6 +800,37 @@ mod tests {
         }
         assert_eq!(lane_of(&close("c")), Lane::Close);
         assert_eq!(lane_of(&open("c")), Lane::Open);
+    }
+
+    #[test]
+    fn a_binary_socket_charges_a_data_frame_its_binary_size() {
+        let frame = RelayFrame::data("c9", vec![0; 3000]);
+        assert_eq!(frame_cost_on(&frame, false), frame_cost(&frame));
+        assert_eq!(frame_cost_on(&frame, true), 3000 + 2 + 2);
+        assert_eq!(
+            frame_cost_on(&frame, true),
+            frame.encode_binary().expect("binary").len(),
+            "exactly what the socket writes"
+        );
+        // Frames that still go as JSON on a binary socket cost as before.
+        let ping = RelayFrame {
+            conn_id: "c9".into(),
+            kind: RelayFrameKind::Ping,
+            payload: vec![0; 3000],
+        };
+        assert_eq!(frame_cost_on(&ping, true), frame_cost(&ping));
+
+        // Each queue charges the size it writes.
+        let (json, _json_rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let (binary, binary_rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let _binary_rx = binary_rx.with_binary_data(true);
+        assert_eq!(json.try_send(data("c9", 3000)), Enqueued::Queued);
+        assert_eq!(binary.try_send(data("c9", 3000)), Enqueued::Queued);
+        assert_eq!(json.budget().queued(), frame_cost(&frame));
+        assert_eq!(binary.budget().queued(), 3000 + 2 + 2);
+        assert!(json.try_send_data(frame.clone()).is_ok());
+        assert!(binary.try_send_data(frame.clone()).is_ok());
+        assert_eq!(binary.budget().queued(), 2 * (3000 + 2 + 2));
     }
 
     #[test]
