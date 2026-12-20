@@ -3174,13 +3174,10 @@ mod tests {
             .expect("codex starts");
         until(|| runner.started().len() == 1).await;
         let line = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match events.recv().await.expect("event") {
-                    HarnessUpdateEvent::Output { line, .. } => break line,
-                    HarnessUpdateEvent::Finished { message, .. } => {
-                        panic!("the install was ended at the notice: {message}")
-                    }
-                    _ => {}
+            match events.recv().await.expect("event") {
+                HarnessUpdateEvent::Output { line, .. } => line,
+                HarnessUpdateEvent::Finished { message, .. } => {
+                    panic!("the install was ended at the notice: {message}")
                 }
             }
         })
