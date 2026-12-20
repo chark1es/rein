@@ -64,57 +64,123 @@ pub const VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 /// for up to this long.
 pub const START_DETECT_TTL: Duration = Duration::from_secs(60);
 
-/// The last install each harness's session start found.
-static START_DETECTIONS: std::sync::Mutex<
-    Vec<(HarnessKind, std::time::Instant, crate::HarnessInstall)>,
-> = std::sync::Mutex::new(Vec::new());
+/// One remembered session-start install: the harness, when it was found
+/// (`None` once forgotten), and the install.
+type StartDetection = (
+    HarnessKind,
+    Option<std::time::Instant>,
+    crate::HarnessInstall,
+);
+
+/// The last install each harness's session start found. An entry whose time
+/// is `None` was forgotten (an update ran): it is no longer reused as is,
+/// only as the fallback for a `--version` that timed out, since a CLI that was
+/// there and answered is slow, not uninstalled.
+static START_DETECTIONS: std::sync::Mutex<Vec<StartDetection>> = std::sync::Mutex::new(Vec::new());
 
 /// The install a session start uses: `explicit` when the adapter was given
 /// one, else the one found within [`START_DETECT_TTL`] whose binary is still
 /// there, else `detect` run now on a blocking thread, never on the async
 /// workers it would stall for up to [`VERSION_TIMEOUT`] per candidate.
+///
+/// A CLI that is on disk but did not answer `--version` in time (a first run
+/// after an update while antivirus scans it, a shim on a slow home folder, a
+/// loaded machine) is not "not installed": the start uses the last install it
+/// found for that harness, however old, while its binary is still there.
+/// With none to fall back on it asks once more, now that the CLI's files are
+/// warm, and if that also times out it fails with a "took too long" error the
+/// person can retry, never [`crate::HarnessError::NotDetected`].
+///
 /// Only a found install is remembered; a missing CLI is looked for again.
 pub async fn detect_for_start(
     kind: HarnessKind,
     explicit: Option<crate::HarnessInstall>,
-    detect: fn() -> Option<crate::HarnessInstall>,
-) -> Option<crate::HarnessInstall> {
-    if explicit.is_some() {
-        return explicit;
+    detect: fn() -> crate::Detection,
+) -> Result<crate::HarnessInstall, crate::HarnessError> {
+    if let Some(install) = explicit {
+        return Ok(install);
     }
-    let lock = || {
-        START_DETECTIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let remembered = |fresh_only: bool| {
+        start_detections()
+            .iter()
+            .find(|(cached, at, _)| {
+                *cached == kind
+                    && (!fresh_only || at.is_some_and(|at| at.elapsed() < START_DETECT_TTL))
+            })
+            .map(|(_, _, install)| install.clone())
     };
-    let remembered = lock()
-        .iter()
-        .find(|(cached, at, _)| *cached == kind && at.elapsed() < START_DETECT_TTL)
-        .map(|(_, _, install)| install.clone());
-    if let Some(install) = remembered {
-        let path = install.path.clone();
-        let present = tokio::task::spawn_blocking(move || path.is_file())
+    if let Some(install) = remembered(true)
+        && is_file_off_runtime(&install).await
+    {
+        return Ok(install);
+    }
+    for attempt in 0..START_DETECT_ATTEMPTS {
+        match tokio::task::spawn_blocking(detect)
             .await
-            .unwrap_or(false);
-        if present {
-            return Some(install);
+            .unwrap_or(crate::Detection::Missing)
+        {
+            crate::Detection::Installed(install) => {
+                let mut cache = start_detections();
+                cache.retain(|(cached, _, _)| *cached != kind);
+                cache.push((kind, Some(std::time::Instant::now()), install.clone()));
+                return Ok(install);
+            }
+            crate::Detection::Missing => {
+                start_detections().retain(|(cached, _, _)| *cached != kind);
+                return Err(crate::HarnessError::NotDetected { kind });
+            }
+            crate::Detection::TimedOut => {
+                // The entry is kept as it was: its time is not refreshed, so
+                // the next start still asks the CLI for its version.
+                if let Some(install) = remembered(false)
+                    && is_file_off_runtime(&install).await
+                {
+                    tracing::info!(
+                        ?kind,
+                        attempt,
+                        "--version timed out; starting with the install found earlier"
+                    );
+                    return Ok(install);
+                }
+            }
         }
     }
-    let found = tokio::task::spawn_blocking(detect).await.ok().flatten();
-    let mut cache = lock();
-    cache.retain(|(cached, _, _)| *cached != kind);
-    if let Some(install) = &found {
-        cache.push((kind, std::time::Instant::now(), install.clone()));
-    }
-    found
+    Err(crate::HarnessError::Spawn {
+        harness: kind,
+        message: format!(
+            "the CLI is installed but did not report its version within {} s, so it may \
+             still be starting (a first run after an update, or a busy computer); try again",
+            VERSION_TIMEOUT.as_secs()
+        ),
+    })
 }
 
-/// Forgets every install a session start remembered (an update just ran).
-pub fn forget_start_detections() {
+/// How many times a session start asks a CLI that timed out for its version
+/// before giving up, when no earlier install can stand in for it. The second
+/// try runs with the CLI's files warm, so a cold start that just missed the
+/// first deadline answers.
+const START_DETECT_ATTEMPTS: u32 = 2;
+
+fn start_detections() -> std::sync::MutexGuard<'static, Vec<StartDetection>> {
     START_DETECTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+}
+
+async fn is_file_off_runtime(install: &crate::HarnessInstall) -> bool {
+    let path = install.path.clone();
+    tokio::task::spawn_blocking(move || path.is_file())
+        .await
+        .unwrap_or(false)
+}
+
+/// Forgets every install a session start remembered (an update just ran):
+/// the next start asks each CLI for its version again. The old install is
+/// kept only as the fallback for a `--version` that times out.
+pub fn forget_start_detections() {
+    for entry in start_detections().iter_mut() {
+        entry.1 = None;
+    }
 }
 
 /// Why a CLI's `--version` gave no output.
@@ -1484,6 +1550,15 @@ impl UpdateRunner for ProcessUpdateRunner {
 #[cfg(test)]
 mod tests {
 
+    /// The session-start tests share the `Acp` slot of the start cache
+    /// (`Acp` has no built-in adapter, so no adapter test uses it); they take
+    /// turns and each starts from an empty slot.
+    static START_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn clear_start_slot(kind: HarnessKind) {
+        start_detections().retain(|(cached, _, _)| *cached != kind);
+    }
+
     /// A session start probes `--version` once per TTL, not on every start,
     /// and never trusts a remembered binary that is gone.
     #[tokio::test]
@@ -1491,20 +1566,27 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PROBES: AtomicUsize = AtomicUsize::new(0);
         static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        fn detect() -> Option<crate::HarnessInstall> {
+        fn detect() -> crate::Detection {
             PROBES.fetch_add(1, Ordering::SeqCst);
-            let path = BINARY.lock().unwrap().clone()?;
-            path.is_file().then(|| crate::HarnessInstall {
-                path,
-                version: "1.0.0".into(),
-            })
+            let Some(path) = BINARY.lock().unwrap().clone() else {
+                return crate::Detection::Missing;
+            };
+            if path.is_file() {
+                crate::Detection::Installed(crate::HarnessInstall {
+                    path,
+                    version: "1.0.0".into(),
+                })
+            } else {
+                crate::Detection::Missing
+            }
         }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("agent");
         std::fs::write(&binary, "").unwrap();
         *BINARY.lock().unwrap() = Some(binary.clone());
-        // `Acp` has no built-in adapter, so no other test shares this slot.
-        let kind = HarnessKind::Acp;
         for _ in 0..5 {
             let install = detect_for_start(kind, None, detect).await.expect("found");
             assert_eq!(install.path, binary);
@@ -1512,8 +1594,12 @@ mod tests {
         assert_eq!(PROBES.load(Ordering::SeqCst), 1, "five starts, one probe");
 
         std::fs::remove_file(&binary).unwrap();
-        assert!(detect_for_start(kind, None, detect).await.is_none());
-        assert!(detect_for_start(kind, None, detect).await.is_none());
+        for _ in 0..2 {
+            assert!(matches!(
+                detect_for_start(kind, None, detect).await,
+                Err(crate::HarnessError::NotDetected { .. })
+            ));
+        }
         assert_eq!(
             PROBES.load(Ordering::SeqCst),
             3,
@@ -1525,10 +1611,123 @@ mod tests {
             version: "2".into(),
         };
         assert_eq!(
-            detect_for_start(kind, Some(explicit.clone()), detect).await,
-            Some(explicit)
+            detect_for_start(kind, Some(explicit.clone()), detect)
+                .await
+                .expect("given"),
+            explicit
         );
         assert_eq!(PROBES.load(Ordering::SeqCst), 3);
+        clear_start_slot(kind);
+    }
+
+    /// A CLI that answered once and then misses the `--version` deadline (an
+    /// update being scanned, a loaded machine) still starts, with the
+    /// install found earlier, even after an update made the start forget it;
+    /// it is not reported as "not installed".
+    #[tokio::test]
+    async fn a_slow_version_at_start_reuses_the_last_install() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        static SLOW: AtomicBool = AtomicBool::new(false);
+        static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        fn detect() -> crate::Detection {
+            PROBES.fetch_add(1, Ordering::SeqCst);
+            if SLOW.load(Ordering::SeqCst) {
+                return crate::Detection::TimedOut;
+            }
+            crate::Detection::Installed(crate::HarnessInstall {
+                path: BINARY.lock().unwrap().clone().expect("binary"),
+                version: "1.0.0".into(),
+            })
+        }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agent");
+        std::fs::write(&binary, "").unwrap();
+        *BINARY.lock().unwrap() = Some(binary.clone());
+
+        let found = detect_for_start(kind, None, detect).await.expect("found");
+        // An update ran: the next start must ask again, and the CLI is slow.
+        forget_start_detections();
+        SLOW.store(true, Ordering::SeqCst);
+        let before = PROBES.load(Ordering::SeqCst);
+        let install = detect_for_start(kind, None, detect)
+            .await
+            .expect("a slow CLI is not missing");
+        assert_eq!(install, found);
+        assert_eq!(
+            PROBES.load(Ordering::SeqCst),
+            before + 1,
+            "the forgotten install is asked again, once"
+        );
+        // Still slow: the fallback's time was not refreshed, so it asks again.
+        detect_for_start(kind, None, detect).await.expect("again");
+        assert_eq!(PROBES.load(Ordering::SeqCst), before + 2);
+
+        // A fallback whose binary is gone is not used.
+        std::fs::remove_file(&binary).unwrap();
+        assert!(matches!(
+            detect_for_start(kind, None, detect).await,
+            Err(crate::HarnessError::Spawn { .. })
+        ));
+        SLOW.store(false, Ordering::SeqCst);
+        clear_start_slot(kind);
+    }
+
+    /// A CLI that never answered in time, with nothing to fall back on, is
+    /// asked once more and then reported as slow ("try again"), never as
+    /// "not installed".
+    #[tokio::test]
+    async fn a_slow_version_with_no_earlier_install_is_not_missing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        fn detect() -> crate::Detection {
+            PROBES.fetch_add(1, Ordering::SeqCst);
+            crate::Detection::TimedOut
+        }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
+        let error = detect_for_start(kind, None, detect)
+            .await
+            .expect_err("nothing answered");
+        match error {
+            crate::HarnessError::Spawn { message, .. } => {
+                assert!(message.contains("try again"), "{message}");
+            }
+            other => panic!("expected a slow-start error, got {other:?}"),
+        }
+        assert_eq!(PROBES.load(Ordering::SeqCst), 2, "asked twice");
+    }
+
+    /// A second try that answers wins over the first timeout.
+    #[tokio::test]
+    async fn a_slow_first_version_answers_on_the_second_try() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        fn detect() -> crate::Detection {
+            if PROBES.fetch_add(1, Ordering::SeqCst) == 0 {
+                return crate::Detection::TimedOut;
+            }
+            crate::Detection::Installed(crate::HarnessInstall {
+                path: BINARY.lock().unwrap().clone().expect("binary"),
+                version: "1.0.0".into(),
+            })
+        }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agent");
+        std::fs::write(&binary, "").unwrap();
+        *BINARY.lock().unwrap() = Some(binary.clone());
+        let install = detect_for_start(kind, None, detect).await.expect("warm");
+        assert_eq!(install.path, binary);
+        assert_eq!(PROBES.load(Ordering::SeqCst), 2);
+        clear_start_slot(kind);
     }
     use super::*;
 

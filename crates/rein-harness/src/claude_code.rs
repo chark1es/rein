@@ -393,10 +393,12 @@ impl Harness for ClaudeCodeHarness {
                 feature: "that rewind boundary; Claude Code resumes at a message id".into(),
             });
         }
-        let install =
-            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_claude)
-                .await
-                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install = crate::versions::detect_for_start(
+            self.kind(),
+            self.install.clone(),
+            detect_claude_install,
+        )
+        .await?;
         // An older CLI refuses to start on `--prompt-suggestions`: it starts
         // without suggestions instead (ADR-143). The flag lasts for the
         // session, so the gate is asked once, here: a session that starts
