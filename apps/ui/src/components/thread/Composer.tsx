@@ -849,13 +849,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       flushDrafts();
       goalSending.current = true;
       setSending(true);
-      let side: Awaited<ReturnType<typeof sendAsSideChat>>;
-      try {
-        side = await sendAsSideChat(summary, typed, threadExtras);
-      } finally {
-        goalSending.current = false;
-        setSending(false);
-      }
+      // No `try`/`finally`: React Compiler skips a component that has one.
+      // A start that threw keeps the text, as a refused one does.
+      const side = await sendAsSideChat(summary, typed, threadExtras).catch(
+        (): Awaited<ReturnType<typeof sendAsSideChat>> => "kept",
+      );
+      goalSending.current = false;
+      setSending(false);
       if (side === "asked") {
         const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
         const stillShowing =
