@@ -1206,12 +1206,13 @@ describe("terminal controller query replies", () => {
       historyPart(link.binary, 39, 0, 7);
       historyPart(link.binary, 40, 0, 3);
       expect(term.resets).toBe(0);
-      expect(term.written).toEqual([""]);
+      // The first attach's reply had no inline snapshot, so nothing was written.
+      expect(term.written).toEqual([]);
       expect(term.options.disableStdin).toBe(true);
       historyPart(link.binary, 40, 3, 7);
       historyPart(link.binary, 40, 0, 7);
       expect(term.resets).toBe(1);
-      expect(term.written).toEqual(["", "history"]);
+      expect(term.written).toEqual(["history"]);
       expect(term.options.disableStdin).toBe(false);
       term.finishWrite();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1303,12 +1304,7 @@ describe("terminal controller query replies", () => {
       pushOutput(link.binary, 41, "last");
       link.exit();
       await flush();
-      expect(term.written).toEqual([
-        "",
-        "history",
-        "last",
-        expect.stringContaining("[process exited"),
-      ]);
+      expect(term.written).toEqual(["history", "last", expect.stringContaining("[process exited")]);
       expect(controller.currentStatus.phase).toBe("exited");
       controller.dispose();
     });
