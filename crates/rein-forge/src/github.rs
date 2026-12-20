@@ -42,12 +42,18 @@ enum CheckSource {
     Statuses,
 }
 
+/// How long a branch-protection read that found no rule (or no access) is
+/// trusted.
+const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// GitHub REST and GraphQL client.
 pub struct GitHubClient {
     http: ForgeHttp,
     api: String,
     graphql: String,
     base_url: String,
+    /// Branch-protection URLs that answered `403`/`404`, and when.
+    rules_misses: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl GitHubClient {
@@ -74,6 +80,7 @@ impl GitHubClient {
             api,
             graphql,
             base_url,
+            rules_misses: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -99,10 +106,10 @@ impl GitHubClient {
             if page > max_pages {
                 break;
             }
-            let response = self
-                .http
-                .request(Method::GET, &current, None, false)
-                .await?;
+            // Conditional: an unchanged list answers `304`, which GitHub
+            // does not count against the quota; the cached page keeps its
+            // `Link`, so paging still works.
+            let response = self.http.request(Method::GET, &current, None, true).await?;
             let following = self.http.next_page(&response.headers, &current)?;
             let value = self.http.json(response)?;
             let Some(array) = value.as_array() else {
@@ -274,10 +281,35 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
 
     /// A token can lack access to either rule source. Any other failure
     /// must abort the read so a previously required check cannot disappear.
+    ///
+    /// Classic branch protection usually answers `404` (no rule) or `403`
+    /// (no admin access), and an error is never ETag-cached, so that answer
+    /// is kept for [`RULES_MISS_TTL`] instead of being asked on every checks
+    /// poll.
     async fn branch_rules(&self, url: &str) -> Result<Option<Value>> {
+        if self
+            .rules_misses
+            .lock()
+            .ok()
+            .and_then(|misses| misses.get(url).copied())
+            .is_some_and(|at| at.elapsed() < RULES_MISS_TTL)
+        {
+            return Ok(None);
+        }
         match self.get_json(url).await {
-            Ok(value) => Ok(Some(value)),
-            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => Ok(None),
+            Ok(value) => {
+                if let Ok(mut misses) = self.rules_misses.lock() {
+                    misses.remove(url);
+                }
+                Ok(Some(value))
+            }
+            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => {
+                if let Ok(mut misses) = self.rules_misses.lock() {
+                    misses.retain(|_, at| at.elapsed() < RULES_MISS_TTL);
+                    misses.insert(url.to_owned(), std::time::Instant::now());
+                }
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -301,12 +333,9 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             if page > LINKED_PAGES {
                 return Err(incomplete());
             }
-            // Unconditional: a 304 carries no `Link` header, so a cached page
-            // would read as the last one and hide the rows after it.
-            let response = self
-                .http
-                .request(Method::GET, &current, None, false)
-                .await?;
+            // Conditional: a cached page keeps its own `Link` header, so a
+            // `304` still names the page after it.
+            let response = self.http.request(Method::GET, &current, None, true).await?;
             next = self.http.next_page(&response.headers, &current)?;
             let value = match self.http.json(response) {
                 Ok(value) => value,

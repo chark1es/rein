@@ -49,8 +49,8 @@ pub use gitea::GiteaClient;
 pub use github::GitHubClient;
 pub use gitlab::GitLabClient;
 pub use http::{
-    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, Priority, background, current_priority,
-    next_link, page_of, redact, token_prefixes,
+    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, MAX_BODY_BYTES, Priority, background,
+    current_priority, next_link, page_of, redact, token_prefixes,
 };
 pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, detect_repos,
@@ -269,6 +269,64 @@ pub trait Forge: Send + Sync {
     ) -> Result<ForgePullRequest> {
         let _ = budget;
         self.open_pr(repo, request).await
+    }
+}
+
+/// Opens a pull request, or returns the one an earlier attempt already
+/// opened for the same head and base.
+///
+/// Creating a PR is not idempotent on the forge: a POST that times out after
+/// the forge committed it reports a failure, and the retry is refused with
+/// "a pull request already exists". On a conflict or a network failure this
+/// looks up the open PR for the head branch, inside what is left of
+/// `budget`, and reuses it only when it targets the same base. A PR into
+/// another base, or a closed one, is never reused; the original error is
+/// returned then.
+pub async fn open_pr_idempotent(
+    client: &dyn Forge,
+    repo: &ForgeRepoRef,
+    request: &ForgeNewPr,
+    budget: std::time::Duration,
+) -> Result<ForgePullRequest> {
+    let started = std::time::Instant::now();
+    let error = match client.open_pr_within(repo, request, budget).await {
+        Ok(pr) => return Ok(pr),
+        Err(error @ (ForgeError::Conflict(_) | ForgeError::Network(_))) => error,
+        Err(error) => return Err(error),
+    };
+    let left = budget.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(error);
+    }
+    let lookup = async {
+        let filter = ForgePrFilter::ByBranch {
+            branch: request.head.clone(),
+            owner: request
+                .head_repo
+                .as_ref()
+                .filter(|fork| *fork != repo)
+                .map(|fork| fork.owner.clone()),
+        };
+        let page = client.list_prs(repo, &filter, 1).await?;
+        let existing = page.prs.into_iter().find(|pr| {
+            pr.state == rein_protocol::ForgePrState::Open
+                && pr.head_branch == request.head
+                && pr.base_branch == request.base
+        });
+        match existing {
+            Some(summary) => client.get_pr(repo, summary.number).await.map(Some),
+            None => Ok(None),
+        }
+    };
+    match tokio::time::timeout(left, lookup).await {
+        Ok(Ok(Some(pr))) => {
+            tracing::info!(
+                pr = pr.summary.number,
+                "reused the pull request an earlier attempt opened"
+            );
+            Ok(pr)
+        }
+        _ => Err(error),
     }
 }
 

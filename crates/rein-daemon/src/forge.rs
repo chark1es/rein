@@ -1614,21 +1614,23 @@ impl ForgeService {
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
         crate::git_actions::push_for_pull_request_until(workspace, remote, &branch, deadline)
             .await?;
-        client
-            .open_pr_within(
-                &repo,
-                &ForgeNewPr {
-                    title: title.to_owned(),
-                    body: body.to_owned(),
-                    head: branch,
-                    base: base.to_owned(),
-                    draft,
-                    head_repo: head_repo.cloned(),
-                },
-                deadline.remaining(),
-            )
-            .await
-            .map_err(Into::into)
+        // A retry after a timeout the forge had already committed, or a
+        // second click, reuses the open PR for this head and base.
+        rein_forge::open_pr_idempotent(
+            client,
+            &repo,
+            &ForgeNewPr {
+                title: title.to_owned(),
+                body: body.to_owned(),
+                head: branch,
+                base: base.to_owned(),
+                draft,
+                head_repo: head_repo.cloned(),
+            },
+            deadline.remaining(),
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// Renders a PR's context and hands it to an existing or new agent thread.

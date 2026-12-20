@@ -62,6 +62,15 @@ const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum cached responses per account.
 const CACHE_ENTRIES: usize = 256;
 
+/// Largest body kept in the ETag cache; a bigger one is read fresh.
+const CACHE_BODY_MAX: usize = 1024 * 1024;
+
+/// How long a background read reuses a body the forge confirmed, without
+/// asking again. One PR watch poll reads the PR and its reviews from three
+/// places within a second or two; nobody is waiting on a background read,
+/// and a write through this client ends the reuse at once.
+const BACKGROUND_REUSE: Duration = Duration::from_secs(10);
+
 /// Headers every request carries.
 pub struct ForgeHttp {
     client: reqwest::Client,
@@ -79,6 +88,9 @@ pub struct ForgeHttp {
     /// goes out without the credential's header, or not at all.
     origins: Vec<Origin>,
     cache: Mutex<HashMap<String, CachedResponse>>,
+    /// When this client last sent a write; a body confirmed before it is not
+    /// reused without asking.
+    last_write: Mutex<Option<Instant>>,
     limiter: RateLimiter,
 }
 
@@ -135,10 +147,16 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+#[derive(Clone)]
 struct CachedResponse {
     body: String,
     content_type: Option<String>,
+    /// The headers the body came with. A `304` carries no `Link`, so a
+    /// cached list page keeps its own: without it, a revalidated page one
+    /// would read as the last page.
+    headers: HeaderMap,
     etag: String,
+    /// When the forge last confirmed this body (a `200` or a `304`).
     stored_at: Instant,
 }
 
@@ -207,6 +225,7 @@ impl ForgeHttp {
             accept: accept.to_owned(),
             origins,
             cache: Mutex::new(HashMap::new()),
+            last_write: Mutex::new(None),
             limiter: RateLimiter::new(forge, requests_per_minute.max(1)),
         })
     }
@@ -252,6 +271,13 @@ impl ForgeHttp {
         conditional: bool,
         content_type: Option<&str>,
     ) -> Result<HttpResponse> {
+        if conditional
+            && method == Method::GET
+            && current_priority() == Priority::Background
+            && let Some(response) = self.recently_confirmed(url)
+        {
+            return Ok(response);
+        }
         self.limiter.acquire(resource_for(url)).await?;
         self.send(method, url, body, conditional, content_type, None)
             .await
@@ -354,6 +380,12 @@ impl ForgeHttp {
             }
         }
 
+        if is_write(&method, url, body)
+            && let Ok(mut last_write) = self.last_write.lock()
+        {
+            *last_write = Some(Instant::now());
+        }
+
         if let Some(body) = body {
             if let Some(content_type) = content_type {
                 request = request
@@ -386,9 +418,16 @@ impl ForgeHttp {
             && method == Method::GET
             && let Some(cached) = self.cached(&cache_key)
         {
+            self.confirm(&cache_key);
+            // The cached page's own headers (its `Link`, its totals), with
+            // anything the `304` sent on top (rate-limit counters).
+            let mut merged = cached.headers;
+            for (name, value) in &headers {
+                merged.insert(name.clone(), value.clone());
+            }
             return Ok(HttpResponse {
                 status: StatusCode::OK,
-                headers,
+                headers: merged,
                 body: cached.body,
                 content_type: cached.content_type,
                 from_cache: true,
@@ -425,6 +464,7 @@ impl ForgeHttp {
 
         if method == Method::GET
             && status.is_success()
+            && body.len() <= CACHE_BODY_MAX
             && let Some(etag) = headers
                 .get(reqwest::header::ETAG)
                 .and_then(|value| value.to_str().ok())
@@ -434,6 +474,7 @@ impl ForgeHttp {
                 CachedResponse {
                     body: body.clone(),
                     content_type: content_type.clone(),
+                    headers: headers.clone(),
                     etag: etag.to_owned(),
                     stored_at: Instant::now(),
                 },
@@ -552,8 +593,12 @@ impl ForgeHttp {
             StatusCode::BAD_REQUEST => ForgeError::InvalidRequest(message),
             // Only a redirect to another origin reaches here: one on the same
             // origin is followed (see [`redirect_policy`]).
-            status if status.is_redirection() => ForgeError::Http {
-                status: status.as_u16(),
+            StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT => ForgeError::Http {
+                status: response.status.as_u16(),
                 message: format!(
                     "{} redirected to another host ({}); rein does not send the account's \
                      token there. If the forge moved, update the account's URL",
@@ -693,11 +738,34 @@ impl ForgeHttp {
         if cached.stored_at.elapsed() > CACHE_TTL {
             return None;
         }
-        Some(CachedResponse {
-            body: cached.body.clone(),
-            content_type: cached.content_type.clone(),
-            etag: cached.etag.clone(),
-            stored_at: cached.stored_at,
+        Some(cached.clone())
+    }
+
+    /// Records that the forge confirmed a cached body just now.
+    fn confirm(&self, key: &str) {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(cached) = cache.get_mut(key)
+        {
+            cached.stored_at = Instant::now();
+        }
+    }
+
+    /// A body the forge confirmed within [`BACKGROUND_REUSE`] and after this
+    /// client's last write, as a response.
+    fn recently_confirmed(&self, key: &str) -> Option<HttpResponse> {
+        let cached = self.cached(key)?;
+        let last_write = self.last_write.lock().ok().and_then(|value| *value);
+        if cached.stored_at.elapsed() > BACKGROUND_REUSE
+            || last_write.is_some_and(|written| written >= cached.stored_at)
+        {
+            return None;
+        }
+        Some(HttpResponse {
+            status: StatusCode::OK,
+            headers: cached.headers,
+            body: cached.body,
+            content_type: cached.content_type,
+            from_cache: true,
         })
     }
 
@@ -1059,6 +1127,20 @@ const BACKGROUND_RESERVE: f64 = 0.10;
 /// The longest reset rein stores. A GitHub primary window lasts an hour; a
 /// longer one is a clock that is off, not a forge.
 const MAX_RESET_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// Whether a request can change what a later read returns. A GraphQL query
+/// is a `POST` but reads; only a mutation writes.
+fn is_write(method: &Method, url: &str, body: Option<&Value>) -> bool {
+    if *method == Method::GET || *method == Method::HEAD {
+        return false;
+    }
+    if resource_for(url) == "graphql"
+        && let Some(query) = body.and_then(|body| body["query"].as_str())
+    {
+        return query.trim_start().starts_with("mutation");
+    }
+    true
+}
 
 /// The rate-limit window a request spends before it is sent.
 ///

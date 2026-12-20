@@ -181,6 +181,67 @@ pub fn paginate(files: Vec<ForgeFileDiff>, page: u32, per_page: u32) -> (Vec<For
     (files[start..end].to_vec(), end < files.len())
 }
 
+/// Parsed pull-request diffs, kept per head and base commit.
+///
+/// Bitbucket and Gitea serve a PR's diff as one unified patch. The Code tab
+/// asks for it a page of files at a time, and parsing the whole patch for
+/// every page made a 300-file PR download and parse it ten times. The key
+/// holds both commits, so a force-push or a moved base reads afresh.
+pub(crate) struct DiffCache {
+    entries:
+        std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<Vec<ForgeFileDiff>>)>>,
+}
+
+/// Parsed diffs one client keeps.
+const DIFF_CACHE_ENTRIES: usize = 6;
+
+impl DiffCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    /// The parsed diff stored under `key`, marked most recently used.
+    pub(crate) fn get(&self, key: &str) -> Option<std::sync::Arc<Vec<ForgeFileDiff>>> {
+        let mut entries = self.entries.lock().ok()?;
+        let position = entries.iter().position(|(stored, _)| stored == key)?;
+        let entry = entries.remove(position)?;
+        let files = std::sync::Arc::clone(&entry.1);
+        entries.push_back(entry);
+        Some(files)
+    }
+
+    /// Stores a parsed diff, dropping the least recently used one.
+    pub(crate) fn put(&self, key: String, files: std::sync::Arc<Vec<ForgeFileDiff>>) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.retain(|(stored, _)| *stored != key);
+        while entries.len() >= DIFF_CACHE_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back((key, files));
+    }
+}
+
+/// The cache key for one PR's diff between two commits; `None` when either
+/// commit is unknown, so nothing is reused on a guess.
+pub(crate) fn diff_cache_key(
+    repo: &rein_protocol::ForgeRepoRef,
+    number: u32,
+    base_sha: &str,
+    head_sha: &str,
+) -> Option<String> {
+    (!base_sha.is_empty() && !head_sha.is_empty()).then(|| {
+        format!(
+            "{}/{}#{number}@{base_sha}..{head_sha}",
+            repo.owner.to_ascii_lowercase(),
+            repo.repo.to_ascii_lowercase()
+        )
+    })
+}
+
 /// Builds a unified diff for one file from its old and new contents.
 ///
 /// Azure DevOps returns PR changes as per-file contents rather than a patch,
