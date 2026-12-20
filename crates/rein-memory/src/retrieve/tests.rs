@@ -938,11 +938,12 @@ async fn near_duplicates_count_shared_anchors() {
         AgentWrite::Similar(candidates) => assert_eq!(candidates[0].id, first.id),
         other => panic!("{other:?}"),
     }
-    // A note that shares only the anchors (no words of the title) is found
-    // as a candidate through them, and listed as advice.
+    // Three of five title words and the same anchors: 0.6·0.6 + 0.4·1 = 0.76,
+    // saved with the first note as advice. Without the anchor term it would
+    // be 0.36 and nothing would be said.
     let neighbour = project_note(
-        "Generated code needs regenerating",
-        "crates/rein-memory/src/store.rs feeds `cargo xtask index`",
+        "Rebuild the docs index",
+        "crates/rein-memory/src/store.rs feeds `cargo xtask index` as well",
     );
     match store
         .agent_insert(neighbour, &author, "", None)
@@ -950,7 +951,8 @@ async fn near_duplicates_count_shared_anchors() {
         .unwrap()
     {
         AgentWrite::Created { similar, .. } => {
-            assert!(similar.is_empty() || similar[0].id == first.id)
+            let ids: Vec<&MemoryId> = similar.iter().map(|memory| &memory.id).collect();
+            assert_eq!(ids, vec![&first.id]);
         }
         other => panic!("{other:?}"),
     }

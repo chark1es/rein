@@ -419,7 +419,11 @@ async fn plan(
     Ok(Plan {
         terms,
         anchors: anchors::extract(text),
-        trigrams: tokens::identifier_terms(text),
+        // A pasted log can hold thousands; the first ones are enough.
+        trigrams: tokens::identifier_terms(text)
+            .into_iter()
+            .take(search::MAX_TERMS)
+            .collect(),
     })
 }
 
