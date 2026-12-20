@@ -34,7 +34,10 @@
     "editing": "Editando en tu editor. Guarda el archivo allí y luego aplícalo aquí.",
     "apply": "Aplicar",
     "stopEditing": "Dejar de editar",
-    "loadFailed": "No se pudieron leer estas instrucciones."
+    "loadFailed": "No se pudieron leer estas instrucciones.",
+    "twoLayers": "Este proyecto unido tiene dos capas de instrucciones. Se usa esta; la de {{names}} no.",
+    "mergeLayers": "Unirlas aquí",
+    "mergedLayers": "Capas unidas"
   },
   "stale": {
     "title": "Cambiado en otro sitio",

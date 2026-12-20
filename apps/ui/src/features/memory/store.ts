@@ -22,6 +22,8 @@ import type {
   MemoryKind,
   MemoryPatch,
   MemoryProject,
+  MemoryProjectAction,
+  MemoryProjectOutcome,
   MemoryRequest,
   MemoryReviewDecision,
   MemoryRevision,
@@ -280,6 +282,47 @@ export async function setProjectExcluded(key: string, excluded: boolean): Promis
   } finally {
     setPending(`project:${key}`, false);
   }
+}
+
+/**
+ * A project identity action (ADR-247): link, merge, split a fork, move notes,
+ * dismiss a suggestion. Throws the daemon's refusal for the caller to show.
+ */
+export async function applyProjectAction(
+  action: MemoryProjectAction,
+): Promise<MemoryProjectOutcome> {
+  setPending("project-identity", true);
+  try {
+    const body = expect(await send({ type: "project", action }), "memory_project");
+    set({ settings: body.outcome.settings, settingsError: null });
+    if (state.listLoaded) void loadMemories();
+    return body.outcome;
+  } finally {
+    setPending("project-identity", false);
+  }
+}
+
+/** Every note of one project that can be moved, for "Move notes…". */
+export async function loadProjectNotes(key: string): Promise<Memory[]> {
+  const body = expect(
+    await send({
+      type: "list",
+      filter: {
+        scopes: [],
+        project_key: key,
+        kinds: [],
+        authors: [],
+        out_of_date: false,
+        statuses: ["active", "suggested", "archived"],
+        needs_review: false,
+        source_thread_id: null,
+      },
+      cursor: null,
+      limit: 100,
+    }),
+    "memory_page",
+  );
+  return body.page.memories;
 }
 
 export async function loadMemoryStats(): Promise<void> {

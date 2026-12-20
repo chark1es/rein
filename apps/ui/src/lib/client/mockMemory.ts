@@ -6,6 +6,7 @@ import type {
   MemoryInjection,
   MemoryKind,
   MemoryProject,
+  MemoryProjectHint,
   MemoryRequest,
   MemoryRevision,
   MemoryScope,
@@ -329,6 +330,8 @@ export class MockMemory {
     review_agent_project_memories: false,
   };
   private projects = PROJECTS.map((p) => ({ ...p }));
+  /** Project identity suggestions (ADR-247); none until a test adds one. */
+  hints: MemoryProjectHint[] = [];
   private memories = new Map(seeds().map((m) => [m.id, m]));
   private revisions = new Map<string, MemoryRevision[]>();
   private disabledThreads = new Set<string>();
@@ -379,6 +382,7 @@ export class MockMemory {
       settings: {
         settings: { ...this.settings },
         projects: this.counted(),
+        hints: [...this.hints],
         editable: this.editable,
         can_write: this.canWrite,
       },
@@ -399,6 +403,9 @@ export class MockMemory {
     const statuses = f.statuses?.length ? f.statuses : ["active"];
     if (!statuses.includes(entry.status)) return false;
     if (f.scopes?.length && !f.scopes.includes(entry.scope.kind)) return false;
+    if (f.project_key && !(entry.scope.kind === "project" && entry.scope.id === f.project_key)) {
+      return false;
+    }
     if (f.kinds?.length && !(entry.kind && f.kinds.includes(entry.kind))) return false;
     if (f.authors?.length && !f.authors.includes(entry.author)) return false;
     if (f.out_of_date && !entry.files_missing_at) return false;
@@ -925,6 +932,104 @@ export class MockMemory {
         this.changed([], "settings", request.thread_id);
         return;
       }
+      case "project": {
+        this.projectAction(request.action, hooks);
+        return;
+      }
     }
+  }
+
+  /** A project identity action (ADR-247), as the daemon applies it. */
+  private projectAction(
+    action: Extract<MemoryRequest, { type: "project" }>["action"],
+    hooks: MockHooks,
+  ): void {
+    const admin = action.action !== "move_notes" && action.action !== "dismiss_hint";
+    if (admin ? !this.editable : !this.canWrite) {
+      hooks.err("forbidden", "this device's pairing does not allow that", null);
+      return;
+    }
+    const settle = (matches: (hint: MemoryProjectHint) => boolean) => {
+      this.hints = this.hints.filter((hint) => !matches(hint));
+    };
+    let moved = 0;
+    let merged = 0;
+    switch (action.action) {
+      case "merge": {
+        const from = this.projects.find((p) => p.key === action.from);
+        if (!from || action.from === action.into) {
+          hooks.err("invalid_request", "those are one project already", null);
+          return;
+        }
+        from.identity = {
+          remotes: [],
+          aliases: [],
+          split_by_remote: false,
+          linked_to: null,
+          ...from.identity,
+          merged_into: action.into,
+        };
+        settle((hint) => hint.subject === action.from && hint.target === action.into);
+        break;
+      }
+      case "link": {
+        const local = this.projects.find((p) => p.key === action.anchor);
+        if (local) {
+          local.identity = {
+            remotes: [],
+            aliases: [],
+            split_by_remote: false,
+            merged_into: null,
+            linked_to: action.project_id,
+          };
+        }
+        settle((hint) => hint.subject === action.anchor);
+        break;
+      }
+      case "split_fork":
+        settle((hint) => hint.kind === "split" && hint.subject === action.project_id);
+        break;
+      case "move_notes": {
+        for (const entry of [...this.memories.values()]) {
+          if (entry.scope.kind !== "project" || entry.scope.id !== action.from) continue;
+          if (action.ids && !action.ids.includes(entry.id)) continue;
+          const twin = [...this.memories.values()].find(
+            (other) =>
+              other.scope.kind === "project" &&
+              other.scope.id === action.to &&
+              other.title === entry.title &&
+              other.body === entry.body,
+          );
+          if (twin) {
+            this.bump(entry, { status: "superseded", superseded_by: twin.id }, "moved");
+            merged += 1;
+          } else {
+            const target = this.projects.find((p) => p.key === action.to);
+            this.bump(
+              entry,
+              { scope: { kind: "project", id: action.to, label: target?.display_name ?? "" } },
+              "moved",
+            );
+            moved += 1;
+          }
+        }
+        break;
+      }
+      case "dismiss_hint":
+        settle(
+          (hint) =>
+            hint.kind === action.hint.kind &&
+            hint.subject === action.hint.subject &&
+            hint.target === action.hint.target,
+        );
+        break;
+    }
+    const view = this.settingsView();
+    if (view.type !== "memory_settings") return;
+    hooks.ok({
+      type: "memory_project",
+      outcome: { moved, merged, skipped: 0, settings: view.settings },
+    });
+    this.changed([], "settings");
   }
 }

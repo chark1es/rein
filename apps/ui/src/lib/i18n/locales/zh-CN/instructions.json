@@ -34,7 +34,10 @@
     "editing": "正在你的编辑器中编辑。先在那里保存文件，再在这里应用。",
     "apply": "应用",
     "stopEditing": "停止编辑",
-    "loadFailed": "无法读取这些指令。"
+    "loadFailed": "无法读取这些指令。",
+    "twoLayers": "这个合并后的项目有两层指令。使用的是这一层，{{names}} 的那一层不会使用。",
+    "mergeLayers": "合并到这里",
+    "mergedLayers": "已合并指令层"
   },
   "stale": {
     "title": "已在别处更改",

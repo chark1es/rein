@@ -34,7 +34,10 @@
     "editing": "Editing in your editor. Save the file there, then apply it here.",
     "apply": "Apply",
     "stopEditing": "Stop editing",
-    "loadFailed": "These instructions could not be read."
+    "loadFailed": "These instructions could not be read.",
+    "twoLayers": "This merged project has two instruction layers. This one is used; the one from {{names}} is not.",
+    "mergeLayers": "Merge them here",
+    "mergedLayers": "Layers merged"
   },
   "stale": {
     "title": "Changed somewhere else",

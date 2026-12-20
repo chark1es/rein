@@ -353,5 +353,43 @@
     "suggested": "Enviada a memoria para que la revises:",
     "undo": "Deshacer",
     "undone": "Quitada de la memoria:"
+  },
+  "projects": {
+    "suggestions": "Sugerencias de proyectos",
+    "hint": {
+      "merge": "{{subject}} y {{target}} parecen el mismo proyecto.",
+      "link": "{{subject}} parece una copia de {{target}}.",
+      "split": "Una copia de {{subject}} es el fork {{remote}}."
+    },
+    "merge": "Unir",
+    "linkTo": "Vincular a {{target}}",
+    "split": "Mantener aparte las notas de este fork",
+    "dismiss": "Ahora no",
+    "merged": "{{subject}} ahora se lee como {{target}}.",
+    "linked": "{{subject}} ahora usa las notas de {{target}}.",
+    "splitDone": "{{remote}} ya tiene sus propias notas.",
+    "move": {
+      "open": "Mover notas…",
+      "title": "Mover notas",
+      "description": "Las notas pasan al otro proyecto en este ordenador y en los que se sincronizan con él.",
+      "from": "Desde",
+      "to": "A",
+      "which": "Notas",
+      "all": "Seleccionar todas",
+      "none": "No seleccionar ninguna",
+      "empty": "Este proyecto no tiene notas que mover.",
+      "nothing": "Para mover notas, la memoria necesita dos proyectos y que uno tenga notas.",
+      "dedupNote": "Una nota que el otro proyecto ya tiene no se copia dos veces, y una que borraste allí sigue borrada.",
+      "submit_one": "Mover {{count, number}} nota",
+      "submit_many": "Mover {{count, number}} notas",
+      "submit_other": "Mover {{count, number}} notas",
+      "notes_one": "{{count, number}} nota",
+      "notes_many": "{{count, number}} notas",
+      "notes_other": "{{count, number}} notas",
+      "done_one": "Se movió {{count, number}} nota.",
+      "done_many": "Se movieron {{count, number}} notas.",
+      "done_other": "Se movieron {{count, number}} notas.",
+      "doneWithKept": "Se movieron {{moved}}. {{kept}} que el otro proyecto ya tenía, o había borrado, se quedaron."
+    }
   }
 }

@@ -1,4 +1,11 @@
-import { BookMarkedIcon, ChevronDownIcon, PinIcon, PlusIcon, SearchIcon } from "lucide-react";
+import {
+  BookMarkedIcon,
+  ChevronDownIcon,
+  FolderInputIcon,
+  PinIcon,
+  PlusIcon,
+  SearchIcon,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -43,6 +50,7 @@ import {
 } from "./labels";
 import { MemoryDetail } from "./MemoryDetail";
 import { MemoryEditor } from "./MemoryEditor";
+import { MoveNotesDialog, ProjectSuggestions } from "./ProjectIdentity";
 import { memoryPath, openMemory } from "./routes";
 import {
   isMemoryOff,
@@ -55,6 +63,7 @@ import {
   setMemoryView,
   useMemory,
   useMemoryCanWrite,
+  useMemoryProjects,
 } from "./store";
 
 export { memoryPath, openMemory };
@@ -150,14 +159,24 @@ function MemoryList() {
   const view = useMemory((state) => state.view);
   const listLoaded = useMemory((state) => state.listLoaded);
   const canWrite = useMemoryCanWrite();
+  const projects = useMemoryProjects();
   const [editorOpen, setEditorOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
   const onCreate = canWrite ? () => setEditorOpen(true) : undefined;
+  // Notes move between projects (ADR-247): two projects and one with notes.
+  const canMove =
+    canWrite && projects.length > 1 && projects.some((project) => project.memory_count > 0);
 
   useEffect(() => {
     void loadMemories();
   }, []);
 
-  const editor = <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />;
+  const editor = (
+    <>
+      <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />
+      {canMove ? <MoveNotesDialog open={moveOpen} onClose={() => setMoveOpen(false)} /> : null}
+    </>
+  );
 
   if (isPhone) {
     return (
@@ -167,9 +186,16 @@ function MemoryList() {
           back={<MemorySettingsBack />}
           actions={
             canWrite ? (
-              <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
-                <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-              </PhoneNavButton>
+              <>
+                {canMove ? (
+                  <PhoneNavButton label={t("projects.move.open")} onClick={() => setMoveOpen(true)}>
+                    <FolderInputIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                  </PhoneNavButton>
+                ) : null}
+                <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
+                  <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                </PhoneNavButton>
+              </>
             ) : null
           }
         />
@@ -181,6 +207,7 @@ function MemoryList() {
             </div>
           </div>
           <ReviewNote />
+          {view === "active" ? <ProjectSuggestions /> : null}
           <div className="q-ph-group">
             <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
           </div>
@@ -200,6 +227,11 @@ function MemoryList() {
         <KindFilter />
         <AuthorFilter />
         <OutOfDateFilter />
+        {canMove ? (
+          <Button variant="ghost" onClick={() => setMoveOpen(true)}>
+            {t("projects.move.open")}
+          </Button>
+        ) : null}
         {canWrite ? (
           <Button variant="secondary" onClick={() => setEditorOpen(true)}>
             <PlusIcon strokeWidth={1.5} aria-hidden />
@@ -211,6 +243,7 @@ function MemoryList() {
         <div className="q-mem-wrap">
           <ViewSwitch />
           <ReviewNote />
+          {view === "active" ? <ProjectSuggestions /> : null}
           <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
         </div>
       </div>

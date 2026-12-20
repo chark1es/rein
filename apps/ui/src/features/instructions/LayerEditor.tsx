@@ -108,6 +108,48 @@ export function LayerEditor({
     }
   };
 
+  // Projects merged into this one keep layers of their own (ADR-247): this
+  // one wins. Merging appends their text here and clears theirs.
+  const merged = stored?.merged_layers ?? [];
+  const mergeLayers = async () => {
+    if (!stored || merged.length === 0) return;
+    setSaving(true);
+    setRefusal(null);
+    try {
+      const text = [draft.trim(), ...merged.map((other) => other.body)]
+        .filter((part) => part.length > 0)
+        .join("\n\n");
+      const outcome = await saveLayer(
+        client,
+        layer,
+        text,
+        project ? inherit : null,
+        stored.revision,
+      );
+      if (outcome.outcome !== "saved") {
+        if (outcome.outcome === "stale") setStale(outcome.current);
+        else setRefusal(outcome.refusal);
+        return;
+      }
+      for (const other of merged) {
+        await saveLayer(
+          client,
+          { kind: "project", project_id: other.project.project_id },
+          "",
+          null,
+          other.revision,
+        );
+      }
+      adopt(await readLayer(client, layer));
+      setHistory(null);
+      pushToast({ title: t("editor.mergedLayers"), variant: "success" });
+    } catch (error) {
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const toggleHistory = async () => {
     if (history) {
       setHistory(null);
@@ -167,6 +209,25 @@ export function LayerEditor({
               onCheckedChange={() => setInherit(!inherit)}
             />
           </div>
+        </div>
+      ) : null}
+      {merged.length > 0 ? (
+        <div className="q-ins-note" role="status">
+          <span>
+            {t("editor.twoLayers", {
+              names: merged.map((other) => other.project.name).join(", "),
+            })}
+          </span>{" "}
+          {editable ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={disabled}
+              onClick={() => void mergeLayers()}
+            >
+              {t("editor.mergeLayers")}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       <Textarea
