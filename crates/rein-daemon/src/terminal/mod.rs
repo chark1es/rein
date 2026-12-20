@@ -97,8 +97,14 @@ impl Attached {
             snapshot: if self.parts {
                 String::new()
             } else {
-                // The JSON reply only carries text (ADR-197).
-                rein_vt::snapshot_text(std::mem::take(&mut self.snapshot.ansi))
+                // The JSON reply only carries text (ADR-197). A client that
+                // takes parts gets bytes that are not text in parts instead;
+                // an older client gets the leading bytes of a character split
+                // at the end in front of the next output it is sent.
+                let (text, rest) =
+                    rein_vt::snapshot_text_and_rest(std::mem::take(&mut self.snapshot.ansi));
+                self.viewer.lead_next_chunk(rest);
+                text
             },
             start_seq: self.snapshot.seq,
             snapshot_follows: self.parts,
@@ -112,7 +118,7 @@ impl Attached {
         if self.parts
             && !self
                 .viewer
-                .send_snapshot(self.session.stream_id(), &self.snapshot)
+                .send_snapshot(self.session.stream_id(), &self.snapshot, true)
                 .await
         {
             self.session.remove_viewer_if(viewer_id, &self.viewer);
@@ -125,6 +131,49 @@ impl Attached {
             self.output,
             self.snapshot.seq,
         ));
+    }
+}
+
+/// Registers `viewer` on `session` and captures the snapshot it starts from.
+pub(crate) fn attach_viewer(
+    session: Arc<Session>,
+    viewer_id: ViewerId,
+    viewer: Viewer,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    reply_positions_v2: bool,
+) -> Attached {
+    let current = session.info();
+    let cols = clamp_cols(cols.unwrap_or(current.cols));
+    let rows = clamp_rows(rows.unwrap_or(current.rows));
+
+    let output = session.subscribe();
+    let viewer = Arc::new(viewer);
+    session.add_viewer(
+        viewer_id,
+        cols,
+        rows,
+        reply_positions_v2,
+        Arc::clone(&viewer),
+    );
+    // The attach snapshot is never capped to one frame: inline it goes as
+    // JSON text, which the writer splits, and a viewer that takes parts gets
+    // it in binary parts.
+    let (terminal, captured) = session.capture_for_attach();
+    let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
+    let parts = viewer.attach_needs_parts(&snapshot);
+    if !parts {
+        // The snapshot replaces everything older, so the window starts empty.
+        viewer.reset_credit(snapshot.seq);
+    }
+
+    Attached {
+        terminal,
+        snapshot,
+        output,
+        viewer,
+        session,
+        parts,
     }
 }
 
@@ -404,38 +453,14 @@ impl TerminalManager {
         reply_positions_v2: bool,
     ) -> Result<Attached, TerminalError> {
         let session = self.session(terminal_id)?;
-        let current = session.info();
-        let cols = clamp_cols(cols.unwrap_or(current.cols));
-        let rows = clamp_rows(rows.unwrap_or(current.rows));
-
-        let output = session.subscribe();
-        let viewer = Arc::new(viewer);
-        session.add_viewer(
+        Ok(attach_viewer(
+            session,
             viewer_id,
+            viewer,
             cols,
             rows,
             reply_positions_v2,
-            Arc::clone(&viewer),
-        );
-        // The attach snapshot is never capped to one frame: inline it goes as
-        // JSON text, which the writer splits, and a viewer that takes parts
-        // gets it in binary parts.
-        let (terminal, captured) = session.capture_for_attach();
-        let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
-        let parts = viewer.needs_parts(&snapshot);
-        if !parts {
-            // The snapshot replaces everything older, so the window starts empty.
-            viewer.reset_credit(snapshot.seq);
-        }
-
-        Ok(Attached {
-            terminal,
-            snapshot,
-            output,
-            viewer,
-            session,
-            parts,
-        })
+        ))
     }
 
     /// Resizes one viewer and applies the smallest attached viewport.

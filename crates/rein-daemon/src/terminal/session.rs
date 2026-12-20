@@ -266,6 +266,9 @@ pub struct Viewer {
     /// The exit notice, held until this viewer was sent the output position
     /// it follows.
     exit: Mutex<Option<(u64, String)>>,
+    /// Bytes sent in front of the next output chunk: the start of a character
+    /// an inline (text) attach snapshot could not carry (ADR-197).
+    lead: Mutex<Vec<u8>>,
 }
 
 impl Viewer {
@@ -289,7 +292,13 @@ impl Viewer {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             exit: Mutex::new(None),
+            lead: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Puts `bytes` in front of the next output chunk this viewer is sent.
+    pub(super) fn lead_next_chunk(&self, bytes: Vec<u8>) {
+        *lock(&self.lead) = bytes;
     }
 
     /// Hands the viewer task the exit notice that follows output `seq`.
@@ -320,18 +329,33 @@ impl Viewer {
         }
     }
 
-    /// Whether `snapshot` goes to this viewer as binary parts.
+    /// Whether a resync `snapshot` goes to this viewer as binary parts.
     pub(super) fn needs_parts(&self, snapshot: &Snapshot) -> bool {
         self.snapshot_parts && snapshot.ansi.len() > self.payload_limit
     }
 
-    /// Hands a snapshot to the connection, in parts when it needs them.
+    /// Whether an attach `snapshot` follows the reply in binary parts.
+    ///
+    /// The inline reply is JSON text, so a snapshot that is not valid UTF-8
+    /// (it ends inside a character, ADR-197) goes in parts to a viewer that
+    /// takes them, even when one part holds it.
+    pub(super) fn attach_needs_parts(&self, snapshot: &Snapshot) -> bool {
+        self.needs_parts(snapshot)
+            || (self.snapshot_parts && std::str::from_utf8(&snapshot.ansi).is_err())
+    }
+
+    /// Hands a snapshot to the connection, in parts when `parts` is set.
     ///
     /// Only the last part records the snapshot as sent, and a detached viewer
     /// stops even if it was waiting for an outbound slot. Returns `false` when
     /// the viewer or its connection is gone.
-    pub(super) async fn send_snapshot(&self, stream_id: u32, snapshot: &Snapshot) -> bool {
-        if !self.needs_parts(snapshot) {
+    pub(super) async fn send_snapshot(
+        &self,
+        stream_id: u32,
+        snapshot: &Snapshot,
+        parts: bool,
+    ) -> bool {
+        if !parts {
             debug_assert!(snapshot.ansi.len() <= self.payload_limit);
             let Ok(permit) = self.tx.reserve().await else {
                 return false;
@@ -399,6 +423,8 @@ impl Viewer {
         let mut credit = lock(&self.credit);
         credit.outstanding.clear();
         credit.bytes = 0;
+        // The snapshot is sent as bytes and replaces what came before.
+        lock(&self.lead).clear();
     }
 
     /// Records that a resync snapshot reached the outbound channel.
@@ -2257,6 +2283,25 @@ pub enum QueryReply {
     },
 }
 
+/// First answer ordinal a viewer uses for a query its snapshot carried.
+///
+/// A snapshot that ends inside a query (`ESC[6`) lets a viewer that starts
+/// from it answer when the next chunk finishes the query (ADR-197). That
+/// viewer never parsed the queries that started before it in the same chunk,
+/// so it cannot know the query's ordinal there. It names the answer by the
+/// snapshot's position and an ordinal from this range instead, which no
+/// viewer that parsed the chunk raw uses: the answer cannot be mistaken for
+/// another query's, a viewer that has the chunk raw still answers in its
+/// place (the position is snapshot-only for this viewer), and two viewers
+/// that started from the same snapshot share the identity. The UI uses the
+/// same value (`SNAPSHOT_ORDINAL_BASE` in `terminal-reply.ts`); it is half
+/// the ordinal field's range, far above the queries one chunk can hold.
+pub(crate) const SNAPSHOT_ORDINAL_BASE: u64 = 1 << 19;
+
+/// Snapshot-carried answers tracked per chunk (one carried query can owe
+/// several answers, like a batched palette query).
+const SNAPSHOT_ORDINALS_PER_CHUNK: u64 = 64;
+
 /// Number of recent chunks whose answers are tracked individually.
 const ANSWERED_CHUNKS: usize = 64;
 
@@ -2287,10 +2332,28 @@ struct ChunkAnswers {
     /// Real batches fit the bitset; this keeps one exact answer for the rare
     /// larger chunk without growing memory.
     overflow: u64,
+    /// One bit per answer to a query a snapshot carried, from
+    /// [`SNAPSHOT_ORDINAL_BASE`].
+    carried: u64,
+}
+
+/// The bit of a snapshot-carried ordinal, if `ordinal` is one.
+fn carried_bit(ordinal: u64) -> Option<u64> {
+    ordinal
+        .checked_sub(SNAPSHOT_ORDINAL_BASE)
+        .filter(|index| *index < SNAPSHOT_ORDINALS_PER_CHUNK)
+        .map(|index| 1_u64 << index)
 }
 
 impl ChunkAnswers {
     fn accept(&mut self, ordinal: u64) -> bool {
+        if let Some(bit) = carried_bit(ordinal) {
+            if self.carried & bit != 0 {
+                return false;
+            }
+            self.carried |= bit;
+            return true;
+        }
         let Ok(index) = usize::try_from(ordinal) else {
             return false;
         };
@@ -2347,6 +2410,9 @@ impl AnsweredQueries {
         let Some(chunk) = self.recent.get(&position) else {
             return false;
         };
+        if let Some(bit) = carried_bit(ordinal) {
+            return chunk.carried & bit != 0;
+        }
         let Ok(index) = usize::try_from(ordinal) else {
             return false;
         };
@@ -2689,8 +2755,22 @@ pub async fn send_chunk(
     chunk: &OutputChunk,
 ) -> Result<(), mpsc::error::SendError<()>> {
     let permit = viewer.tx.reserve().await?;
-    viewer.record_sent(chunk.seq, chunk.data.len());
-    permit.send(Outbound::Binary(output_frame(stream_id, chunk)));
+    let lead = std::mem::take(&mut *lock(&viewer.lead));
+    viewer.record_sent(chunk.seq, chunk.data.len() + lead.len());
+    let frame = if lead.is_empty() {
+        output_frame(stream_id, chunk)
+    } else {
+        let mut data = lead;
+        data.extend_from_slice(&chunk.data);
+        output_frame(
+            stream_id,
+            &OutputChunk {
+                seq: chunk.seq,
+                data,
+            },
+        )
+    };
+    permit.send(Outbound::Binary(frame));
     Ok(())
 }
 
@@ -2770,7 +2850,8 @@ pub async fn run_viewer(
                             break;
                         };
                         viewer.begin_resync();
-                        if !viewer.send_snapshot(stream_id, &snapshot).await {
+                        let parts = viewer.needs_parts(&snapshot);
+                        if !viewer.send_snapshot(stream_id, &snapshot, parts).await {
                             break;
                         }
                         last_seq = snapshot.seq;
@@ -3290,6 +3371,89 @@ mod tests {
             history.extend_from_slice(&frame.payload[SNAPSHOT_PART_HEADER_LEN..]);
         }
         assert_eq!(history, expected);
+    }
+
+    #[tokio::test]
+    async fn an_attach_inside_a_character_continues_it_for_new_and_old_clients() {
+        // The output stops after the first byte of `é`; the next chunk
+        // carries the second. A client that takes parts gets the snapshot as
+        // bytes even though one part holds it; an older client's JSON reply
+        // cannot carry the byte, so it leads the next output chunk instead.
+        for parts in [true, false] {
+            let session = output_session();
+            session.push_output(b"caf\xc3");
+            let (tx, mut rx) = mpsc::channel(8);
+            let viewer = Viewer::for_connection(
+                tx,
+                Some(rein_transport::DEFAULT_MAX_FRAME_BYTES),
+                parts,
+            );
+            let mut attached = crate::terminal::attach_viewer(
+                session.clone(),
+                1,
+                viewer,
+                Some(160),
+                Some(24),
+                true,
+            );
+            assert_eq!(attached.parts, parts);
+            let viewer = Arc::clone(&attached.viewer);
+            let rein_protocol::ResponseBody::TerminalAttached {
+                snapshot,
+                start_seq,
+                snapshot_follows,
+                ..
+            } = attached.response()
+            else {
+                panic!("expected an attach reply");
+            };
+            assert_eq!(snapshot_follows, parts);
+            assert_eq!(start_seq, 1);
+            attached.start(1).await;
+
+            // What the client's terminal parses, in order.
+            let mut parsed = snapshot.into_bytes();
+            if parts {
+                let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+                    panic!("expected the snapshot part");
+                };
+                let frame = BinaryFrame::decode(&bytes).unwrap();
+                assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+                assert_eq!(frame.seq, 1);
+                let payload = &frame.payload[SNAPSHOT_PART_HEADER_LEN..];
+                assert!(payload.ends_with(b"caf\xc3"), "{payload:?}");
+                parsed.extend_from_slice(payload);
+                viewer.ack(1);
+            } else {
+                assert!(parsed.ends_with(b"caf"));
+            }
+            session.push_output(b"\xa9!");
+            let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+                panic!("expected live output");
+            };
+            let frame = BinaryFrame::decode(&bytes).unwrap();
+            assert_eq!(frame.kind, BinaryKind::PtyOutput);
+            assert_eq!(frame.seq, 2);
+            assert_eq!(
+                frame.payload,
+                if parts {
+                    b"\xa9!".to_vec()
+                } else {
+                    b"\xc3\xa9!".to_vec()
+                }
+            );
+            parsed.extend_from_slice(&frame.payload);
+            let text = String::from_utf8(parsed).expect("the client decodes every character");
+            assert!(text.contains("café!"), "parts={parts}: {text:?}");
+
+            // A later chunk carries nothing extra.
+            session.push_output(b"x");
+            let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+                panic!("expected live output");
+            };
+            assert_eq!(BinaryFrame::decode(&bytes).unwrap().payload, b"x");
+            viewer.close();
+        }
     }
 
     #[tokio::test]
@@ -4822,6 +4986,76 @@ mod tests {
                 "the answer is recorded once"
             );
         }
+    }
+
+    #[test]
+    fn a_query_a_snapshot_carried_is_answered_once_by_whoever_parsed_it() {
+        // Chunk 5 is `ESC[5n ESC[6` and chunk 6 is `n`. The raw viewer (1)
+        // answers the status query as `(5, 0)` and the cursor query as
+        // `(5, 1)`. The late viewer (2) attached with chunk 5 in its
+        // snapshot, whose tail carried `ESC[6`; it never saw the status
+        // query, so it names its cursor answer from the carried range.
+        let session = output_session();
+        session.push_output(b"\x1b[5n\x1b[6");
+        let snapshot = session.snapshot();
+        assert!(snapshot.ansi.ends_with(b"\x1b[6"), "the snapshot carries the query");
+        let carried = at(snapshot.seq, SNAPSHOT_ORDINAL_BASE);
+        assert_eq!(snapshot.seq, 1);
+
+        // Both attached, in either order: the raw viewer's answer is the one
+        // written, once.
+        for late_first in [false, true] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let writer = recording_writer(&written);
+            let (raw, _raw_rx) = attached_viewer(2);
+            let (late, _late_rx) = viewer_since_snapshot(1, 2);
+            let (viewers, answers) = input_state(&[(1, raw), (2, late)]);
+            write_input_locked(&writer, &viewers, &answers, 1, b"S", at(1, 0))
+                .expect("the status answer");
+            if late_first {
+                write_input_locked(&writer, &viewers, &answers, 2, b"c", carried)
+                    .expect("dropped without failing the connection");
+            }
+            write_input_locked(&writer, &viewers, &answers, 1, b"C", at(1, 1))
+                .expect("the cursor answer");
+            if !late_first {
+                write_input_locked(&writer, &viewers, &answers, 2, b"c", carried)
+                    .expect("dropped without failing the connection");
+            }
+            assert_eq!(&*lock(&written), b"SC", "late_first={late_first}");
+        }
+
+        // The raw viewer answered the status query and left before chunk 6:
+        // the late viewer is now the only one that can answer the cursor
+        // query. Named `(5, 0)` it would collide with the status answer and
+        // be dropped; from the carried range it is written.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer = recording_writer(&written);
+        let (raw, _raw_rx) = attached_viewer(1);
+        let (late, _late_rx) = viewer_since_snapshot(1, 2);
+        let (viewers, answers) = input_state(&[(1, raw), (2, late)]);
+        write_input_locked(&writer, &viewers, &answers, 1, b"S", at(1, 0)).expect("status");
+        lock(&viewers).remove(&1);
+        write_input_locked(&writer, &viewers, &answers, 2, b"x", at(1, 0))
+            .expect("dropped without failing the connection");
+        assert_eq!(&*lock(&written), b"S", "a colliding identity is dropped");
+        write_input_locked(&writer, &viewers, &answers, 2, b"C", carried).expect("cursor");
+        assert_eq!(&*lock(&written), b"SC");
+
+        // Two viewers that started from the same snapshot share the identity.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer = recording_writer(&written);
+        let (first, _first_rx) = viewer_since_snapshot(1, 2);
+        let (second, _second_rx) = viewer_since_snapshot(1, 2);
+        let (viewers, answers) = input_state(&[(1, first), (2, second)]);
+        for viewer in [1, 2] {
+            write_input_locked(&writer, &viewers, &answers, viewer, b"C", carried)
+                .expect("written once, dropped once");
+        }
+        assert_eq!(&*lock(&written), b"C");
+        assert!(lock(&answers).is_answered(1, SNAPSHOT_ORDINAL_BASE));
+        assert!(!lock(&answers).is_answered(1, 0));
+        assert!(!lock(&answers).is_answered(1, SNAPSHOT_ORDINAL_BASE + 1));
     }
 
     /// A killer that counts how often it was asked to end the shell.
