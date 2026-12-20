@@ -318,10 +318,15 @@ impl Harness for AntigravityHarness {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let install = crate::versions::detect_for_start(self.kind(), self.install.clone(), || {
-            detect_agy().map_or(crate::Detection::Missing, crate::Detection::Installed)
-        })
-        .await?;
+        // Agy's detection does not tell a slow `--version` apart, so it has
+        // no timed-out candidate to fall back to.
+        let install =
+            crate::versions::detect_for_start(self.kind(), self.install.clone(), |_timeout| {
+                crate::versions::Probed::plain(
+                    detect_agy().map_or(crate::Detection::Missing, crate::Detection::Installed),
+                )
+            })
+            .await?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),

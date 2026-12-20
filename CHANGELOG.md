@@ -106,9 +106,10 @@ All notable changes to rein are recorded here. The format follows
 
 - **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
   or Antigravity takes too long to report its version as a thread starts (the first run after an
-  update while antivirus scans it, a busy computer, a version manager on a slow disk), rein starts
-  with the install it found before, or asks once more; if it still cannot tell, the thread says the
-  CLI is slow and to try again, not that it is missing.
+  update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives
+  it up to 30 seconds; if that copy is still slow, rein starts the copy it found before (with
+  version-dependent extras off after an update), never another copy that failed. If it still cannot
+  tell, the thread says the CLI is slow and to try again, not that it is missing.
 - **One computer on a newer rein no longer hides every computer's account limits.** A harness,
   state or window kind this rein does not know yet is left out on its own, and the rest of that
   computer's limits, and every other computer's, still show. The same holds for the computer list.

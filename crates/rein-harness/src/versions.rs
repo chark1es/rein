@@ -78,88 +78,128 @@ type StartDetection = (
 /// there and answered is slow, not uninstalled.
 static START_DETECTIONS: std::sync::Mutex<Vec<StartDetection>> = std::sync::Mutex::new(Vec::new());
 
+/// How long a session start lets one CLI answer `--version`, uninterrupted.
+///
+/// Longer than [`VERSION_TIMEOUT`], which the background version listing
+/// uses: a person is waiting on this answer, and a healthy shim that takes
+/// nine seconds every time (a version manager on a slow disk, antivirus
+/// scanning a first run) must still start, not fail every first send.
+pub const START_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a session start's look for a CLI found, with every candidate whose
+/// `--version` timed out (see [`probe_first`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probed {
+    /// The answer, as [`detect_first`] gives it.
+    pub detection: crate::Detection,
+    /// The candidates that were on disk but did not answer in time.
+    pub timed_out: Vec<PathBuf>,
+}
+
+impl Probed {
+    /// An answer with no timed-out candidate, for an adapter whose detection
+    /// cannot tell one apart.
+    pub fn plain(detection: crate::Detection) -> Self {
+        Self {
+            detection,
+            timed_out: Vec::new(),
+        }
+    }
+}
+
 /// The install a session start uses: `explicit` when the adapter was given
 /// one, else the one found within [`START_DETECT_TTL`] whose binary is still
-/// there, else `detect` run now on a blocking thread, never on the async
-/// workers it would stall for up to [`VERSION_TIMEOUT`] per candidate.
+/// there, else `detect` run now on a blocking thread (never on the async
+/// workers it would stall), with [`START_VERSION_TIMEOUT`] per candidate.
 ///
-/// A CLI that is on disk but did not answer `--version` in time (a first run
-/// after an update while antivirus scans it, a shim on a slow home folder, a
-/// loaded machine) is not "not installed": the start uses the last install it
-/// found for that harness, however old, while its binary is still there.
-/// With none to fall back on it asks once more, now that the CLI's files are
-/// warm, and if that also times out it fails with a "took too long" error the
+/// A CLI that is on disk but did not answer `--version` even then is not
+/// "not installed". When the install remembered for that harness is one of
+/// the candidates that timed out just now, and its binary is still there,
+/// the start uses it: that copy is slow, not gone. A remembered copy whose
+/// own probe *failed* (it ran and exited without a version, or could not
+/// start) is never launched just because another candidate was slow. An
+/// entry forgotten after an update keeps its path but not its version: the
+/// version reads as unknown, so a version gate (prompt suggestions, native
+/// steering) stays off rather than trusting the pre-update number. With
+/// nothing to fall back on the start fails with a "took too long" error the
 /// person can retry, never [`crate::HarnessError::NotDetected`].
 ///
 /// Only a found install is remembered; a missing CLI is looked for again.
 pub async fn detect_for_start(
     kind: HarnessKind,
     explicit: Option<crate::HarnessInstall>,
-    detect: fn() -> crate::Detection,
+    detect: fn(Duration) -> Probed,
+) -> Result<crate::HarnessInstall, crate::HarnessError> {
+    detect_for_start_within(kind, explicit, detect, START_VERSION_TIMEOUT).await
+}
+
+async fn detect_for_start_within(
+    kind: HarnessKind,
+    explicit: Option<crate::HarnessInstall>,
+    detect: fn(Duration) -> Probed,
+    budget: Duration,
 ) -> Result<crate::HarnessInstall, crate::HarnessError> {
     if let Some(install) = explicit {
         return Ok(install);
     }
-    let remembered = |fresh_only: bool| {
-        start_detections()
-            .iter()
-            .find(|(cached, at, _)| {
-                *cached == kind
-                    && (!fresh_only || at.is_some_and(|at| at.elapsed() < START_DETECT_TTL))
-            })
-            .map(|(_, _, install)| install.clone())
-    };
-    if let Some(install) = remembered(true)
+    let fresh = start_detections()
+        .iter()
+        .find(|(cached, at, _)| {
+            *cached == kind && at.is_some_and(|at| at.elapsed() < START_DETECT_TTL)
+        })
+        .map(|(_, _, install)| install.clone());
+    if let Some(install) = fresh
         && is_file_off_runtime(&install).await
     {
         return Ok(install);
     }
-    for attempt in 0..START_DETECT_ATTEMPTS {
-        match tokio::task::spawn_blocking(detect)
-            .await
-            .unwrap_or(crate::Detection::Missing)
-        {
-            crate::Detection::Installed(install) => {
-                let mut cache = start_detections();
-                cache.retain(|(cached, _, _)| *cached != kind);
-                cache.push((kind, Some(std::time::Instant::now()), install.clone()));
+    let probed = tokio::task::spawn_blocking(move || detect(budget))
+        .await
+        .unwrap_or_else(|_| Probed::plain(crate::Detection::Missing));
+    match probed.detection {
+        crate::Detection::Installed(install) => {
+            let mut cache = start_detections();
+            cache.retain(|(cached, _, _)| *cached != kind);
+            cache.push((kind, Some(std::time::Instant::now()), install.clone()));
+            Ok(install)
+        }
+        crate::Detection::Missing => {
+            start_detections().retain(|(cached, _, _)| *cached != kind);
+            Err(crate::HarnessError::NotDetected { kind })
+        }
+        crate::Detection::TimedOut => {
+            // The entry is kept as it was: its time is not refreshed, so the
+            // next start still asks the CLI for its version.
+            let remembered = start_detections()
+                .iter()
+                .find(|(cached, _, _)| *cached == kind)
+                .map(|(_, at, install)| (install.clone(), at.is_none()));
+            if let Some((mut install, forgotten)) = remembered
+                && probed.timed_out.contains(&install.path)
+                && is_file_off_runtime(&install).await
+            {
+                if forgotten {
+                    install.version = String::new();
+                }
+                tracing::info!(
+                    ?kind,
+                    forgotten,
+                    "--version timed out; starting with the install found earlier"
+                );
                 return Ok(install);
             }
-            crate::Detection::Missing => {
-                start_detections().retain(|(cached, _, _)| *cached != kind);
-                return Err(crate::HarnessError::NotDetected { kind });
-            }
-            crate::Detection::TimedOut => {
-                // The entry is kept as it was: its time is not refreshed, so
-                // the next start still asks the CLI for its version.
-                if let Some(install) = remembered(false)
-                    && is_file_off_runtime(&install).await
-                {
-                    tracing::info!(
-                        ?kind,
-                        attempt,
-                        "--version timed out; starting with the install found earlier"
-                    );
-                    return Ok(install);
-                }
-            }
+            Err(crate::HarnessError::Spawn {
+                harness: kind,
+                message: format!(
+                    "the CLI is installed but did not report its version within {} s, so it \
+                     may still be starting (a first run after an update, or a busy computer); \
+                     try again",
+                    budget.as_secs()
+                ),
+            })
         }
     }
-    Err(crate::HarnessError::Spawn {
-        harness: kind,
-        message: format!(
-            "the CLI is installed but did not report its version within {} s, so it may \
-             still be starting (a first run after an update, or a busy computer); try again",
-            VERSION_TIMEOUT.as_secs()
-        ),
-    })
 }
-
-/// How many times a session start asks a CLI that timed out for its version
-/// before giving up, when no earlier install can stand in for it. The second
-/// try runs with the CLI's files warm, so a cold start that just missed the
-/// first deadline answers.
-const START_DETECT_ATTEMPTS: u32 = 2;
 
 fn start_detections() -> std::sync::MutexGuard<'static, Vec<StartDetection>> {
     START_DETECTIONS
@@ -176,7 +216,8 @@ async fn is_file_off_runtime(install: &crate::HarnessInstall) -> bool {
 
 /// Forgets every install a session start remembered (an update just ran):
 /// the next start asks each CLI for its version again. The old install is
-/// kept only as the fallback for a `--version` that times out.
+/// kept only as the fallback for a `--version` that times out, and then with
+/// its version unknown.
 pub fn forget_start_detections() {
     for entry in start_detections().iter_mut() {
         entry.1 = None;
@@ -201,23 +242,41 @@ pub fn detect_first(
     candidates: impl IntoIterator<Item = PathBuf>,
     probe: impl Fn(&Path) -> Result<Option<String>, VersionError>,
 ) -> crate::Detection {
-    let mut timed_out = false;
+    probe_first(candidates, probe).detection
+}
+
+/// [`detect_first`], also naming every candidate whose probe timed out, so a
+/// session start can tell "this copy is slow" from "this copy failed".
+pub fn probe_first(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    probe: impl Fn(&Path) -> Result<Option<String>, VersionError>,
+) -> Probed {
+    let mut timed_out = Vec::new();
     for path in candidates {
         if !path.is_file() {
             continue;
         }
         match probe(&path) {
             Ok(Some(version)) => {
-                return crate::Detection::Installed(crate::HarnessInstall { path, version });
+                return Probed {
+                    detection: crate::Detection::Installed(crate::HarnessInstall {
+                        path,
+                        version,
+                    }),
+                    timed_out,
+                };
             }
-            Err(VersionError::TimedOut) => timed_out = true,
+            Err(VersionError::TimedOut) => timed_out.push(path),
             Ok(None) | Err(VersionError::NotStarted) => {}
         }
     }
-    if timed_out {
-        crate::Detection::TimedOut
-    } else {
-        crate::Detection::Missing
+    Probed {
+        detection: if timed_out.is_empty() {
+            crate::Detection::Missing
+        } else {
+            crate::Detection::TimedOut
+        },
+        timed_out,
     }
 }
 
@@ -1559,6 +1618,19 @@ mod tests {
         start_detections().retain(|(cached, _, _)| *cached != kind);
     }
 
+    /// A fake detection: `BINARY` answers `VERSION` unless it is gone.
+    fn installed_or_missing(path: Option<PathBuf>, version: &str) -> Probed {
+        match path {
+            Some(path) if path.is_file() => Probed::plain(crate::Detection::Installed(
+                crate::HarnessInstall {
+                    path,
+                    version: version.into(),
+                },
+            )),
+            _ => Probed::plain(crate::Detection::Missing),
+        }
+    }
+
     /// A session start probes `--version` once per TTL, not on every start,
     /// and never trusts a remembered binary that is gone.
     #[tokio::test]
@@ -1566,19 +1638,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PROBES: AtomicUsize = AtomicUsize::new(0);
         static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        fn detect() -> crate::Detection {
+        fn detect(_budget: Duration) -> Probed {
             PROBES.fetch_add(1, Ordering::SeqCst);
-            let Some(path) = BINARY.lock().unwrap().clone() else {
-                return crate::Detection::Missing;
-            };
-            if path.is_file() {
-                crate::Detection::Installed(crate::HarnessInstall {
-                    path,
-                    version: "1.0.0".into(),
-                })
-            } else {
-                crate::Detection::Missing
-            }
+            installed_or_missing(BINARY.lock().unwrap().clone(), "1.0.0")
         }
         let _slot = START_SLOT.lock().await;
         let kind = HarnessKind::Acp;
@@ -1603,11 +1665,11 @@ mod tests {
         assert_eq!(
             PROBES.load(Ordering::SeqCst),
             3,
-            "a missing CLI is looked for again"
+            "a vanished binary is re-detected, and a miss is not cached"
         );
 
         let explicit = crate::HarnessInstall {
-            path: dir.path().join("given"),
+            path: PathBuf::from("/explicit"),
             version: "2".into(),
         };
         assert_eq!(
@@ -1621,24 +1683,25 @@ mod tests {
     }
 
     /// A CLI that answered once and then misses the `--version` deadline (an
-    /// update being scanned, a loaded machine) still starts, with the
-    /// install found earlier, even after an update made the start forget it;
-    /// it is not reported as "not installed".
+    /// update being scanned, a loaded machine) still starts with the install
+    /// found earlier, because that very copy timed out; after an update the
+    /// remembered version is unknown, so a version gate stays off.
     #[tokio::test]
     async fn a_slow_version_at_start_reuses_the_last_install() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static PROBES: AtomicUsize = AtomicUsize::new(0);
         static SLOW: AtomicBool = AtomicBool::new(false);
         static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        fn detect() -> crate::Detection {
+        fn detect(_budget: Duration) -> Probed {
             PROBES.fetch_add(1, Ordering::SeqCst);
+            let path = BINARY.lock().unwrap().clone().expect("binary");
             if SLOW.load(Ordering::SeqCst) {
-                return crate::Detection::TimedOut;
+                return Probed {
+                    detection: crate::Detection::TimedOut,
+                    timed_out: vec![path],
+                };
             }
-            crate::Detection::Installed(crate::HarnessInstall {
-                path: BINARY.lock().unwrap().clone().expect("binary"),
-                version: "1.0.0".into(),
-            })
+            installed_or_missing(Some(path), "99.0.0")
         }
         let _slot = START_SLOT.lock().await;
         let kind = HarnessKind::Acp;
@@ -1649,6 +1712,10 @@ mod tests {
         *BINARY.lock().unwrap() = Some(binary.clone());
 
         let found = detect_for_start(kind, None, detect).await.expect("found");
+        assert!(crate::prompt_suggestions::version_supported(
+            HarnessKind::ClaudeCode,
+            &found.version
+        ));
         // An update ran: the next start must ask again, and the CLI is slow.
         forget_start_detections();
         SLOW.store(true, Ordering::SeqCst);
@@ -1656,12 +1723,16 @@ mod tests {
         let install = detect_for_start(kind, None, detect)
             .await
             .expect("a slow CLI is not missing");
-        assert_eq!(install, found);
-        assert_eq!(
-            PROBES.load(Ordering::SeqCst),
-            before + 1,
-            "the forgotten install is asked again, once"
+        assert_eq!(install.path, found.path);
+        assert_eq!(install.version, "", "the pre-update version is not trusted");
+        assert!(
+            !crate::prompt_suggestions::version_supported(
+                HarnessKind::ClaudeCode,
+                &install.version
+            ),
+            "a version gate reads an unknown version as too old"
         );
+        assert_eq!(PROBES.load(Ordering::SeqCst), before + 1, "asked once");
         // Still slow: the fallback's time was not refreshed, so it asks again.
         detect_for_start(kind, None, detect).await.expect("again");
         assert_eq!(PROBES.load(Ordering::SeqCst), before + 2);
@@ -1676,16 +1747,142 @@ mod tests {
         clear_start_slot(kind);
     }
 
+    /// Two installs: the remembered copy A now fails its probe while copy B
+    /// times out. The start must not launch A because B was slow; when A
+    /// itself is the slow one, A is used.
+    #[tokio::test]
+    async fn only_the_copy_that_timed_out_stands_in() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 0: A answers; 1: A fails, B times out; 2: A times out.
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        static PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        fn detect(_budget: Duration) -> Probed {
+            let paths = PATHS.lock().unwrap().clone();
+            let (a, b) = (paths[0].clone(), paths[1].clone());
+            probe_first(paths, |path| match MODE.load(Ordering::SeqCst) {
+                0 => Ok(Some("1.0.0".into())),
+                1 if path == a => Ok(None),
+                1 if path == b => Err(VersionError::TimedOut),
+                _ if path == a => Err(VersionError::TimedOut),
+                _ => Err(VersionError::NotStarted),
+            })
+        }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        *PATHS.lock().unwrap() = vec![a.clone(), b.clone()];
+
+        MODE.store(0, Ordering::SeqCst);
+        assert_eq!(
+            detect_for_start(kind, None, detect).await.expect("A").path,
+            a
+        );
+        forget_start_detections();
+
+        MODE.store(1, Ordering::SeqCst);
+        let error = detect_for_start(kind, None, detect)
+            .await
+            .expect_err("A failed its own probe");
+        assert!(
+            matches!(error, crate::HarnessError::Spawn { .. }),
+            "{error:?}"
+        );
+
+        MODE.store(2, Ordering::SeqCst);
+        assert_eq!(
+            detect_for_start(kind, None, detect)
+                .await
+                .expect("A is slow, not broken")
+                .path,
+            a
+        );
+        clear_start_slot(kind);
+    }
+
+    /// The start probe runs one uninterrupted `--version` with the longer
+    /// budget, so a shim that takes longer than the listing's deadline every
+    /// time still starts; a real slow child shows the deadline is the one
+    /// given.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_start_probe_gets_one_long_uninterrupted_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        assert!(START_VERSION_TIMEOUT > VERSION_TIMEOUT + Duration::from_secs(10));
+        // A shim that needs 9 s on every call: the listing's 8 s misses it.
+        fn nine_second_shim(budget: Duration) -> Probed {
+            PROBES.fetch_add(1, Ordering::SeqCst);
+            let path = BINARY.lock().unwrap().clone().expect("binary");
+            probe_first([path], |_| {
+                if budget >= Duration::from_secs(9) {
+                    Ok(Some("1.0.0".into()))
+                } else {
+                    Err(VersionError::TimedOut)
+                }
+            })
+        }
+        // A real child that takes 400 ms to answer.
+        fn slow_child(budget: Duration) -> Probed {
+            let path = BINARY.lock().unwrap().clone().expect("binary");
+            probe_first([path], |_| {
+                let mut command = std::process::Command::new("sh");
+                command.args(["-c", "sleep 0.4; echo 'agent 1.2.3'"]);
+                let output = run_version(command, budget)?;
+                Ok(parse_version(&String::from_utf8_lossy(&output.stdout)))
+            })
+        }
+        let _slot = START_SLOT.lock().await;
+        let kind = HarnessKind::Acp;
+        clear_start_slot(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agent");
+        std::fs::write(&binary, "").unwrap();
+        *BINARY.lock().unwrap() = Some(binary.clone());
+
+        assert_eq!(
+            nine_second_shim(VERSION_TIMEOUT).detection,
+            crate::Detection::TimedOut
+        );
+        let install = detect_for_start(kind, None, nine_second_shim)
+            .await
+            .expect("the start's budget covers a 9 s shim");
+        assert_eq!(install.path, binary);
+        assert_eq!(PROBES.load(Ordering::SeqCst), 2, "one start probe, not two");
+        clear_start_slot(kind);
+
+        let error = detect_for_start_within(kind, None, slow_child, Duration::from_millis(100))
+            .await
+            .expect_err("100 ms is too short");
+        assert!(
+            matches!(error, crate::HarnessError::Spawn { .. }),
+            "{error:?}"
+        );
+        let install = detect_for_start_within(kind, None, slow_child, Duration::from_secs(5))
+            .await
+            .expect("answers within the budget");
+        assert_eq!(install.version, "1.2.3");
+        clear_start_slot(kind);
+    }
+
     /// A CLI that never answered in time, with nothing to fall back on, is
-    /// asked once more and then reported as slow ("try again"), never as
-    /// "not installed".
+    /// reported as slow ("try again") after one probe, never as "not
+    /// installed".
     #[tokio::test]
     async fn a_slow_version_with_no_earlier_install_is_not_missing() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PROBES: AtomicUsize = AtomicUsize::new(0);
-        fn detect() -> crate::Detection {
+        fn detect(_budget: Duration) -> Probed {
             PROBES.fetch_add(1, Ordering::SeqCst);
-            crate::Detection::TimedOut
+            Probed {
+                detection: crate::Detection::TimedOut,
+                timed_out: vec![PathBuf::from("/nowhere/agent")],
+            }
         }
         let _slot = START_SLOT.lock().await;
         let kind = HarnessKind::Acp;
@@ -1699,35 +1896,7 @@ mod tests {
             }
             other => panic!("expected a slow-start error, got {other:?}"),
         }
-        assert_eq!(PROBES.load(Ordering::SeqCst), 2, "asked twice");
-    }
-
-    /// A second try that answers wins over the first timeout.
-    #[tokio::test]
-    async fn a_slow_first_version_answers_on_the_second_try() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static PROBES: AtomicUsize = AtomicUsize::new(0);
-        static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        fn detect() -> crate::Detection {
-            if PROBES.fetch_add(1, Ordering::SeqCst) == 0 {
-                return crate::Detection::TimedOut;
-            }
-            crate::Detection::Installed(crate::HarnessInstall {
-                path: BINARY.lock().unwrap().clone().expect("binary"),
-                version: "1.0.0".into(),
-            })
-        }
-        let _slot = START_SLOT.lock().await;
-        let kind = HarnessKind::Acp;
-        clear_start_slot(kind);
-        let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("agent");
-        std::fs::write(&binary, "").unwrap();
-        *BINARY.lock().unwrap() = Some(binary.clone());
-        let install = detect_for_start(kind, None, detect).await.expect("warm");
-        assert_eq!(install.path, binary);
-        assert_eq!(PROBES.load(Ordering::SeqCst), 2);
-        clear_start_slot(kind);
+        assert_eq!(PROBES.load(Ordering::SeqCst), 1, "one long probe");
     }
     use super::*;
 

@@ -233,7 +233,7 @@ impl Harness for OpenCodeHarness {
         let install = crate::versions::detect_for_start(
             self.kind(),
             self.install.clone(),
-            detect_opencode_install,
+            probe_opencode_install,
         )
         .await?;
         if !spec.workspace.is_dir() {
@@ -1000,12 +1000,18 @@ pub fn detect_opencode() -> Option<HarnessInstall> {
 /// Like [`detect_opencode`], telling a CLI that did not answer `--version` in time
 /// from one that is not there.
 pub fn detect_opencode_install() -> crate::Detection {
+    probe_opencode_install(crate::versions::VERSION_TIMEOUT).detection
+}
+
+/// Like [`detect_opencode_install`] with `timeout` per candidate, also naming the candidates
+/// that timed out. A session start uses it with its longer budget.
+pub fn probe_opencode_install(timeout: std::time::Duration) -> crate::versions::Probed {
     let candidates = candidate_dirs().into_iter().flat_map(|directory| {
         candidate_names()
             .into_iter()
             .map(move |name| directory.join(name))
     });
-    crate::versions::detect_first(candidates, probe_version)
+    crate::versions::probe_first(candidates, |path| probe_version(path, timeout))
 }
 
 /// The port in a loopback base URL such as `http://127.0.0.1:4096`.
@@ -1776,11 +1782,14 @@ fn candidate_names() -> Vec<&'static str> {
     }
 }
 
-fn probe_version(path: &Path) -> Result<Option<String>, crate::versions::VersionError> {
+fn probe_version(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
     let output = {
         let mut command = cli_command(path);
         command.arg("--version");
-        crate::versions::run_version(command, crate::versions::VERSION_TIMEOUT)?
+        crate::versions::run_version(command, timeout)?
     };
     if !output.status.success() {
         return Ok(None);
