@@ -185,11 +185,21 @@ pub fn paginate(files: Vec<ForgeFileDiff>, page: u32, per_page: u32) -> (Vec<For
 ///
 /// Bitbucket and Gitea serve a PR's diff as one unified patch. The Code tab
 /// asks for it a page of files at a time, and parsing the whole patch for
-/// every page made a 300-file PR download and parse it ten times. The key
-/// holds both commits, so a force-push or a moved base reads afresh.
+/// every page made a 300-file PR download and parse it ten times. A patch
+/// past the body cap is remembered too, so later pages go straight to the
+/// file list instead of downloading 32 MB again. The key holds both commits,
+/// so a force-push or a moved base reads afresh.
 pub(crate) struct DiffCache {
-    entries:
-        std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<Vec<ForgeFileDiff>>)>>,
+    entries: std::sync::Mutex<std::collections::VecDeque<(String, CachedDiff)>>,
+}
+
+/// What one PR's patch came to.
+#[derive(Clone)]
+pub(crate) enum CachedDiff {
+    /// The parsed files.
+    Parsed(std::sync::Arc<Vec<ForgeFileDiff>>),
+    /// The patch was over the body cap; list the files another way.
+    TooLarge,
 }
 
 /// Parsed diffs one client keeps.
@@ -202,18 +212,18 @@ impl DiffCache {
         }
     }
 
-    /// The parsed diff stored under `key`, marked most recently used.
-    pub(crate) fn get(&self, key: &str) -> Option<std::sync::Arc<Vec<ForgeFileDiff>>> {
+    /// What is stored under `key`, marked most recently used.
+    pub(crate) fn get(&self, key: &str) -> Option<CachedDiff> {
         let mut entries = self.entries.lock().ok()?;
         let position = entries.iter().position(|(stored, _)| stored == key)?;
         let entry = entries.remove(position)?;
-        let files = std::sync::Arc::clone(&entry.1);
+        let diff = entry.1.clone();
         entries.push_back(entry);
-        Some(files)
+        Some(diff)
     }
 
-    /// Stores a parsed diff, dropping the least recently used one.
-    pub(crate) fn put(&self, key: String, files: std::sync::Arc<Vec<ForgeFileDiff>>) {
+    /// Stores a result, dropping the least recently used one.
+    pub(crate) fn put(&self, key: String, diff: CachedDiff) {
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -221,7 +231,7 @@ impl DiffCache {
         while entries.len() >= DIFF_CACHE_ENTRIES {
             entries.pop_front();
         }
-        entries.push_back((key, files));
+        entries.push_back((key, diff));
     }
 }
 

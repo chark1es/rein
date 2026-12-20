@@ -108,6 +108,16 @@ impl GiteaClient {
     /// never from "fewer than 50". A page after the first that fails is an
     /// error: a list cut short must not look complete.
     async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+        self.get_all_paged(url, max_pages)
+            .await
+            .map(|(values, _)| values)
+    }
+
+    /// [`Self::get_all`] and whether the server had more after the last
+    /// page read: a capped page size reaches `max_pages` before the list
+    /// ends, and the caller must say the list is cut rather than guess
+    /// from a row count.
+    async fn get_all_paged(&self, url: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
         let mut page_size = None;
         for page in 1..=max_pages {
@@ -126,10 +136,11 @@ impl GiteaClient {
             values.extend(array.iter().cloned());
             let size = *page_size.get_or_insert(count);
             if !page_has_more(&headers, page as u32, count, Some(size), 50) {
-                return Ok(values);
+                return Ok((values, false));
             }
         }
-        Ok(values)
+        // The last page read said another one exists.
+        Ok((values, true))
     }
 
     /// One page of a PR list and whether the server has another.
@@ -425,8 +436,12 @@ impl Forge for GiteaClient {
                 has_more,
             }
         };
-        if let Some(files) = key.as_deref().and_then(|key| self.diffs.get(key)) {
-            return Ok(page_of(&files));
+        match key.as_deref().and_then(|key| self.diffs.get(key)) {
+            Some(crate::diff::CachedDiff::Parsed(files)) => return Ok(page_of(&files)),
+            Some(crate::diff::CachedDiff::TooLarge) => {
+                return self.files_fallback(repo, number, page, per_page).await;
+            }
+            None => {}
         }
         let url = format!("{}.diff", self.pr_url(repo, number));
         match self.http.get_text(&url).await {
@@ -440,14 +455,22 @@ impl Forge for GiteaClient {
                 let parsed = std::sync::Arc::new(crate::diff::parse_unified_diff(&body));
                 drop(body);
                 if let Some(key) = key {
-                    self.diffs.put(key, std::sync::Arc::clone(&parsed));
+                    self.diffs.put(
+                        key,
+                        crate::diff::CachedDiff::Parsed(std::sync::Arc::clone(&parsed)),
+                    );
                 }
                 Ok(page_of(&parsed))
             }
-            // A patch past the body cap is listed file by file instead.
-            Err(ForgeError::NotFound(_))
-            | Err(ForgeError::Http { status: 404, .. })
-            | Err(ForgeError::TooLarge(_)) => {
+            // A patch past the body cap is listed file by file instead, and
+            // later pages of the same commits skip the download.
+            Err(ForgeError::TooLarge(_)) => {
+                if let Some(key) = key {
+                    self.diffs.put(key, crate::diff::CachedDiff::TooLarge);
+                }
+                self.files_fallback(repo, number, page, per_page).await
+            }
+            Err(ForgeError::NotFound(_)) | Err(ForgeError::Http { status: 404, .. }) => {
                 self.files_fallback(repo, number, page, per_page).await
             }
             Err(error) => Err(error),
@@ -456,24 +479,25 @@ impl Forge for GiteaClient {
 
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
-        let comments = self
-            .get_all(
+        let (comments, comments_more) = self
+            .get_all_paged(
                 &format!("{}/issues/{number}/comments", self.repo_url(repo)),
                 5,
             )
             .await?;
         let comments = comments.iter().filter_map(map_comment).collect::<Vec<_>>();
-        let reviews = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await
-            .unwrap_or_default();
-        let reviews = reviews.iter().filter_map(map_review).collect::<Vec<_>>();
-
-        let mut threads = Vec::new();
+        // Read once: the reviews and their comment threads come from the
+        // same list.
         let review_values = self
             .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
             .await
             .unwrap_or_default();
+        let reviews = review_values
+            .iter()
+            .filter_map(map_review)
+            .collect::<Vec<_>>();
+
+        let mut threads = Vec::new();
         for review in &review_values {
             let Some(review_id) = review["id"].as_u64() else {
                 continue;
@@ -495,7 +519,7 @@ impl Forge for GiteaClient {
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
-            has_more: comments.len() >= 250,
+            has_more: comments_more,
             comments,
             threads,
             reviews,
@@ -562,14 +586,16 @@ impl Forge for GiteaClient {
             "{}/commits?limit=50&verification=false&files=false",
             self.pr_url(repo, number)
         );
-        let values = self.get_all(&url, 10).await?;
+        let (values, more) = self.get_all_paged(&url, 10).await?;
         let mut commits: Vec<ForgeCommit> = values.iter().filter_map(map_commit_gh_like).collect();
         // Gitea answers newest first; the tab reads oldest first.
         commits.reverse();
         Ok(ForgeCommits {
             repo: repo.clone(),
             number,
-            truncated: values.len() >= 500,
+            // The server's own continuation signal: a capped page size means
+            // ten pages can end long before 500 rows.
+            truncated: more,
             commits,
         })
     }

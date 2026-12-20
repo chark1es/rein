@@ -551,23 +551,33 @@ impl Forge for BitbucketClient {
             &text(&pr["destination"]["commit"], "hash"),
             &text(&pr["source"]["commit"], "hash"),
         );
-        if let Some(files) = key.as_deref().and_then(|key| self.diffs.get(key)) {
-            let (files, has_more) = crate::diff::paginate(files.to_vec(), page, per_page);
-            return Ok(ForgeDiffPage {
-                repo: repo.clone(),
-                number,
-                files,
-                page,
-                per_page,
-                has_more,
-            });
+        match key.as_deref().and_then(|key| self.diffs.get(key)) {
+            Some(crate::diff::CachedDiff::Parsed(files)) => {
+                let (files, has_more) = crate::diff::paginate(files.to_vec(), page, per_page);
+                return Ok(ForgeDiffPage {
+                    repo: repo.clone(),
+                    number,
+                    files,
+                    page,
+                    per_page,
+                    has_more,
+                });
+            }
+            Some(crate::diff::CachedDiff::TooLarge) => {
+                return self.diffstat_page(repo, number, page, per_page).await;
+            }
+            None => {}
         }
         let url = format!("{}/diff", self.pr_url(repo, number));
         let (body, content_type) = match self.http.get_text(&url).await {
             Ok(read) => read,
             // A patch past the body cap is listed from the diffstat instead:
-            // every file, without its lines.
+            // every file, without its lines. Later pages of the same commits
+            // skip the download.
             Err(ForgeError::TooLarge(_)) => {
+                if let Some(key) = key {
+                    self.diffs.put(key, crate::diff::CachedDiff::TooLarge);
+                }
                 return self.diffstat_page(repo, number, page, per_page).await;
             }
             Err(error) => return Err(error),
@@ -588,7 +598,10 @@ impl Forge for BitbucketClient {
         let parsed = std::sync::Arc::new(crate::diff::parse_unified_diff(&patch));
         drop(patch);
         if let Some(key) = key {
-            self.diffs.put(key, std::sync::Arc::clone(&parsed));
+            self.diffs.put(
+                key,
+                crate::diff::CachedDiff::Parsed(std::sync::Arc::clone(&parsed)),
+            );
         }
         let (files, has_more) = crate::diff::paginate(parsed.to_vec(), page, per_page);
         Ok(ForgeDiffPage {

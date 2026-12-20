@@ -1162,6 +1162,46 @@ fn commit_input_names_a_huge_file_instead_of_reading_it() {
     );
 }
 
+/// A one-line file counts `+1` in the plan, so its bytes are bounded at the
+/// reader: a few megabytes on one line are cut to what the message can use.
+#[test]
+fn commit_input_bounds_a_huge_single_line_file_by_bytes() {
+    let repo = Repo::new();
+    let line = "x".repeat(4 * 1024 * 1024);
+    repo.write("dist/app.min.js", &format!("{line}\n"));
+    repo.git(&["add", "dist/app.min.js"]);
+
+    let args = [
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+        "dist/app.min.js",
+    ];
+    let (patch, cut) =
+        git_read_capped(repo.path(), &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES).expect("read");
+    assert!(cut, "the patch was not cut");
+    assert_eq!(patch.len(), DIFF_READ_MAX_BYTES);
+
+    let input = commit_input_blocking(repo.path(), false, None).expect("input");
+    assert!(input.diff.chars().count() <= DIFF_MAX_CHARS + "\n[truncated]".chars().count());
+    assert!(input.diff.ends_with("[truncated]"), "not marked as cut");
+}
+
+#[test]
+fn a_capped_read_keeps_the_head_and_reads_to_the_end() {
+    let data = vec![b'a'; 100_000];
+    let (kept, cut) = read_capped(&data[..], 1_000);
+    assert_eq!(kept.len(), 1_000);
+    assert!(cut);
+    let (kept, cut) = read_capped(&data[..10], 1_000);
+    assert_eq!(kept.len(), 10);
+    assert!(!cut);
+}
+
 #[test]
 fn a_diff_plan_names_binary_large_and_over_budget_files() {
     let numstat = [
