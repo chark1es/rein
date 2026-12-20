@@ -84,7 +84,11 @@
     "retry": "再試行",
     "discard": "破棄",
     "imported": "{{harness}} からインポート · {{time}}",
-    "finished": "{{time}} に完了 · {{duration}} · {{tokens}} トークン · 約 {{cost}}"
+    "finished": "{{time}} に完了 · {{duration}} · {{tokens}} トークン · 約 {{cost}}",
+    "earlier": "以前のメッセージを表示",
+    "loadingEarlier": "以前のメッセージを読み込み中…",
+    "earlierFailed": "以前のメッセージを読み込めませんでした。",
+    "earlierRetry": "再試行"
   },
   "turn": {
     "actions": "ターンの操作",
@@ -188,6 +192,7 @@
     "more_other": "他 {{count, number}} 件",
     "now": "今",
     "reconnect": "承認または拒否するには再接続してください。それまで何も実行されません。",
+    "mayNotHaveSent": "回答が送信されなかった可能性があります。届いていればこのカードは消えます。残っている場合はもう一度回答してください。",
     "alwaysAllow": "常に許可",
     "notAvailable": "まだ利用できません",
     "deny": "拒否",

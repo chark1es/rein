@@ -3,7 +3,7 @@ import type { ClientRequest, Event, ResponseBody, ThreadSummary } from "@/gen";
 import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
-import { CACHE_LIMITS, ThreadCache } from "./cache/threadCache";
+import { CACHE_LIMITS, savedLogFrom, ThreadCache } from "./cache/threadCache";
 import { createThreadLog, foldEvent, type StreamTurn, type ThreadLog } from "./projection";
 
 /**
@@ -462,6 +462,49 @@ describe("catching up once connected", () => {
     ]);
     expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["u2"]);
     expect(app.getState().logs.t1?.truncated).toBeUndefined();
+  });
+
+  it("recovers a saved tail-first log through its newest turns and its first older page (ADR-229)", async () => {
+    // A log read from its newest turns is saved as cut short.
+    const partial = { ...savedLog([turn("u7"), turn("u8")], 80), earlier: 60 };
+    const saved = savedLogFrom(partial);
+    expect(saved?.log.truncated).toBe(true);
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", SAVED_HOST);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: partial }]);
+    const tailClient = fake.client as typeof fake.client & { threadTail?: boolean };
+    tailClient.threadTail = true;
+    try {
+      fake.answers.set("get_thread", (body) =>
+        body.before_seq === undefined
+          ? {
+              ...page("t1", [{ seq: 81, event: started("t1", "u9") }], 81),
+              earlier: 70,
+            }
+          : page("t1", [{ seq: 65, event: started("t1", "u6") }], 65),
+      );
+      const app = await boot(cache, "t1");
+      expect(app.getState().logs.t1).toMatchObject({ cached: true, truncated: true });
+
+      connect(ready());
+      await flush();
+      // Read again from the start, which from this daemon is its newest turns.
+      expect(sent("get_thread")).toEqual([
+        expect.objectContaining({ thread_id: "t1", since_seq: 0, tail_turns: app.TAIL_TURNS }),
+      ]);
+      const reread = app.getState().logs.t1;
+      expect(reread?.turns.map((kept) => kept.id)).toEqual(["u9"]);
+      expect(reread?.earlier).toBe(70);
+      expect(reread?.truncated).toBeUndefined();
+
+      await app.loadEarlierTurns("t1");
+      expect(sent("get_thread").at(-1)).toMatchObject({ since_seq: 0, before_seq: 70 });
+      const joined = app.getState().logs.t1;
+      expect(joined?.turns.map((kept) => kept.id)).toEqual(["u6", "u9"]);
+      expect(joined?.earlier).toBeUndefined();
+    } finally {
+      tailClient.threadTail = false;
+    }
   });
 
   it("drops everything shown from another daemon when the hello names a different journal", async () => {

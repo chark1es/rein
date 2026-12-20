@@ -140,6 +140,21 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         skip_summaries: bool,
+        /// Read only the newest this many turns (ADR-229).
+        ///
+        /// The answer starts at a point where no turn was running, at or
+        /// after `since_seq`, and its `earlier` names the sequence older
+        /// events end below. Only a daemon whose `hello` reports
+        /// `thread_tail` reads it; an older one sends the whole range.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tail_turns: Option<u32>,
+        /// Read only events below this sequence (ADR-229): a page of older
+        /// turns, with `tail_turns`, or the rest of one, from `since_seq`.
+        /// Only a daemon whose `hello` reports `thread_tail` reads it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        before_seq: Option<u64>,
     },
     /// Create a thread and enqueue its first turn.
     CreateThread {
@@ -349,6 +364,15 @@ pub enum ClientRequest {
     Interrupt {
         /// Thread whose turn should stop.
         thread_id: ThreadId,
+        /// The running turn the person saw when they pressed Stop (ADR-210).
+        /// While another turn runs, the Stop is answered `Ack` and stops
+        /// nothing, so a Stop resent after a reconnect never stops the turn
+        /// that took its place. A daemon that reports
+        /// `hello.idempotent_actions` honours it; an older one ignores it.
+        /// Absent: whatever runs now is stopped, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
     },
     /// Force-stop a thread's agent to free its machine (ADR-140): its running
     /// turn is stopped as `Interrupt` does, and its harness process, with
@@ -2967,6 +2991,23 @@ pub enum ClientRequest {
     /// whatever request is running, so a slow request never makes a live
     /// link look dead. Sent only to a daemon whose hello reports `ping`.
     Ping,
+    /// Runs `request` at most once for `action_id` (ADR-210).
+    ///
+    /// A client whose connection dropped after it wrote an action cannot tell
+    /// whether the action arrived, so it sends the same action again, wrapped
+    /// with the same id, on its next socket. The daemon runs the first copy
+    /// that arrives and answers every later copy with that copy's answer
+    /// without running it again: a resend never undoes a change another
+    /// device made in between. Only a thread action, a Stop or an approval
+    /// answer may be wrapped; anything else, a nested `once`, or the same id
+    /// with another request is refused as `invalid_request`. Sent only to a
+    /// daemon whose hello reports `idempotent_actions`.
+    Once {
+        /// Client-chosen id, the same on every copy of one action.
+        action_id: String,
+        /// The action.
+        request: Box<ClientRequest>,
+    },
 }
 
 impl ClientRequest {
@@ -3272,6 +3313,8 @@ impl ClientRequest {
                 _ => Admin,
             },
             Self::Memory { request } => request.required_scope(),
+            // What it wraps decides (ADR-210).
+            Self::Once { request, .. } => request.required_scope(),
             Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),
@@ -4209,6 +4252,8 @@ mod tests {
             thread_id,
             since_seq: 0,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         };
         let blob = ClientRequest::GetBlob {
             id: AttachmentId::from_content(b"x"),
@@ -4620,5 +4665,32 @@ mod tests {
         assert_eq!(value["base_etag"], "etag-1");
         let back: crate::ClientRequest = serde_json::from_value(value).unwrap();
         assert_eq!(back, guarded);
+    }
+
+    #[test]
+    fn a_once_wrapped_action_reads_back_and_needs_the_scope_of_what_it_wraps() {
+        // ADR-210: the wire shape a client writes, read by the daemon.
+        let wire = serde_json::json!({
+            "type": "once",
+            "action_id": "act_1",
+            "request": {"type": "rename_thread", "thread_id": "th_a", "title": "Plan"}
+        });
+        let once: ClientRequest = serde_json::from_value(wire.clone()).unwrap();
+        match &once {
+            ClientRequest::Once { action_id, request } => {
+                assert_eq!(action_id, "act_1");
+                assert!(matches!(**request, ClientRequest::RenameThread { .. }));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&once).unwrap(), wire);
+        assert_eq!(
+            once.required_scope(),
+            ClientRequest::RenameThread {
+                thread_id: ThreadId::new("th_a"),
+                title: "Plan".into(),
+            }
+            .required_scope()
+        );
     }
 }

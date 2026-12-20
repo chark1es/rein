@@ -140,6 +140,7 @@ import {
   foldEvents,
   isRealTurn,
   type PendingMessage,
+  prependEarlier,
   type StreamTurn,
   type ThreadLog,
   withoutDeliveredPending,
@@ -2201,10 +2202,12 @@ export function flushEvents(): void {
   const failed = new Map<EventEnvelope, ReinClient>();
   function fold(state: AppState, envelope: EventEnvelope, source: ReinClient | null): AppState {
     const mark = adoptedStarts.length;
+    const staleMark = staleTails.length;
     try {
       return applyEvent(state, envelope);
     } catch {
       adoptedStarts.length = mark;
+      staleTails.length = staleMark;
       if (source) failed.set(envelope, source);
       return state;
     }
@@ -2242,6 +2245,7 @@ export function flushEvents(): void {
   }
   if (next === before) return;
   for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
+  for (const threadId of staleTails.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
@@ -2267,6 +2271,12 @@ const adoptedStarts: ThreadId[] = [];
  * follows only its threads) is that computer's, not the front's (ADR-115).
  */
 let foldingFor: MachineKey | null = null;
+/**
+ * Partial logs in front that a live event left unable to follow on
+ * (ADR-229): each is read again from its newest turns once the batch that
+ * found them is committed.
+ */
+const staleTails: ThreadId[] = [];
 
 function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
   eventQueue.push({ envelope, app });
@@ -3485,15 +3495,27 @@ export function upsertThreadOn(key: MachineKey | null, summary: ThreadSummary): 
 /**
  * A log that was still loading when its computer left the front stops
  * waiting for an answer that is dropped (its view generation is gone): it
- * reads again from its own cursor once it is back in front.
+ * reads again from its own cursor once it is back in front. An older page
+ * still being read is dropped the same way.
  */
 function settleLoadingLogs(slice: MachineSlice): MachineSlice {
   let changed = false;
   const logs: Record<ThreadId, ThreadLog> = {};
   for (const [threadId, log] of Object.entries(slice.logs)) {
     if (log.loading) {
-      const { held: _held, heldOverflow: _overflow, ...rest } = log;
+      const {
+        held: _held,
+        heldOverflow: _overflow,
+        loadingEarlier: _loadingEarlier,
+        ...rest
+      } = log;
       logs[threadId] = { ...rest, loading: false, cached: rest.loaded };
+      changed = true;
+    } else if (log.loadingEarlier) {
+      // Its older page is dropped with the view (ADR-229): back in front,
+      // the line offers it again instead of waiting for it for good.
+      const { loadingEarlier: _loadingEarlier, ...rest } = log;
+      logs[threadId] = rest;
       changed = true;
     } else {
       logs[threadId] = log;
@@ -4481,6 +4503,11 @@ function liveLog(log: ThreadLog): ThreadLog {
     saved: _saved,
     held: _held,
     heldOverflow: _heldOverflow,
+    // An older-page read in flight belongs to the log it started on; a load
+    // that lands over it settles it (ADR-229).
+    loadingEarlier: _loadingEarlier,
+    earlierFailed: _earlierFailed,
+    needsTail: _needsTail,
     ...live
   } = log;
   return live;
@@ -4510,6 +4537,9 @@ export async function loadThread(
   // only in the view it started for (ADR-094).
   const app = getClient();
   const generation = viewGeneration;
+  // A load that builds the log from nothing replaces its older side too: an
+  // older page read for the log it replaces is not used (ADR-229).
+  if (options.fresh === true || sinceSeq === 0) bumpTailEpoch(threadId);
   setState({
     ...state,
     logs: { ...state.logs, [threadId]: { ...existing, loading: true, held: [] } },
@@ -4542,6 +4572,11 @@ export async function loadThread(
     const since = fresh ? 0 : sinceSeq;
     let log = fresh ? createThreadLog() : liveLog(existing);
     let pages = 0;
+    // A log built from nothing starts at the thread's newest turns when the
+    // daemon can read them first; older turns load as the reader scrolls up
+    // (ADR-229). An older daemon sends the whole thread, as before.
+    const tail = since === 0 && log.turns.length === 0 && app.threadTail;
+    let earlier: number | undefined;
     // A paired session receives a long replay in pages that each fit one
     // transport frame. Keep asking from the last sequence until the daemon
     // says there is nothing more; an older daemon answers everything at once.
@@ -4554,7 +4589,14 @@ export async function loadThread(
         // them; the answer's own summary is current. An older daemon ignores
         // the flag and sends them anyway (ADR-101).
         skip_summaries: true,
+        ...(tail && pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
       });
+      if (tail && pages === 0) {
+        earlier = page.earlier;
+        // The tail is folded as a partial log, so an update whose row lies
+        // in an older turn waits for it instead of landing elsewhere.
+        if (earlier !== undefined) log = { ...log, earlier };
+      }
       // One draft per page: each turn is copied once, however many of the
       // page's events touch it (ADR-114).
       log = foldEvents(log, page.events);
@@ -4567,8 +4609,20 @@ export async function loadThread(
         // A fresh log keeps the sends this device still has in flight, but
         // not one its pages already carried: that would show it twice.
         if (fresh && onScreen) log = withoutDeliveredPending({ ...log, pending: onScreen.pending });
+        // A tail's own rewinds are placed by the daemon's cut; one it could
+        // not place a full read could not place either. Anything after it
+        // (a catch-up page, a held event) that a partial log cannot place
+        // makes it read its newest turns again (ADR-229).
+        if (tail && log.needsTail) {
+          const { needsTail: _needsTail, ...rest } = log;
+          log = rest;
+        }
         const held = [...(onScreen?.held ?? [])].sort((left, right) => left.seq - right.seq);
         log = foldEvents(log, held);
+        const reread = log.needsTail === true;
+        // An answer this device sent meanwhile is on the copy on screen, not
+        // on the one the load started from (ADR-210).
+        log = keepLocalApprovalStates(log, onScreen);
         // More arrived than were held: what the log has is right but may stop
         // short, so it reads the gap again from its own (confirmed) cursor.
         const overflowed = onScreen?.heldOverflow === true;
@@ -4576,7 +4630,8 @@ export async function loadThread(
           ...liveLog(log),
           loading: false,
           loaded: true,
-          ...(overflowed ? { cached: true } : {}),
+          ...(overflowed || reread ? { cached: true } : {}),
+          ...(reread ? { truncated: true } : {}),
         };
         setState({
           ...current,
@@ -4590,7 +4645,8 @@ export async function loadThread(
         });
         // A long log read in full may take the kept logs past their budget.
         trimBytes();
-        if (overflowed) void loadThread(threadId, log.nextSeq);
+        if (reread) void loadThread(threadId, 0, { fresh: true });
+        else if (overflowed) void loadThread(threadId, log.nextSeq);
         // The summary only counts the queue; a thread opened while messages
         // wait needs its rows even before another event arrives.
         if (page.summary.queued_count > 0) void loadThreadQueue(threadId);
@@ -4624,6 +4680,165 @@ export async function loadThread(
       threadErrors: { ...current.threadErrors, [threadId]: proto },
     });
   }
+}
+
+/** How many turns a thread opens with, and each older page adds (ADR-229). */
+export const TAIL_TURNS = 20;
+
+/**
+ * How many times each log was built again from nothing (ADR-229). An older
+ * page read for one build is never joined onto the next, even when both cut
+ * at the same sequence.
+ */
+const tailEpochs = new Map<ThreadId, number>();
+
+function bumpTailEpoch(threadId: ThreadId): void {
+  tailEpochs.set(threadId, (tailEpochs.get(threadId) ?? 0) + 1);
+}
+
+/** The older-page read each log is waiting on, by its own number (ADR-229). */
+const earlierReads = new Map<ThreadId, number>();
+let earlierReadCount = 0;
+
+/**
+ * Reads the turns before a log's `earlier` cut and puts them in front of it
+ * (ADR-229): the newest {@link TAIL_TURNS} of them, with a new cut below
+ * when older ones remain.
+ *
+ * The answer lands only in the view and on the log it was asked for: a
+ * computer switched meanwhile drops it (parking already cleared its mark),
+ * and a log rebuilt from nothing, cut elsewhere, or still loading something
+ * else takes none of it. The line then offers the turns again.
+ */
+export async function loadEarlierTurns(threadId: ThreadId): Promise<void> {
+  const state = getState();
+  const log = state.logs[threadId];
+  const before = log?.earlier;
+  if (
+    !log ||
+    before === undefined ||
+    log.loadingEarlier ||
+    log.loading ||
+    log.cached ||
+    !log.loaded
+  ) {
+    return;
+  }
+  const app = getClient();
+  const generation = viewGeneration;
+  const epoch = tailEpochs.get(threadId) ?? 0;
+  earlierReadCount += 1;
+  const read = earlierReadCount;
+  earlierReads.set(threadId, read);
+  const { earlierFailed: _failed, ...ready } = log;
+  setState({ ...state, logs: { ...state.logs, [threadId]: { ...ready, loadingEarlier: true } } });
+  /** Whether this read still belongs to the view and the log it started for. */
+  const mine = () =>
+    generation === viewGeneration && app === client && earlierReads.get(threadId) === read;
+  /** Ends this read without joining anything, offering the turns again. */
+  const settle = (failed: boolean) => {
+    if (!mine()) return;
+    earlierReads.delete(threadId);
+    const current = getState();
+    const onScreen = current.logs[threadId];
+    if (!onScreen?.loadingEarlier) return;
+    const { loadingEarlier: _loading, ...rest } = onScreen;
+    const mark = failed && onScreen.earlier === before;
+    setState({
+      ...current,
+      logs: { ...current.logs, [threadId]: mark ? { ...rest, earlierFailed: true } : rest },
+    });
+  };
+  try {
+    // Folded as a partial log too: an update whose row is older still waits.
+    let older = createThreadLog();
+    let cursor = 0;
+    let earlier: number | undefined;
+    for (let pages = 0; ; pages += 1) {
+      const page = await app.request({
+        type: "get_thread",
+        thread_id: threadId,
+        since_seq: cursor,
+        before_seq: before,
+        skip_summaries: true,
+        ...(pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
+      });
+      if (!mine()) return;
+      // A cut must move down, or the line would ask for the same page again.
+      if (pages === 0 && page.earlier !== undefined && page.earlier < before) {
+        earlier = page.earlier;
+        older = { ...older, earlier };
+      }
+      older = foldEvents(older, page.events);
+      cursor = Math.max(cursor, page.next_seq);
+      if (!page.more || pages > 10_000) break;
+    }
+    const current = getState();
+    const onScreen = current.logs[threadId];
+    if (
+      !onScreen ||
+      onScreen.loading ||
+      onScreen.cached ||
+      onScreen.earlier !== before ||
+      (tailEpochs.get(threadId) ?? 0) !== epoch
+    ) {
+      return settle(false);
+    }
+    earlierReads.delete(threadId);
+    setState({
+      ...current,
+      logs: { ...current.logs, [threadId]: prependEarlier(older, onScreen, earlier) },
+    });
+    // Older turns add to what the kept logs hold.
+    trimBytes();
+  } catch {
+    settle(true);
+  }
+}
+
+/**
+ * Reads older pages of a partial log until `found` says its turns hold what
+ * is looked for, or no older turns are left (ADR-229): Find in thread, and a
+ * message search that opens it, look in the whole thread, not only in the
+ * newest turns a long thread opens with. It stops when `wanted` turns false
+ * (the query changed), or when a page fails or is set aside (a reload); the
+ * caller asks again once the log settles.
+ */
+export async function loadEarlierUntil(
+  threadId: ThreadId,
+  found: (turns: readonly StreamTurn[]) => boolean,
+  wanted: () => boolean = () => true,
+): Promise<void> {
+  for (let pages = 0; pages < 10_000; pages += 1) {
+    const log = getState().logs[threadId];
+    if (!log || log.earlier === undefined || !wanted() || found(log.turns)) return;
+    if (log.loadingEarlier || log.loading || log.cached || log.earlierFailed) return;
+    const before = log.earlier;
+    await loadEarlierTurns(threadId);
+    if (getState().logs[threadId]?.earlier === before) return;
+  }
+}
+
+/**
+ * The answer states this device gave a card while a load ran (`sending`,
+ * `unclear`, `error`), kept over what the load folded (ADR-210): the load
+ * started from an older copy, or from nothing. A card the folded events
+ * resolved stays resolved; one they still show pending keeps the state on
+ * screen, so a lost reply never leaves its card stuck on `sending`.
+ */
+function keepLocalApprovalStates(log: ThreadLog, onScreen: ThreadLog | undefined): ThreadLog {
+  if (!onScreen) return log;
+  let approvals: ThreadLog["approvals"] | null = null;
+  for (const [id, local] of Object.entries(onScreen.approvals)) {
+    if (local.status !== "sending" && local.status !== "unclear" && local.status !== "error") {
+      continue;
+    }
+    const folded = log.approvals[id];
+    if (!folded || folded.status === "resolved" || folded.status === local.status) continue;
+    approvals ??= { ...log.approvals };
+    approvals[id] = local;
+  }
+  return approvals ? { ...log, approvals } : log;
 }
 
 export function ensureThread(threadId: ThreadId): void {
@@ -4827,8 +5042,16 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         ? { ...currentLog, heldOverflow: true }
         : { ...currentLog, held: [...held, { seq: envelope.seq, event }] };
   } else if (currentLog.loaded && !currentLog.cached) {
-    folded = foldEvent(currentLog, event);
+    folded = foldEvent(currentLog, event, { seq: envelope.seq });
     if (envelope.seq > folded.nextSeq) folded = { ...folded, nextSeq: envelope.seq };
+    if (folded.needsTail) {
+      // A partial log met something it cannot place (ADR-229): it stops
+      // taking live events and is read again from its newest turns, at once
+      // in front and when its computer comes back to the front otherwise.
+      const { needsTail: _needsTail, ...rest } = folded;
+      folded = { ...rest, cached: true, truncated: true };
+      if (foldingFor === null) staleTails.push(threadId);
+    }
   }
 
   const summary = state.threads[threadId];
@@ -4924,8 +5147,12 @@ export type ThreadActionKind =
   | "switchHarness"
   | "rewind";
 
-/** Takes a thread action's failure reason in place of its toast. */
-type ActionReport = (message: string) => void;
+/**
+ * Takes a thread action's failure reason in place of its toast. `unclear`:
+ * the request was written but no answer came back, so it may have landed
+ * (ADR-210); that is not a failure.
+ */
+type ActionReport = (message: string, unclear?: boolean) => void;
 
 /** The host a thread runs on, or the words for "the host" when it is gone. */
 function threadHost(threadId: ThreadId): string {
@@ -4996,6 +5223,22 @@ async function runThreadAction(
       (sliceFor(key)?.threads[own]?.turn_controls?.stopping || proto.code === "conflict")
     )
       return true;
+    // Written, but no reply came back even after any resend: it may have
+    // landed, and the thread's own update shows it if it did. That is not a
+    // failure to report as one (ADR-210).
+    if (outcomeUnknown(error) && !neverDispatched(error)) {
+      const unclear = i18n.t("shell:threadActions.mayNotHaveSent", { host: threadHost(threadId) });
+      if (report) {
+        report(unclear, true);
+        return false;
+      }
+      pushToast({
+        variant: "info",
+        title: unclear,
+        description: i18n.t("shell:threadActions.mayNotHaveSentHint"),
+      });
+      return false;
+    }
     if (report) {
       report(proto.hint ?? proto.message);
       return false;
@@ -5450,8 +5693,10 @@ export async function runBulkThreadAction(
     (id) => threadTarget(id, state).key,
     async (id) => {
       let message: string | undefined;
-      const report: ActionReport = (reason) => {
+      let unclear = false;
+      const report: ActionReport = (reason, maybe = false) => {
         message = reason;
+        unclear = maybe;
       };
       let ok = false;
       switch (action) {
@@ -5487,14 +5732,32 @@ export async function runBulkThreadAction(
           ok = await sendPin(id, pinKeys.get(id), undefined, report);
           break;
       }
-      return message === undefined ? { ok } : { ok, message };
+      return {
+        ok,
+        ...(message === undefined ? {} : { message }),
+        ...(unclear ? { unclear } : {}),
+      };
     },
   );
   showUndoNotices(undos);
+  const names = (machine: string | null) =>
+    (machine === null ? null : getState().machines[machine]?.name) ||
+    i18n.t("shell:threadActions.theHost");
+  // Written, but no answer came back: they may have changed, and show it if
+  // they did. Said as a note, never as threads that did not change (ADR-210).
+  if (outcome.unclear.length > 0) {
+    pushToast({
+      variant: "info",
+      title: i18n.t("shell:bulk.unclear", { count: outcome.unclear.length }),
+      description: joinSentences([
+        ...failuresByComputer(outcome.unclear).map((entry) =>
+          i18n.t("shell:bulk.unclearOn", { count: entry.count, computer: names(entry.machine) }),
+        ),
+        i18n.t("shell:threadActions.mayNotHaveSentHint"),
+      ]),
+    });
+  }
   if (outcome.failed.length > 0) {
-    const names = (machine: string | null) =>
-      (machine === null ? null : getState().machines[machine]?.name) ||
-      i18n.t("shell:threadActions.theHost");
     pushToast({
       variant: "error",
       title: i18n.t(`shell:bulk.failed_${action}`, {
@@ -5848,7 +6111,14 @@ export async function interruptThread(threadId: ThreadId): Promise<void> {
   const slice = sliceFor(key);
   if (slice?.pendingActions[own] === "interrupt" || slice?.threads[own]?.turn_controls?.stopping)
     return;
-  await runThreadAction(threadId, "interrupt", { type: "interrupt", thread_id: threadId });
+  // The Stop names the turn the person saw, so one resent after a dropped
+  // connection never stops the turn that took its place (ADR-210).
+  const turnId = observedTurn(threadId);
+  await runThreadAction(threadId, "interrupt", {
+    type: "interrupt",
+    thread_id: threadId,
+    ...(turnId ? { turn_id: turnId } : {}),
+  });
 }
 
 export async function forceStopTurn(threadId: ThreadId, target: string): Promise<void> {
@@ -5969,7 +6239,8 @@ export function pendingApprovalIn(log: ThreadLog | undefined): string | null {
     for (const item of turn.items) {
       if (item.kind !== "approval") continue;
       const status = log.approvals[item.approvalId]?.status ?? "pending";
-      if (status === "pending" || status === "error") return item.approvalId;
+      if (status === "pending" || status === "error" || status === "unclear")
+        return item.approvalId;
     }
   }
   return null;
@@ -5997,10 +6268,12 @@ export async function respondApproval(
   // The answer goes to the thread's own computer and its card is marked
   // there (ADR-115), whichever computer is in front when the answer lands.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  const markApproval = (status: "sending" | "error") =>
+  const markApproval = (status: "sending" | "error" | "unclear") =>
     patchMachine(key, (slice) => {
       const log = slice.logs[own];
-      if (!log) return null;
+      // The daemon's `approval_resolved` may already have settled the card
+      // (an answer that arrived although its reply was lost): it stays so.
+      if (!log || log.approvals[approvalId]?.status === "resolved") return null;
       return {
         logs: {
           ...slice.logs,
@@ -6022,6 +6295,17 @@ export async function respondApproval(
       option_id: optionId ?? null,
     });
   } catch (error) {
+    // Written, but no reply came back: the answer may have arrived. The card
+    // says so and stays answerable, and the replayed `approval_resolved`
+    // settles it if it did, so no failure is reported (ADR-210).
+    if (outcomeUnknown(error) && !neverDispatched(error)) {
+      markApproval("unclear");
+      return;
+    }
+    // The replayed `approval_resolved` already settled the card (an answer
+    // that landed before a daemon restart forgot it): nothing failed that the
+    // person can still act on, so nothing is said.
+    if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return;
     const proto = toProtoError(error);
     markApproval("error");
     pushToast({
@@ -6030,7 +6314,15 @@ export async function respondApproval(
         decision === "approve" ? "shell:approval.approveFailed" : "shell:approval.denyFailed",
         { host: threadHost(threadId) },
       ),
-      description: joinSentences([proto.message, i18n.t("shell:approval.stillPending")]),
+      // A card the daemon no longer has is not "still pending".
+      description: joinSentences([
+        proto.message,
+        i18n.t(
+          proto.code === "not_found"
+            ? "shell:approval.noLongerPending"
+            : "shell:approval.stillPending",
+        ),
+      ]),
     });
   }
 }

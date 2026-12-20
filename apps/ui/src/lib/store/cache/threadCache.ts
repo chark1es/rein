@@ -45,7 +45,10 @@ export type SavedLog = Pick<
   ThreadLog,
   "turns" | "nextSeq" | "approvals" | "guestRequests" | "cutTurns"
 > & {
-  /** Older turns were left out to fit the budget; a reconnect reloads it whole. */
+  /**
+   * Older turns were left out (to fit the budget, or never read: ADR-229);
+   * a reconnect reads it again from the start rather than from its cursor.
+   */
   truncated: boolean;
 };
 
@@ -370,8 +373,12 @@ export function savedLogFrom(
     for (let index = from; index < sized.length; index += 1) total += sized[index]?.bytes ?? 0;
     return total;
   };
-  const whole = jsonBytes({ ...base, turns: [], truncated: false }) + turnsBytes(0);
-  if (whole <= budget) return { log: { ...base, turns, truncated: false }, bytes: whole };
+  // A log read from its newest turns (ADR-229) is already missing the
+  // older ones, so it is saved as cut short: a reconnect reads it again from
+  // the start (its newest turns, from a daemon that reads them first).
+  const partial = log.earlier !== undefined;
+  const whole = jsonBytes({ ...base, turns: [], truncated: partial }) + turnsBytes(0);
+  if (whole <= budget) return { log: { ...base, turns, truncated: partial }, bytes: whole };
 
   // Keep the newest turns that fit.
   const fixed = jsonBytes({ ...base, turns: [], truncated: true });

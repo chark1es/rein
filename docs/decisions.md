@@ -15748,6 +15748,84 @@ hold there. t3code fixed the same classes (#37060, #24267, #47311, #52888, #1368
 - A power cut can still lose the last commits of any store (as ADR-124 says for the journal), never
   corrupt it.
 
+## ADR-210: A Stop, an approval answer or a thread action cut off by a drop is asked again or shown as maybe sent
+
+**Status:** Accepted (2026-12-20). Ports t3code #24761 and #40703.
+
+### Context
+
+The client resent a request across a reconnect only when a second copy was harmless: reads, a
+thread start with a `start_id` (ADR-062) and a reply with a `client_message_id` (ADR-093). Every
+other action that lost its answer to a drop failed. A Stop tapped as the relay hiccuped read "Stop
+failed" while the agent kept running (or stopped). An approval answer the daemon had taken marked
+the card as an error and toasted "Couldn't send Go … still pending", and answering again was
+refused as "not pending". A pin or a settle toasted a failure although it had landed. t3code
+resends such commands with the same command id after socket loss, and the server deduplicates.
+
+A plain resend of an "absolute" action is not harmless either: a phone's rename or mode change
+that landed, then a change on the desktop, then the phone's resend would undo the desktop's
+change.
+
+### Decision
+
+1. **An action runs once per action id.** `ClientRequest::Once { action_id, request }` wraps one
+   action; every copy of it carries the same client-chosen id. The daemon keeps the last 512
+   actions by sending device and id. The first copy runs; a later copy, on any socket, gets that
+   copy's answer and runs nothing; one that arrives while the first runs waits for it. A first
+   copy cut off before it answered (its connection went away mid-request) is forgotten, so the
+   next copy runs it. The same id with another request, a nested `once`, or anything but the
+   actions below is refused as `invalid_request`. The ledger is per daemon process.
+2. **What is wrapped and resent.** `pin_thread`, `unpin_thread`, `settle_thread`,
+   `unsettle_thread`, `set_thread_tab`, `rename_thread`, `set_thread_model`,
+   `set_thread_reasoning_effort`, `set_thread_fast`, `set_thread_auto_settle`,
+   `set_thread_continue_after_restart`, a Stop that names its turn and an approval answer. Only a
+   copy sent wrapped is ever resent, and only to a daemon that reports `hello.idempotent_actions`:
+   to an older daemon these go bare, once, and a drop leaves the outcome unknown (point 6).
+3. **A permission mode change is never resent.** A raise whose first copy never arrived would
+   still land after a downgrade made meanwhile on another device. Its outcome is left unknown
+   instead; the thread's own update shows the mode it has.
+4. **A Stop names its turn.** `Interrupt` carries an optional `turn_id`: the running turn the
+   client saw. When that turn no longer runs (another one does, or none does), the daemon answers
+   `Ack`, stops nothing, ends no wait and leaves no Stop mark (ADR-225), checked under the thread
+   lock that sets the mark and again under the one the stop takes. A Stop on a Waiting thread
+   names no turn (the summary has no running one), so it still ends the wait (ADR-078). Without
+   `turn_id` it stops whatever runs, as before, and is never resent.
+5. **Approval answers are remembered.** The daemon keeps the last 256 answers it took, keyed by
+   thread and approval id, with the decision and option the person chose. A repeat of the same
+   answer for a card that is no longer pending is `Ack`; a repeat that arrives while the first is
+   still on its way to the harness waits for it, then reads the outcome (taken, or the card is
+   back to answer). Another choice, or a card answered before a restart, is refused as before.
+   Every id of the card is remembered: its mirrored copies, and, for a subagent on another
+   computer, the id the client answered and the copies on the ancestors, read before the answer
+   goes over the peer link (that computer's update can take them down first).
+6. **Unknown is not failed.** When a request was written and no answer came back (a timeout, a
+   drop after the deadline, a daemon without the flag, or a reconnect that never finished or a
+   socket that closed again before the resend went out), the client reports the original drop,
+   never "not sent". A thread action shows an info toast ("This may not have reached atlas.");
+   a bulk action counts it apart from refusals and says it in its own info note, never as a
+   thread that "did not change". An approval card is marked `unclear`: it says the answer may not
+   have been sent (offline too, where "Nothing runs until you do" would not be true, with the
+   controls off) and stays answerable once connected. A catch-up or fresh reload keeps the answer
+   state this device set while it ran for a card still pending, and a resolved card stays
+   resolved. A refusal for a card the replay already resolved says nothing, and a refusal for a
+   card the daemon no longer has never claims it is "still pending". A request that never left the
+   device still fails as before.
+
+### Consequences
+
+- A phone that loses its relay for a moment while Stop, Approve, Pin or Rename is pressed ends up
+  with the state the person asked for, no false failure, and no undoing of a change made on
+  another device meanwhile.
+- Both memories are per daemon process: a copy resent after the daemon restarted runs again (an
+  action) or is refused as "not pending" (an answer, whose card already shows its replayed
+  outcome).
+- A copy whose first one never arrived lands when it arrives, as a slow first copy would; only a
+  permission change is held back from that (point 3).
+- Two different devices answering the same remote subagent card at the same moment can still both
+  reach the other computer; each device's own resends cannot.
+- Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
+  not part of this.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,
@@ -16767,6 +16845,96 @@ or a cleared effort makes the person wait for, or Stop, the work first. A cron j
 the stream can be over-held (a recurring job the CLI expired, a job id the result did not name),
 which the ceiling bounds, or missed when a frame is not seen; registering a Stop hook through
 `initialize` to read `session_crons` exactly is a follow-up.
+
+## ADR-229: Settled replies keep one streamed piece, and a thread opens at its newest turns
+
+**Status:** Accepted
+
+A client with no saved copy of a thread (a new phone, a cleared browser, the web app, an outside
+agent) opened it with `get_thread { since_seq: 0 }` and paged forward through every event before
+the last message could render. Every streamed `message_delta` of every finished reply was in
+those pages, although each reply is journaled again whole as `item_completed`; nothing ever
+removed them (only replaced summaries were compacted, ADR-124). Over the relay a months-old thread
+cost hundreds of pages, and the journal grew about twice as fast as the transcript. t3code fixed
+both by compacting superseded streaming rows (#20990, #24267, #29806) and by reading long threads
+from their latest segments in bounded pages (#24589, #26240, #33305).
+
+Decisions:
+
+- **Settled replies keep their first delta.** The background compaction (every 10 minutes, below
+  the same 10,000-event horizon as ADR-124) walks completed messages through their partial index
+  and, for each whose completed text is not empty, removes every `message_delta` of that item in
+  that turn before the completion except the first. Every reader takes the completed text over the
+  streamed one (the client fold, `read_journaled_turns`, handoff, search), so transcripts are
+  unchanged; the first delta keeps the reply's place and time among the turn's tool calls. A reply
+  that never completed, or completed with no text (handoff then reads its deltas), keeps them all.
+  Matching the turn as well as the item id keeps a provider that reuses item ids from losing another
+  reply's first delta. A cursor in `daemon_journal_meta` (`deltas_compacted_through`) moves in the
+  same `BEGIN IMMEDIATE` transaction as each batch, so no stretch is walked twice. A batch walks at
+  most 200 replies and stops once it has removed 10,000 rows, so the journal's only writer is held
+  for tens of milliseconds and a streaming reply's appends barely wait behind it. The partial index
+  `idx_daemon_wire_events_deltas` is built by the first compaction, not at open, like the summary
+  index. A client cached inside a compacted stretch still converges: it replays the completion.
+- **A tail-first read, capability-gated.** `GetThread` gains `tail_turns` and `before_seq`; the
+  answer gains `earlier`; `hello.thread_tail` says a daemon reads them. With `tail_turns: N` the
+  daemon scans the thread newest first (only the type, turn and rewind target of each row) and
+  cuts just after a `turn_completed` where no turn was running, once N turns lie above it. A cut is
+  kept only when the stretch down to the next such point holds no row of a turn above it, so a
+  prompt queued during an earlier run, or a settled turn's late row, pulls the cut below that run.
+  A rewind above the cut moves the cut below the message it removed, so the cut it makes is whole
+  on the client, and only turns a rewind left standing count towards N, so a rewound tail is never
+  only removed turns. A completion followed only by turnless notices (a usage limit or error the
+  daemon writes after settling a turn) is never a cut: the notice stays with its turn. A first tail
+  read also reaches below the oldest approval, question or secret card the thread still waits on
+  (its record's open waits, looked up in the journal by id), since a subagent's card can outlive
+  many of its parent's turns and must be answered from the turn it is in. `earlier = cut + 1`; asking with `before_seq: earlier` and `tail_turns` reads the
+  turns before, and `more` pages work inside a window exactly as before. A first tail read also
+  carries the thread's older guest messages that still wait, since their card sits above the
+  composer, not in a turn. An older daemon ignores the fields and sends the whole range; an older
+  client never sends them.
+- **The client joins pages, it does not refold.** A log built from nothing opens with 20 turns.
+  `loadEarlierTurns` folds the older window on its own and `prependEarlier` puts its turns in front:
+  a turn found on both sides keeps its older place and every item, a settled status wins over a
+  late row's "running", approvals merge, guest messages and in-flight sends stay the log's own, and
+  a provider switch after the cut names the harness of the older turns. Both sides are folded as
+  partial logs: an update whose row lies in turns not read yet (a native task that started many
+  turns ago and finishes now, a secret card answered later) is kept by its row's id, only the
+  newest per row, and applied when its turn joins, so it is neither lost nor shown twice.
+- **What a partial log cannot place, it reads again.** A rewind (live, held during a load, or in a
+  catch-up page) whose message lies before the loaded turns, or one that removes every loaded
+  turn, marks the log stale (`cached`, `truncated`): it stops taking live events and is read again
+  from its newest turns at once when in front, or when its computer comes back to the front.
+- **An older page lands only where it was asked.** Each read carries its own number and the view
+  generation; a computer switch clears the in-flight mark when the log is parked, and a late answer
+  is dropped. A catch-up read does not carry the mark (`liveLog` drops it), and an older page that
+  lands while a load is running, after the log was rebuilt from nothing (a per-log epoch), or after
+  its cut moved, is dropped and the line offers it again. A joined page goes through the kept-logs
+  byte budget like any load. A log with a cut is saved as truncated: after a restart the saved copy
+  is shown, and once connected the thread is read again from the start, which from such a daemon
+  is a new tail read of its newest turns (not the whole thread); older turns load on scroll as
+  before.
+- **The line sits in the padding.** The stream reserves 44 px above its first row for the
+  **Show earlier messages** line instead of adding a row, so turn indices used by the turn
+  shortcuts and Find in thread do not move. It loads when it comes within 400 px of view, says
+  when it is loading, and offers Try again after a failure instead of retrying in a loop. It is one
+  button throughout (`aria-busy`/`aria-disabled` while loading, so keyboard focus stays on it), and
+  an always-mounted polite status region announces loading and failure. The turn shortcuts follow
+  the focused turn by id, so older turns joining above do not move where Next and Previous go on
+  from. An empty partial log (a rewind removed what was read) shows the stream with the line, not
+  the empty view.
+- **Find looks in the whole thread.** When Find in thread opens, or its query changes, on a log
+  with a cut and no match among the loaded turns, it reads older pages until a match turns up or
+  the thread's start is reached. A message search result opens Find with its text, so it lands on
+  its match. When
+  older turns arrive above a reader who is not following the end, the first row on screen is put
+  back at the same distance from the top, re-checked for a few frames while the new rows are
+  measured (their first layout uses the virtualizer's estimate), so the row being read stays put.
+
+Measured with `measure_long_thread_open` (2,000 turns, 60 deltas and one tool call each, framed
+pages of 256 KiB as over the relay): see the pull request for the numbers on the CI box.
+
+Not done here: the transcript export sees only the loaded turns, and Find stops at the first
+match, so stepping back past the oldest loaded match does not read further pages.
 
 ## ADR-230: A pairing link opened from outside the app only offers a computer
 

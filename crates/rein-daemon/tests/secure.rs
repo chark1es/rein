@@ -729,6 +729,8 @@ async fn replay(
                 thread_id: thread_id.clone(),
                 since_seq: since,
                 skip_summaries,
+                tail_turns: None,
+                before_seq: None,
             })
             .await;
         pages += 1;
@@ -834,6 +836,8 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
                     thread_id: thread_id.clone(),
                     since_seq: since,
                     skip_summaries: false,
+                    tail_turns: None,
+                    before_seq: None,
                 })
                 .await;
             match result {
@@ -881,6 +885,8 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
                 thread_id: thread_id.clone(),
                 since_seq: since,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await;
         for frame in &frames {
@@ -1075,6 +1081,8 @@ async fn legacy_rows_replay_whole_and_in_order_over_the_paired_transport() {
                 thread_id: thread_id.clone(),
                 since_seq: since,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await;
         for frame in &frames {

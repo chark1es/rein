@@ -84,7 +84,11 @@
     "retry": "Retry",
     "discard": "Discard",
     "imported": "Imported from {{harness}} · {{time}}",
-    "finished": "Finished {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} est."
+    "finished": "Finished {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} est.",
+    "earlier": "Show earlier messages",
+    "loadingEarlier": "Loading earlier messages…",
+    "earlierFailed": "Couldn't load earlier messages.",
+    "earlierRetry": "Try again"
   },
   "turn": {
     "actions": "Turn actions",
@@ -194,6 +198,7 @@
     "more_other": "+{{count, number}} more",
     "now": "now",
     "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
+    "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
     "alwaysAllow": "Always allow",
     "notAvailable": "Not available yet",
     "deny": "Deny",

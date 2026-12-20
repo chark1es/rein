@@ -125,7 +125,22 @@ since_seq: number,
  * field ignores it and sends them, so a client must still accept
  * them.
  */
-skip_summaries?: boolean, } | { "type": "create_thread", 
+skip_summaries?: boolean, 
+/**
+ * Read only the newest this many turns (ADR-229).
+ *
+ * The answer starts at a point where no turn was running, at or
+ * after `since_seq`, and its `earlier` names the sequence older
+ * events end below. Only a daemon whose `hello` reports
+ * `thread_tail` reads it; an older one sends the whole range.
+ */
+tail_turns?: number, 
+/**
+ * Read only events below this sequence (ADR-229): a page of older
+ * turns, with `tail_turns`, or the rest of one, from `since_seq`.
+ * Only a daemon whose `hello` reports `thread_tail` reads it.
+ */
+before_seq?: number, } | { "type": "create_thread", 
 /**
  * Host that runs the harness.
  */
@@ -318,7 +333,16 @@ enabled: boolean, } | { "type": "interrupt",
 /**
  * Thread whose turn should stop.
  */
-thread_id: ThreadId, } | { "type": "force_stop_agent", 
+thread_id: ThreadId, 
+/**
+ * The running turn the person saw when they pressed Stop (ADR-210).
+ * While another turn runs, the Stop is answered `Ack` and stops
+ * nothing, so a Stop resent after a reconnect never stops the turn
+ * that took its place. A daemon that reports
+ * `hello.idempotent_actions` honours it; an older one ignores it.
+ * Absent: whatever runs now is stopped, as before.
+ */
+turn_id?: TurnId, } | { "type": "force_stop_agent", 
 /**
  * Thread whose agent should stop.
  */
@@ -2598,4 +2622,12 @@ request_id: string,
 /**
  * Save the values, or decline.
  */
-answer: SecretAnswer, } | { "type": "ping" };
+answer: SecretAnswer, } | { "type": "ping" } | { "type": "once", 
+/**
+ * Client-chosen id, the same on every copy of one action.
+ */
+action_id: string, 
+/**
+ * The action.
+ */
+request: ClientRequest, };

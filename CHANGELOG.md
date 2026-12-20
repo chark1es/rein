@@ -7,6 +7,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **A Stop, an approval or a thread action survives a dropped connection.** When the link drops
+  just as you press Stop, Approve, Pin, Settle or Rename, rein asks again on the next connection
+  instead of saying it failed. The computer takes each action once, so a resend never undoes a
+  change made on another device meanwhile, a resent Stop never stops a newer turn or ends a wait,
+  and a permission change is never sent twice. When rein can't tell whether it arrived, it says it
+  may not have been sent, and the thread or the approval card updates by itself if it did
+  (ADR-210).
+
 - **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
   out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing
   off when it keeps failing, instead of leaving the app reconnecting until you quit and reopen
@@ -48,6 +56,16 @@ All notable changes to rein are recorded here. The format follows
   3 seconds if it does not stop (ADR-203).
 
 ### Changed
+
+- **Long threads open fast, on every device.** Opening a thread you have not read on this device
+  now loads its newest 20 turns first; older turns load as you scroll up, behind a quiet **Show
+  earlier messages** line. Before, a new phone, a cleared browser or the web app read every event
+  of the thread before showing the last message. The computer also stops keeping every streamed
+  piece of a finished reply once its whole text is saved, so the journal grows about half as fast
+  and older threads cost less to read. Find in thread, and a message search result, read older
+  turns until the text turns up. An edit made on another device, a waiting subagent question or
+  secret request, and a task that finishes many turns later all show correctly however far back
+  you have scrolled. Computers that are not updated yet still send whole threads (ADR-229).
 
 - **Typing and streaming cost the thread view less.** The thread view, its header and the
   composer are compiled by the React Compiler (annotation mode, ADR-215): a keystroke no longer

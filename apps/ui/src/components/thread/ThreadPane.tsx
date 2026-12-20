@@ -279,8 +279,12 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       : format.time(host?.last_seen ?? summary.last_activity);
   const turns = log?.turns ?? [];
   const pending = log?.pending ?? [];
+  // A log read from its newest turns with none left to show (a rewind
+  // removed them) still has older turns: the stream offers them (ADR-229).
+  const partial = log?.earlier !== undefined;
   const waiting =
     loaded &&
+    !partial &&
     turns.length === 0 &&
     pending.length === 0 &&
     summary.queued_count === 0 &&
@@ -290,7 +294,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     .filter((item): item is ApprovalItem => item.kind === "approval")
     .filter((item) => {
       const status = log?.approvals?.[item.approvalId]?.status ?? "pending";
-      return status === "pending" || status === "sending" || status === "error";
+      return (
+        status === "pending" || status === "sending" || status === "error" || status === "unclear"
+      );
     });
   const firstApproval = pendingApprovals[0];
   const hostName = host?.name ?? summary.host;
@@ -449,7 +455,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           host={host?.name ?? summary.host}
           harness={harnessLabel(summary.harness)}
         />
-      ) : turns.length === 0 && summary.queued_count === 0 ? (
+      ) : turns.length === 0 && summary.queued_count === 0 && !partial ? (
         <div className="q-center-empty">
           <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
             <InboxIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
@@ -493,6 +499,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                     thread={summary}
                     hostName={hostName}
                     approval={firstApproval}
+                    unclear={log?.approvals?.[firstApproval.approvalId]?.status === "unclear"}
                     onReview={() => setApprovalSheetOpen(true)}
                   />
                 ) : null}

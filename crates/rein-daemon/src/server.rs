@@ -2307,6 +2307,12 @@ impl Connection {
             return Some(error_frame(id, error));
         }
 
+        // An action the client may send again after a dropped connection
+        // runs once for its id (ADR-210).
+        if let ClientRequest::Once { action_id, request } = body {
+            return Some(self.handle_once(id, action_id, *request).await);
+        }
+
         // Text generation can take tens of seconds. Run it in its own task so
         // this connection keeps answering everything else, and send the framed
         // reply when it finishes.
@@ -2615,6 +2621,8 @@ impl Connection {
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
+                            thread_tail: true,
+                            idempotent_actions: true,
                         })
                     }
                 }
@@ -2710,6 +2718,8 @@ impl Connection {
                     thread_id,
                     since_seq,
                     skip_summaries,
+                    tail_turns,
+                    before_seq,
                 } => {
                     // A paired transport refuses a frame over 512 KiB and
                     // closes the session. A long replay therefore comes in
@@ -2717,7 +2727,21 @@ impl Connection {
                     // at one page, so each ask reads only that page. A single
                     // event that is itself larger is carried whole in its own
                     // page and split into wire chunks on the way out.
-                    let page = if self.frame_limit().is_some() {
+                    let page = if tail_turns.is_some() || before_seq.is_some() {
+                        // A tail-first read (ADR-229), paged the same way.
+                        self.state
+                            .manager
+                            .get_thread_window(
+                                &thread_id,
+                                since_seq,
+                                before_seq,
+                                tail_turns,
+                                self.frame_limit()
+                                    .map(|_| (THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
+                                skip_summaries,
+                            )
+                            .await
+                    } else if self.frame_limit().is_some() {
                         self.state
                             .manager
                             .get_thread_page(
@@ -2748,6 +2772,7 @@ impl Connection {
                             .collect(),
                         next_seq: snapshot.next_seq,
                         more: snapshot.more,
+                        earlier: snapshot.earlier,
                     })
                     .map_err(crate::threads::ManagerError::into_proto)
                 }
@@ -2951,73 +2976,14 @@ impl Connection {
                         })
                         .map_err(crate::threads::ManagerError::into_proto)
                 }
-                ClientRequest::Interrupt { thread_id } => self
-                    .state
-                    .manager
-                    .interrupt(&thread_id)
-                    .await
-                    .map(|()| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::RespondApproval {
-                    thread_id,
-                    approval_id,
-                    decision,
-                    option_id,
-                } => self
-                    .state
-                    .manager
-                    .respond_approval(
-                        &thread_id,
-                        &approval_id,
-                        decision,
-                        option_id,
-                        self.device_id(),
-                    )
-                    .await
-                    .map(|()| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::SetThreadTab {
-                    thread_id,
-                    tab,
-                    pinned,
-                } => {
-                    // Settling fires the manager's settle hooks, which end the
-                    // guest link (ADR-044) and stop pull-request watches.
-                    self.state
-                        .manager
-                        .set_thread_tab(&thread_id, tab, pinned)
-                        .await
-                        .map(|_| ResponseBody::Ack)
-                        .map_err(crate::threads::ManagerError::into_proto)
-                }
-                ClientRequest::SetThreadRuntimeMode { thread_id, mode } => self
-                    .state
-                    .manager
-                    .set_thread_runtime_mode(&thread_id, mode)
-                    .await
-                    .map(|_| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::SetThreadModel { thread_id, model } => self
-                    .state
-                    .manager
-                    .set_thread_model(&thread_id, model)
-                    .await
-                    .map(|_| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::SetThreadReasoningEffort { thread_id, effort } => self
-                    .state
-                    .manager
-                    .set_thread_reasoning_effort(&thread_id, effort)
-                    .await
-                    .map(|_| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::SetThreadFast { thread_id, fast } => self
-                    .state
-                    .manager
-                    .set_thread_fast(&thread_id, fast)
-                    .await
-                    .map(|_| ResponseBody::Ack)
-                    .map_err(crate::threads::ManagerError::into_proto),
+                // Also run on their own for a `once` copy (ADR-210).
+                request @ (ClientRequest::Interrupt { .. }
+                | ClientRequest::RespondApproval { .. }
+                | ClientRequest::SetThreadTab { .. }
+                | ClientRequest::SetThreadRuntimeMode { .. }
+                | ClientRequest::SetThreadModel { .. }
+                | ClientRequest::SetThreadReasoningEffort { .. }
+                | ClientRequest::SetThreadFast { .. }) => self.thread_action(request).await,
                 ClientRequest::SwitchThreadHarness {
                     thread_id,
                     harness,
@@ -3638,6 +3604,136 @@ impl Connection {
             Ok(body) => response_frame(id, body, self.frame_limit()),
             Err(error) => error_frame(id, error),
         })
+    }
+
+    /// Thread actions answered on the connection's loop: a Stop, an
+    /// approval answer and the thread's settings. A `once` copy runs them
+    /// through here too (ADR-210).
+    async fn thread_action(&self, request: ClientRequest) -> Result<ResponseBody, ProtoError> {
+        match request {
+            ClientRequest::Interrupt { thread_id, turn_id } => self
+                .state
+                .manager
+                .interrupt_observed(&thread_id, turn_id.as_ref())
+                .await
+                .map(|()| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            ClientRequest::RespondApproval {
+                thread_id,
+                approval_id,
+                decision,
+                option_id,
+            } => self
+                .state
+                .manager
+                .respond_approval(
+                    &thread_id,
+                    &approval_id,
+                    decision,
+                    option_id,
+                    self.device_id(),
+                )
+                .await
+                .map(|()| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            ClientRequest::SetThreadTab {
+                thread_id,
+                tab,
+                pinned,
+            } => {
+                // Settling fires the manager's settle hooks, which end the
+                // guest link (ADR-044) and stop pull-request watches.
+                self.state
+                    .manager
+                    .set_thread_tab(&thread_id, tab, pinned)
+                    .await
+                    .map(|_| ResponseBody::Ack)
+                    .map_err(crate::threads::ManagerError::into_proto)
+            }
+            ClientRequest::SetThreadRuntimeMode { thread_id, mode } => self
+                .state
+                .manager
+                .set_thread_runtime_mode(&thread_id, mode)
+                .await
+                .map(|_| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            ClientRequest::SetThreadModel { thread_id, model } => self
+                .state
+                .manager
+                .set_thread_model(&thread_id, model)
+                .await
+                .map(|_| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            ClientRequest::SetThreadReasoningEffort { thread_id, effort } => self
+                .state
+                .manager
+                .set_thread_reasoning_effort(&thread_id, effort)
+                .await
+                .map(|_| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            ClientRequest::SetThreadFast { thread_id, fast } => self
+                .state
+                .manager
+                .set_thread_fast(&thread_id, fast)
+                .await
+                .map(|_| ResponseBody::Ack)
+                .map_err(crate::threads::ManagerError::into_proto),
+            other => Err(not_implemented(&other)),
+        }
+    }
+
+    /// Runs a client action sent wrapped in `once` at most once for its id
+    /// (ADR-210): the first copy runs, and every later copy, on this socket or
+    /// another, gets that copy's answer without running it again.
+    async fn handle_once(&self, id: u64, action_id: String, request: ClientRequest) -> String {
+        if !runs_once(&request) {
+            return error_frame(
+                id,
+                ProtoError::new(
+                    ProtoErrorCode::InvalidRequest,
+                    "only a thread action, a Stop or an approval answer can be sent once",
+                    "Send the request without `once`",
+                ),
+            );
+        }
+        let device = self
+            .device_id()
+            .map(|device| device.as_str().to_owned())
+            .unwrap_or_default();
+        let key = format!("{device}/{action_id}");
+        let fingerprint = serde_json::to_string(&request).unwrap_or_default();
+        let running = loop {
+            match self
+                .state
+                .manager
+                .claim_action(key.clone(), fingerprint.clone())
+            {
+                crate::threads::action_ledger::Claim::Run(running) => break running,
+                crate::threads::action_ledger::Claim::Done(outcome) => {
+                    return outcome_frame(id, *outcome, self.frame_limit());
+                }
+                crate::threads::action_ledger::Claim::Wait(mut first) => {
+                    // Closed when the first copy finished or was cut off.
+                    let _ = first.changed().await;
+                }
+                crate::threads::action_ledger::Claim::Mismatch => {
+                    return error_frame(
+                        id,
+                        ProtoError::new(
+                            ProtoErrorCode::InvalidRequest,
+                            "that action id was already used for another request",
+                            "Send each action with its own id",
+                        ),
+                    );
+                }
+            }
+        };
+        let outcome = match handlers::Service::of(&request) {
+            Some(service) => service.handle(self, request).await,
+            None => self.thread_action(request).await,
+        };
+        running.finish(&outcome);
+        outcome_frame(id, outcome, self.frame_limit())
     }
 
     fn require_device(&self) -> Result<DeviceInfo, ProtoError> {
@@ -4343,6 +4439,42 @@ fn response_frame(id: u64, body: ResponseBody, frame_limit: Option<usize>) -> St
         result: Ok(body),
     })
     .unwrap_or_default()
+}
+
+/// The frame for a `once` copy's answer (ADR-210).
+fn outcome_frame(
+    id: u64,
+    outcome: Result<ResponseBody, ProtoError>,
+    limit: Option<usize>,
+) -> String {
+    match outcome {
+        Ok(body) => response_frame(id, body, limit),
+        Err(error) => error_frame(id, error),
+    }
+}
+
+/// Whether a client may send `request` wrapped in `once` (ADR-210): the
+/// thread actions that set a state, a Stop and an approval answer. Each runs
+/// on the connection's loop and answers there, so its answer can be kept for
+/// a later copy.
+fn runs_once(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::Interrupt { .. }
+            | ClientRequest::RespondApproval { .. }
+            | ClientRequest::PinThread { .. }
+            | ClientRequest::UnpinThread { .. }
+            | ClientRequest::SettleThread { .. }
+            | ClientRequest::UnsettleThread { .. }
+            | ClientRequest::SetThreadTab { .. }
+            | ClientRequest::RenameThread { .. }
+            | ClientRequest::SetThreadRuntimeMode { .. }
+            | ClientRequest::SetThreadModel { .. }
+            | ClientRequest::SetThreadReasoningEffort { .. }
+            | ClientRequest::SetThreadFast { .. }
+            | ClientRequest::SetThreadAutoSettle { .. }
+            | ClientRequest::SetThreadContinueAfterRestart { .. }
+    )
 }
 
 fn error_frame(id: u64, error: ProtoError) -> String {
@@ -5393,6 +5525,114 @@ mod tests {
         );
         pings.hello.store(true, Ordering::Release);
         assert!(pings.answer(&text).is_some());
+    }
+
+    /// One `once` request on its own connection, as a client resending
+    /// after a drop opens a new one (ADR-210).
+    async fn send_once(
+        state: &AppState,
+        id: u64,
+        action_id: &str,
+        request: ClientRequest,
+    ) -> Result<ResponseBody, ProtoError> {
+        let (mut connection, _rx) = replay_connection(state, 8);
+        let text = serde_json::to_string(&ClientFrame {
+            id,
+            body: ClientRequest::Once {
+                action_id: action_id.into(),
+                request: Box::new(request),
+            },
+        })
+        .expect("frame");
+        let reply = connection.handle_text(&text).await.expect("a reply");
+        match serde_json::from_str::<ServerFrame>(&reply).expect("a response frame") {
+            ServerFrame::Response { id: got, result } => {
+                assert_eq!(got, id);
+                result
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    /// ADR-210: a resent rename or mode change carries the first copy's id,
+    /// so it is answered with the first copy's answer and never undoes a
+    /// change another device made in between.
+    #[tokio::test]
+    async fn a_resent_action_never_undoes_a_change_made_in_between() {
+        use rein_protocol::RuntimeMode;
+
+        let (_data, state, thread) = replay_fixture().await;
+        wait_for_turn_end(&state, &thread).await;
+        let rename = |title: &str| ClientRequest::RenameThread {
+            thread_id: thread.clone(),
+            title: title.into(),
+        };
+        let phone = send_once(&state, 2, "act_rename", rename("From the phone")).await;
+        assert!(
+            matches!(phone, Ok(ResponseBody::ThreadRenamed { .. })),
+            "{phone:?}"
+        );
+        // The phone never saw that answer. Meanwhile the desktop renames it.
+        state
+            .manager
+            .rename_thread(&thread, "From the desktop")
+            .await
+            .expect("desktop rename");
+        // The phone's resend gets the first answer and changes nothing.
+        let resent = send_once(&state, 3, "act_rename", rename("From the phone")).await;
+        assert_eq!(resent, phone);
+        let summary = state.manager.thread_summary(&thread).await.expect("thread");
+        assert_eq!(summary.title, "From the desktop");
+
+        // A permission raise, a downgrade on another device, then the resend.
+        let raise = ClientRequest::SetThreadRuntimeMode {
+            thread_id: thread.clone(),
+            mode: RuntimeMode::FullAccess,
+        };
+        assert_eq!(
+            send_once(&state, 4, "act_mode", raise.clone()).await,
+            Ok(ResponseBody::Ack)
+        );
+        state
+            .manager
+            .set_thread_runtime_mode(&thread, RuntimeMode::ApprovalRequired)
+            .await
+            .expect("downgrade");
+        assert_eq!(
+            send_once(&state, 5, "act_mode", raise).await,
+            Ok(ResponseBody::Ack)
+        );
+        let summary = state.manager.thread_summary(&thread).await.expect("thread");
+        assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
+
+        // The same id for another request is refused, never answered.
+        let reused = send_once(&state, 6, "act_mode", rename("Something else")).await;
+        assert!(
+            matches!(&reused, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
+            "{reused:?}"
+        );
+        // Only thread actions, a Stop and an approval answer run once.
+        let read = send_once(&state, 7, "act_read", ClientRequest::ListHosts).await;
+        assert!(
+            matches!(&read, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
+            "{read:?}"
+        );
+        let nested = send_once(
+            &state,
+            8,
+            "act_nested",
+            ClientRequest::Once {
+                action_id: "act_inner".into(),
+                request: Box::new(rename("Nested")),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&nested, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
+            "{nested:?}"
+        );
+        let summary = state.manager.thread_summary(&thread).await.expect("thread");
+        assert_eq!(summary.title, "From the desktop");
     }
 
     /// ADR-204: the list names the journal head it was read at, read before
