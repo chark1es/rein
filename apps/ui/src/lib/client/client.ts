@@ -21,6 +21,7 @@ import type {
 } from "@/gen";
 
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
+import { DaemonClock } from "./daemonClock";
 
 /** An agent's call for a desktop app's browser tabs (ADR-148). */
 export type BrowserCall = { callId: number; threadId: string; op: BrowserOp };
@@ -1224,6 +1225,8 @@ export class ReinClient {
    * waits behind whatever request the daemon is running.
    */
   private pingSupported = false;
+  /** How far the daemon's clock runs from this device's (`hello.daemon_now`). */
+  private readonly clock = new DaemonClock();
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1810,6 +1813,41 @@ export class ReinClient {
     }
   }
 
+  /**
+   * Whether this connection can take a request within `waitMs`: at once while
+   * its session is up, after a reconnect that finishes in time, and `false`
+   * for one that is offline, stopped or still reconnecting when the time is
+   * up. A request on its own waits out its whole timeout instead; an action
+   * sent to several computers asks this first, so one that is asleep or
+   * re-dialing is named as not reached rather than holding the others' answer
+   * (T3's "no longer wait on an unreachable environment").
+   */
+  reachableWithin(waitMs: number): Promise<boolean> {
+    return this.untilHandshaken(waitMs).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /**
+   * This device's `clientMs` (by default now) on the daemon's clock, for
+   * comparing with the times it stamps. The same time when the daemon did
+   * not say its clock.
+   */
+  toDaemonClock(clientMs: number = Date.now()): number {
+    return this.clock.toDaemon(clientMs);
+  }
+
+  /**
+   * A live turn start is stamped by the daemon as it happens, so it says the
+   * daemon's clock is at least there (a clock that caught up after its host
+   * slept).
+   */
+  private observeDaemonTime(event: Event): void {
+    if (event.type !== "turn_started") return;
+    this.clock.observe(Date.parse(event.started_at), Date.now());
+  }
+
   private notConnected(): ReinRequestError {
     return new ReinRequestError(clientProto("internal", "notConnected"));
   }
@@ -2034,6 +2072,7 @@ export class ReinClient {
     // The socket this hello runs on; a later attempt may replace it.
     const transport = this.transport;
     try {
+      const helloSentAt = Date.now();
       const helloPromise = this.request(
         {
           type: "hello",
@@ -2108,6 +2147,12 @@ export class ReinClient {
       if (hello.type !== "hello") {
         throw new ReinRequestError(clientProto("internal", "helloUnexpected"));
       }
+      // Read before anything else waits, so the window is the round trip.
+      this.clock.record({
+        daemonNowMs: hello.daemon_now ? Date.parse(hello.daemon_now) : undefined,
+        requestedAtMs: helloSentAt,
+        receivedAtMs: Date.now(),
+      });
       // Pushes from here on belong to this hello's ready, until it is sent.
       this.holdingAvailable = true;
       this.heldAvailable = undefined;
@@ -2694,6 +2739,7 @@ export class ReinClient {
       }
       if (frame.seq <= this.lastSeq) return;
       this.lastSeq = frame.seq;
+      this.observeDaemonTime(frame.event);
       emit(this.eventListeners, { seq: frame.seq, event: frame.event });
     }
   }
@@ -2731,6 +2777,7 @@ export class ReinClient {
       if (envelope.seq <= this.lastSeq && !isNotificationEvent(envelope.event)) continue;
       this.lastSeq = Math.max(this.lastSeq, envelope.seq);
       const isReplay = !firstConnect && (historyThrough === null || envelope.seq <= historyThrough);
+      if (!isReplay) this.observeDaemonTime(envelope.event);
       const replayed: EventEnvelope = {
         seq: envelope.seq,
         event: envelope.event,

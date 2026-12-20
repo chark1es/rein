@@ -454,7 +454,16 @@ fs_search_cancel?: boolean,
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
  */
-ping?: boolean, } | { "type": "host_update", 
+ping?: boolean, 
+/**
+ * The daemon's clock when it answered. A client keeps how far it
+ * runs from its own clock and compares the daemon's timestamps (a
+ * message's age, the queued-turn window) on the daemon's clock, so
+ * a computer whose clock is off (a WSL or VM clock after the host
+ * slept) is not misread. An older daemon omits it; the client then
+ * compares on its own clock, as before.
+ */
+daemon_now?: string, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

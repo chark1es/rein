@@ -685,6 +685,25 @@ async fn rejects_missing_and_wrong_tokens() {
 }
 
 #[tokio::test]
+async fn hello_says_the_daemons_clock() {
+    // A client compares the daemon's timestamps on the daemon's clock, so a
+    // computer whose clock is off is not misread: the hello says what it is.
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    let before = chrono::Utc::now();
+    let hello = client.hello().await;
+    let after = chrono::Utc::now();
+    match hello {
+        ResponseBody::Hello { daemon_now, .. } => {
+            let now = daemon_now.expect("this daemon says its clock");
+            assert!(before <= now && now <= after, "stamped while answering");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn hello_says_this_machines_load() {
     // Every new daemon reports its load (ADR-140), so a client knows it can
     // show the notice and offer Stop.

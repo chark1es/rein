@@ -39,15 +39,27 @@ export type ThreadMenuModel = {
 
 export function threadMenuModel(
   thread: ThreadSummary,
-  options: { now: number; lifecycle: boolean },
+  options: {
+    now: number;
+    lifecycle: boolean;
+    /**
+     * `now` on the clock of the daemon that holds the thread
+     * (`threadDaemonNow`), which the queued-turn window is measured on. `now`
+     * when it is not given.
+     */
+    daemonNow?: number;
+  },
 ): ThreadMenuModel {
   const settled = isSettled(thread);
+  // Still on this device's clock, though the daemon enforces the wake on its
+  // own (it refuses a past `until` and drops `snoozed_until` once its clock
+  // passes it): with skew, Wake shows that much early or late. A follow-up.
   const snoozed = isSnoozed(thread, options.now);
   return {
     pin: thread.pinned ? "unpin" : "pin",
     settle: settled ? "unsettle" : "settle",
     snooze: snoozed ? "wake" : "snooze",
-    snoozeDisabled: !snoozed && !canSnooze(thread, options.now),
+    snoozeDisabled: !snoozed && !canSnooze(thread, options.daemonNow ?? options.now),
     autoSettle: options.lifecycle ? (thread.auto_settle_disabled_at ? "never" : "follow") : null,
     share: !settled,
     rowAction: snoozed

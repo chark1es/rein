@@ -131,6 +131,12 @@ export type BulkTarget = {
   readonly id: string;
   readonly thread: ThreadSummary;
   readonly lifecycle: boolean;
+  /**
+   * The plan's `now` on the clock of the thread's own daemon
+   * (`threadDaemonNow`), for the windows that daemon measures. The plan's
+   * `now` when it is not given.
+   */
+  readonly daemonNow?: number;
 };
 
 /**
@@ -151,11 +157,14 @@ export function planBulk(targets: readonly BulkTarget[], options: { now: number 
     pin: [],
     unpin: [],
   };
-  for (const { id, thread, lifecycle } of targets) {
+  for (const { id, thread, lifecycle, daemonNow } of targets) {
     if (isSettled(thread)) plan.unsettle.push(id);
     else if (!(lifecycle && settleRefused(thread))) plan.settle.push(id);
+    // Still on this device's clock, though the daemon enforces the wake on its
+    // own (it refuses a past `until` and drops `snoozed_until` once its clock
+    // passes it): with skew, Wake shows that much early or late. A follow-up.
     if (isSnoozed(thread, options.now)) plan.wake.push(id);
-    else if (canSnooze(thread, options.now)) plan.snooze.push(id);
+    else if (canSnooze(thread, daemonNow ?? options.now)) plan.snooze.push(id);
     if (moveClosed(thread)) continue;
     if (thread.pinned) plan.unpin.push(id);
     else plan.pin.push(id);

@@ -5063,6 +5063,20 @@ export function threadLifecycleFor(id: string, state: AppState = getState()): bo
 }
 
 /**
+ * This device's `clientNow` on the clock of the daemon that holds the thread
+ * (its hello's `daemon_now`), for comparing with the times that daemon
+ * stamped: a message's age, the queued-turn window. `clientNow` itself when
+ * that daemon did not say its clock or is not connected.
+ */
+export function threadDaemonNow(
+  id: string,
+  clientNow: number,
+  state: AppState = getState(),
+): number {
+  return threadTarget(id, state).client?.toDaemonClock?.(clientNow) ?? clientNow;
+}
+
+/**
  * Whether the daemon takes a drag's whole move as one request and keeps the
  * shared snooze options (`thread_lifecycle` 3). Dragging, Move up and down
  * and Arrange threads need it, so a refused drop never leaves half a move.
