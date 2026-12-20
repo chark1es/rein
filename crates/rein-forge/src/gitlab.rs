@@ -27,7 +27,7 @@ use crate::common::{
     validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::{ForgeHttp, header_u64, next_link};
+use crate::http::{ForgeHttp, header_u64};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
@@ -107,7 +107,7 @@ impl GitLabClient {
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("invalid GitLab list".into()))?;
             values.extend(array.iter().cloned());
-            next = next_link(&headers);
+            next = self.http.next_page(&headers, &current)?;
             if next.is_none()
                 && (header_u64(&headers, "x-total")
                     .is_some_and(|total| total > values.len() as u64)
@@ -176,7 +176,7 @@ impl GitLabClient {
                     max_pages = usize::try_from(pages).map_err(|_| incomplete())?;
                 }
             }
-            next = next_link(&headers);
+            next = self.http.next_page(&headers, &current)?;
             if next.is_none()
                 && (total.is_some_and(|count| count != values.len() as u64)
                     || header_u64(&headers, "x-next-page").is_some_and(|page| page > 0))

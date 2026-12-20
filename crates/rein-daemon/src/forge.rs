@@ -168,6 +168,10 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
             ProtoErrorCode::Internal,
             "Check the workspace and the daemon log",
         ),
+        ForgeError::TooLarge(_) => (
+            ProtoErrorCode::Unsupported,
+            "Open it on the forge's website instead",
+        ),
     };
     ProtoError::new(code, message, hint)
 }

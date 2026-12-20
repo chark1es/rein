@@ -53,6 +53,9 @@ const ORDINARY_WAIT_CAP: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const ORDINARY_WAIT_CAP: Duration = Duration::from_secs(5);
 
+/// The largest response body any forge request reads.
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// How long a cached ETag response is trusted before an unconditional GET.
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -71,8 +74,65 @@ pub struct ForgeHttp {
     /// them is redacted before the message leaves this client.
     secrets: Vec<String>,
     accept: String,
+    /// Origins (scheme, host, port) this account's credential may be sent
+    /// to: the web base and the forge's API base. A request anywhere else
+    /// goes out without the credential's header, or not at all.
+    origins: Vec<Origin>,
     cache: Mutex<HashMap<String, CachedResponse>>,
     limiter: RateLimiter,
+}
+
+/// A URL's origin: lowercased scheme and host, and the effective port.
+type Origin = (String, String, Option<u16>);
+
+fn origin_of(url: &url::Url) -> Option<Origin> {
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default(),
+    ))
+}
+
+/// Shows only a URL's origin, so an error never repeats a path or a query.
+fn origin_label(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(url) => {
+            let host = url.host_str().unwrap_or("?");
+            match url.port() {
+                Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                None => format!("{}://{host}", url.scheme()),
+            }
+        }
+        Err(_) => "an unparseable URL".into(),
+    }
+}
+
+/// Most redirects one request follows, all on its own origin.
+const MAX_REDIRECTS: usize = 10;
+
+/// The redirect policy every forge client uses.
+///
+/// reqwest strips only `Authorization`, `Cookie` and their proxy kin on a
+/// cross-host redirect, so GitLab's `PRIVATE-TOKEN` would follow a 301 from a
+/// moved or misconfigured instance to wherever it points. A redirect is
+/// followed only while it stays on the origin it came from; any other one
+/// stops, and the 3xx reaches the caller as an error.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let stays = attempt
+            .previous()
+            .last()
+            .and_then(origin_of)
+            .is_some_and(|previous| origin_of(attempt.url()) == Some(previous));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 struct CachedResponse {
@@ -109,8 +169,21 @@ impl ForgeHttp {
         let client = reqwest::Client::builder()
             .user_agent(concat!("rein-forge/", env!("CARGO_PKG_VERSION")))
             .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .redirect(redirect_policy())
             .build()
             .map_err(|error| ForgeError::Network(error.to_string()))?;
+        let base_url = base_url.trim_end_matches('/');
+        let mut origins = Vec::new();
+        for url in [
+            base_url.to_owned(),
+            crate::remote::api_base_url(forge, base_url),
+        ] {
+            if let Some(origin) = url::Url::parse(&url).ok().as_ref().and_then(origin_of)
+                && !origins.contains(&origin)
+            {
+                origins.push(origin);
+            }
+        }
         let auth = match auth {
             Some((name, value)) => {
                 let value = HeaderValue::from_str(&value).map_err(|_| {
@@ -128,10 +201,11 @@ impl ForgeHttp {
         Ok(Self {
             client,
             forge,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.to_owned(),
             auth,
             secrets,
             accept: accept.to_owned(),
+            origins,
             cache: Mutex::new(HashMap::new()),
             limiter: RateLimiter::new(forge, requests_per_minute.max(1)),
         })
@@ -178,7 +252,7 @@ impl ForgeHttp {
         conditional: bool,
         content_type: Option<&str>,
     ) -> Result<HttpResponse> {
-        self.limiter.acquire().await?;
+        self.limiter.acquire(resource_for(url)).await?;
         self.send(method, url, body, conditional, content_type, None)
             .await
     }
@@ -199,7 +273,9 @@ impl ForgeHttp {
         budget: Duration,
     ) -> Result<HttpResponse> {
         let started = Instant::now();
-        self.limiter.acquire_within(budget).await?;
+        self.limiter
+            .acquire_within(resource_for(url), budget)
+            .await?;
         let left = budget.saturating_sub(started.elapsed());
         if left.is_zero() {
             return Err(ForgeError::Network(
@@ -209,6 +285,35 @@ impl ForgeHttp {
         let timeout = left.min(DEFAULT_REQUEST_TIMEOUT);
         self.send(method, url, body, conditional, None, Some(timeout))
             .await
+    }
+
+    /// Whether this account's credential may go to `url`: its origin is the
+    /// forge's web or API origin, and it carries no userinfo of its own.
+    pub fn may_send_credentials(&self, url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && origin_of(&parsed).is_some_and(|origin| self.origins.contains(&origin))
+    }
+
+    /// The next page a `Link` header names, refusing one on another origin
+    /// than the page it came from.
+    ///
+    /// A forge behind a proxy with a wrong external URL, or a hostile one,
+    /// could point the next page anywhere; following it would send the
+    /// account's credential there. Stopping silently would make a truncated
+    /// list look complete, so it is an error.
+    pub fn next_page(&self, headers: &HeaderMap, current: &str) -> Result<Option<String>> {
+        match next_link(headers) {
+            Some(next) if !same_origin(&next, current) => Err(ForgeError::Parse(format!(
+                "{} pointed the next page at another host ({}); rein stopped reading the list",
+                self.forge.display_name(),
+                origin_label(&next)
+            ))),
+            next => Ok(next),
+        }
     }
 
     /// Sends one prepared request, applying conditional GET and caching.
@@ -230,6 +335,15 @@ impl ForgeHttp {
             },
         );
         if let Some((name, value)) = &self.auth {
+            // Defence in depth behind every caller's own same-origin checks:
+            // the token only ever goes to the host it was configured for.
+            if !self.may_send_credentials(url) {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "rein refused to send this {} account's token to {}",
+                    self.forge.display_name(),
+                    origin_label(url)
+                )));
+            }
             request = request.header(name, value);
         }
 
@@ -262,8 +376,11 @@ impl ForgeHttp {
 
         let status = response.status();
         let headers = response.headers().clone();
-        self.limiter.observe(&headers);
+        let resource = resource_for(url);
 
+        if status == StatusCode::NOT_MODIFIED {
+            self.limiter.observe(resource, &headers, true);
+        }
         if status == StatusCode::NOT_MODIFIED
             && conditional
             && method == Method::GET
@@ -279,22 +396,32 @@ impl ForgeHttp {
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
+            self.limiter.observe(resource, &headers, true);
             return Err(self.rate_limited(&headers, "the forge returned 429"));
-        }
-        if status == StatusCode::FORBIDDEN
-            && let Some(error) = self.forbidden_rate_limit(&headers)
-        {
-            return Err(error);
         }
 
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
-        let body = response
-            .text()
-            .await
-            .map_err(|error| ForgeError::Network(self.sanitize(&error.to_string())))?;
+        let body = match self.read_body(response, MAX_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => {
+                self.limiter
+                    .observe(resource, &headers, status != StatusCode::FORBIDDEN);
+                return Err(error);
+            }
+        };
+
+        if status == StatusCode::FORBIDDEN {
+            let error = self.forbidden_rate_limit_in(&headers, &body);
+            self.limiter.observe(resource, &headers, error.is_some());
+            if let Some(error) = error {
+                return Err(error);
+            }
+        } else {
+            self.limiter.observe(resource, &headers, true);
+        }
 
         if method == Method::GET
             && status.is_success()
@@ -423,6 +550,22 @@ impl ForgeHttp {
                 ForgeError::Conflict(message)
             }
             StatusCode::BAD_REQUEST => ForgeError::InvalidRequest(message),
+            // Only a redirect to another origin reaches here: one on the same
+            // origin is followed (see [`redirect_policy`]).
+            status if status.is_redirection() => ForgeError::Http {
+                status: status.as_u16(),
+                message: format!(
+                    "{} redirected to another host ({}); rein does not send the account's \
+                     token there. If the forge moved, update the account's URL",
+                    self.forge.display_name(),
+                    response
+                        .headers
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(origin_label)
+                        .unwrap_or_else(|| "an unnamed location".into())
+                ),
+            },
             status if status.is_server_error() => ForgeError::Network(format!(
                 "{} returned HTTP {}: {message}",
                 self.forge.display_name(),
@@ -435,13 +578,54 @@ impl ForgeHttp {
         }
     }
 
-    /// Maps a failed response to a rate-limit error when its headers say so.
-    pub fn forbidden_rate_limit(&self, headers: &HeaderMap) -> Option<ForgeError> {
-        let remaining = header_u64(headers, "x-ratelimit-remaining");
-        if remaining != Some(0) && headers.get(RETRY_AFTER).is_none() {
-            return None;
+    /// Maps a `403` to a rate-limit error when its headers or body say so.
+    ///
+    /// The window must be spent (`x-ratelimit-remaining: 0`), or the body
+    /// must name a limit (GitHub's secondary and abuse limits answer `403`
+    /// with a `Retry-After`). A `Retry-After` alone is not enough: an
+    /// enterprise proxy can send one with an ordinary refusal, which is a
+    /// missing permission, not a wait.
+    pub fn forbidden_rate_limit_in(&self, headers: &HeaderMap, body: &str) -> Option<ForgeError> {
+        let spent = header_u64(headers, "x-ratelimit-remaining") == Some(0);
+        let body = body.to_ascii_lowercase();
+        let named = ["rate limit", "abuse detection", "secondary rate"]
+            .iter()
+            .any(|phrase| body.contains(phrase));
+        (spent || named).then(|| self.rate_limited(headers, "the forge refused the request"))
+    }
+
+    /// Reads a response body, refusing one larger than `max_bytes`.
+    ///
+    /// Read in chunks so an oversized body is dropped as soon as it passes
+    /// the cap, instead of being held whole before anything can look at it.
+    async fn read_body(&self, mut response: reqwest::Response, max_bytes: usize) -> Result<String> {
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(self.too_large(max_bytes));
         }
-        Some(self.rate_limited(headers, "the forge refused the request"))
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| ForgeError::Network(self.sanitize(&error.to_string())))?
+        {
+            if bytes.len() + chunk.len() > max_bytes {
+                return Err(self.too_large(max_bytes));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+    }
+
+    fn too_large(&self, max_bytes: usize) -> ForgeError {
+        ForgeError::TooLarge(format!(
+            "the {} response is larger than the {} MiB rein reads",
+            self.forge.display_name(),
+            max_bytes / (1024 * 1024)
+        ))
     }
 
     fn rate_limited(&self, headers: &HeaderMap, message: &str) -> ForgeError {
@@ -838,7 +1022,65 @@ fn json_escaped(secret: &str) -> String {
     quoted[1..quoted.len() - 1].to_owned()
 }
 
-/// A local token bucket plus the forge's documented remaining quota.
+/// Who is waiting on a request.
+///
+/// A person's click and a background poll share one account's quota. A
+/// background read (a PR watch, the checks poller, the settle sweep) stops
+/// while a little of each window is left, and never sleeps waiting for a
+/// reset, so the person's own requests are never queued behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    /// Someone is waiting for the answer. Spends a window down to zero.
+    #[default]
+    Interactive,
+    /// Nobody is waiting. Fails fast instead of spending the reserve.
+    Background,
+}
+
+tokio::task_local! {
+    static PRIORITY: Priority;
+}
+
+/// Runs `future` with every forge request inside it marked
+/// [`Priority::Background`].
+pub async fn background<F: std::future::Future>(future: F) -> F::Output {
+    PRIORITY.scope(Priority::Background, future).await
+}
+
+/// The priority of the request being made on this task.
+pub fn current_priority() -> Priority {
+    PRIORITY.try_with(|priority| *priority).unwrap_or_default()
+}
+
+/// Share of a window (and of the local token bucket) background reads leave
+/// for interactive ones.
+const BACKGROUND_RESERVE: f64 = 0.10;
+
+/// The longest reset rein stores. A GitHub primary window lasts an hour; a
+/// longer one is a clock that is off, not a forge.
+const MAX_RESET_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// The rate-limit window a request spends before it is sent.
+///
+/// GitHub keeps separate windows per `x-ratelimit-resource`: `core` for
+/// REST, `graphql` for the GraphQL endpoint (in points), and `search` (30 a
+/// minute). Mixing them lets a spent search window block every REST call, or
+/// a GraphQL reply with points left reopen an exhausted REST window. Other
+/// forges have one window, which lands in `core`.
+fn resource_for(url: &str) -> &'static str {
+    let path = url::Url::parse(url)
+        .map(|url| url.path().to_owned())
+        .unwrap_or_default();
+    if path.ends_with("/graphql") {
+        "graphql"
+    } else if path.contains("/search/") {
+        "search"
+    } else {
+        "core"
+    }
+}
+
+/// A local token bucket plus each of the forge's documented windows.
 struct RateLimiter {
     forge: ForgeKind,
     budget: Mutex<Budget>,
@@ -849,8 +1091,71 @@ struct RateLimiter {
 struct Budget {
     tokens: f64,
     last_refill: Instant,
+    windows: HashMap<String, Window>,
+}
+
+/// One documented rate-limit window.
+#[derive(Default)]
+struct Window {
+    /// Requests (or points) left, as last reported.
     remaining: Option<u64>,
+    /// The window's size, when reported.
+    limit: Option<u64>,
+    /// The raw reset the window was reported with; it names the window, so
+    /// a late reply from the same window cannot raise `remaining`.
+    reset_epoch: Option<u64>,
+    /// When the window resets.
     reset_at: Option<Instant>,
+    /// The same reset as a wall-clock time, for the error.
+    reset_wall: Option<DateTime<Utc>>,
+    /// Background reads stay out until the reset once the window dropped
+    /// below the reserve, even if a later reply reports more.
+    reserve_closed: bool,
+    /// A `Retry-After` the forge asked for.
+    blocked_until: Option<Instant>,
+}
+
+impl Window {
+    /// Forgets a window whose reset has passed.
+    fn expire(&mut self, now: Instant) {
+        if self.reset_at.is_some_and(|reset| reset <= now) {
+            *self = Self {
+                blocked_until: self.blocked_until,
+                ..Self::default()
+            };
+        }
+        if self.blocked_until.is_some_and(|until| until <= now) {
+            self.blocked_until = None;
+        }
+    }
+
+    /// How long until the window opens for an interactive request.
+    fn interactive_wait(&self, now: Instant) -> Option<Duration> {
+        let mut wait = self
+            .blocked_until
+            .map(|until| until.saturating_duration_since(now));
+        if self.remaining == Some(0)
+            && let Some(reset) = self.reset_at
+        {
+            let until_reset = reset.saturating_duration_since(now);
+            wait = Some(wait.map_or(until_reset, |wait| wait.max(until_reset)));
+        }
+        wait
+    }
+
+    /// Whether a background read must stay out of this window.
+    fn below_reserve(&self) -> bool {
+        if self.reserve_closed {
+            return true;
+        }
+        match (self.remaining, self.limit) {
+            (Some(remaining), Some(limit)) => {
+                (remaining as f64) < (limit as f64) * BACKGROUND_RESERVE
+            }
+            (Some(remaining), None) => remaining == 0,
+            _ => false,
+        }
+    }
 }
 
 impl RateLimiter {
@@ -861,8 +1166,7 @@ impl RateLimiter {
             budget: Mutex::new(Budget {
                 tokens: capacity,
                 last_refill: Instant::now(),
-                remaining: None,
-                reset_at: None,
+                windows: HashMap::new(),
             }),
             capacity,
             refill_per_second: capacity / 60.0,
@@ -874,9 +1178,10 @@ impl RateLimiter {
     /// The ordinary path: a reset up to a minute away is slept through, and a
     /// further one is refused with [`ForgeError::RateLimited`]. The transfer's
     /// own timeout starts once the wait is over, so a slow reset never eats
-    /// the time a request has to run.
-    async fn acquire(&self) -> Result<()> {
-        self.acquire_bounded(None).await
+    /// the time a request has to run. A [`Priority::Background`] request
+    /// never waits for a reset and leaves the reserve alone.
+    async fn acquire(&self, resource: &str) -> Result<()> {
+        self.acquire_bounded(resource, None).await
     }
 
     /// Takes one request's token, waiting no longer than `budget` in total.
@@ -885,48 +1190,67 @@ impl RateLimiter {
     /// the request fails at once with [`ForgeError::RateLimited`] and the
     /// seconds until the reset, so the caller's deadline is kept and the person
     /// is told when to try again.
-    async fn acquire_within(&self, budget: Duration) -> Result<()> {
-        self.acquire_bounded(Some(budget)).await
+    async fn acquire_within(&self, resource: &str, budget: Duration) -> Result<()> {
+        self.acquire_bounded(resource, Some(budget)).await
     }
 
     /// [`Self::acquire`] and [`Self::acquire_within`] in one loop; `None`
     /// keeps the ordinary wait-then-send timing.
-    async fn acquire_bounded(&self, budget: Option<Duration>) -> Result<()> {
+    async fn acquire_bounded(&self, resource: &str, budget: Option<Duration>) -> Result<()> {
         let started = Instant::now();
+        let background = current_priority() == Priority::Background;
         loop {
             let left = budget.map(|budget| budget.saturating_sub(started.elapsed()));
-            let wait = {
+            let (wait, retry_at) = {
                 let Ok(mut budget) = self.budget.lock() else {
                     return Err(ForgeError::Network("rate limiter poisoned".into()));
                 };
+                let now = Instant::now();
                 let elapsed = budget.last_refill.elapsed().as_secs_f64();
-                budget.last_refill = Instant::now();
+                budget.last_refill = now;
                 budget.tokens =
                     (budget.tokens + elapsed * self.refill_per_second).min(self.capacity);
 
-                let mut retry_wait = None;
-                if budget.remaining == Some(0) {
-                    match budget.reset_at {
-                        Some(reset) if reset <= Instant::now() => {
-                            budget.remaining = None;
-                            budget.reset_at = None;
-                        }
-                        Some(reset) => {
-                            retry_wait = Some(reset.saturating_duration_since(Instant::now()));
-                        }
-                        None => {}
-                    }
+                let window = budget.windows.entry(resource.to_owned()).or_default();
+                window.expire(now);
+                let retry_wait = window.interactive_wait(now);
+                let retry_at = window.reset_wall;
+
+                if background && (retry_wait.is_some() || window.below_reserve()) {
+                    let wait = retry_wait
+                        .or_else(|| window.reset_at.map(|at| at.saturating_duration_since(now)));
+                    return Err(ForgeError::RateLimited {
+                        forge: self.forge,
+                        retry_after_secs: wait.map(|wait| wait.as_secs().max(1)),
+                        retry_at,
+                        message: "background reads paused to keep the rest of the quota for you"
+                            .into(),
+                    });
                 }
 
+                let reserve = if background {
+                    self.capacity * BACKGROUND_RESERVE
+                } else {
+                    0.0
+                };
                 if let Some(wait) = retry_wait {
-                    Some(wait)
-                } else if budget.tokens >= 1.0 {
+                    (Some(wait), retry_at)
+                } else if budget.tokens >= 1.0 + reserve {
                     budget.tokens -= 1.0;
                     return Ok(());
                 } else {
-                    Some(Duration::from_secs_f64(
-                        (1.0 - budget.tokens) / self.refill_per_second,
-                    ))
+                    let wait = Duration::from_secs_f64(
+                        (1.0 + reserve - budget.tokens) / self.refill_per_second,
+                    );
+                    if background {
+                        return Err(ForgeError::RateLimited {
+                            forge: self.forge,
+                            retry_after_secs: Some(wait.as_secs().max(1)),
+                            retry_at: None,
+                            message: "background reads paused to leave requests for you".into(),
+                        });
+                    }
+                    (Some(wait), None)
                 }
             };
 
@@ -935,7 +1259,7 @@ impl RateLimiter {
                     return Err(ForgeError::RateLimited {
                         forge: self.forge,
                         retry_after_secs: Some(wait.as_secs().max(1)),
-                        retry_at: None,
+                        retry_at,
                         message: "the request budget cannot cover the rate-limit wait".into(),
                     });
                 }
@@ -947,7 +1271,7 @@ impl RateLimiter {
                     return Err(ForgeError::RateLimited {
                         forge: self.forge,
                         retry_after_secs: Some(wait.as_secs()),
-                        retry_at: None,
+                        retry_at,
                         message: "the request budget is exhausted".into(),
                     });
                 }
@@ -957,26 +1281,75 @@ impl RateLimiter {
         }
     }
 
-    fn observe(&self, headers: &HeaderMap) {
+    /// Records what a reply said about its window.
+    ///
+    /// The window is the one the reply names (`x-ratelimit-resource`), else
+    /// the one the request was sent against. `retry_after_counts` is false
+    /// for a `403` that is not a rate limit: a proxy's `Retry-After` on an
+    /// ordinary refusal pauses nothing.
+    fn observe(&self, resource: &str, headers: &HeaderMap, retry_after_counts: bool) {
         let Ok(mut budget) = self.budget.lock() else {
             return;
         };
-        if let Some(remaining) = header_u64(headers, "x-ratelimit-remaining") {
-            budget.remaining = Some(remaining);
+        let name = headers
+            .get("x-ratelimit-resource")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(resource)
+            .to_ascii_lowercase();
+        let window = budget.windows.entry(name).or_default();
+        let now = Instant::now();
+        window.expire(now);
+
+        let remaining = header_u64(headers, "x-ratelimit-remaining");
+        let reset = header_u64(headers, "x-ratelimit-reset");
+        if let Some(limit) = header_u64(headers, "x-ratelimit-limit") {
+            window.limit = Some(limit);
         }
-        if let Some(reset) = header_u64(headers, "x-ratelimit-reset") {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|value| value.as_secs())
-                .unwrap_or(0);
-            let wait = reset.saturating_sub(now).min(300);
-            budget.reset_at = Some(Instant::now() + Duration::from_secs(wait));
-        }
-        if headers.get(RETRY_AFTER).is_some() {
-            budget.remaining = Some(0);
-            if let Some(seconds) = retry_after(headers) {
-                budget.reset_at = Some(Instant::now() + Duration::from_secs(seconds.min(300)));
+        match (remaining, reset) {
+            (Some(remaining), Some(epoch)) => {
+                if window.reset_epoch == Some(epoch) {
+                    // The same window: replies can arrive out of order, so a
+                    // late one never raises what is left.
+                    window.remaining =
+                        Some(window.remaining.map_or(remaining, |old| old.min(remaining)));
+                } else {
+                    *window = Window {
+                        limit: window.limit,
+                        blocked_until: window.blocked_until,
+                        remaining: Some(remaining),
+                        reset_epoch: Some(epoch),
+                        ..Window::default()
+                    };
+                }
+                let wall = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|value| value.as_secs())
+                    .unwrap_or(0);
+                let wait = Duration::from_secs(epoch.saturating_sub(wall)).min(MAX_RESET_WAIT);
+                window.reset_at = Some(now + wait);
+                window.reset_wall = i64::try_from(epoch)
+                    .ok()
+                    .and_then(|seconds| Utc.timestamp_opt(seconds, 0).single());
             }
+            (Some(remaining), None) => window.remaining = Some(remaining),
+            (None, _) => {}
+        }
+        if window.reset_at.is_some()
+            && let (Some(remaining), Some(limit)) = (window.remaining, window.limit)
+            && (remaining as f64) < (limit as f64) * BACKGROUND_RESERVE
+        {
+            window.reserve_closed = true;
+        }
+        if retry_after_counts && headers.get(RETRY_AFTER).is_some() {
+            let seconds = retry_after(headers).unwrap_or(60);
+            let until = now + Duration::from_secs(seconds).min(MAX_RESET_WAIT);
+            window.blocked_until = Some(
+                window
+                    .blocked_until
+                    .map_or(until, |current| current.max(until)),
+            );
         }
     }
 }
@@ -1055,6 +1428,55 @@ mod tests {
             "https://token@api.bitbucket.org/2.0/repositories?page=2",
             "https://api.bitbucket.org/2.0"
         ));
+    }
+
+    #[test]
+    fn the_token_only_goes_to_the_forges_web_and_api_origins() {
+        let github = ForgeHttp::new(
+            ForgeKind::GitHub,
+            "https://github.com",
+            auth_header("authorization", "Bearer test-token-value"),
+            "application/json",
+            120,
+        )
+        .unwrap();
+        assert!(github.may_send_credentials("https://api.github.com/repos/a/b"));
+        assert!(github.may_send_credentials("https://github.com/a/b.diff"));
+        assert!(github.may_send_credentials("HTTPS://API.GITHUB.COM:443/user"));
+        assert!(!github.may_send_credentials("https://evil.example/repos/a/b"));
+        assert!(!github.may_send_credentials("http://api.github.com/user"));
+        assert!(!github.may_send_credentials("https://api.github.com:8443/user"));
+        assert!(!github.may_send_credentials("https://user@api.github.com/user"));
+
+        let bitbucket = ForgeHttp::new(
+            ForgeKind::Bitbucket,
+            "https://bitbucket.org",
+            auth_header("authorization", "Bearer test-token-value"),
+            "application/json",
+            120,
+        )
+        .unwrap();
+        assert!(bitbucket.may_send_credentials("https://api.bitbucket.org/2.0/user"));
+        assert!(!bitbucket.may_send_credentials("https://api.github.com/user"));
+    }
+
+    #[tokio::test]
+    async fn a_request_to_another_host_never_carries_the_token() {
+        let client = ForgeHttp::new(
+            ForgeKind::GitLab,
+            "https://gitlab.example",
+            auth_header("private-token", "test-token-value"),
+            "application/json",
+            120,
+        )
+        .unwrap();
+        // Refused before anything is sent: nothing listens on this port.
+        let error = client
+            .get_json("http://127.0.0.1:9/api/v4/user")
+            .await
+            .expect_err("refused");
+        assert!(matches!(error, ForgeError::InvalidRequest(_)), "{error:?}");
+        assert!(error.to_string().contains("http://127.0.0.1:9"), "{error}");
     }
 
     #[test]
@@ -1451,18 +1873,19 @@ mod tests {
         let limiter = RateLimiter::new(ForgeKind::GitHub, 120);
         {
             let mut budget = limiter.budget.lock().expect("limiter");
-            budget.remaining = Some(0);
-            budget.reset_at = Some(Instant::now() + Duration::from_millis(250));
+            let window = budget.windows.entry("core".into()).or_default();
+            window.remaining = Some(0);
+            window.reset_at = Some(Instant::now() + Duration::from_millis(250));
         }
         let error = limiter
-            .acquire_within(Duration::from_millis(50))
+            .acquire_within("core", Duration::from_millis(50))
             .await
             .expect_err("the budget cannot cover the wait");
         assert!(matches!(error, ForgeError::RateLimited { .. }), "{error:?}");
 
         let started = Instant::now();
         limiter
-            .acquire()
+            .acquire("core")
             .await
             .expect("an ordinary request waits instead of failing fast");
         assert!(
@@ -1573,5 +1996,279 @@ mod tests {
             elapsed > DEFAULT_REQUEST_TIMEOUT,
             "the request gave up on a wait longer than its transfer timeout: {elapsed:?}"
         );
+    }
+    fn reset_in(seconds: u64) -> String {
+        (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            + seconds)
+            .to_string()
+    }
+
+    fn github(server: &wiremock::MockServer) -> ForgeHttp {
+        ForgeHttp::new(
+            ForgeKind::GitHub,
+            &server.uri(),
+            auth_header("authorization", "Bearer test-token-value"),
+            "application/json",
+            120,
+        )
+        .unwrap()
+    }
+
+    fn window_reply(
+        resource: &str,
+        remaining: u64,
+        limit: u64,
+        reset: &str,
+    ) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"ok": true}))
+            .append_header("x-ratelimit-resource", resource)
+            .append_header("x-ratelimit-remaining", remaining.to_string().as_str())
+            .append_header("x-ratelimit-limit", limit.to_string().as_str())
+            .append_header("x-ratelimit-reset", reset)
+    }
+
+    /// A spent search window (30 a minute) must not stop REST calls, and a
+    /// GraphQL reply with points left must not reopen a spent REST window.
+    #[tokio::test]
+    async fn search_graphql_and_rest_windows_are_kept_apart() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let reset = reset_in(600);
+        Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .respond_with(window_reply("search", 0, 30, &reset))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/a/b"))
+            .respond_with(window_reply("core", 0, 5000, &reset))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .respond_with(window_reply("graphql", 4900, 5000, &reset))
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let base = server.uri();
+
+        client
+            .get_json(&format!("{base}/api/v3/search/issues?q=x"))
+            .await
+            .expect("search");
+        let started = Instant::now();
+        client
+            .get_json(&format!("{base}/api/v3/repos/a/b"))
+            .await
+            .expect("a spent search window leaves REST alone");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // REST is now spent too; GraphQL has points left in its own window.
+        client
+            .post_json(&format!("{base}/api/graphql"), &Value::Null)
+            .await
+            .expect("graphql");
+        let error = client
+            .get_json(&format!("{base}/api/v3/repos/a/b"))
+            .await
+            .expect_err("the GraphQL reply did not reopen REST");
+        assert!(
+            matches!(
+                error,
+                ForgeError::RateLimited {
+                    retry_at: Some(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        client
+            .post_json(&format!("{base}/api/graphql"), &Value::Null)
+            .await
+            .expect("GraphQL still has its own points");
+    }
+
+    /// Background reads stop while a tenth of the window is left; the
+    /// person's own request still goes out.
+    #[tokio::test]
+    async fn background_reads_leave_the_reserve_for_interactive_ones() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(window_reply("core", 450, 5000, &reset_in(600)))
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/repos/a/b", server.uri());
+        client.get_json(&url).await.expect("first read");
+
+        let started = Instant::now();
+        let error = background(client.get_json(&url))
+            .await
+            .expect_err("9% left: background stays out");
+        assert!(
+            matches!(error, ForgeError::RateLimited { retry_after_secs: Some(seconds), .. } if seconds > 500),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "background slept"
+        );
+        client.get_json(&url).await.expect("interactive goes out");
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(
+            requests.len(),
+            2,
+            "the background read never reached the forge"
+        );
+    }
+
+    /// Once a window drops below the reserve it stays closed to background
+    /// reads until its reset, even if a late reply from the same window
+    /// reports more; a late reply never raises what is left either.
+    #[tokio::test]
+    async fn a_late_reply_from_the_same_window_does_not_reopen_it() {
+        let limiter = RateLimiter::new(ForgeKind::GitHub, 120);
+        let reset = reset_in(600);
+        let headers = |remaining: u64| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-ratelimit-remaining",
+                HeaderValue::from_str(&remaining.to_string()).unwrap(),
+            );
+            headers.insert("x-ratelimit-limit", HeaderValue::from_static("5000"));
+            headers.insert("x-ratelimit-reset", HeaderValue::from_str(&reset).unwrap());
+            headers
+        };
+        limiter.observe("core", &headers(100), true);
+        limiter.observe("core", &headers(4000), true);
+        {
+            let budget = limiter.budget.lock().unwrap();
+            let window = &budget.windows["core"];
+            assert_eq!(window.remaining, Some(100));
+            assert!(window.reserve_closed);
+        }
+        let error = background(limiter.acquire("core"))
+            .await
+            .expect_err("closed");
+        assert!(matches!(error, ForgeError::RateLimited { .. }), "{error:?}");
+        limiter
+            .acquire("core")
+            .await
+            .expect("interactive still goes out");
+    }
+
+    /// A proxy's `403` with a `Retry-After` and no rate-limit headers or
+    /// wording is a refusal, not a limit, and pauses nothing.
+    #[tokio::test]
+    async fn a_proxy_403_with_retry_after_is_not_a_rate_limit() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .append_header("retry-after", "120")
+                    .set_body_string("Access denied by the corporate proxy"),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/repos/a/b", server.uri());
+        let error = client.get_json(&url).await.expect_err("403");
+        assert!(matches!(error, ForgeError::Forbidden { .. }), "{error:?}");
+        let started = Instant::now();
+        let error = client.get_json(&url).await.expect_err("403 again");
+        assert!(matches!(error, ForgeError::Forbidden { .. }), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the 403 paused the client"
+        );
+    }
+
+    /// GitHub's secondary limit is a `403` whose body names it.
+    #[tokio::test]
+    async fn a_403_naming_a_secondary_limit_is_a_rate_limit() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .append_header("retry-after", "30")
+                    .set_body_json(
+                        serde_json::json!({"message": "You have exceeded a secondary rate limit."}),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let error = client
+            .get_json(&format!("{}/api/v3/repos/a/b", server.uri()))
+            .await
+            .expect_err("limited");
+        assert!(
+            matches!(
+                error,
+                ForgeError::RateLimited {
+                    retry_after_secs: Some(30),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A background read never waits on the local token bucket either: below
+    /// the reserve it fails at once.
+    #[tokio::test]
+    async fn background_reads_do_not_drain_the_local_bucket() {
+        let limiter = RateLimiter::new(ForgeKind::GitHub, 10);
+        for _ in 0..9 {
+            background(limiter.acquire("core"))
+                .await
+                .expect("above the reserve");
+        }
+        let started = Instant::now();
+        background(limiter.acquire("core"))
+            .await
+            .expect_err("the last token is the person's");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        limiter.acquire("core").await.expect("interactive takes it");
+    }
+
+    /// An oversized body is refused instead of held.
+    #[tokio::test]
+    async fn an_oversized_body_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(2048)))
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let response = client
+            .client
+            .get(format!("{}/big", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let error = client
+            .read_body(response, 1024)
+            .await
+            .expect_err("too large");
+        assert!(matches!(error, ForgeError::TooLarge(_)), "{error:?}");
     }
 }

@@ -103,13 +103,13 @@ impl GitHubClient {
                 .http
                 .request(Method::GET, &current, None, false)
                 .await?;
-            let headers = response.headers.clone();
+            let following = self.http.next_page(&response.headers, &current)?;
             let value = self.http.json(response)?;
             let Some(array) = value.as_array() else {
                 break;
             };
             values.extend(array.iter().cloned());
-            next = next_link(&headers);
+            next = following;
         }
         Ok(values)
     }
@@ -307,7 +307,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 .http
                 .request(Method::GET, &current, None, false)
                 .await?;
-            next = next_link(&response.headers);
+            next = self.http.next_page(&response.headers, &current)?;
             let value = match self.http.json(response) {
                 Ok(value) => value,
                 Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) if page == 1 => {

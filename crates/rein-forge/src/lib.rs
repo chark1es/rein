@@ -49,8 +49,8 @@ pub use gitea::GiteaClient;
 pub use github::GitHubClient;
 pub use gitlab::GitLabClient;
 pub use http::{
-    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, next_link, page_of, redact,
-    token_prefixes,
+    DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, Priority, background, current_priority,
+    next_link, page_of, redact, token_prefixes,
 };
 pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, detect_repos,
