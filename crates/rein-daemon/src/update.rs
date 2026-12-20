@@ -62,6 +62,121 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an asset download may take to establish its connection.
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many more times a release request is tried after a brief failure: a
+/// 5xx, 429 or 408 answer, or a body that broke off after the headers. No
+/// answer at all (offline, DNS, refused), a stall, any other 4xx and a
+/// checksum mismatch fail at once.
+const RELEASE_RETRIES: u32 = 3;
+/// The wait before the first retry; it doubles each time (2, 4, 8 s).
+const RELEASE_RETRY_BASE: Duration = Duration::from_secs(2);
+/// The longest `Retry-After` a release request honours.
+const RELEASE_RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
+/// The window a download's throughput is measured over, from its first byte
+/// so a retry's wait is not charged to the link.
+const DOWNLOAD_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Fewer bytes than this in one window is a trickle: the download reconnects
+/// and resumes with `Range`, keeping what it has. Low, because a release
+/// archive is tens of MiB and a slow but steady link must still finish.
+const DOWNLOAD_MIN_BYTES_PER_WINDOW: u64 = 256 * 1024;
+/// How many times one download may reconnect for a trickle. Past it the
+/// download carries on at whatever pace the link gives, bounded only by the
+/// idle timeout, so a link that is slow everywhere still finishes.
+const DOWNLOAD_TRICKLE_RECONNECTS: u32 = 10;
+
+/// How a release request copes with a flaky or slow link (t3code #33896,
+/// #52014).
+#[derive(Clone, Copy, Debug)]
+struct RetryPolicy {
+    /// Retries after a brief failure ([`RELEASE_RETRIES`]).
+    retries: u32,
+    /// The first retry's wait; it doubles each time.
+    base: Duration,
+    /// The longest `Retry-After` honoured.
+    retry_after_cap: Duration,
+    /// The throughput window ([`DOWNLOAD_RATE_WINDOW`]).
+    rate_window: Duration,
+    /// The trickle floor per window ([`DOWNLOAD_MIN_BYTES_PER_WINDOW`]).
+    min_bytes_per_window: u64,
+    /// Trickle reconnects one download may make.
+    trickle_reconnects: u32,
+}
+
+impl RetryPolicy {
+    const DEFAULT: Self = Self {
+        retries: RELEASE_RETRIES,
+        base: RELEASE_RETRY_BASE,
+        retry_after_cap: RELEASE_RETRY_AFTER_CAP,
+        rate_window: DOWNLOAD_RATE_WINDOW,
+        min_bytes_per_window: DOWNLOAD_MIN_BYTES_PER_WINDOW,
+        trickle_reconnects: DOWNLOAD_TRICKLE_RECONNECTS,
+    };
+
+    /// The wait before retry `retry` (from 0): the backoff, or the server's
+    /// `Retry-After` when that is longer, capped.
+    fn wait(&self, retry: u32, retry_after: Option<Duration>) -> Duration {
+        let backoff = self.base.saturating_mul(1u32 << retry.min(16));
+        match retry_after {
+            Some(after) => backoff.max(after.min(self.retry_after_cap)),
+            None => backoff,
+        }
+    }
+}
+
+/// How one release request attempt ended, when it did not succeed.
+enum AttemptError {
+    /// Worth another try after a wait.
+    Brief {
+        error: anyhow::Error,
+        /// What went wrong, for the log: never a body or a URL query.
+        what: String,
+        retry_after: Option<Duration>,
+    },
+    /// The link trickled under the floor: reconnect at once and resume.
+    Trickle,
+    /// Trying again would not help.
+    Final(anyhow::Error),
+}
+
+/// A status worth retrying: the server or something in front of it failed
+/// briefly, or asked to be asked again.
+fn brief_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// A `Retry-After` header, in seconds or as an HTTP date.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+        .to_std()
+        .ok()
+}
+
+/// A `Content-Range` answer: its first byte and the full size, when known.
+fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let first = first.trim().parse::<u64>().ok()?;
+    let last = last.trim().parse::<u64>().ok()?;
+    if last < first {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        total => Some(total.parse::<u64>().ok()?),
+    };
+    Some((first, total))
+}
 /// How long the health probe may take before the daemon counts as unreachable.
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a TCP connect may take before deciding nothing is listening.
@@ -166,6 +281,8 @@ pub struct ReleaseClient {
     downloads: reqwest::Client,
     api_base: String,
     repository: ReleaseRepository,
+    /// Retries, backoff and the trickle floor.
+    retry: RetryPolicy,
 }
 
 impl ReleaseClient {
@@ -213,7 +330,16 @@ impl ReleaseClient {
             downloads,
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             repository,
+            retry: RetryPolicy::DEFAULT,
         })
+    }
+
+    /// The same client with another retry policy, so a test does not wait
+    /// seconds between attempts or a minute for a throughput window.
+    #[cfg(test)]
+    fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// The repository this client reads releases from.
@@ -240,62 +366,276 @@ impl ReleaseClient {
         self.get_release(&url).await
     }
 
+    /// Reads one release's metadata, trying again after a brief failure
+    /// ([`RetryPolicy`]).
     async fn get_release(&self, url: &str) -> Result<ReleaseInfo> {
+        let mut retry = 0;
+        loop {
+            match self.get_release_once(url).await {
+                Ok(release) => return Ok(release),
+                Err(AttemptError::Brief {
+                    what, retry_after, ..
+                }) if retry < self.retry.retries => {
+                    let wait = self.retry.wait(retry, retry_after);
+                    retry += 1;
+                    tracing::warn!(
+                        attempt = retry + 1,
+                        of = self.retry.retries + 1,
+                        wait_ms = wait.as_millis() as u64,
+                        "the release request failed briefly ({what}); retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Err(AttemptError::Brief { error, .. } | AttemptError::Final(error)) => {
+                    return Err(error);
+                }
+                Err(AttemptError::Trickle) => {
+                    bail!("the release request stalled");
+                }
+            }
+        }
+    }
+
+    async fn get_release_once(&self, url: &str) -> Result<ReleaseInfo, AttemptError> {
         let response = self
             .http
             .get(url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await
-            .with_context(|| format!("request {url}"))?;
+            .map_err(|error| {
+                AttemptError::Final(anyhow::Error::new(error).context(format!("request {url}")))
+            })?;
         let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .context("read the release response")?;
+        let wait = retry_after(response.headers());
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                let brief = brief_status(status) || !error.is_timeout();
+                let error = anyhow::Error::new(error).context("read the release response");
+                return Err(if brief {
+                    AttemptError::Brief {
+                        error,
+                        what: "the response broke off".to_owned(),
+                        retry_after: wait,
+                    }
+                } else {
+                    AttemptError::Final(error)
+                });
+            }
+        };
         if !status.is_success() {
-            bail!(
+            let error = anyhow::anyhow!(
                 "GitHub release request failed ({status}): {}",
                 String::from_utf8_lossy(&body).trim()
             );
+            return Err(if brief_status(status) {
+                AttemptError::Brief {
+                    error,
+                    what: status.to_string(),
+                    retry_after: wait,
+                }
+            } else {
+                AttemptError::Final(error)
+            });
         }
-        parse_release_response(&body)
+        parse_release_response(&body).map_err(AttemptError::Final)
     }
 
     /// Downloads one asset, refusing an unreasonably large response.
     ///
     /// The transfer is bounded by an idle timeout, not a total one, so a slow
     /// but healthy link can finish while a stalled connection is abandoned.
+    /// A brief failure (a 5xx, 429 or 408, or a body that broke off) is tried
+    /// again up to [`RELEASE_RETRIES`] times with a growing wait, resuming
+    /// with `Range` from the bytes already received when the server allows
+    /// it. A connection that trickles below [`DOWNLOAD_MIN_BYTES_PER_WINDOW`]
+    /// reconnects and resumes too, without using up those retries
+    /// (t3code #33896, #52014). Whatever arrives is checked against the
+    /// signed checksums afterwards, so a resume can never install other
+    /// bytes.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
-        let response = self
-            .downloads
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("download {url}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("download {url} failed ({status})");
+        let mut held = Vec::new();
+        let mut retry = 0;
+        let mut trickles = 0;
+        loop {
+            let check_rate = trickles < self.retry.trickle_reconnects;
+            match self.download_once(url, &mut held, check_rate).await {
+                Ok(()) => return Ok(held),
+                Err(AttemptError::Trickle) => {
+                    trickles += 1;
+                    tracing::info!(
+                        received = held.len() as u64,
+                        reconnect = trickles,
+                        "the update download is too slow; reconnecting to resume it"
+                    );
+                }
+                Err(AttemptError::Brief {
+                    what, retry_after, ..
+                }) if retry < self.retry.retries => {
+                    let wait = self.retry.wait(retry, retry_after);
+                    retry += 1;
+                    tracing::warn!(
+                        attempt = retry + 1,
+                        of = self.retry.retries + 1,
+                        received = held.len() as u64,
+                        wait_ms = wait.as_millis() as u64,
+                        "the update download failed briefly ({what}); retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Err(AttemptError::Brief { error, .. } | AttemptError::Final(error)) => {
+                    return Err(error);
+                }
+            }
         }
-        if let Some(length) = response.content_length()
-            && length > MAX_DOWNLOAD_BYTES
-        {
-            bail!(
-                "{url} is {length} bytes, larger than the {} MiB update limit",
-                MAX_DOWNLOAD_BYTES / 1024 / 1024
-            );
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .with_context(|| format!("read {url}"))?;
-        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-            bail!(
+    }
+
+    /// One download attempt, appending to `held`: from its end with `Range`
+    /// when it holds bytes, from the start when the server sends the whole
+    /// file again.
+    async fn download_once(
+        &self,
+        url: &str,
+        held: &mut Vec<u8>,
+        check_rate: bool,
+    ) -> Result<(), AttemptError> {
+        let limit = || {
+            AttemptError::Final(anyhow::anyhow!(
                 "{url} is larger than the {} MiB update limit",
                 MAX_DOWNLOAD_BYTES / 1024 / 1024
-            );
+            ))
+        };
+        let start = held.len() as u64;
+        let mut request = self.downloads.get(url);
+        if start > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
         }
-        Ok(bytes.to_vec())
+        let mut response = request.send().await.map_err(|error| {
+            AttemptError::Final(anyhow::Error::new(error).context(format!("download {url}")))
+        })?;
+        let status = response.status();
+        // Nothing after the held bytes: they are the whole file, or the
+        // checksum says they are not.
+        if start > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(());
+        }
+        if !status.is_success() {
+            let error = anyhow::anyhow!("download {url} failed ({status})");
+            return Err(if brief_status(status) {
+                AttemptError::Brief {
+                    error,
+                    what: status.to_string(),
+                    retry_after: retry_after(response.headers()),
+                }
+            } else {
+                AttemptError::Final(error)
+            });
+        }
+        let resumed = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(content_range);
+            match range {
+                Some((first, total)) if first == start => Some(total),
+                _ => {
+                    held.clear();
+                    return Err(AttemptError::Brief {
+                        error: anyhow::anyhow!(
+                            "{url} answered with a part that does not continue the download"
+                        ),
+                        what: "a mismatched partial answer".to_owned(),
+                        retry_after: None,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        // Reconnecting a trickle only helps when the held bytes carry over.
+        let check_rate = check_rate && (resumed.is_some() || start == 0);
+        let total = match resumed {
+            Some(total) => total,
+            None => {
+                held.clear();
+                response.content_length()
+            }
+        };
+        if let Some(total) = total
+            && total > MAX_DOWNLOAD_BYTES
+        {
+            return Err(AttemptError::Final(anyhow::anyhow!(
+                "{url} is {total} bytes, larger than the {} MiB update limit",
+                MAX_DOWNLOAD_BYTES / 1024 / 1024
+            )));
+        }
+
+        // The window starts at the first byte, so the time spent connecting
+        // is not charged to the link.
+        let mut window: Option<(tokio::time::Instant, u64)> = None;
+        // A response without a length can end on the chunk that closed a slow
+        // window; its verdict waits for the next byte.
+        let mut slow_pending = false;
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    let stalled = error.is_timeout();
+                    let error = anyhow::Error::new(error).context(format!("read {url}"));
+                    return Err(if stalled {
+                        AttemptError::Final(error)
+                    } else {
+                        AttemptError::Brief {
+                            error,
+                            what: "the download broke off".to_owned(),
+                            retry_after: None,
+                        }
+                    });
+                }
+            };
+            if held.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD_BYTES {
+                return Err(limit());
+            }
+            held.extend_from_slice(&chunk);
+            if !check_rate {
+                continue;
+            }
+            let mut trickled = std::mem::take(&mut slow_pending);
+            let now = tokio::time::Instant::now();
+            let (since, bytes) = window.get_or_insert((now, 0));
+            *bytes += chunk.len() as u64;
+            if now.saturating_duration_since(*since) >= self.retry.rate_window {
+                let slow = *bytes < self.retry.min_bytes_per_window;
+                *since = now;
+                *bytes = 0;
+                if slow {
+                    match total {
+                        None => slow_pending = true,
+                        Some(total) if (held.len() as u64) < total => trickled = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+            if trickled {
+                return Err(AttemptError::Trickle);
+            }
+        }
+        // A server may end a part before the size it declared; a retry asks
+        // for the rest.
+        if resumed.is_some()
+            && let Some(total) = total
+            && (held.len() as u64) < total
+        {
+            return Err(AttemptError::Brief {
+                error: anyhow::anyhow!("{url} ended before its declared size"),
+                what: "the download ended early".to_owned(),
+                retry_after: None,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -3860,6 +4200,294 @@ mod tests {
             "expected an idle timeout, got: {message}"
         );
         server.abort();
+    }
+
+    /// Retries without the real 2/4/8 s waits, and a short throughput window.
+    fn quick_retries() -> RetryPolicy {
+        RetryPolicy {
+            base: Duration::from_millis(10),
+            retry_after_cap: Duration::from_millis(50),
+            rate_window: Duration::from_millis(200),
+            min_bytes_per_window: 1000,
+            ..RetryPolicy::DEFAULT
+        }
+    }
+
+    fn quick_client(api_base: &str) -> ReleaseClient {
+        ReleaseClient::with_timeouts(
+            test_repository(),
+            api_base,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_retry_policy(quick_retries())
+    }
+
+    /// Reads one request's head from a raw connection.
+    async fn read_head(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn a_release_download_retries_brief_server_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // GitHub's CDN answers 504 twice, then the asset.
+        Mock::given(method("GET"))
+            .and(path("/archive"))
+            .respond_with(ResponseTemplate::new(504))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/archive"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"archive".to_vec()))
+            .mount(&server)
+            .await;
+        let client = quick_client(&server.uri());
+        let bytes = client
+            .download(&format!("{}/archive", server.uri()))
+            .await
+            .expect("two 504s are retried");
+        assert_eq!(bytes, b"archive");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn release_metadata_retries_a_rate_limit_and_honours_retry_after() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/chark1es/rein/releases/latest"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/chark1es/rein/releases/latest"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(r#"{"tag_name":"v9.9.9"}"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let client = quick_client(&server.uri());
+        let started = std::time::Instant::now();
+        let release = client.latest().await.expect("a 429 is retried");
+        assert_eq!(release.version, "9.9.9");
+        // Retry-After (1 s) is honoured up to the cap (50 ms here), and is
+        // longer than the 10 ms backoff.
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_and_a_lasting_outage_are_not_retried_forever() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/down"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let client = quick_client(&server.uri());
+
+        let error = client
+            .download(&format!("{}/missing", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("404"), "{error}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "a 404 fails at once"
+        );
+
+        let error = client
+            .download(&format!("{}/down", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("502"), "{error}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1 + 4,
+            "one try and three retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_that_breaks_off_resumes_from_the_bytes_it_has() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // The first answer promises ten bytes and breaks off after four.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            assert!(!head.contains("range:"), "{head}");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            drop(socket);
+            // The retry asks for the rest.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\n\
+                      Content-Length: 6\r\n\r\n456789",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            head
+        });
+
+        let client = quick_client("http://127.0.0.1:9");
+        let bytes = client
+            .download(&format!("http://{addr}/archive"))
+            .await
+            .expect("a broken body is retried");
+        assert_eq!(bytes, b"0123456789");
+        let second = server.await.unwrap();
+        assert!(second.contains("range: bytes=4-"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_trickling_download_reconnects_and_keeps_what_it_has() {
+        use tokio::io::AsyncWriteExt;
+
+        const SIZE: usize = 2000;
+        let body: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = body.clone();
+        let server = tokio::spawn(async move {
+            // A bad edge: one byte every 20 ms, far under the floor of 1000
+            // bytes per 200 ms window, though never idle.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_head(&mut socket).await;
+            let _ = socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").as_bytes())
+                .await;
+            let trickle = tokio::spawn(async move {
+                for byte in served.iter().take(SIZE - 1) {
+                    if socket.write_all(&[*byte]).await.is_err() || socket.flush().await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            // The reconnect resumes where the trickle left off, on a good path.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let start: usize = head
+                .split("range: bytes=")
+                .nth(1)
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|start| start.trim().parse().ok())
+                .unwrap_or(0);
+            if start > 0 {
+                let rest = &served_copy(start)[..];
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{SIZE}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            SIZE - 1,
+                            rest.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.write_all(rest).await;
+            } else {
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").as_bytes())
+                    .await;
+                let _ = socket.write_all(&served_copy(0)).await;
+            }
+            let _ = socket.flush().await;
+            trickle.abort();
+            start
+        });
+
+        let client = quick_client("http://127.0.0.1:9");
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.download(&format!("http://{addr}/archive")),
+        )
+        .await
+        .expect("the trickle is abandoned within a window, not run to its end")
+        .expect("the resumed download succeeds");
+        assert_eq!(bytes, body);
+        let start = server.await.unwrap();
+        assert!(start > 0, "the reconnect resumed with Range from byte {start}");
+    }
+
+    /// The trickle test's body from `start`, built the same way.
+    fn served_copy(start: usize) -> Vec<u8> {
+        (start..2000).map(|index| (index % 251) as u8).collect()
+    }
+
+    #[test]
+    fn retry_waits_double_and_honour_a_capped_retry_after() {
+        let policy = RetryPolicy::DEFAULT;
+        assert_eq!(policy.wait(0, None), Duration::from_secs(2));
+        assert_eq!(policy.wait(1, None), Duration::from_secs(4));
+        assert_eq!(policy.wait(2, None), Duration::from_secs(8));
+        assert_eq!(
+            policy.wait(0, Some(Duration::from_secs(30))),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            policy.wait(0, Some(Duration::from_secs(3600))),
+            RELEASE_RETRY_AFTER_CAP
+        );
+        assert_eq!(
+            policy.wait(2, Some(Duration::from_secs(1))),
+            Duration::from_secs(8)
+        );
+    }
+
+    #[test]
+    fn content_ranges_and_retry_after_values_are_read() {
+        assert_eq!(content_range("bytes 4-9/10"), Some((4, Some(10))));
+        assert_eq!(content_range("bytes 0-99/*"), Some((0, None)));
+        assert_eq!(content_range("bytes 9-4/10"), None);
+        assert_eq!(content_range("items 0-1/2"), None);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+        let later = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        headers.insert(reqwest::header::RETRY_AFTER, later.parse().unwrap());
+        let wait = retry_after(&headers).expect("an HTTP date");
+        assert!(wait > Duration::from_secs(100) && wait <= Duration::from_secs(120));
     }
 
     /// Whether the installation lock is free right now.
