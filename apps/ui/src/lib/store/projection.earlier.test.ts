@@ -32,11 +32,7 @@ describe("prependEarlier (ADR-229)", () => {
     const cut = completionOf(entries, "turn_7");
     const whole = fold(entries);
     const tail = { ...fold(entries.filter(({ seq }) => seq > cut)), earlier: cut + 1 };
-    const joined = prependEarlier(
-      fold(entries.filter(({ seq }) => seq <= cut)),
-      tail,
-      undefined,
-    );
+    const joined = prependEarlier(fold(entries.filter(({ seq }) => seq <= cut)), tail, undefined);
     expect(joined.turns).toEqual(whole.turns);
     expect(joined.nextSeq).toBe(whole.nextSeq);
     expect(joined.earlier).toBeUndefined();

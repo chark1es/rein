@@ -86,8 +86,9 @@ const summary = {
   thread_id: "thread_1",
   host: "host_1",
   harness: "codex",
-  agent_state: "done",
-  tab: "done",
+  agent_state: "thinking",
+  tab: "working",
+  working: true,
   queued_count: 0,
 } as unknown as ThreadSummary;
 

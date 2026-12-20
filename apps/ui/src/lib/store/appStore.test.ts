@@ -3039,9 +3039,8 @@ describe("tail-first thread reads (ADR-229)", () => {
   const threadId = "tail_thread";
   const entries = longThreadEvents(threadId, { turns: 6, deltasPerTurn: 3, toolsPerTurn: 1 });
   const cut =
-    entries.find(
-      ({ event }) => event.type === "turn_completed" && event.turn_id === "turn_3",
-    )?.seq ?? 0;
+    entries.find(({ event }) => event.type === "turn_completed" && event.turn_id === "turn_3")
+      ?.seq ?? 0;
   const summary = threadSummary({ threadId, host: "tail_host" });
   const page = (events: typeof entries, extra: { earlier?: number } = {}) => ({
     type: "thread",
@@ -3052,7 +3051,9 @@ describe("tail-first thread reads (ADR-229)", () => {
     ...extra,
   });
   const turnIds = () =>
-    (getState().logs[threadId]?.turns ?? []).map((turn) => turn.id).filter((id) => !id.startsWith("cue:"));
+    (getState().logs[threadId]?.turns ?? [])
+      .map((turn) => turn.id)
+      .filter((id) => !id.startsWith("cue:"));
 
   beforeEach(() => {
     fake.response.current = null;
@@ -3069,7 +3070,10 @@ describe("tail-first thread reads (ADR-229)", () => {
 
   it("opens at the newest turns, then puts the turns before in front", async () => {
     fake.request.mockResolvedValueOnce(
-      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
     );
     await loadThread(threadId, 0, { fresh: true });
     expect(fake.request.mock.calls[0]?.[0]).toMatchObject({
@@ -3104,7 +3108,10 @@ describe("tail-first thread reads (ADR-229)", () => {
 
   it("keeps the cut and offers a retry when the older page fails", async () => {
     fake.request.mockResolvedValueOnce(
-      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
     );
     await loadThread(threadId, 0, { fresh: true });
     fake.request.mockRejectedValueOnce(new Error("offline"));
@@ -3118,7 +3125,10 @@ describe("tail-first thread reads (ADR-229)", () => {
 
   it("drops an older page that a reload made stale", async () => {
     fake.request.mockResolvedValueOnce(
-      page(entries.filter(({ seq }) => seq > cut), { earlier: cut + 1 }),
+      page(
+        entries.filter(({ seq }) => seq > cut),
+        { earlier: cut + 1 },
+      ),
     );
     await loadThread(threadId, 0, { fresh: true });
     let answer: (value: unknown) => void = () => undefined;
@@ -3134,7 +3144,10 @@ describe("tail-first thread reads (ADR-229)", () => {
     if (!reloaded) throw new Error("no log");
     store.setState({
       ...getState(),
-      logs: { ...getState().logs, [threadId]: { ...reloaded, loadingEarlier: false, earlier: cut + 50 } },
+      logs: {
+        ...getState().logs,
+        [threadId]: { ...reloaded, loadingEarlier: false, earlier: cut + 50 },
+      },
     });
     answer(page(entries.filter(({ seq }) => seq <= cut)));
     await loading;
