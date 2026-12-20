@@ -70,8 +70,49 @@ old notes (the daemon log says when a repository got a local key). Keys never mo
 repository gets its first commit it becomes its `git:` project, and notes saved before stay under
 the folder on the Memory page, where you can edit or delete them. Git runs with replacement refs,
 grafts and inherited `GIT_DIR`-style variables ignored, so none of them can make a workspace look
-like another project. Forks share a root commit and therefore project memory; turn memory off for
-a project in Settings → Memory → Projects when that is wrong.
+like another project.
+
+### Project identity: keys never move
+
+A repository can have several root commits (a merged unrelated history, a subtree import). rein
+keeps **every** root a project has been seen with in a registry
+([ADR-247](decisions.md#adr-247-project-identity-v2-a-root-set-registry-so-a-key-never-moves)),
+and a project's key is the root it had when rein first saw it. The resolver walks every root
+reachable from `HEAD` (only the new commits after the first walk) and asks the registry:
+
+- **A known root set** keeps its key. A new root (a branch merged an unrelated history whose root
+  sorts lower) is recorded as an alias of the same project, never a new key, so a worktree on
+  `main` and a worktree on that branch, and every clone, agree.
+- **A checkout's repository is remembered** (a local, unsynced binding per checkout, keyed like a
+  `path:` key), so the same repository keeps its project while its root set still meets it.
+- **Roots no project has** (an orphan branch, a rewritten history) are a new project.
+- **Roots that reach two projects** keep the older one (lower `(created_at, project_id)`) and
+  suggest **These look like one project [Merge]** on the Memory page. Nothing is joined by itself.
+
+**Merged projects are read-through aliases.** Merging sets `merged_into`; no note moves and no
+key changes. A thread, an agent's search and the Memory page's project filter read the head
+project and every project merged into it, and a note whose text two of them hold is shown once
+(the head's copy). New notes go to the head. A project's instructions do the same: the head's
+layer applies, else the newest layer of a project merged into it, and Settings → Instructions says
+**This merged project has two instruction layers** with **Merge them here** when both have one.
+When two computers registered the same repository separately, the one with the lower
+`(created_at, project_id)` wins on every computer and the other becomes its alias (applied when
+project records sync, WP10).
+
+**Edge cases are yours to settle**, from suggestions on the Memory page:
+
+| Case | What rein does | Your action |
+| --- | --- | --- |
+| No remote | The root set matches on every clone | — |
+| Fork | Same roots, so shared memory; a checkout whose remote the project never had suggests keeping it apart | **Keep this fork's notes separate**: checkouts with that remote use `git:<root>#<host/owner/repo>` on every computer |
+| Merged unrelated history | The new root is an alias; no re-key | — |
+| Rewritten history (filter-repo) | A new project; a known remote suggests **Link to <name>** | Link (makes it an alias) or **Move notes…** |
+| Shallow clone, no commit yet | A local `path:` key; a known remote suggests **Link to <name>** | Link: the checkout uses that project's notes from now on |
+
+**Move notes…** moves all or some of one project's notes to another through the normal write
+path: a note the target already holds is superseded by its copy instead of copied, and one you
+deleted there stays deleted. A project is labelled by its first remote (`host/owner/repo`), else
+by its folder. Sidebar grouping is unchanged (ADR-134).
 
 **rein asks git; it never reads git's files itself.** Every use (a prompt's block, a fresh
 Claude session's instructions, a tool call, and the check right before a block goes out) runs one
@@ -80,8 +121,8 @@ the repository is shallow and the commit `HEAD` names, through git's own discove
 (loose, packed, reftable). So a repository created between the workspace and the one it was in, a
 `.git` file pointed at another repository, or a new ref format is simply git's answer. The probe
 costs about 1.6 ms (measured on the development box) and is killed when the use's deadline
-passes. Only the root commit is cached, per repository and `HEAD`; after a commit only the new
-commits are walked. Git's answer is read byte for byte (a path ending in a space is that path),
+passes. Only the root set and the remote are cached, per repository and `HEAD`; after a commit
+only the new commits are walked, and a known checkout's registry answer is a few indexed reads. Git's answer is read byte for byte (a path ending in a space is that path),
 and a repository counts as having no commit yet only when git confirms `HEAD`'s branch does not
 exist (git 2.43 or newer; older git leaves such a repository without memory until its first
 commit). A dangling `.git` pointer, a repository git refuses (unsafe owner, corrupt), a branch
@@ -281,7 +322,11 @@ storage used, **Export** (every memory and revision as JSON) and **Delete all**.
 `ClientRequest::Memory { request: MemoryRequest }` with `list`, `search`, `get`, `create`,
 `update`, `set_pinned`, `archive`, `restore`, `delete`, `revisions`, `review`, `thread`,
 `accept`, `resolve_conflict`, `set_thread_disabled`, `get_settings`, `set_settings`,
-`set_project_excluded`, `stats`, `export` and `delete_all`. A `Memory` carries `handle`, `kind`,
+`set_project_excluded`, `stats`, `export`, `delete_all` and `project` (ADR-247: `link`, `merge`,
+`split_fork`, `move_notes`, `dismiss_hint`, answered with `MemoryProject { outcome }`; moving notes
+and dismissing need `approve`, the others `admin`). A `MemoryProject` carries its `identity`
+(remotes, `merged_into`, aliases, `split_by_remote`, `linked_to`) and the settings view carries
+`hints`. A `Memory` carries `handle`, `kind`,
 `author` (person, agent, outside), `accepted`, `local_only`, `conflicts_with`, `valid_to`,
 `last_used_at`, `external_ctx` and `files_missing_at`; a filter takes `kinds`, `authors` and
 `out_of_date`. Answers are `MemoryItem`, `MemoryPage`, `MemoryRevisions`, `MemoryThread`,
@@ -302,11 +347,20 @@ memory at all.
   agent writes authorized in the transaction: active vs suggested by scope, external content and
   outside agents; exact and near duplicates; the 7-day lineage rule for update, forget and
   supersedes, binary pairs, recency from the synced update time and pulled changes as another
-  lineage; Keep this one; core eligibility; proposals that never revert a later edit.
+  lineage; Keep this one; core eligibility; proposals that never revert a later edit. The project
+  registry (`project::registry_tests`): a merged unrelated history whose root sorts lower never
+  moves the key (two worktrees and a fresh clone agree), worktrees on unrelated branches resolve
+  by their own roots, two projects in one checkout keep the older and suggest a merge, two records
+  sharing a root converge on one winner in either order with equal notes collapsed and no row
+  rewritten, a split fork keyed `git:<root>#<remote>` on two simulated computers, a shallow clone
+  local until linked, a rewritten history's link suggestion, Move notes through the write path,
+  P1 keys and layer keys unchanged by `0006_identity.sql`, alias cycles.
 - `cargo test -p rein-daemon --lib memory::`: the external-context reader (a WebFetch journaled
   after the request still counts, a reader that never catches up fails closed, tool
   classification), citations counting only searched handles, the five tools and their byte budget,
-  and the resolver (`memory::scope`). `mcp_server::redact` checks the redactor's live values.
+  and the resolver (`memory::scope`: F-ID1 through the daemon's cache, a cached root set keeps a
+  turn inside 150 ms behind a slow git, a merged project's scope set). `mcp_server::redact`
+  checks the redactor's live values.
 - `cargo test -p rein-daemon --test memory`: Labs off reaches nothing; the protocol end to end;
   a note a Claude thread saves through MCP is injected into a Codex thread in the same project
   with its handle; tokens reach only their own project and no thread or machine scope; agents only
@@ -318,3 +372,6 @@ memory at all.
 - `apps/ui/src/features/memory/Memory.dom.test.tsx`: the page, detail, kinds and acceptance
   labels, Accept, conflict pairs under Needs review with Keep this one, the out-of-date filter, the
   editor's patch, the thread's *Saved to memory* row with Undo, review, popover and settings.
+  `ProjectIdentity.dom.test.tsx`: the merge, link and fork suggestions send their actions only when
+  clicked, Not now, no merge without admin, Move notes with a note left out, and the `projects.*`
+  strings in all four languages.

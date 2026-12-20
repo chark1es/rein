@@ -16661,3 +16661,77 @@ resumed Claude conversation keeps the system prompt its first request recorded
 Consequences: Claude's appended prompt grows by rein core's scope and precedence lines (about
 1 KB) for everyone. Non-Claude harnesses get the person's layers in a user message until WP05
 gives them native channels. Layers are per computer until vault sync (WP10).
+
+## ADR-247: Project identity v2: a root-set registry, so a key never moves
+
+**Status:** Accepted (memory behind Settings → Labs → Memory; the resolver also names project
+instruction layers, which are not Labs). Supersedes the identity part of ADR-086 ("lowest hash
+when a merged history has several roots"); everything else in ADR-086 (hardened probe, `path:`
+keys, fail closed, deadlines) stands.
+
+**Problem.** ADR-086 keyed a repository by the lowest root commit reachable from `HEAD`
+(`project.rs` `root_commit`). A branch that merges an unrelated history whose root sorts lower
+moved the key: a worktree on that branch resolved to a new project while a worktree on `main` kept
+the old one, and once the merge reached `main` every checkout moved and the project's notes and
+instructions stopped applying (council F-ID1, DL-27). Forks shared memory with no way to separate
+them except turning memory off, and a rewritten history or a shallow clone had no way back to its
+project's notes.
+
+**Decision.**
+
+- **A root-set registry** (`0006_identity.sql`): `memory_project_registry` (`project_id`,
+  `display_name`, `remotes_json`, `merged_into`, `split_by_remote`, `created_at`, `updated_at`,
+  `revision`; synced as vault kind `project` by WP10), `memory_project_roots` (every root a
+  project owns; `root` is the primary key) and `memory_bindings` (local: a checkout's anchor,
+  keyed like its `path:` key, to a project, `sticky` or `manual`). A local `memory_project_hints`
+  table keeps suggestions and their dismissal. The migration backfills one registry row per `git:`
+  key phase 1 knew (project rows, notes, project layers) with `roots = [root]`; **no key, note or
+  layer is rewritten.**
+- **The resolver** walks every root reachable from `HEAD` (the incremental walk now unions root
+  sets instead of taking a minimum), reads the normalised `origin` remote (ADR-134 form) with the
+  same hardened git, and asks the registry, in this order: a fork kept apart
+  (`git:<r>#<remote>` with `split_by_remote`, `r` in the root set) wins, even over a binding made
+  before the split; a binding whose project's alias set still owns one of the roots keeps that
+  project; otherwise the heads owning the roots decide: none → a new project `git:<lowest root>`;
+  one → that project, and unowned roots are added as its aliases; two or more → the lower
+  `(created_at, project_id)`, no roots added, and a **merge suggestion**. The answer is bound to
+  the checkout. Keys are never moved: the first-sighting key stays the key.
+- **Fast path.** The planner is a pure function over a read of the registry; when it needs no
+  write (a known checkout) the turn costs a few indexed reads and no write transaction. The root
+  set and the remote are cached per (common dir, `HEAD`, shallow) as before, so the 150 ms turn
+  budget holds (a test with a slow git); a remote changed without a new `HEAD` is seen at the next
+  commit or restart. A registry that cannot be read is a failure: no memory for that use.
+- **Read-through aliases.** `merged_into` joins projects without moving notes (DL-12: re-scoping
+  would be a CAS storm under sync). `ScopeSet` gains `aliases`; a scope reads the head and every
+  project whose head it is, and the SQL hides a note whose `content_hash` another project of the
+  set holds in the same status (the head's copy wins, else the lowest id). New notes go to the
+  head. The Memory page's project filter becomes that scoped read.
+- **Duplicate winner.** `duplicate_winner` is min `(created_at, project_id)`.
+  `apply_project_record` (WP10's pull path) runs it **before** inserting a pulled record's roots:
+  a root another live project owns stays with that owner, and the loser of the two heads gets
+  `merged_into` (returned so WP10 can push the CAS edit). Two computers converge whichever record
+  they see first; a `merged_into` cycle ends at its lowest id.
+- **Project instruction layers** use the same resolver (a quiet `ProjectResolver` that records
+  nothing for the Memory page) and alias set: the head's layer applies, else the newest non-empty
+  alias layer. `InstructionLayer.merged_layers` lets the editor say "This merged project has two
+  instruction layers" with **Merge them here** (append, save the head, clear the others).
+- **Explicit actions** (`MemoryRequest::Project`, `rein-protocol/src/memory_identity.rs`):
+  `link{anchor, project_id}` (a manual binding for a folder, shallow clone or unborn repository;
+  only `path:` anchors), `merge{from, into}`, `split_fork{project_id, remote}`,
+  `move_notes{from, to, ids?}` (through the write path: a target's live duplicate supersedes the
+  moved note, a target tombstone skips it, every move is a revision) and `dismiss_hint`. Moving and
+  dismissing need `approve`; link, merge and split need `admin`, like a project's exclusion.
+  Nothing is inferred from URLs: a matching remote only **suggests** "Link to <name>" (a rewritten
+  history or a shallow clone) or "Keep this fork's notes separate" (a checkout whose remote the
+  project never had).
+- **Labels.** A repository project is shown by `remotes[0]`, else its folder name. Sidebar
+  grouping is unchanged (ADR-134).
+
+**Consequences.** F-ID1 is fixed: worktrees on different branches and every clone agree, before
+and after a merge of unrelated history. A fork can be kept apart deterministically on every
+computer. Two projects that turn out to be one are joined by the person (locally) or by the winner
+rule (pulled records), never by rewriting notes. Phase-1 keys and layer keys keep working
+unchanged. Registry edits (new roots, remotes, merges, splits) bump the record's revision for WP10
+to sync; bindings and hints never sync. Deviation from DESIGN §4.1's pseudocode: the fork check
+runs before the sticky binding, because a binding written before a split names the upstream and
+would otherwise hold the fork's checkouts there forever.
