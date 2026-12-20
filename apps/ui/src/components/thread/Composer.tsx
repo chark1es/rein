@@ -850,9 +850,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       goalSending.current = true;
       setSending(true);
       // No `try`/`finally`: React Compiler skips a component that has one.
-      // A start that threw keeps the text, as a refused one does.
+      // A start that threw keeps the text, as a refused one does, and leaves
+      // the error in the console (request errors already toast in
+      // `startSideChat`, so this is a bug worth a trace).
       const side = await sendAsSideChat(summary, typed, threadExtras).catch(
-        (): Awaited<ReturnType<typeof sendAsSideChat>> => "kept",
+        (error: unknown): Awaited<ReturnType<typeof sendAsSideChat>> => {
+          console.error("side chat start failed", error);
+          return "kept";
+        },
       );
       goalSending.current = false;
       setSending(false);
