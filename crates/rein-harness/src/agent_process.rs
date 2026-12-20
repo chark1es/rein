@@ -47,14 +47,17 @@ pub(crate) fn as_agent(command: &mut std::process::Command) {
 }
 
 /// Inherited variables no agent gets: the operator's one-time pairing secret
-/// for this daemon, under its rein name and its 1.x name.
+/// for this daemon, under its rein name and its 1.x name, and the service's
+/// log file.
 ///
-/// Anyone holding it can pair a device with full control, and an agent runs
-/// whatever a prompt tells it to, so it must not be able to read it from its
-/// environment (t3code #26652). The daemon also takes the secret out of its
-/// own environment when it starts; this keeps it out of agents started by an
-/// embedder that did not.
-pub const AGENT_ENV_BLOCKLIST: [&str; 2] = ["REIN_PAIRING_PSK", "H4RN_PAIRING_PSK"];
+/// Anyone holding the secret can pair a device with full control, and an
+/// agent runs whatever a prompt tells it to, so it must not be able to read
+/// it from its environment (t3code #26652). A `reind serve` an agent starts
+/// with `REIN_LOG_FILE` would write into, and rotate, the service's own log.
+/// The daemon also takes both out of its own environment when it starts;
+/// this keeps them out of agents started by an embedder that did not.
+pub const AGENT_ENV_BLOCKLIST: [&str; 3] =
+    ["REIN_PAIRING_PSK", "H4RN_PAIRING_PSK", "REIN_LOG_FILE"];
 
 /// Removes [`AGENT_ENV_BLOCKLIST`] from what `command` inherits. A value the
 /// caller set on `command` itself is kept.

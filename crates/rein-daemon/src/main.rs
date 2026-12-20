@@ -17,6 +17,10 @@ fn main() -> anyhow::Result<()> {
     // agent, terminal or dev server inherits it. SAFETY: no other thread
     // exists yet.
     unsafe { rein_daemon::daemon::capture_pairing_psk() };
+    // The service's log file is read once and removed too, so a `reind serve`
+    // an agent or terminal starts doesn't write into (and rotate) the
+    // service's own log. SAFETY: no other thread exists yet.
+    unsafe { rein_daemon::cli::capture_log_file_env() };
     // The launch agent starts reind with launchd's bare environment; add the
     // login shell's PATH and friends (ADR-220). SAFETY: no other thread
     // exists yet.
