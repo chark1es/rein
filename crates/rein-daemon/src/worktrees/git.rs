@@ -755,7 +755,9 @@ pub(crate) fn run_raw_command_with_input(
         Err(RunError::Spawn(error) | RunError::Wait(error)) => {
             Err(format!("could not run git: {error}"))
         }
-        Err(RunError::TimedOut) => Err(timeout_message(limit)),
+        // A pipe a descendant held past the output wait leaves the answer
+        // incomplete: a read must never parse it, so it stays a timeout.
+        Err(RunError::TimedOut | RunError::OutputHeld(_)) => Err(timeout_message(limit)),
         // A bounded run has no cancel flag.
         Err(RunError::Cancelled) => Err(CANCELLED.to_owned()),
     }
@@ -788,7 +790,28 @@ pub(crate) fn run_long_write(
         }
         Err(RunError::TimedOut) => Err(timeout_message(ceiling)),
         Err(RunError::Cancelled) => Err(CANCELLED.to_owned()),
+        // git finished; only a process its hook started still holds the
+        // output. A write that succeeded did happen, so its result stands
+        // (its output is what was lost); a failure says what held it.
+        Err(RunError::OutputHeld(status)) if status.success() => {
+            tracing::warn!(
+                "git finished, but a process its hook started still holds its output; \
+                 continuing without that output"
+            );
+            Ok((status, Vec::new(), Vec::new()))
+        }
+        Err(RunError::OutputHeld(status)) => Err(format!("{OUTPUT_HELD} (git exited with {status})")),
     }
+}
+
+/// The start of the error of a long write that failed while a process its
+/// hook started still held git's output open.
+const OUTPUT_HELD: &str = "a process the project's hook started kept git's output open";
+
+/// Whether an error from [`run_long_write`] is a failure whose output a
+/// hook's leftover process held ([`OUTPUT_HELD`]).
+pub(crate) fn output_held(error: &str) -> bool {
+    error.starts_with(OUTPUT_HELD)
 }
 
 /// A `git -C <dir>` with the daemon's usual environment, for a caller that
@@ -3913,15 +3936,7 @@ pub fn index_matches(admin: &Path, treeish: &str, limit: Duration) -> Result<boo
 /// `worktree`, as paths relative to it. Bounded by `limit`.
 pub fn gitlinks(worktree: &Path, limit: Duration) -> Result<HashSet<PathBuf>, String> {
     let out = run_bytes_with_timeout(worktree, ["ls-files", "-s", "-z"], limit)?;
-    Ok(out
-        .split(|byte| *byte == 0)
-        .filter_map(|record| {
-            // `<mode> <object> <stage>\t<path>`
-            let tab = record.iter().position(|byte| *byte == b'\t')?;
-            let (meta, name) = (&record[..tab], &record[tab + 1..]);
-            meta.starts_with(b"160000 ").then(|| path_from_bytes(name))
-        })
-        .collect())
+    Ok(parse_gitlinks(&out))
 }
 
 /// A path from the raw bytes git printed.
@@ -4038,6 +4053,71 @@ pub fn status(worktree: &Path, limit: Duration) -> Result<String, String> {
     run_with_timeout(worktree, args, limit)
 }
 
+/// A git that works on the checkout at `worktree` through the admin dir
+/// `admin` named outright (`--git-dir`, `--work-tree`), never through the
+/// checkout's own `.git` file: after a clear moved the checkout aside, a
+/// relative link there (git 2.48's `worktree.useRelativePaths`) would resolve
+/// from the wrong folder, and a file swapped in could name another
+/// repository (ADR-208).
+fn admin_command(admin: &Path, worktree: &Path) -> Command {
+    let mut git_dir = std::ffi::OsString::from("--git-dir=");
+    git_dir.push(admin);
+    let mut work_tree = std::ffi::OsString::from("--work-tree=");
+    work_tree.push(worktree);
+    let mut command = command(worktree);
+    command.arg(git_dir).arg(work_tree);
+    command
+}
+
+/// [`status`] for a checkout reached through its admin dir
+/// ([`admin_command`]).
+pub fn status_through(admin: &Path, worktree: &Path, limit: Duration) -> Result<String, String> {
+    let mut command = admin_command(admin, worktree);
+    command
+        .args(SAFETY_CONFIG)
+        .args(mode_config_for(worktree, admin))
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ]);
+    let (status, stdout, stderr) = run_raw_command(&mut command, limit)?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    } else {
+        Err(failure_message(status, &stderr))
+    }
+}
+
+/// [`gitlinks`] for a checkout reached through its admin dir
+/// ([`admin_command`]).
+pub fn gitlinks_through(
+    admin: &Path,
+    worktree: &Path,
+    limit: Duration,
+) -> Result<HashSet<PathBuf>, String> {
+    let mut command = admin_command(admin, worktree);
+    command.args(["ls-files", "-s", "-z"]);
+    let (status, stdout, stderr) = run_raw_command(&mut command, limit)?;
+    if !status.success() {
+        return Err(failure_message(status, &stderr));
+    }
+    Ok(parse_gitlinks(&stdout))
+}
+
+/// The gitlink paths in `ls-files -s -z` output.
+fn parse_gitlinks(out: &[u8]) -> HashSet<PathBuf> {
+    out.split(|byte| *byte == 0)
+        .filter_map(|record| {
+            // `<mode> <object> <stage>\t<path>`
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            let (meta, name) = (&record[..tab], &record[tab + 1..]);
+            meta.starts_with(b"160000 ").then(|| path_from_bytes(name))
+        })
+        .collect()
+}
+
 /// Forces git to compare executable bits and symlinks.
 #[cfg(unix)]
 const FULL_MODES: [&str; 4] = ["-c", "core.fileMode=true", "-c", "core.symlinks=true"];
@@ -4061,10 +4141,18 @@ const SYMLINKS_ONLY: [&str; 2] = ["-c", "core.symlinks=true"];
 #[cfg(unix)]
 pub fn mode_config(checkout: &Path) -> &'static [&'static str] {
     let admin = gitfile_target(&checkout.join(".git")).unwrap_or_else(|| checkout.join(".git"));
-    if foreign_filesystem(checkout, &admin) {
+    mode_config_for(checkout, &admin)
+}
+
+/// [`mode_config`] for a checkout whose admin dir is already known (a
+/// checkout just moved aside, whose own `.git` file may hold a relative link
+/// that no longer resolves from where it is now).
+#[cfg(unix)]
+pub fn mode_config_for(checkout: &Path, admin: &Path) -> &'static [&'static str] {
+    if foreign_filesystem(checkout, admin) {
         return &FULL_MODES;
     }
-    match mode_support(&admin) {
+    match mode_support(admin) {
         (true, true) => &FULL_MODES,
         (true, false) => &FILE_MODE_ONLY,
         (false, true) => &SYMLINKS_ONLY,
@@ -4079,6 +4167,12 @@ pub fn mode_config(checkout: &Path) -> &'static [&'static str] {
 #[cfg(not(unix))]
 pub fn mode_config(_checkout: &Path) -> &'static [&'static str] {
     &SYMLINKS_ONLY
+}
+
+/// See the Unix [`mode_config_for`]; [`mode_config`] here too.
+#[cfg(not(unix))]
+pub fn mode_config_for(checkout: &Path, _admin: &Path) -> &'static [&'static str] {
+    mode_config(checkout)
 }
 
 #[cfg(unix)]

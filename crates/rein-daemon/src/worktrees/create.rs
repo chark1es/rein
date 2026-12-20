@@ -38,11 +38,15 @@ fn step_limit() -> Duration {
     CREATE_TIMEOUT
 }
 
-/// What a long create step's failure says: a cancel and the leak guard are
-/// named, any other failure is git's own message.
+/// What a long create step's failure says: a cancel, the leak guard and a
+/// hook's leftover process holding git's output are named, any other
+/// failure is git's own message. (A step that succeeded while such a
+/// process held its output is not a failure at all.)
 fn long_step_error(step: &str, error: String) -> String {
     if git::cancelled(&error) {
         format!("{step} was cancelled")
+    } else if git::output_held(&error) {
+        format!("{step} failed, and {error}")
     } else if git::timed_out(&error) {
         format!(
             "{step} was still running after {} minutes",
@@ -4343,6 +4347,157 @@ exec git "$@"
             git::list_worktrees(repo.path()).expect("list").is_empty(),
             "the cancelled create rolled back"
         );
+    }
+
+    /// Dropping the `create_for_thread` future (a request nobody waits for
+    /// any more) cancels a create still in its checkout hook: the hook ends
+    /// and the create rolls back, leaving no folder, registration or branch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_create_future_cancels_and_rolls_back() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let started = data.path().join("hook.pid");
+        post_checkout_hook(
+            repo.path(),
+            &format!("echo $$ > '{}'; sleep 60", started.display()),
+        );
+        let creator = Arc::new(WorktreeCreator::new(
+            data.path().to_path_buf(),
+            Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+        ));
+        let create = {
+            let creator = Arc::clone(&creator);
+            let repo = repo.path().to_str().expect("utf-8").to_owned();
+            tokio::spawn(async move {
+                creator
+                    .create_for_thread(
+                        &repo,
+                        &WorktreeRequest::Named("dropped/hook".into()),
+                        "dropped",
+                    )
+                    .await
+            })
+        };
+        let pid_file = started.clone();
+        let hook: libc::pid_t =
+            tokio::task::spawn_blocking(move || wait_for_file(&pid_file, Duration::from_secs(30)))
+                .await
+                .expect("hook started")
+                .trim()
+                .parse()
+                .expect("pid");
+        // Aborting the task drops the future mid-await.
+        create.abort();
+        let _ = create.await;
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            "dropped/hook",
+        );
+        let repo_path = repo.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while alive(hook)
+                || !git::list_worktrees(&repo_path).expect("list").is_empty()
+                || dest.exists()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dropped create neither ended its hook nor rolled back"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !branch_exists(&repo_path, "dropped/hook"),
+                "the branch the create made is removed"
+            );
+        })
+        .await
+        .expect("rolled back");
+    }
+
+    /// A cancel during the submodule update ends it (and what it started)
+    /// and rolls the create back.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_during_the_submodule_update_ends_it_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _sub) = repo_with_submodule();
+        let data = tempfile::tempdir().expect("data");
+        let pid_file = data.path().join("update.pid");
+        let wrapper = data.path().join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    *"submodule update"*)
+        sleep 60 &
+        echo $! > '{}'
+        wait
+        exit 1
+        ;;
+esac
+exec git "$@"
+"#,
+                pid_file.display()
+            ),
+        )
+        .expect("wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let branch = "cancel/submodules";
+        let cancel = crate::process_tree::Cancel::new();
+        let create = {
+            let cancel = cancel.clone();
+            let repo = repo.path().to_path_buf();
+            let data = data.path().to_path_buf();
+            std::thread::spawn(move || {
+                git::network_unix_tests::with_git(wrapper, || {
+                    create_blocking_cancellable(
+                        &repo,
+                        &WorktreeRequest::Named(branch.into()),
+                        "cancel",
+                        &settings(None),
+                        &data,
+                        None,
+                        WorktreeBase::Head,
+                        &ProjectWorktreeOptions::default(),
+                        &cancel,
+                    )
+                })
+            })
+        };
+        let sleeper: libc::pid_t = wait_for_file(&pid_file, Duration::from_secs(30))
+            .trim()
+            .parse()
+            .expect("pid");
+        let cancelled_at = std::time::Instant::now();
+        cancel.cancel();
+        let error = create
+            .join()
+            .expect("create thread")
+            .expect_err("a cancelled create fails");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(20));
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive(sleeper) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the update's process survived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!branch_exists(repo.path(), branch));
+        assert!(
+            !checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                branch
+            )
+            .exists()
+        );
+        assert!(git::list_worktrees(repo.path()).expect("list").is_empty());
     }
 
     /// With a symlinked location git lists the resolved path; the cleanup still
