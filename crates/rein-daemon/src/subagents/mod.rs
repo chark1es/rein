@@ -1622,6 +1622,11 @@ impl Inner {
                 message,
                 ..
             } => {
+                // A turn waiting for its CLI's update is not failing
+                // (ADR-227).
+                if crate::harness_versions::is_update_wait_notice(&message) {
+                    return;
+                }
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;
                 };
@@ -2801,6 +2806,181 @@ mod tests {
             .expect("an unrouted harness");
         assert_eq!(direct.credential.label, "parent session credential");
         assert!(direct.credential.shared_with_parent);
+    }
+
+    /// A catalog that counts how often each CLI is detected (run).
+    struct CountingCatalog {
+        inner: crate::harnesses::StaticHarnessCatalog,
+        detects: std::sync::Mutex<HashMap<HarnessKind, usize>>,
+    }
+
+    impl CountingCatalog {
+        fn detects(&self, kind: HarnessKind) -> usize {
+            self.detects
+                .lock()
+                .expect("detects")
+                .get(&kind)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl HarnessCatalog for CountingCatalog {
+        fn get(&self, kind: HarnessKind) -> Option<Arc<dyn rein_harness::Harness>> {
+            self.inner.get(kind)
+        }
+
+        fn available(&self) -> Vec<HarnessKind> {
+            self.inner.available()
+        }
+
+        fn detect(&self, kind: HarnessKind) -> Option<rein_harness::HarnessInstall> {
+            *self
+                .detects
+                .lock()
+                .expect("detects")
+                .entry(kind)
+                .or_default() += 1;
+            self.inner.detect(kind)
+        }
+    }
+
+    /// A child named onto a harness whose CLI an update is replacing
+    /// (ADR-227) is not checked by running that CLI: its model is taken as
+    /// asked, its session waits for the update, and the wait is not recorded
+    /// as the child's error.
+    #[tokio::test]
+    async fn a_child_on_an_updating_harness_never_runs_its_cli_before_the_update_ends() {
+        use rein_harness::{FakeHarness, Harness};
+
+        let data = tempfile::tempdir().expect("data");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        for harness in [
+            Arc::new(FakeHarness::new()) as Arc<dyn Harness>,
+            Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)),
+        ] {
+            catalog.register(harness);
+        }
+        let threads = Arc::new(
+            ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::in_memory()
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::new(catalog.clone()),
+                rein_protocol::HostId::new("host_local"),
+                crate::threads::ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("threads"),
+        );
+        let gate = crate::harness_versions::UpdateGate::new();
+        threads.set_update_gate(gate.clone());
+        let counting = Arc::new(CountingCatalog {
+            inner: catalog,
+            detects: std::sync::Mutex::new(HashMap::new()),
+        });
+        let subagents = SubagentManager::in_memory(
+            Arc::clone(&threads),
+            Arc::clone(&counting) as Arc<dyn HarnessCatalog>,
+            data.path().to_path_buf(),
+            SubagentOptions::default(),
+        )
+        .await
+        .expect("subagents");
+        let mut events = threads.subscribe();
+        let parent = threads
+            .create_thread(NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: rein_protocol::HostId::new("host_local"),
+                harness: HarnessKind::ClaudeCode,
+                agent_id: None,
+                workspace_path: workspace.path().to_string_lossy().into_owned(),
+                model: "claude-test".into(),
+                prompt: "parent".into(),
+                attachments: Vec::new(),
+                runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("parent")
+            .thread_id;
+
+        // Codex is being updated; the parent names a Codex model.
+        let updating = gate.close(HarnessKind::Codex);
+        let child = subagents
+            .spawn(rein_protocol::SpawnSubagentRequest {
+                parent_thread: parent,
+                task: "look into it".into(),
+                harness: Some(HarnessKind::Codex),
+                host: None,
+                workspace: None,
+                model: Some("child-model".into()),
+                reasoning_effort: Some("high".into()),
+                fast: None,
+                isolation: SubagentIsolation::Shared,
+                context: Default::default(),
+                budget: Default::default(),
+            })
+            .await
+            .expect("not refused for a list it could not read");
+        assert_eq!(
+            counting.detects(HarnessKind::Codex),
+            0,
+            "the CLI being replaced was never run"
+        );
+        let listed = subagents.inner.local_capabilities().await;
+        let codex = listed
+            .iter()
+            .find(|entry| entry.harness == "codex")
+            .expect("listed");
+        assert_eq!(codex.models_status, "updating");
+        assert!(listed.iter().any(|entry| entry.harness == "claude-code"));
+        assert_eq!(counting.detects(HarnessKind::Codex), 0);
+
+        // The child's turn waits and says so, and that is not its error.
+        let child_thread = child.child_thread_id.clone().expect("a child thread");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let wire = events.recv().await.expect("event");
+                if let Event::Error {
+                    thread_id: Some(thread_id),
+                    message,
+                    ..
+                } = wire.event
+                    && thread_id == child_thread
+                {
+                    assert!(
+                        crate::harness_versions::is_update_wait_notice(&message),
+                        "{message}"
+                    );
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the child says it waits");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let last_error = subagents
+            .inner
+            .records
+            .lock()
+            .await
+            .get(child.subagent_id.as_str())
+            .map(|record| record.last_error.clone());
+        assert_eq!(last_error, Some(None), "a wait is no error");
+        drop(updating);
+        threads.shutdown().await;
     }
 
     #[test]

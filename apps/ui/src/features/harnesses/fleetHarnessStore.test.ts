@@ -194,6 +194,8 @@ import {
 import {
   CHECK_LIMIT_MS,
   DAEMON_INSTALL_LIMIT_MS,
+  DAEMON_INSTALL_NOTICE_MS,
+  DAEMON_VENDOR_INSTALL_LIMIT_MS,
   everywherePlan,
   getFleetProviders,
   INSTALL_STEP_MS,
@@ -205,6 +207,7 @@ import {
   setProviderScope,
   syncProviderSessions,
   THIS_MACHINE,
+  UPDATE_LIVE_MS,
   UPDATE_STEP_MS,
   updateAllOnMachine,
   updateEverywhere,
@@ -1571,15 +1574,81 @@ describe("an install whose end never comes", () => {
     expect(orion.listening()).toBe(false);
   });
 
-  it("waits longer than the daemon's own install limit, read from the daemon's source", () => {
+  it("waits past the daemon's own notice and ceiling, read from the daemon's source", () => {
     const source = readFileSync(
       new URL("../../../../../crates/rein-daemon/src/harness_versions.rs", import.meta.url),
       "utf8",
     );
-    const minutes = /INSTALL_TIMEOUT: Duration = Duration::from_secs\((\d+) \* 60\)/.exec(source);
-    expect(minutes?.[1]).toBeDefined();
-    expect(Number(minutes?.[1]) * 60_000).toBe(DAEMON_INSTALL_LIMIT_MS);
-    expect(UPDATE_STEP_MS).toBeGreaterThan(DAEMON_INSTALL_LIMIT_MS);
+    const notice = /INSTALL_NOTICE_AFTER: Duration = Duration::from_secs\((\d+) \* 60\)/.exec(
+      source,
+    );
+    expect(notice?.[1]).toBeDefined();
+    expect(Number(notice?.[1]) * 60_000).toBe(DAEMON_INSTALL_NOTICE_MS);
+    const ceiling = /INSTALL_CEILING: Duration = Duration::from_secs\((\d+) \* 60 \* 60\)/.exec(
+      source,
+    );
+    expect(ceiling?.[1]).toBeDefined();
+    expect(Number(ceiling?.[1]) * 60 * 60_000).toBe(DAEMON_INSTALL_LIMIT_MS);
+    // A working daemon speaks before the first wait ends; once it has, the
+    // wait runs past its ceiling.
+    expect(UPDATE_STEP_MS).toBeGreaterThan(DAEMON_INSTALL_NOTICE_MS);
+    expect(UPDATE_LIVE_MS).toBeGreaterThan(DAEMON_INSTALL_LIMIT_MS);
+
+    // A vendor install keeps its own 15-minute limit (harness_setup).
+    const setup = readFileSync(
+      new URL("../../../../../crates/rein-harness/src/setup.rs", import.meta.url),
+      "utf8",
+    );
+    const vendor = /INSTALL_TIMEOUT: Duration = Duration::from_secs\((\d+) \* 60\)/.exec(setup);
+    expect(vendor?.[1]).toBeDefined();
+    expect(Number(vendor?.[1]) * 60_000).toBe(DAEMON_VENDOR_INSTALL_LIMIT_MS);
+    expect(INSTALL_STEP_MS).toBeGreaterThan(DAEMON_VENDOR_INSTALL_LIMIT_MS);
+  });
+
+  it("keeps waiting for an update that says it is still running, and runs the next one after it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // At 15 minutes the daemon says the install is still running.
+    vi.advanceTimersByTime(DAEMON_INSTALL_NOTICE_MS);
+    orion.output(
+      "codex",
+      "The Codex update is still running after 15 minutes. rein leaves it running, so the tool is not left half-installed, and stops it only after 2 hours.",
+    );
+    // At 20 minutes, past the wait a silent update gets, it still runs.
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(DAEMON_INSTALL_NOTICE_MS + 5 * 60_000).toBeGreaterThan(UPDATE_STEP_MS);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    expect(machine("orion")?.results.codex).toBeUndefined();
+    expect(orion.updates()).toEqual(["codex"]);
+    // It succeeds, and the next update in the queue starts.
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    orion.finish("opencode");
+    await run;
+    expect(machine("orion")?.results.opencode?.ok).toBe(true);
+  });
+
+  it("calls an update that went quiet after its last line timed out only past the daemon's ceiling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    orion.output("codex", "npm http fetch GET 200 https://registry.npmjs.org/@openai%2fcodex");
+    vi.advanceTimersByTime(DAEMON_INSTALL_LIMIT_MS);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    vi.advanceTimersByTime(UPDATE_LIVE_MS - DAEMON_INSTALL_LIMIT_MS);
+    await run;
+    expect(machine("orion")?.results.codex?.message).toBe(i18n.t("settings:harnesses.timedOut"));
+    expect(orion.updates()).toEqual(["codex"]);
   });
 
   it("never calls an install that takes 12 minutes timed out", async () => {
@@ -1609,9 +1678,11 @@ describe("an install whose end never comes", () => {
     await ready("orion");
     const run = updateAllOnMachine("orion");
     await until(() => orion.updates().length === 1);
-    vi.advanceTimersByTime(DAEMON_INSTALL_LIMIT_MS);
+    vi.advanceTimersByTime(DAEMON_INSTALL_NOTICE_MS);
+    orion.output("codex", "The Codex update is still running after 15 minutes.");
+    vi.advanceTimersByTime(DAEMON_INSTALL_LIMIT_MS - DAEMON_INSTALL_NOTICE_MS);
     const stopped =
-      "The Codex update did not finish within 15 minutes, so rein stopped it. Check again, then try once more.";
+      "The Codex update did not finish within 2 hours, so rein stopped it. Check again, then try once more.";
     orion.installing.delete("codex");
     for (const listener of [...orion.events]) {
       listener({

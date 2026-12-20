@@ -41,7 +41,7 @@ import type {
   ToolItem,
   TurnItem,
 } from "@/lib/store/projection";
-import { localizeThreadError } from "@/lib/threadErrors";
+import { harnessUpdateWait, localizeThreadError } from "@/lib/threadErrors";
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
@@ -253,6 +253,17 @@ function ErrorItemView({
 }) {
   const { t } = useTranslation("thread");
   const localized = localizeThreadError(message, hint, t);
+  // A turn waiting for its CLI's update (ADR-227) is not failing: a quiet
+  // line, like the other notices in the stream.
+  if (harnessUpdateWait(message) !== null) {
+    return (
+      <div className="q-switch-line" role="status">
+        <span className="q-switch-rule" aria-hidden />
+        <span>{localized.message}</span>
+        <span className="q-switch-rule" aria-hidden />
+      </div>
+    );
+  }
   return (
     <div className="q-banner err" style={{ margin: "0 0 12px" }}>
       <span className="ic">
@@ -583,6 +594,10 @@ function TurnBlockView({
     // tool calls), so neither splits one run of calls into two folds.
     if (item.kind === "approval") continue;
     if (item.kind === "message" && item.role === "assistant" && item.text.trim() === "") continue;
+    // The wait for an update is over once its turn has ended (ADR-227).
+    if (item.kind === "error" && turn.status !== "running" && harnessUpdateWait(item.message)) {
+      continue;
+    }
     flushTools();
     content.push(
       item.kind === "message" && item.role === "user" ? (

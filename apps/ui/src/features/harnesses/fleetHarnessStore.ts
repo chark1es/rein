@@ -80,27 +80,44 @@ const READY_TIMEOUT_MS = 12_000;
  */
 export const CHECK_LIMIT_MS = 30_000;
 /**
- * The daemon's own limit on one install (`INSTALL_TIMEOUT` in
- * crates/rein-daemon/src/harness_versions.rs): past it the daemon kills the
+ * When the daemon's log first says an update is still running
+ * (`INSTALL_NOTICE_AFTER` in crates/rein-daemon/src/harness_versions.rs). It
+ * does not stop the install then (ADR-227); daemons older than that stopped
+ * it at this point and sent a `finished` saying so.
+ */
+export const DAEMON_INSTALL_NOTICE_MS = 15 * 60_000;
+/**
+ * The daemon's own ceiling on one update (`INSTALL_CEILING` in
+ * crates/rein-daemon/src/harness_versions.rs): past it the daemon stops the
  * install and sends a `finished` saying so.
  */
-export const DAEMON_INSTALL_LIMIT_MS = 15 * 60_000;
+export const DAEMON_INSTALL_LIMIT_MS = 2 * 60 * 60_000;
 /**
- * Longest this app waits for one install's `finished`: longer than the
- * daemon's own limit, so a slow install that ends within it is never called
- * timed out here, and a hung one shows the daemon's own word about it. This
- * wait covers daemons older than that limit and a lost connection. Past it
- * the row says so, the rest of that machine's queue stops, and the
- * connection is released when nothing needs it (a lost network must not
- * keep it retrying for ever).
+ * Longest this app waits for any word (a log line or the `finished`) from an
+ * update that has said nothing yet: longer than the notice, which a working
+ * daemon always sends by then. This wait covers a lost connection and a
+ * `finished` that never came. Past it the row says so, the rest of that
+ * machine's queue stops, and the connection is released when nothing needs
+ * it (a lost network must not keep it retrying for ever).
  */
-export const UPDATE_STEP_MS = DAEMON_INSTALL_LIMIT_MS + 2 * 60_000;
+export const UPDATE_STEP_MS = DAEMON_INSTALL_NOTICE_MS + 2 * 60_000;
+/**
+ * Once an update has said something, the daemon is working on it and its own
+ * ceiling ends it: each line it logs gives the wait that long again, so a
+ * slow install that keeps working is never called silent here.
+ */
+export const UPDATE_LIVE_MS = DAEMON_INSTALL_LIMIT_MS + 2 * 60_000;
+/**
+ * The daemon's own limit on one vendor install (`INSTALL_TIMEOUT` in
+ * crates/rein-harness/src/setup.rs): it stops the installer then.
+ */
+export const DAEMON_VENDOR_INSTALL_LIMIT_MS = 15 * 60_000;
 /**
  * Longest this app waits for one vendor install's `finished` before it asks
- * the machine where the install is (ADR-161): the daemon stops an installer
- * after 15 minutes too. A finish frame can be dropped on a live connection.
+ * the machine where the install is (ADR-161): longer than the daemon's own
+ * limit. A finish frame can be dropped on a live connection.
  */
-export const INSTALL_STEP_MS = UPDATE_STEP_MS;
+export const INSTALL_STEP_MS = DAEMON_VENDOR_INSTALL_LIMIT_MS + 2 * 60_000;
 /** How often the machine is asked again while it still reports the install running. */
 const INSTALL_RECHECKS = 2;
 const INSTALL_RECHECK_MS = 2 * 60_000;
@@ -486,7 +503,7 @@ function notStartedSkipped(): HarnessResult {
   return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.notStartedSkipped") };
 }
 
-/** A result for a row whose `finished` did not come within `UPDATE_STEP_MS`. */
+/** A result for a row that said nothing for its whole wait (`UPDATE_STEP_MS`, `UPDATE_LIVE_MS`). */
 function timedOut(): HarnessResult {
   return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOut") };
 }
@@ -536,6 +553,8 @@ class Controller {
   private draining: { run: number; done: Promise<void> } | null = null;
   /** Finished updates per harness, heard on this connection. */
   private readonly finishes = new Map<HarnessKind, number>();
+  /** Told of every update log line, by harness: a running step's wait restarts. */
+  private readonly heard = new Set<(harness: HarnessKind) => void>();
   /** The read of the versions after the last finish, which the next turn waits for. */
   private settling: Promise<unknown> = Promise.resolve();
   /** The Update all that owns `updatingAll`. */
@@ -721,6 +740,7 @@ class Controller {
       const lines = [...(entry.output[event.harness] ?? []), event.line].slice(-MAX_OUTPUT_LINES);
       this.patch({ output: { ...entry.output, [event.harness]: lines }, lastRun });
       this.keep((machine) => logLine(machine, event.harness, "update", event.line));
+      for (const hear of [...this.heard]) hear(event.harness);
       return;
     }
     this.finishes.set(event.harness, (this.finishes.get(event.harness) ?? 0) + 1);
@@ -1186,23 +1206,34 @@ class Controller {
 
   /**
    * Resolves once `harness` has no update running or the run was stopped.
-   * Past the step limit the update is settled as timed out and the run stops
-   * (`timedOut`): nothing waits on a `finished` that may never come.
+   * Past the step limit with no word from it, the update is settled as timed
+   * out and the run stops (`timedOut`): nothing waits on a `finished` that
+   * may never come. Each log line of it restarts that wait, to the daemon's
+   * own ceiling (`UPDATE_LIVE_MS`), so a slow install that is still working
+   * (the daemon says so at `DAEMON_INSTALL_NOTICE_MS`) is never cut off.
    */
   private whenIdle(harness: HarnessKind, run: number): Promise<void> {
     return new Promise((resolve) => {
+      const expire = () => {
+        done();
+        if (this.run === run) this.timedOut(harness);
+      };
+      let timer = setTimeout(expire, UPDATE_STEP_MS);
+      const hear = (kind: HarnessKind) => {
+        if (kind !== harness) return;
+        clearTimeout(timer);
+        timer = setTimeout(expire, UPDATE_LIVE_MS);
+      };
       const done = () => {
         listeners.delete(check);
+        this.heard.delete(hear);
         clearTimeout(timer);
         resolve();
       };
       const check = () => {
         if (this.run !== run || this.entry()?.updating[harness] !== true) done();
       };
-      const timer = setTimeout(() => {
-        done();
-        if (this.run === run) this.timedOut(harness);
-      }, UPDATE_STEP_MS);
+      this.heard.add(hear);
       listeners.add(check);
       check();
     });

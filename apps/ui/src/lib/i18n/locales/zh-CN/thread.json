@@ -113,7 +113,10 @@
       "routedWithoutModelHint": "在对话的模型选择器中选择一个模型，然后重新发送。",
       "cronsEnded_other": "智能体的会话已结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
       "cronsEndedCeiling_other": "智能体的空闲会话在 {{hours, number}} 小时后被结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
-      "cronsEndedHint": "这些任务只存在于那个会话中。如果仍然需要，请让智能体重新安排。"
+      "cronsEndedHint": "这些任务只存在于那个会话中。如果仍然需要，请让智能体重新安排。",
+      "harnessUpdating": "此电脑上的 {{harness}} 正在更新。更新完成后此轮对话就会开始。",
+      "harnessUpdateTooLong": "此电脑上的 {{harness}} 更新仍在进行，因此此轮对话没有开始。",
+      "harnessUpdateTooLongHint": "更新完成后，请重新发送消息。"
     },
     "failed": "该回合失败，之后的内容都没有运行。",
     "interrupted": "该回合被中断，之后的内容都没有运行。",
