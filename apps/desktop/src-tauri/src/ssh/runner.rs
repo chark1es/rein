@@ -265,6 +265,7 @@ fn parse_health(response: &[u8]) -> Option<String> {
 
 /// What `/healthz` on a loopback port said: the daemon's version, or `None`
 /// when nothing answered as a daemon.
+#[cfg(all(test, unix))]
 pub fn health(port: u16, timeout: Duration) -> Option<String> {
     match probe_health(port, timeout, &|| false) {
         Probe::Up(version) => Some(version),

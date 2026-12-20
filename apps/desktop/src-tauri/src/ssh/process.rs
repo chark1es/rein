@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long `ssh` has to exit on SIGTERM before its group is killed.
+#[cfg(unix)]
 pub const TERM_GRACE: Duration = Duration::from_secs(1);
 
 /// How long a reader may still take once its process has ended.
