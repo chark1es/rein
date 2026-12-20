@@ -3265,6 +3265,12 @@ class MockDaemon {
 
   private handle(frame: ClientFrame): void {
     const { body } = frame;
+    // The demo never drops a connection, so a `once` copy is the first and
+    // only one: it runs as the action it carries (ADR-210).
+    if (body.type === "once") {
+      this.handle({ id: frame.id, body: body.request });
+      return;
+    }
     if (
       this.holdLists &&
       body.type !== "hello" &&

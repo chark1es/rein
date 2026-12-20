@@ -28,6 +28,8 @@ import {
   isIdempotent,
   LONG_BACKGROUND_MS,
   NETWORK_CHANGED_EVENT,
+  neverDispatched,
+  outcomeUnknown,
   ReinClient,
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
@@ -54,6 +56,8 @@ class FakeTransport implements Transport {
   /** When false, frames other than hello are ignored. */
   answerAll = true;
   replyHello = true;
+  /** Extra hello fields, such as a capability. */
+  hello: Record<string, unknown> = {};
 
   constructor(readonly onSend?: (frame: ClientFrame, reply: Reply) => boolean) {}
 
@@ -84,7 +88,8 @@ class FakeTransport implements Transport {
         local_host: "host_test",
         hosts: [],
         daemon_timezone: "Europe/Berlin",
-      });
+        ...this.hello,
+      } as ResponseBody);
       return;
     }
     if (!this.answerAll) return;
@@ -2406,11 +2411,16 @@ describe("ReinClient", () => {
     }
   });
 
-  it("treats absolute thread actions as safe to resend, and a Stop or answer only when the daemon says so (ADR-210)", () => {
+  it("resends thread actions, a named Stop and an answer only to a daemon that runs them once (ADR-210)", () => {
     const pin = { type: "pin_thread", thread_id: "t1" } as const;
     const rename = { type: "rename_thread", thread_id: "t1", title: "x" } as const;
     const stop = { type: "interrupt", thread_id: "t1", turn_id: "turn_1" } as const;
     const unnamedStop = { type: "interrupt", thread_id: "t1" } as const;
+    const mode = {
+      type: "set_thread_runtime_mode",
+      thread_id: "t1",
+      mode: "full_access",
+    } as const;
     const answer = {
       type: "respond_approval",
       thread_id: "t1",
@@ -2418,29 +2428,40 @@ describe("ReinClient", () => {
       decision: "approve",
       option_id: null,
     } as const;
-    expect(isIdempotent(pin, false)).toBe(true);
-    expect(isIdempotent(rename, false)).toBe(true);
-    expect(isIdempotent(stop, false, false)).toBe(false);
-    expect(isIdempotent(stop, false, true)).toBe(true);
+    for (const action of [pin, rename, stop, answer]) {
+      // An older daemon would apply a second copy on top of a newer change.
+      expect(isIdempotent(action, false, false)).toBe(false);
+      expect(isIdempotent(action, false, true)).toBe(true);
+    }
     // A Stop that names no turn could stop the next one.
     expect(isIdempotent(unnamedStop, false, true)).toBe(false);
-    expect(isIdempotent(answer, false, false)).toBe(false);
-    expect(isIdempotent(answer, false, true)).toBe(true);
+    // A permission change is never resent: its outcome stays unknown.
+    expect(isIdempotent(mode, false, true)).toBe(false);
     // A relative or one-shot action is never resent.
     expect(isIdempotent({ type: "snooze", thread_id: "t1", until: null }, false, true)).toBe(false);
   });
 
-  it("resends a pin cut off by a drop on the next socket, once", async () => {
+  /** The action a frame carries, unwrapping `once` (ADR-210). */
+  const carried = (frame: ClientFrame): ClientRequest =>
+    frame.body.type === "once" ? frame.body.request : frame.body;
+  const once = (transport: FakeTransport) => {
+    transport.hello = { idempotent_actions: true };
+    return transport;
+  };
+
+  it("resends a pin cut off by a drop on the next socket, once, with the same action id", async () => {
     vi.useFakeTimers();
     try {
       const { client, transports } = harness((context) =>
         context.attempt === 0
-          ? new FakeTransport((frame) => frame.body.type === "pin_thread")
-          : new FakeTransport((frame, reply) => {
-              if (frame.body.type !== "pin_thread") return false;
-              reply({ type: "ack" });
-              return true;
-            }),
+          ? once(new FakeTransport((frame) => carried(frame).type === "pin_thread"))
+          : once(
+              new FakeTransport((frame, reply) => {
+                if (carried(frame).type !== "pin_thread") return false;
+                reply({ type: "ack" });
+                return true;
+              }),
+            ),
       );
       client.start();
       await vi.advanceTimersByTimeAsync(1);
@@ -2450,9 +2471,127 @@ describe("ReinClient", () => {
       await vi.advanceTimersByTimeAsync(20);
 
       await expect(pin).resolves.toMatchObject({ type: "ack" });
-      expect(transports[1]?.sent.filter((frame) => frame.body.type === "pin_thread")).toHaveLength(
-        1,
+      const first = transports[0]?.sent.filter((frame) => frame.body.type === "once") ?? [];
+      const resent = transports[1]?.sent.filter((frame) => frame.body.type === "once") ?? [];
+      expect(first).toHaveLength(1);
+      expect(resent).toHaveLength(1);
+      const [sent] = first;
+      const [again] = resent;
+      expect(sent?.body).toMatchObject({
+        type: "once",
+        request: { type: "pin_thread", thread_id: "t1" },
+      });
+      // The daemon knows the resend by the first copy's id.
+      expect(again?.body).toEqual(sent?.body);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends a pin bare to an older daemon and leaves a dropped one unknown instead of resending", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(
+        () => new FakeTransport((frame) => frame.body.type === "pin_thread"),
       );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const pin = client.request({ type: "pin_thread", thread_id: "t1" }).catch((error) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      const error = await pin;
+      expect(outcomeUnknown(error)).toBe(true);
+      expect(neverDispatched(error)).toBe(false);
+      expect(transports[0]?.sent.some((frame) => frame.body.type === "pin_thread")).toBe(true);
+      expect(
+        transports[1]?.sent.some((frame) => carried(frame).type === "pin_thread") ?? false,
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never resends a permission change, even to a daemon that runs actions once", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() =>
+        once(new FakeTransport((frame) => carried(frame).type === "set_thread_runtime_mode")),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const mode = client
+        .request({ type: "set_thread_runtime_mode", thread_id: "t1", mode: "full_access" })
+        .catch((error) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      const error = await mode;
+      expect(outcomeUnknown(error)).toBe(true);
+      expect(neverDispatched(error)).toBe(false);
+      // Sent bare, and once.
+      expect(transports[0]?.sent.map((frame) => frame.body.type)).toContain(
+        "set_thread_runtime_mode",
+      );
+      expect(
+        transports[1]?.sent.some((frame) => carried(frame).type === "set_thread_runtime_mode") ??
+          false,
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a written pin unknown when the reconnect never finishes before its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(
+        (context) => {
+          if (context.attempt === 0) {
+            return once(new FakeTransport((frame) => carried(frame).type === "pin_thread"));
+          }
+          // The next socket opens, but its hello is never answered.
+          const stalled = once(new FakeTransport());
+          stalled.replyHello = false;
+          return stalled;
+        },
+        { requestTimeoutMs: 1_000 },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const pin = client.request({ type: "pin_thread", thread_id: "t1" }).catch((error) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const error = await pin;
+      // The first copy may have landed: it is not "never sent".
+      expect(outcomeUnknown(error)).toBe(true);
+      expect(neverDispatched(error)).toBe(false);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a written Stop unknown when the client stops recovering after the drop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(
+        () => once(new FakeTransport((frame) => carried(frame).type === "interrupt")),
+        { reconnect: { baseMs: 60_000, jitter: 0, maxAttempts: 1 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const stop = client
+        .request({ type: "interrupt", thread_id: "t1", turn_id: "turn_1" })
+        .catch((error) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      client.stop();
+      await vi.advanceTimersByTimeAsync(20);
+      const error = await stop;
+      expect(outcomeUnknown(error)).toBe(true);
+      expect(neverDispatched(error)).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -2466,26 +2605,14 @@ describe("ReinClient", () => {
         let sockets = 0;
         const { client, transports } = harness(() => {
           const first = sockets++ === 0;
-          return new FakeTransport((frame, reply) => {
-            if (frame.body.type === "hello") {
-              reply({
-                type: "hello",
-                protocol_version: 1,
-                server_version: "test",
-                device_id: "dev_test",
-                daemon_machine_id: null,
-                local_host: "host_test",
-                hosts: [],
-                daemon_timezone: "Europe/Berlin",
-                ...(idempotentActions ? { idempotent_actions: true } : {}),
-              });
-              return true;
-            }
-            if (!cut.has(frame.body.type)) return false;
+          const transport = new FakeTransport((frame, reply) => {
+            if (!cut.has(carried(frame).type)) return false;
             // The first socket drops before it answers; the next one answers.
             if (!first) reply({ type: "ack" });
             return true;
           });
+          if (idempotentActions) transport.hello = { idempotent_actions: true };
+          return transport;
         });
         client.start();
         await vi.advanceTimersByTimeAsync(1);
@@ -2517,8 +2644,8 @@ describe("ReinClient", () => {
         await expect(answer).resolves.toBe(expected);
         await expect(unnamedStop).resolves.toBe("rejected");
         const resent = (transports[1]?.sent ?? [])
-          .filter((frame) => cut.has(frame.body.type))
-          .map((frame) => frame.body)
+          .map(carried)
+          .filter((body) => cut.has(body.type))
           .sort((left, right) => left.type.localeCompare(right.type));
         expect(resent).toEqual(
           idempotentActions
