@@ -41,6 +41,7 @@ struct TestDaemon {
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
     host: HostId,
+    manager: std::sync::Arc<rein_daemon::threads::ThreadManager>,
     claude_prompts: SentPrompts,
     claude_stable: StableInstructionsLog,
     claude_injector: EventInjector,
@@ -77,6 +78,7 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
     let (claude, claude_injector) = claude.with_event_injector();
     let (codex, codex_prompts) = FakeHarness::new()
         .with_kind(HarnessKind::Codex)
+        .with_native_rewind()
         .with_sent_prompts();
     let (codex, codex_stable) = codex.with_stable_instructions();
     let (codex, codex_injector) = codex.with_event_injector();
@@ -94,6 +96,7 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
         .build()
         .await
         .expect("build daemon");
+    let manager = daemon.manager();
     let token = TokenStore::new(data_dir)
         .load()
         .expect("read token")
@@ -115,6 +118,7 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
         shutdown: Some(shutdown),
         task,
         host,
+        manager,
         claude_prompts,
         claude_stable,
         claude_injector,
@@ -282,6 +286,37 @@ impl Client {
         .expect("timed out waiting for the turn");
     }
 
+    /// Every user message the journal holds for a thread, verbatim, with
+    /// its item id.
+    async fn user_items(&mut self, thread_id: &ThreadId) -> Vec<(String, String)> {
+        let answer = self
+            .request(ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq: 0,
+                skip_summaries: false,
+            })
+            .await
+            .expect("get thread");
+        let ResponseBody::Thread { events, .. } = answer else {
+            panic!("unexpected thread answer");
+        };
+        let mut items: Vec<(String, String)> = Vec::new();
+        for event in events {
+            let value = serde_json::to_value(&event.event).unwrap();
+            collect_user_items(&value, &mut items);
+        }
+        items.dedup();
+        items
+    }
+
+    async fn user_texts(&mut self, thread_id: &ThreadId) -> Vec<String> {
+        self.user_items(thread_id)
+            .await
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     async fn thread(
         &mut self,
         host: &HostId,
@@ -328,6 +363,30 @@ impl Client {
         .await
         .expect("send message");
         self.wait_turn(thread_id).await;
+    }
+}
+
+fn collect_user_items(value: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                && let (Some(id), Some(text)) = (
+                    map.get("item_id").and_then(serde_json::Value::as_str),
+                    map.get("text").and_then(serde_json::Value::as_str),
+                )
+            {
+                out.push((id.to_owned(), text.to_owned()));
+            }
+            for child in map.values() {
+                collect_user_items(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_user_items(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -495,6 +554,10 @@ async fn a_claude_session_gets_one_full_update_after_an_edit_and_none_on_slash_c
     client.send(&thread, "third").await;
     assert_eq!(last(&daemon.claude_prompts), "third");
     // The journal keeps exactly what the person wrote.
+    assert_eq!(
+        client.user_texts(&thread).await,
+        ["first", "/compact", "second", "third"]
+    );
     assert_eq!(
         client
             .effective(HarnessKind::ClaudeCode, Some(&thread))
@@ -761,7 +824,7 @@ async fn a_native_channel_is_handed_the_block_only_for_content_or_after_one_was_
             via: InstructionsVia::Channel,
         });
     settle().await;
-    client.send(&thread, "persist the report").await;
+    // No prompt in between: the report itself is durable.
     daemon.stop().await;
 
     let daemon = boot(dir.path()).await;
@@ -860,5 +923,107 @@ async fn a_project_that_does_not_inherit_drops_the_global_layer_and_memory_edits
         .expect("create memory");
     client.send(&thread, "second").await;
     assert!(!last(&daemon.claude_prompts).contains(UPDATE));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_layer_deleted_after_an_update_reaches_a_thread_from_before_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
+        .await;
+    daemon.stop().await;
+    forget_delivery(dir.path()).await;
+
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    client.send(&thread, "with a layer").await;
+    assert!(last(&daemon.claude_prompts).starts_with(UPDATE));
+    saved(client.put(InstructionLayerRef::Global, "", None).await);
+    client.send(&thread, "deleted").await;
+    let withdrawal = last(&daemon.claude_prompts);
+    assert!(withdrawal.starts_with(UPDATE), "{withdrawal}");
+    assert!(withdrawal.contains("<rein_instructions scope=\"global\"/>"));
+    assert!(withdrawal.contains("<rein_core>"));
+    assert!(!withdrawal.contains("Be brief."));
+    client.send(&thread, "after").await;
+    assert_eq!(last(&daemon.claude_prompts), "after");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_native_rewind_of_the_message_that_carried_the_block_sends_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    assert!(last(&daemon.codex_prompts).starts_with(FALLBACK));
+    client.send(&thread, "second").await;
+    assert_eq!(last(&daemon.codex_prompts), "second");
+    let first = client.user_items(&thread).await[0].0.clone();
+    let rewound = client
+        .request(ClientRequest::RewindThread {
+            thread_id: thread.clone(),
+            before_item_id: first,
+            restore_files: false,
+        })
+        .await
+        .expect("rewind");
+    match rewound {
+        ResponseBody::Rewound { prompt } => {
+            assert_eq!(prompt.method, rein_protocol::RewindMethod::Native);
+        }
+        other => panic!("{other:?}"),
+    }
+    client.send(&thread, "first again").await;
+    let resent = last(&daemon.codex_prompts);
+    assert!(resent.starts_with(UPDATE), "{resent}");
+    assert!(resent.contains("Be brief.") && resent.contains("<rein_core>"));
+    assert!(resent.ends_with("\n\nfirst again"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn start_them_fresh_starts_the_delivery_record_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    assert!(last(&daemon.codex_prompts).starts_with(FALLBACK));
+    client.send(&thread, "second").await;
+    assert_eq!(last(&daemon.codex_prompts), "second");
+    daemon
+        .manager
+        .send_message_fresh(&thread, "fresh run".into(), None)
+        .await
+        .expect("fresh");
+    client.wait_turn(&thread).await;
+    let fresh = last(&daemon.codex_prompts);
+    assert!(fresh.starts_with(FALLBACK), "{fresh}");
+    assert!(fresh.ends_with("\n\nfresh run"));
     daemon.stop().await;
 }

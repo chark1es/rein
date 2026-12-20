@@ -3,4 +3,4 @@
 /**
  * Whether a block is part of what the harness receives.
  */
-export type InstructionBlockState = "included" | "empty" | "not_inherited" | "dropped_for_budget" | "dropped_secret";
+export type InstructionBlockState = "included" | "empty" | "not_inherited" | "dropped_for_budget" | "dropped_secret" | "not_sent";

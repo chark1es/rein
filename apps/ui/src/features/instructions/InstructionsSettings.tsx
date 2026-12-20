@@ -34,13 +34,17 @@ export function InstructionsSettings() {
       <h1>{t("title")}</h1>
       <p className="lead">{t("lead")}</p>
       <SegmentedControl
-        className="q-ins-tabs"
+        className="q-ins-tabs phone:w-full"
         aria-label={t("title")}
         value={tab}
         onValueChange={(next) => setTab(next === "effective" ? "effective" : "layers")}
       >
-        <SegmentedControlItem value="layers">{t("tabs.layers")}</SegmentedControlItem>
-        <SegmentedControlItem value="effective">{t("tabs.effective")}</SegmentedControlItem>
+        <SegmentedControlItem value="layers" className="phone:min-w-0 phone:flex-1">
+          {t("tabs.layers")}
+        </SegmentedControlItem>
+        <SegmentedControlItem value="effective" className="phone:min-w-0 phone:flex-1">
+          {t("tabs.effective")}
+        </SegmentedControlItem>
       </SegmentedControl>
       <EachComputer>
         {(part) =>
@@ -261,6 +265,8 @@ function BlockRow({
           </button>
           {open ? <pre className="q-ins-text">{block.text}</pre> : null}
         </>
+      ) : block.state === "not_sent" ? (
+        <div className="s">{t("effective.notSentHint")}</div>
       ) : null}
     </div>
   );

@@ -50,9 +50,11 @@ Your text is escaped so it can never close its block or open another of rein's (
 - Every save names the revision the editor started from. If another window or device saved first,
   nothing is written and the editor shows "Changed somewhere else" with **Load the saved version**
   and **Save mine instead**. Each layer keeps its last 50 versions under **History**.
-- **Open in my editor** (desktop only) writes the text to a private temp file (`0600`, in a `0700`
-  folder) and opens it in your default app for Markdown; **Apply** reads it back into the editor,
-  and **Save** still checks the revision. The view can read and remove only files rein made there.
+- **Open in my editor** (desktop only) writes the text to a private file (`0600`, in a `0700`
+  folder under your cache directory) and opens it in your default app for Markdown; **Apply**
+  reads it back into the editor, and **Save** still checks the revision. The file is removed when
+  you save, stop editing or leave the page. The view can read and remove only files rein made
+  there.
 - Layers are kept per computer. Under **All computers** each computer has its own section.
 - Saving needs the same pairing scope as a setting (admin); reading needs view.
 
@@ -83,6 +85,11 @@ block through its own channel is answered by that **live session**
 - An update always carries the **full** block: every layer, an empty one written explicitly
   (`<rein_instructions scope="global"/>` means "no all-projects instructions now"), and rein core.
   Each rein block opens with a fixed sentence saying it comes from rein, not the user.
+- A native rewind (editing an earlier message) can remove the message that carried the block, so
+  the delivery record is marked stale (`InstructionDelivery::history_cut`, which compaction will
+  reuse) and the next plain message re-sends the full block.
+- An update also goes when the conversation was last given another block in a message (an edit
+  reverted, a layer deleted after an update), even if its own record matches the current block.
 - A thread from before ADR-242 has no recorded fingerprint. It gets an update only when there is
   something to say (a layer, or later the memory or recall section), so upgrading with nothing
   configured changes nothing.
@@ -105,7 +112,8 @@ block through its own channel is answered by that **live session**
 The **Effective prompt** tab picks a harness and a project and lists what a new session gets: the
 harness's base prompt ("managed by …"), the repository files the harness loads itself
 (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md` that exist), then each block with its
-source, whether it is sent (or why not), its size in bytes and estimated tokens, and the channel
+source, whether it is sent (or why not: rein core is not sent to a harness without a channel
+while there is nothing to add), its size in bytes and estimated tokens, and the channel
 ("Appended to Claude Code's system prompt" / "Sent with the first message of each session").
 
 Under the composer, a thread whose instructions are in force shows **Instructions** (current) or

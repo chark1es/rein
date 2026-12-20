@@ -251,6 +251,34 @@ describe("the layer editor", () => {
     expect(files.size).toBe(0);
   });
 
+  it("removes the editor's private copy after a save and when the page goes", async () => {
+    const closed: string[] = [];
+    let opened = 0;
+    setExternalEditorForTests({
+      open: async () => `/cache/rein/instructions-edit/instructions-${++opened}.md`,
+      read: async () => "From the editor.",
+      close: async (path) => {
+        closed.push(path);
+      },
+    });
+    const view = editor();
+    await textbox();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Open in my editor" })),
+    );
+    await act(async () => fireEvent.click(await screen.findByRole("button", { name: "Apply" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await waitFor(() =>
+      expect(closed).toEqual(["/cache/rein/instructions-edit/instructions-1.md"]),
+    );
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Open in my editor" })),
+    );
+    await screen.findByRole("button", { name: "Apply" });
+    view.unmount();
+    await waitFor(() => expect(closed).toHaveLength(2));
+  });
+
   it("speaks every language rein ships", async () => {
     try {
       for (const locale of LOCALES) {
@@ -288,6 +316,28 @@ describe("the effective prompt", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Show text" })[0] as HTMLElement);
     expect(screen.getByText(/Answer briefly\./)).toBeTruthy();
     expect(requests.at(-1)).toMatchObject({ type: "effective", harness: "claude_code" });
+  });
+  it("says rein core is not sent to a channel-less harness with nothing to add", async () => {
+    effective = effectiveView({
+      harness: "codex",
+      channel: "first_message",
+      harness_files: [],
+      blocks: [
+        { source: "global", state: "empty", text: "", bytes: 0, tokens: 0 },
+        { source: "core", state: "not_sent", text: "<rein_core/>", bytes: 12, tokens: 3 },
+      ],
+    });
+    const part = {
+      computer: { key: "local", name: "Workstation", seed: "local", online: true, front: true },
+      client: reinClient,
+      slice: () => undefined,
+    } as unknown as SettingsComputer;
+    render(<EffectivePrompt part={part} />);
+    expect(await screen.findByText("Not sent")).toBeTruthy();
+    expect(
+      screen.getByText(/rein's display guidance reaches it through rein's tools/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show text" })).toBeNull();
   });
 });
 

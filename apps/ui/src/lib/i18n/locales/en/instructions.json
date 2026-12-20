@@ -70,6 +70,7 @@
     "size": "{{bytes}} bytes · about {{tokens}} tokens",
     "show": "Show text",
     "hide": "Hide text",
+    "notSentHint": "Nothing to add for this harness yet. rein's display guidance reaches it through rein's tools.",
     "source": {
       "global": "Your instructions: all projects",
       "project": "Your instructions: {{project}}",
@@ -80,7 +81,8 @@
       "empty": "Empty",
       "not_inherited": "Turned off for this project",
       "dropped_for_budget": "Left out: over 5% of the model's context",
-      "dropped_secret": "Left out: looks like a credential"
+      "dropped_secret": "Left out: looks like a credential",
+      "not_sent": "Not sent"
     },
     "channel": {
       "system_prompt": "Appended to {{harness}}'s system prompt",

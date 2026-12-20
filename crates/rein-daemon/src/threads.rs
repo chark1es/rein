@@ -4192,6 +4192,10 @@ impl Inner {
             let mut record = handle.lock().await;
             if spec.resume_id.is_none() {
                 record.meta.instructions.conversation_replaced();
+            } else if spec.rewind.is_some() {
+                // A native rewind cuts the conversation, perhaps before the
+                // message that carried the block.
+                record.meta.instructions.history_cut();
             }
             (
                 record.meta.workspace_path.clone(),
@@ -7452,6 +7456,7 @@ impl ThreadManager {
                 .session
                 .generation()
                 .map(|generation| self.inner.memory_session_key(&record, generation)),
+            resumes: record.meta.resume_id.is_some(),
         })
     }
 
@@ -25341,6 +25346,15 @@ impl Inner {
                     // or a refused turn it re-sent with the block in it).
                     if record.session.is_live(&session) {
                         record.meta.instructions.reported(&fp, via);
+                        // Durable at once: a restart before the next prompt
+                        // must still know the conversation holds a block.
+                        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                            tracing::warn!(
+                                %error,
+                                thread = %record.meta.thread_id,
+                                "could not record an instruction delivery"
+                            );
+                        }
                     }
                 }
                 HarnessEvent::Notice { message } => {

@@ -94,6 +94,7 @@ export function LayerEditor({
       const outcome = await saveLayer(client, layer, draft, project ? inherit : null, baseRevision);
       if (outcome.outcome === "saved") {
         adopt(outcome.layer);
+        setEditingPath(null);
         setHistory(null);
         pushToast({ title: t("editor.saved"), variant: "success" });
       } else if (outcome.outcome === "stale") {
@@ -121,6 +122,15 @@ export function LayerEditor({
   };
 
   const editor = externalEditor();
+  // The private copy goes when the editor does: on unmount and after a save.
+  useEffect(() => {
+    if (!editingPath) return;
+    return () => {
+      void externalEditor()
+        ?.close(editingPath)
+        .catch(() => undefined);
+    };
+  }, [editingPath]);
   const openInEditor = async () => {
     if (!editor) return;
     try {
@@ -137,10 +147,7 @@ export function LayerEditor({
       pushToast({ title: String(error), variant: "error" });
     }
   };
-  const stopEditing = () => {
-    if (editor && editingPath) void editor.close(editingPath).catch(() => undefined);
-    setEditingPath(null);
-  };
+  const stopEditing = () => setEditingPath(null);
 
   if (loadError) {
     return (

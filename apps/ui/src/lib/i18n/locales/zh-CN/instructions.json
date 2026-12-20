@@ -70,6 +70,7 @@
     "size": "{{bytes}} 字节 · 约 {{tokens}} 个令牌",
     "show": "显示文本",
     "hide": "隐藏文本",
+    "notSentHint": "目前没有需要为这个工具添加的内容。rein 的显示说明会通过 rein 的工具传达给它。",
     "source": {
       "global": "你的指令：所有项目",
       "project": "你的指令：{{project}}",
@@ -80,7 +81,8 @@
       "empty": "空",
       "not_inherited": "此项目中已关闭",
       "dropped_for_budget": "已省略：超过模型上下文的 5%",
-      "dropped_secret": "已省略：看起来像凭据"
+      "dropped_secret": "已省略：看起来像凭据",
+      "not_sent": "未发送"
     },
     "channel": {
       "system_prompt": "附加到 {{harness}} 的系统提示词",

@@ -16,8 +16,13 @@ use tauri_plugin_opener::OpenerExt;
 const READ_LIMIT: u64 = 256 * 1024;
 const PREFIX: &str = "instructions-";
 
+/// The person's own cache folder, not the shared temp folder: on Linux
+/// `/tmp` is shared, and another user could own the name first.
 fn folder() -> PathBuf {
-    std::env::temp_dir().join("rein-instructions")
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rein")
+        .join("instructions-edit")
 }
 
 fn ensure_folder() -> Result<PathBuf, String> {

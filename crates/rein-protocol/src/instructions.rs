@@ -180,6 +180,10 @@ pub enum InstructionBlockState {
     DroppedForBudget,
     /// Left out because it now looks like it holds a credential.
     DroppedSecret,
+    /// rein core, not sent to a harness without an instruction channel while
+    /// the block has nothing to add; rein's display guidance reaches it
+    /// through rein's MCP tools.
+    NotSent,
 }
 
 /// One block of the effective prompt.

@@ -70,6 +70,7 @@
     "size": "{{bytes}} bytes · unos {{tokens}} tokens",
     "show": "Mostrar texto",
     "hide": "Ocultar texto",
+    "notSentHint": "Todavía no hay nada que añadir para esta herramienta. Las indicaciones de visualización de rein le llegan a través de las herramientas de rein.",
     "source": {
       "global": "Tus instrucciones: todos los proyectos",
       "project": "Tus instrucciones: {{project}}",
@@ -80,7 +81,8 @@
       "empty": "Vacío",
       "not_inherited": "Desactivado en este proyecto",
       "dropped_for_budget": "Omitido: más del 5 % del contexto del modelo",
-      "dropped_secret": "Omitido: parece una credencial"
+      "dropped_secret": "Omitido: parece una credencial",
+      "not_sent": "No se envía"
     },
     "channel": {
       "system_prompt": "Se añade al prompt del sistema de {{harness}}",

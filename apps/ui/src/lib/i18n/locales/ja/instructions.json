@@ -70,6 +70,7 @@
     "size": "{{bytes}} バイト · 約 {{tokens}} トークン",
     "show": "テキストを表示",
     "hide": "テキストを隠す",
+    "notSentHint": "このハーネスに追加する内容はまだありません。rein の表示ガイダンスは rein のツールを通じて届きます。",
     "source": {
       "global": "あなたの指示：すべてのプロジェクト",
       "project": "あなたの指示：{{project}}",
@@ -80,7 +81,8 @@
       "empty": "空",
       "not_inherited": "このプロジェクトではオフ",
       "dropped_for_budget": "省略：モデルのコンテキストの 5% を超えています",
-      "dropped_secret": "省略：認証情報のように見えます"
+      "dropped_secret": "省略：認証情報のように見えます",
+      "not_sent": "送信なし"
     },
     "channel": {
       "system_prompt": "{{harness}} のシステムプロンプトに追加",

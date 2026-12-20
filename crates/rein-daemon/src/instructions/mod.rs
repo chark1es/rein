@@ -39,6 +39,11 @@ const PROJECT_TTL: Duration = Duration::from_secs(60);
 /// How long one project lookup may take before the last known answer (or
 /// none) is used. A slow git never holds a turn.
 const PROJECT_WAIT: Duration = Duration::from_secs(2);
+/// What `fallback_sent_fp` holds once the conversation may have lost the
+/// block it was given in a user message (a native rewind, later a
+/// compaction, DL-61). It never equals a fingerprint, so the next plain
+/// message re-sends the full block.
+pub const STALE_FP: &str = "stale";
 /// Unused instruction snapshots are kept this long.
 const SNAPSHOT_KEEP_DAYS: i64 = 30;
 
@@ -129,6 +134,19 @@ impl InstructionDelivery {
         }
     }
 
+    /// The conversation's history was cut, so a block it was given in a user
+    /// message may be gone: a native rewind removed the message that carried
+    /// it, or (DL-61, ADR-243/ADR-245) a compaction summarised it away. The
+    /// in-band record is marked stale and the next plain message re-sends the
+    /// full block, empty layers explicit. What the harness's own channel or
+    /// its snapshot holds is untouched.
+    pub fn history_cut(&mut self) {
+        if self.fallback_sent_fp.is_some() {
+            self.fallback_sent_fp = Some(STALE_FP.to_owned());
+        }
+        self.update_sent = None;
+    }
+
     /// A message carrying `prefix` for `fp` reached the harness.
     pub fn delivered(&mut self, fp: &str, session_key: &str, applied: bool) {
         if applied {
@@ -136,6 +154,11 @@ impl InstructionDelivery {
                 session_key: session_key.to_owned(),
                 fp: fp.to_owned(),
             });
+            // A block delivered in a user message before (a session whose
+            // channel failed) is replaced by this one too.
+            if self.fallback_sent_fp.is_some() {
+                self.fallback_sent_fp = Some(fp.to_owned());
+            }
         } else {
             self.fallback_sent_fp = Some(fp.to_owned());
         }
@@ -170,11 +193,20 @@ pub fn decide(
 ) -> Option<Prefix> {
     if applied {
         // (a) The conversation's record holds another block (unknown counts
-        // only when there is something to say), once per session key.
+        // only when there is something to say), or a block it was given in a
+        // message since is another one (a revert, or a layer deleted after an
+        // update), once per session key.
         let differs = match &state.effective_fp {
             Some(effective) => *effective != current.fp,
             None => current.meaningful,
-        };
+        } || state
+            .update_sent
+            .as_ref()
+            .is_some_and(|sent| sent.fp != current.fp)
+            || state
+                .fallback_sent_fp
+                .as_ref()
+                .is_some_and(|sent| *sent != current.fp);
         let sent = state
             .update_sent
             .as_ref()
@@ -251,6 +283,9 @@ pub struct ThreadInstructionFacts {
     pub channel_applied: Option<bool>,
     /// The live session's key, when one is live.
     pub session_key: Option<String>,
+    /// Whether the next start resumes a provider conversation (a stored
+    /// resume id); without one it opens a fresh one.
+    pub resumes: bool,
 }
 
 /// The layer store and its cache.
@@ -524,26 +559,33 @@ impl InstructionService {
         Ok(match outcome {
             PutOutcome::Saved(row) => {
                 let layer = view(Some(&row), project);
-                self.rows
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, row);
+                self.cache_newer(id, row);
                 InstructionPutOutcome::Saved { layer }
             }
             PutOutcome::Stale(current) => {
                 // Another writer's row is the truth now; keep the cache in
                 // step with it.
                 if let Some(row) = &current {
-                    self.rows
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id, row.clone());
+                    self.cache_newer(id, row.clone());
                 }
                 InstructionPutOutcome::Stale {
                     current: view(current.as_ref(), project),
                 }
             }
         })
+    }
+
+    /// Caches `row` unless the cache already holds a newer revision: a
+    /// concurrent save that committed after this one read must not be
+    /// rolled back.
+    fn cache_newer(&self, id: LayerId, row: LayerRow) {
+        let mut rows = self.rows.write().unwrap_or_else(|e| e.into_inner());
+        if rows
+            .get(&id)
+            .is_none_or(|cached| cached.revision <= row.revision)
+        {
+            rows.insert(id, row);
+        }
     }
 
     /// A layer's saved versions, newest first.
@@ -603,9 +645,12 @@ impl InstructionService {
             Some(facts) => {
                 let applied = facts.channel_applied.unwrap_or(claude);
                 let key = facts.session_key.as_deref().unwrap_or("");
+                // A Claude thread whose next start opens a fresh conversation
+                // gets the block in its append: nothing goes with a message.
+                let fresh_claude = claude && facts.channel_applied.is_none() && !facts.resumes;
                 let status = match decide(&facts.delivery, applied, composed, key) {
-                    Some(_) => ThreadInstructionStatus::UpdatePending,
-                    None => ThreadInstructionStatus::Current,
+                    Some(_) if !fresh_claude => ThreadInstructionStatus::UpdatePending,
+                    _ => ThreadInstructionStatus::Current,
                 };
                 let sent_fp = facts.delivery.last_sent_fp.clone();
                 let sent_text = match &sent_fp {
@@ -621,13 +666,27 @@ impl InstructionService {
             None => None,
         };
         let workspace = workspace_path.filter(|path| !path.is_empty());
+        // A harness without a channel gets nothing in its messages while the
+        // block has no content (DL-56): rein core is not sent to it then, and
+        // its display guidance reaches it through rein's MCP tools.
+        let silent = !claude && !composed.meaningful;
+        let mut blocks = composed.blocks.clone();
+        if silent {
+            for block in &mut blocks {
+                if block.source == rein_protocol::InstructionSource::Core {
+                    block.state = rein_protocol::InstructionBlockState::NotSent;
+                }
+            }
+        }
         Ok(EffectiveInstructions {
             harness,
             project: session.project.clone(),
             fp: composed.fp.clone(),
-            blocks: composed.blocks.clone(),
+            blocks,
             text: if claude {
                 composed.block.clone()
+            } else if silent {
+                String::new()
             } else {
                 composed.fallback()
             },
@@ -910,5 +969,156 @@ mod tests {
             assert!(!seen.contains("ZEBRA-INSTRUCTION-7"), "{seen}");
             assert!(!seen.contains("<rein_core>"), "{seen}");
         }
+    }
+
+    #[test]
+    fn a_claude_conversation_that_got_an_update_is_told_again_when_the_block_reverts() {
+        let a = composed(Some("Use pnpm."));
+        let b = composed(Some("Use npm."));
+        let mut state = InstructionDelivery::default();
+        state.launched(Some(&a.fp), true, true);
+        state.delivered(&b.fp, "k1", true);
+        // Back to A: the conversation follows B's update, so A goes again.
+        assert_eq!(decide(&state, true, &a, "k1"), Some(Prefix::Update));
+        state.delivered(&a.fp, "k1", true);
+        assert_eq!(decide(&state, true, &a, "k1"), None);
+        assert_eq!(decide(&state, true, &a, "k2"), None);
+    }
+
+    #[test]
+    fn a_layer_deleted_after_an_update_to_an_unknown_record_is_withdrawn() {
+        let x = composed(Some("Be brief."));
+        let empty = composed(None);
+        let mut state = InstructionDelivery::default();
+        state.launched(Some(&empty.fp), true, false);
+        assert_eq!(decide(&state, true, &x, "k1"), Some(Prefix::Update));
+        state.delivered(&x.fp, "k1", true);
+        assert_eq!(decide(&state, true, &empty, "k1"), Some(Prefix::Update));
+        state.delivered(&empty.fp, "k1", true);
+        assert_eq!(decide(&state, true, &empty, "k2"), None);
+    }
+
+    #[test]
+    fn a_block_given_in_a_message_before_the_channel_worked_is_replaced_once() {
+        let a = composed(Some("Use pnpm."));
+        let empty = composed(None);
+        let mut state = InstructionDelivery::default();
+        state.delivered(&a.fp, "k1", false);
+        // A later session's channel holds the empty block; the message copy
+        // of A still has to be withdrawn, and only once.
+        state.launched(Some(&empty.fp), true, false);
+        assert_eq!(decide(&state, true, &empty, "k2"), Some(Prefix::Update));
+        state.delivered(&empty.fp, "k2", true);
+        assert_eq!(decide(&state, true, &empty, "k3"), None);
+    }
+
+    #[test]
+    fn a_cut_history_re_sends_what_was_given_in_a_message() {
+        let a = composed(Some("Use pnpm."));
+        let mut state = InstructionDelivery::default();
+        state.delivered(&a.fp, "k1", false);
+        assert_eq!(decide(&state, false, &a, "k1"), None);
+        state.history_cut();
+        assert_eq!(state.fallback_sent_fp.as_deref(), Some(STALE_FP));
+        assert_eq!(decide(&state, false, &a, "k1"), Some(Prefix::Update));
+        // Nothing given in a message: nothing to re-send.
+        let mut quiet = InstructionDelivery::default();
+        quiet.history_cut();
+        assert_eq!(quiet.fallback_sent_fp, None);
+        assert_eq!(decide(&quiet, false, &composed(None), "k"), None);
+    }
+
+    #[test]
+    fn the_update_carries_the_memory_section() {
+        let with_memory = compose(&ComposeInput {
+            memory_section: Some("## rein memory\nSearch before you ask."),
+            ..ComposeInput::default()
+        });
+        let update = with_memory.update();
+        assert!(
+            update.contains("## rein memory\nSearch before you ask."),
+            "{update}"
+        );
+        assert!(update.find("## rein memory").unwrap() > update.find("<rein_core>").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stale_answer_never_rolls_the_cache_back() {
+        let (_dir, service) = service().await;
+        let mut row = LayerRow {
+            id: LayerId::Global,
+            body: "Newer.".into(),
+            inherit_global: true,
+            local_only: false,
+            revision: 5,
+            content_hash: String::new(),
+            updated_at: Utc::now(),
+            updated_by: "p".into(),
+        };
+        service.cache_newer(LayerId::Global, row.clone());
+        row.body = "Older.".into();
+        row.revision = 4;
+        service.cache_newer(LayerId::Global, row);
+        assert_eq!(service.row(&LayerId::Global).unwrap().body, "Newer.");
+    }
+
+    #[tokio::test]
+    async fn the_effective_view_says_core_is_not_sent_to_a_channel_less_harness_with_nothing_to_add()
+     {
+        let (_dir, service) = service().await;
+        let codex = service
+            .effective(HarnessKind::Codex, None, None, None, None)
+            .await
+            .unwrap();
+        let core = codex.blocks.last().unwrap();
+        assert_eq!(core.state, rein_protocol::InstructionBlockState::NotSent);
+        assert!(codex.text.is_empty());
+        let claude = service
+            .effective(HarnessKind::ClaudeCode, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            claude.blocks.last().unwrap().state,
+            rein_protocol::InstructionBlockState::Included
+        );
+        let facts = ThreadInstructionFacts {
+            harness: HarnessKind::ClaudeCode,
+            workspace_path: String::new(),
+            context_window: None,
+            delivery: InstructionDelivery::default(),
+            channel_applied: None,
+            session_key: None,
+            resumes: false,
+        };
+        service
+            .put(&InstructionLayerRef::Global, "Be brief.", None, 0, "p")
+            .await
+            .unwrap();
+        // Start them fresh: the next launch's append carries the block.
+        let fresh = service
+            .effective(HarnessKind::ClaudeCode, None, None, None, Some(&facts))
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.thread.unwrap().status,
+            ThreadInstructionStatus::Current
+        );
+        let resumed = service
+            .effective(
+                HarnessKind::ClaudeCode,
+                None,
+                None,
+                None,
+                Some(&ThreadInstructionFacts {
+                    resumes: true,
+                    ..facts
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.thread.unwrap().status,
+            ThreadInstructionStatus::UpdatePending
+        );
     }
 }
