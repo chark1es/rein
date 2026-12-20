@@ -28,11 +28,13 @@ use super::target::SshTarget;
 /// How long `ssh` may take to connect before it gives up, in seconds.
 pub const CONNECT_TIMEOUT_SECS: u32 = 10;
 
-/// Seconds between keep-alives on a forward. A link that stops answering
-/// for `ALIVE_INTERVAL_SECS × ALIVE_COUNT` seconds (after sleep, a network
-/// change) ends, and the shell dials again.
+/// Seconds between keep-alives on every call that opens a session. A link
+/// that stops answering for `ALIVE_INTERVAL_SECS × ALIVE_COUNT` seconds
+/// (after sleep, a network change) ends the call with exit 255: a forward is
+/// dialed again, and an upload or a pairing fails in about a minute instead
+/// of waiting out its whole budget.
 pub const ALIVE_INTERVAL_SECS: u32 = 15;
-/// Unanswered keep-alives before a forward ends.
+/// Unanswered keep-alives before a call ends.
 pub const ALIVE_COUNT: u32 = 3;
 
 /// Which known-hosts files a call checks besides the person's own, which it
@@ -64,6 +66,9 @@ fn quoted_list(paths: &[String]) -> String {
 
 /// The options every rein call carries.
 ///
+/// `ConnectTimeout` bounds only the connection's setup; the keep-alives end an
+/// authenticated connection whose traffic is black-holed.
+///
 /// rein's file goes in `GlobalKnownHostsFile`, after the global files the
 /// person's config names: their own `UserKnownHostsFile` is never re-read or
 /// rewritten, so a key that changed against it is still reported as changed.
@@ -73,6 +78,8 @@ pub fn common_options(known: &KnownHosts) -> Vec<String> {
     [
         "BatchMode=yes".to_owned(),
         format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
+        format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
+        format!("ServerAliveCountMax={ALIVE_COUNT}"),
         "StrictHostKeyChecking=yes".to_owned(),
         format!("GlobalKnownHostsFile={}", quoted_list(&files)),
         "UpdateHostKeys=no".to_owned(),
@@ -214,10 +221,6 @@ pub fn forward_args(
         "ControlPath=none".to_owned(),
         "-o".to_owned(),
         "ControlPersist=no".to_owned(),
-        "-o".to_owned(),
-        format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
-        "-o".to_owned(),
-        format!("ServerAliveCountMax={ALIVE_COUNT}"),
         "-L".to_owned(),
         forward_spec(local_port, remote_host, remote_port),
     ];
@@ -314,6 +317,30 @@ mod tests {
         assert_eq!(args.len(), separator + 3);
         // No option sits after the separator.
         assert!(args[separator + 1..].iter().all(|arg| arg != "-o"));
+    }
+
+    #[test]
+    fn every_session_ends_when_the_link_stops_answering() {
+        // An upload or a pairing over a link that went silent (sleep, a
+        // network change) ends in about a minute, like a forward, instead of
+        // waiting out its whole budget.
+        let target = SshTarget::parse("me@box").unwrap();
+        let exec = exec_args(&target, &known(), "cat > ~/.rein/bin/reind.part");
+        let forward = forward_args(&target, &known(), 52011, "127.0.0.1", 47800);
+        for args in [&exec, &forward] {
+            let options = option_values(args);
+            for expected in [
+                "ConnectTimeout=10",
+                "ServerAliveInterval=15",
+                "ServerAliveCountMax=3",
+            ] {
+                assert_eq!(
+                    options.iter().filter(|option| **option == expected).count(),
+                    1,
+                    "{expected} once in {args:?}"
+                );
+            }
+        }
     }
 
     #[test]
