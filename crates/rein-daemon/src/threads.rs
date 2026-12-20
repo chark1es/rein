@@ -657,6 +657,7 @@ impl Drop for WorktreeRollback {
     }
 }
 
+pub(crate) mod action_ledger;
 mod context;
 mod extras;
 mod goals;
@@ -666,7 +667,6 @@ pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
 mod resolved_approvals;
-pub(crate) mod action_ledger;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;

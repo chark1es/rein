@@ -4424,7 +4424,11 @@ fn response_frame(id: u64, body: ResponseBody, frame_limit: Option<usize>) -> St
 }
 
 /// The frame for a `once` copy's answer (ADR-210).
-fn outcome_frame(id: u64, outcome: Result<ResponseBody, ProtoError>, limit: Option<usize>) -> String {
+fn outcome_frame(
+    id: u64,
+    outcome: Result<ResponseBody, ProtoError>,
+    limit: Option<usize>,
+) -> String {
     match outcome {
         Ok(body) => response_frame(id, body, limit),
         Err(error) => error_frame(id, error),
