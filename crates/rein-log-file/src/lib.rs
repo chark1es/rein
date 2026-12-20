@@ -10,16 +10,24 @@
 //! 1. The active file is moved to `<log>.rotating` first. When it cannot be
 //!    moved (on Windows a reader holding it open blocks a rename), it is
 //!    copied there and emptied instead.
-//! 2. Only once it is out of the way do the backups age: `<log>.N` is
-//!    dropped, `<log>.1` … `<log>.N-1` move up one, and `<log>.rotating`
-//!    becomes `<log>.1`. A rotation that cannot move the active file never
-//!    loses a backup (t3code #44763).
+//! 2. Only once it is out of the way do the backups age: `<log>.N-1` …
+//!    `<log>.1` move up one, each rename replacing the next (so `<log>.N` is
+//!    dropped only by being replaced), and `<log>.rotating` becomes
+//!    `<log>.1`. Nothing is deleted first, and the first move that fails
+//!    stops the rest, so a rotation that cannot move a file never loses or
+//!    overwrites a backup (t3code #44763); the staged file waits for the
+//!    next rotation.
 //! 3. A rotation that could not move the file is not tried again on the next
 //!    line, only after the file has grown by another quarter of the cap. A
 //!    stuck file costs a few syscalls per quarter-cap, not per line.
 //!
 //! A `<log>.rotating` left by a rotation that was cut short becomes a backup
 //! on the next one.
+//!
+//! The log is only ever a regular file: a symbolic link or anything else at
+//! its path is not written to. On Unix it is readable by its owner only, and
+//! a file an older release created with a wider mode is narrowed when it is
+//! opened.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -139,14 +147,7 @@ impl RotatingLog {
     }
 
     fn open(&mut self) {
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        self.file = options.open(&self.path).ok();
+        self.file = open_log(&self.path).ok();
         self.size = self
             .file
             .as_ref()
@@ -158,15 +159,18 @@ impl RotatingLog {
         // Close before moving: Windows refuses to rename an open file.
         self.file = None;
         let staged = self.staged_path();
-        // A log staged by an interrupted rotation becomes a backup first.
+        // A log staged by an interrupted (or blocked) rotation becomes a
+        // backup first; while it can't, it stays where it is.
         if staged.exists() {
-            self.publish_staged();
+            let _ = self.publish_staged();
         }
         // Never move the active file onto a staged one that is still there:
         // that would drop it.
         let moved = !staged.exists() && self.stage_active(&staged);
         if moved {
-            self.publish_staged();
+            // A backup that can't move keeps the staged file for the next
+            // rotation; the active file is out of the way either way.
+            let _ = self.publish_staged();
         }
         self.open();
         let step = (self.max_bytes / 4).max(1);
@@ -191,16 +195,19 @@ impl RotatingLog {
         false
     }
 
-    /// Ages the backups and turns the staged file into `<log>.1`.
-    fn publish_staged(&self) {
-        let _ = std::fs::remove_file(self.backup_path(self.backups));
+    /// Ages the backups and turns the staged file into `<log>.1`. Each move
+    /// replaces its destination by rename, oldest first, and the first that
+    /// fails stops the rest: a backup is never deleted ahead of a move that
+    /// might not happen, and `<log>.1` is never overwritten while it could
+    /// not age. False when the staged file is still waiting.
+    fn publish_staged(&self) -> bool {
         for index in (1..self.backups).rev() {
             let source = self.backup_path(index);
-            if source.exists() {
-                let _ = (self.fs.rename)(&source, &self.backup_path(index + 1));
+            if source.exists() && (self.fs.rename)(&source, &self.backup_path(index + 1)).is_err() {
+                return false;
             }
         }
-        let _ = (self.fs.rename)(&self.staged_path(), &self.backup_path(1));
+        (self.fs.rename)(&self.staged_path(), &self.backup_path(1)).is_ok()
     }
 }
 
@@ -220,20 +227,107 @@ impl Write for RotatingLog {
     }
 }
 
-/// Empties `path` when it is larger than `limit` bytes and returns the size
-/// it had. For a log that an older release let grow without limit: rotating
-/// it would only keep it as a backup.
-pub fn clear_if_larger_than(path: &Path, limit: u64) -> Option<u64> {
-    let size = std::fs::metadata(path).ok()?.len();
-    if size <= limit {
-        return None;
+/// Whether `path` can hold a log: it is missing, or it is a regular file and
+/// not a symbolic link.
+pub fn check_path(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        Ok(_) => Err(not_a_regular_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_len(0))
-        .ok()?;
-    Some(size)
+}
+
+fn not_a_regular_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the log path is a link or not a regular file",
+    )
+}
+
+/// Opens (or creates) the log at `path` for appending, refusing a link or a
+/// non-regular file. Everything after the open goes through the handle, so
+/// a path swapped meanwhile is caught: the opened file must be the one that
+/// was checked. On Unix it ends up readable by its owner only.
+fn open_log(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = open_checked(path, &options)?;
+    owner_only(&file)?;
+    Ok(file)
+}
+
+/// Opens `path` with `options` once [`check_path`] allows it, and checks that
+/// the handle is a regular file and (on Unix) the very file that was checked.
+fn open_checked(path: &Path, options: &OpenOptions) -> io::Result<File> {
+    check_path(path)?;
+    let before = std::fs::symlink_metadata(path).ok();
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(not_a_regular_file());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // Created by this open: nothing was there to compare with. Otherwise
+        // the path must not have turned into another file (or a link to one)
+        // between the check and the open.
+        let after = std::fs::symlink_metadata(path)?;
+        let same = |metadata: &std::fs::Metadata| {
+            metadata.dev() == opened.dev() && metadata.ino() == opened.ino()
+        };
+        if !after.file_type().is_file() || !same(&after) || before.is_some_and(|b| !same(&b)) {
+            return Err(not_a_regular_file());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = before;
+    Ok(file)
+}
+
+/// Narrows a log an older release created with a wider mode to 0600 (Unix).
+fn owner_only(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Empties the log at `path` when it is larger than `limit` bytes and
+/// returns the size it had. For a log that an older release let grow without
+/// limit: rotating it would only keep it as a backup.
+///
+/// Only a regular file is touched, never through a link: the size check, the
+/// permission narrowing and the truncation all go through one opened handle.
+/// A missing file is `Ok(None)`.
+pub fn clear_if_larger_than(path: &Path, limit: u64) -> io::Result<Option<u64>> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    let file = match open_checked(path, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    owner_only(&file)?;
+    let size = file.metadata()?.len();
+    if size <= limit {
+        return Ok(None);
+    }
+    file.set_len(0)?;
+    Ok(Some(size))
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -278,6 +372,115 @@ mod tests {
 
     fn copy_fails(_: &Path, _: &Path) -> io::Result<u64> {
         Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
+    thread_local! {
+        /// Renames onto a path ending in this suffix fail, as onto a backup
+        /// a Windows reader holds open.
+        static BLOCKED_TARGET: std::cell::RefCell<String> =
+            const { std::cell::RefCell::new(String::new()) };
+        static BLOCKED_MOVES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn block_moves_onto(suffix: &str) {
+        BLOCKED_TARGET.with(|target| *target.borrow_mut() = suffix.to_owned());
+        BLOCKED_MOVES.with(|moves| moves.set(0));
+    }
+
+    fn rename_unless_blocked(from: &Path, to: &Path) -> io::Result<()> {
+        let blocked = BLOCKED_TARGET.with(|target| {
+            let target = target.borrow();
+            !target.is_empty() && to.to_string_lossy().ends_with(target.as_str())
+        });
+        if blocked {
+            BLOCKED_MOVES.with(|moves| moves.set(moves.get() + 1));
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        std::fs::rename(from, to)
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A log of 1 000 bytes with two backups, its active file full of `a`.
+    fn full_log_with_two_backups(dir: &Path) -> (PathBuf, RotatingLog) {
+        let path = dir.join("reind.log");
+        let mut log = RotatingLog::new(&path, 1_000).with_backups(2);
+        std::fs::write(log.backup_path(1), "older\n").unwrap();
+        std::fs::write(log.backup_path(2), "oldest\n").unwrap();
+        std::fs::write(&path, "a".repeat(999) + "\n").unwrap();
+        log.fs.rename = rename_unless_blocked;
+        (path, log)
+    }
+
+    /// Writes 100-byte lines of `b` until the staged file is gone.
+    fn write_until_published(log: &mut RotatingLog) {
+        for _ in 0..10 {
+            log.write_line(&"b".repeat(99));
+            if !log.staged_path().exists() {
+                return;
+            }
+        }
+        panic!("the staged file was never published");
+    }
+
+    fn first_char(path: &Path) -> char {
+        read(path).remove(0)
+    }
+
+    #[test]
+    fn a_staged_file_that_cannot_become_the_newest_backup_loses_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = full_log_with_two_backups(dir.path());
+        block_moves_onto("reind.log.1");
+        // Two caps' worth of lines while `.rotating` can't become `.1`.
+        for _ in 0..20 {
+            log.write_line(&"b".repeat(99));
+        }
+        // `.1` aged into `.2` once (dropping the oldest, as any rotation
+        // does), and that backup survives every retry: nothing is deleted
+        // ahead of a move that then fails.
+        assert_eq!(read(&log.backup_path(2)), "older\n");
+        assert!(!log.backup_path(1).exists());
+        assert_eq!(first_char(&log.staged_path()), 'a');
+        // No line was lost: the active file kept growing, and the staged
+        // file was retried once per quarter cap, not on every line.
+        assert_eq!(size(&path), 20 * 100);
+        let tries = BLOCKED_MOVES.with(Cell::get);
+        assert!((2..=8).contains(&tries), "{tries} tries");
+
+        // Once `.1` can be written, the staged file becomes a backup and the
+        // grown active file is rotated behind it.
+        block_moves_onto("");
+        write_until_published(&mut log);
+        assert_eq!(first_char(&log.backup_path(1)), 'b');
+        assert_eq!(first_char(&log.backup_path(2)), 'a');
+        assert!(size(&path) <= 1_000);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_age_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = full_log_with_two_backups(dir.path());
+        // `.2` is held open: `.1` can't age, so `.rotating` must not replace
+        // it.
+        block_moves_onto("reind.log.2");
+        for _ in 0..20 {
+            log.write_line(&"b".repeat(99));
+        }
+        assert_eq!(read(&log.backup_path(1)), "older\n");
+        assert_eq!(read(&log.backup_path(2)), "oldest\n");
+        assert_eq!(first_char(&log.staged_path()), 'a');
+        assert_eq!(size(&path), 20 * 100);
+        let tries = BLOCKED_MOVES.with(Cell::get);
+        assert!((2..=8).contains(&tries), "{tries} tries");
+
+        block_moves_onto("");
+        write_until_published(&mut log);
+        assert_eq!(first_char(&log.backup_path(1)), 'b');
+        assert_eq!(first_char(&log.backup_path(2)), 'a');
+        assert!(size(&path) <= 1_000);
     }
 
     #[test]
@@ -409,12 +612,67 @@ mod tests {
     fn an_oversized_file_from_an_older_release_is_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reind.log");
-        assert_eq!(clear_if_larger_than(&path, 10), None, "missing is fine");
+        assert_eq!(
+            clear_if_larger_than(&path, 10).unwrap(),
+            None,
+            "missing is fine"
+        );
         std::fs::write(&path, "x".repeat(20)).unwrap();
-        assert_eq!(clear_if_larger_than(&path, 50), None);
+        assert_eq!(clear_if_larger_than(&path, 50).unwrap(), None);
         assert_eq!(size(&path), 20);
-        assert_eq!(clear_if_larger_than(&path, 10), Some(20));
+        assert_eq!(clear_if_larger_than(&path, 10).unwrap(), Some(20));
         assert_eq!(size(&path), 0);
+    }
+
+    #[test]
+    fn a_folder_at_the_log_path_is_neither_cleared_nor_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reind.log");
+        std::fs::create_dir(&path).unwrap();
+        assert!(check_path(&path).is_err());
+        assert!(clear_if_larger_than(&path, 0).is_err());
+        let mut log = RotatingLog::new(&path, 100);
+        log.write_line("x");
+        assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_log_target_is_neither_cleared_nor_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("precious");
+        std::fs::write(&target, "x".repeat(100)).unwrap();
+        let path = dir.path().join("reind.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(check_path(&path).is_err());
+        assert!(clear_if_larger_than(&path, 10).is_err());
+        assert_eq!(size(&target), 100, "the link's target is untouched");
+        let mut log = RotatingLog::new(&path, 1_000);
+        log.write_line("y");
+        assert_eq!(size(&target), 100, "nothing is written through the link");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_wider_log_is_narrowed_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reind.log");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        RotatingLog::new(&path, 1_000).write_line("x");
+        assert_eq!(mode(&path), 0o600);
+        // The one-time clean-up narrows it too, through the same handle.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(clear_if_larger_than(&path, 1_000).unwrap(), None);
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[cfg(unix)]

@@ -205,13 +205,14 @@ pub fn init_tracing_to(log_level: &str, log_file: Option<&std::path::Path>) -> O
             parent.display()
         ));
     }
-    let note = rein_log_file::clear_if_larger_than(path, LOG_FILE_INHERITED_LIMIT).map(|size| {
-        format!(
-            "emptied {}: an older release had let it grow to {} MB",
-            path.display(),
-            size / (1024 * 1024)
-        )
-    });
+    if let Err(error) = rein_log_file::check_path(path) {
+        init_tracing(log_level);
+        return Some(format!(
+            "not logging to {}, logging to standard output: {error}",
+            path.display()
+        ));
+    }
+    let note = clear_inherited_log(path, dirs::home_dir().as_deref(), LOG_FILE_INHERITED_LIMIT);
     let log =
         rein_log_file::RotatingLog::new(path, LOG_FILE_MAX_BYTES).with_backups(LOG_FILE_BACKUPS);
     let _ = tracing_subscriber::registry()
@@ -224,6 +225,48 @@ pub fn init_tracing_to(log_level: &str, log_file: Option<&std::path::Path>) -> O
         )
         .try_init();
     note
+}
+
+/// The log files an older release let a service append to without limit:
+/// the launch agent's (`~/Library/Logs/rein/reind.log`) and the SSH-started
+/// background daemon's (`~/.rein/reind.log`).
+fn inherited_log_paths(home: &std::path::Path) -> [std::path::PathBuf; 2] {
+    [
+        home.join("Library")
+            .join("Logs")
+            .join("rein")
+            .join("reind.log"),
+        home.join(".rein").join("reind.log"),
+    ]
+}
+
+/// Empties `path` once when it is one of [`inherited_log_paths`] and an
+/// older release let it grow past `limit` (four caps); any other
+/// `--log-file` is left as it is. Returns a line to log.
+fn clear_inherited_log(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+    limit: u64,
+) -> Option<String> {
+    let home = home?;
+    if !inherited_log_paths(home)
+        .iter()
+        .any(|managed| managed == path)
+    {
+        return None;
+    }
+    match rein_log_file::clear_if_larger_than(path, limit) {
+        Ok(Some(size)) => Some(format!(
+            "emptied {}: an older release had let it grow to {} MB",
+            path.display(),
+            size / (1024 * 1024)
+        )),
+        Ok(None) => None,
+        Err(error) => Some(format!(
+            "could not check {} for an older release's oversized log: {error}",
+            path.display()
+        )),
+    }
 }
 
 /// How much of a panic's text the log keeps, in characters.
@@ -864,6 +907,51 @@ fn direct_pair(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_managed_log_is_emptied_once() {
+        let home = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; 101];
+        let managed = home.path().join(".rein").join("reind.log");
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, &big).unwrap();
+        let elsewhere = home.path().join("custom.log");
+        std::fs::write(&elsewhere, &big).unwrap();
+
+        assert_eq!(
+            super::clear_inherited_log(&elsewhere, Some(home.path()), 100),
+            None
+        );
+        assert_eq!(
+            std::fs::metadata(&elsewhere).unwrap().len(),
+            big.len() as u64,
+            "a log the person chose is never emptied"
+        );
+        assert!(super::clear_inherited_log(&managed, Some(home.path()), 100).is_some());
+        assert_eq!(std::fs::metadata(&managed).unwrap().len(), 0);
+        assert_eq!(
+            super::clear_inherited_log(&managed, Some(home.path()), 100),
+            None,
+            "once"
+        );
+        assert_eq!(super::clear_inherited_log(&managed, None, 100), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_log_that_is_a_link_leaves_its_target_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("precious");
+        let big = vec![b'x'; 101];
+        std::fs::write(&target, &big).unwrap();
+        let managed = home.path().join(".rein").join("reind.log");
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &managed).unwrap();
+        let note = super::clear_inherited_log(&managed, Some(home.path()), 100).unwrap();
+        assert!(note.starts_with("could not check"), "{note}");
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), big.len() as u64);
+        assert!(rein_log_file::check_path(&managed).is_err());
+    }
+
     use rein_protocol::PairScope;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
