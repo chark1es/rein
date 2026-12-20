@@ -760,6 +760,7 @@ async fn opening_a_pr_that_already_exists_reuses_it() {
         &client,
         &repo(ForgeKind::GitHub, &server.uri()),
         &new_pr(),
+        Some("abc123"),
         std::time::Duration::from_secs(10),
     )
     .await
@@ -777,9 +778,238 @@ async fn a_pr_into_another_base_is_not_reused() {
         &client,
         &repo(ForgeKind::GitHub, &server.uri()),
         &new_pr(),
+        Some("abc123"),
         std::time::Duration::from_secs(10),
     )
     .await
     .expect_err("not the same base");
     assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+}
+
+/// A draft the first, timed-out attempt created is found by the retry's
+/// lookup: drafts count as open.
+#[tokio::test]
+async fn a_draft_opened_by_a_timed_out_attempt_is_reused() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "message": "Validation Failed",
+            "errors": [{"message": "A pull request already exists for acme:feature."}],
+        })))
+        .mount(&server)
+        .await;
+    let mut pr = github_pr();
+    pr["head"]["ref"] = json!("feature");
+    pr["draft"] = json!(true);
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .and(query_param("head", "acme:feature"))
+        .respond_with(json_body(json!([pr.clone()])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/7"))
+        .respond_with(json_body(pr))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), &token(), 120).expect("client");
+    let mut request = new_pr();
+    request.draft = true;
+    let pr = rein_forge::open_pr_idempotent(
+        &client,
+        &repo(ForgeKind::GitHub, &server.uri()),
+        &request,
+        Some("abc123"),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect("the draft is reused");
+    assert_eq!(pr.summary.number, 7);
+    assert_eq!(pr.summary.state, rein_protocol::ForgePrState::Draft);
+}
+
+fn gitlab_mr(iid: u64, sha: &str) -> Value {
+    json!({
+        "iid": iid, "title": "Fix", "state": "opened", "draft": false,
+        "author": {"username": "someone"},
+        "source_branch": "feature", "target_branch": "main", "sha": sha,
+        "updated_at": "2024-05-01T12:00:00Z",
+        "web_url": format!("https://gitlab.example.test/acme/widget/-/merge_requests/{iid}"),
+    })
+}
+
+async fn mount_gitlab_conflict(server: &MockServer, listed: Value) {
+    use wiremock::matchers::path_regex;
+    Mock::given(method("POST"))
+        .and(path_regex(
+            r"^/api/v4/projects/acme(%2F|/)widget/merge_requests$",
+        ))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": ["Another open merge request already exists for this source branch: !9"],
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/api/v4/projects/acme(%2F|/)widget/merge_requests$",
+        ))
+        .and(query_param("source_branch", "feature"))
+        .respond_with(json_body(listed))
+        .mount(server)
+        .await;
+    for iid in [8u64, 9] {
+        let sha = if iid == 8 { "abc123" } else { "f0f0f0" };
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                r"^/api/v4/projects/acme(%2F|/)widget/merge_requests/{iid}$"
+            )))
+            .respond_with(json_body(gitlab_mr(iid, sha)))
+            .mount(server)
+            .await;
+    }
+}
+
+async fn reads_of_mr(server: &MockServer, iid: u64) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "GET"
+                && (request
+                    .url
+                    .path()
+                    .ends_with(&format!("/merge_requests/{iid}")))
+        })
+        .count()
+}
+
+/// GitLab lists merge requests from any fork by branch name. Two forks
+/// with a `feature` branch into `main`: only the one whose head is the
+/// commit rein pushed is reused, never the other fork's.
+#[tokio::test]
+async fn a_forks_request_from_a_same_named_branch_is_never_reused() {
+    let server = MockServer::start().await;
+    mount_gitlab_conflict(&server, json!([gitlab_mr(9, "f0f0f0")])).await;
+    let client = GitLabClient::new(&server.uri(), &token(), 120).expect("client");
+    let gitlab = repo(ForgeKind::GitLab, &server.uri());
+    let error = rein_forge::open_pr_idempotent(
+        &client,
+        &gitlab,
+        &new_pr(),
+        Some("abc123"),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect_err("someone else's merge request");
+    assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+    assert_eq!(reads_of_mr(&server, 9).await, 0);
+
+    let server = MockServer::start().await;
+    mount_gitlab_conflict(
+        &server,
+        json!([gitlab_mr(9, "f0f0f0"), gitlab_mr(8, "abc123")]),
+    )
+    .await;
+    let client = GitLabClient::new(&server.uri(), &token(), 120).expect("client");
+    let pr = rein_forge::open_pr_idempotent(
+        &client,
+        &repo(ForgeKind::GitLab, &server.uri()),
+        &new_pr(),
+        Some("abc123"),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect("ours is reused");
+    assert_eq!(pr.summary.number, 8);
+    assert_eq!(reads_of_mr(&server, 9).await, 0);
+}
+
+/// The detail read is checked again: a PR retargeted between the list and
+/// the detail is not reused, and nothing is reused without the pushed commit.
+#[tokio::test]
+async fn a_pr_is_reused_only_when_its_detail_still_matches() {
+    let server = MockServer::start().await;
+    mount_existing_pr(&server, "main").await;
+    let mut moved = github_pr();
+    moved["head"]["ref"] = json!("feature");
+    moved["base"]["ref"] = json!("release");
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/7"))
+        .respond_with(json_body(moved))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), &token(), 120).expect("client");
+    let github = repo(ForgeKind::GitHub, &server.uri());
+    let error = rein_forge::open_pr_idempotent(
+        &client,
+        &github,
+        &new_pr(),
+        Some("abc123"),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect_err("retargeted");
+    assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+
+    let server = MockServer::start().await;
+    mount_existing_pr(&server, "main").await;
+    let client = GitHubClient::new(&server.uri(), &token(), 120).expect("client");
+    for pushed in [None, Some("0000000")] {
+        let error = rein_forge::open_pr_idempotent(
+            &client,
+            &repo(ForgeKind::GitHub, &server.uri()),
+            &new_pr(),
+            pushed,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("not provably the same commit");
+        assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+    }
+}
+
+/// A POST that times out after the forge created the PR still leaves part
+/// of the budget to find it, in the same call.
+#[tokio::test]
+async fn a_timed_out_open_finds_the_pr_it_created_in_the_same_call() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(github_pr())
+                .set_delay(std::time::Duration::from_millis(3_500)),
+        )
+        .mount(&server)
+        .await;
+    let mut pr = github_pr();
+    pr["head"]["ref"] = json!("feature");
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .and(query_param("head", "acme:feature"))
+        .respond_with(json_body(json!([pr.clone()])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/7"))
+        .respond_with(json_body(pr))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), &token(), 120).expect("client");
+    let started = std::time::Instant::now();
+    let pr = rein_forge::open_pr_idempotent(
+        &client,
+        &repo(ForgeKind::GitHub, &server.uri()),
+        &new_pr(),
+        Some("abc123"),
+        std::time::Duration::from_secs(4),
+    )
+    .await
+    .expect("found after the timeout");
+    assert_eq!(pr.summary.number, 7);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }

@@ -563,6 +563,24 @@ pub async fn push_for_pull_request_until(
     blocking(move || push_for_pull_request_blocking(&workspace, &remote, &branch, deadline)).await
 }
 
+/// The commit `HEAD` names in `workspace`, or `None` when git cannot say.
+///
+/// Opening a pull request reads it right after the push: a retry that finds
+/// an existing PR reuses it only when that PR's head is this commit.
+pub async fn head_commit(workspace: &Path) -> Option<String> {
+    let workspace = workspace.to_path_buf();
+    blocking(move || {
+        git_text(
+            &workspace,
+            &["rev-parse", "--verify", "HEAD"],
+            STATUS_TIMEOUT,
+        )
+    })
+    .await
+    .ok()
+    .filter(|sha| !sha.is_empty())
+}
+
 /// Runs one blocking git action on the blocking pool.
 async fn blocking<T, F>(work: F) -> Result<T, GitActionError>
 where

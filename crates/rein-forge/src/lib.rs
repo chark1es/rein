@@ -278,43 +278,61 @@ pub trait Forge: Send + Sync {
 /// Creating a PR is not idempotent on the forge: a POST that times out after
 /// the forge committed it reports a failure, and the retry is refused with
 /// "a pull request already exists". On a conflict or a network failure this
-/// looks up the open PR for the head branch, inside what is left of
-/// `budget`, and reuses it only when it targets the same base. A PR into
-/// another base, or a closed one, is never reused; the original error is
-/// returned then.
+/// looks up the PR for the head branch, inside what is left of `budget`, and
+/// reuses it only when it is the same request: open or draft, into the same
+/// base, from the head repository's owner, and with `pushed_sha` (the commit
+/// rein just pushed) as its head. GitLab, Bitbucket and Gitea list PRs from
+/// any fork by branch name, so the head commit is what tells a fork's
+/// same-named branch apart. The detail read is checked again before it is
+/// returned. Anything else returns the original error.
 pub async fn open_pr_idempotent(
     client: &dyn Forge,
     repo: &ForgeRepoRef,
     request: &ForgeNewPr,
+    pushed_sha: Option<&str>,
     budget: std::time::Duration,
 ) -> Result<ForgePullRequest> {
     let started = std::time::Instant::now();
-    let error = match client.open_pr_within(repo, request, budget).await {
+    // A POST that times out would otherwise spend the whole budget and leave
+    // nothing to look up the PR it may have created.
+    let reserve = (budget / 4).min(OPEN_LOOKUP_RESERVE);
+    let error = match client
+        .open_pr_within(repo, request, budget.saturating_sub(reserve))
+        .await
+    {
         Ok(pr) => return Ok(pr),
         Err(error @ (ForgeError::Conflict(_) | ForgeError::Network(_))) => error,
         Err(error) => return Err(error),
+    };
+    // Without the pushed commit nothing proves a listed PR is this one.
+    let Some(pushed_sha) = pushed_sha.filter(|sha| !sha.trim().is_empty()) else {
+        return Err(error);
     };
     let left = budget.saturating_sub(started.elapsed());
     if left.is_zero() {
         return Err(error);
     }
     let lookup = async {
+        let head_owner = request
+            .head_repo
+            .as_ref()
+            .map_or(repo.owner.clone(), |head| head.owner.clone());
         let filter = ForgePrFilter::ByBranch {
             branch: request.head.clone(),
-            owner: request
-                .head_repo
-                .as_ref()
-                .filter(|fork| *fork != repo)
-                .map(|fork| fork.owner.clone()),
+            owner: Some(head_owner),
         };
         let page = client.list_prs(repo, &filter, 1).await?;
-        let existing = page.prs.into_iter().find(|pr| {
-            pr.state == rein_protocol::ForgePrState::Open
-                && pr.head_branch == request.head
-                && pr.base_branch == request.base
-        });
+        let existing = page
+            .prs
+            .into_iter()
+            .find(|pr| is_same_request(pr, request, pushed_sha));
         match existing {
-            Some(summary) => client.get_pr(repo, summary.number).await.map(Some),
+            Some(summary) => {
+                let detail = client.get_pr(repo, summary.number).await?;
+                // The PR may have been retargeted, closed or pushed to
+                // between the list and the detail read.
+                Ok(is_same_request(&detail.summary, request, pushed_sha).then_some(detail))
+            }
             None => Ok(None),
         }
     };
@@ -328,6 +346,28 @@ pub async fn open_pr_idempotent(
         }
         _ => Err(error),
     }
+}
+
+/// The part of an open's budget kept for finding a PR a timed-out POST may
+/// have created.
+const OPEN_LOOKUP_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a listed or read PR is the one `request` asked for: open or
+/// draft, the same head branch and base, and the commit rein pushed.
+fn is_same_request(
+    pr: &rein_protocol::ForgePrSummary,
+    request: &ForgeNewPr,
+    pushed_sha: &str,
+) -> bool {
+    matches!(
+        pr.state,
+        rein_protocol::ForgePrState::Open | rein_protocol::ForgePrState::Draft
+    ) && pr.head_branch == request.head
+        && pr.base_branch == request.base
+        && pr
+            .head_sha
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(pushed_sha.trim()))
 }
 
 /// Builds a client for one stored account.

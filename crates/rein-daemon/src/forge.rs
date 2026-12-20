@@ -1688,7 +1688,10 @@ impl ForgeService {
         crate::git_actions::push_for_pull_request_until(workspace, remote, &branch, deadline)
             .await?;
         // A retry after a timeout the forge had already committed, or a
-        // second click, reuses the open PR for this head and base.
+        // second click, reuses the open PR for this head and base, and only
+        // when its head is the commit just pushed (a fork's branch of the
+        // same name is someone else's).
+        let pushed = crate::git_actions::head_commit(workspace).await;
         rein_forge::open_pr_idempotent(
             client,
             &repo,
@@ -1700,6 +1703,7 @@ impl ForgeService {
                 draft,
                 head_repo: head_repo.cloned(),
             },
+            pushed.as_deref(),
             deadline.remaining(),
         )
         .await
