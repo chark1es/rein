@@ -32,10 +32,13 @@ pub fn staleness() -> Duration {
 /// Parses, checks and normalises one machine's snapshot, returning the JSON
 /// to store.
 ///
-/// Only the machine's own read is kept: anything a daemon merged in from
+/// Only a machine's own read is kept: anything a daemon merged in from
 /// other machines (`machine`, `machines`, `also_in`, `read_on`,
-/// `remote_state`, `stale`) is cleared, so a snapshot can never re-publish another
-/// machine's data. Unknown fields are dropped by the re-encoding.
+/// `remote_state`, a source's `stale`) is cleared, so a snapshot can never
+/// re-publish another machine's data. An account's own `stale` stays: in a
+/// snapshot it marks that machine's last good read standing in for a failed
+/// one, shared as an error row with its bars in `last_good_windows`. Unknown
+/// fields are dropped by the re-encoding.
 pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
     if body.len() > MAX_SNAPSHOT_BYTES {
         return Err(AppError::bad_request(
@@ -43,12 +46,22 @@ pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
             format!("an account-limits snapshot may be at most {MAX_SNAPSHOT_BYTES} bytes"),
         ));
     }
-    let mut report: AccountLimitsReport = serde_json::from_slice(body).map_err(|_| {
+    let invalid = || {
         AppError::bad_request(
             "account_limits_invalid",
             "the body is not an account-limits report",
         )
-    })?;
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    // Cleared below anyway, so a newer daemon's value there refuses nothing.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("remote_state");
+    }
+    // A daemon newer than this connect may report a harness, state or window
+    // kind it does not know: store the rest rather than refuse the push.
+    let (mut report, skips) =
+        AccountLimitsReport::from_value_lenient(value).map_err(|_| invalid())?;
+    note_skips("push", &skips);
     if report.sources.len() > MAX_SOURCES {
         return Err(too_many("sources", MAX_SOURCES));
     }
@@ -65,7 +78,8 @@ pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
         check_optional(source.detail.as_deref())?;
         check_optional(source.hub.as_deref())?;
         for account in &mut source.accounts {
-            if account.windows.len() > MAX_WINDOWS {
+            if account.windows.len() > MAX_WINDOWS || account.last_good_windows.len() > MAX_WINDOWS
+            {
                 return Err(too_many("windows in an account", MAX_WINDOWS));
             }
             if account.aliases.len() > MAX_ALIASES {
@@ -74,7 +88,6 @@ pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
             account.machines.clear();
             account.also_in.clear();
             account.read_on = None;
-            account.stale = false;
             check_text(&account.id)?;
             for alias in &account.aliases {
                 check_text(alias)?;
@@ -88,7 +101,7 @@ pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
             ] {
                 check_optional(text)?;
             }
-            for window in &account.windows {
+            for window in account.windows.iter().chain(&account.last_good_windows) {
                 check_text(&window.id)?;
                 check_optional(window.label.as_deref())?;
                 check_optional(window.unit.as_deref())?;
@@ -107,7 +120,9 @@ pub fn snapshot_view(
     report: &str,
     now: DateTime<Utc>,
 ) -> Option<AccountLimitsMachineSnapshot> {
-    let report: AccountLimitsReport = serde_json::from_str(report).ok()?;
+    let value = serde_json::from_str(report).ok()?;
+    let (report, skips) = AccountLimitsReport::from_value_lenient(value).ok()?;
+    note_skips("stored snapshot", &skips);
     Some(AccountLimitsMachineSnapshot {
         machine_id,
         machine_name,
@@ -115,6 +130,36 @@ pub fn snapshot_view(
         stale: now - received_at > staleness(),
         report,
     })
+}
+
+/// Logs how much of a snapshot this connect could not read and left out,
+/// where it is left out, as counts only (never a machine name or any other
+/// value from the report), and only when the counts change, so a daemon
+/// pushing every few minutes does not repeat the line.
+fn note_skips(what: &'static str, skips: &rein_protocol::LenientSkips) {
+    static LAST: std::sync::Mutex<Vec<(&'static str, usize, usize)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous = last
+        .iter()
+        .find(|(name, _, _)| *name == what)
+        .map_or((0, 0), |(_, machines, items)| (*machines, *items));
+    if previous == (skips.machines, skips.items) {
+        return;
+    }
+    last.retain(|(name, _, _)| *name != what);
+    last.push((what, skips.machines, skips.items));
+    drop(last);
+    if !skips.is_empty() {
+        tracing::warn!(
+            what,
+            machines = skips.machines,
+            items = skips.items,
+            "left out account-limit items this rein-connect cannot read (a daemon is newer)"
+        );
+    }
 }
 
 fn too_many(what: &str, limit: usize) -> AppError {
@@ -166,6 +211,73 @@ mod tests {
             remote_state: Some(AccountLimitsRemoteState::Ok),
             ..AccountLimitsReport::default()
         }
+    }
+
+    /// A daemon newer than this connect reports a window kind, an account
+    /// state and a remote state connect does not know: the push is stored
+    /// without what it cannot read, not refused (it used to answer "the body
+    /// is not an account-limits report"). A window of an unknown kind is
+    /// kept as `other`, under its label.
+    #[test]
+    fn a_newer_daemons_snapshot_is_stored_without_what_connect_cannot_read() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "remote_state": "something_new",
+            "sources": [{"id": "local", "accounts": [
+                {"id": "codex", "windows": [
+                    {"id": "five_hour", "kind": "session", "used_percent": 10.0},
+                    {"id": "fortnight", "kind": "fortnight", "label": "Fortnight"}
+                ]},
+                {"id": "claude_code", "state": "paused"}
+            ]}]
+        }))
+        .unwrap();
+        let stored = normalize_snapshot(&body).expect("stored");
+        let stored: AccountLimitsReport = serde_json::from_str(&stored).expect("decode");
+        assert_eq!(stored.remote_state, None);
+        let source = &stored.sources[0];
+        assert_eq!(source.accounts.len(), 1);
+        assert!(source.partial, "an account was left out");
+        let windows = &source.accounts[0].windows;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[1].kind, rein_protocol::LimitWindowKind::Other);
+        assert_eq!(windows[1].label.as_deref(), Some("Fortnight"));
+    }
+
+    /// A machine's last good read standing in for a failed one keeps its own
+    /// staleness and its bars through connect, round trip.
+    #[test]
+    fn a_shared_stand_in_keeps_its_staleness_and_bars() {
+        let mut stand_in = report();
+        let account = &mut stand_in.sources[0].accounts[0];
+        account.state = rein_protocol::AccountLimitState::Error;
+        account.stale = true;
+        account.detail = Some("the CLI did not report its limits".into());
+        account.last_good_windows = vec![rein_protocol::LimitWindow {
+            id: "five_hour".into(),
+            used_percent: Some(40.0),
+            ..rein_protocol::LimitWindow::default()
+        }];
+        let stored = normalize_snapshot(&serde_json::to_vec(&stand_in).unwrap()).expect("valid");
+        let view = snapshot_view("m".into(), "orion".into(), Utc::now(), &stored, Utc::now())
+            .expect("view");
+        let account = &view.report.sources[0].accounts[0];
+        assert!(account.stale, "the account's own staleness is kept");
+        assert_eq!(account.state, rein_protocol::AccountLimitState::Error);
+        assert_eq!(account.last_good_windows[0].used_percent, Some(40.0));
+        assert!(
+            !view.report.sources[0].stale,
+            "a source's staleness is connect's"
+        );
+
+        let mut too_many = stand_in;
+        too_many.sources[0].accounts[0].last_good_windows =
+            vec![rein_protocol::LimitWindow::default(); MAX_WINDOWS + 1];
+        assert_eq!(
+            normalize_snapshot(&serde_json::to_vec(&too_many).unwrap())
+                .map(|_| String::new())
+                .unwrap_or_else(|error| error.body().code),
+            "account_limits_too_large"
+        );
     }
 
     #[test]

@@ -263,6 +263,7 @@
     "alsoOnVia": "Also on {{machines}}, via {{proxies}}",
     "readOn": "{{machine}}: read {{when}}",
     "staleHint": "Last shared {{time}}. That machine hasn't sent a newer reading.",
+    "standInHint": "Couldn't read just now; showing the reading from {{time}}.",
     "remote": {
       "signed_out": "Showing this machine only — sign in to Connect to include your other machines",
       "unreachable": "Couldn't reach Connect; showing this machine only",

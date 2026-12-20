@@ -13,7 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use rein_harness::{AcpAgentConfigSource, probe_acp_agent, resolve_acp_command};
+use rein_harness::{
+    AcpAgentConfigSource, is_home_relative_command, probe_acp_agent, resolve_acp_command,
+};
 use rein_protocol::{
     AcpAgent, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir, ProtoError, ProtoErrorCode,
 };
@@ -537,12 +539,16 @@ fn validated(mut spec: AcpAgentSpec) -> Result<AcpAgentSpec, ProtoError> {
             "Enter one executable name or path.",
         ));
     }
+    // A command from the home folder (`~/bin/agent`, `~\\bin\\agent` on
+    // Windows) is expanded when the agent starts; any other path must be
+    // absolute.
     if (spec.command.contains('/') || spec.command.contains('\\'))
         && !Path::new(&spec.command).is_absolute()
+        && !is_home_relative_command(&spec.command)
     {
         return Err(invalid(
             format!("`{}` is a relative path", spec.command),
-            "Use an executable name on PATH, or an absolute path.",
+            "Use an executable name on PATH, an absolute path, or a path starting with `~/`.",
         ));
     }
     if let AcpWorkingDir::FixedPath { path } = &mut spec.working_dir {
@@ -777,6 +783,59 @@ mod tests {
         // The command is not on this host.
         assert!(!agents[0].installed);
         assert!(agents[0].path.is_none());
+    }
+
+    /// A command from the home folder is accepted on add, update and reload,
+    /// spaces included; a plain relative path and a relative fixed directory
+    /// are still refused.
+    #[test]
+    fn a_home_folder_command_saves_and_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = AcpAgentService::open(dir.path()).expect("open");
+        let mut home = spec("demo");
+        home.command = "~/My Tools/agent".into();
+        service.add(home.clone()).expect("add a ~/ command");
+        home.command = " ~/Other Tools/my agent ".into();
+        service.update("demo", home).expect("update a ~/ command");
+
+        let reloaded = AcpAgentService::open(dir.path()).expect("reopen");
+        let agents = reloaded.list();
+        assert_eq!(agents.len(), 1, "reload must keep the ~/ agent");
+        assert_eq!(agents[0].command, "~/Other Tools/my agent");
+
+        let mut relative = spec("demo");
+        relative.command = "My Tools/agent".into();
+        assert!(validated(relative).is_err());
+        let mut other_user = spec("demo");
+        other_user.command = "~other/agent".into();
+        assert!(validated(other_user).is_err());
+        let mut fixed = spec("demo");
+        fixed.command = "~/bin/agent".into();
+        fixed.working_dir = AcpWorkingDir::FixedPath {
+            path: "~/work".into(),
+        };
+        assert!(
+            validated(fixed).is_err(),
+            "the fixed directory stays absolute-only"
+        );
+    }
+
+    /// `~\\` is the home folder on Windows only: on Unix a backslash is part
+    /// of a file name, so it stays a relative name there.
+    #[test]
+    fn a_backslash_home_command_follows_the_platform() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = AcpAgentService::open(dir.path()).expect("open");
+        let mut home = spec("demo");
+        home.command = "~\\My Tools\\agent.exe".into();
+        let added = service.add(home);
+        if cfg!(windows) {
+            added.expect("~\\ is home on Windows");
+            let reloaded = AcpAgentService::open(dir.path()).expect("reopen");
+            assert_eq!(reloaded.list().len(), 1);
+        } else {
+            assert!(added.is_err(), "~\\ is a relative name on Unix");
+        }
     }
 
     #[test]
