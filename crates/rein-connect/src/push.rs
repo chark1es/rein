@@ -541,7 +541,14 @@ impl FcmClient {
             })?;
         let status = response.status();
         let wait = retry_after(response.headers());
-        let text = response.text().await.unwrap_or_default();
+        // A body cut short (a timeout or reset while reading it) says nothing
+        // about the assertion, and no alert has left: try again later.
+        let text = response.text().await.map_err(|error| {
+            SendError::retry(
+                format!("token response could not be read: {}", error.without_url()),
+                None,
+            )
+        })?;
         if !status.is_success() {
             let described = format!(
                 "token endpoint answered {}: {}",

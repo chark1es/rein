@@ -481,3 +481,94 @@ async fn concurrent_401s_share_one_failed_refresh() {
     assert_eq!(tokens.load(Ordering::SeqCst), 2);
     assert!(started.elapsed() < std::time::Duration::from_millis(1_000));
 }
+
+/// A token endpoint that answers 200 with a body cut short the first time,
+/// then a whole one.
+async fn token_endpoint_cut_short_once() -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/token", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        for answer in 0..2 {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            // Read the whole request, so closing early is not a reset.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"access_token":"test-access-token","expires_in":3600}"#;
+            let response = if answer == 0 {
+                // Promises the whole body, sends half of it, and hangs up.
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    &body[..body.len() / 2]
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            socket.write_all(response.as_bytes()).await.expect("write");
+            let _ = socket.shutdown().await;
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_token_response_cut_short_is_worth_another_try() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "x"})))
+        .mount(&server)
+        .await;
+    let config = Config {
+        public_base_url: "http://localhost:8787".to_string(),
+        database_url: "postgres://localhost/rein".to_string(),
+        kek: rein_connect::crypto::random_b64(32),
+        signing_key: Some(rein_connect::crypto::random_b64(32)),
+        allow_insecure: true,
+        fcm_service_account: Some(service_account(&server, "demo")),
+        fcm_token_url: token_endpoint_cut_short_once().await,
+        fcm_url: server.uri(),
+        ..Config::default()
+    };
+    let client = FcmClient::new(&config, reqwest::Client::new());
+
+    // No alert left: the exchange failed while reading Google's answer.
+    let first = client.send(&android()).await;
+    assert!(
+        matches!(first, Err(SendError::Retry { .. })),
+        "a token answer cut short was a permanent failure: {first:?}"
+    );
+    assert_eq!(message_sends(&server).await, 0);
+    // The next attempt exchanges again and delivers.
+    assert_eq!(client.send(&android()).await, Ok(()));
+    assert_eq!(message_sends(&server).await, 1);
+}

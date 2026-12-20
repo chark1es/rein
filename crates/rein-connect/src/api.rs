@@ -122,8 +122,12 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         )
         .with_outbox(envelope.clone()),
     );
-    // Alerts a provider did not take are tried again from Postgres (ADR-219).
-    let _outbox = alerts.spawn_outbox();
+    // Alerts are sent from Postgres, and tried again there when a provider
+    // did not take them (ADR-219).
+    let _outbox = config
+        .push_outbox_loop
+        .then(|| alerts.spawn_outbox())
+        .flatten();
     // Half the database pool may authorise relay opens at once (ADR-218).
     let relay = Arc::new(RelayHub::with_open_authorisations(
         config.database_max_connections as usize / 2,

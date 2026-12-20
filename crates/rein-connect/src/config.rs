@@ -288,6 +288,10 @@ pub struct Config {
     pub push_group_window_ms: u64,
     /// How old a completed/failed transition may be and still alert.
     pub push_completion_max_age_secs: i64,
+    /// Whether this relay runs the push outbox loop that sends alerts a
+    /// provider turned away again (ADR-219). Always on for a relay; a test
+    /// that drives the outbox itself turns it off.
+    pub push_outbox_loop: bool,
     /// How long Connect waits for a relayed guest exchange's answer.
     ///
     /// A daemon that takes longer is answered with an unavailable error and
@@ -359,6 +363,7 @@ impl Default for Config {
             apns_url: "https://api.push.apple.com".to_string(),
             push_group_window_ms: 1_000,
             push_completion_max_age_secs: 120,
+            push_outbox_loop: true,
             guest_answer_timeout_secs: 120,
             retention_sweep_secs: 3600,
             audit_retention_days: 90,
