@@ -5992,7 +5992,8 @@ export function pendingApprovalIn(log: ThreadLog | undefined): string | null {
     for (const item of turn.items) {
       if (item.kind !== "approval") continue;
       const status = log.approvals[item.approvalId]?.status ?? "pending";
-      if (status === "pending" || status === "error" || status === "unclear") return item.approvalId;
+      if (status === "pending" || status === "error" || status === "unclear")
+        return item.approvalId;
     }
   }
   return null;

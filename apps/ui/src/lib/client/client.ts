@@ -1868,9 +1868,7 @@ export class ReinClient {
           // its own hello says whether it deduplicates; one that does not
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
-          if (
-            !isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported)
-          )
+          if (!isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported))
             throw error;
           continue;
         }

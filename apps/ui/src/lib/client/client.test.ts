@@ -2427,9 +2427,7 @@ describe("ReinClient", () => {
     expect(isIdempotent(answer, false, false)).toBe(false);
     expect(isIdempotent(answer, false, true)).toBe(true);
     // A relative or one-shot action is never resent.
-    expect(isIdempotent({ type: "snooze", thread_id: "t1", until: null }, false, true)).toBe(
-      false,
-    );
+    expect(isIdempotent({ type: "snooze", thread_id: "t1", until: null }, false, true)).toBe(false);
   });
 
   it("resends a pin cut off by a drop on the next socket, once", async () => {
@@ -2452,9 +2450,9 @@ describe("ReinClient", () => {
       await vi.advanceTimersByTimeAsync(20);
 
       await expect(pin).resolves.toMatchObject({ type: "ack" });
-      expect(
-        transports[1]?.sent.filter((frame) => frame.body.type === "pin_thread"),
-      ).toHaveLength(1);
+      expect(transports[1]?.sent.filter((frame) => frame.body.type === "pin_thread")).toHaveLength(
+        1,
+      );
     } finally {
       vi.useRealTimers();
     }
