@@ -387,6 +387,8 @@ What leaves the machine is only what the request needs:
   `git diff --numstat` first: a binary file, a file with more than 1,500
   changed lines (a lockfile rewrite, a generated dump) and anything past 4,000
   changed lines in all are listed by name with their line counts, never read.
+  The patch read itself keeps at most what the message can use (about 49 KB)
+  while git's output is drained, so a one-line minified file costs no more.
   With *Include unstaged*
   on, the diff is taken against `HEAD`, and untracked files are listed by name
   only — their contents are never read or sent. A request that names paths also

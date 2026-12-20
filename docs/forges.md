@@ -344,16 +344,29 @@ missing or has no token, the error is reported and nothing is stored.
 
 The CLI runs without a terminal, stdin or prompts (`GH_PROMPT_DISABLED=1`), and
 is stopped after 15 seconds: a keyring that waits to be unlocked fails the
-import with that hint instead of holding the request. A GitHub Enterprise or
-self-hosted GitLab account passes its bare host (`ghe.example.com`, with a port
-when it has one) as `--hostname`.
+import with that hint instead of holding the request. Every import and refresh
+names the account's host as `--hostname` (`github.com`, `gitlab.com`,
+`ghe.example.com`, with a port when it has one), and the CLI never sees
+`GH_HOST` or `GITLAB_HOST`, so a CLI default can never hand over another
+instance's credential. Only an `https` address is imported: the CLIs keep one
+token per host whatever the scheme. A failed CLI is a failure even when it
+printed a token, and nothing a CLI printed ever reaches an error or a log.
+Both glab output formats are read: `Token: …` and the current
+`Token found in <source>: …` on stderr.
+
+A token imported from glab is sent as `Authorization: Bearer`: after
+`glab auth login` in the browser it is an OAuth token, which GitLab does not
+accept in `PRIVATE-TOKEN` (personal access tokens work as Bearer too). A pasted
+GitLab token keeps `PRIVATE-TOKEN`.
 
 glab's OAuth tokens expire after about two hours, and glab refreshes its own
 copy. When the forge rejects the token of an account imported from `gh` or
-`glab`, the daemon reads the CLI's token again (at most once a minute per
-account); if it changed, the new one is stored, the account's client is
-rebuilt and the read is retried once. Otherwise the error says to run
-`gh auth login` or `glab auth login`.
+`glab` (any read: PRs, issues, repository details, a handoff), the daemon reads
+the CLI's token again, at most once a minute per account. A changed token
+replaces the stored one only after the forge says it belongs to the account's
+own user; then the client is rebuilt and the read is retried once. A CLI now
+signed in as someone else is refused with that name. Otherwise the error says
+to run `gh auth login` or `glab auth login`.
 
 ## Capability matrix
 
@@ -865,16 +878,20 @@ against the forge's own limits:
 
 - Each rate-limit window is tracked on its own, named by
   `x-ratelimit-resource`: GitHub's REST (`core`), GraphQL and search (30 a
-  minute) windows never stop or reopen each other. Other forges have one
-  window. Replies can arrive out of order, so a late reply from the same
+  minute) windows never stop or reopen each other. A request's window is
+  chosen from its endpoint relative to the API root, so a repository named
+  `search` stays in `core`. Other forges have one window. A `Retry-After` holds
+  the window the request was sent on as well as the one the reply names. Replies can arrive out of order, so a late reply from the same
   window (same `x-ratelimit-reset`) never raises what is left; the real reset
   is stored, up to an hour.
-- Background reads (PR watches, the checks poller, the auto-settle sweep) stop
+- Background reads (the scheduled PR watch poll, the checks poller, the
+  auto-settle sweep) stop
   while a tenth of a window, or of the local budget, is left, and never sleep
   waiting for a reset: they fail at once and back off, so a person's own click
   is never queued behind them. Once a window drops below that reserve it stays
   closed to background reads until its reset. Interactive requests spend a
-  window down to zero.
+  window down to zero; that includes linking a PR, listing a thread's PRs, an
+  agent tool's read and a watch's first read.
 - `retry-after` on a 429 is honoured and surfaced as
   `ForgeError::RateLimited { retry_after_secs, retry_at }`; the daemon does not
   spin. A 403 is a rate limit only when `x-ratelimit-remaining` is `0` or the
@@ -887,8 +904,9 @@ against the forge's own limits:
   rulesets) are revalidated too: the cached page keeps its own `Link` header,
   so a `304` page one still leads to page two. A background read reuses a body
   the forge confirmed in the last 10 seconds without asking again, so one
-  watch poll reads the PR and its reviews once; any write through the account
-  ends that reuse.
+  watch poll reads the PR and its reviews once. A cached body is dated by when
+  its request was sent, and a write ends that reuse when it starts and again
+  when it ends, so a read that overlapped a write is never reused as fresh.
 - A branch without classic protection (`404`, or `403` without admin access)
   is remembered for 10 minutes instead of being asked on every checks poll.
 - Pagination follows `link: rel="next"` when present and otherwise the
@@ -899,7 +917,9 @@ against the forge's own limits:
 - Response bodies are capped at 32 MiB. Bitbucket and Gitea serve a PR's diff
   as one patch: it is parsed once per head and base commit and later Code-tab
   pages are slices of it; a patch over the cap is listed file by file (the
-  diffstat or `/files`), without its lines.
+  diffstat or `/files`), without its lines, and later pages of the same
+  commits skip the download. Gitea commits and comments say the list was cut
+  from the server's own headers, not from a row count.
 
 The account's token only goes to the forge's own web and API origins. A `Link`
 next page on another host is an error, not a request, and a redirect is
@@ -910,9 +930,13 @@ host" instead.
 
 Opening a pull request is idempotent. If the create request times out after
 the forge made the PR, or is refused because one already exists, the daemon
-looks up the open PR for the same head branch inside the remaining budget and
-returns it when it targets the same base. A PR into another base, or a closed
-one, is never reused.
+looks up the PR for the same head branch inside the remaining budget (part of
+the budget is kept for this) and returns it only when it is open or a draft,
+targets the same base, and its head is the commit just pushed; the detail read
+is checked again. GitLab, Bitbucket and Gitea list PRs from any fork by branch
+name, so the head commit is what keeps a fork's same-named branch from being
+taken. A PR into another base, a closed one, or one whose head differs is
+never reused.
 
 Error messages redact the account's own configured credential first, verbatim
 and in every form an error body or URL can echo it: quoted inside a JSON

@@ -114,15 +114,19 @@ All notable changes to rein are recorded here. The format follows
   limit.
 - **Importing a token from `gh` or `glab` works for GitHub Enterprise and self-hosted GitLab**, no
   longer hangs on a locked keyring (it stops after 15 seconds), and an expired glab login is
-  refreshed from glab on its own.
-- **Opening a pull request after a timeout finds the one already opened** instead of failing with
-  "already exists".
+  refreshed from glab on its own. The CLI is always pinned to the account's https host, a refreshed
+  token must belong to the same user, nothing a CLI prints reaches an error, and a glab OAuth login
+  now works with GitLab.
+- **Opening a pull request after a timeout finds the one already opened** (drafts included)
+  instead of failing with "already exists", and never takes a fork's PR from a branch of the same
+  name.
 - **Each PR poll costs less**: list reads are revalidated, the PR and its reviews are read once,
   and a missing branch-protection rule is remembered. Bitbucket and Gitea read a PR's diff once
   for all its pages and list a too-large one by file; Gitea lists no longer stop early on servers
   that cap the page size.
-- **Commit-message text skips huge files**, naming a large lockfile or dump instead of reading it,
-  and a thread's linked issues load together.
+- **Commit-message text skips huge files**, naming a large lockfile or dump instead of reading it
+  and keeping only what it needs of a one-line minified file, and a thread's linked issues load
+  together.
 
 - **A computer whose clock is off no longer confuses the app.** Each daemon now says its clock
   in its hello, and the app compares that computer's times on it: a thread's age in the sidebar,
