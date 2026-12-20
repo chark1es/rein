@@ -127,7 +127,6 @@ All notable changes to rein are recorded here. The format follows
 - **Commit-message text skips huge files**, naming a large lockfile or dump instead of reading it
   and keeping only what it needs of a one-line minified file, and a thread's linked issues load
   together.
-
 - **Desktop updates are found within the hour, even after the laptop slept.** The app checks
   hourly by the wall clock instead of every four awake hours, tries a failed check again two
   minutes later, and a check that fails (no Wi-Fi yet after waking) no longer takes away an update
