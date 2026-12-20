@@ -152,8 +152,13 @@ pub fn free_port(wanted: Option<u16>) -> std::io::Result<u16> {
 /// What one `/healthz` check on a loopback port found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// Nothing listens there: `ssh` has not bound its forward (yet).
+    /// The connection was refused: nothing listens there, so `ssh` has not
+    /// bound its forward yet, or no longer holds it.
     Closed,
+    /// Connecting failed another way (it timed out on a busy computer, the
+    /// system ran short of sockets). That says nothing about the forward, so
+    /// it is checked again rather than replaced.
+    NoConnection,
     /// Something listens, but no daemon answered; `timed_out` when the
     /// check ran out of time rather than being turned away.
     NoAnswer {
@@ -170,21 +175,45 @@ pub enum Probe {
 const PROBE_READ_STEP: Duration = Duration::from_millis(100);
 
 /// How long connecting to a loopback port may take: it is accepted or
-/// refused at once (Windows retries a refused one for about two seconds).
+/// refused at once.
+#[cfg(not(windows))]
 const PROBE_CONNECT: Duration = Duration::from_secs(1);
 
-/// Checks `/healthz` on a loopback port, for at most `timeout`, asking
-/// `cancelled` every [`PROBE_READ_STEP`] so a long check never holds a stop.
-/// Through a forward, one check pays several link round trips.
+/// Windows retries a refused loopback connection for about two seconds
+/// before it reports the refusal; a shorter wait would read a closed port as
+/// a timeout.
+#[cfg(windows)]
+const PROBE_CONNECT: Duration = Duration::from_secs(3);
+
+/// What a failed connection says: only a refusal means nothing listens.
+fn connect_failed(error: &std::io::Error) -> Probe {
+    if error.kind() == std::io::ErrorKind::ConnectionRefused {
+        Probe::Closed
+    } else {
+        Probe::NoConnection
+    }
+}
+
+/// Checks `/healthz` on a loopback port, for at most `timeout` (connecting,
+/// sending and every read count against it, so a peer that trickles bytes
+/// cannot stretch it), asking `cancelled` every [`PROBE_READ_STEP`] so a long
+/// check never holds a stop. Through a forward, one check pays several link
+/// round trips.
 pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Probe {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    // A zero wait is refused by every socket call below.
+    let at_least = |wait: Duration| wait.max(Duration::from_millis(1));
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout.min(PROBE_CONNECT)) else {
-        return Probe::Closed;
-    };
+    let mut stream =
+        match TcpStream::connect_timeout(&address, at_least(timeout.min(PROBE_CONNECT))) {
+            Ok(stream) => stream,
+            Err(error) => return connect_failed(&error),
+        };
     let turned_away = Probe::NoAnswer { timed_out: false };
-    if stream.set_write_timeout(Some(timeout)).is_err()
-        || stream.set_read_timeout(Some(PROBE_READ_STEP)).is_err()
+    let out_of_time = Probe::NoAnswer { timed_out: true };
+    if stream.set_write_timeout(Some(at_least(left()))).is_err()
         || stream
             .write_all(
                 format!(
@@ -194,7 +223,11 @@ pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) 
             )
             .is_err()
     {
-        return turned_away;
+        return if left().is_zero() {
+            out_of_time
+        } else {
+            turned_away
+        };
     }
     let mut response = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -202,10 +235,25 @@ pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) 
         if cancelled() {
             return Probe::Cancelled;
         }
+        let remaining = left();
+        if remaining.is_zero() {
+            return out_of_time;
+        }
+        if stream
+            .set_read_timeout(Some(at_least(remaining.min(PROBE_READ_STEP))))
+            .is_err()
+        {
+            return turned_away;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
                 response.extend_from_slice(&chunk[..read]);
+                // A whole answer counts at once, even from a daemon that
+                // keeps the connection open.
+                if let Some(version) = parse_health(&response) {
+                    return Probe::Up(version);
+                }
                 if response.len() >= 64 * 1024 {
                     break;
                 }
@@ -216,15 +264,7 @@ pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) 
                     std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    // A daemon that answered but kept the connection open
-                    // still counts.
-                    return parse_health(&response)
-                        .map_or(Probe::NoAnswer { timed_out: true }, Probe::Up);
-                }
-            }
+                ) => {}
             Err(_) => break,
         }
     }
@@ -1551,6 +1591,168 @@ mod tests {
         // Nothing listening is no daemon.
         let closed = free_port(None).unwrap();
         assert_eq!(health(closed, Duration::from_millis(300)), None);
+    }
+
+    /// A loopback listener whose first connection gets `serve`; the socket
+    /// stays open until `serve` returns. Returns its port.
+    fn serve_once(serve: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve(socket);
+            }
+        });
+        port
+    }
+
+    const HEALTHY: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 33\r\n\r\n{\"status\":\"ok\",\"version\":\"2.7.0\"}";
+
+    /// Reads the check's request.
+    fn read_request(socket: &mut TcpStream) {
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request);
+    }
+
+    #[test]
+    fn a_check_tells_its_four_results_apart() {
+        let _ports = super::super::forward::hold_test_ports();
+        let never = || false;
+
+        // Nothing listens: refused, at once.
+        let closed = free_port(None).unwrap();
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(closed, Duration::from_secs(2), &never),
+            Probe::Closed
+        );
+        assert!(began.elapsed() < Duration::from_millis(500));
+
+        // A daemon answers.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(HEALTHY.as_bytes());
+        });
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::Up("2.7.0".into())
+        );
+
+        // A daemon that answers and keeps the connection open: up at once,
+        // not at the end of the budget.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(HEALTHY.as_bytes());
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_secs(3), &never),
+            Probe::Up("2.7.0".into())
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // Something listens and turns the check away.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ =
+                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        });
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::NoAnswer { timed_out: false }
+        );
+        let port = serve_once(drop);
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::NoAnswer { timed_out: false }
+        );
+
+        // Something listens and never answers: out of time, on time.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_millis(300), &never),
+            Probe::NoAnswer { timed_out: true }
+        );
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(600), "{took:?}");
+
+        // A stop during a long check.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        let stop_at = began + Duration::from_millis(200);
+        assert_eq!(
+            probe_health(port, Duration::from_secs(5), &|| Instant::now() >= stop_at),
+            Probe::Cancelled
+        );
+        assert!(
+            began.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_peer_that_trickles_bytes_cannot_stretch_a_check() {
+        let _ports = super::super::forward::hold_test_ports();
+        // Every read succeeded, and the deadline was only looked at after a
+        // read that timed out, so a byte every 50 ms held the check for as
+        // long as the peer kept going.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n");
+            for _ in 0..200 {
+                if socket.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_millis(400), &|| false),
+            Probe::NoAnswer { timed_out: true }
+        );
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(700), "{took:?}");
+    }
+
+    #[test]
+    fn only_a_refused_connection_means_nothing_listens() {
+        // A timeout on a busy computer, or a socket the system could not
+        // give, says nothing about the forward: replacing it at once tore
+        // down a working tunnel.
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            connect_failed(&Error::from(ErrorKind::ConnectionRefused)),
+            Probe::Closed
+        );
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                connect_failed(&Error::from(kind)),
+                Probe::NoConnection,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

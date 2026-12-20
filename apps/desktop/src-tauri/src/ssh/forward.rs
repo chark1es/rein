@@ -2,20 +2,29 @@
 //! `ssh -N -L 127.0.0.1:<port>:<daemon>` process per computer added over SSH,
 //! started with the app and stopped when the computer is removed or the app
 //! quits. When it ends (sleep, a network change, the host rebooting) it is
-//! dialed again after a back-off (`flow::retry_delay`), at once when the app
-//! asks (`reconnect`, which the view calls when it wakes), and on the same
-//! local port while that port is free, so the app's address stays put.
+//! dialed again after a back-off (`flow::retry_delay`), at once when asked
+//! (`reconnect`: the computer woke from sleep (`wake`), or the view asked),
+//! and on the same local port while that port is free, so the app's address
+//! stays put.
 //!
 //! A dial has two budgets, as T3 Code's (#33554, #35418): `ssh` first has
 //! [`Timing::bind`] to connect (`ConnectTimeout` per address, auth, a
 //! `ProxyCommand`) and bind the local port, and only then does the daemon
-//! have [`Timing::reach`] to answer through it. One check through the forward
-//! pays several link round trips, so it gets seconds, more after one runs out
-//! of time, and a wake re-checks with a budget scaled to the last answer's
-//! time, twice, before it replaces a forward (#35874).
+//! have [`Timing::reach`] to answer through it. Each check and each pause is
+//! cut to what is left of its budget, so neither is ever overrun. One check
+//! through the forward pays several link round trips, so it gets seconds,
+//! more after one runs out of time.
 //!
-//! `ssh` leads a process group of its own, and ending a forward ends the
-//! group, so a `ProxyCommand` helper never outlives it (`process`).
+//! A forward that is up is checked again when the computer wakes: with a
+//! budget scaled to the last answer's time, twice, before it is replaced
+//! (#35874). A refused connection replaces it at once; a check that only
+//! timed out is one failed check. A forward that no longer answers is
+//! replaced at most two checks after the wake (up to about 40 s when its
+//! last answer was slow).
+//!
+//! `ssh` leads a process group of its own (a job object on Windows), and
+//! ending a forward ends it, so a `ProxyCommand` helper never outlives it
+//! (`process`).
 //!
 //! A forward through the person's live master (a host behind 2FA) is a mux
 //! client holding a session open on its standard input, which this module
@@ -319,24 +328,24 @@ fn dial(
     ended
 }
 
-/// Whether a forward still answers on a wake: a check with a budget scaled
-/// to the last answer's time, and a second one before giving up on a forward
-/// whose port still listens. Returns the answer's time when it does.
+/// Whether a forward still answers on a wake: a check with `budget` (scaled
+/// to the last answer's time), and a second one before giving up on a forward
+/// whose port still listens. A refused connection means the forward is gone
+/// and is replaced at once; a check that timed out or could not connect for
+/// another reason is only one failed check. Returns the answer's time when it
+/// does.
 fn still_answers(
-    port: u16,
-    timing: Timing,
-    last_answer: Duration,
-    cancelled: &dyn Fn() -> bool,
+    budget: Duration,
+    check: &mut dyn FnMut(Duration) -> Probe,
 ) -> Result<Option<Duration>, Stopped> {
-    let budget = timing.wake_check(last_answer);
     for _ in 0..2 {
         let began = Instant::now();
-        match runner::probe_health(port, budget, cancelled) {
+        match check(budget) {
             Probe::Up(_) => return Ok(Some(began.elapsed())),
             Probe::Cancelled => return Err(Stopped),
             // Nothing listens any more: the forward is gone.
             Probe::Closed => return Ok(None),
-            Probe::NoAnswer { .. } => {}
+            Probe::NoAnswer { .. } | Probe::NoConnection => {}
         }
     }
     Ok(None)
@@ -424,8 +433,24 @@ fn run_forward(
         }
         match up_since {
             None => {
+                // The phase this attempt runs in: `ssh` binding the port, or
+                // the daemon answering once it has. An attempt that finds the
+                // port bound starts the second, so it gets at most that.
+                let phase_end = match bound_at {
+                    None => started + timing.bind,
+                    Some(at) => at + timing.reach,
+                };
+                let budget = match bound_at {
+                    None => probe_budget.min(timing.reach),
+                    Some(_) => {
+                        probe_budget.min(phase_end.saturating_duration_since(Instant::now()))
+                    }
+                };
+                if budget.is_zero() {
+                    return failed(&mut child, stderr);
+                }
                 let began = Instant::now();
-                match runner::probe_health(port, probe_budget, &cancelled) {
+                match runner::probe_health(port, budget, &cancelled) {
                     Probe::Up(_) => {
                         last_answer = began.elapsed();
                         up_since = Some(Instant::now());
@@ -435,12 +460,8 @@ fn run_forward(
                         process::end(&mut child);
                         return Ended::Stopped;
                     }
-                    Probe::Closed => {
-                        let late = match bound_at {
-                            None => started.elapsed() >= timing.bind,
-                            Some(at) => at.elapsed() >= timing.reach,
-                        };
-                        if late {
+                    Probe::Closed | Probe::NoConnection => {
+                        if Instant::now() >= phase_end {
                             return failed(&mut child, stderr);
                         }
                     }
@@ -457,10 +478,13 @@ fn run_forward(
                 }
             }
             Some(since) => {
-                // Asked to reconnect (the app woke): keep a forward that
-                // still answers, replace one that does not.
+                // Asked to reconnect (the computer or the app woke): keep a
+                // forward that still answers, replace one that does not.
                 if signal.take_kick() {
-                    match still_answers(port, timing, last_answer, &cancelled) {
+                    let budget = timing.wake_check(last_answer);
+                    let mut check =
+                        |budget: Duration| runner::probe_health(port, budget, &cancelled);
+                    match still_answers(budget, &mut check) {
                         Ok(Some(took)) => last_answer = took,
                         Ok(None) => {
                             let _ = reason_of(&mut child, stderr);
@@ -479,9 +503,14 @@ fn run_forward(
             }
         }
         if up_since.is_none() {
+            let phase_end = match bound_at {
+                None => started + timing.bind,
+                Some(at) => at + timing.reach,
+            };
             let delay = Duration::from_millis(
                 STARTUP_POLL_STEPS_MS[startup_poll_step.min(STARTUP_POLL_STEPS_MS.len() - 1)],
-            );
+            )
+            .min(phase_end.saturating_duration_since(Instant::now()));
             startup_poll_step = startup_poll_step.saturating_add(1);
             if signal.sleep(delay) {
                 process::end(&mut child);
@@ -509,7 +538,8 @@ pub(crate) fn hold_test_ports() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
     use std::sync::mpsc;
 
     fn direct(program: &std::path::Path) -> ForwardCommand {
@@ -836,6 +866,378 @@ mod tests {
             !process::tests::running(helper),
             "the helper ended with the forward"
         );
+    }
+
+    /// How a [`scripted_daemon`] treats each check.
+    const ANSWER: u8 = 0;
+    /// Accepts and reads the check, then never answers.
+    const SILENT: u8 = 1;
+    /// Closes the next check unanswered, then answers again.
+    const DROP_ONCE: u8 = 2;
+    /// Starts an answer, then sends a byte every 50 ms and never ends it.
+    const TRICKLE: u8 = 3;
+
+    /// A daemon whose behaviour `mode` sets, counting the checks it sees in
+    /// `seen`, until told to stop (which closes its port).
+    fn scripted_daemon(
+        listener: TcpListener,
+        mode: Arc<AtomicU8>,
+        seen: Arc<AtomicUsize>,
+    ) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mode = Arc::clone(&mode);
+                let flag = Arc::clone(&flag);
+                std::thread::spawn(move || {
+                    socket.set_nonblocking(false).unwrap();
+                    if mode
+                        .compare_exchange(DROP_ONCE, ANSWER, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    let mut request = [0u8; 512];
+                    let _ = socket.read(&mut request);
+                    match mode.load(Ordering::SeqCst) {
+                        SILENT => {
+                            let until = Instant::now() + Duration::from_secs(30);
+                            while !flag.load(Ordering::SeqCst) && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        TRICKLE => {
+                            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n");
+                            let until = Instant::now() + Duration::from_secs(30);
+                            while !flag.load(Ordering::SeqCst) && Instant::now() < until {
+                                if socket.write_all(b"X").is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        _ => {
+                            let body = r#"{"status":"ok","version":"2.7.0"}"#;
+                            let _ = write!(
+                                socket,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        stop
+    }
+
+    /// A forward with a scripted daemon behind it: its mode, its checks
+    /// seen, one stop flag per dial, and the states it reports.
+    struct Scripted {
+        forward: Forward,
+        mode: Arc<AtomicU8>,
+        seen: Arc<AtomicUsize>,
+        daemons: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+        states: mpsc::Receiver<ForwardState>,
+        port: Arc<Mutex<u16>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Scripted {
+        fn start(mode: u8, timing: Timing) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ssh = fake_forward(dir.path(), 60);
+            let mode = Arc::new(AtomicU8::new(mode));
+            let seen = Arc::new(AtomicUsize::new(0));
+            let daemons = Arc::new(Mutex::new(Vec::new()));
+            let port = Arc::new(Mutex::new(0));
+            let (events, states) = mpsc::channel();
+            let forward = Forward::start_timed(
+                0,
+                Box::new({
+                    let (mode, seen, daemons, port) = (
+                        Arc::clone(&mode),
+                        Arc::clone(&seen),
+                        Arc::clone(&daemons),
+                        Arc::clone(&port),
+                    );
+                    move |local| {
+                        *port.lock().unwrap() = local;
+                        let socket = listen_on(local);
+                        daemons.lock().unwrap().push(scripted_daemon(
+                            socket,
+                            Arc::clone(&mode),
+                            Arc::clone(&seen),
+                        ));
+                        Ok(direct(&ssh))
+                    }
+                }),
+                Arc::new(move |state, _| {
+                    let _ = events.send(state);
+                }),
+                timing,
+            );
+            Self {
+                forward,
+                mode,
+                seen,
+                daemons,
+                states,
+                port,
+                _dir: dir,
+            }
+        }
+
+        fn wait_up(&self) {
+            let states = states_until(&self.states, Duration::from_secs(10), |states| {
+                states.last() == Some(&ForwardState::Up)
+            });
+            assert_eq!(states.last(), Some(&ForwardState::Up), "{states:?}");
+        }
+
+        fn dials(&self) -> usize {
+            self.daemons.lock().unwrap().len()
+        }
+
+        fn finish(self) {
+            self.forward.stop();
+            for stop in self.daemons.lock().unwrap().iter() {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn wake_timing(check: Duration) -> Timing {
+        Timing {
+            bind: Duration::from_secs(10),
+            reach: Duration::from_secs(5),
+            probe: check,
+            probe_max: check,
+        }
+    }
+
+    #[test]
+    fn a_wake_replaces_a_forward_that_listens_but_never_answers_after_two_checks() {
+        // After sleep the ssh process can live on while its tunnel is dead:
+        // the port still accepts, and nothing ever answers.
+        let _ports = hold_test_ports();
+        let scripted = Scripted::start(ANSWER, wake_timing(Duration::from_millis(500)));
+        scripted.wait_up();
+        scripted.mode.store(SILENT, Ordering::SeqCst);
+        let before = scripted.seen.load(Ordering::SeqCst);
+        let woke = Instant::now();
+        scripted.forward.reconnect();
+        let states = states_until(&scripted.states, Duration::from_secs(5), |states| {
+            states
+                .iter()
+                .any(|state| matches!(state, ForwardState::Waiting { .. }))
+        });
+        let replaced_after = woke.elapsed();
+        assert!(
+            matches!(
+                states.last(),
+                Some(ForwardState::Waiting {
+                    reason: FailureKind::Unreachable,
+                    ..
+                })
+            ),
+            "{states:?}"
+        );
+        assert_eq!(
+            scripted.seen.load(Ordering::SeqCst),
+            before + 2,
+            "two checks"
+        );
+        assert!(
+            replaced_after >= Duration::from_secs(1),
+            "{replaced_after:?}"
+        );
+        assert!(
+            replaced_after < Duration::from_millis(2500),
+            "{replaced_after:?}"
+        );
+        // Dialed again, and up through the new forward.
+        scripted.mode.store(ANSWER, Ordering::SeqCst);
+        scripted.wait_up();
+        assert_eq!(scripted.dials(), 2);
+        scripted.finish();
+    }
+
+    #[test]
+    fn a_wake_replaces_a_forward_whose_port_is_closed_at_once() {
+        let _ports = hold_test_ports();
+        // Long checks: a second one would show in the time taken.
+        let scripted = Scripted::start(ANSWER, wake_timing(Duration::from_secs(3)));
+        scripted.wait_up();
+        let port = *scripted.port.lock().unwrap();
+        for stop in scripted.daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let closed_by = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < closed_by, "the port closes");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let woke = Instant::now();
+        scripted.forward.reconnect();
+        let states = states_until(&scripted.states, Duration::from_secs(5), |states| {
+            states
+                .iter()
+                .any(|state| matches!(state, ForwardState::Waiting { .. }))
+        });
+        let replaced_after = woke.elapsed();
+        assert!(
+            states
+                .iter()
+                .any(|state| matches!(state, ForwardState::Waiting { .. })),
+            "{states:?}"
+        );
+        assert!(
+            replaced_after < Duration::from_millis(800),
+            "{replaced_after:?}"
+        );
+        scripted.finish();
+    }
+
+    #[test]
+    fn a_wake_keeps_a_forward_whose_second_check_answers() {
+        let _ports = hold_test_ports();
+        let scripted = Scripted::start(ANSWER, wake_timing(Duration::from_secs(1)));
+        scripted.wait_up();
+        scripted.mode.store(DROP_ONCE, Ordering::SeqCst);
+        let before = scripted.seen.load(Ordering::SeqCst);
+        scripted.forward.reconnect();
+        let since = states_until(&scripted.states, Duration::from_secs(3), |_| false);
+        assert!(since.is_empty(), "kept without a redial: {since:?}");
+        assert_eq!(
+            scripted.seen.load(Ordering::SeqCst),
+            before + 2,
+            "two checks"
+        );
+        assert_eq!(scripted.dials(), 1);
+        assert_eq!(scripted.forward.status().0, ForwardState::Up);
+        scripted.finish();
+    }
+
+    #[test]
+    fn a_stop_during_the_second_wake_check_is_prompt() {
+        let _ports = hold_test_ports();
+        let scripted = Scripted::start(ANSWER, wake_timing(Duration::from_secs(2)));
+        scripted.wait_up();
+        scripted.mode.store(SILENT, Ordering::SeqCst);
+        let before = scripted.seen.load(Ordering::SeqCst);
+        scripted.forward.reconnect();
+        let second = Instant::now() + Duration::from_secs(5);
+        while scripted.seen.load(Ordering::SeqCst) < before + 2 {
+            assert!(Instant::now() < second, "a second check starts");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let Scripted {
+            forward,
+            daemons,
+            states,
+            ..
+        } = scripted;
+        let stopping = Instant::now();
+        forward.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_millis(600),
+            "stopped in {:?}",
+            stopping.elapsed()
+        );
+        let after: Vec<ForwardState> = states.try_iter().collect();
+        assert_eq!(after, [ForwardState::Stopped], "never replaced");
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_reach_budget_holds_against_a_daemon_that_never_finishes_answering() {
+        // A silent daemon got 0.8 + 1.6 s of checks against a 1 s budget,
+        // and one trickling bytes held a check open for as long as it went.
+        for mode in [SILENT, TRICKLE] {
+            let _ports = hold_test_ports();
+            let timing = Timing {
+                bind: Duration::from_secs(10),
+                reach: Duration::from_secs(1),
+                probe: Duration::from_millis(800),
+                probe_max: Duration::from_secs(4),
+            };
+            let started = Instant::now();
+            let scripted = Scripted::start(mode, timing);
+            let states = states_until(&scripted.states, Duration::from_secs(12), |states| {
+                states
+                    .iter()
+                    .any(|state| matches!(state, ForwardState::Waiting { .. }))
+            });
+            let failed_after = started.elapsed();
+            scripted.finish();
+            assert!(
+                states
+                    .iter()
+                    .any(|state| matches!(state, ForwardState::Waiting { .. })),
+                "mode {mode}: {states:?}"
+            );
+            assert!(
+                failed_after >= Duration::from_secs(1),
+                "mode {mode}: {failed_after:?}"
+            );
+            assert!(
+                failed_after < Duration::from_millis(1600),
+                "mode {mode}: {failed_after:?}"
+            );
+        }
+    }
+
+    /// Runs [`still_answers`] on `results` in turn; returns its outcome
+    /// (`None` for a stop) and how many checks it made.
+    fn wake_checks(results: &[Probe]) -> (Option<Option<Duration>>, usize) {
+        let mut results = results.iter().cloned();
+        let mut made = 0;
+        let mut check = |_: Duration| {
+            made += 1;
+            results.next().expect("no check past the scripted ones")
+        };
+        let outcome = still_answers(Duration::from_secs(1), &mut check).ok();
+        (outcome, made)
+    }
+
+    #[test]
+    fn a_wake_check_that_only_timed_out_is_tried_again() {
+        let up = Probe::Up("2.7.0".into());
+        // A connection that timed out on a busy computer, then an answer.
+        let (outcome, made) = wake_checks(&[Probe::NoConnection, up.clone()]);
+        assert!(matches!(outcome, Some(Some(_))), "kept");
+        assert_eq!(made, 2);
+        let (outcome, made) = wake_checks(&[Probe::NoAnswer { timed_out: true }, up]);
+        assert!(matches!(outcome, Some(Some(_))), "kept");
+        assert_eq!(made, 2);
+        // Twice is enough to give up.
+        for results in [
+            [Probe::NoConnection, Probe::NoConnection],
+            [Probe::NoAnswer { timed_out: true }, Probe::NoConnection],
+        ] {
+            let (outcome, made) = wake_checks(&results);
+            assert_eq!(outcome, Some(None), "{results:?}");
+            assert_eq!(made, 2);
+        }
+        // Refused: gone, without a second check.
+        let (outcome, made) = wake_checks(&[Probe::Closed]);
+        assert_eq!(outcome, Some(None));
+        assert_eq!(made, 1);
+        // A stop during the second check.
+        let (outcome, made) = wake_checks(&[Probe::NoConnection, Probe::Cancelled]);
+        assert_eq!(outcome, None);
+        assert_eq!(made, 2);
     }
 
     #[test]
