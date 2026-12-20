@@ -44,12 +44,16 @@ is capped at 512 KB with one older file beside it. A daemon run as a macOS launc
 `~/Library/Logs/rein/reind.log`, and one an SSH add started in the background (where no service
 manager runs) writes `~/.rein/reind.log`; each is capped at 10 MB with `reind.log.1` and
 `reind.log.2` beside it, and only output that bypasses the log, such as a crash before it opens,
-goes to `reind.err.log`. A launch agent installed by an earlier release switches over the next time
-`reind service install` runs (updating the computer from another rein over SSH does that). Run `reind serve --log-file <path>` (or set `REIN_LOG_FILE`) to do the
-same anywhere; a systemd service logs to the journal, which rotates on its own. When a file is
-held open by another program (an editor or a virus scanner on Windows), it is copied aside and
-emptied instead of moved, and the older files are kept. A `reind.log` an earlier release let grow
-past 40 MB is emptied once when the daemon starts.
+goes to `reind.err.log`. A launch agent installed by an earlier release keeps its old, uncapped
+`reind.log` until you run `reind service install` on that Mac once: updates, from the app or from
+another rein over SSH, restart the agent as it is registered and never rewrite it. Run
+`reind serve --log-file <path>` (or set `REIN_LOG_FILE`) to do the same anywhere; a systemd service
+logs to the journal, which rotates on its own. The log is always a regular file readable only by
+you: rein doesn't write through a link, and narrows an older file's permissions when it opens it.
+When a file is held open by another program (an editor or a virus scanner on Windows), it is copied
+aside and emptied instead of moved, and the older files are kept. When the launch agent's or the
+background daemon's `reind.log` was left over 40 MB by an earlier release, it is emptied once when
+the daemon starts; a log file you chose yourself is never emptied.
 
 ## One inbox
 

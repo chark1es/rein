@@ -116,12 +116,15 @@ All notable changes to rein are recorded here. The format follows
   does not start.
 - **Opening rein while the Windows installer is still running no longer says the update did not
   apply** or starts the old daemon in the middle of the install: that launch leaves the installer
-  alone, and one that cannot tell waits five minutes before saying so.
+  alone, and one that cannot tell starts nothing and looks again for up to five minutes after the
+  install began before saying so. A download that turns out cut short or corrupt is fetched again
+  before anything stops, and a failed download stops nothing.
 - **reind's logs no longer grow without limit.** A macOS launch agent and a background daemon an
   SSH add started now write their own `reind.log`, capped at 10 MB with two older files
   (`reind serve --log-file`, `REIN_LOG_FILE`). The desktop log keeps its older file when another
   program holds the log open, copying it aside instead, and no longer retries the rotation on
-  every line.
+  every line. A launch agent from an earlier release switches over once you run
+  `reind service install`; agents and terminals don't inherit the log's location.
 - **A computer whose clock is off no longer confuses the app.** Each daemon now says its clock
   in its hello, and the app compares that computer's times on it: a thread's age in the sidebar,
   and whether a message is still about to start its turn (when Snooze is unavailable). A WSL or VM
