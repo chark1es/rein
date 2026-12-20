@@ -383,6 +383,47 @@ describe("every computer at once (ADR-115)", () => {
     }
   });
 
+  it("drops an older page still being read when its computer goes to the back (ADR-229)", async () => {
+    const local = clientNamed("local");
+    local.threadTail = true;
+    const summary = fake.lists.local?.[0];
+    let answerOlder: (value: unknown) => void = () => undefined;
+    const answer = fake.answerFor("local");
+    (local.request as ReturnType<typeof vi.fn>).mockImplementation(async (body: Body) => {
+      local.requests.push(body);
+      if (body.type !== "get_thread") return answer(body);
+      if (body.before_seq === undefined) {
+        return { type: "thread", summary, events: [], next_seq: 50, more: false, earlier: 40 };
+      }
+      return new Promise((resolve) => {
+        answerOlder = resolve;
+      });
+    });
+    await store.loadThread("t_1");
+    expect(store.getState().logs.t_1?.earlier).toBe(40);
+    const reading = store.loadEarlierTurns("t_1");
+    expect(store.getState().logs.t_1?.loadingEarlier).toBe(true);
+
+    store.focusMachine(LAPTOP);
+    expect(store.getState().elsewhere[LOCAL_MACHINE]?.logs.t_1?.loadingEarlier).toBeUndefined();
+    answerOlder({ type: "thread", summary, events: [], next_seq: 0, more: false });
+    await reading;
+    // The answer touched neither the laptop's log of the same id nor the parked one.
+    expect(store.getState().logs.t_1?.loadingEarlier).toBeUndefined();
+    expect(store.getState().elsewhere[LOCAL_MACHINE]?.logs.t_1?.earlier).toBe(40);
+
+    store.focusMachine(LOCAL_MACHINE);
+    const back = store.getState().logs.t_1;
+    expect(back?.loadingEarlier).toBeUndefined();
+    expect(back?.earlier).toBe(40);
+    // The line offers the turns again, and asking reads them.
+    local.requests.length = 0;
+    void store.loadEarlierTurns("t_1");
+    expect(local.requests.filter((body) => body.type === "get_thread")).toMatchObject([
+      { thread_id: "t_1", before_seq: 40 },
+    ]);
+  });
+
   it("refreshes only the affected list after an unscoped fold failure", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const app = clientNamed("laptop");

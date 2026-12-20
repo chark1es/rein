@@ -1527,6 +1527,8 @@ async fn a_real_attachment_from_another_thread_is_refused() {
             thread_id: other.clone(),
             since_seq: 0,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await;
     let attachment_id = match response {
@@ -2187,6 +2189,8 @@ async fn summary_pending_guest_requests(client: &mut Client, thread_id: &ThreadI
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await
     {
@@ -2205,6 +2209,8 @@ async fn owner_events(client: &mut Client, thread_id: &ThreadId) -> Vec<Event> {
                 thread_id: thread_id.clone(),
                 since_seq: since,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await
         {
@@ -3049,6 +3055,8 @@ async fn an_auto_settled_thread_ends_its_guest_link() {
                 thread_id: thread_id.clone(),
                 since_seq: u64::MAX,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await
         {
@@ -3072,6 +3080,8 @@ async fn an_auto_settled_thread_ends_its_guest_link() {
                 thread_id: thread_id.clone(),
                 since_seq: u64::MAX,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await;
         let tab = match response {
@@ -3153,6 +3163,8 @@ async fn the_sweep_ends_a_link_left_on_a_settled_thread() {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await;
     match response {
@@ -3259,6 +3271,8 @@ async fn a_guest_write_to_a_settled_thread_is_refused_before_it_is_stored() {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await;
     match response {
@@ -3317,6 +3331,8 @@ async fn a_settled_thread_takes_no_new_link_and_no_guest_message() {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await;
     match response {
@@ -3941,6 +3957,8 @@ async fn a_sweep_never_touches_a_send_that_claimed_its_row() {
                 thread_id: thread_id.clone(),
                 since_seq: 0,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await;
         let found = match response {
@@ -4190,6 +4208,8 @@ async fn a_thumbnail_zero_request_serves_the_original_image() {
             thread_id: thread_id.clone(),
             since_seq: 0,
             skip_summaries: false,
+            tail_turns: None,
+            before_seq: None,
         })
         .await;
     let attachment_id = match response {
@@ -5773,5 +5793,96 @@ async fn a_dismiss_whose_files_cannot_be_removed_stays_retryable_after_stop_shar
         "the retried cleanup never removed the row"
     );
     assert!(!directory.exists());
+    daemon.stop().await;
+}
+
+/// Waits on the owner's socket for the next turn to end.
+async fn next_turn_end(owner: &mut Client) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(left, owner.next_event())
+            .await
+            .expect("a turn ends in time");
+        if matches!(event, Event::TurnCompleted { .. }) {
+            return;
+        }
+    }
+}
+
+/// A guest message still waiting reaches the owner with the thread's newest
+/// turns (ADR-229), however many turns ran after it: its card sits above the
+/// composer, so it never waits for an older page.
+#[tokio::test]
+async fn a_waiting_guest_message_arrives_with_the_newest_turns() {
+    let daemon = boot().await;
+    let base = format!("http://{}", daemon.addr);
+    let mut owner = Client::connect(&daemon).await;
+    let thread_id = create_thread(&mut owner, daemon.dir.path(), "first").await;
+    next_turn_end(&mut owner).await;
+    let link = enable_and_share(&mut owner, &daemon.guest, &thread_id, &base).await;
+    let browser = bound_browser(&base, &link).await;
+    let (status, body) = browser
+        .post("/messages", &guest_text_message("from the guest"))
+        .await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(left, owner.next_event())
+            .await
+            .expect("the guest message in time");
+        if matches!(event, Event::GuestRequested { .. }) {
+            break;
+        }
+    }
+    for text in ["second", "third"] {
+        // A refusal fails the request (and the test) inside `request`.
+        owner
+            .request(ClientRequest::SendMessage {
+                thread_id: thread_id.clone(),
+                text: text.into(),
+                attachments: Vec::new(),
+                steer: false,
+                turn_id: None,
+                client_message_id: None,
+            })
+            .await;
+        next_turn_end(&mut owner).await;
+    }
+
+    let response = owner
+        .request(ClientRequest::GetThread {
+            thread_id: thread_id.clone(),
+            since_seq: 0,
+            skip_summaries: true,
+            tail_turns: Some(1),
+            before_seq: None,
+        })
+        .await;
+    let ResponseBody::Thread {
+        events, earlier, ..
+    } = response
+    else {
+        panic!("unexpected thread response: {response:?}");
+    };
+    let earlier = earlier.expect("the older turns are left out");
+    let asked = events
+        .iter()
+        .find(|wire| {
+            matches!(&wire.event, Event::GuestRequested { request, .. }
+                if request.text == "from the guest")
+        })
+        .expect("the waiting guest message comes with the tail");
+    assert!(asked.seq < earlier, "it was carried from below the cut");
+    assert!(
+        !events.iter().any(|wire| matches!(
+            &wire.event,
+            Event::ItemCompleted { item: rein_protocol::Item::Message { text, .. }, .. }
+                if text == "first"
+        )),
+        "the first turn stays in the older pages"
+    );
+
     daemon.stop().await;
 }
