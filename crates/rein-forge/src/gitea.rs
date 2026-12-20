@@ -125,7 +125,7 @@ impl GiteaClient {
             let count = array.len();
             values.extend(array.iter().cloned());
             let size = *page_size.get_or_insert(count);
-            if !page_has_more(&headers, page as u32, count, Some(size)) {
+            if !page_has_more(&headers, page as u32, count, Some(size), 50) {
                 return Ok(values);
             }
         }
@@ -144,7 +144,7 @@ impl GiteaClient {
             .as_array()
             .ok_or_else(|| ForgeError::Parse("Gitea returned no PR list".into()))?
             .clone();
-        let has_more = page_has_more(&headers, page, items.len(), None);
+        let has_more = page_has_more(&headers, page, items.len(), None, 50);
         Ok((items, has_more))
     }
 
@@ -736,7 +736,7 @@ impl GiteaClient {
             .as_array()
             .ok_or_else(|| ForgeError::Parse("Gitea returned no diff files".into()))?;
         let files = items.iter().map(map_file).collect::<Vec<_>>();
-        let has_more = page_has_more(&headers, page, files.len(), None);
+        let has_more = page_has_more(&headers, page, files.len(), None, per_page as usize);
         Ok(ForgeDiffPage {
             repo: repo.clone(),
             number,
@@ -755,12 +755,14 @@ impl GiteaClient {
 /// with the rows read so far: `page_size` is the server's real page size when
 /// known (page one's row count); otherwise this page's count stands in for
 /// it, which can ask for one empty page but never stops early. Without either
-/// header, a page of `page_size` rows may have more.
+/// header (a server older than both), only a page as full as `requested` may
+/// have more.
 fn page_has_more(
     headers: &reqwest::header::HeaderMap,
     page: u32,
     returned: usize,
     page_size: Option<usize>,
+    requested: usize,
 ) -> bool {
     if next_link(headers).is_some() {
         return true;
@@ -778,7 +780,7 @@ fn page_has_more(
         };
         return seen < total;
     }
-    returned >= page_size.unwrap_or(50)
+    returned >= requested
 }
 
 fn urlencode(value: &str) -> String {
