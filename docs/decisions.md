@@ -15871,9 +15871,11 @@ and moved its sockets to negotiated compression and leaner frames.
 
 ### Consequences
 
-- A long thread's first page over the relay costs a quarter or less of its old bytes, and the
-  direct path a third or less (`cargo test -p rein-transport --test wire_size -- --ignored
-  --nocapture`; numbers in PR #WP25).
+- A long thread's first page (258 KiB of transcript JSON, split into two wire chunks) costs the
+  relay 73 KB instead of 373 KB and a direct socket 73 KB instead of 279 KB, in two Noise packets
+  instead of six (`cargo test -p rein-transport --test wire_size -- --ignored --nocapture`). On
+  a 5 Mbit/s, 150 ms cellular link that is the page on screen after about 280 ms instead of 750 ms
+  (transfer model plus the measured deflate and inflate time).
 - Compress-then-encrypt lets a frame's length depend on its content (the CRIME/BREACH class).
   Limiting compression to frames the daemon composes in bulk from the journal, never live
   deltas or credentials, compressing each frame alone and keeping the 256-byte size buckets keeps

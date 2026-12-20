@@ -131,9 +131,10 @@ client (whose records leave the bit clear) never gets a compressed frame.
 Compression happens inside the Noise channel: the relay still sees only
 ciphertext, now smaller. See the threat model below for what that costs.
 
-On the relay path a long thread's first page now costs a quarter or less of
-the bytes it did (measured with `cargo test -p rein-transport --test
-wire_size -- --ignored --nocapture`; the numbers are in the ADR).
+A long thread's first page (258 KiB of transcript JSON) now costs the relay
+73 KB instead of 373 KB, and a direct socket 73 KB instead of 279 KB, in two
+Noise packets instead of six (`cargo test -p rein-transport --test wire_size
+-- --ignored --nocapture`).
 
 ## Handshake and identity
 
