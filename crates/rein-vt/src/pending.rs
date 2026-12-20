@@ -338,7 +338,9 @@ fn params(body: &[u8]) -> Option<Vec<u16>> {
     for &byte in body {
         match byte {
             b'0'..=b'9' => {
-                current = current.saturating_mul(10).saturating_add(u16::from(byte - b'0'));
+                current = current
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(byte - b'0'));
             }
             b';' | b':' => {
                 values += 1;
@@ -372,7 +374,11 @@ mod tests {
 
     #[test]
     fn ground_state_has_no_tail() {
-        assert!(scanned(&[b"plain text\r\n\x1b[31mred\x1b[0m"]).tail().is_empty());
+        assert!(
+            scanned(&[b"plain text\r\n\x1b[31mred\x1b[0m"])
+                .tail()
+                .is_empty()
+        );
         assert!(scanned(&[b"\x1b]0;title\x07after"]).tail().is_empty());
         assert!(scanned(&["日本語".as_bytes()]).tail().is_empty());
     }

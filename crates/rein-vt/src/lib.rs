@@ -336,7 +336,11 @@ impl SnapshotGrid {
             // restores the shell's screen with the cursor where it was.
             if lines > 0 {
                 let point = primary.cursor.point;
-                push_cup(&mut out, (point.line.0 - offset).max(0) + 1, point.column.0 + 1);
+                push_cup(
+                    &mut out,
+                    (point.line.0 - offset).max(0) + 1,
+                    point.column.0 + 1,
+                );
             }
             out.push_str("\x1b[?1049h");
             let last_column = alternate.last_column();
@@ -1080,10 +1084,13 @@ mod tests {
 
     #[test]
     fn a_split_csi_continues_on_the_client() {
-        let mut client = assert_continues(30, 4, &[b"a\x1b[38;5;"], b"196mX");
+        let client = assert_continues(30, 4, &[b"a\x1b[38;5;"], b"196mX");
         assert_eq!(cell_with(&client, 'X').fg, Color::Indexed(196));
-        let snapshot = text(&mut client);
-        assert!(!snapshot.contains("196m"), "{snapshot:?}");
+        let grid = client.term.grid();
+        let first_line: String = (0..grid.columns())
+            .map(|column| grid[Line(0)][Column(column)].c)
+            .collect();
+        assert_eq!(first_line.trim_end(), "aX");
     }
 
     #[test]
@@ -1123,7 +1130,8 @@ mod tests {
     fn the_pen_survives_a_snapshot() {
         let client = assert_continues(20, 3, &[b"plain \x1b[1;31m"], b"X");
         let cell = cell_with(&client, 'X');
-        assert_eq!(cell.fg, Color::Named(NamedColor::Red));
+        // Named colours travel as their palette index.
+        assert!(ColorKey::from(cell.fg) == ColorKey::Indexed(1));
         assert!(cell.flags.contains(Flags::BOLD));
     }
 
@@ -1161,7 +1169,10 @@ mod tests {
         assert_eq!(scrollback_lines(80), MAX_SCROLLBACK_LINES);
         let wide = scrollback_lines(MAX_COLUMNS);
         assert!(wide < MAX_SCROLLBACK_LINES);
-        assert!(wide * usize::from(MAX_COLUMNS) * std::mem::size_of::<Cell>() <= SCROLLBACK_BUDGET_BYTES);
+        assert!(
+            wide * usize::from(MAX_COLUMNS) * std::mem::size_of::<Cell>()
+                <= SCROLLBACK_BUDGET_BYTES
+        );
 
         let mut model = AlacrittyVt::new(MAX_COLUMNS, 10);
         for index in 0..10_000 {
