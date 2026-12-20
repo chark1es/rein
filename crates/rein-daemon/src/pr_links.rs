@@ -2789,6 +2789,7 @@ mod tests {
                     get_pr_calls: 0,
                     get_pr_reads: Vec::new(),
                     check_calls: 0,
+                    priorities: Vec::new(),
                 }),
                 logins: Mutex::new(HashMap::from([("acct_1".into(), "me".into())])),
                 gated_checks: Mutex::new(VecDeque::new()),
