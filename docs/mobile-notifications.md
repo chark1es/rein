@@ -211,8 +211,9 @@ while the app is closed.
 ## How each phone is told
 
 Connect records the platform on each phone's registration row and sends that
-phone the shape its OS needs. Both shapes are built from the same record and are
-sent to one phone at a time.
+phone the shape its OS needs. Both shapes are built from the same record. All of
+an account's phones are sent to at the same time (see [Delivery and
+retries](#delivery-and-retries)).
 
 **Android** receives an FCM data message under `data`: `rein_alert`,
 `state`, `thread_id`, `machine_id` (single alerts from a daemon with a machine),
@@ -244,7 +245,11 @@ alert, `machine_id`, plus the
 `project`, `thread_title` and `thread_titles` Android words its alerts from.
 The title and body are not repeated as custom data. A grouped alert has an
 empty `thread_id`, so a tap opens rein. `apns-expiration` gives the alert the
-same 300-second lifetime as the Android message.
+same 300-second lifetime as the Android message. A single alert also carries an
+`apns-collapse-id` made from its computer and thread, so the thread's next alert
+replaces it in Notification Centre instead of stacking beside it: a "Needs
+approval" that was answered is replaced by that thread's finish. A grouped
+alert has none.
 
 `mutable-content` makes iOS hand each alert to the app's Notification Service
 Extension before showing it. The extension words the title and body in the
@@ -257,6 +262,81 @@ keys would not fit, Connect drops `thread_titles` first (the phone then words
 the group's title and shows the English list of titles), then `thread_title`
 and `project` (the phone shows the English alert). The English alert itself is
 never dropped for them (ADR-055).
+
+## Delivery and retries
+
+Connect writes each alert to its database, one sealed copy per phone, and then
+sends it from there: to every phone on the account at the same time, up to ten
+at once. Each phone gets its alerts one at a time and in order, whether new or
+tried again, even when several relays share the database, so an older alert can
+never land after a newer one. One request to FCM or APNs may take 10 seconds; a
+phone whose provider route hangs costs only its own alert, never another
+phone's (ADR-219). Just before each send Connect checks again that the phone is
+still on the account and not removed, that the computer the alert came from is
+still switched on, and that a newer state has not replaced the alert. A relay
+only sends to phones on a platform it has credentials for; another relay with
+them sends the rest.
+
+What happens when a provider does not take an alert:
+
+- **It asks Connect to wait** (429, a 5xx such as Apple's maintenance 503) or
+  **the connection never opened**: the alert waits in Connect's database and is
+  tried again after 2 s, 8 s, 30 s, 1 minute and then every 2 minutes, or when
+  the provider's `Retry-After` says. It keeps trying for 10 minutes for an
+  approval, a question, a limit or a new sign-in, and 2 minutes for an Android
+  Live Update. A finish is tried until it is as old as
+  `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` (2 minutes by default), counted
+  from when the agent finished, and never more than 5 minutes. A sign-in
+  alert with an approval code is only tried again while that code is still the
+  device's and unexpired. Later alerts for the same phone wait behind it. A
+  relay restart does not lose it.
+- **The request timed out**, or the connection broke after the alert was sent:
+  the provider may already have it, and neither FCM nor APNs drops a second
+  copy, so it is not sent again. A relay that stopped in the middle of a send
+  drops that alert for the same reason.
+- **The token is gone** (FCM `UNREGISTERED`, APNs 410): the registration is
+  deleted.
+- **The token is refused for this app** (APNs `BadDeviceToken` or
+  `DeviceTokenNotForTopic`, FCM `SENDER_ID_MISMATCH`): that counts as a strike.
+  A relay pointed at the wrong APNs host or Firebase project gets the same
+  answer for a token that works, so one answer deletes nothing. After three
+  strikes spread over at least a day, with no alert delivered in between, the
+  registration is marked dead: it gets no more alerts, `/v1/push/status` no
+  longer reports it as registered, and the next retention sweep deletes it. Any
+  alert the provider takes clears the strikes and the dead mark. The app
+  registers again at least once a day while it is used, and each registration
+  clears them too, so a phone in use is never marked dead by a misconfiguration
+  that lasts less than a day. An answer counts only against the registration it
+  was sent to: one from before the phone registered again changes nothing.
+
+An alert is stored sealed with the relay's key (`REIN_CONNECT_KEK`), so the
+thread title and project name are not readable from the database alone. The
+relay holds that key, so it can read them, as it must to hand them to Apple or
+Google. A row is deleted as soon as the alert is delivered, given up or
+replaced. One whose time is up is deleted the next time a relay looks at the
+outbox, which is within 30 seconds while a relay runs; a relay that is down
+deletes it when it starts again.
+
+If writing an alert to the database fails, nothing is sent and the transition
+stays undelivered, so the computer's next replay of it (on reconnect) delivers
+it. If recording a provider's answer fails, Connect keeps trying to record it
+while the send is still its own; after that the alert is treated like a
+request that never answered and is not sent again.
+
+A newer state for a thread replaces an older one that has not gone out yet:
+
+- An approval or question answered on another device before its alert left
+  (the turn runs again, finishes, or asks something else) is never sent. This
+  covers the group window, an account queue that is behind a slow provider, and
+  an alert waiting for another attempt, including an iPhone's and one already
+  being sent: the newer state is recorded the moment any relay receives it, and
+  each alert is checked against it when it is written, sent and put back.
+- A grouped request ("2 agents need attention") waiting for another attempt is
+  dropped once every thread in it has moved on, and still sent while one waits.
+- A finish is replaced only by a later finish. It is never dropped for the next
+  turn's start: an iPhone, which gets no Live Update, still gets it, and on
+  Android the next turn's update is sent after it.
+- A waiting Android Live Update is dropped by any newer state of its thread.
 
 ## Operator setup: Connect
 
@@ -285,7 +365,9 @@ The sender signs an RS256 JWT-bearer assertion with the service account key,
 caches the OAuth2 access token until shortly before it expires, and posts a
 data message to `https://fcm.googleapis.com/v1/projects/<project>/messages:send`.
 A token is deleted only when FCM's error body names `UNREGISTERED` in its
-`details[].errorCode`; 429 and 5xx responses are retried with backoff. A bare
+`details[].errorCode`; 429 and 5xx responses, and a token exchange that failed
+to reach Google or whose answer could not be read, are tried again from the
+outbox ([Delivery and retries](#delivery-and-retries)). A bare
 top-level `NOT_FOUND`, or a 404 with no such detail, is not enough evidence: a
 wrong `REIN_CONNECT_FCM_URL` or project id also answers 404, and deleting every
 token on that would silence the whole account because of an operator typo.
@@ -328,8 +410,10 @@ The sender signs an ES256 provider token with the key, caches it for 50 minutes
 `/3/device/<token>`. A token is deleted only on a `410` or an explicit
 `Unregistered` reason; `BadDeviceToken` is deliberately not enough, because a
 development build pointed at the production host answers with it for a token
-that is still valid elsewhere. 429 and 5xx responses are retried with backoff,
-and an expired provider token is re-signed once. An `.p8` key is a credential:
+that is still valid elsewhere; it only counts as a strike. 429 and 5xx
+responses are tried again from the outbox
+([Delivery and retries](#delivery-and-retries)), and an expired provider token
+is re-signed once. An `.p8` key is a credential:
 it belongs only on the relay, never in the app bundle, a CI environment or this
 repository.
 
@@ -500,6 +584,15 @@ flag alone to silence a phone whose removal never reached Connect.
   kept, and goes away with that thread's next final alert, with the switch, or
   on sign-out.
 - Android needs Google Play services. A device without them cannot receive FCM.
+- An alert already on the phone is replaced by the thread's next alert (iOS
+  through its collapse id, Android through the thread's notification id), but
+  nothing removes it on its own when it is answered elsewhere. On Android with
+  Live Updates on, the `working` frame after an answer replaces it; with them
+  off, and on an iPhone, an answered "Needs approval" stays until the thread's
+  next alert or until the app is opened.
+- Transitions still collecting in the one-second group window, or queued behind
+  a slow provider, live in the relay's memory: a relay that stops in that time
+  loses them. Only an alert a provider did not take waits in the database.
 - An iPhone alert is in English when the app predates the Notification
   Service Extension, when the extension fails or runs out of time, or when
   the relay predates the wording fields. The extension's wording and its

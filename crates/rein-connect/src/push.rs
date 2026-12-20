@@ -67,10 +67,10 @@ struct CachedToken {
 #[derive(Debug, Default)]
 struct TokenState {
     cached: Option<CachedToken>,
-    /// When the last exchange failed, and why. A caller that was already
+    /// When the last exchange failed, and how. A caller that was already
     /// waiting when it failed gets the same answer rather than trying again
     /// in turn, so an outage costs one timeout, not one per waiting alert.
-    failed: Option<(std::time::Instant, String)>,
+    failed: Option<(std::time::Instant, SendError)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,15 +80,80 @@ struct TokenResponse {
     expires_in: i64,
 }
 
-/// What happened to one delivery attempt.
+/// What happened to one delivery attempt (ADR-219).
+///
+/// A sender makes one attempt and says what kind of failure it was; the alert
+/// service decides whether and when to try again, from its durable outbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError {
     /// No service account, so push is off. The caller must not claim delivery.
     Disabled,
-    /// FCM says the token is no longer valid; delete it.
+    /// The provider says the token is no longer valid; delete it.
     Unregistered,
-    /// Anything else, already retried where it made sense.
+    /// The provider refused the token for this app. That is a dead token, or
+    /// a relay pointed at the wrong APNs host or Firebase project, so it is a
+    /// strike against the registration rather than a reason to delete it.
+    BadToken(String),
+    /// The provider did not take the alert, and trying again later is safe:
+    /// a 429 or 5xx answer, or a connection that never opened. `after` is the
+    /// provider's `Retry-After`, when it sent one.
+    Retry {
+        /// Why, for the log. Never carries the token.
+        reason: String,
+        /// How long the provider asked the relay to wait.
+        after: Option<Duration>,
+    },
+    /// Anything else. A request that timed out is here too: it may have
+    /// reached the provider, and neither APNs nor FCM drops a second copy of
+    /// an alert, so sending it again could show it twice.
     Failed(String),
+}
+
+impl SendError {
+    /// A failure worth trying again later.
+    pub fn retry(reason: impl Into<String>, after: Option<Duration>) -> Self {
+        Self::Retry {
+            reason: reason.into(),
+            after,
+        }
+    }
+}
+
+/// How long one request to FCM or APNs may take, connection included.
+///
+/// A phone whose provider route hangs costs its own delivery this much and
+/// nobody else's: the account's phones are sent to at the same time.
+pub const PUSH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Classifies a request that got no answer.
+///
+/// Only a connection that never opened is safe to send again: anything later
+/// (a timeout, a reset while waiting for the answer) may have reached the
+/// provider already (ADR-219).
+pub(crate) fn transport_failure(provider: &str, error: reqwest::Error) -> SendError {
+    let connect = error.is_connect();
+    let described = format!("{provider} request failed: {}", error.without_url());
+    if connect {
+        SendError::retry(described, None)
+    } else {
+        SendError::Failed(described)
+    }
+}
+
+/// The wait a provider asked for in a `Retry-After` header: whole seconds or
+/// an HTTP date. Anything else is no answer.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = at.with_timezone(&Utc) - Utc::now();
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
 }
 
 /// Which phone platform an alert is for.
@@ -138,7 +203,8 @@ pub struct PushMessage<'a> {
     pub package_name: Option<&'a str>,
     /// The fixed alert fields. Android renders them itself; iOS gets the
     /// title and body in its alert block and the rest as custom data. Connect
-    /// stores no copy.
+    /// stores no readable copy: an alert kept for another attempt is sealed
+    /// (ADR-219).
     pub data: BTreeMap<String, String>,
 }
 
@@ -242,6 +308,7 @@ pub struct FcmClient {
     token_url: String,
     endpoint: String,
     token: Mutex<TokenState>,
+    request_timeout: Duration,
 }
 
 impl std::fmt::Debug for FcmClient {
@@ -277,7 +344,16 @@ impl FcmClient {
             token_url: config.fcm_token_url.clone(),
             endpoint: config.fcm_url.trim_end_matches('/').to_string(),
             token: Mutex::new(TokenState::default()),
+            request_timeout: PUSH_REQUEST_TIMEOUT,
         }
+    }
+
+    /// The same sender with another per-request deadline, so a test need not
+    /// wait out the real one.
+    #[doc(hidden)]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     /// A sender with no account, for tests that must see push off.
@@ -288,6 +364,7 @@ impl FcmClient {
             token_url: String::new(),
             endpoint: String::new(),
             token: Mutex::new(TokenState::default()),
+            request_timeout: PUSH_REQUEST_TIMEOUT,
         }
     }
 
@@ -298,8 +375,14 @@ impl FcmClient {
 
     /// Sends one data message, refreshing the access token when needed.
     ///
-    /// 429 and 5xx responses are retried with exponential backoff. A 401
-    /// discards the cached token and retries once with a fresh one.
+    /// One attempt: a 401 discards the cached token and tries once more with
+    /// a fresh one, and everything else is reported for the alert service to
+    /// retry from its outbox or not (ADR-219).
+    ///
+    /// No collapse key is set. FCM keeps at most four collapse keys per
+    /// offline phone and drops the rest without saying which, so one key per
+    /// thread could lose alerts; the Android app already replaces a thread's
+    /// notification by its own id (ADR-219).
     pub async fn send(&self, message: &PushMessage<'_>) -> Result<(), SendError> {
         let Some(account) = &self.account else {
             return Err(SendError::Disabled);
@@ -324,11 +407,10 @@ impl FcmClient {
         let mut reauthorised = false;
         // Set only by a 401, for the retry right after it.
         let mut refused: Option<(std::time::Instant, String)> = None;
-        let mut attempt = 0u32;
         loop {
-            // Each token request is timed from when it starts, so a retry
-            // after a backoff never inherits an exchange that failed while it
-            // slept; a 401's retry is timed from the 401.
+            // Each token request is timed from when it starts, so a later
+            // send never inherits an exchange that failed before it; a 401's
+            // retry is timed from the 401.
             let (asked, rejected) = match refused.take() {
                 Some((at, token)) => (at, Some(token)),
                 None => (std::time::Instant::now(), None),
@@ -341,28 +423,21 @@ impl FcmClient {
                 .post(&url)
                 .bearer_auth(&token)
                 .header("content-type", "application/json")
+                .timeout(self.request_timeout)
                 .body(encoded.clone())
                 .send()
                 .await;
             let response = match response {
                 Ok(response) => response,
-                Err(error) => {
-                    if attempt < 2 {
-                        attempt += 1;
-                        retry_sleep(attempt).await;
-                        continue;
-                    }
-                    return Err(SendError::Failed(format!(
-                        "FCM request failed: {}",
-                        error.without_url()
-                    )));
-                }
+                Err(error) => return Err(transport_failure("FCM", error)),
             };
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
             if status.is_success() {
+                // FCM took it; its answer body changes nothing.
                 return Ok(());
             }
+            let wait = retry_after(response.headers());
+            let text = response.text().await.unwrap_or_default();
             if status.as_u16() == 401 && !reauthorised {
                 // Dropping the refused token and getting a new one are one
                 // step, timed from now: an exchange that was already running
@@ -374,16 +449,18 @@ impl FcmClient {
             if is_unregistered(status.as_u16(), &text) {
                 return Err(SendError::Unregistered);
             }
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
-                attempt += 1;
-                retry_sleep(attempt).await;
-                continue;
-            }
-            return Err(SendError::Failed(format!(
+            let described = format!(
                 "FCM answered {}: {}",
                 status.as_u16(),
                 text.chars().take(300).collect::<String>()
-            )));
+            );
+            if is_sender_mismatch(status.as_u16(), &text) {
+                return Err(SendError::BadToken(described));
+            }
+            if status.as_u16() == 429 || status.is_server_error() {
+                return Err(SendError::retry(described, wait));
+            }
+            return Err(SendError::Failed(described));
         }
     }
 
@@ -420,7 +497,7 @@ impl FcmClient {
         if let Some((at, error)) = &state.failed
             && *at >= asked
         {
-            return Err(SendError::Failed(error.clone()));
+            return Err(error.clone());
         }
         match self.exchange_token(account, now).await {
             Ok(token) => {
@@ -431,39 +508,61 @@ impl FcmClient {
             }
             Err(error) => {
                 state.failed = Some((std::time::Instant::now(), error.clone()));
-                Err(SendError::Failed(error))
+                Err(error)
             }
         }
     }
 
     /// Trades a signed assertion for a new access token.
+    ///
+    /// No alert has left yet, so any failure to reach Google, and a 429 or
+    /// 5xx from it, is safe to try again later; a refused assertion is not.
     async fn exchange_token(
         &self,
         account: &ServiceAccount,
         now: DateTime<Utc>,
-    ) -> Result<CachedToken, String> {
-        let assertion = sign_assertion(account, now)?;
+    ) -> Result<CachedToken, SendError> {
+        let assertion = sign_assertion(account, now).map_err(SendError::Failed)?;
         let response = self
             .http
             .post(&self.token_url)
+            .timeout(self.request_timeout)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", assertion.as_str()),
             ])
             .send()
             .await
-            .map_err(|error| format!("token request failed: {}", error.without_url()))?;
+            .map_err(|error| {
+                SendError::retry(
+                    format!("token request failed: {}", error.without_url()),
+                    None,
+                )
+            })?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let wait = retry_after(response.headers());
+        // A body cut short (a timeout or reset while reading it) says nothing
+        // about the assertion, and no alert has left: try again later.
+        let text = response.text().await.map_err(|error| {
+            SendError::retry(
+                format!("token response could not be read: {}", error.without_url()),
+                None,
+            )
+        })?;
         if !status.is_success() {
-            return Err(format!(
+            let described = format!(
                 "token endpoint answered {}: {}",
                 status.as_u16(),
                 text.chars().take(300).collect::<String>()
-            ));
+            );
+            return Err(if status.as_u16() == 429 || status.is_server_error() {
+                SendError::retry(described, wait)
+            } else {
+                SendError::Failed(described)
+            });
         }
         let body: TokenResponse = serde_json::from_str(&text)
-            .map_err(|error| format!("token response is not JSON: {error}"))?;
+            .map_err(|error| SendError::Failed(format!("token response is not JSON: {error}")))?;
         let expires_in = if body.expires_in > 0 {
             body.expires_in
         } else {
@@ -476,9 +575,21 @@ impl FcmClient {
     }
 }
 
-pub(crate) async fn retry_sleep(attempt: u32) {
-    let millis = 100u64.saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)));
-    tokio::time::sleep(Duration::from_millis(millis.min(1_000))).await;
+/// Whether FCM refused the token because it belongs to another Firebase
+/// project: a dead token for this relay, or the wrong service account. Only a
+/// detail entry that says so counts, like [`is_unregistered`].
+fn is_sender_mismatch(status: u16, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    value["error"]["details"].as_array().is_some_and(|details| {
+        details
+            .iter()
+            .any(|detail| matches!(detail["errorCode"].as_str(), Some("SENDER_ID_MISMATCH")))
+    })
 }
 
 /// Whether FCM's answer names this token as gone.
@@ -799,6 +910,7 @@ mod tests {
             token_url: "http://127.0.0.1:1/token".to_string(),
             endpoint: "http://127.0.0.1:1".to_string(),
             token: Mutex::new(TokenState::default()),
+            request_timeout: PUSH_REQUEST_TIMEOUT,
         };
         let error = client
             .send(&message(PushPlatform::Ios))
@@ -824,6 +936,41 @@ mod tests {
     fn a_missing_file_is_an_error_not_a_silent_success() {
         let error = load_account("/nonexistent/rein-service-account.json").unwrap_err();
         assert!(error.contains("could not read"));
+    }
+
+    #[test]
+    fn a_retry_after_is_seconds_or_a_date() {
+        let headers = |value: &str| {
+            let mut map = reqwest::header::HeaderMap::new();
+            map.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            map
+        };
+        assert_eq!(retry_after(&headers("120")), Some(Duration::from_secs(120)));
+        let later = (Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
+        let wait = retry_after(&headers(&later)).expect("a date");
+        assert!(wait > Duration::from_secs(80) && wait <= Duration::from_secs(90));
+        // A date already past is no wait.
+        let past = (Utc::now() - chrono::Duration::seconds(90)).to_rfc2822();
+        assert_eq!(retry_after(&headers(&past)), Some(Duration::ZERO));
+        assert_eq!(retry_after(&headers("soon")), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn only_a_sender_mismatch_detail_is_a_strike() {
+        assert!(is_sender_mismatch(
+            403,
+            r#"{"error":{"details":[{"errorCode":"SENDER_ID_MISMATCH"}]}}"#
+        ));
+        // A 403 for the relay's own credentials is not the phone's fault.
+        assert!(!is_sender_mismatch(
+            403,
+            r#"{"error":{"status":"PERMISSION_DENIED"}}"#
+        ));
+        assert!(!is_sender_mismatch(
+            400,
+            r#"{"error":{"details":[{"errorCode":"SENDER_ID_MISMATCH"}]}}"#
+        ));
     }
 
     #[test]
