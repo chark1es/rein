@@ -112,13 +112,22 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         .map_err(|error| AppError::internal(format!("http client: {error}")))?;
     let push = Arc::new(crate::push::FcmClient::new(&config, http.clone()));
     let apns = Arc::new(crate::apns::ApnsClient::new(&config, http.clone()));
-    let alerts = Arc::new(crate::alerts::AlertService::new(
-        store.clone(),
-        Arc::clone(&push),
-        Arc::clone(&apns),
-        Duration::from_millis(config.push_group_window_ms.max(1)),
-        Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
-    ));
+    let alerts = Arc::new(
+        crate::alerts::AlertService::new(
+            store.clone(),
+            Arc::clone(&push),
+            Arc::clone(&apns),
+            Duration::from_millis(config.push_group_window_ms.max(1)),
+            Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
+        )
+        .with_outbox(envelope.clone()),
+    );
+    // Alerts are sent from Postgres, and tried again there when a provider
+    // did not take them (ADR-219).
+    let _outbox = config
+        .push_outbox_loop
+        .then(|| alerts.spawn_outbox())
+        .flatten();
     // Half the database pool may authorise relay opens at once (ADR-218).
     let relay = Arc::new(RelayHub::with_open_authorisations(
         config.database_max_connections as usize / 2,
