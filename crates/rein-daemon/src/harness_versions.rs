@@ -20,9 +20,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rein_harness::versions::{
     CACHE_TTL, REGISTRY_TIMEOUT, RegistryClient, UNKNOWN_TTL, UpdateCommand, UpdateLine,
-    UpdateRunner, brew_info_command, detect_update_method, failure_reason, homebrew_curlrc,
-    is_newer, parse_brew_info, parse_version, reason_text, registry_package, update_command,
-    with_homebrew_curlrc, with_pnpm_version,
+    UpdateRunner, brew_info_command, detect_update_method, failure_reason, is_newer,
+    parse_brew_info, parse_version, reason_text, registry_package, update_command,
+    with_homebrew_stall_limit, with_pnpm_version,
 };
 use rein_harness::{Detection, HarnessInstall};
 use rein_protocol::{
@@ -52,23 +52,36 @@ pub const INSTALL_CEILING: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a session waits for an update of its CLI to finish before its
 /// turn fails, retryable (ADR-227). A real install takes seconds to a few
-/// minutes.
+/// minutes. Each turn gets its own wait: a turn promoted while the startup
+/// waits starts its own clock.
 pub const UPDATE_WAIT_LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// The harnesses whose CLI an update is replacing right now (ADR-227,
-/// t3code #55391).
+/// The harnesses whose CLI an update is replacing right now, and the session
+/// launches in flight for each (ADR-227, t3code #55391).
 ///
 /// Closed right before the package manager runs and opened once it has
 /// exited, so a session that would launch the CLI mid-install waits instead
 /// of starting a missing or half-written binary. One daemon serves a
 /// machine, so an in-process gate is enough.
 ///
-/// The update closes the gate before it checks for active turns, and a turn
-/// is active before its session checks the gate. So either the update sees
-/// the turn and is refused, or the session sees the gate and waits.
+/// A session start takes a [`LaunchPermit`] and holds it until its harness
+/// process has launched (or failed to). Taking a permit and closing the gate
+/// are decided under one lock, and an update refuses while a permit is out.
+/// So a startup whose turn a Stop settled, but whose launch is still in
+/// flight, still holds the update off; and either the update sees the launch
+/// and is refused, or the launch sees the gate and waits.
 #[derive(Clone)]
 pub struct UpdateGate {
-    updating: Arc<tokio::sync::watch::Sender<HashSet<HarnessKind>>>,
+    state: Arc<tokio::sync::watch::Sender<GateState>>,
+}
+
+/// What [`UpdateGate`] guards, behind its one lock.
+#[derive(Default)]
+struct GateState {
+    /// The harnesses being replaced.
+    updating: HashSet<HarnessKind>,
+    /// Session launches in flight, by harness.
+    launching: HashMap<HarnessKind, usize>,
 }
 
 impl Default for UpdateGate {
@@ -81,34 +94,88 @@ impl UpdateGate {
     /// A gate with nothing updating.
     pub fn new() -> Self {
         Self {
-            updating: Arc::new(tokio::sync::watch::channel(HashSet::new()).0),
+            state: Arc::new(tokio::sync::watch::channel(GateState::default()).0),
         }
     }
 
     /// Whether `kind`'s CLI is being replaced right now.
     pub fn updating(&self, kind: HarnessKind) -> bool {
-        self.updating.borrow().contains(&kind)
+        self.state.borrow().updating.contains(&kind)
+    }
+
+    /// Whether a session launch of `kind` is in flight.
+    pub fn launching(&self, kind: HarnessKind) -> bool {
+        self.state
+            .borrow()
+            .launching
+            .get(&kind)
+            .is_some_and(|count| *count > 0)
+    }
+
+    /// A permit to launch `kind`, unless its CLI is being replaced. Held
+    /// until the launch has finished, it keeps an update from starting.
+    pub fn try_launch(&self, kind: HarnessKind) -> Option<LaunchPermit> {
+        let mut granted = false;
+        self.state.send_if_modified(|state| {
+            if state.updating.contains(&kind) {
+                return false;
+            }
+            *state.launching.entry(kind).or_default() += 1;
+            granted = true;
+            // Nobody waits on a launch count.
+            false
+        });
+        granted.then(|| LaunchPermit {
+            gate: self.clone(),
+            kind,
+        })
     }
 
     /// Waits until `kind` is not updating, at most `limit`. `true` once it
     /// is not.
     pub async fn wait_until_done(&self, kind: HarnessKind, limit: Duration) -> bool {
-        let mut updates = self.updating.subscribe();
+        let mut updates = self.state.subscribe();
         matches!(
-            tokio::time::timeout(limit, updates.wait_for(|set| !set.contains(&kind))).await,
+            tokio::time::timeout(
+                limit,
+                updates.wait_for(|state| !state.updating.contains(&kind))
+            )
+            .await,
             Ok(Ok(_))
         )
     }
 
     /// Marks `kind` updating until the returned guard drops.
     pub(crate) fn close(&self, kind: HarnessKind) -> UpdateGateGuard {
-        self.updating.send_modify(|set| {
-            set.insert(kind);
+        self.state.send_modify(|state| {
+            state.updating.insert(kind);
         });
         UpdateGateGuard {
             gate: self.clone(),
             kind,
         }
+    }
+}
+
+/// One session launch of `kind` in flight; an update of `kind` is refused
+/// while it lives.
+pub struct LaunchPermit {
+    gate: UpdateGate,
+    kind: HarnessKind,
+}
+
+impl Drop for LaunchPermit {
+    fn drop(&mut self) {
+        let kind = self.kind;
+        self.gate.state.send_if_modified(|state| {
+            if let Some(count) = state.launching.get_mut(&kind) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.launching.remove(&kind);
+                }
+            }
+            false
+        });
     }
 }
 
@@ -120,9 +187,14 @@ pub(crate) struct UpdateGateGuard {
 
 impl Drop for UpdateGateGuard {
     fn drop(&mut self) {
+        // A session start remembers the install it found (ADR-125). The
+        // update may have replaced it, so that memory is cleared before the
+        // gate wakes the sessions that waited: the first of them must read
+        // the new CLI's version, not the old one's.
+        rein_harness::versions::forget_start_detections();
         let kind = self.kind;
-        self.gate.updating.send_modify(|set| {
-            set.remove(&kind);
+        self.gate.state.send_modify(|state| {
+            state.updating.remove(&kind);
         });
     }
 }
@@ -353,7 +425,7 @@ pub struct HarnessVersionService {
     /// The harnesses being replaced right now, which new sessions wait for.
     gate: UpdateGate,
     /// rein's data folder, where Homebrew's download limits are written
-    /// ([`homebrew_curlrc`]); `None` runs Homebrew without them.
+    /// ([`rein_harness::versions::homebrew_curlrc`]); `None` runs Homebrew without them.
     data_dir: Option<std::path::PathBuf>,
     /// The vendor installer `InstallHarness` runs for a missing harness,
     /// offered on its row (ADR-161).
@@ -413,12 +485,11 @@ impl HarnessVersionService {
         let Some(dir) = &self.data_dir else {
             return command;
         };
-        match homebrew_curlrc(dir) {
-            Ok(curlrc) => with_homebrew_curlrc(
-                command,
-                &curlrc,
-                std::env::var_os("HOMEBREW_CURLRC").as_deref(),
-            ),
+        // The person's own HOMEBREW_CURLRC is checked before anything is
+        // written, so their file is never touched.
+        let inherited = std::env::var_os("HOMEBREW_CURLRC");
+        match with_homebrew_stall_limit(command.clone(), dir, inherited.as_deref()) {
+            Ok(command) => command,
             Err(error) => {
                 tracing::warn!(%error, "could not write Homebrew's download limits; updating without them");
                 command
@@ -765,7 +836,30 @@ impl HarnessVersionService {
                     ticket.slot().await
                 }
             };
-            let end = service.run_update(kind).await;
+            // A panic inside the update still ends it: the harness leaves
+            // `running` and its callers get a `finished`, instead of every
+            // later request joining an update that is gone. The gate guard
+            // inside has already opened on the unwind.
+            let end = match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                service.run_update(kind),
+            ))
+            .await
+            {
+                Ok(end) => end,
+                Err(_) => {
+                    tracing::error!(harness = display_name(kind), "the harness update panicked");
+                    UpdateEnd {
+                        outcome: HarnessUpdateOutcome::Failed,
+                        reason: None,
+                        message: format!(
+                            "The {} update stopped on an internal error in rein. Check again, then try once more.",
+                            display_name(kind)
+                        ),
+                        from_version: None,
+                        to_version: None,
+                    }
+                }
+            };
             service.invalidate().await;
             service.running.lock().await.remove(&kind);
             let _ = service.updates.send(HarnessUpdateEvent::Finished {
@@ -944,19 +1038,26 @@ impl HarnessVersionService {
         };
         // From here until the package manager has exited and the result is
         // read, a session that would start this CLI waits (ADR-227). The gate
-        // closes before the turn check: a turn that started since the check
-        // above is either seen here, or its session sees the gate.
+        // closes before the turn and launch checks: a turn that started since
+        // the check above is either seen here, or its session sees the gate.
+        // A launch still in flight counts even when a Stop already settled
+        // its turn: its process may not have started yet.
         let gate = self.gate.close(kind);
-        if let Err(error) = self.check_turn(kind).await {
+        let launching = self.gate.launching(kind).then(|| {
+            format!(
+                "{name} is starting a session. Wait for it to start, then try again."
+            )
+        });
+        let refused = match launching {
+            Some(message) => Some(message),
+            None => self.check_turn(kind).await.err().map(|error| match error.hint {
+                Some(hint) => format!("{} {hint}", error.message),
+                None => error.message,
+            }),
+        };
+        if let Some(message) = refused {
             drop(gate);
-            return fail(
-                Some(from),
-                Some(HarnessUpdateReason::TurnRunning),
-                match error.hint {
-                    Some(hint) => format!("{} {hint}", error.message),
-                    None => error.message,
-                },
-            );
+            return fail(Some(from), Some(HarnessUpdateReason::TurnRunning), message);
         }
         // The install is not stopped partway (ADR-227): past the notice its
         // log says it is still running, and only the leak-guard ceiling
@@ -968,7 +1069,7 @@ impl HarnessVersionService {
                 let _ = self.updates.send(HarnessUpdateEvent::Output {
                     harness: kind,
                     stream: rein_protocol::HarnessOutputStream::Stdout,
-                    line: still_running(kind, self.install_notice),
+                    line: still_running(kind, self.install_notice, self.install_ceiling),
                 });
                 tokio::time::timeout(
                     self.install_ceiling.saturating_sub(self.install_notice),
@@ -1112,21 +1213,66 @@ pub(crate) fn display_name(kind: HarnessKind) -> &'static str {
     }
 }
 
-/// The log line of an install still running at the notice (ADR-227).
-fn still_running(kind: HarnessKind, after: Duration) -> String {
+/// The end of the notice a turn shows while it waits for an update of its
+/// CLI (ADR-227). Kept in step with `apps/ui/src/lib/threadErrors.ts`, which
+/// shows it quietly and in the person's language.
+const UPDATE_WAIT_NOTICE_END: &str =
+    " is being updated on this computer. This turn starts once the update finishes.";
+
+/// The notice row of a turn waiting for an update of `kind`'s CLI.
+pub(crate) fn update_wait_notice(kind: HarnessKind) -> String {
+    format!("{}{UPDATE_WAIT_NOTICE_END}", display_name(kind))
+}
+
+/// Whether a thread's error row is only [`update_wait_notice`]: not a
+/// failure, so nothing records it as one.
+pub(crate) fn is_update_wait_notice(message: &str) -> bool {
+    message
+        .strip_suffix(UPDATE_WAIT_NOTICE_END)
+        .is_some_and(|name| !name.is_empty() && !name.contains('\n'))
+}
+
+/// The failure (message and hint) of a turn whose wait for an update of
+/// `kind`'s CLI ran out ([`UPDATE_WAIT_LIMIT`]). Kept in step with
+/// `apps/ui/src/lib/threadErrors.ts`.
+pub(crate) fn update_wait_failed(kind: HarnessKind) -> (String, String) {
+    (
+        format!(
+            "The {} update on this computer is still running, so this turn did not start.",
+            display_name(kind)
+        ),
+        "Send the message again once the update finishes.".to_owned(),
+    )
+}
+
+/// A duration in rein's messages: whole hours as hours, else minutes.
+fn span(duration: Duration) -> String {
+    let minutes = duration.as_secs().div_ceil(60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (1, 0) => "1 hour".to_owned(),
+        (hours, 0) => format!("{hours} hours"),
+        _ if minutes == 1 => "1 minute".to_owned(),
+        _ => format!("{minutes} minutes"),
+    }
+}
+
+/// The log line of an install still running at the notice (ADR-227):
+/// rein leaves it running, and stops it only at the `ceiling`.
+fn still_running(kind: HarnessKind, after: Duration, ceiling: Duration) -> String {
     format!(
-        "The {} update is still running after {} minutes. rein does not stop an installer partway, so the tool keeps working; it finishes or fails on its own.",
+        "The {} update is still running after {}. rein leaves it running, so the tool is not left half-installed, and stops it only after {}.",
         display_name(kind),
-        after.as_secs().div_ceil(60).max(1)
+        span(after),
+        span(ceiling)
     )
 }
 
 /// The `finished` message of an install stopped at the time limit.
 fn timed_out(kind: HarnessKind, limit: Duration) -> String {
     format!(
-        "The {} update did not finish within {} minutes, so rein stopped it. Check again, then try once more.",
+        "The {} update did not finish within {}, so rein stopped it. Check again, then try once more.",
         display_name(kind),
-        limit.as_secs().div_ceil(60).max(1)
+        span(limit)
     )
 }
 
@@ -3184,7 +3330,10 @@ mod tests {
         .await
         .expect("a still-running line");
         assert!(line.contains("still running"), "{line}");
-        assert!(line.contains("does not stop"), "{line}");
+        assert!(
+            line.contains("leaves it running") && line.contains("stops it only after 1 minute"),
+            "the line names the ceiling it is stopped at: {line}"
+        );
         // Still installing: the slot and the harness stay taken.
         assert!(service.installs.slot.try_lock().is_err());
         assert_eq!(service.installs.in_flight(), 1);
@@ -3280,5 +3429,161 @@ mod tests {
         assert!(runner.started().is_empty(), "nothing was installed");
         assert_eq!(busy.calls.load(Ordering::SeqCst), 3);
         assert!(!service.update_gate().updating(HarnessKind::Codex));
+    }
+
+    /// A session launch still in flight (its turn may already be settled by
+    /// a Stop) refuses the update: the CLI is not replaced under a process
+    /// that is about to start (ADR-227, Astra P0 WP52 r1). Once the launch
+    /// has ended, the update runs.
+    #[tokio::test]
+    async fn an_update_waits_out_no_launch_and_is_refused_during_one() {
+        let (service, runner, mut events) =
+            gated_codex(Arc::new(Busy(false)), Duration::from_secs(60));
+        let launch = service
+            .update_gate()
+            .try_launch(HarnessKind::Codex)
+            .expect("nothing is updating yet");
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, _, reason, message) = finished_with(&mut events).await;
+        assert!(!ok);
+        assert_eq!(reason, Some(HarnessUpdateReason::TurnRunning), "{message}");
+        assert!(message.contains("starting a session"), "{message}");
+        assert!(runner.started().is_empty(), "nothing was installed");
+        assert!(!service.update_gate().updating(HarnessKind::Codex));
+
+        // A launch of another harness does not hold this one.
+        let other = service
+            .update_gate()
+            .try_launch(HarnessKind::ClaudeCode)
+            .expect("claude");
+        drop(launch);
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        until(|| runner.started().len() == 1).await;
+        // While it installs, no launch of Codex is granted.
+        assert!(service.update_gate().try_launch(HarnessKind::Codex).is_none());
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        assert!(service.update_gate().try_launch(HarnessKind::Codex).is_some());
+        drop(other);
+    }
+
+    /// Found once by [`a_start_detection`].
+    static START_DETECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A session start's look for a CLI, counted: it finds this test binary.
+    fn a_start_detection(_budget: Duration) -> rein_harness::versions::Probed {
+        START_DETECTS.fetch_add(1, Ordering::SeqCst);
+        rein_harness::versions::Probed::plain(rein_harness::Detection::Installed(
+            HarnessInstall {
+                path: std::env::current_exe().expect("this test binary"),
+                version: "1.0.0".into(),
+            },
+        ))
+    }
+
+    /// A session that waited for an update reads the CLI again when the gate
+    /// opens, not the install a start remembered before the update (Opus P2
+    /// WP52 r1): the remembered one is forgotten before anyone is woken.
+    #[tokio::test]
+    async fn the_gate_opens_only_after_start_detections_are_forgotten() {
+        // A kind no other test starts sessions of through detection.
+        let kind = HarnessKind::Antigravity;
+        rein_harness::versions::detect_for_start(kind, None, a_start_detection)
+            .await
+            .expect("found");
+        let gate = UpdateGate::new();
+        let updating = gate.close(kind);
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                assert!(gate.wait_until_done(kind, Duration::from_secs(10)).await);
+                let before = START_DETECTS.load(Ordering::SeqCst);
+                rein_harness::versions::detect_for_start(kind, None, a_start_detection)
+                    .await
+                    .expect("found");
+                START_DETECTS.load(Ordering::SeqCst) - before
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(updating);
+        assert_eq!(
+            waiter.await.expect("waiter"),
+            1,
+            "the first start after the update asks the CLI again"
+        );
+    }
+
+    /// Panics inside its run.
+    struct PanickingRunner;
+
+    #[async_trait]
+    impl UpdateRunner for PanickingRunner {
+        async fn run(
+            &self,
+            _command: &UpdateCommand,
+            _on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            panic!("the runner broke");
+        }
+    }
+
+    /// A panic inside an update still ends it: its `finished` is sent, the
+    /// harness leaves `running` and the gate opens, so a later request
+    /// starts a new update instead of joining a dead one.
+    #[tokio::test]
+    async fn a_panicking_update_still_finishes_and_frees_the_harness() {
+        let service = Arc::new(HarnessVersionService::on_disk(
+            Arc::new(StaticHarnessCatalog::with(Arc::new(ProbeHarness {
+                kind: HarnessKind::Codex,
+                install: Some(install("0.168.0")),
+            }))),
+            Arc::new(FixedRegistry(Some("9.9.9"))),
+            Arc::new(PanickingRunner),
+            Arc::new(Busy(false)),
+        ));
+        let mut events = service.subscribe();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, _, message) = finished_with(&mut events).await;
+        assert!(!ok);
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
+        assert!(message.contains("internal error"), "{message}");
+        until(|| service.installs.in_flight() == 0).await;
+        assert!(service.running.lock().await.is_empty());
+        assert!(!service.update_gate().updating(HarnessKind::Codex));
+    }
+
+    #[test]
+    fn durations_read_as_people_say_them() {
+        assert_eq!(span(Duration::from_secs(15 * 60)), "15 minutes");
+        assert_eq!(span(Duration::from_secs(60)), "1 minute");
+        assert_eq!(span(Duration::from_millis(10)), "1 minute");
+        assert_eq!(span(Duration::from_secs(60 * 60)), "1 hour");
+        assert_eq!(span(INSTALL_CEILING), "2 hours");
+        assert_eq!(span(Duration::from_secs(90 * 60)), "90 minutes");
+        let line = still_running(HarnessKind::Codex, INSTALL_NOTICE_AFTER, INSTALL_CEILING);
+        assert!(line.contains("after 15 minutes"), "{line}");
+        assert!(line.contains("stops it only after 2 hours"), "{line}");
+    }
+
+    #[test]
+    fn the_wait_notice_is_told_apart_from_failures() {
+        for kind in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
+            assert!(is_update_wait_notice(&update_wait_notice(kind)));
+            let (failure, _) = update_wait_failed(kind);
+            assert!(!is_update_wait_notice(&failure));
+        }
+        assert!(!is_update_wait_notice(
+            " is being updated on this computer. This turn starts once the update finishes."
+        ));
+        assert!(!is_update_wait_notice("Codex could not be updated"));
     }
 }

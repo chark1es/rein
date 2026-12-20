@@ -58,8 +58,9 @@ pub struct ModelCapability {
 pub struct HarnessCapability {
     /// The id `spawn_subagent` takes as `harness`.
     pub harness: String,
-    /// Where its model list stands: `ready`, `detecting`, `error` or
-    /// `unavailable`. Models are checked only against a `ready` list.
+    /// Where its model list stands: `ready`, `detecting`, `error`,
+    /// `unavailable`, or `updating` while an update replaces its CLI
+    /// (ADR-227). Models are checked only against a `ready` list.
     pub models_status: String,
     /// Its models, from its own list.
     pub models: Vec<ModelCapability>,
@@ -170,27 +171,59 @@ impl Inner {
 
     /// The harnesses installed on this computer and their models, from the
     /// daemon's model lists. A list never read before is waited on briefly.
+    ///
+    /// A harness whose CLI an update is replacing (ADR-227) is never run to
+    /// find out: it is listed as `updating`, with no models, so nothing is
+    /// checked against it and its child's session waits for the update.
     pub(super) async fn local_capabilities(&self) -> Vec<HarnessCapability> {
-        let kinds: Vec<HarnessKind> = self
+        let available: Vec<HarnessKind> = self
             .catalog
             .available()
             .into_iter()
-            .filter(|kind| *kind != HarnessKind::Acp && self.catalog.detect(*kind).is_some())
+            .filter(|kind| *kind != HarnessKind::Acp)
             .collect();
+        let updating: Vec<HarnessKind> = available
+            .iter()
+            .copied()
+            .filter(|kind| self.threads.harness_updating(*kind))
+            .collect();
+        let kinds: Vec<HarnessKind> = available
+            .iter()
+            .copied()
+            .filter(|kind| !updating.contains(kind) && self.catalog.detect(*kind).is_some())
+            .collect();
+        let listed = |kind: HarnessKind| updating.contains(&kind) || kinds.contains(&kind);
+        let updating_row = |kind: HarnessKind| HarnessCapability {
+            harness: tool_slug(kind).to_owned(),
+            models_status: "updating".into(),
+            models: Vec::new(),
+        };
         let fast = self.fast_answers().await;
         let Some(models) = self.models.get() else {
-            return kinds
+            return available
                 .into_iter()
-                .map(|kind| HarnessCapability {
-                    harness: tool_slug(kind).to_owned(),
-                    models_status: "unavailable".into(),
-                    models: Vec::new(),
+                .filter(|kind| listed(*kind))
+                .map(|kind| {
+                    if updating.contains(&kind) {
+                        updating_row(kind)
+                    } else {
+                        HarnessCapability {
+                            harness: tool_slug(kind).to_owned(),
+                            models_status: "unavailable".into(),
+                            models: Vec::new(),
+                        }
+                    }
                 })
                 .collect();
         };
         let deadline = tokio::time::Instant::now() + DETECT_WAIT;
         let catalogs = loop {
-            let catalogs = models.list(false, None, None, false);
+            // Only the harnesses not being updated: reading a list never
+            // read before runs the CLI.
+            let catalogs: Vec<_> = kinds
+                .iter()
+                .flat_map(|kind| models.list(false, Some(*kind), None, false))
+                .collect();
             let detecting = catalogs.iter().any(|catalog| {
                 kinds.contains(&catalog.harness) && catalog.status == HarnessModelStatus::Detecting
             });
@@ -199,9 +232,13 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        kinds
+        available
             .into_iter()
+            .filter(|kind| listed(*kind))
             .map(|kind| {
+                if updating.contains(&kind) {
+                    return updating_row(kind);
+                }
                 let catalog = catalogs
                     .iter()
                     .find(|catalog| catalog.harness == kind && catalog.agent_id.is_none());
