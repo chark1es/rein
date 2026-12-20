@@ -30,7 +30,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { clientFor, type MachineSlice, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { type MachineKey, readAlwaysOn } from "@/lib/store/machines";
 
 import { type ResolvedSettingsScope, type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
@@ -190,9 +190,72 @@ export type ScopedChange<T> =
   | ((current: T, computer: ScopeComputer) => Partial<T> | null);
 
 /**
+ * How long a save waits for a computer that is reconnecting before it is
+ * counted as not reached. A request alone waits out its whole timeout (10 s,
+ * then as long again for the write); the save's answer, and the notice that
+ * names the computers it missed, would wait with it.
+ */
+export const SAVE_REACH_MS = 3_000;
+
+/**
+ * Whether a save can reach this computer now. One that is often offline
+ * (ADR-115) and not connected is asleep, its normal state: it is named at
+ * once rather than waited for. Any other gets `SAVE_REACH_MS` to finish a
+ * reconnect.
+ */
+async function reachable(key: MachineKey, client: ReinClient): Promise<boolean> {
+  // Called as optional: a page's tests stand in a client with only `request`.
+  const status = client.getSnapshot?.().status ?? "online";
+  if (readAlwaysOn()[key] === false && status !== "online") return false;
+  return (await client.reachableWithin?.(SAVE_REACH_MS)) ?? true;
+}
+
+/** A computer whose connection went down during a save and stayed down. */
+const NOT_REACHED = Symbol("not reached");
+
+/**
+ * `work` on one computer, given up with `NOT_REACHED` once that computer's
+ * connection has been down for `SAVE_REACH_MS`. A read that a drop cuts off
+ * is sent again after the reconnect for as long as its timeout lasts, and the
+ * save would wait for it; a write is never sent again, so it fails at once.
+ */
+function whileReachable<T>(client: ReinClient, work: Promise<T>): Promise<T> {
+  if (!client.onStatus) return work;
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      off();
+      if (timer !== null) clearTimeout(timer);
+    };
+    const off = client.onStatus((snapshot) => {
+      if (snapshot.status === "online") {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        return;
+      }
+      timer ??= setTimeout(() => {
+        finish();
+        reject(NOT_REACHED);
+      }, SAVE_REACH_MS);
+    });
+    work.then(
+      (value) => {
+        finish();
+        resolve(value);
+      },
+      (error: unknown) => {
+        finish();
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
  * Writes the change to each target, side by side, on top of each one's own
  * value. Answers whether every target that was written stored it; a computer
- * that refused is named in one notice while the others keep the change.
+ * that refused, or that cannot be reached right now, is named in one notice
+ * while the others keep the change.
  */
 export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
@@ -218,12 +281,20 @@ export async function saveScoped<T extends object>(
       patchEntry(store, computer.key, (latest) => ({
         pending: [...latest.pending, { id, patch: patchFor(shownValue(latest), computer) ?? {} }],
       }));
+      if (!(await reachable(computer.key, client))) {
+        patchEntry(store, computer.key, (latest) => ({
+          pending: latest.pending.filter((write) => write.id !== id),
+        }));
+        failed.push({ computer, error: notReached() });
+        return;
+      }
       try {
         // Built on what the computer stores now, never on a copy read before
         // another device changed it.
         const base = resource.partial
-          ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
-          : await resource.read(client, computer.key);
+          ? (entryOf(store, computer.key).base ??
+            (await whileReachable(client, resource.read(client, computer.key))))
+          : await whileReachable(client, resource.read(client, computer.key));
         if (
           (field.present && !field.present(base)) ||
           (field.editable && !field.editable(base)) ||
@@ -262,7 +333,10 @@ export async function saveScoped<T extends object>(
         patchEntry(store, computer.key, (latest) => ({
           pending: latest.pending.filter((write) => write.id !== id),
         }));
-        failed.push({ computer, error: toProtoError(error) });
+        failed.push({
+          computer,
+          error: error === NOT_REACHED ? notReached() : toProtoError(error),
+        });
       }
     }),
   );
