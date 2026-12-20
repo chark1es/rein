@@ -80,6 +80,7 @@ vi.mock("@/features/proxy/proxyStore", () => ({
   useProxyCatalog: () => undefined,
   useProxy: () => undefined,
   proxyModelsFor: () => [],
+  useProxyModels: () => () => [],
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => mock.phone }));
