@@ -89,6 +89,47 @@ async fn boot_with(configure: impl FnOnce(DaemonBuilder) -> DaemonBuilder) -> Te
     }
 }
 
+/// Measures how long the test's runtime went without running its tasks.
+///
+/// The daemon and the client share one current-thread runtime, so anything
+/// that blocks it stalls the client's timers too. A frame timeout then says
+/// which it was: a daemon that answered late, or a runtime nobody polled.
+struct StallWatch {
+    worst_ms: Arc<std::sync::atomic::AtomicU64>,
+    task: JoinHandle<()>,
+}
+
+impl StallWatch {
+    const TICK: Duration = Duration::from_millis(50);
+
+    fn start() -> Self {
+        let worst_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task = tokio::spawn({
+            let worst_ms = Arc::clone(&worst_ms);
+            async move {
+                loop {
+                    let asleep = tokio::time::Instant::now();
+                    tokio::time::sleep(Self::TICK).await;
+                    let late = asleep.elapsed().saturating_sub(Self::TICK);
+                    let late = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
+                    worst_ms.fetch_max(late, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        Self { worst_ms, task }
+    }
+
+    fn worst(&self) -> Duration {
+        Duration::from_millis(self.worst_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for StallWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Client {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
@@ -96,18 +137,27 @@ struct Client {
     binaries: VecDeque<BinaryFrame>,
     /// Terminal this connection attached, so output can be acknowledged.
     attached: Option<TerminalId>,
+    /// The last request sent, named in a frame timeout.
+    last_request: String,
+    stalls: StallWatch,
 }
 
 impl Client {
     async fn connect(daemon: &TestDaemon) -> Self {
         let url = format!("ws://{}/ws?token={}", daemon.addr, daemon.token);
         let (ws, _) = connect_async(url).await.expect("connect");
+        Self::over(ws)
+    }
+
+    fn over(ws: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
         Self {
             ws,
             next_id: 1,
             texts: VecDeque::new(),
             binaries: VecDeque::new(),
             attached: None,
+            last_request: String::new(),
+            stalls: StallWatch::start(),
         }
     }
 
@@ -121,11 +171,19 @@ impl Client {
     }
 
     async fn pump(&mut self) {
-        let message = tokio::time::timeout(Duration::from_secs(5), self.ws.next())
-            .await
-            .expect("timed out waiting for a frame")
-            .expect("socket closed")
-            .expect("websocket error");
+        let waited = tokio::time::Instant::now();
+        let message = match tokio::time::timeout(Duration::from_secs(5), self.ws.next()).await {
+            Ok(message) => message,
+            Err(_) => panic!(
+                "timed out waiting for a frame after {:?} (last request: {}); the test's runtime \
+                 was blocked for up to {:?} at a time",
+                waited.elapsed(),
+                self.last_request,
+                self.stalls.worst()
+            ),
+        }
+        .expect("socket closed")
+        .expect("websocket error");
         match message {
             Message::Text(text) => {
                 let frame: ServerFrame = serde_json::from_str(&text).expect("parse ServerFrame");
@@ -157,6 +215,11 @@ impl Client {
     async fn send(&mut self, body: ClientRequest) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        self.last_request = format!("{body:?}")
+            .split([' ', '{', '('])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         let frame = ClientFrame { id, body };
         self.ws
             .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
@@ -976,13 +1039,7 @@ async fn pty_input_needs_hello_and_an_attached_viewer() {
     let mut stranger = {
         let url = format!("ws://{}/ws?token={}", daemon.addr, daemon.token);
         let (ws, _) = connect_async(url).await.expect("connect");
-        Client {
-            ws,
-            next_id: 1,
-            texts: VecDeque::new(),
-            binaries: VecDeque::new(),
-            attached: None,
-        }
+        Client::over(ws)
     };
     stranger
         .send_input(terminal.stream_id, b"touch no-hello\n")
