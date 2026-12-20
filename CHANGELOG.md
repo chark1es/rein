@@ -98,6 +98,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A computer whose clock is off no longer confuses the app.** Each daemon now says its clock
+  in its hello, and the app compares that computer's times on it: a thread's age in the sidebar,
+  and whether a message is still about to start its turn (when Snooze is unavailable). A WSL or VM
+  clock that lagged after its host slept, or a phone a few minutes off, used to show "now" for an
+  older thread and offer a Snooze the daemon then refused. When the computer's clock catches up,
+  the next turn it starts corrects it. An older daemon says nothing, and its times are compared on
+  this device's clock as before.
+- **Saving a setting on All computers no longer waits on one that is asleep or reconnecting.** A
+  computer that is often offline and not connected is named as not reached at once; one that is
+  reconnecting gets three seconds, as does one whose connection drops while it is being read,
+  instead of holding the "saved" answer for 10 to 20 seconds. The others keep the change, as
+  before.
 - **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
   a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
   copy), a link
