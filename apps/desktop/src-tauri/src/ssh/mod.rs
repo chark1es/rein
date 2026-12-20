@@ -18,6 +18,7 @@ pub mod forward;
 pub mod hostkeys;
 pub mod ledger;
 pub mod probe;
+pub mod process;
 pub mod runner;
 pub mod session;
 pub mod store;

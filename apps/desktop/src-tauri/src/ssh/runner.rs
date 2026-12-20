@@ -15,6 +15,7 @@ use super::args::{self, KnownHosts, sh_quote};
 use super::errors::{Failure, FailureKind, classify};
 use super::hostkeys::{self, Fingerprint, Resolved};
 use super::probe::{self, HostReport};
+use super::process;
 use super::target::SshTarget;
 
 /// How long a quick SSH call may take (resolve, probe, a script).
@@ -56,6 +57,11 @@ pub struct Output {
 /// Runs `program` with `args`, feeding `stdin`, for at most `timeout`.
 /// Output is read on its own threads, so a chatty process never blocks on a
 /// full pipe.
+///
+/// The process leads a group of its own: at the deadline the whole group is
+/// ended (a `ProxyCommand` helper with it), and its output is only waited
+/// for a moment after, so nothing it started can hold the call past its
+/// deadline (`process`).
 pub fn run(
     program: &Path,
     arguments: &[String],
@@ -73,6 +79,7 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_console(&mut command);
+    process::own_group(&mut command);
     let mut child = spawn(&mut command)?;
     let writer = stdin.and_then(|bytes| {
         let mut pipe = child.stdin.take()?;
@@ -81,42 +88,27 @@ pub fn run(
             let _ = pipe.write_all(&bytes);
         }))
     });
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut text);
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        })
-    };
-    let stdout = reader(
-        child
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
-    let stderr = reader(
-        child
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
+    let stdout = process::Reader::start(child.stdout.take());
+    let stderr = process::Reader::start(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+    loop {
+        if process::exited(&mut child) {
+            break;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait().ok();
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
-    };
+    }
+    if timed_out {
+        // Ends what the process left in its group too, then reaps it.
+        process::end(&mut child);
+    }
+    let status = child.wait().ok();
     if let Some(writer) = writer {
-        let _ = writer.join();
+        let _ = process::join_for(writer, process::DRAIN_GRACE);
     }
     Ok(Output {
         code: if timed_out {
@@ -124,8 +116,8 @@ pub fn run(
         } else {
             status.and_then(|status| status.code())
         },
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: stdout.finish(process::DRAIN_GRACE),
+        stderr: stderr.finish(process::DRAIN_GRACE),
         timed_out,
     })
 }
@@ -1260,6 +1252,45 @@ mod tests {
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let busy = held.local_addr().unwrap().port();
         assert_ne!(free_port(Some(busy)).unwrap(), busy);
+    }
+
+    #[test]
+    fn a_timed_out_call_ends_its_proxy_helper_and_returns_at_its_deadline() {
+        // Like `ssh` through a `ProxyCommand` that ignores SIGTERM: the helper
+        // shares its standard error. Killing `ssh` alone left the helper
+        // running and the call waiting for it to close that pipe.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let ssh = fake(
+            dir.path(),
+            "ssh",
+            &format!(
+                "sh -c 'trap \"\" TERM; i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done' &\n\
+                 echo $! > {pid}\n\
+                 echo 'ssh: connecting through the proxy' >&2\n\
+                 sleep 30",
+                pid = pid_file.display(),
+            ),
+        );
+        let started = Instant::now();
+        let output = run(&ssh, &[], None, Duration::from_millis(500)).unwrap();
+        assert!(output.timed_out);
+        assert_eq!(output.code, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "returned {:?} after it started",
+            started.elapsed()
+        );
+        assert!(output.stderr.contains("connecting"), "{}", output.stderr);
+        let helper = process::tests::wait_for_pid(&pid_file);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::tests::running(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process::tests::running(helper),
+            "the proxy helper ended with ssh"
+        );
     }
 
     #[test]
