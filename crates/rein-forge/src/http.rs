@@ -87,6 +87,10 @@ pub struct ForgeHttp {
     /// to: the web base and the forge's API base. A request anywhere else
     /// goes out without the credential's header, or not at all.
     origins: Vec<Origin>,
+    /// GitHub's API path (`""` on api.github.com, `/api/v3` on GHES) and
+    /// GraphQL path, which name the rate-limit window a request spends.
+    api_path: String,
+    graphql_path: String,
     cache: Mutex<HashMap<String, CachedResponse>>,
     /// When this client last sent a write; a body confirmed before it is not
     /// reused without asking.
@@ -202,6 +206,15 @@ impl ForgeHttp {
                 origins.push(origin);
             }
         }
+        let api_path = url::Url::parse(&crate::remote::api_base_url(forge, base_url))
+            .map(|api| api.path().trim_end_matches('/').to_owned())
+            .unwrap_or_default();
+        // github.com serves GraphQL at api.github.com/graphql, GHES at
+        // <base>/api/graphql next to /api/v3.
+        let graphql_path = match api_path.strip_suffix("/v3") {
+            Some(api) if api_path.ends_with("/api/v3") => format!("{api}/graphql"),
+            _ => format!("{api_path}/graphql"),
+        };
         let auth = match auth {
             Some((name, value)) => {
                 let value = HeaderValue::from_str(&value).map_err(|_| {
@@ -224,6 +237,8 @@ impl ForgeHttp {
             secrets,
             accept: accept.to_owned(),
             origins,
+            api_path,
+            graphql_path,
             cache: Mutex::new(HashMap::new()),
             last_write: Mutex::new(None),
             limiter: RateLimiter::new(forge, requests_per_minute.max(1)),
@@ -278,7 +293,7 @@ impl ForgeHttp {
         {
             return Ok(response);
         }
-        self.limiter.acquire(resource_for(url)).await?;
+        self.limiter.acquire(self.resource_for(url)).await?;
         self.send(method, url, body, conditional, content_type, None)
             .await
     }
@@ -300,7 +315,7 @@ impl ForgeHttp {
     ) -> Result<HttpResponse> {
         let started = Instant::now();
         self.limiter
-            .acquire_within(resource_for(url), budget)
+            .acquire_within(self.resource_for(url), budget)
             .await?;
         let left = budget.saturating_sub(started.elapsed());
         if left.is_zero() {
@@ -374,17 +389,26 @@ impl ForgeHttp {
         }
 
         let cache_key = url.to_owned();
-        if conditional && method == Method::GET {
-            if let Some(cached) = self.cached(&cache_key) {
-                request = request.header(reqwest::header::IF_NONE_MATCH, cached.etag);
-            }
+        // What this read can vouch for is the forge's state when it was
+        // sent, not when the answer arrived: a write that ran meanwhile may
+        // or may not be in it.
+        let sent_at = Instant::now();
+        // The cached body whose ETag goes out: a `304` confirms that body,
+        // even if an overlapping read replaced the entry meanwhile.
+        let revalidating = if conditional && method == Method::GET {
+            self.cached(&cache_key)
+        } else {
+            None
+        };
+        if let Some(cached) = &revalidating {
+            request = request.header(reqwest::header::IF_NONE_MATCH, cached.etag.as_str());
         }
 
-        if is_write(&method, url, body)
-            && let Ok(mut last_write) = self.last_write.lock()
-        {
-            *last_write = Some(Instant::now());
-        }
+        // A write ends the background reuse when it starts, and again when
+        // it ends (whatever the outcome): a read sent while it ran may hold
+        // the old state.
+        let _write = is_write(&method, self.resource_for(url), body)
+            .then(|| WriteMark::start(&self.last_write));
 
         if let Some(body) = body {
             if let Some(content_type) = content_type {
@@ -408,17 +432,15 @@ impl ForgeHttp {
 
         let status = response.status();
         let headers = response.headers().clone();
-        let resource = resource_for(url);
+        let resource = self.resource_for(url);
 
         if status == StatusCode::NOT_MODIFIED {
             self.limiter.observe(resource, &headers, true);
         }
         if status == StatusCode::NOT_MODIFIED
-            && conditional
-            && method == Method::GET
-            && let Some(cached) = self.cached(&cache_key)
+            && let Some(cached) = revalidating
         {
-            self.confirm(&cache_key);
+            self.confirm(&cache_key, &cached.etag, sent_at);
             // The cached page's own headers (its `Link`, its totals), with
             // anything the `304` sent on top (rate-limit counters).
             let mut merged = cached.headers;
@@ -476,7 +498,7 @@ impl ForgeHttp {
                     content_type: content_type.clone(),
                     headers: headers.clone(),
                     etag: etag.to_owned(),
-                    stored_at: Instant::now(),
+                    stored_at: sent_at,
                 },
             );
         }
@@ -741,12 +763,15 @@ impl ForgeHttp {
         Some(cached.clone())
     }
 
-    /// Records that the forge confirmed a cached body just now.
-    fn confirm(&self, key: &str) {
+    /// Records that the forge confirmed the body with `etag` as of
+    /// `sent_at`. Another body stored meanwhile is left alone, and an older
+    /// confirmation never moves a newer one back.
+    fn confirm(&self, key: &str, etag: &str, sent_at: Instant) {
         if let Ok(mut cache) = self.cache.lock()
             && let Some(cached) = cache.get_mut(key)
+            && cached.etag == etag
         {
-            cached.stored_at = Instant::now();
+            cached.stored_at = cached.stored_at.max(sent_at);
         }
     }
 
@@ -773,6 +798,14 @@ impl ForgeHttp {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
+        // A read sent before the one already stored answered for an older
+        // state; it does not replace the newer body.
+        if cache
+            .get(&key)
+            .is_some_and(|stored| stored.stored_at > response.stored_at)
+        {
+            return;
+        }
         if cache.len() >= CACHE_ENTRIES
             && let Some(oldest) = cache
                 .iter()
@@ -782,6 +815,31 @@ impl ForgeHttp {
             cache.remove(&oldest);
         }
         cache.insert(key, response);
+    }
+}
+
+/// Marks a write on its client when it starts and again when it ends, on
+/// every path out (an error, a dropped future), so a body read while the
+/// write ran is never reused as fresh.
+struct WriteMark<'a>(&'a Mutex<Option<Instant>>);
+
+impl<'a> WriteMark<'a> {
+    fn start(last_write: &'a Mutex<Option<Instant>>) -> Self {
+        let mark = Self(last_write);
+        mark.touch();
+        mark
+    }
+
+    fn touch(&self) {
+        if let Ok(mut last_write) = self.0.lock() {
+            *last_write = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for WriteMark<'_> {
+    fn drop(&mut self) {
+        self.touch();
     }
 }
 
@@ -1130,11 +1188,11 @@ const MAX_RESET_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Whether a request can change what a later read returns. A GraphQL query
 /// is a `POST` but reads; only a mutation writes.
-fn is_write(method: &Method, url: &str, body: Option<&Value>) -> bool {
+fn is_write(method: &Method, resource: &str, body: Option<&Value>) -> bool {
     if *method == Method::GET || *method == Method::HEAD {
         return false;
     }
-    if resource_for(url) == "graphql"
+    if resource == "graphql"
         && let Some(query) = body.and_then(|body| body["query"].as_str())
     {
         return query.trim_start().starts_with("mutation");
@@ -1142,23 +1200,31 @@ fn is_write(method: &Method, url: &str, body: Option<&Value>) -> bool {
     true
 }
 
-/// The rate-limit window a request spends before it is sent.
-///
-/// GitHub keeps separate windows per `x-ratelimit-resource`: `core` for
-/// REST, `graphql` for the GraphQL endpoint (in points), and `search` (30 a
-/// minute). Mixing them lets a spent search window block every REST call, or
-/// a GraphQL reply with points left reopen an exhausted REST window. Other
-/// forges have one window, which lands in `core`.
-fn resource_for(url: &str) -> &'static str {
-    let path = url::Url::parse(url)
-        .map(|url| url.path().to_owned())
-        .unwrap_or_default();
-    if path.ends_with("/graphql") {
-        "graphql"
-    } else if path.contains("/search/") {
-        "search"
-    } else {
-        "core"
+impl ForgeHttp {
+    /// The rate-limit window a request spends before it is sent.
+    ///
+    /// GitHub keeps separate windows per `x-ratelimit-resource`: `core` for
+    /// REST, `graphql` for the GraphQL endpoint (in points), and `search` (30
+    /// a minute). Mixing them lets a spent search window block every REST
+    /// call, or a GraphQL reply with points left reopen an exhausted REST
+    /// window. The endpoint is matched relative to the API root, so a
+    /// repository named `search` or `graphql` stays in `core`. Other forges
+    /// have one window, which is `core`.
+    fn resource_for(&self, url: &str) -> &'static str {
+        if self.forge != ForgeKind::GitHub {
+            return "core";
+        }
+        let Ok(url) = url::Url::parse(url) else {
+            return "core";
+        };
+        let path = url.path().trim_end_matches('/');
+        if path == self.graphql_path {
+            return "graphql";
+        }
+        match path.strip_prefix(self.api_path.as_str()) {
+            Some(relative) if relative == "/search" || relative.starts_with("/search/") => "search",
+            _ => "core",
+        }
     }
 }
 
@@ -1430,6 +1496,17 @@ impl RateLimiter {
             window.blocked_until = Some(
                 window
                     .blocked_until
+                    .map_or(until, |current| current.max(until)),
+            );
+            // The window the next request is checked against is the one this
+            // request was sent on; a reply naming another (`code_search`, a
+            // per-endpoint Bitbucket name) must still hold it back.
+            let own = budget
+                .windows
+                .entry(resource.to_ascii_lowercase())
+                .or_default();
+            own.blocked_until = Some(
+                own.blocked_until
                     .map_or(until, |current| current.max(until)),
             );
         }
@@ -2178,6 +2255,226 @@ mod tests {
 
     /// Background reads stop while a tenth of the window is left; the
     /// person's own request still goes out.
+    /// Counts the GETs `server` saw.
+    async fn gets(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.method.as_str() == "GET")
+            .count()
+    }
+
+    /// A list read that completes while a write is still running holds the
+    /// old state: once the write ends, a background read asks again.
+    #[tokio::test]
+    async fn a_read_answered_during_a_write_is_not_reused_after_it() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 1}))
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .insert_header("etag", "\"v1\""),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/repos/a/b/issues/1/comments", server.uri());
+        let (posted, read) = tokio::join!(
+            client.post_json(&url, &serde_json::json!({"body": "hi"})),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                background(client.get_json(&url)).await
+            }
+        );
+        posted.expect("posted");
+        read.expect("read during the write");
+        assert_eq!(gets(&server).await, 1);
+        background(client.get_json(&url))
+            .await
+            .expect("read after the write");
+        assert_eq!(gets(&server).await, 2, "the stale read was reused");
+    }
+
+    /// A read sent before a write but answered after it was sent cannot
+    /// vouch for the state after the write.
+    #[tokio::test]
+    async fn a_read_sent_before_a_write_is_not_reused_after_it() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .insert_header("etag", "\"v1\"")
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/repos/a/b/issues/1/comments", server.uri());
+        let (read, posted) = tokio::join!(background(client.get_json(&url)), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client
+                .post_json(&url, &serde_json::json!({"body": "hi"}))
+                .await
+        });
+        read.expect("read");
+        posted.expect("posted");
+        assert_eq!(gets(&server).await, 1);
+        background(client.get_json(&url))
+            .await
+            .expect("read after the write");
+        assert_eq!(gets(&server).await, 2, "the pre-write read was reused");
+    }
+
+    /// With no write in between, a background read reuses a body confirmed
+    /// moments ago (the one-poll saving stays).
+    #[tokio::test]
+    async fn a_recent_read_is_reused_by_a_background_read() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .insert_header("etag", "\"v1\""),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/repos/a/b/issues/1/comments", server.uri());
+        client.get_json(&url).await.expect("read");
+        background(client.get_json(&url)).await.expect("reused");
+        assert_eq!(gets(&server).await, 1);
+    }
+
+    fn client_at(forge: ForgeKind, base: &str) -> ForgeHttp {
+        ForgeHttp::new(forge, base, None, "application/json", 120).unwrap()
+    }
+
+    /// Windows are named by the endpoint relative to the API root, so a
+    /// repository called `search` or `graphql` stays in `core`.
+    #[test]
+    fn rate_windows_are_named_relative_to_the_api_root() {
+        let github = client_at(ForgeKind::GitHub, "https://github.com");
+        for (url, window) in [
+            ("https://api.github.com/search/issues?q=x", "search"),
+            ("https://api.github.com/search/code", "search"),
+            ("https://api.github.com/graphql", "graphql"),
+            ("https://api.github.com/repos/acme/search/pulls", "core"),
+            (
+                "https://api.github.com/repos/search/widget/search/x",
+                "core",
+            ),
+            ("https://api.github.com/repos/acme/graphql", "core"),
+        ] {
+            assert_eq!(github.resource_for(url), window, "{url}");
+        }
+        let ghes = client_at(ForgeKind::GitHub, "https://ghe.example.com");
+        for (url, window) in [
+            ("https://ghe.example.com/api/v3/search/issues?q=x", "search"),
+            ("https://ghe.example.com/api/graphql", "graphql"),
+            (
+                "https://ghe.example.com/api/v3/repos/acme/search/pulls",
+                "core",
+            ),
+            ("https://ghe.example.com/api/v3/repos/acme/graphql", "core"),
+        ] {
+            assert_eq!(ghes.resource_for(url), window, "{url}");
+        }
+        let gitlab = client_at(ForgeKind::GitLab, "https://gitlab.com");
+        assert_eq!(
+            gitlab.resource_for("https://gitlab.com/api/v4/search?scope=issues"),
+            "core"
+        );
+    }
+
+    /// A spent search window does not hold back a REST call on a repository
+    /// that happens to be named `search`.
+    #[tokio::test]
+    async fn a_spent_search_window_leaves_a_repo_named_search_alone() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .respond_with(window_reply("search", 0, 30, &reset_in(600)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/acme/search/pulls"))
+            .respond_with(window_reply("core", 4000, 5000, &reset_in(600)))
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        client
+            .get_json(&format!("{}/api/v3/search/issues?q=x", server.uri()))
+            .await
+            .expect("search read");
+        client
+            .request_within(
+                Method::GET,
+                &format!("{}/api/v3/repos/acme/search/pulls", server.uri()),
+                None,
+                false,
+                Duration::from_millis(500),
+            )
+            .await
+            .expect("core is untouched by the spent search window");
+    }
+
+    /// A `Retry-After` on a reply naming another window (`code_search`) still
+    /// holds back the window the next request is checked against.
+    #[tokio::test]
+    async fn retry_after_holds_the_requests_own_window_too() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429)
+                    .append_header("x-ratelimit-resource", "code_search")
+                    .append_header("retry-after", "30"),
+            )
+            .mount(&server)
+            .await;
+        let client = github(&server);
+        let url = format!("{}/api/v3/search/code?q=x", server.uri());
+        client.get_json(&url).await.expect_err("429");
+        let started = Instant::now();
+        let error = client
+            .request_within(Method::GET, &url, None, false, Duration::from_millis(500))
+            .await
+            .expect_err("held back");
+        assert!(matches!(error, ForgeError::RateLimited { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(400));
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "the second request went out");
+    }
+
     #[tokio::test]
     async fn background_reads_leave_the_reserve_for_interactive_ones() {
         use wiremock::matchers::method;
