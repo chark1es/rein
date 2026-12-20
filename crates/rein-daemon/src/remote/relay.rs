@@ -4549,7 +4549,10 @@ mod tests {
             loop {
                 match relay.next().await {
                     Some(Ok(Message::Binary(bytes))) => {
-                        break (true, RelayFrame::decode_binary(&bytes).expect("binary frame"));
+                        break (
+                            true,
+                            RelayFrame::decode_binary(&bytes).expect("binary frame"),
+                        );
                     }
                     Some(Ok(Message::Text(text))) => {
                         let frame: RelayFrame = serde_json::from_str(&text).expect("frame");

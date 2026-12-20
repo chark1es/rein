@@ -724,7 +724,9 @@ mod tests {
                 ServerFrame::TunnelClosed { reason, .. } => reason,
                 other => panic!("expected tunnel_closed, got {other:?}"),
             },
-            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => panic!("expected a close frame"),
+            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => {
+                panic!("expected a close frame")
+            }
         }
     }
 

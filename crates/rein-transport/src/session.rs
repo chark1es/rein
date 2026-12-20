@@ -615,7 +615,11 @@ impl SessionLayer {
 ///
 /// A frame that does not inflate, or would grow past the frame limit, is a
 /// protocol violation: only an authenticated peer can have sent it.
-fn complete_frame(binary: bool, compressed: bool, payload: Vec<u8>) -> Result<AppFrame, SessionError> {
+fn complete_frame(
+    binary: bool,
+    compressed: bool,
+    payload: Vec<u8>,
+) -> Result<AppFrame, SessionError> {
     let payload = if compressed {
         crate::compress::inflate(&payload)
             .ok_or(SessionError::Protocol("a compressed frame did not inflate"))?
@@ -906,7 +910,10 @@ mod tests {
         assert_eq!(receiver.ack_state(), (1, (1 << 0) | (1 << 2) | (1 << 31)));
     }
     /// Feeds every sendable record of `sender` to `receiver`, in order.
-    fn pass_all(sender: &mut SessionLayer, receiver: &mut SessionLayer) -> Result<(), SessionError> {
+    fn pass_all(
+        sender: &mut SessionLayer,
+        receiver: &mut SessionLayer,
+    ) -> Result<(), SessionError> {
         for record in sender.sendable(0, 100, false) {
             let mut incoming = data(record.binary, record.payload.to_vec());
             incoming.compressed = record.compressed;

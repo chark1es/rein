@@ -810,7 +810,9 @@ mod tests {
     #[test]
     fn an_older_record_reads_as_uncompressed_from_a_peer_that_inflates_nothing() {
         // A 2.7-era encoder wrote 0/1 in byte 2 and 0 in byte 3.
-        let bytes = Record::data(true, b"x".to_vec()).encode_plaintext().unwrap();
+        let bytes = Record::data(true, b"x".to_vec())
+            .encode_plaintext()
+            .unwrap();
         assert_eq!(&bytes[2..4], &[1, 0]);
         let record = Record::decode_plaintext(&bytes).unwrap();
         assert!(record.binary && !record.compressed && !record.inflates);

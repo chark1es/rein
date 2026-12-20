@@ -78,7 +78,11 @@ mod tests {
         let original = AppFrame::text(String::from_utf8(bulk_json(64 * 1024)).unwrap());
         let packed = deflate_frame(original.clone());
         assert!(packed.compressed);
-        assert!(packed.payload.len() * 4 < original.payload.len(), "{}", packed.payload.len());
+        assert!(
+            packed.payload.len() * 4 < original.payload.len(),
+            "{}",
+            packed.payload.len()
+        );
         assert_eq!(inflate(&packed.payload).unwrap(), original.payload);
     }
 
@@ -99,7 +103,8 @@ mod tests {
 
     #[test]
     fn inflating_refuses_a_bomb_past_the_frame_limit() {
-        let bomb = miniz_oxide::deflate::compress_to_vec(&vec![0u8; DEFAULT_MAX_FRAME_BYTES + 1], 6);
+        let bomb =
+            miniz_oxide::deflate::compress_to_vec(&vec![0u8; DEFAULT_MAX_FRAME_BYTES + 1], 6);
         assert!(bomb.len() < 4096);
         assert!(inflate(&bomb).is_none());
         assert!(inflate(b"not deflate at all").is_none());

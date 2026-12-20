@@ -54,30 +54,42 @@ fn thread_page() -> String {
             size += event.to_string().len();
             events.push(event);
         };
-        push(serde_json::json!({"type": "turn_started", "thread_id": thread, "turn_id": turn_id,
-            "started_at": "2026-12-20T18:04:11.381Z", "harness": "claude"}));
-        push(serde_json::json!({"type": "item_completed", "thread_id": thread, "turn_id": turn_id,
+        push(
+            serde_json::json!({"type": "turn_started", "thread_id": thread, "turn_id": turn_id,
+            "started_at": "2026-12-20T18:04:11.381Z", "harness": "claude"}),
+        );
+        push(
+            serde_json::json!({"type": "item_completed", "thread_id": thread, "turn_id": turn_id,
             "item": {"type": "user_message", "id": format!("msg_{turn}_user"), "text": prose[turn % prose.len()]
-                .chars().take(240).collect::<String>()}}));
+                .chars().take(240).collect::<String>()}}),
+        );
         for step in 0..4 {
             let index = turn * 4 + step;
-            push(serde_json::json!({"type": "tool_call", "thread_id": thread, "turn_id": turn_id,
+            push(
+                serde_json::json!({"type": "tool_call", "thread_id": thread, "turn_id": turn_id,
                 "tool_call": {"id": format!("toolu_01{index:020}"), "name": "Read", "status": "completed",
                     "input": {"file_path": "/home/dev/rein/crates/rein-transport/src/engine.rs",
                         "offset": index * 40, "limit": 40},
-                    "output": code[index % code.len()]}}));
+                    "output": code[index % code.len()]}}),
+            );
         }
-        push(serde_json::json!({"type": "tool_call", "thread_id": thread, "turn_id": turn_id,
+        push(
+            serde_json::json!({"type": "tool_call", "thread_id": thread, "turn_id": turn_id,
             "tool_call": {"id": format!("toolu_02{turn:020}"), "name": "Bash", "status": "completed",
                 "input": {"command": "cargo test -p rein-transport"},
                 "output": format!("running 42 tests\n{}test result: ok. 42 passed; 0 failed",
-                    (0..42).map(|n| format!("test session::tests::case_{n} ... ok\n")).collect::<String>())}}));
-        push(serde_json::json!({"type": "item_completed", "thread_id": thread, "turn_id": turn_id,
+                    (0..42).map(|n| format!("test session::tests::case_{n} ... ok\n")).collect::<String>())}}),
+        );
+        push(
+            serde_json::json!({"type": "item_completed", "thread_id": thread, "turn_id": turn_id,
             "item": {"type": "agent_message", "id": format!("msg_{turn}_agent"),
-                "text": format!("{}\n\n{}", prose[(turn * 3 + 1) % prose.len()], prose[(turn * 3 + 2) % prose.len()])}}));
-        push(serde_json::json!({"type": "turn_completed", "thread_id": thread, "turn_id": turn_id,
+                "text": format!("{}\n\n{}", prose[(turn * 3 + 1) % prose.len()], prose[(turn * 3 + 2) % prose.len()])}}),
+        );
+        push(
+            serde_json::json!({"type": "turn_completed", "thread_id": thread, "turn_id": turn_id,
             "status": "completed", "usage": {"input_tokens": 18_204 + turn, "output_tokens": 1_377,
-                "cache_read_tokens": 160_022, "cost_usd": 0.0412}}));
+                "cache_read_tokens": 160_022, "cost_usd": 0.0412}}),
+        );
         turn += 1;
     }
     serde_json::json!({"kind": "response", "id": 41, "result": {"ok": {"type": "thread",
@@ -233,14 +245,25 @@ fn print_the_wire_size_table() {
     println!("thread page: {page} bytes of JSON");
     println!("                      before      after");
     println!("app frames      {:>10} {:>10}", before.app, after.app);
-    println!("noise packets   {:>10} {:>10}", before.packets, after.packets);
+    println!(
+        "noise packets   {:>10} {:>10}",
+        before.packets, after.packets
+    );
     println!("direct bytes    {:>10} {:>10}", before.direct, after.direct);
-    println!("relay bytes     {:>10} {:>10}", before.relay_json, after.relay_binary);
+    println!(
+        "relay bytes     {:>10} {:>10}",
+        before.relay_json, after.relay_binary
+    );
     println!("deflate {deflate_ms:.2} ms (daemon), inflate {inflate_ms:.2} ms (client, native)");
-    for (name, mbit, rtt_ms) in [("cellular 5 Mbit/s 150 ms", 5.0, 150.0), ("relay 20 Mbit/s 40 ms", 20.0, 40.0)] {
+    for (name, mbit, rtt_ms) in [
+        ("cellular 5 Mbit/s 150 ms", 5.0, 150.0),
+        ("relay 20 Mbit/s 40 ms", 20.0, 40.0),
+    ] {
         let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1e6) * 1e3;
         let old = rtt_ms + transfer(before.relay_json);
         let new = rtt_ms + transfer(after.relay_binary) + deflate_ms + inflate_ms;
-        println!("{name}: first page on screen after ~{old:.0} ms before, ~{new:.0} ms after (transfer model)");
+        println!(
+            "{name}: first page on screen after ~{old:.0} ms before, ~{new:.0} ms after (transfer model)"
+        );
     }
 }

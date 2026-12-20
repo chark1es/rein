@@ -4428,7 +4428,8 @@ mod tests {
     }
     /// About 64 KiB of transcript-shaped JSON: compressible like a thread page.
     fn bulk_text() -> String {
-        let mut out = String::from(r#"{"kind":"response","id":7,"result":{"ok":{"type":"thread","events":["#);
+        let mut out =
+            String::from(r#"{"kind":"response","id":7,"result":{"ok":{"type":"thread","events":["#);
         let mut seq = 0u64;
         while out.len() < 64 * 1024 {
             out.push_str(&format!(
@@ -4495,7 +4496,10 @@ mod tests {
     }
 
     fn joined(records: &[Record]) -> Vec<u8> {
-        records.iter().flat_map(|record| record.payload.clone()).collect()
+        records
+            .iter()
+            .flat_map(|record| record.payload.clone())
+            .collect()
     }
 
     #[tokio::test]
@@ -4530,7 +4534,12 @@ mod tests {
         let packed = daemon_frame(&mut client, &mut channel, &mut after).await;
         assert!(packed.iter().all(|record| record.compressed));
         let wire = joined(&packed);
-        assert!(wire.len() * 4 < bulk.len(), "{} of {}", wire.len(), bulk.len());
+        assert!(
+            wire.len() * 4 < bulk.len(),
+            "{} of {}",
+            wire.len(),
+            bulk.len()
+        );
         assert_eq!(crate::compress::inflate(&wire).unwrap(), bulk.as_bytes());
 
         // A frame not sent as bulk (a live event) is never compressed.
@@ -4591,7 +4600,10 @@ mod tests {
             client_link.send_packet(packet).await.unwrap();
         }
         assert_eq!(frames.recv().await, Some(AppFrame::text("hello")));
-        assert!(sender.peer_inflates(), "every engine record says it inflates");
+        assert!(
+            sender.peer_inflates(),
+            "every engine record says it inflates"
+        );
 
         let bulk = bulk_text();
         sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
@@ -4616,6 +4628,10 @@ mod tests {
             }
         };
         assert_eq!(frame, AppFrame::text(bulk.clone()));
-        assert!(wire * 4 < bulk.len(), "{wire} bytes on the wire for {}", bulk.len());
+        assert!(
+            wire * 4 < bulk.len(),
+            "{wire} bytes on the wire for {}",
+            bulk.len()
+        );
     }
 }

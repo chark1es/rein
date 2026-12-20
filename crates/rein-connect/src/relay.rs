@@ -5754,7 +5754,14 @@ mod tests {
         let mut work = SocketWork::new(&client, log_tx);
 
         let frame = RelayFrame::data("cbin", b"noise packet".to_vec());
-        handle_binary(&state, &client, c, &mut work, &frame.encode_binary().unwrap()).await;
+        handle_binary(
+            &state,
+            &client,
+            c,
+            &mut work,
+            &frame.encode_binary().unwrap(),
+        )
+        .await;
         match daemon_rx.recv().await.expect("the data") {
             RelayServerEvent::Frame { frame: got } => assert_eq!(got, frame),
             other => panic!("unexpected event: {other:?}"),
@@ -5771,7 +5778,14 @@ mod tests {
         }
         // A session this socket is not part of stays refused in binary too.
         let foreign = RelayFrame::data("nobody", b"x".to_vec());
-        handle_binary(&state, &client, c, &mut work, &foreign.encode_binary().unwrap()).await;
+        handle_binary(
+            &state,
+            &client,
+            c,
+            &mut work,
+            &foreign.encode_binary().unwrap(),
+        )
+        .await;
         match client_rx.recv().await.expect("an answer") {
             RelayServerEvent::Error { error, .. } => assert_eq!(error.code, "session_not_found"),
             other => panic!("unexpected event: {other:?}"),
@@ -5814,7 +5828,10 @@ mod tests {
         // The client's data reaches the daemon's socket as a binary message.
         state
             .relay
-            .route(client_connection, RelayFrame::data("cmix", b"to daemon".to_vec()))
+            .route(
+                client_connection,
+                RelayFrame::data("cmix", b"to daemon".to_vec()),
+            )
             .await
             .unwrap();
         let received = tokio::time::timeout(Duration::from_secs(10), async {

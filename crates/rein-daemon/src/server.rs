@@ -5162,7 +5162,9 @@ mod tests {
         let (sink, _stream) = futures::StreamExt::split(recording.clone());
         let (tx, rx) = mpsc::channel(4);
         let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(WIRE_CHUNK_BYTES + 10));
-        tx.send(Outbound::Bulk("small".into())).await.expect("queue");
+        tx.send(Outbound::Bulk("small".into()))
+            .await
+            .expect("queue");
         tx.send(Outbound::Bulk(big.clone())).await.expect("queue");
         drop(tx);
         writer_loop(

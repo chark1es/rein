@@ -1811,7 +1811,12 @@ mod tests {
         assert_eq!(bytes.len(), 2 + 32 + payload.len());
         assert_eq!(RelayFrame::decode_binary(&bytes).unwrap(), frame);
         let json = serde_json::to_string(&RelayServerEvent::Frame { frame }).unwrap();
-        assert!(json.len() > bytes.len() * 4 / 3, "{} vs {}", json.len(), bytes.len());
+        assert!(
+            json.len() > bytes.len() * 4 / 3,
+            "{} vs {}",
+            json.len(),
+            bytes.len()
+        );
     }
 
     #[test]
