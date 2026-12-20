@@ -77,7 +77,7 @@ block through its own channel is answered by that **live session**
 
 | Harness | Fresh session | Resumed conversation, block unchanged | Block changed (edit, delete, rein update) |
 |---|---|---|---|
-| Claude Code | appended to the system prompt (`--append-system-prompt-file`, 0600) | nothing (the snapshot replays it) | the next plain message carries `<rein_instructions_update>` once per session key |
+| Claude Code | appended to the system prompt (`--append-system-prompt-file`, 0600; never a memory note) | nothing (the snapshot replays it) | on a resume, CLI 2.1.267 or newer: `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`, so the new file applies, and both flags on every later spawn of that conversation; an older CLI, or an edit while the process runs (the file is read once at launch): the next plain message carries `<rein_instructions_update>` once per session key |
 | Codex, OpenCode, ACP, Antigravity (pending WP05) | `<rein_instructions>` with the first plain message, only when the block has content | nothing | `<rein_instructions_update>` with the next plain message, even when the block is now empty |
 
 - An update always carries the **full** block: every layer, an empty one written explicitly
@@ -89,7 +89,18 @@ block through its own channel is answered by that **live session**
 - Never on a steer or a `/` command: the block waits for the next plain message. The journal keeps
   exactly what you typed.
 - After Claude Code compacts, it re-records its prompt from the running process's launch text, so
-  `effective_fp` becomes `launch_fp`.
+  `effective_fp` becomes `launch_fp`. The row also keeps `snapshot_fp`, the prompt Claude's own
+  record holds (the first request's, replaced by the launch block at each compaction), and
+  `snapshot_off` once a spawn used the flag: a spawn without it (an older or downgraded CLI) runs
+  on `snapshot_fp`, so the update fires when that is not the current block (ADR-243).
+- Every compaction, on any harness, marks what a session without a channel was given in-band as
+  stale, so its next plain message carries the full block again: the summary may have dropped it.
+- While memory is on, rein core ends with the memory section (instructions for the memory tools,
+  never a note), which is part of the fingerprint: turning memory on or off sends each
+  conversation one update. Notes themselves go with messages ([memory.md](memory.md)).
+- A layer holding a live secret value (a secret card's value, rein's own tokens) is refused at
+  save and, if one is already stored, left out at composition with a notice, like one a
+  credential pattern catches.
 - With no layers, memory off and nothing ever delivered, Codex, OpenCode and ACP threads get no
   prefix; rein's display guidance still reaches them through MCP `initialize.instructions`.
 - A non-Claude session is handed the block for its own channel only when it has content or the
