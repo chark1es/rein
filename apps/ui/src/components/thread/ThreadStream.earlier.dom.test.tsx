@@ -10,6 +10,7 @@ const mock = vi.hoisted(() => ({
   log: null as Partial<ThreadLog> | null,
   loadEarlierTurns: vi.fn(async () => undefined),
   scrollToOffset: vi.fn(),
+  scrollToIndex: vi.fn(),
 }));
 
 /** Every row is 100 px, after 72 px of padding (28 plus the earlier line). */
@@ -40,7 +41,7 @@ vi.mock("@tanstack/react-virtual", () => ({
       return { index, start: PAD + index * ROW };
     },
     measureElement: () => undefined,
-    scrollToIndex: () => undefined,
+    scrollToIndex: mock.scrollToIndex,
     scrollToOffset: mock.scrollToOffset,
     scrollToEnd: () => undefined,
     cancelScroll: () => undefined,
@@ -159,15 +160,68 @@ describe("ThreadStream's earlier messages (ADR-229)", () => {
   it("says it is loading, and offers a retry after a failure instead of looping", () => {
     mock.log = { earlier: 40, loadingEarlier: true };
     const view = mount();
-    expect(screen.getByText("Loading earlier messages…")).toBeTruthy();
+    const busy = screen.getByRole("button", { name: "Loading earlier messages…" });
+    expect(busy.getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByRole("status").textContent).toBe("Loading earlier messages…");
     expect(watchers).toHaveLength(0);
+    fireEvent.click(busy);
+    expect(mock.loadEarlierTurns).not.toHaveBeenCalled();
     view.unmount();
 
     mock.log = { earlier: 40, earlierFailed: true };
     mount();
     expect(watchers).toHaveLength(0);
+    expect(screen.getByRole("status").textContent).toBe("Couldn't load earlier messages.");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(mock.loadEarlierTurns).toHaveBeenCalledWith("thread_1");
+  });
+
+  it("keeps one button, and keyboard focus on it, while the turns load", () => {
+    mock.log = { earlier: 40 };
+    const props = { threadId: "thread_1", summary, pending: [], onReply: () => undefined };
+    const { rerender } = render(<ThreadStream {...props} turns={[turn]} />);
+    const button = screen.getByRole("button", { name: "Show earlier messages" });
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    button.focus();
+    mock.log = { earlier: 40, loadingEarlier: true };
+    rerender(<ThreadStream {...props} turns={[turn]} />);
+    expect(screen.getByRole("button", { name: "Loading earlier messages…" })).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(button);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Loading earlier messages…");
+  });
+
+  it("waits, without asking, while the log is read again", () => {
+    mock.log = { earlier: 40, loading: true };
+    mount();
+    expect(watchers).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Show earlier messages" }));
+    expect(mock.loadEarlierTurns).not.toHaveBeenCalled();
+  });
+
+  it("steps the turn shortcuts on from the same turn when older turns join above", () => {
+    mock.log = { earlier: 40 };
+    const props = { threadId: "thread_1", summary, pending: [], onReply: () => undefined };
+    const newest = ["turn_5", "turn_6", "turn_7"].map(turnNamed);
+    const { rerender } = render(<ThreadStream {...props} turns={newest} />);
+    const step = (direction: number) =>
+      act(() => {
+        window.dispatchEvent(new CustomEvent("rein:turn", { detail: { direction } }));
+      });
+    step(-1);
+    step(-1);
+    expect(mock.scrollToIndex).toHaveBeenLastCalledWith(0, { align: "start" });
+
+    const older = ["turn_1", "turn_2", "turn_3", "turn_4"].map(turnNamed);
+    rerender(<ThreadStream {...props} turns={[...older, ...newest]} />);
+    // From turn_5 (now row 4): Next is turn_6, Previous is turn_4.
+    step(1);
+    expect(mock.scrollToIndex).toHaveBeenLastCalledWith(5, { align: "start" });
+    step(-1);
+    step(-1);
+    expect(mock.scrollToIndex).toHaveBeenLastCalledWith(3, { align: "start" });
   });
 
   it("keeps the row being read in place when older turns arrive above it", () => {
