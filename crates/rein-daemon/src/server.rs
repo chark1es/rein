@@ -5155,6 +5155,146 @@ mod tests {
         );
     }
 
+    /// One end of an in-memory packet link for a paired session.
+    struct MemLink {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rein_transport::server::Link for MemLink {
+        async fn send_packet(
+            &mut self,
+            packet: Vec<u8>,
+        ) -> Result<(), rein_transport::server::LinkError> {
+            self.tx
+                .send(packet)
+                .map_err(|_| rein_transport::server::LinkError::Closed)
+        }
+
+        async fn recv_packet(
+            &mut self,
+        ) -> Result<Option<Vec<u8>>, rein_transport::server::LinkError> {
+            Ok(self.rx.recv().await)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_page_goes_out_compressed_and_in_order_between_text_frames() {
+        use rein_transport::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_transport::keys::DeviceIdentity;
+        use rein_transport::server::{AcceptOutcome, SecureOptions, SecureService};
+
+        // A paired session between the daemon and a current client engine,
+        // over an in-memory link.
+        let device = DeviceIdentity::generate().expect("device");
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().expect("daemon"),
+        )));
+        service.allow(device.public().noise_public);
+        let (a_tx, b_rx) = mpsc::unbounded_channel();
+        let (b_tx, a_rx) = mpsc::unbounded_channel();
+        let mut client_link = MemLink { tx: a_tx, rx: a_rx };
+        let server_link = MemLink { tx: b_tx, rx: b_rx };
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_link)).await }
+        });
+        let session = [41u8; rein_transport::wire::SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        ))
+        .expect("engine");
+        let path = engine.add_path(PathSpec {
+            kind: rein_protocol::TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let sends = |effects: Vec<Effect>| -> Vec<Vec<u8>> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Send { packet, .. } => Some(packet),
+                    _ => None,
+                })
+                .collect()
+        };
+        for packet in sends(engine.on_path_open(path, 10).expect("open")) {
+            client_link.tx.send(packet).expect("send");
+        }
+        let msg2 = client_link.rx.recv().await.expect("message 2");
+        for packet in sends(engine.on_packet(path, &msg2, 20).expect("message 2")) {
+            client_link.tx.send(packet).expect("send");
+        }
+        let Ok(AcceptOutcome::New(handle)) = accept.await.expect("join") else {
+            panic!("a new session");
+        };
+        let (sender, frames) = handle.into_parts();
+        assert!(sender.peer_inflates(), "a current engine inflates");
+
+        // A thread page between two plain frames, through the real writer.
+        let mut page = String::from(r#"{"id":2,"result":{"events":["#);
+        let mut seq = 0u64;
+        while page.len() < 96 * 1024 {
+            page.push_str(&format!(
+                r#"{{"seq":{seq},"event":{{"type":"item_completed","thread_id":"thr_01JX","item":{{"kind":"message","text":"step {seq}: read the file and ran the tests"}}}}}},"#
+            ));
+            seq += 1;
+        }
+        page.push_str("]}}");
+        let (sink, _stream) = futures::StreamExt::split(SecureSocket {
+            sender: sender.clone(),
+            frames,
+        });
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Outbound::Text("before".into())).await.expect("queue");
+        tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
+        tx.send(Outbound::Text("after".into())).await.expect("queue");
+        drop(tx);
+        writer_loop(
+            sink,
+            rx,
+            mpsc::channel(1).1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Some(sender.clone()),
+        )
+        .await;
+
+        // The client reads all three in order, and the page cost a fraction
+        // of its size on the wire: it was deflated before it was sealed.
+        let mut wire = 0;
+        let mut delivered = Vec::new();
+        while delivered.len() < 3 {
+            let packet = tokio::time::timeout(Duration::from_secs(10), client_link.rx.recv())
+                .await
+                .expect("a packet in time")
+                .expect("link open");
+            wire += packet.len();
+            for effect in engine.on_packet(path, &packet, 40).expect("packet") {
+                if let Effect::Frame(frame) = effect {
+                    delivered.push(frame);
+                }
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                rein_transport::AppFrame::text("before"),
+                rein_transport::AppFrame::text(page.clone()),
+                rein_transport::AppFrame::text("after"),
+            ]
+        );
+        assert!(
+            wire * 4 < page.len(),
+            "{wire} bytes on the wire for a {} byte page",
+            page.len()
+        );
+    }
+
     #[tokio::test]
     async fn bulk_without_a_paired_session_is_written_like_any_text_frame() {
         // The loopback socket has no session to compress in: a bulk frame

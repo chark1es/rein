@@ -9,6 +9,14 @@
 //!
 //! `cargo test -p rein-transport --test wire_size -- --ignored --nocapture`
 //! prints the table the PR quotes; the plain test keeps the saving honest.
+//!
+//! The byte counts come from a synthetic corpus (docs prose, source and test
+//! output cycled into transcript events), not a recorded thread. The deflate
+//! and inflate times are measured; the time to first render built from them
+//! is a transfer model, not a measurement over a real relay.
+
+// The compressor is part of the native build only.
+#![cfg(feature = "native")]
 
 use std::time::Instant;
 
