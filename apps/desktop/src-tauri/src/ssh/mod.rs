@@ -499,7 +499,7 @@ fn plan_failure(error: PlanError, offline: Option<&Failure>) -> Failure {
 /// Waits for `id`'s forward to reach the daemon.
 fn wait_for_forward(app: &AppHandle, id: &str) -> Result<u16, Failure> {
     let deadline =
-        std::time::Instant::now() + forward::REACH_TIMEOUT + std::time::Duration::from_secs(5);
+        std::time::Instant::now() + forward::DIAL_TIMEOUT + std::time::Duration::from_secs(5);
     loop {
         let status = lock(&app.state::<SshState>().forwards)
             .get(id)

@@ -6,6 +6,17 @@
 //! asks (`reconnect`, which the view calls when it wakes), and on the same
 //! local port while that port is free, so the app's address stays put.
 //!
+//! A dial has two budgets, as T3 Code's (#33554, #35418): `ssh` first has
+//! [`Timing::bind`] to connect (`ConnectTimeout` per address, auth, a
+//! `ProxyCommand`) and bind the local port, and only then does the daemon
+//! have [`Timing::reach`] to answer through it. One check through the forward
+//! pays several link round trips, so it gets seconds, more after one runs out
+//! of time, and a wake re-checks with a budget scaled to the last answer's
+//! time, twice, before it replaces a forward (#35874).
+//!
+//! `ssh` leads a process group of its own, and ending a forward ends the
+//! group, so a `ProxyCommand` helper never outlives it (`process`).
+//!
 //! A forward through the person's live master (a host behind 2FA) is a mux
 //! client holding a session open on its standard input, which this module
 //! keeps open; when it ends, for any reason, the master is told to cancel
@@ -18,19 +29,59 @@ use std::time::{Duration, Instant};
 
 use super::errors::{FailureKind, classify};
 use super::flow::{self, ForwardState};
-use super::runner::{self, ForwardCommand};
+use super::process;
+use super::runner::{self, ForwardCommand, Probe};
 
-/// How long a new forward has to reach the daemon before it counts as failed.
-pub const REACH_TIMEOUT: Duration = Duration::from_secs(20);
+/// The budgets of one dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// How long `ssh` may take to connect and bind the local port: a few
+    /// dead addresses at `ConnectTimeout` each, sign-in, a slow
+    /// `ProxyCommand`.
+    pub bind: Duration,
+    /// How long the daemon has to answer once the port is bound.
+    pub reach: Duration,
+    /// The first check's budget through the forward: about four round trips
+    /// of a one-second link.
+    pub probe: Duration,
+    /// The most one check may take; a check that runs out of time doubles
+    /// the next one's budget up to this.
+    pub probe_max: Duration,
+}
+
+impl Timing {
+    /// The budgets every forward uses.
+    pub const DEFAULT: Self = Self {
+        bind: Duration::from_secs(60),
+        reach: Duration::from_secs(20),
+        probe: Duration::from_secs(5),
+        probe_max: Duration::from_secs(20),
+    };
+
+    /// The longest a dial can take to come up or fail.
+    pub const fn dial(&self) -> Duration {
+        self.bind
+            .saturating_add(self.reach)
+            .saturating_add(self.probe_max)
+    }
+
+    /// One wake check's budget: four times the last answer's time, within
+    /// the probe limits.
+    fn wake_check(&self, last_answer: Duration) -> Duration {
+        last_answer
+            .saturating_mul(4)
+            .clamp(self.probe, self.probe_max)
+    }
+}
+
+/// How long a new forward may take to come up or fail, at most.
+pub const DIAL_TIMEOUT: Duration = Timing::DEFAULT.dial();
 
 /// How often a running forward is looked at.
 const POLL: Duration = Duration::from_millis(250);
 
 /// Adaptive health-poll cadence while a new forward is coming up (ADR-178).
 const STARTUP_POLL_STEPS_MS: [u64; 4] = [25, 50, 100, 250];
-
-/// How long one health check through the forward may take.
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long cancelling a forward in the person's master may take.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,6 +153,16 @@ pub struct Forward {
 impl Forward {
     /// Starts keeping a forward up, preferring `port` on this computer.
     pub fn start(port: u16, command_for: CommandFor, listener: Listener) -> Self {
+        Self::start_timed(port, command_for, listener, Timing::DEFAULT)
+    }
+
+    /// [`Forward::start`] with its own budgets.
+    pub fn start_timed(
+        port: u16,
+        command_for: CommandFor,
+        listener: Listener,
+        timing: Timing,
+    ) -> Self {
         let signal = Arc::new(Signal::default());
         let status = Arc::new(Mutex::new((ForwardState::Connecting, port)));
         let thread = {
@@ -109,7 +170,7 @@ impl Forward {
             let status = Arc::clone(&status);
             std::thread::Builder::new()
                 .name("rein-ssh-forward".to_owned())
-                .spawn(move || supervise(port, command_for, &signal, &status, &listener))
+                .spawn(move || supervise(port, command_for, &signal, &status, &listener, timing))
                 .ok()
         };
         Self {
@@ -168,11 +229,6 @@ fn publish(
     listener(state, port);
 }
 
-fn stop_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Ends the forward a master kept after its mux client: `ssh -O cancel`
 /// for exactly this forward. A master that is gone has nothing to cancel.
 fn cancel_in_master(program: &std::path::Path, cancel: Option<&[String]>) {
@@ -196,13 +252,14 @@ fn supervise(
     signal: &Signal,
     status: &Mutex<(ForwardState, u16)>,
     listener: &Listener,
+    timing: Timing,
 ) {
     let mut failures = 0u32;
     loop {
         if signal.stop.load(Ordering::SeqCst) {
             break;
         }
-        let ended = dial(&mut port, &command_for, signal, status, listener);
+        let ended = dial(&mut port, &command_for, signal, status, listener, timing);
         let (reason, uptime) = match ended {
             Ended::Stopped => break,
             Ended::Failed { reason, uptime } => (reason, uptime),
@@ -233,6 +290,7 @@ fn dial(
     signal: &Signal,
     status: &Mutex<(ForwardState, u16)>,
     listener: &Listener,
+    timing: Timing,
 ) -> Ended {
     // The kept port while it is free, else a new one; the app follows.
     *port = match runner::free_port(Some(*port)) {
@@ -254,20 +312,47 @@ fn dial(
             };
         }
     };
-    let ended = run_forward(port, &forward, signal, status, listener);
+    let ended = run_forward(*port, &forward, signal, status, listener, timing);
     // A master keeps the forward after its mux client exits, whatever ended
     // it: stopped, removed, dropped or replaced.
     cancel_in_master(&forward.program, forward.cancel.as_deref());
     ended
 }
 
+/// Whether a forward still answers on a wake: a check with a budget scaled
+/// to the last answer's time, and a second one before giving up on a forward
+/// whose port still listens. Returns the answer's time when it does.
+fn still_answers(
+    port: u16,
+    timing: Timing,
+    last_answer: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Duration>, Stopped> {
+    let budget = timing.wake_check(last_answer);
+    for _ in 0..2 {
+        let began = Instant::now();
+        match runner::probe_health(port, budget, cancelled) {
+            Probe::Up(_) => return Ok(Some(began.elapsed())),
+            Probe::Cancelled => return Err(Stopped),
+            // Nothing listens any more: the forward is gone.
+            Probe::Closed => return Ok(None),
+            Probe::NoAnswer { .. } => {}
+        }
+    }
+    Ok(None)
+}
+
+/// A stop arrived during a check.
+struct Stopped;
+
 /// Runs one forward's command until it ends.
 fn run_forward(
-    port: &mut u16,
+    port: u16,
     forward: &ForwardCommand,
     signal: &Signal,
     status: &Mutex<(ForwardState, u16)>,
     listener: &Listener,
+    timing: Timing,
 ) -> Ended {
     let mut command = Command::new(&forward.program);
     command
@@ -280,6 +365,7 @@ fn run_forward(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     runner::hide_console(&mut command);
+    process::own_group(&mut command);
     let mut child = match runner::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
@@ -296,36 +382,41 @@ fn run_forward(
     // Held for the life of this dial: the mux client's session reads it
     // until it closes, so its exit means the tunnel is gone.
     let _held_stdin = child.stdin.take();
-    let stderr = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
-            text
-        })
-    });
-    let reason_of = |child: &mut Child, stderr: Option<std::thread::JoinHandle<String>>| {
-        stop_child(child);
-        let text = stderr
-            .and_then(|thread| thread.join().ok())
-            .unwrap_or_default();
-        match classify(&text) {
+    // Drained for the forward's life, so ssh never blocks on a full pipe.
+    let stderr = process::Reader::start(child.stderr.take());
+    let reason_of = |child: &mut Child, stderr: process::Reader| {
+        process::end(child);
+        match classify(&stderr.finish(process::DRAIN_GRACE)) {
             FailureKind::Other => FailureKind::ForwardFailed,
             kind => kind,
         }
     };
+    let failed = |child: &mut Child, stderr: process::Reader| {
+        let _ = reason_of(child, stderr);
+        Ended::Failed {
+            reason: FailureKind::ForwardFailed,
+            uptime: Duration::ZERO,
+        }
+    };
+    let cancelled = || signal.stop.load(Ordering::SeqCst);
 
-    // Up once the daemon answers through it.
+    // Up once the daemon answers through it: first `ssh` binds the port
+    // (`timing.bind` from the start), then the daemon answers
+    // (`timing.reach` from the bind).
     let started = Instant::now();
+    let mut bound_at: Option<Instant> = None;
+    let mut probe_budget = timing.probe;
+    let mut last_answer = Duration::ZERO;
     let mut up_since: Option<Instant> = None;
     let mut startup_poll_step: usize = 0;
     // A kick that arrived before this dial is spent by it.
     signal.take_kick();
     loop {
-        if signal.stop.load(Ordering::SeqCst) {
-            stop_child(&mut child);
+        if cancelled() {
+            process::end(&mut child);
             return Ended::Stopped;
         }
-        if let Ok(Some(_)) = child.try_wait() {
+        if process::exited(&mut child) {
             let uptime = up_since.map(|since| since.elapsed()).unwrap_or_default();
             return Ended::Failed {
                 reason: reason_of(&mut child, stderr),
@@ -334,27 +425,57 @@ fn run_forward(
         }
         match up_since {
             None => {
-                if runner::health(*port, HEALTH_TIMEOUT).is_some() {
-                    up_since = Some(Instant::now());
-                    publish(status, listener, ForwardState::Up, *port);
-                } else if started.elapsed() >= REACH_TIMEOUT {
-                    let _ = reason_of(&mut child, stderr);
-                    return Ended::Failed {
-                        reason: FailureKind::ForwardFailed,
-                        uptime: Duration::ZERO,
-                    };
+                let began = Instant::now();
+                match runner::probe_health(port, probe_budget, &cancelled) {
+                    Probe::Up(_) => {
+                        last_answer = began.elapsed();
+                        up_since = Some(Instant::now());
+                        publish(status, listener, ForwardState::Up, port);
+                    }
+                    Probe::Cancelled => {
+                        process::end(&mut child);
+                        return Ended::Stopped;
+                    }
+                    Probe::Closed => {
+                        let late = match bound_at {
+                            None => started.elapsed() >= timing.bind,
+                            Some(at) => at.elapsed() >= timing.reach,
+                        };
+                        if late {
+                            return failed(&mut child, stderr);
+                        }
+                    }
+                    Probe::NoAnswer { timed_out } => {
+                        let at = *bound_at.get_or_insert(began);
+                        if timed_out {
+                            // A slow link, not a missing daemon.
+                            probe_budget = probe_budget.saturating_mul(2).min(timing.probe_max);
+                        }
+                        if at.elapsed() >= timing.reach {
+                            return failed(&mut child, stderr);
+                        }
+                    }
                 }
             }
             Some(since) => {
                 // Asked to reconnect (the app woke): keep a forward that
                 // still answers, replace one that does not.
-                if signal.take_kick() && runner::health(*port, HEALTH_TIMEOUT).is_none() {
-                    let _ = reason_of(&mut child, stderr);
-                    return Ended::Failed {
-                        reason: FailureKind::Unreachable,
-                        // A forward that stopped answering starts its back-off over.
-                        uptime: since.elapsed().max(flow::HEALTHY_AFTER),
-                    };
+                if signal.take_kick() {
+                    match still_answers(port, timing, last_answer, &cancelled) {
+                        Ok(Some(took)) => last_answer = took,
+                        Ok(None) => {
+                            let _ = reason_of(&mut child, stderr);
+                            return Ended::Failed {
+                                reason: FailureKind::Unreachable,
+                                // A forward that stopped answering starts its back-off over.
+                                uptime: since.elapsed().max(flow::HEALTHY_AFTER),
+                            };
+                        }
+                        Err(Stopped) => {
+                            process::end(&mut child);
+                            return Ended::Stopped;
+                        }
+                    }
                 }
             }
         }
@@ -364,7 +485,7 @@ fn run_forward(
             );
             startup_poll_step = startup_poll_step.saturating_add(1);
             if signal.sleep(delay) {
-                stop_child(&mut child);
+                process::end(&mut child);
                 return Ended::Stopped;
             }
         } else {
@@ -440,6 +561,12 @@ mod tests {
 
     /// Answers `/healthz` on `listener` until told to stop.
     fn daemon(listener: TcpListener) -> Arc<AtomicBool> {
+        slow_daemon(listener, Duration::ZERO)
+    }
+
+    /// Answers `/healthz` `delay` after each request, as a daemon behind a
+    /// link of a second or more of round trip seems to, until told to stop.
+    fn slow_daemon(listener: TcpListener, delay: Duration) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         listener.set_nonblocking(true).unwrap();
@@ -447,21 +574,263 @@ mod tests {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
-                        socket.set_nonblocking(false).unwrap();
-                        let mut request = [0u8; 512];
-                        let _ = socket.read(&mut request);
-                        let body = r#"{"status":"ok","version":"2.7.0"}"#;
-                        let _ = write!(
-                            socket,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        );
+                        std::thread::spawn(move || {
+                            socket.set_nonblocking(false).unwrap();
+                            let mut request = [0u8; 512];
+                            let _ = socket.read(&mut request);
+                            std::thread::sleep(delay);
+                            let body = r#"{"status":"ok","version":"2.7.0"}"#;
+                            let _ = write!(
+                                socket,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
                 }
             }
         });
         stop
+    }
+
+    /// The states a forward reports, for `within`, until `done` says so.
+    fn states_until(
+        received: &mpsc::Receiver<ForwardState>,
+        within: Duration,
+        done: impl Fn(&[ForwardState]) -> bool,
+    ) -> Vec<ForwardState> {
+        let deadline = Instant::now() + within;
+        let mut states = Vec::new();
+        while Instant::now() < deadline && !done(&states) {
+            if let Ok(state) = received.recv_timeout(Duration::from_millis(100)) {
+                states.push(state);
+            }
+        }
+        states
+    }
+
+    #[test]
+    fn a_link_with_seconds_of_round_trip_comes_up_and_a_wake_keeps_it() {
+        // Each check through the forward takes 2.5 s, as on a link with
+        // about a second of round trip. A 2 s check never saw the daemon and
+        // a wake replaced the forward every time (t3code #35418, #35874).
+        let _ports = hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_forward(dir.path(), 60);
+        let daemons = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&daemons);
+        let (events, received) = mpsc::channel();
+        let forward = Forward::start(
+            0,
+            Box::new(move |port| {
+                let socket = listen_on(port);
+                started
+                    .lock()
+                    .unwrap()
+                    .push(slow_daemon(socket, Duration::from_millis(2500)));
+                Ok(direct(&ssh))
+            }),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+        );
+        let states = states_until(&received, Duration::from_secs(15), |states| {
+            states.last() == Some(&ForwardState::Up)
+        });
+        assert_eq!(states.last(), Some(&ForwardState::Up), "{states:?}");
+
+        // The app woke: the forward still answers, slowly, and is kept.
+        forward.reconnect();
+        let since = states_until(&received, Duration::from_secs(8), |_| false);
+        assert!(since.is_empty(), "kept without a redial: {since:?}");
+        assert_eq!(daemons.lock().unwrap().len(), 1, "dialed once");
+        assert_eq!(forward.status().0, ForwardState::Up);
+
+        let stopping = Instant::now();
+        forward.stop();
+        assert!(stopping.elapsed() < Duration::from_secs(3), "stop is prompt");
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_reach_budget_starts_once_ssh_has_bound_its_port() {
+        // `ssh` binds the forward only after it connected, which can take
+        // `ConnectTimeout` per dead address; that time no longer counts
+        // against the daemon's budget (t3code #33554).
+        let _ports = hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_forward(dir.path(), 60);
+        let daemons = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&daemons);
+        let (events, received) = mpsc::channel();
+        let timing = Timing {
+            bind: Duration::from_secs(10),
+            reach: Duration::from_secs(1),
+            probe: Duration::from_millis(500),
+            probe_max: Duration::from_secs(1),
+        };
+        let forward = Forward::start_timed(
+            0,
+            Box::new(move |port| {
+                let started = Arc::clone(&started);
+                // Bound twice the reach budget after the dial began.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let socket = listen_on(port);
+                    started.lock().unwrap().push(daemon(socket));
+                });
+                Ok(direct(&ssh))
+            }),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+            timing,
+        );
+        let states = states_until(&received, Duration::from_secs(8), |states| {
+            states.last() == Some(&ForwardState::Up)
+                || states
+                    .iter()
+                    .any(|state| matches!(state, ForwardState::Waiting { .. }))
+        });
+        forward.stop();
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(states.last(), Some(&ForwardState::Up), "{states:?}");
+    }
+
+    #[test]
+    fn a_forward_whose_ssh_never_binds_fails_after_the_bind_budget() {
+        let _ports = hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_forward(dir.path(), 60);
+        let (events, received) = mpsc::channel();
+        let timing = Timing {
+            bind: Duration::from_millis(800),
+            reach: Duration::from_secs(1),
+            probe: Duration::from_millis(500),
+            probe_max: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let forward = Forward::start_timed(
+            0,
+            Box::new(move |_| Ok(direct(&ssh))),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+            timing,
+        );
+        let states = states_until(&received, Duration::from_secs(5), |states| {
+            states
+                .iter()
+                .any(|state| matches!(state, ForwardState::Waiting { .. }))
+        });
+        let failed_after = started.elapsed();
+        forward.stop();
+        assert!(
+            states.iter().any(|state| matches!(
+                state,
+                ForwardState::Waiting {
+                    reason: FailureKind::ForwardFailed,
+                    ..
+                }
+            )),
+            "{states:?}"
+        );
+        assert!(failed_after >= Duration::from_millis(800), "{failed_after:?}");
+    }
+
+    #[test]
+    fn a_stop_during_a_long_check_is_prompt() {
+        // A daemon that never answers holds each check for its whole budget;
+        // a stop still ends the forward at once.
+        let _ports = hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_forward(dir.path(), 60);
+        let daemons = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&daemons);
+        let (events, received) = mpsc::channel();
+        let forward = Forward::start(
+            0,
+            Box::new(move |port| {
+                let socket = listen_on(port);
+                started
+                    .lock()
+                    .unwrap()
+                    .push(slow_daemon(socket, Duration::from_secs(60)));
+                Ok(direct(&ssh))
+            }),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let stopping = Instant::now();
+        forward.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(3),
+            "stopped in {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(received.try_iter().last(), Some(ForwardState::Stopped));
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn stopping_a_forward_ends_its_proxy_helper() {
+        // `ssh` through a `ProxyCommand` that ignores SIGTERM: killing `ssh`
+        // alone left the helper running after Remove (t3code #35775).
+        use std::os::unix::fs::PermissionsExt;
+        let _ports = hold_test_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let ssh = dir.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nsh -c 'trap \"\" TERM; i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done' &\necho $! > {}\nsleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let daemons = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&daemons);
+        let (events, received) = mpsc::channel();
+        let forward = Forward::start(
+            0,
+            Box::new(move |port| {
+                let socket = listen_on(port);
+                started.lock().unwrap().push(daemon(socket));
+                Ok(direct(&ssh))
+            }),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+        );
+        let states = states_until(&received, Duration::from_secs(10), |states| {
+            states.last() == Some(&ForwardState::Up)
+        });
+        assert_eq!(states.last(), Some(&ForwardState::Up), "{states:?}");
+        let helper = process::tests::wait_for_pid(&pid_file);
+        assert!(process::tests::running(helper));
+        forward.stop();
+        for stop in daemons.lock().unwrap().iter() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::tests::running(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process::tests::running(helper),
+            "the helper ended with the forward"
+        );
     }
 
     #[test]

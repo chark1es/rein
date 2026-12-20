@@ -163,22 +163,92 @@ pub fn free_port(wanted: Option<u16>) -> std::io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
-/// What `/healthz` on a loopback port said: the daemon's version, or `None`
-/// when nothing answered as a daemon.
-pub fn health(port: u16, timeout: Duration) -> Option<String> {
+/// What one `/healthz` check on a loopback port found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Nothing listens there: `ssh` has not bound its forward (yet).
+    Closed,
+    /// Something listens, but no daemon answered; `timed_out` when the
+    /// check ran out of time rather than being turned away.
+    NoAnswer {
+        /// It ran out of time.
+        timed_out: bool,
+    },
+    /// The daemon answered, with its version.
+    Up(String),
+    /// `cancelled` said to stop before it finished.
+    Cancelled,
+}
+
+/// How long one read waits before `cancelled` is asked again.
+const PROBE_READ_STEP: Duration = Duration::from_millis(100);
+
+/// How long connecting to a loopback port may take: it is accepted or
+/// refused at once (Windows retries a refused one for about two seconds).
+const PROBE_CONNECT: Duration = Duration::from_secs(1);
+
+/// Checks `/healthz` on a loopback port, for at most `timeout`, asking
+/// `cancelled` every [`PROBE_READ_STEP`] so a long check never holds a stop.
+/// Through a forward, one check pays several link round trips.
+pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Probe {
+    let deadline = Instant::now() + timeout;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    stream
-        .write_all(
-            format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout.min(PROBE_CONNECT)) else {
+        return Probe::Closed;
+    };
+    let turned_away = Probe::NoAnswer { timed_out: false };
+    if stream.set_write_timeout(Some(timeout)).is_err()
+        || stream.set_read_timeout(Some(PROBE_READ_STEP)).is_err()
+        || stream
+            .write_all(
+                format!(
+                    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
                 .as_bytes(),
-        )
-        .ok()?;
+            )
+            .is_err()
+    {
+        return turned_away;
+    }
     let mut response = Vec::new();
-    let _ = stream.take(64 * 1024).read_to_end(&mut response);
-    let response = String::from_utf8_lossy(&response);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if cancelled() {
+            return Probe::Cancelled;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                if response.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    // A daemon that answered but kept the connection open
+                    // still counts.
+                    return parse_health(&response)
+                        .map_or(Probe::NoAnswer { timed_out: true }, Probe::Up);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    parse_health(&response).map_or(turned_away, Probe::Up)
+}
+
+/// The daemon's version from a `/healthz` response, or `None` when it is
+/// not a daemon's healthy answer.
+fn parse_health(response: &[u8]) -> Option<String> {
+    let response = String::from_utf8_lossy(response);
     let (head, body) = response.split_once("\r\n\r\n")?;
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return None;
@@ -191,6 +261,15 @@ pub fn health(port: u16, timeout: Duration) -> Option<String> {
     }
     let health: Health = serde_json::from_str(body.trim()).ok()?;
     (health.status == "ok").then(|| health.version.unwrap_or_default())
+}
+
+/// What `/healthz` on a loopback port said: the daemon's version, or `None`
+/// when nothing answered as a daemon.
+pub fn health(port: u16, timeout: Duration) -> Option<String> {
+    match probe_health(port, timeout, &|| false) {
+        Probe::Up(version) => Some(version),
+        _ => None,
+    }
 }
 
 /// Where reind lives on the host.
