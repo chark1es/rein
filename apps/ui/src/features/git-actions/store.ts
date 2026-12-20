@@ -41,6 +41,13 @@ const GENERATE_TIMEOUT_MS = 40_000;
 export const ACTION_TIMEOUT_MS = 200_000;
 
 /**
+ * A commit runs the project's hooks with no deadline on the daemon but a
+ * 30-minute leak guard (ADR-208); wait a little past that so a slow
+ * pre-commit hook is reported as its real outcome, not a client timeout.
+ */
+export const COMMIT_TIMEOUT_MS = 31 * 60_000;
+
+/**
  * Opening a pull request shares one 220 s budget on the daemon (lookup, push
  * and forge call); this leaves a 20 s transport margin around it.
  */
@@ -84,7 +91,7 @@ export class GitActionsApi {
         ...(expect ? { expect } : {}),
       },
       "git_committed",
-      { timeoutMs: ACTION_TIMEOUT_MS },
+      { timeoutMs: COMMIT_TIMEOUT_MS },
     );
     return response.result;
   }

@@ -2783,3 +2783,11 @@ mod lock_retry_unix {
         assert!(!matches!(error, GitActionError::Locked { .. }), "{error:?}");
     }
 }
+
+/// A commit's hooks (a test suite, lint-staged) and `git add`'s clean filters
+/// are not raced against a three-minute deadline any more: only the long-write
+/// leak guard bounds them (ADR-208, t3code #23802).
+#[test]
+fn staging_and_committing_are_bounded_only_by_the_leak_guard() {
+    assert_eq!(COMMIT_TIMEOUT, crate::process_tree::LONG_WRITE_CEILING);
+}

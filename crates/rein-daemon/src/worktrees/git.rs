@@ -756,7 +756,45 @@ pub(crate) fn run_raw_command_with_input(
             Err(format!("could not run git: {error}"))
         }
         Err(RunError::TimedOut) => Err(timeout_message(limit)),
+        // A bounded run has no cancel flag.
+        Err(RunError::Cancelled) => Err(CANCELLED.to_owned()),
     }
+}
+
+/// The error of a long write ended by its [`crate::process_tree::Cancel`].
+const CANCELLED: &str = "git was cancelled";
+
+/// Whether an error from [`run_long_write`] means its cancel ended it.
+pub(crate) fn cancelled(error: &str) -> bool {
+    error == CANCELLED
+}
+
+/// Runs a prepared git that is a long local write running the repository's
+/// own code (a checkout's hook and LFS smudge, a submodule update, a commit's
+/// hooks, a worktree removal): no deadline but `ceiling`
+/// ([`crate::process_tree::LONG_WRITE_CEILING`]), and ended at once when
+/// `cancel` is set (ADR-208). `Err` names the cancel ([`cancelled`]), the
+/// ceiling ([`timed_out`]) or a failed start.
+pub(crate) fn run_long_write(
+    command: &mut Command,
+    cancel: &crate::process_tree::Cancel,
+    ceiling: Duration,
+) -> Result<RawOutput, String> {
+    use crate::process_tree::{RunError, run_cancellable};
+    match run_cancellable(command, None, ceiling, cancel, spawn) {
+        Ok(finished) => Ok((finished.status, finished.stdout, finished.stderr)),
+        Err(RunError::Spawn(error) | RunError::Wait(error)) => {
+            Err(format!("could not run git: {error}"))
+        }
+        Err(RunError::TimedOut) => Err(timeout_message(ceiling)),
+        Err(RunError::Cancelled) => Err(CANCELLED.to_owned()),
+    }
+}
+
+/// A `git -C <dir>` with the daemon's usual environment, for a caller that
+/// adds its own arguments ([`run_long_write`]).
+pub(crate) fn command_in(dir: &Path) -> Command {
+    command(dir)
 }
 
 /// Runs git for one path-valued answer (`rev-parse --show-toplevel` and the
@@ -1069,6 +1107,23 @@ pub(crate) fn run_write_command(
     let mut retry = LockRetry::new(limit);
     loop {
         let output = run_raw_command(&mut make(), retry.remaining())?;
+        if !retry.again(retry_on(&output).is_some()) {
+            return Ok(output);
+        }
+    }
+}
+
+/// [`run_write_command`] for a long write ([`run_long_write`]): the tries
+/// share `ceiling`, and `cancel` ends the one running.
+pub(crate) fn run_long_write_command(
+    mut make: impl FnMut() -> Command,
+    retry_on: fn(&RawOutput) -> Option<HeldLock>,
+    cancel: &crate::process_tree::Cancel,
+    ceiling: Duration,
+) -> Result<RawOutput, String> {
+    let mut retry = LockRetry::new(ceiling);
+    loop {
+        let output = run_long_write(&mut make(), cancel, retry.remaining())?;
         if !retry.again(retry_on(&output).is_some()) {
             return Ok(output);
         }

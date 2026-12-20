@@ -33,8 +33,11 @@ use crate::worktrees::git;
 
 /// Deadline for one status read.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for staging and committing, including hooks.
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(180);
+/// The only bound on staging and committing: `git add` runs LFS and other
+/// clean filters, `git commit` the project's pre-commit and commit-msg hooks
+/// (a test suite, lint-staged), which take as long as they take. A leak guard,
+/// not a deadline (ADR-208); a timed-out commit could also leave its lock.
+const COMMIT_TIMEOUT: Duration = crate::process_tree::LONG_WRITE_CEILING;
 /// Deadline for a push, including slow remotes.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(180);
 /// The whole budget for opening a pull request: the remote lookup, the push

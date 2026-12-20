@@ -587,7 +587,44 @@ pub(crate) enum RunError {
     /// The deadline passed (or a descendant held its output open past it);
     /// the tree was ended.
     TimedOut,
+    /// Its [`Cancel`] was set; the tree was ended (or never started).
+    Cancelled,
 }
+
+/// Ends a [`run_cancellable`] run from another thread (ADR-208).
+///
+/// Clones share one flag. Setting it ends the run's tree the same way a
+/// deadline does (SIGTERM, a grace, then SIGKILL; the job on Windows), and a
+/// run that has not started yet never starts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ends every run that watches this flag, now and later.
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The only wall-clock bound on a long local write (ADR-208): a checkout
+/// that runs the project's hook and LFS, a submodule update, a commit's
+/// hooks, a worktree removal. Not a time such a write is expected to meet,
+/// only a guard against a tree that never ends; cancelling is how a person
+/// or a shutdown ends one sooner.
+pub(crate) const LONG_WRITE_CEILING: Duration = Duration::from_secs(30 * 60);
+
+/// After a cancellable run's child exits, how long its output may still be
+/// arriving. A hook that leaves a background process holding git's stdout
+/// open must not hold the write until [`LONG_WRITE_CEILING`].
+const LONG_OUTPUT_WAIT: Duration = Duration::from_secs(30);
 
 /// Runs `command` as a [`ChildTree`] with an empty (or the given) stdin,
 /// collecting its output, and ends the whole tree once `limit` passes.
@@ -601,7 +638,35 @@ pub(crate) fn run_bounded(
     limit: Duration,
     spawn: impl FnMut(&mut Command) -> io::Result<Child>,
 ) -> Result<Finished, RunError> {
+    run_tree(command, input, limit, None, spawn)
+}
+
+/// [`run_bounded`] for a long local write that runs someone's own code (a
+/// hook, an LFS filter): no deadline but `ceiling` ([`LONG_WRITE_CEILING`]),
+/// and ended as soon as `cancel` is set (ADR-208). Network steps keep their
+/// stall limits instead; this is for work that is slow because it is big.
+pub(crate) fn run_cancellable(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    ceiling: Duration,
+    cancel: &Cancel,
+    spawn: impl FnMut(&mut Command) -> io::Result<Child>,
+) -> Result<Finished, RunError> {
+    run_tree(command, input, ceiling, Some(cancel), spawn)
+}
+
+fn run_tree(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+    cancel: Option<&Cancel>,
+    spawn: impl FnMut(&mut Command) -> io::Result<Child>,
+) -> Result<Finished, RunError> {
     use std::io::Write as _;
+    let cancelled = || cancel.is_some_and(Cancel::is_cancelled);
+    if cancelled() {
+        return Err(RunError::Cancelled);
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     command.stdin(if input.is_some() {
         Stdio::piped()
@@ -629,7 +694,7 @@ pub(crate) fn run_bounded(
     let status = loop {
         match tree.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline || cancelled() => {
                 tree.kill();
                 break None;
             }
@@ -648,16 +713,24 @@ pub(crate) fn run_bounded(
     // git alias left running) can keep the pipes open long after the child
     // exited. Wait for each reader with the deadline left plus a short grace,
     // then detach it and report the timeout instead of hanging.
-    let output_deadline =
-        Instant::now() + deadline.saturating_duration_since(Instant::now()) + OUTPUT_GRACE;
-    let stdout = read_output(stdout, output_deadline);
-    let stderr = read_output(stderr, output_deadline);
+    // A cancellable run's ceiling is half an hour away: once its child is
+    // gone, a held pipe gets [`LONG_OUTPUT_WAIT`], not the rest of that.
+    let left = deadline.saturating_duration_since(Instant::now());
+    let left = if cancel.is_some() {
+        left.min(LONG_OUTPUT_WAIT)
+    } else {
+        left
+    };
+    let output_deadline = Instant::now() + left + OUTPUT_GRACE;
+    let stdout = read_output(stdout, output_deadline, cancel);
+    let stderr = read_output(stderr, output_deadline, cancel);
     match (status, stdout, stderr) {
         (Some(status), Ok(stdout), Ok(stderr)) => Ok(Finished {
             status,
             stdout,
             stderr,
         }),
+        _ if cancelled() => Err(RunError::Cancelled),
         _ => Err(RunError::TimedOut),
     }
 }
@@ -678,23 +751,34 @@ fn spawn_reader(
     (handle, receiver)
 }
 
-/// Waits for one reader's output until `deadline`; then detaches the thread.
+/// Waits for one reader's output until `deadline` (or until `cancel` is
+/// set); then detaches the thread.
 ///
-/// `Err(())` means the bound passed with the pipe still open, which is a
-/// timeout for the whole call rather than empty output.
+/// `Err(())` means the bound passed (or the run was cancelled) with the pipe
+/// still open, which is a timeout for the whole call rather than empty output.
 fn read_output(
     reader: Option<(std::thread::JoinHandle<()>, Receiver<Vec<u8>>)>,
     deadline: Instant,
+    cancel: Option<&Cancel>,
 ) -> Result<Vec<u8>, ()> {
     let Some((handle, receiver)) = reader else {
         return Ok(Vec::new());
     };
-    let wait = deadline.saturating_duration_since(Instant::now());
-    let output = match receiver.recv_timeout(wait) {
-        Ok(buffer) => Ok(buffer),
-        Err(RecvTimeoutError::Timeout) => Err(()),
-        // The reader thread panicked; treat it as no output.
-        Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    let output = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // A cancellable wait looks at its flag every few polls.
+        let wait = match cancel {
+            Some(_) => left.min(POLL_INTERVAL * 5),
+            None => left,
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(buffer) => break Ok(buffer),
+            Err(RecvTimeoutError::Timeout)
+                if Instant::now() < deadline && !cancel.is_some_and(Cancel::is_cancelled) => {}
+            Err(RecvTimeoutError::Timeout) => break Err(()),
+            // The reader thread panicked; treat it as no output.
+            Err(RecvTimeoutError::Disconnected) => break Ok(Vec::new()),
+        }
     };
     // Dropping the handle detaches a stuck reader instead of joining it.
     drop(handle);
@@ -1049,6 +1133,107 @@ mod tests {
         );
         assert!(matches!(hung, Err(RunError::TimedOut)), "{hung:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A cancellable run has no deadline but its ceiling: a child that runs
+    /// past what a short bound would allow still finishes (ADR-208).
+    #[test]
+    fn a_cancellable_run_lets_a_slow_child_finish() {
+        let cancel = Cancel::new();
+        let done = run_cancellable(
+            Command::new("sh").args(["-c", "sleep 1; echo done"]),
+            None,
+            LONG_WRITE_CEILING,
+            &cancel,
+            Command::spawn,
+        )
+        .expect("finished");
+        assert!(done.status.success());
+        assert_eq!(done.stdout, b"done\n");
+    }
+
+    /// Setting the cancel flag ends the tree the way a deadline does: SIGTERM
+    /// first, so a git can remove its lock, then the group is gone.
+    #[test]
+    fn a_cancelled_run_ends_its_tree_and_lets_it_clean_up() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("index.lock");
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "trap 'rm -f \"$0\"; exit 143' TERM; : > \"$0\"; : > '{}'; while :; do sleep 0.05; done",
+            ready.to_str().expect("utf-8 path"),
+        );
+        let cancel = Cancel::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.cancel();
+            })
+        };
+        let started = Instant::now();
+        let ended = run_cancellable(
+            Command::new("sh").args(["-c", &script, lock.to_str().expect("utf-8 path")]),
+            None,
+            LONG_WRITE_CEILING,
+            &cancel,
+            Command::spawn,
+        );
+        canceller.join().expect("canceller");
+        assert!(matches!(ended, Err(RunError::Cancelled)), "{ended:?}");
+        assert!(ready.exists(), "the stand-in started");
+        assert!(!lock.exists(), "the stand-in cleaned up its lock");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A run whose flag is already set never starts.
+    #[test]
+    fn a_run_cancelled_before_it_starts_spawns_nothing() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut spawned = false;
+        let ended = run_cancellable(
+            &mut Command::new("true"),
+            None,
+            LONG_WRITE_CEILING,
+            &cancel,
+            |command| {
+                spawned = true;
+                command.spawn()
+            },
+        );
+        assert!(matches!(ended, Err(RunError::Cancelled)), "{ended:?}");
+        assert!(!spawned);
+    }
+
+    /// A child that exits but leaves a background process holding its output
+    /// open does not hold a cancellable run until the ceiling: a cancel ends
+    /// the wait at once.
+    #[test]
+    fn a_held_pipe_after_exit_stops_waiting_on_cancel() {
+        let cancel = Cancel::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                cancel.cancel();
+            })
+        };
+        let started = Instant::now();
+        let ended = run_cancellable(
+            Command::new("sh").args(["-c", "sleep 30 & exit 0"]),
+            None,
+            LONG_WRITE_CEILING,
+            &cancel,
+            Command::spawn,
+        );
+        canceller.join().expect("canceller");
+        assert!(matches!(ended, Err(RunError::Cancelled)), "{ended:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A timed-out tree gets SIGTERM first, so git's signal handler can
