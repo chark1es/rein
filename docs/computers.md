@@ -171,6 +171,8 @@ phone and the web app don't offer this.
   a passphrase says **Signing in needs you**: add your key with `ssh-copy-id`. For a computer
   behind 2FA, turn on `ControlMaster` in `~/.ssh/config` and open an SSH session to it in a
   terminal first; rein reuses that connection, and stops using it when you remove the computer.
+  rein never opens a shared connection of its own, so ending one of its calls never closes a
+  session of yours.
   Windows' built-in OpenSSH can't share a connection this way, so from a Windows desktop a
   computer that asks for a code each time can't be added over SSH: use a key the computer accepts
   without a code (with `ssh-agent` holding its passphrase), or pair it another way under **Add
@@ -199,7 +201,12 @@ phone and the web app don't offer this.
   anything else you set stay as they were (when the service runs reind from another path, the
   new reind is put there too). Otherwise this app downloads the release,
   checks its signature exactly as `reind update` does, copies it to `~/.rein/bin` and checks it
-  again there. It never
+  again there. Each add copies it under a name of its own, so two desktops adding the same
+  computer at once never spoil each other's copy. A copy that fails is deleted when the computer
+  can still be reached. One left behind by an add that stopped half-way (the app quit, the link
+  dropped) is deleted by the next add to that computer once it is a day old; until then it stays
+  in `~/.rein/bin`. rein only deletes its own copies there (`reind.part.*` and `reind.staged.*`
+  with rein's 16-character names), never a file of yours. It never
   installs a binary that isn't signed, so a development build of the app can only add computers
   that already have reind. reind then runs as your user's service (or in the background where
   there is no service manager), or the one already running is used.
@@ -210,6 +217,22 @@ phone and the web app don't offer this.
   it; if the computer refuses, it says so and nothing is left half-added. After sleep or a network change it reconnects by itself; **Reconnect**
   in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
   its threads in the one inbox.
+- **Slow and lost links.** A computer about a second of round trip away (satellite, tethering
+  abroad, a far server behind a jump host) still connects: SSH gets up to a minute to sign in and
+  open the tunnel, and only then does reind have 20 seconds to answer through it, with each check
+  given a few seconds. When this computer wakes from sleep, rein checks each tunnel within a few
+  seconds, even one that still shows as connected. A tunnel that still answers is kept; it is
+  checked twice, with time to match how fast it answered before, and replaced only if neither
+  check gets an answer, or at once if nothing listens on it any more. So after waking on another
+  network, a tunnel that no longer works can still show as connected for up to about 40 seconds
+  (10 seconds on a quick link) before rein dials it again. Every SSH call rein makes sends
+  keep-alives, so when the link goes quiet (this computer sleeps or changes network) an install
+  or a pairing fails in about a minute instead of waiting out its whole time limit. A call that
+  goes through your own shared `ControlMaster` connection uses that connection's keep-alives
+  instead, as your config sets them; without any, an install through it can still wait out its
+  10 minutes. A call that runs out of time or fails to connect, or a tunnel that is closed, ends
+  together with anything SSH started for it, such as a `ProxyCommand` helper (`cloudflared`,
+  `aws ssm`). On Windows, rein runs each `ssh` in a job object that ends with it.
 - **Pair again** shows when the computer refused this app (you revoked it there, or the first
   pairing didn't finish); the row says so instead of "Connecting". It pairs with a new key and
   then revokes the one it replaced on that computer. If a different rein answers there now

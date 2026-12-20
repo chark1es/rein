@@ -116,6 +116,16 @@ impl Forwards {
         }
     }
 
+    /// The computer woke from sleep: every forward checks that it still
+    /// answers (and is replaced if not), and one waiting to dial again dials
+    /// now. Returns how many there are.
+    pub fn wake(&self) -> usize {
+        for forward in self.running.values() {
+            forward.reconnect();
+        }
+        self.running.len()
+    }
+
     pub fn get(&self, id: &str) -> Option<&Forward> {
         self.running.get(id)
     }

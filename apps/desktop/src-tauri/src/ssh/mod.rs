@@ -18,10 +18,12 @@ pub mod forward;
 pub mod hostkeys;
 pub mod ledger;
 pub mod probe;
+pub mod process;
 pub mod runner;
 pub mod session;
 pub mod store;
 pub mod target;
+pub mod wake;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -56,6 +58,9 @@ pub struct SshState {
     busy: Mutex<bool>,
     /// Serialises reads and writes of the store file.
     store_lock: Mutex<()>,
+    /// Whether the sleep watcher (`wake`) runs; it starts with the first
+    /// forwards and runs for the life of the app.
+    wake_watch: std::sync::atomic::AtomicBool,
 }
 
 impl SshState {
@@ -273,9 +278,39 @@ pub async fn ssh_forwards_run(app: AppHandle) -> Result<(), Failure> {
         if started > 0 {
             diagnostics::info(&format!("started {started} SSH forward(s)"));
         }
+        watch_for_sleep(&app);
         Ok(())
     })
     .await
+}
+
+/// Starts the sleep watcher once: after the computer wakes, every forward
+/// that is up checks it still reaches its daemon, and is replaced if not
+/// (`forward`), whether or not the view asks.
+fn watch_for_sleep(app: &AppHandle) {
+    let state = app.state::<SshState>();
+    if state
+        .wake_watch
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    let started = wake::spawn(move || {
+        let state = handle.state::<SshState>();
+        let checked = lock(&state.forwards).wake();
+        if checked > 0 {
+            diagnostics::info(&format!(
+                "this computer woke from sleep: checking {checked} SSH forward(s)"
+            ));
+        }
+    });
+    if started.is_err() {
+        state
+            .wake_watch
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        diagnostics::warn("could not watch for sleep; SSH forwards are checked when they drop");
+    }
 }
 
 /// Demo mode or the dev mock: every forward stops, so no `ssh` runs to the
@@ -498,7 +533,7 @@ fn plan_failure(error: PlanError, offline: Option<&Failure>) -> Failure {
 /// Waits for `id`'s forward to reach the daemon.
 fn wait_for_forward(app: &AppHandle, id: &str) -> Result<u16, Failure> {
     let deadline =
-        std::time::Instant::now() + forward::REACH_TIMEOUT + std::time::Duration::from_secs(5);
+        std::time::Instant::now() + forward::DIAL_TIMEOUT + std::time::Duration::from_secs(5);
     loop {
         let status = lock(&app.state::<SshState>().forwards)
             .get(id)
@@ -568,11 +603,11 @@ fn add_blocking(
             let version = latest.clone()?;
             let (bytes, sha256) = ssh.fetch_release(&release_target, &version)?;
             steps.step(Event::Fetched);
-            ssh.upload(target, bytes, &sha256)?;
+            let staged = ssh.upload(target, bytes, &sha256)?;
             steps.step(Event::Uploaded);
             // Moved into place by reind on the host, in the same step that
             // checks the daemon it would replace is idle (`start_and_mint`).
-            HostBinary::Staged
+            staged
         }
     };
     let offer = start_and_mint(ssh, target, &binary, steps)?;
@@ -593,7 +628,7 @@ fn add_blocking(
             .map(|elapsed| elapsed.as_secs() as i64)
             .unwrap_or_default(),
         binary: match &binary {
-            HostBinary::Ours | HostBinary::Staged => None,
+            HostBinary::Ours | HostBinary::Staged(_) => None,
             HostBinary::At(path) => Some(path.clone()),
         },
     };

@@ -15,6 +15,7 @@ use super::args::{self, KnownHosts, sh_quote};
 use super::errors::{Failure, FailureKind, classify};
 use super::hostkeys::{self, Fingerprint, Resolved};
 use super::probe::{self, HostReport};
+use super::process;
 use super::target::SshTarget;
 
 /// How long a quick SSH call may take (resolve, probe, a script).
@@ -56,6 +57,13 @@ pub struct Output {
 /// Runs `program` with `args`, feeding `stdin`, for at most `timeout`.
 /// Output is read on its own threads, so a chatty process never blocks on a
 /// full pipe.
+///
+/// The process leads a group of its own: at the deadline the whole group is
+/// ended (a `ProxyCommand` helper with it), and its output is only waited
+/// for a moment after, so nothing it started can hold the call past its
+/// deadline (`process`). The same happens when `ssh` fails by itself first
+/// (exit 255: its own `ConnectTimeout`, a dropped link), keeping that exit
+/// code: a helper that outlived it would otherwise keep running.
 pub fn run(
     program: &Path,
     arguments: &[String],
@@ -73,50 +81,39 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_console(&mut command);
-    let mut child = spawn(&mut command)?;
+    let mut owned = process::spawn(&mut command)?;
     let writer = stdin.and_then(|bytes| {
-        let mut pipe = child.stdin.take()?;
+        let mut pipe = owned.child.stdin.take()?;
         Some(std::thread::spawn(move || {
             // A remote side that stops reading is reported by its own exit.
             let _ = pipe.write_all(&bytes);
         }))
     });
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut text);
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        })
-    };
-    let stdout = reader(
-        child
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
-    let stderr = reader(
-        child
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
+    let stdout = process::Reader::start(owned.child.stdout.take());
+    let stderr = process::Reader::start(owned.child.stderr.take());
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+    loop {
+        if let Some(code) = process::exit(&mut owned) {
+            if code == Some(process::SSH_FAILED) {
+                // Before reaping: helpers in its group end too.
+                process::end(&mut owned);
+            }
+            break;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait().ok();
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
-    };
+    }
+    if timed_out {
+        // Ends what the process left in its group too, then reaps it.
+        process::end(&mut owned);
+    }
+    let status = owned.child.wait().ok();
     if let Some(writer) = writer {
-        let _ = writer.join();
+        let _ = process::join_for(writer, process::DRAIN_GRACE);
     }
     Ok(Output {
         code: if timed_out {
@@ -124,29 +121,10 @@ pub fn run(
         } else {
             status.and_then(|status| status.code())
         },
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: stdout.finish(process::DRAIN_GRACE),
+        stderr: stderr.finish(process::DRAIN_GRACE),
         timed_out,
     })
-}
-
-/// Starts `command`. A program file another thread has just written can
-/// briefly refuse to run ("text file busy") while a sibling process forked
-/// in between still holds it open; that is retried a few times.
-pub fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
-    const TEXT_FILE_BUSY: i32 = 26;
-    let mut attempt = 0;
-    loop {
-        match command.spawn() {
-            Err(error)
-                if cfg!(unix) && error.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 10 =>
-            {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => return result,
-        }
-    }
 }
 
 /// Keeps a console window from flashing up for each `ssh` on Windows.
@@ -171,22 +149,132 @@ pub fn free_port(wanted: Option<u16>) -> std::io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
-/// What `/healthz` on a loopback port said: the daemon's version, or `None`
-/// when nothing answered as a daemon.
-pub fn health(port: u16, timeout: Duration) -> Option<String> {
+/// What one `/healthz` check on a loopback port found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The connection was refused: nothing listens there, so `ssh` has not
+    /// bound its forward yet, or no longer holds it.
+    Closed,
+    /// Connecting failed another way (it timed out on a busy computer, the
+    /// system ran short of sockets). That says nothing about the forward, so
+    /// it is checked again rather than replaced.
+    NoConnection,
+    /// Something listens, but no daemon answered; `timed_out` when the
+    /// check ran out of time rather than being turned away.
+    NoAnswer {
+        /// It ran out of time.
+        timed_out: bool,
+    },
+    /// The daemon answered, with its version.
+    Up(String),
+    /// `cancelled` said to stop before it finished.
+    Cancelled,
+}
+
+/// How long one read waits before `cancelled` is asked again.
+const PROBE_READ_STEP: Duration = Duration::from_millis(100);
+
+/// How long connecting to a loopback port may take: it is accepted or
+/// refused at once.
+#[cfg(not(windows))]
+const PROBE_CONNECT: Duration = Duration::from_secs(1);
+
+/// Windows retries a refused loopback connection for about two seconds
+/// before it reports the refusal; a shorter wait would read a closed port as
+/// a timeout.
+#[cfg(windows)]
+const PROBE_CONNECT: Duration = Duration::from_secs(3);
+
+/// What a failed connection says: only a refusal means nothing listens.
+fn connect_failed(error: &std::io::Error) -> Probe {
+    if error.kind() == std::io::ErrorKind::ConnectionRefused {
+        Probe::Closed
+    } else {
+        Probe::NoConnection
+    }
+}
+
+/// Checks `/healthz` on a loopback port, for at most `timeout` (connecting,
+/// sending and every read count against it, so a peer that trickles bytes
+/// cannot stretch it), asking `cancelled` every [`PROBE_READ_STEP`] so a long
+/// check never holds a stop. Through a forward, one check pays several link
+/// round trips.
+pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Probe {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    // A zero wait is refused by every socket call below.
+    let at_least = |wait: Duration| wait.max(Duration::from_millis(1));
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    stream
-        .write_all(
-            format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    let mut stream =
+        match TcpStream::connect_timeout(&address, at_least(timeout.min(PROBE_CONNECT))) {
+            Ok(stream) => stream,
+            Err(error) => return connect_failed(&error),
+        };
+    let turned_away = Probe::NoAnswer { timed_out: false };
+    let out_of_time = Probe::NoAnswer { timed_out: true };
+    if stream.set_write_timeout(Some(at_least(left()))).is_err()
+        || stream
+            .write_all(
+                format!(
+                    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
                 .as_bytes(),
-        )
-        .ok()?;
+            )
+            .is_err()
+    {
+        return if left().is_zero() {
+            out_of_time
+        } else {
+            turned_away
+        };
+    }
     let mut response = Vec::new();
-    let _ = stream.take(64 * 1024).read_to_end(&mut response);
-    let response = String::from_utf8_lossy(&response);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if cancelled() {
+            return Probe::Cancelled;
+        }
+        let remaining = left();
+        if remaining.is_zero() {
+            return out_of_time;
+        }
+        if stream
+            .set_read_timeout(Some(at_least(remaining.min(PROBE_READ_STEP))))
+            .is_err()
+        {
+            return turned_away;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                // A whole answer counts at once, even from a daemon that
+                // keeps the connection open.
+                if let Some(version) = parse_health(&response) {
+                    return Probe::Up(version);
+                }
+                if response.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    parse_health(&response).map_or(turned_away, Probe::Up)
+}
+
+/// The daemon's version from a `/healthz` response, or `None` when it is
+/// not a daemon's healthy answer.
+fn parse_health(response: &[u8]) -> Option<String> {
+    let response = String::from_utf8_lossy(response);
     let (head, body) = response.split_once("\r\n\r\n")?;
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return None;
@@ -201,14 +289,25 @@ pub fn health(port: u16, timeout: Duration) -> Option<String> {
     (health.status == "ok").then(|| health.version.unwrap_or_default())
 }
 
+/// What `/healthz` on a loopback port said: the daemon's version, or `None`
+/// when nothing answered as a daemon.
+#[cfg(all(test, unix))]
+pub fn health(port: u16, timeout: Duration) -> Option<String> {
+    match probe_health(port, timeout, &|| false) {
+        Probe::Up(version) => Some(version),
+        _ => None,
+    }
+}
+
 /// Where reind lives on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostBinary {
     /// rein's own `~/.rein/bin/reind`.
     Ours,
-    /// A verified release uploaded beside it (`reind.staged`), moved into
-    /// place only once nothing it replaces is busy.
-    Staged,
+    /// A verified release uploaded beside it under a name of its own
+    /// (`reind.staged.<attempt>`, [`Ssh::upload`]), moved into place only
+    /// once nothing it replaces is busy.
+    Staged(String),
     /// One the person installed, by absolute path.
     At(String),
 }
@@ -218,7 +317,7 @@ impl HostBinary {
     pub fn shell_word(&self) -> String {
         match self {
             Self::Ours => format!("\"$HOME/{}/reind\"", probe::INSTALL_DIR),
-            Self::Staged => format!("\"$HOME/{}/reind.staged\"", probe::INSTALL_DIR),
+            Self::Staged(name) => format!("\"$HOME/{}/{name}\"", probe::INSTALL_DIR),
             Self::At(path) => sh_quote(path),
         }
     }
@@ -566,37 +665,64 @@ impl Ssh {
         Ok((bytes, fetched.sha256))
     }
 
-    /// Copies a verified binary to `~/.rein/bin/reind.staged` on the host
-    /// ([`HostBinary::Staged`]). The host checks the hash before it keeps the
-    /// copy; [`Ssh::start_and_mint`] moves it into place.
-    pub fn upload(&self, target: &SshTarget, binary: Vec<u8>, sha256: &str) -> Result<(), Failure> {
+    /// Copies a verified binary to `~/.rein/bin/reind.staged.<attempt>` on
+    /// the host and returns it ([`HostBinary::Staged`]). The host checks the
+    /// hash before it keeps the copy; [`Ssh::start_and_mint`] moves it into
+    /// place.
+    ///
+    /// Every attempt writes and stages under names of its own, so two
+    /// desktops (or two aliases of one host) adding it at once never delete
+    /// or hash each other's copy. A copy that fails is deleted when the host
+    /// can still be reached; copies an attempt left behind more than a day
+    /// ago (an app that quit mid-upload, a link that dropped) are cleared
+    /// when the next upload to that host starts.
+    pub fn upload(
+        &self,
+        target: &SshTarget,
+        binary: Vec<u8>,
+        sha256: &str,
+    ) -> Result<HostBinary, Failure> {
         if sha256.len() != 64 || !sha256.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Err(Failure::new(FailureKind::InstallFailed, "bad checksum"));
         }
         let dir = probe::INSTALL_DIR;
-        let prepare =
-            format!("umask 077\nmkdir -p \"$HOME/{dir}\" && rm -f \"$HOME/{dir}/reind.part\"\n");
-        let prepared = self.script(target, &prepare, QUICK_TIMEOUT)?;
+        // Hex only, so it is one shell word as it is.
+        let attempt = super::store::new_id();
+        let part = format!("reind.part.{attempt}");
+        let staged = format!("reind.staged.{attempt}");
+        let prepared = self.script(target, &prepare_script(), QUICK_TIMEOUT)?;
         if prepared.code != Some(0) {
             return Err(Failure::new(FailureKind::InstallFailed, prepared.stderr));
         }
         // A plain redirect every login shell (sh, bash, zsh, fish, tcsh)
         // reads the same way; the bytes are the standard input.
-        let copied = self.exec(
-            target,
-            &format!("cat > ~/{dir}/reind.part"),
-            Some(binary),
-            UPLOAD_TIMEOUT,
-        )?;
-        if copied.code != Some(0) {
-            return Err(Failure::new(FailureKind::InstallFailed, copied.stderr));
+        let copied = self
+            .exec(
+                target,
+                &format!("cat > ~/{dir}/{part}"),
+                Some(binary),
+                UPLOAD_TIMEOUT,
+            )
+            .and_then(|copied| {
+                if copied.code == Some(0) {
+                    Ok(copied)
+                } else {
+                    Err(Failure::new(FailureKind::InstallFailed, copied.stderr))
+                }
+            });
+        if let Err(failure) = copied {
+            // Tens of megabytes per retry otherwise, for a day. Best effort:
+            // a link that is gone leaves it to the next upload's clean-up.
+            let script = format!("rm -f \"$HOME/{dir}/{part}\"\n");
+            let _ = self.script(target, &script, DISCARD_TIMEOUT);
+            return Err(failure);
         }
         let finish = format!(
-            "f=\"$HOME/{dir}/reind.part\"\n\
+            "f=\"$HOME/{dir}/{part}\"\n\
              if command -v sha256sum >/dev/null 2>&1; then s=$(sha256sum \"$f\" | cut -d ' ' -f 1)\n\
              elif command -v shasum >/dev/null 2>&1; then s=$(shasum -a 256 \"$f\" | cut -d ' ' -f 1)\n\
              else s=none; fi\n\
-             if [ \"$s\" = {expected} ]; then chmod 700 \"$f\" && mv -f \"$f\" \"$HOME/{dir}/reind.staged\" && echo installed\n\
+             if [ \"$s\" = {expected} ]; then chmod 700 \"$f\" && mv -f \"$f\" \"$HOME/{dir}/{staged}\" && echo installed\n\
              else rm -f \"$f\"; echo \"mismatch $s\"; fi\n",
             expected = sh_quote(&sha256.to_ascii_lowercase()),
         );
@@ -606,7 +732,7 @@ impl Ssh {
             .lines()
             .any(|line| line.trim() == "installed")
         {
-            Ok(())
+            Ok(HostBinary::Staged(staged))
         } else {
             Err(Failure::new(
                 FailureKind::InstallFailed,
@@ -632,7 +758,7 @@ impl Ssh {
     ) -> Result<Minted, Failure> {
         let upgrade = match (upgrade, binary) {
             (false, _) => String::new(),
-            (true, HostBinary::Staged) => {
+            (true, HostBinary::Staged(_)) => {
                 format!(" --upgrade --install-to {}", HostBinary::Ours.shell_word())
             }
             (true, _) => " --upgrade".to_owned(),
@@ -682,9 +808,11 @@ impl Ssh {
     }
 
     /// Deletes a staged release that will not be used.
-    pub fn discard_staged(&self, target: &SshTarget) {
-        let script = format!("rm -f \"$HOME/{}/reind.staged\"\n", probe::INSTALL_DIR);
-        let _ = self.script(target, &script, QUICK_TIMEOUT);
+    pub fn discard_staged(&self, target: &SshTarget, staged: &HostBinary) {
+        if let HostBinary::Staged(_) = staged {
+            let script = format!("rm -f {}\n", staged.shell_word());
+            let _ = self.script(target, &script, QUICK_TIMEOUT);
+        }
     }
 
     /// Makes sure `binary`'s reind answers on the host, starting it or
@@ -701,7 +829,7 @@ impl Ssh {
         target: &SshTarget,
         binary: &HostBinary,
     ) -> Result<Offer, Failure> {
-        let staged = *binary == HostBinary::Staged;
+        let staged = matches!(binary, HostBinary::Staged(_));
         let minted = self.mint(target, binary, START_WAIT_SECS, true);
         let failure = match minted {
             Ok(Minted::Offer(offer)) => return Ok(offer),
@@ -718,14 +846,14 @@ impl Ssh {
             ),
             Ok(Minted::Busy(busy)) => {
                 if staged && !busy.replaced {
-                    self.discard_staged(target);
+                    self.discard_staged(target, binary);
                 }
                 return Err(Failure::new(FailureKind::DaemonBusy, busy.problem()));
             }
             Err(failure) => failure,
         };
         if staged {
-            self.discard_staged(target);
+            self.discard_staged(target, binary);
         }
         Err(failure)
     }
@@ -779,6 +907,37 @@ impl Ssh {
             cancel: None,
         })
     }
+}
+
+/// How long deleting a failed upload's copy may take.
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How old a copy another upload left must be before an upload deletes it,
+/// in minutes: a day.
+const ABANDONED_AFTER_MINUTES: u32 = 24 * 60;
+
+/// The script an upload runs first: makes the install folder and deletes the
+/// copies earlier uploads abandoned there more than a day ago.
+///
+/// Only rein's own names are matched: the old fixed `reind.part` and
+/// `reind.staged`, and the `.<16 hex>` ones each attempt makes now. A
+/// person's `reind.staged.backup` or `reind.partial` is never touched.
+///
+/// The age is `-mmin +1440`, which GNU, BSD/macOS and BusyBox `find` all read
+/// as "more than 1440 minutes". `-mtime +0` is not portable: BSD/macOS round
+/// a file's age up to whole days, so there it matched a copy a second old,
+/// and an upload deleted another's copy mid-write. A `find` without `-mmin`
+/// fails, and then nothing is deleted.
+fn prepare_script() -> String {
+    let dir = probe::INSTALL_DIR;
+    let hex = "[0-9a-f]".repeat(16);
+    format!(
+        "umask 077\nmkdir -p \"$HOME/{dir}\" || exit 1\n\
+         find \"$HOME/{dir}\" -maxdepth 1 -type f \\( -name reind.part -o -name reind.staged \
+         -o -name 'reind.part.{hex}' -o -name 'reind.staged.{hex}' \\) \
+         -mmin +{ABANDONED_AFTER_MINUTES} -exec rm -f {{}} + 2>/dev/null\n\
+         exit 0\n"
+    )
 }
 
 /// The last line of `text` that reads as a `T`.
@@ -1060,7 +1219,9 @@ mod tests {
             0,
         );
         let target = SshTarget::parse("box").unwrap();
-        let offer = ssh.start_and_mint(&target, &HostBinary::Staged).unwrap();
+        let offer = ssh
+            .start_and_mint(&target, &HostBinary::Staged("reind.staged.0a1b".into()))
+            .unwrap();
         assert_eq!(offer.uri, "rein://pair?new");
         assert_eq!(
             calls(dir.path()).len(),
@@ -1069,7 +1230,7 @@ mod tests {
         );
         let script = std::fs::read_to_string(dir.path().join("script")).unwrap();
         assert!(
-            script.contains("reind.staged\" pair --ssh"),
+            script.contains("reind.staged.0a1b\" pair --ssh"),
             "the staged release does it: {script}"
         );
         assert!(
@@ -1123,7 +1284,7 @@ mod tests {
             let ssh = host_answering(dir.path(), answer, 5);
             let target = SshTarget::parse("box").unwrap();
             let failure = ssh
-                .start_and_mint(&target, &HostBinary::Staged)
+                .start_and_mint(&target, &HostBinary::Staged("reind.staged.0a1b".into()))
                 .unwrap_err();
             assert_eq!(failure.kind, FailureKind::DaemonBusy, "{answer}");
             assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
@@ -1224,6 +1385,190 @@ mod tests {
     }
 
     #[test]
+    fn two_uploads_to_one_host_at_once_both_land_whole() {
+        // Two desktops (or two aliases of one host) add it at once. With one
+        // shared `reind.part`, one's clean-up deleted the other's copy
+        // mid-write, or both wrote the same file, and the hash check failed.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let arrived = dir.path().join("arrived");
+        std::fs::create_dir_all(&arrived).unwrap();
+        // Runs each remote command on a fake home. Both copies are written
+        // before either upload goes on, so their steps interleave.
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\n\
+                 export HOME={home}\n\
+                 case \"$last\" in 'cat >'*) sh -c \"$last\" || exit 1\n\
+                   touch {arrived}/$$\n\
+                   n=0; while [ $n -lt 200 ]; do set -- {arrived}/*; [ $# -ge 2 ] && break; sleep 0.05; n=$((n+1)); done\n\
+                   exit 0;; esac\n\
+                 exec sh -c \"$last\"",
+                home = home.display(),
+                arrived = arrived.display(),
+            ),
+        );
+        let uploads = [
+            (
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            ),
+            (
+                b"binary-b".to_vec(),
+                "c19071f0c029f1a0ec6522cd09848a66b5c1eca6ebd723a868a42332ba1f998e",
+            ),
+        ]
+        .map(|(bytes, sha256)| {
+            let ssh = ssh.clone();
+            std::thread::spawn(move || {
+                let target = SshTarget::parse("box").unwrap();
+                ssh.upload(&target, bytes.clone(), sha256)
+                    .map(|staged| (staged, bytes))
+            })
+        });
+        let bin = home.join(probe::INSTALL_DIR);
+        let mut names = Vec::new();
+        for upload in uploads {
+            let (staged, bytes) = upload.join().unwrap().expect("both uploads land");
+            let HostBinary::Staged(name) = staged else {
+                panic!("a staged binary");
+            };
+            assert_eq!(std::fs::read(bin.join(&name)).unwrap(), bytes, "{name}");
+            names.push(name);
+        }
+        assert_ne!(names[0], names[1]);
+        // Nothing half-written is left.
+        let left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("reind.part"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn an_upload_clears_copies_abandoned_more_than_a_day_ago_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(probe::INSTALL_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\nexport HOME={home}\nexec sh -c \"$last\"",
+                home = home.display(),
+            ),
+        );
+        let now = std::time::SystemTime::now();
+        let old = now - Duration::from_secs(3 * 24 * 3600);
+        // Minutes old: another upload's copy, mid-write or not yet moved.
+        // BSD/macOS `find -mtime +0` matched these.
+        let fresh = now - Duration::from_secs(10 * 60);
+        let abandoned = [
+            "reind.part",
+            "reind.staged",
+            "reind.part.0123456789abcdef",
+            "reind.staged.fedcba9876543210",
+        ];
+        let kept_old = [
+            "reind",
+            // The person's own files that only look like rein's.
+            "reind.staged.backup",
+            "reind.partial",
+            "reind.part.dead",
+            "reind.part.0123abcd",
+            "reind.part.0123456789abcdef.bak",
+            "reind.part.0123456789ABCDEF",
+            "reind.stagedcopy",
+        ];
+        let kept_fresh = [
+            "reind.part.1111222233334444",
+            "reind.staged.5555666677778888",
+        ];
+        for (names, at) in [
+            (&abandoned[..], old),
+            (&kept_old[..], old),
+            (&kept_fresh[..], fresh),
+        ] {
+            for name in names {
+                std::fs::File::create(bin.join(name))
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
+            }
+        }
+        let target = SshTarget::parse("box").unwrap();
+        let HostBinary::Staged(staged) = ssh
+            .upload(
+                &target,
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            )
+            .unwrap()
+        else {
+            panic!("a staged binary");
+        };
+        let mut left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected: Vec<String> = kept_old
+            .iter()
+            .chain(&kept_fresh)
+            .map(|name| (*name).to_owned())
+            .chain([staged])
+            .collect();
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn the_clean_up_age_reads_the_same_on_every_find() {
+        // The test above runs GNU find only. BSD/macOS find rounds `-mtime`
+        // ages up to whole days, so `-mtime +0` matched a second-old copy
+        // there; `-mmin +1440` means "over a day" on GNU, BSD and BusyBox.
+        let script = prepare_script();
+        assert!(script.contains("-mmin +1440"), "{script}");
+        assert!(!script.contains("-mtime"), "{script}");
+        assert!(!script.contains('*'), "rein's names only: {script}");
+    }
+
+    #[test]
+    fn a_failed_copy_deletes_its_part() {
+        // A link that drops mid-copy left tens of megabytes behind per retry.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(probe::INSTALL_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "last=\"\"; for a in \"$@\"; do last=$a; done\nexport HOME={home}\n\
+                 case \"$last\" in 'cat >'*) sh -c \"$last\"; echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255;; esac\n\
+                 exec sh -c \"$last\"",
+                home = home.display(),
+            ),
+        );
+        let target = SshTarget::parse("box").unwrap();
+        let failure = ssh
+            .upload(
+                &target,
+                b"binary-a".to_vec(),
+                "353797a12e4fbdb499f56f11b2b24ab86179b605b65b259358c00aed8b53541d",
+            )
+            .unwrap_err();
+        assert!(failure.detail.contains("Broken pipe"), "{}", failure.detail);
+        let left: Vec<String> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
     fn a_daemon_is_found_by_its_health_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1248,6 +1593,168 @@ mod tests {
         assert_eq!(health(closed, Duration::from_millis(300)), None);
     }
 
+    /// A loopback listener whose first connection gets `serve`; the socket
+    /// stays open until `serve` returns. Returns its port.
+    fn serve_once(serve: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve(socket);
+            }
+        });
+        port
+    }
+
+    const HEALTHY: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 33\r\n\r\n{\"status\":\"ok\",\"version\":\"2.7.0\"}";
+
+    /// Reads the check's request.
+    fn read_request(socket: &mut TcpStream) {
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request);
+    }
+
+    #[test]
+    fn a_check_tells_its_four_results_apart() {
+        let _ports = super::super::forward::hold_test_ports();
+        let never = || false;
+
+        // Nothing listens: refused, at once.
+        let closed = free_port(None).unwrap();
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(closed, Duration::from_secs(2), &never),
+            Probe::Closed
+        );
+        assert!(began.elapsed() < Duration::from_millis(500));
+
+        // A daemon answers.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(HEALTHY.as_bytes());
+        });
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::Up("2.7.0".into())
+        );
+
+        // A daemon that answers and keeps the connection open: up at once,
+        // not at the end of the budget.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(HEALTHY.as_bytes());
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_secs(3), &never),
+            Probe::Up("2.7.0".into())
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // Something listens and turns the check away.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ =
+                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        });
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::NoAnswer { timed_out: false }
+        );
+        let port = serve_once(drop);
+        assert_eq!(
+            probe_health(port, Duration::from_secs(2), &never),
+            Probe::NoAnswer { timed_out: false }
+        );
+
+        // Something listens and never answers: out of time, on time.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_millis(300), &never),
+            Probe::NoAnswer { timed_out: true }
+        );
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(600), "{took:?}");
+
+        // A stop during a long check.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let began = Instant::now();
+        let stop_at = began + Duration::from_millis(200);
+        assert_eq!(
+            probe_health(port, Duration::from_secs(5), &|| Instant::now() >= stop_at),
+            Probe::Cancelled
+        );
+        assert!(
+            began.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_peer_that_trickles_bytes_cannot_stretch_a_check() {
+        let _ports = super::super::forward::hold_test_ports();
+        // Every read succeeded, and the deadline was only looked at after a
+        // read that timed out, so a byte every 50 ms held the check for as
+        // long as the peer kept going.
+        let port = serve_once(|mut socket| {
+            read_request(&mut socket);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n");
+            for _ in 0..200 {
+                if socket.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let began = Instant::now();
+        assert_eq!(
+            probe_health(port, Duration::from_millis(400), &|| false),
+            Probe::NoAnswer { timed_out: true }
+        );
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(700), "{took:?}");
+    }
+
+    #[test]
+    fn only_a_refused_connection_means_nothing_listens() {
+        // A timeout on a busy computer, or a socket the system could not
+        // give, says nothing about the forward: replacing it at once tore
+        // down a working tunnel.
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            connect_failed(&Error::from(ErrorKind::ConnectionRefused)),
+            Probe::Closed
+        );
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                connect_failed(&Error::from(kind)),
+                Probe::NoConnection,
+                "{kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_kept_port_is_reused_when_free() {
         // Another test may take a port between the two calls; one of a few
@@ -1260,6 +1767,109 @@ mod tests {
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let busy = held.local_addr().unwrap().port();
         assert_ne!(free_port(Some(busy)).unwrap(), busy);
+    }
+
+    #[test]
+    fn a_timed_out_call_ends_its_proxy_helper_and_returns_at_its_deadline() {
+        // Like `ssh` through a `ProxyCommand` that ignores SIGTERM: the helper
+        // shares its standard error. Killing `ssh` alone left the helper
+        // running and the call waiting for it to close that pipe.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let ssh = fake(
+            dir.path(),
+            "ssh",
+            &format!(
+                "sh -c 'trap \"\" TERM; i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done' &\n\
+                 echo $! > {pid}\n\
+                 echo 'ssh: connecting through the proxy' >&2\n\
+                 sleep 30",
+                pid = pid_file.display(),
+            ),
+        );
+        let started = Instant::now();
+        let output = run(&ssh, &[], None, Duration::from_millis(500)).unwrap();
+        assert!(output.timed_out);
+        assert_eq!(output.code, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "returned {:?} after it started",
+            started.elapsed()
+        );
+        assert!(output.stderr.contains("connecting"), "{}", output.stderr);
+        let helper = process::tests::wait_for_pid(&pid_file);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::tests::running(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process::tests::running(helper),
+            "the proxy helper ended with ssh"
+        );
+    }
+
+    #[test]
+    fn an_ssh_that_gives_up_first_ends_its_proxy_helper_and_keeps_its_exit_code() {
+        // `ssh`'s own ConnectTimeout ends it with 255 long before rein's
+        // deadline, while a `ProxyCommand` helper that ignores SIGHUP and
+        // SIGTERM lingers holding its standard error. The call only waited
+        // for that pipe and left the helper running.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let ssh = fake(
+            dir.path(),
+            "ssh",
+            &format!(
+                "sh -c 'trap \"\" TERM HUP; i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done' &\n\
+                 echo $! > {pid}\n\
+                 echo 'ssh: connect to host box port 22: Connection timed out' >&2\n\
+                 exit 255",
+                pid = pid_file.display(),
+            ),
+        );
+        let started = Instant::now();
+        let output = run(&ssh, &[], None, Duration::from_secs(30)).unwrap();
+        assert!(!output.timed_out);
+        assert_eq!(output.code, Some(255));
+        assert!(output.stderr.contains("timed out"), "{}", output.stderr);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "returned {:?} after it started",
+            started.elapsed()
+        );
+        let helper = process::tests::wait_for_pid(&pid_file);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::tests::running(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process::tests::running(helper),
+            "the proxy helper ended with ssh"
+        );
+    }
+
+    #[test]
+    fn a_call_that_succeeds_leaves_its_group_alone() {
+        // Only a failed `ssh` (255) or a timeout ends the group: a helper a
+        // successful call leaves behind is not rein's to judge.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let program = fake(
+            dir.path(),
+            "ok",
+            &format!(
+                "sh -c 'i=0; while [ $i -lt 5 ]; do sleep 1; i=$((i+1)); done' >/dev/null 2>&1 &\n\
+                 echo $! > {pid}\necho done",
+                pid = pid_file.display(),
+            ),
+        );
+        let output = run(&program, &[], None, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout, "done\n");
+        let helper = process::tests::wait_for_pid(&pid_file);
+        assert!(process::tests::running(helper));
+        // SAFETY: ends the test's own helper.
+        unsafe { libc::kill(helper, libc::SIGKILL) };
     }
 
     #[test]
