@@ -564,6 +564,25 @@ impl ClaudeStreamParser {
         self.background.note_steer_echo();
     }
 
+    /// Claude marked one of rein's prompts done without running a turn for it
+    /// (ADR-214). Nothing else will end that prompt's turn, so it fails now:
+    /// the turn its echo opened is closed, and the failure is retryable,
+    /// since Claude never acted on the prompt.
+    pub fn prompt_not_run(&mut self) -> Vec<HarnessEvent> {
+        self.background.prompt_not_run();
+        self.state = AgentState::Error;
+        vec![
+            HarnessEvent::Error {
+                message: super::PROMPT_NOT_RUN_MESSAGE.to_owned(),
+                retryable: true,
+            },
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                usage: Usage::default(),
+            },
+        ]
+    }
+
     /// How many prompts rein wrote that Claude has not taken up yet.
     pub fn queued_prompts(&self) -> u32 {
         self.background.queued_prompts()

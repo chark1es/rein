@@ -152,6 +152,25 @@ const STRAY_LINE_LIMIT: u32 = 100;
 const PROMPT_NOT_RUN_MESSAGE: &str =
     "Claude took this message but never ran it. Send it again to retry.";
 
+/// How many written prompts the session remembers until Claude starts them.
+///
+/// A CLI that writes no `command_lifecycle` frames never clears the list, so
+/// it is bounded; rein writes one prompt per turn.
+const MAX_UNSTARTED_PROMPTS: usize = 16;
+
+/// A fresh uuid for one user frame.
+///
+/// Claude Code skips a prompt whose uuid its transcript already holds, so no
+/// write reuses one, not even a prompt written again (ADR-214).
+fn fresh_message_uuid() -> String {
+    rein_protocol::TurnId::new_uuid_v7()
+        .as_str()
+        .rsplit('_')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// The variable a resumed start sets so the CLI waits for rein's MCP server
 /// before its first request (t3code #34822), unless the person set it
 /// themselves.
@@ -677,6 +696,9 @@ struct SharedState {
     cli_mode: Option<String>,
     /// The CLI's last `api_retry` in the running turn.
     api_retry: Option<ApiRetry>,
+    /// The uuids of tagged prompts rein wrote that Claude has not started
+    /// (ADR-214), oldest first.
+    unstarted_prompts: std::collections::VecDeque<String>,
 }
 
 impl SharedState {
@@ -700,6 +722,7 @@ impl SharedState {
             permission_mode: None,
             cli_mode: None,
             api_retry: None,
+            unstarted_prompts: std::collections::VecDeque::new(),
         }
     }
 }
@@ -951,7 +974,13 @@ impl ClaudeCodeSession {
             attachments.extend(self.first_attachments.iter().cloned());
         }
 
-        let frame = build_user_frame(&input.text, &attachments, prompt_id)?;
+        // A tag asks for a uuid a rewind can name. Each write gets a fresh
+        // one: a prompt written again onto its resumed conversation under a
+        // uuid the transcript holds would be skipped (ADR-214).
+        let prompt_uuid = prompt_id
+            .filter(|id| !id.trim().is_empty())
+            .map(|_| fresh_message_uuid());
+        let frame = build_user_frame(&input.text, &attachments, prompt_uuid.as_deref())?;
         // The last kept chain entry is the boundary a truncating resume cuts
         // at. It is the previous turn's assistant reply, or the previous prompt
         // itself when that turn wrote none: cutting at an assistant-only
@@ -959,8 +988,12 @@ impl ClaudeCodeSession {
         {
             let mut state = lock(&self.shared);
             self.prompt_boundary = state.last_chain_uuid.clone();
-            if let Some(prompt_id) = prompt_id.filter(|id| !id.trim().is_empty()) {
-                state.last_chain_uuid = Some(prompt_id.to_string());
+            if let Some(uuid) = &prompt_uuid {
+                state.last_chain_uuid = Some(uuid.clone());
+                if state.unstarted_prompts.len() >= MAX_UNSTARTED_PROMPTS {
+                    state.unstarted_prompts.pop_front();
+                }
+                state.unstarted_prompts.push_back(uuid.clone());
             }
             // Counted before the write: the reply can be on stdout before
             // the write returns, and it must not read as a turn Claude
@@ -968,7 +1001,13 @@ impl ClaudeCodeSession {
             state.prompt_open = true;
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
-        self.write_frame(frame).await?;
+        if let Err(error) = self.write_frame(frame).await {
+            // Never written, so Claude can say nothing about it.
+            if let Some(uuid) = &prompt_uuid {
+                lock(&self.shared).unstarted_prompts.retain(|id| id != uuid);
+            }
+            return Err(error);
+        }
         self.mark_state(AgentState::Thinking);
         Ok(())
     }
@@ -1504,6 +1543,16 @@ fn spawn_stdout_reader(
                 )).await;
                 break 'read;
             }
+            // A prompt Claude marks done without starting never runs: its turn
+            // fails now instead of waiting out the silence watchdog (ADR-214).
+            let not_run = prompt_not_run(&line, &mut lock(&shared).unstarted_prompts);
+            if not_run {
+                tracing::warn!(
+                    target: "rein_harness::claude",
+                    "Claude completed a prompt without starting a turn for it"
+                );
+                events.extend(parser.prompt_not_run());
+            }
             if !close
                 .answer_controls(&stdin, parser.take_auto_answers(), &events_tx, &mut events)
                 .await
@@ -1694,6 +1743,54 @@ fn replayed_uuid(line: &str) -> Option<String> {
     (frame["type"] == "user" && frame["isReplay"] == true)
         .then(|| frame["uuid"].as_str().map(str::to_owned))
         .flatten()
+}
+
+/// Reads one stdout line for the lifecycle of rein's unstarted prompts.
+///
+/// `started` (or `cancelled`, `discarded`, `refused`, or a `result` naming
+/// the prompt) settles what Claude did with it. `completed` for a prompt still
+/// in the list means Claude finished it without running a turn: Claude Code
+/// 2.1.353 does this for a prompt whose uuid its transcript already holds,
+/// writing only the echo and that `completed`. Returns `true` then. The echo
+/// alone proves nothing: it comes in that case too.
+fn prompt_not_run(line: &str, unstarted: &mut std::collections::VecDeque<String>) -> bool {
+    if unstarted.is_empty() || !unstarted.iter().any(|id| line.contains(id.as_str())) {
+        return false;
+    }
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match frame["type"].as_str() {
+        Some("command_lifecycle") => {
+            let Some(at) = frame["command_uuid"]
+                .as_str()
+                .and_then(|id| unstarted.iter().position(|known| known == id))
+            else {
+                return false;
+            };
+            match frame["state"].as_str() {
+                Some("completed") => {
+                    unstarted.remove(at);
+                    true
+                }
+                Some("started" | "cancelled" | "discarded" | "refused") => {
+                    unstarted.remove(at);
+                    false
+                }
+                _ => false,
+            }
+        }
+        Some("result") => {
+            unstarted.retain(|id| {
+                frame["user_message_uuid"] != id.as_str()
+                    && !frame["user_message_uuids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|value| value == id.as_str()))
+            });
+            false
+        }
+        _ => false,
+    }
 }
 
 // A command can complete without ever being started. Only its own
