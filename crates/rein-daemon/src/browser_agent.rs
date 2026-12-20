@@ -106,6 +106,9 @@ struct State {
     pending: HashMap<u64, Pending>,
     /// The tabs each thread's agents opened, with the connection that holds each.
     tabs: HashMap<ThreadId, HashMap<String, u64>>,
+    /// Each thread's opens sent and not yet answered: they hold a slot under
+    /// [`MAX_AGENT_TABS`], so parallel opens cannot all pass the check.
+    opening: HashMap<ThreadId, usize>,
     /// Connections that read the setting or host tabs: they hear when it changes.
     watchers: HashMap<u64, mpsc::Sender<Outbound>>,
 }
@@ -117,6 +120,16 @@ impl State {
             tabs.retain(|_, holder| *holder != connection);
             !tabs.is_empty()
         });
+    }
+
+    /// Releases one of `thread`'s open slots.
+    fn release_opening(&mut self, thread: &ThreadId) {
+        if let Some(count) = self.opening.get_mut(thread) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.opening.remove(thread);
+            }
+        }
     }
 
     fn drop_tab(&mut self, thread: &ThreadId, tab: &str) {
@@ -323,7 +336,9 @@ impl BrowserAgentService {
                     }
                 }
                 None => {
-                    if state.tabs.get(thread).map_or(0, HashMap::len) >= MAX_AGENT_TABS {
+                    let held = state.tabs.get(thread).map_or(0, HashMap::len)
+                        + state.opening.get(thread).copied().unwrap_or(0);
+                    if held >= MAX_AGENT_TABS {
                         return Err(CallError::TooManyTabs);
                     }
                     let Some(host) = state.hosts.last() else {
@@ -334,7 +349,18 @@ impl BrowserAgentService {
             };
             let (connection, tx) = (host.connection, host.tx.clone());
             state.pending.insert(call_id, Pending { connection, reply });
+            if op.tab().is_none() {
+                *state.opening.entry(thread.clone()).or_default() += 1;
+            }
             (connection, tx)
+        };
+        // Whatever ends this call (an answer, a timeout, a lost host, or the
+        // agent's tool call being dropped mid-wait by Stop) releases its
+        // pending entry and its open slot.
+        let _waiting = Waiting {
+            service: self,
+            call_id,
+            opening: op.tab().is_none().then(|| thread.clone()),
         };
         let frame = ServerFrame::BrowserCall {
             call_id,
@@ -346,16 +372,12 @@ impl BrowserAgentService {
             Err(_) => false,
         };
         if !sent {
-            self.lock().pending.remove(&call_id);
             return Err(CallError::HostGone);
         }
         let result = match tokio::time::timeout(CALL_WAIT, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => return Err(CallError::HostGone),
-            Err(_) => {
-                self.lock().pending.remove(&call_id);
-                return Err(CallError::TimedOut);
-            }
+            Err(_) => return Err(CallError::TimedOut),
         };
         self.record(thread, connection, &op, &result);
         Ok(result)
@@ -394,6 +416,24 @@ impl BrowserAgentService {
         };
         if let Some(tab) = gone {
             state.drop_tab(thread, tab);
+        }
+    }
+}
+
+/// One call waiting for its reply; dropping it (however the call ends)
+/// forgets the pending entry and releases the thread's open slot.
+struct Waiting<'a> {
+    service: &'a BrowserAgentService,
+    call_id: u64,
+    opening: Option<ThreadId>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut state = self.service.lock();
+        state.pending.remove(&self.call_id);
+        if let Some(thread) = &self.opening {
+            state.release_opening(thread);
         }
     }
 }
@@ -730,6 +770,78 @@ mod tests {
             image: None,
             image_type: None,
         }
+    }
+
+    /// Opens sent side by side each hold a slot: with three tabs open, two
+    /// parallel opens let only one through. They used to both pass the
+    /// check and open a fifth tab.
+    #[tokio::test]
+    async fn parallel_opens_reserve_their_slot_before_they_are_sent() {
+        let (_dir, service) = service(true);
+        let connection = service.connection_id();
+        let (tx, mut rx) = mpsc::channel(16);
+        service.host(connection, tx);
+        let t1 = thread("t1");
+        {
+            let mut state = service.lock();
+            let tabs = state.tabs.entry(t1.clone()).or_default();
+            for tab in ["a", "b", "c"] {
+                tabs.insert(tab.into(), connection);
+            }
+        }
+        let open = || BrowserOp::Open {
+            url: "http://localhost:5173/".into(),
+        };
+        let first = service.call(&t1, open());
+        let second = service.call(&t1, open());
+        let answer = async {
+            // Answer the one open that was sent, after both were asked.
+            let Some(Outbound::Text(text)) = rx.recv().await else {
+                panic!("no call sent");
+            };
+            let ServerFrame::BrowserCall { call_id, .. } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("not a call");
+            };
+            assert!(service.reply(connection, call_id, opened("d")));
+        };
+        let (first, second, ()) = tokio::join!(first, second, answer);
+        let results = [first, second];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(CallError::TooManyTabs)))
+                .count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(service.lock().tabs[&t1].len(), 4);
+        assert!(service.lock().opening.is_empty());
+        assert!(rx.try_recv().is_err(), "the refused open was never sent");
+    }
+
+    /// A call dropped while it waits (Stop cancels the agent's tool call)
+    /// leaves no pending entry and gives its open slot back.
+    #[tokio::test]
+    async fn a_dropped_call_forgets_its_pending_entry_and_slot() {
+        let (_dir, service) = service(true);
+        let connection = service.connection_id();
+        let (tx, mut rx) = mpsc::channel(16);
+        service.host(connection, tx);
+        let t1 = thread("t1");
+        let call = service.call(
+            &t1,
+            BrowserOp::Open {
+                url: "http://localhost:5173/".into(),
+            },
+        );
+        tokio::select! {
+            _ = call => panic!("nobody answered"),
+            sent = rx.recv() => assert!(sent.is_some()),
+        }
+        let state = service.lock();
+        assert!(state.pending.is_empty(), "the dropped call's entry is gone");
+        assert!(state.opening.is_empty(), "its slot is free again");
     }
 
     #[test]

@@ -20,6 +20,7 @@ import {
   deregisterDeviceAlertsOnSignOut,
   forgetDeviceAlertsOfDeletedAccount,
 } from "@/features/notifications/devicePush";
+import { dropFailedRecording } from "@/features/voice/dictationStore";
 import type {
   ConnectDevice,
   ConnectDeviceKind,
@@ -2121,6 +2122,8 @@ function endLocalSession(): void {
   // bytes kept with drafts; the drafts keep their references.
   clearBlobCache();
   forgetSpareBytes();
+  // A recording kept for dictation's Try again was said in this account.
+  dropFailedRecording();
   forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();

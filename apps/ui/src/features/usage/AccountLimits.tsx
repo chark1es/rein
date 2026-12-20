@@ -478,12 +478,20 @@ function AccountMeta({
     items.push(<span key="disabled">{t("accountLimits.disabled")}</span>);
   }
   if (staleAt && account.state !== "disabled") {
+    const time = absoluteDateTime(staleAt);
+    // This machine's own last good read standing in for one that just
+    // failed: say so, and why, rather than blame a machine that did not
+    // share.
+    const label = isLocalStandIn(account) ? (
+      <span className="q-acct-seen">
+        <span>{t("accountLimits.standInHint", { time })}</span>
+        {account.detail ? <span>{account.detail}</span> : null}
+      </span>
+    ) : (
+      t("accountLimits.staleHint", { time })
+    );
     items.push(
-      <Tip
-        key="stale"
-        type="description"
-        label={t("accountLimits.staleHint", { time: absoluteDateTime(staleAt) })}
-      >
+      <Tip key="stale" type="description" label={label}>
         <span>{t("accountLimits.observed", { when: formatRelativeTime(staleAt, now) })}</span>
       </Tip>,
     );
@@ -503,6 +511,15 @@ function AccountMeta({
   }
   if (items.length === 0) return null;
   return <span className="meta">{items}</span>;
+}
+
+/**
+ * Whether a stale row is this machine's own last good read standing in for
+ * a read that just failed (another machine's old snapshot is stale for a
+ * different reason).
+ */
+export function isLocalStandIn(account: AccountLimit): boolean {
+  return account.stale && account.state === "ok" && account.read_on?.local === true;
 }
 
 /** Readings this far apart are dated separately. */

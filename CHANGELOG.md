@@ -113,6 +113,26 @@ All notable changes to rein are recorded here. The format follows
   UTF-8 character continues correctly instead of printing as stray text, and a synchronized
   update in progress is no longer missing from the screen. Scrollback is now also bounded by
   memory (16 MiB per terminal), so a very wide terminal keeps fewer than 5,000 lines (ADR-197).
+- **A slow agent CLI is no longer reported as "not installed".** When Claude Code, Codex, OpenCode
+  or Antigravity takes too long to report its version as a thread starts (the first run after an
+  update while antivirus scans it, a busy computer, a version manager on a slow disk), rein gives
+  it up to 30 seconds; if that copy is still slow, rein starts the copy it found before (with
+  version-dependent extras off after an update), never another copy that failed. If it still cannot
+  tell, the thread says the CLI is slow and to try again, not that it is missing.
+- **One computer on a newer rein no longer hides every computer's account limits.** A harness,
+  state or window kind this rein does not know yet is left out on its own, and the rest of that
+  computer's limits, and every other computer's, still show. The same holds for the computer list.
+- **One failed limits read no longer blanks an account's bars.** The last good reading stays,
+  marked "Couldn't read just now", until the retry answers; a second failure in a row shows the
+  error. Other computers see it as stale too, never as a fresh reading.
+- **A failed dictation keeps your recording.** When the host cannot transcribe for a reason that
+  may pass (including the connection dropping mid-upload), the note offers **Try again**, which
+  sends the same recording again, and for ten minutes the microphone does the same; a rejected key
+  or missing settings still points at Settings → Voice.
+- **Browser tabs for agents stay within the four-tab limit** when an agent opens several at once,
+  and a call cancelled by Stop no longer leaves a waiting entry behind.
+- **An ACP agent command like `~/.local/bin/agent` is found** in your home folder instead of
+  showing as unavailable, and Settings now accepts it.
 - **Phone alerts arrive once, survive a push-provider blip, and an answered approval stops
   buzzing.** Connect now sends to all of an account's phones at the same time, so one phone whose
   route to Apple or Google hangs no longer delays the others by up to a minute, and a request that

@@ -1,7 +1,9 @@
-import { toProtoError } from "@/lib/client/errors";
+import type { ProtoError } from "@/gen";
+import { clientSource, toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 
 import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
+import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationEngine,
   markBrowserSpeechBroken,
@@ -30,8 +32,21 @@ export type DictationFailure =
   | { kind: "interrupted" }
   /** The browser's speech service did not answer. */
   | { kind: "service" }
-  /** The host could not transcribe; its own words say why. */
-  | { kind: "host"; message: string; hint: string | null };
+  /**
+   * The host could not transcribe; its own words say why. `recording` is
+   * what was recorded, kept so it can be sent again (Try again) without
+   * recording it again, only for a failure that may pass (a timeout, a lost
+   * connection, a provider or server error); `null` when sending it again
+   * cannot help (it was empty, too large, or the settings or key are wrong).
+   */
+  | { kind: "host"; message: string; hint: string | null; recording: Blob | null }
+  /** The recording is larger than the host transcribes; nothing is kept. */
+  | { kind: "tooLarge" }
+  /**
+   * The connection went away while a finished recording was on its way to
+   * the host: it is kept so it can be sent again once the host is back.
+   */
+  | { kind: "disconnected"; recording: Blob };
 
 export type DictationCallbacks = {
   onPhase: (phase: DictationPhase) => void;
@@ -46,7 +61,33 @@ export type DictationSession = {
   finish: () => void;
   /** Stops at once and delivers nothing. */
   discard: () => void;
+  /**
+   * The connection went away. A recording still being made is discarded;
+   * one already finished and on its way to the host fails as
+   * `disconnected`, keeping the audio, instead of being lost.
+   */
+  suspend: () => void;
 };
+
+/**
+ * Whether a failed transcription may succeed if the same recording is sent
+ * again: the request timed out or the connection dropped (a client-side
+ * error other than sign-in), or the host or its provider failed (`internal`,
+ * `rate_limited`, `origin_unavailable`, `delivery_unclear`). Settings and
+ * key problems (`unsupported`, `not_found`, `invalid_request`,
+ * `unauthorized`, `forbidden`) fail the same way again.
+ */
+export function transientTranscribeError(error: ProtoError): boolean {
+  const client = clientSource(error);
+  if (client) {
+    return !["unauthorized", "forbidden", "sessionExpired", "relaySignedOut", "notPaired"].includes(
+      client.kind,
+    );
+  }
+  return ["internal", "rate_limited", "origin_unavailable", "delivery_unclear"].includes(
+    error.code,
+  );
+}
 
 /** Starts a session on `engine`. Callbacks stop once it finishes or is discarded. */
 export function startDictation(
@@ -89,7 +130,7 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
   const Ctor = speechRecognitionCtor();
   if (!Ctor) {
     queueMicrotask(() => out.fail({ kind: "service" }));
-    return { finish: () => undefined, discard: () => out.end() };
+    return { finish: () => undefined, discard: () => out.end(), suspend: () => out.end() };
   }
   const recognition: SpeechRecognitionLike = new Ctor();
   recognition.lang = language;
@@ -152,6 +193,8 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
       out.end();
       recognition.abort();
     },
+    // The browser's own service has no host connection to lose.
+    suspend() {},
   };
 }
 
@@ -186,6 +229,97 @@ function discardOnHost(blob: string): void {
     .catch(() => undefined);
 }
 
+/** Uploads `recording` and asks the host to transcribe it. */
+async function transcribeOnHost(
+  recording: Blob,
+  out: ReturnType<typeof guard>,
+  onUploader: (uploader: AttachmentUploader) => void,
+): Promise<void> {
+  out.phase("transcribing");
+  if (recording.size === 0) {
+    out.text("");
+    return;
+  }
+  if (recording.size > MAX_DICTATION_BYTES) {
+    // The host refuses it every time: neither uploaded nor kept.
+    out.fail({ kind: "tooLarge" });
+    return;
+  }
+  const type = recording.type || "audio/webm";
+  const extension = type.includes("mp4") ? "mp4" : type.includes("ogg") ? "ogg" : "webm";
+  const file = new File([recording], `dictation.${extension}`, { type });
+  const client = getClient();
+  const uploader = new AttachmentUploader(client, file);
+  onUploader(uploader);
+  try {
+    const blob = await uploader.start();
+    if (out.over) {
+      // Discarded while the upload was finishing: the host has the
+      // recording now and nothing will ask it to transcribe, so tell it to
+      // delete it rather than leave it for the daily sweep.
+      if (blob) discardOnHost(blob.id);
+      return;
+    }
+    if (!blob) {
+      const failure = uploader.getSnapshot().failure;
+      const described = failure ? describeUploadFailure(failure, file.name) : null;
+      // An upload refused for its size or name fails the same way again;
+      // one that broke on the way (a lost connection, an unanswered chunk)
+      // may not.
+      const hopeless = failure != null && failure.kind !== "error";
+      out.fail({
+        kind: "host",
+        message: described?.message ?? "",
+        hint: described?.hint ?? null,
+        recording: hopeless ? null : recording,
+      });
+      return;
+    }
+    const response = await client.request(
+      { type: "transcribe_audio", blob: blob.id },
+      { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
+    );
+    out.text(response.type === "transcription" ? response.text : "");
+  } catch (error) {
+    // The host deletes its copy whether or not the provider answered, so a
+    // retry uploads this one again.
+    const proto = toProtoError(error);
+    out.fail({
+      kind: "host",
+      message: proto.message,
+      hint: proto.hint ?? null,
+      recording: transientTranscribeError(proto) ? recording : null,
+    });
+  }
+}
+
+/**
+ * Sends a recording whose transcription failed to the host again, without
+ * recording anything. Callbacks behave as for a recording session that has
+ * just been stopped.
+ */
+export function retryTranscription(
+  recording: Blob,
+  callbacks: DictationCallbacks,
+): DictationSession {
+  const out = guard(callbacks);
+  const upload: { current: AttachmentUploader | null } = { current: null };
+  void transcribeOnHost(recording, out, (started) => {
+    upload.current = started;
+  });
+  return {
+    finish: () => undefined,
+    discard() {
+      out.end();
+      upload.current?.cancel();
+    },
+    suspend() {
+      upload.current?.cancel();
+      out.fail({ kind: "disconnected", recording });
+    },
+  };
+}
+
 function startHostSession(callbacks: DictationCallbacks): DictationSession {
   const out = guard(callbacks);
   let stream: MediaStream | null = null;
@@ -193,6 +327,8 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
   let uploader: AttachmentUploader | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopRequested = false;
+  /** The finished recording, once it is on its way to the host. */
+  let finished: Blob | null = null;
   const chunks: Blob[] = [];
 
   const release = () => {
@@ -201,45 +337,11 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     stream = null;
   };
 
-  const transcribe = async (recording: Blob) => {
-    out.phase("transcribing");
-    if (recording.size === 0) {
-      out.text("");
-      return;
-    }
-    const type = recording.type || "audio/webm";
-    const extension = type.includes("mp4") ? "mp4" : type.includes("ogg") ? "ogg" : "webm";
-    const file = new File([recording], `dictation.${extension}`, { type });
-    const client = getClient();
-    uploader = new AttachmentUploader(client, file);
-    try {
-      const blob = await uploader.start();
-      if (out.over) {
-        // Discarded while the upload was finishing: the host has the
-        // recording now and nothing will ask it to transcribe, so tell it to
-        // delete it rather than leave it for the daily sweep.
-        if (blob) discardOnHost(blob.id);
-        return;
-      }
-      if (!blob) {
-        const failure = uploader.getSnapshot().failure;
-        const described = failure ? describeUploadFailure(failure, file.name) : null;
-        out.fail({
-          kind: "host",
-          message: described?.message ?? "",
-          hint: described?.hint ?? null,
-        });
-        return;
-      }
-      const response = await client.request(
-        { type: "transcribe_audio", blob: blob.id },
-        { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
-      );
-      out.text(response.type === "transcription" ? response.text : "");
-    } catch (error) {
-      const proto = toProtoError(error);
-      out.fail({ kind: "host", message: proto.message, hint: proto.hint ?? null });
-    }
+  const transcribe = (recording: Blob) => {
+    finished = recording;
+    return transcribeOnHost(recording, out, (started) => {
+      uploader = started;
+    });
   };
 
   const stop = () => {
@@ -334,6 +436,18 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       uploader?.cancel();
       stop();
       release();
+    },
+    suspend() {
+      const recording = finished;
+      if (!recording) {
+        // Still recording: nothing finished to keep; stop cleanly.
+        out.end();
+        stop();
+        release();
+        return;
+      }
+      uploader?.cancel();
+      out.fail({ kind: "disconnected", recording });
     },
   };
 }

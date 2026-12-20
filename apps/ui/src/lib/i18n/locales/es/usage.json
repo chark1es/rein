@@ -272,6 +272,7 @@
     "alsoOnVia": "También en {{machines}} y vía {{proxies}}",
     "readOn": "{{machine}}: leído {{when}}",
     "staleHint": "Compartido por última vez {{time}}. Esa máquina no ha enviado una lectura más reciente.",
+    "standInHint": "No se pudo leer ahora; se muestra la lectura de {{time}}.",
     "remote": {
       "signed_out": "Solo se muestra esta máquina — inicia sesión en Connect para incluir tus otras máquinas",
       "unreachable": "No se pudo contactar con Connect; solo se muestra esta máquina",

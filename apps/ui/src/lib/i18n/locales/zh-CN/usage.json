@@ -254,6 +254,7 @@
     "alsoOnVia": "也在 {{machines}}，并经由 {{proxies}}",
     "readOn": "{{machine}}：{{when}}读取",
     "staleHint": "最后一次共享于 {{time}}。那台机器之后没有发送新的读数。",
+    "standInHint": "暂时无法读取；显示的是 {{time}} 的读数。",
     "remote": {
       "signed_out": "仅显示本机 — 登录 Connect 即可包含你的其他机器",
       "unreachable": "无法连接 Connect，仅显示本机",
