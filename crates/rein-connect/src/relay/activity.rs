@@ -321,6 +321,9 @@ pub async fn drain<L, LF, P, F>(
 mod tests {
     use super::*;
 
+    /// Each rate-limit notice a drain sends: the retry delay and the socket it went to.
+    type LimitedLog = Arc<Mutex<Vec<(Duration, Option<Uuid>)>>>;
+
     fn activity(thread: &str, transition: &str) -> AgentActivity {
         AgentActivity {
             thread_id: rein_protocol::ThreadId::new(thread),
@@ -470,7 +473,7 @@ mod tests {
         rate: &Arc<RateLimiter>,
         limit: u32,
         seen: &Arc<Mutex<Vec<(String, String)>>>,
-        limited: &Arc<Mutex<Vec<(Duration, Option<Uuid>)>>>,
+        limited: &LimitedLog,
     ) -> tokio::task::JoinHandle<()> {
         let (hub, rate, seen, limited) = (
             Arc::clone(hub),
