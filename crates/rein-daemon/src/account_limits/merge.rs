@@ -128,6 +128,7 @@ pub fn merge(
 fn entry(mut source: AccountLimitSource, machine: AccountLimitMachine, stale: bool) -> Entry {
     source.stale = stale;
     for account in &mut source.accounts {
+        restore_stand_in(account);
         // A snapshot never carries another machine's merge.
         account.also_in.clear();
         account.machines = vec![AccountLimitMachine {
@@ -138,13 +139,33 @@ fn entry(mut source: AccountLimitSource, machine: AccountLimitMachine, stale: bo
             observed_at: reading_time(account).unwrap_or(account.checked_at),
             ..machine.clone()
         });
-        account.stale = stale;
+        // A local account may already be a last good read standing in for a
+        // failed one (stale on its own).
+        account.stale |= stale;
     }
     Entry {
         had_accounts: !source.accounts.is_empty(),
         source,
         machine,
         removed: false,
+    }
+}
+
+/// Puts back a shared stand-in: another machine's last good read that
+/// stands in for its failed one travels as an error row with its bars in
+/// `last_good_windows` (so an older reader shows the failure). Read here, it
+/// is that machine's last good reading again, marked stale, and still names
+/// the failure in `detail`.
+fn restore_stand_in(account: &mut AccountLimit) {
+    if account.last_good_windows.is_empty() {
+        return;
+    }
+    if account.state == AccountLimitState::Error && account.windows.is_empty() {
+        account.windows = std::mem::take(&mut account.last_good_windows);
+        account.state = AccountLimitState::Ok;
+        account.stale = true;
+    } else {
+        account.last_good_windows.clear();
     }
 }
 
@@ -683,6 +704,135 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Reads a remote snapshot's report the way the daemon reads connect's
+    /// reply: leniently.
+    fn lenient(value: serde_json::Value) -> AccountLimitsReport {
+        AccountLimitsReport::from_value_lenient(value)
+            .expect("readable")
+            .0
+    }
+
+    /// A newer machine's listing of a hub left a credential out because
+    /// this build cannot read it: that listing is partial, so the credential
+    /// an older listing of the same hub had is still shown, not taken as
+    /// removed.
+    #[test]
+    fn a_listing_that_lost_unreadable_credentials_removes_nothing() {
+        let older = snapshot(
+            "orion",
+            vec![proxy(
+                "p",
+                Some("hub-1"),
+                vec![account("c1", None, 10.0, 0), account("c2", None, 20.0, 0)],
+            )],
+        );
+        let newer_report = lenient(serde_json::json!({"sources": [{
+            "id": "p", "kind": "proxy", "label": "p", "hub": "hub-1",
+            "checked_at": at(5),
+            "accounts": [
+                {"id": "c1", "provider": "codex", "checked_at": at(5),
+                 "windows": [{"id": "five_hour", "used_percent": 11.0}]},
+                {"id": "c2", "provider": "codex", "state": "paused", "checked_at": at(5)}
+            ]
+        }]}));
+        assert!(newer_report.sources[0].partial);
+        let newer = AccountLimitsMachineSnapshot {
+            report: newer_report,
+            ..snapshot("vega", Vec::new())
+        };
+        let merged = merge(&report(Vec::new()), &this(), &[older, newer], None);
+        let accounts: Vec<_> = merged
+            .sources
+            .iter()
+            .flat_map(|source| source.accounts.iter().map(|account| account.id.as_str()))
+            .collect();
+        assert!(accounts.contains(&"c2"), "c2 is not removed: {accounts:?}");
+        assert!(accounts.contains(&"c1"));
+    }
+
+    /// One machine's newer reading of an account whose every window this
+    /// build cannot read does not replace another machine's usable bars;
+    /// a newer reading with some readable windows does.
+    #[test]
+    fn an_unreadable_reading_does_not_replace_usable_bars() {
+        let one = codex_identity(&address("one"), None);
+        let older = snapshot(
+            "orion",
+            vec![local(vec![account("codex", one.clone(), 10.0, 0)])],
+        );
+        let newer = |windows: serde_json::Value| AccountLimitsMachineSnapshot {
+            report: lenient(serde_json::json!({"sources": [{
+                "id": "local", "checked_at": at(5),
+                "accounts": [{"id": "codex", "provider": "codex", "harness": "codex",
+                    "identity": one, "checked_at": at(5), "windows": windows}]
+            }]})),
+            ..snapshot("vega", Vec::new())
+        };
+        let shown = |remote: AccountLimitsMachineSnapshot| {
+            let merged = merge(&report(Vec::new()), &this(), &[older.clone(), remote], None);
+            let accounts: Vec<_> = merged
+                .sources
+                .into_iter()
+                .flat_map(|source| source.accounts)
+                .collect();
+            assert_eq!(accounts.len(), 1, "one account: {accounts:?}");
+            accounts.into_iter().next().expect("one")
+        };
+
+        let all_unreadable = shown(newer(serde_json::json!([
+            {"id": "five_hour", "kind": "session", "used_percent": "lots"}
+        ])));
+        assert_eq!(all_unreadable.state, AccountLimitState::Ok);
+        assert_eq!(all_unreadable.windows[0].used_percent, Some(10.0));
+        assert_eq!(
+            all_unreadable.read_on.map(|on| on.label),
+            Some("orion".to_owned())
+        );
+
+        let mixed = shown(newer(serde_json::json!([
+            {"id": "five_hour", "kind": "session", "used_percent": "lots"},
+            {"id": "seven_day", "kind": "a_new_kind", "used_percent": 30.0}
+        ])));
+        assert_eq!(mixed.state, AccountLimitState::Ok);
+        assert_eq!(mixed.windows.len(), 1);
+        assert_eq!(mixed.windows[0].used_percent, Some(30.0));
+        assert_eq!(mixed.read_on.map(|on| on.label), Some("vega".to_owned()));
+    }
+
+    /// Another machine's stand-in arrives as an error row carrying its last
+    /// good bars: this build shows those bars, marked stale, with the
+    /// failure in `detail`. Without the bars (an older connect dropped the
+    /// field) it stays an error row, never fresh bars.
+    #[test]
+    fn a_shared_stand_in_is_shown_stale() {
+        let one = codex_identity(&address("one"), None);
+        let mut row = account("codex", one, 40.0, 0);
+        row.last_good_windows = std::mem::take(&mut row.windows);
+        row.state = AccountLimitState::Error;
+        row.detail = Some("the CLI did not report its limits".into());
+        row.stale = true;
+        let shown = |row: AccountLimit| {
+            let remote = snapshot("orion", vec![local(vec![row])]);
+            merge(&report(Vec::new()), &this(), &[remote], None).sources[0].accounts[0].clone()
+        };
+
+        let restored = shown(row.clone());
+        assert_eq!(restored.state, AccountLimitState::Ok);
+        assert!(restored.stale);
+        assert_eq!(restored.windows[0].used_percent, Some(40.0));
+        assert!(restored.last_good_windows.is_empty());
+        assert_eq!(
+            restored.detail.as_deref(),
+            Some("the CLI did not report its limits")
+        );
+
+        let mut dropped = row;
+        dropped.last_good_windows.clear();
+        let error = shown(dropped);
+        assert_eq!(error.state, AccountLimitState::Error);
+        assert!(error.windows.is_empty());
     }
 
     #[test]

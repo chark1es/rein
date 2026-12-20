@@ -15,7 +15,7 @@ an ACP agent: you install it, keep it current and manage its credentials. Settin
 2. Choose **Add ACP agent** and fill in:
    - **Display name** — what the picker and Settings show.
    - **Instance id** — a lowercase slug, unique on this host (`deepseek`, `my-agent`).
-   - **Command** — an executable name resolved on `PATH`, or an absolute path.
+   - **Command** — an executable name resolved on `PATH`, an absolute path, or a path from your home folder (`~/bin/agent`).
    - **Arguments** — one literal argument per row.
    - **Environment** — optional extra variables, one row per `NAME=value`.
    - **Working directory** — the thread workspace (default), or one fixed absolute path.
@@ -47,6 +47,8 @@ For an executable called `dsh` that takes `--profile acp`:
   syntax. A path with spaces works; a command that needs shell parsing does not.
 - **From an absolute path.** The command is resolved once, before the child starts: an absolute
   configured path that is an executable file, or a name found through an absolute `PATH` entry.
+  A path starting with `~/` (or `~\` on Windows) is read from your home folder, as you would
+  type it in a shell; nothing else is expanded.
   Relative `PATH` entries are ignored, because the child starts in the thread workspace. On Windows
   `.bat` and `.cmd` files are refused: they only run through `cmd.exe`, and rein never uses one.
 - **In its own process group.** Interrupt and shutdown reach the tools the agent started, exactly as
@@ -250,5 +252,7 @@ daemon's ACP error.
 
 The form accepts either platform's absolute path form (`/dir`, `C:\dir`, or a UNC share) because the
 daemon that validates it may run on a different platform than the browser or phone you configured
-it from; the daemon has the final say. The display-name cap counts characters, not bytes, on both
+it from; the daemon has the final say. The same holds for a command from the home folder: the form
+accepts `~/…` and `~\…`, and a daemon on Linux or macOS refuses `~\…`, where a backslash is part of
+a file name. The display-name cap counts characters, not bytes, on both
 sides.

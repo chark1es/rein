@@ -29,10 +29,10 @@ vi.mock("@/lib/store/appStore", () => ({
   },
 }));
 
+import { failedRecordingScope, keepFailedRecording } from "@/features/voice/dictationStore";
 import { readBootConfig } from "@/lib/client/config";
 import { machineSessionKeys } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
-
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
 import { setConnectClient } from "./session";
@@ -141,6 +141,15 @@ describe("leaving the account", () => {
     }
     expect(order).toEqual(["teardown before 0 restarts"]);
     expect(getRemoteState().phase).toBe("signed_out");
+  });
+
+  it("drops a dictation recording kept for Try again", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 204 })));
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    keepFailedRecording(new Blob(["audio"]), "host/thread-a");
+    expect(failedRecordingScope()).toBe("host/thread-a");
+    await signOut();
+    expect(failedRecordingScope()).toBeNull();
   });
 });
 

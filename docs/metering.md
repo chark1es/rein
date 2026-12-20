@@ -352,6 +352,32 @@ failing and never retrying a permanent one (an expired sign-in, a rejected key,
 a too-old CLI), and pushes each report as an `AccountLimitsChanged` frame
 (ADR-065).
 
+A local read that fails once after a good one (a CLI slow to start, a provider
+blip, or Codex and OpenCode Go answering with an error row a retry may fix)
+keeps that account's last good bars until the retry 30 s later answers. The row
+is dated, and its note says "Couldn't read just now; showing the reading from
+…" with why the new read failed. A second failure in a row, a window that has
+reset since the good read, a failed read that names another account, or a CLI
+that is no longer installed shows the error (or nothing) instead. A failure that
+needs you (signed out, too old, a rejected key) shows at once.
+
+Other computers get such a stand-in as an error row that carries the old bars
+separately: a computer on this rein or newer shows them, marked stale; an older
+one shows the failure, never the old bars as if they were new.
+
+A computer on a newer rein may report a harness, account state or window kind
+this one does not know yet. A window of an unknown kind still shows, under its
+own label. Any other item this rein cannot read is left out on its own, and
+logged as a count only (never a machine name or other value), so every other
+computer's limits still show instead of the whole list failing as "an
+unreadable reply". A proxy whose newer listing lost a credential that way is
+treated as incomplete, so the credential is not taken as removed; an account
+whose every window was unreadable says so instead of "No limits reported", and
+another computer's readable reading of it is shown first. rein-connect checks a
+push the same tolerant way and stores it as sent (only its size caps applied,
+and what belongs to other machines cleared), so a computer on the newer rein
+still gets every item.
+
 ### Scheduling
 
 - **Known reset inside `max_wait`**: resume exactly at the reset plus
