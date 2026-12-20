@@ -1043,7 +1043,7 @@
       "nameOneLine": "The display name must be one line.",
       "commandRequired": "A command is required.",
       "commandOneLine": "The command must be one line.",
-      "commandPath": "Use an executable name on PATH, or an absolute path.",
+      "commandPath": "Use an executable name on PATH, an absolute path, or a path from your home folder such as ~/bin/agent.",
       "argNul": "Argument {{row}} contains a NUL byte.",
       "envName": "Environment row {{row}} needs a name like NAME or NAME_2.",
       "envNul": "Environment row {{row}} contains a NUL byte.",

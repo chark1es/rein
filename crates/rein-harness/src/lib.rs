@@ -65,7 +65,8 @@ pub use controls::{
 };
 
 pub use acp_agent::{
-    AcpAgentConfigSource, GenericAcpHarness, StaticAcpAgents, probe_acp_agent, resolve_acp_command,
+    AcpAgentConfigSource, GenericAcpHarness, StaticAcpAgents, is_home_relative_command,
+    probe_acp_agent, resolve_acp_command,
 };
 pub use antigravity::{
     AgyStreamParser, AntigravityHarness, ENV_AGY_MODE, ENV_AGY_PATH, ENV_AGY_TRANSPORT,

@@ -1053,7 +1053,7 @@
       "nameOneLine": "El nombre visible debe ocupar una sola línea.",
       "commandRequired": "Se necesita un comando.",
       "commandOneLine": "El comando debe ocupar una sola línea.",
-      "commandPath": "Usa un ejecutable en el PATH o una ruta absoluta.",
+      "commandPath": "Usa un ejecutable en el PATH, una ruta absoluta o una ruta desde tu carpeta personal, como ~/bin/agent.",
       "argNul": "El argumento {{row}} contiene un byte NUL.",
       "envName": "La fila de entorno {{row}} necesita un nombre como NAME o NAME_2.",
       "envNul": "La fila de entorno {{row}} contiene un byte NUL.",

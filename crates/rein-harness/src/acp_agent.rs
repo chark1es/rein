@@ -315,11 +315,25 @@ pub(crate) fn resolve_acp_command_in(
 /// `~\bin\agent` on Windows), or `None` for any other command. `~user/` is
 /// not expanded.
 fn home_relative(command: &str) -> Option<&str> {
+    home_relative_for(command, cfg!(windows))
+}
+
+/// [`home_relative`] for a chosen platform, so both forms are testable on
+/// every host. On Unix a backslash is an ordinary file-name character, so
+/// `~\bin` there is a relative name, not the home folder.
+fn home_relative_for(command: &str, windows: bool) -> Option<&str> {
     let rest = command.strip_prefix('~')?;
     let rest = rest
         .strip_prefix('/')
-        .or_else(|| cfg!(windows).then(|| rest.strip_prefix('\\')).flatten())?;
+        .or_else(|| windows.then(|| rest.strip_prefix('\\')).flatten())?;
     (!rest.is_empty()).then_some(rest)
+}
+
+/// Whether a configured ACP command is written from the home folder
+/// (`~/bin/agent`, or `~\bin\agent` on Windows). The daemon's validator
+/// accepts these next to absolute paths; [`resolve_acp_command`] expands them.
+pub fn is_home_relative_command(command: &str) -> bool {
+    home_relative(command.trim()).is_some()
 }
 
 /// Whether this is a Windows command script rather than an executable.
@@ -648,6 +662,45 @@ mod tests {
         assert_eq!(home_relative("~"), None);
         assert_eq!(home_relative("~other/agent"), None);
         assert_eq!(home_relative("bin/~/agent"), None);
+    }
+
+    /// A home-folder command may contain spaces, and `~\` means home only on
+    /// Windows (on Unix a backslash is part of a file name).
+    #[test]
+    fn home_prefixes_by_platform() {
+        assert_eq!(
+            home_relative_for("~/My Tools/agent", false),
+            Some("My Tools/agent")
+        );
+        assert_eq!(
+            home_relative_for("~/My Tools/agent", true),
+            Some("My Tools/agent")
+        );
+        assert_eq!(
+            home_relative_for("~\\My Tools\\agent.exe", true),
+            Some("My Tools\\agent.exe")
+        );
+        assert_eq!(home_relative_for("~\\My Tools\\agent.exe", false), None);
+        assert_eq!(home_relative_for("~/", true), None);
+        assert_eq!(home_relative_for("~\\", true), None);
+        assert!(is_home_relative_command("  ~/bin/agent "));
+        assert!(!is_home_relative_command("~other/agent"));
+    }
+
+    /// A path with a space under home resolves to that file.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_command_with_spaces_resolves() {
+        let home = tempfile::tempdir().expect("home");
+        let bin = home.path().join("My Tools");
+        std::fs::create_dir_all(&bin).expect("bin");
+        executable_file(&bin.join("my agent"));
+        let resolved = resolve_acp_command_in("~/My Tools/my agent", None, Some(home.path()))
+            .expect("resolved");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(bin.join("my agent")).expect("canonical")
+        );
     }
 
     #[test]
