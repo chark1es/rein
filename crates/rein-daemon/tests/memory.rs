@@ -792,11 +792,25 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
         }),
     )
     .await;
+    // The call arrives after Claude's turn ended: no turn the external-context
+    // reader saw clean, so the note waits for the person (fail closed, DL-54).
     assert_eq!(tool_ok(&saved)["outcome"], "created");
-    assert_eq!(tool_ok(&saved)["status"], "active");
+    assert_eq!(tool_ok(&saved)["status"], "suggested");
     let handle = tool_ok(&saved)["ref"].as_str().unwrap().to_owned();
     assert!(handle.starts_with('m') && handle.len() == 7, "{handle}");
     let memory_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    let accepted = match client
+        .memory(MemoryRequest::Review {
+            id: rein_protocol::MemoryId::new(&memory_id),
+            decision: rein_protocol::MemoryReviewDecision::Accept,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryItem { memory } => memory,
+        other => panic!("{other:?}"),
+    };
+    assert!(accepted.accepted && accepted.external_ctx);
 
     let prompt = "How do I run the integration suite?";
     let codex = client
@@ -807,7 +821,7 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
     assert!(sent[0].starts_with("<rein_memory>\n"), "{}", sent[0]);
     assert!(
         sent[0].contains(&format!(
-            "[relevant {handle}] Run the integration suite with make check (project · by Claude Code · "
+            "[core {handle}] Run the integration suite with make check (project · by Claude Code · "
         )),
         "{}",
         sent[0]
@@ -840,12 +854,12 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
         .iter()
         .find(|injection| injection.memory_id.as_str() == memory_id)
         .expect("the injection is recorded");
-    assert_eq!(injected.tier, MemoryTier::Relevant);
+    assert_eq!(injected.tier, MemoryTier::Core, "accepted, so core");
     assert!(
         injected
             .reasons
             .iter()
-            .any(|reason| reason.starts_with("keyword:"))
+            .any(|reason| reason == "scope: project")
     );
     assert!(injected.tokens > 0);
     daemon.stop().await;
@@ -1474,7 +1488,7 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
     client.enable().await;
     let project = repo("family");
     let url = daemon.mcp_url();
-    client
+    let parent_thread = client
         .thread(
             &daemon.host,
             project.path(),
@@ -1483,14 +1497,58 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
         )
         .await;
     let parent_token = last_token(&daemon.fakes.claude_mcp);
-    let saved = call(
+    // Outside a turn, the parent's own remember is only a suggestion.
+    let suggested = call(
         &url,
         &parent_token,
         "memory_remember",
-        json!({"title": "The parser lives in src/parse.rs", "body": "one module", "kind": "fact"}),
+        json!({"title": "Tests run with cargo nextest", "body": "not cargo test", "kind": "convention"}),
     )
     .await;
-    let note = tool_ok(&saved)["ref"].as_str().unwrap().to_owned();
+    assert_eq!(tool_ok(&suggested)["status"], "suggested", "{suggested}");
+    // The parent's agent saved this one while its turn ran clean.
+    let key = daemon
+        .memory
+        .agent_context(&parent_thread)
+        .await
+        .unwrap()
+        .expect("memory is on for the parent")
+        .project_key()
+        .to_owned();
+    let saved = daemon
+        .memory
+        .store()
+        .insert(
+            rein_memory::store::NewMemory {
+                kind: Some(MemoryKind::Fact),
+                scope_kind: rein_protocol::MemoryScopeKind::Project,
+                scope_id: key.clone(),
+                title: "The parser lives in src/parse.rs".into(),
+                body: "one module".into(),
+                details: None,
+                tags: Vec::new(),
+                origin: rein_protocol::MemoryOrigin::AgentProposed,
+                status: MemoryStatus::Active,
+                pinned: false,
+                accepted: false,
+                local_only: false,
+                external_ctx: false,
+                origin_model: None,
+                proposal: None,
+                source_harness: Some(HarnessKind::ClaudeCode),
+                source_thread_id: Some(parent_thread.clone()),
+                source_turn_id: None,
+                expires_at: None,
+            },
+            &rein_memory::Actor::Agent {
+                harness: HarnessKind::ClaudeCode,
+                thread_id: parent_thread.clone(),
+            },
+            "remembered by an agent",
+        )
+        .await
+        .unwrap();
+    let note = saved.handle.clone();
     let before = daemon.fakes.claude_mcp.get().len();
     let spawned = call(
         &url,
@@ -1521,9 +1579,10 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
     .await;
     assert_eq!(tool_ok(&fixed)["outcome"], "updated", "{fixed}");
 
-    // An unrelated thread in the same project changing it within a week
-    // makes a conflict pair instead.
-    client
+    // An unrelated thread changing it within a week, outside a turn the
+    // reader saw clean, only proposes: a sibling would become the version
+    // agents get.
+    let other_thread = client
         .thread(
             &daemon.host,
             project.path(),
@@ -1539,8 +1598,49 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
         json!({"ref": note, "revision": 2, "body": "it is one module again", "reason": "merged back"}),
     )
     .await;
-    assert_eq!(tool_ok(&pair)["outcome"], "sibling", "{pair}");
-    assert_eq!(tool_ok(&pair)["conflicts_with"], note.as_str());
+    assert_eq!(tool_ok(&pair)["outcome"], "proposed", "{pair}");
+    // The same change from a clean turn of that thread makes a conflict
+    // pair (written through the store, as the hub would after the reader).
+    let authority = rein_memory::store::WriteAuthority {
+        actor: rein_memory::Actor::Agent {
+            harness: HarnessKind::ClaudeCode,
+            thread_id: other_thread.clone(),
+        },
+        read: rein_memory::Access::Scoped(rein_memory::ScopeSet {
+            global: true,
+            project: Some(key.clone()),
+            threads: Vec::new(),
+        }),
+        write: rein_memory::ScopeSet {
+            global: true,
+            project: Some(key.clone()),
+            threads: Vec::new(),
+        },
+        thread_id: Some(other_thread.clone()),
+        lineage: vec![other_thread.as_str().to_owned()],
+        external: false,
+        suggest_only: false,
+    };
+    let sibling = daemon
+        .memory
+        .store()
+        .agent_update(
+            &saved.id,
+            rein_memory::store::AgentChange {
+                // Not the proposal's text, which already waits for review.
+                body: Some("one module again, since the merge".into()),
+                ..Default::default()
+            },
+            2,
+            &authority,
+            "merged back",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(sibling, rein_memory::store::AgentWrite::Sibling { .. }),
+        "{sibling:?}"
+    );
     match client
         .memory(MemoryRequest::List {
             filter: MemoryFilter {
@@ -1554,10 +1654,16 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
         .unwrap()
     {
         ResponseBody::MemoryPage { page } => {
-            assert_eq!(page.memories.len(), 2, "both sides need review");
-            assert_eq!(page.needs_review_count, 2);
-            let keep = page
+            // Both sides of the pair, and the proposed change.
+            assert_eq!(page.memories.len(), 3, "{:?}", page.memories);
+            assert_eq!(page.needs_review_count, 3);
+            let sides: Vec<_> = page
                 .memories
+                .iter()
+                .filter(|memory| memory.conflicts_with.is_some())
+                .collect();
+            assert_eq!(sides.len(), 2, "both sides need review");
+            let keep = sides
                 .iter()
                 .find(|memory| memory.handle != note)
                 .expect("the new side")

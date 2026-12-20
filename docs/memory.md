@@ -57,7 +57,8 @@ Each note has a short **handle** derived from its id (`m` and six base32 charact
 `blake3(id)`, like `m7k2q9`). Handles are computed, never stored, so every computer shows the same
 one. Where two notes a caller can see share six characters, the later id gets one more character
 until it is unique. Agents name a note by its handle, its full id or a unique id prefix of at least
-8 characters; a reference that matches two notes is answered with the candidates, never a guess.
+8 characters; a reference that matches two notes is answered with the candidates, never a guess
+(including a 6-character handle two visible notes share).
 
 Importance, priority and verification are frozen at their defaults: kept in the database, not
 shown, not edited, not synced. **Pinned** and **accepted** carry the person's intent.
@@ -116,8 +117,10 @@ exact duplicate → near duplicate → trust and status → write.
   0.55 it is saved and the answer lists them as advice.
 - **External content.** Before a remember is decided, rein waits up to 250 ms for its event reader
   to see the harness report the call itself, so a WebFetch made just before it counts. A wait that
-  runs out, a turn the reader did not see start, or a tool rein cannot classify counts as external:
-  the note becomes a suggestion. The gate does not catch a README read with `Read` or `cat`; project
+  runs out, a turn the reader did not see start, a tool rein cannot classify, or a request outside
+  any turn (a background agent or `/loop` after the turn ended) counts as external: the note becomes
+  a suggestion, and a supersede becomes a proposal that leaves the old note alone. An update runs
+  the same check: one that would make a conflict sibling in an external turn is a proposal instead. The gate does not catch a README read with `Read` or `cat`; project
   scoping, "agent notes are not core until accepted" and Undo are the protection there.
 - **Fixing a note.** An agent's `memory_update` of an agent's note that nobody accepted or pinned is
   made in place, unless the note's synced update time is under 7 days old **and** its latest
@@ -128,7 +131,9 @@ exact duplicate → near duplicate → trust and status → write.
   proposal otherwise. `memory_forget` follows the same rule (inside the window: a proposal;
   otherwise the note is archived with `valid_to` set), and so does `memory_remember{supersedes}`
   (inside the window: a pair, the old note stays in use; otherwise the old note is superseded).
-  Your own, pinned and accepted notes, and notes about you, only ever get proposals.
+  Your own, pinned and accepted notes, and notes about you, only ever get proposals; a proposed
+  change carries the new title, body, kind and tags, applied when you accept it. A note that leaves
+  use (archived, forgotten, superseded) leaves its pair, so nothing stays under Needs review.
 - **Recency** is read from the note's synced update time only, never from when a revision row was
   written here, so a note another computer changed a month ago and this one pulled today is fixed
   in place.

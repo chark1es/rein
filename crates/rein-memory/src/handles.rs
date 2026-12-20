@@ -93,14 +93,35 @@ pub enum Resolved {
 
 /// Resolves `reference` against the handles of a visible set.
 ///
-/// An exact handle or an exact id wins; otherwise an id prefix of at least
-/// [`MIN_ID_PREFIX`] characters must match exactly one id.
+/// An exact id wins. An uncontested handle that two or more visible ids
+/// share is ambiguous: an injected block shows each note's uncontested
+/// handle, which may name the later id, so it is never guessed. Otherwise an
+/// exact handle, or an id prefix of at least [`MIN_ID_PREFIX`] characters
+/// that matches exactly one id.
 pub fn resolve(reference: &str, handles: &HashMap<MemoryId, String>) -> Resolved {
+    resolve_with(reference, handles, HANDLE_CHARS)
+}
+
+fn resolve_with(reference: &str, handles: &HashMap<MemoryId, String>, base: usize) -> Resolved {
     let reference = reference.trim();
     if reference.is_empty() {
         return Resolved::None;
     }
+    if let Some((id, _)) = handles.iter().find(|(id, _)| id.as_str() == reference) {
+        return Resolved::One(id.clone());
+    }
     let lowered = reference.to_ascii_lowercase();
+    if lowered.len() == base + 1 {
+        let mut sharing: Vec<MemoryId> = handles
+            .keys()
+            .filter(|id| handle_of_len(id.as_str(), base) == lowered)
+            .cloned()
+            .collect();
+        if sharing.len() > 1 {
+            sharing.sort();
+            return Resolved::Ambiguous(sharing);
+        }
+    }
     let mut by_handle: Vec<&MemoryId> = handles
         .iter()
         .filter(|(_, handle)| **handle == lowered)
@@ -108,9 +129,6 @@ pub fn resolve(reference: &str, handles: &HashMap<MemoryId, String>) -> Resolved
         .collect();
     if by_handle.len() == 1 {
         return Resolved::One(by_handle.remove(0).clone());
-    }
-    if let Some((id, _)) = handles.iter().find(|(id, _)| id.as_str() == reference) {
-        return Resolved::One(id.clone());
     }
     if reference.chars().count() < MIN_ID_PREFIX {
         return Resolved::None;
@@ -197,13 +215,19 @@ mod tests {
         assert_eq!(one[&sorted[0]].len(), 4, "the earlier id keeps its length");
         assert!(one[&sorted[1]].len() > 4, "the later id is lengthened");
         assert!(one[&sorted[1]].starts_with(&one[&sorted[0]]));
+        // The shared short handle is what a block shows for either note:
+        // it names both, so it is ambiguous, never the earlier one.
         assert_eq!(
-            resolve(&one[&sorted[0]], &one),
-            Resolved::One(sorted[0].clone())
+            resolve_with(&one[&sorted[0]], &one, 3),
+            Resolved::Ambiguous(sorted.to_vec())
         );
         assert_eq!(
-            resolve(&one[&sorted[1]], &one),
+            resolve_with(&one[&sorted[1]], &one, 3),
             Resolved::One(sorted[1].clone())
+        );
+        assert_eq!(
+            resolve_with(sorted[0].as_str(), &one, 3),
+            Resolved::One(sorted[0].clone())
         );
     }
 

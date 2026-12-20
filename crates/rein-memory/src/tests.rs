@@ -2065,7 +2065,7 @@ async fn editing_fields_a_proposed_change_does_not_carry_is_refused() {
         .review_suggestion(
             &suggestion.id,
             Review::Accept(Some(Change {
-                kind: Some(MemoryKind::Lesson),
+                local_only: Some(true),
                 ..Change::default()
             })),
             &Actor::User,
@@ -2088,7 +2088,13 @@ async fn handles_are_the_same_on_two_stores_and_every_ref_form_resolves() {
     store.close().await;
     // A second computer holding the same ids.
     let copy = dir.path().join("copy.db");
-    std::fs::copy(dir.path().join("memory.db"), &copy).unwrap();
+    // The log may still hold the last writes; a copy takes it too.
+    for suffix in ["", "-wal", "-shm"] {
+        let from = dir.path().join(format!("memory.db{suffix}"));
+        if from.exists() {
+            std::fs::copy(&from, dir.path().join(format!("copy.db{suffix}"))).unwrap();
+        }
+    }
     let store = MemoryStore::open(dir.path().join("memory.db"))
         .await
         .unwrap();
@@ -2390,4 +2396,231 @@ async fn every_content_write_moves_the_generation_and_bookkeeping_does_not() {
     assert_eq!(store.generation(), before);
     store.delete(&memory.id, &Actor::User).await.unwrap();
     moved(&store, "delete");
+}
+
+// ----- review round 1 --------------------------------------------------------
+
+#[tokio::test]
+async fn a_supersede_under_the_review_switch_is_a_proposal_and_leaves_the_target_alone() {
+    let (_dir, store) = file_store().await;
+    for days in [8, 1] {
+        let target = saved(&store, "th_other", &format!("Use node {days}")).await;
+        last_changed(&store, &target.id, days).await;
+        let target = read(&store, &target.id).await;
+        // The project wants review: the service sends the note as a suggestion.
+        let note = as_suggestion(agent_note(
+            MemoryScopeKind::Project,
+            "git:a",
+            "th_a",
+            &format!("Use node {days} plus one"),
+        ));
+        let suggestion = match store
+            .agent_insert(note, &authority("th_a"), "replaced", Some(&target.id))
+            .await
+            .unwrap()
+        {
+            AgentWrite::Proposed(suggestion) => suggestion,
+            other => panic!("{days} days: {other:?}"),
+        };
+        assert!(matches!(
+            suggestion.proposal,
+            Some(MemoryProposal::Update { target: ref id, .. }) if *id == target.id
+        ));
+        let untouched = read(&store, &target.id).await;
+        assert_eq!(untouched.status, MemoryStatus::Active);
+        assert!(untouched.superseded_by.is_none() && untouched.valid_to.is_none());
+        assert!(untouched.conflicts_with.is_none(), "no half-open pair");
+        assert_eq!(untouched.revision, target.revision);
+        store
+            .review_suggestion(&suggestion.id, Review::Reject, &Actor::User)
+            .await
+            .unwrap();
+        let after = read(&store, &target.id).await;
+        assert_eq!(after.status, MemoryStatus::Active);
+        assert_eq!(after.title, target.title);
+    }
+}
+
+#[tokio::test]
+async fn a_kind_or_tags_change_to_a_protected_note_is_proposed_and_applied_on_accept() {
+    let (_dir, store) = file_store().await;
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let change = AgentChange {
+        kind: Some(MemoryKind::Lesson),
+        tags: Some(vec!["release".into()]),
+        ..AgentChange::default()
+    };
+    let suggestion = match store
+        .agent_update(
+            &mine.id,
+            change.clone(),
+            mine.revision,
+            &authority("th_a"),
+            "it is a lesson",
+        )
+        .await
+        .unwrap()
+    {
+        AgentWrite::Proposed(suggestion) => suggestion,
+        other => panic!("not a duplicate of the target: {other:?}"),
+    };
+    match &suggestion.proposal {
+        Some(MemoryProposal::Update {
+            new_kind,
+            tags,
+            title,
+            body,
+            ..
+        }) => {
+            assert_eq!(*new_kind, Some(MemoryKind::Lesson));
+            assert_eq!(tags.as_deref(), Some(&["release".to_owned()][..]));
+            assert!(title.is_none() && body.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same request again is the waiting suggestion, not a second one.
+    let again = store
+        .agent_update(
+            &mine.id,
+            change,
+            mine.revision,
+            &authority("th_a"),
+            "it is a lesson",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&again, AgentWrite::Duplicate(memory) if memory.id == suggestion.id),
+        "{again:?}"
+    );
+    let accepted = store
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
+        .await
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(accepted.kind, Some(MemoryKind::Lesson));
+    assert_eq!(accepted.tags, vec!["release".to_owned()]);
+    assert_eq!(accepted.body, "from main");
+}
+
+#[tokio::test]
+async fn a_pair_closed_by_an_archive_leaves_nothing_under_review() {
+    let (_dir, store) = file_store().await;
+    let first = saved(&store, "th_other", "Cache in redis").await;
+    last_changed(&store, &first.id, 1).await;
+    let sibling = match store
+        .agent_update(
+            &first.id,
+            body("cache in memory"),
+            first.revision,
+            &authority("th_a"),
+            "x",
+        )
+        .await
+        .unwrap()
+    {
+        AgentWrite::Sibling { memory, .. } => memory,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(store.status_counts().await.unwrap().needs_review, 2);
+    // Its own lineage archives the sibling.
+    let archived = store
+        .agent_forget(
+            &sibling.id,
+            sibling.revision,
+            &authority("th_a"),
+            "wrong",
+            ForgetAs::Incorrect,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(archived, AgentWrite::Archived(_)), "{archived:?}");
+    assert!(read(&store, &first.id).await.conflicts_with.is_none());
+    assert!(read(&store, &sibling.id).await.conflicts_with.is_none());
+    assert_eq!(store.status_counts().await.unwrap().needs_review, 0);
+    // Keep this one on a pair that is no longer open is refused.
+    let kept = store.resolve_conflict(&first.id, &Actor::User).await;
+    assert!(matches!(kept, Err(MemoryError::Conflict(_))), "{kept:?}");
+    assert_eq!(
+        read(&store, &sibling.id).await.status,
+        MemoryStatus::Archived
+    );
+}
+
+#[tokio::test]
+async fn keep_this_one_needs_the_other_side_in_use_and_pointing_back() {
+    let (_dir, store) = file_store().await;
+    let first = saved(&store, "th_other", "Logs go to stderr").await;
+    last_changed(&store, &first.id, 1).await;
+    let sibling = match store
+        .agent_update(
+            &first.id,
+            body("logs go to a file"),
+            first.revision,
+            &authority("th_a"),
+            "x",
+        )
+        .await
+        .unwrap()
+    {
+        AgentWrite::Sibling { memory, .. } => memory,
+        other => panic!("{other:?}"),
+    };
+    // The person archives one side: the pair closes on both rows.
+    store
+        .update(
+            &sibling.id,
+            Change {
+                status: Some(MemoryStatus::Archived),
+                ..Change::default()
+            },
+            &Actor::User,
+            "archived",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(read(&store, &first.id).await.conflicts_with.is_none());
+    let kept = store.resolve_conflict(&sibling.id, &Actor::User).await;
+    assert!(matches!(kept, Err(MemoryError::Conflict(_))), "{kept:?}");
+    assert_eq!(read(&store, &first.id).await.status, MemoryStatus::Active);
+}
+
+#[tokio::test]
+async fn an_update_from_an_external_turn_proposes_instead_of_pairing() {
+    let (_dir, store) = file_store().await;
+    let recent = saved(&store, "th_other", "Port 8080").await;
+    last_changed(&store, &recent.id, 1).await;
+    let mut external = authority("th_a");
+    external.external = true;
+    let outcome = store
+        .agent_update(
+            &recent.id,
+            body("port 9090, per the blog"),
+            recent.revision,
+            &external,
+            "x",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, AgentWrite::Proposed(_)), "{outcome:?}");
+    let target = read(&store, &recent.id).await;
+    assert!(target.conflicts_with.is_none());
+    assert_eq!(target.body, "body");
+    // Outside the window the fix is in place, as for any turn.
+    let old = saved(&store, "th_other", "Port 7070").await;
+    last_changed(&store, &old.id, 8).await;
+    let outcome = store
+        .agent_update(&old.id, body("port 7071"), old.revision, &external, "x")
+        .await
+        .unwrap();
+    assert!(matches!(outcome, AgentWrite::Updated(_)), "{outcome:?}");
 }

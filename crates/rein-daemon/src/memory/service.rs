@@ -32,7 +32,7 @@ use rein_protocol::{
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
-use super::external::{EXTERNAL_WAIT, TurnReader};
+use super::external::{EXTERNAL_WAIT, GatedTool, TurnReader};
 use super::inject::{
     MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
 };
@@ -1736,7 +1736,12 @@ impl MemoryService {
         let external = outside_grant
             || self
                 .reader
-                .external(&context.thread_id, turn_id.as_ref(), EXTERNAL_WAIT)
+                .external(
+                    &context.thread_id,
+                    turn_id.as_ref(),
+                    GatedTool::Remember,
+                    EXTERNAL_WAIT,
+                )
                 .await;
         let review = kind == MemoryScopeKind::Global
             || external
@@ -1784,6 +1789,7 @@ impl MemoryService {
 
     /// `memory_update` from a harness session, against the revision the
     /// agent read (ADR-240).
+    #[allow(clippy::too_many_arguments)]
     pub async fn agent_update(
         &self,
         context: &AgentContext,
@@ -1791,6 +1797,8 @@ impl MemoryService {
         input: UpdateInput,
         revision: u32,
         reason: &str,
+        turn_id: Option<TurnId>,
+        outside_grant: bool,
     ) -> Result<AgentWrite, MemoryError> {
         // Only the fields the agent changed are cleaned and carried; the
         // rest stay as stored.
@@ -1816,6 +1824,18 @@ impl MemoryService {
             return Ok(AgentWrite::Refused(Refusal::RateLimited));
         }
         let reason = truncate_chars(reason.trim(), 280);
+        // A sibling becomes the version agents get, so an update made in a
+        // turn that read external content proposes instead of pairing.
+        let external = outside_grant
+            || self
+                .reader
+                .external(
+                    &context.thread_id,
+                    turn_id.as_ref(),
+                    GatedTool::Update,
+                    EXTERNAL_WAIT,
+                )
+                .await;
         let lineage = self.lineage_for(context, std::slice::from_ref(id)).await;
         let write = self
             .store
@@ -1823,7 +1843,7 @@ impl MemoryService {
                 id,
                 change,
                 revision,
-                &context.authority(lineage, false),
+                &context.authority(lineage, external),
                 &reason,
             )
             .await?;

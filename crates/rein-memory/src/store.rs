@@ -223,11 +223,10 @@ pub struct Change {
 }
 
 impl Change {
-    /// Whether nothing but the title and the body changes.
-    pub fn only_title_and_body(&self) -> bool {
-        self.kind.is_none()
-            && self.tags.is_none()
-            && self.status.is_none()
+    /// Whether nothing but the fields a proposed change carries (title,
+    /// body, kind, tags) changes.
+    pub fn only_proposal_fields(&self) -> bool {
+        self.status.is_none()
             && self.pinned.is_none()
             && self.accepted.is_none()
             && self.local_only.is_none()
@@ -1013,9 +1012,17 @@ impl MemoryStore {
             set.push("superseded_by = ")
                 .push_bind_unseparated(superseded_by.as_ref().map(|id| id.as_str().to_owned()));
         }
+        // A note that stops being in use leaves its conflict pair, on both
+        // sides, so nothing is left under Needs review (ADR-240).
+        let leaves_pair = change
+            .status
+            .is_some_and(|status| status != MemoryStatus::Active)
+            && current.conflicts_with.is_some();
         if let Some(conflicts_with) = &change.conflicts_with {
             set.push("conflicts_with = ")
                 .push_bind_unseparated(conflicts_with.as_ref().map(|id| id.as_str().to_owned()));
+        } else if leaves_pair {
+            set.push("conflicts_with = NULL");
         }
         if let Some(valid_to) = change.valid_to {
             set.push("valid_to = ")
@@ -1040,6 +1047,16 @@ impl MemoryStore {
             .execute(&mut ***tx)
             .await
             .map_err(store_error)?;
+        if leaves_pair && let Some(other) = &current.conflicts_with {
+            sqlx::query(
+                "UPDATE memories SET conflicts_with = NULL WHERE id = ? AND conflicts_with = ?",
+            )
+            .bind(other.as_str())
+            .bind(id.as_str())
+            .execute(&mut ***tx)
+            .await
+            .map_err(store_error)?;
+        }
         let memory = Self::read_in(tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
@@ -1694,10 +1711,18 @@ impl MemoryStore {
         let kept = Self::read_in(&mut tx, keep)
             .await?
             .ok_or_else(|| MemoryError::NotFound(keep.clone()))?;
-        let other_id = kept.conflicts_with.clone().ok_or_else(|| {
-            MemoryError::Conflict("that memory is not in a conflict pair any more".into())
-        })?;
-        let other = Self::read_in(&mut tx, &other_id).await?;
+        let not_paired =
+            || MemoryError::Conflict("that memory is not in a conflict pair any more".into());
+        let other_id = kept.conflicts_with.clone().ok_or_else(not_paired)?;
+        // Only an open pair: both in use, each naming the other.
+        let other = Self::read_in(&mut tx, &other_id)
+            .await?
+            .filter(|other| {
+                kept.status == MemoryStatus::Active
+                    && other.status == MemoryStatus::Active
+                    && other.conflicts_with.as_ref() == Some(keep)
+            })
+            .ok_or_else(not_paired)?;
         let now = Utc::now();
         let memory = Self::update_in(
             &mut tx,
@@ -1713,25 +1738,21 @@ impl MemoryStore {
             Some(kept.revision),
         )
         .await?;
-        if let Some(other) = other.filter(|other| {
-            other.conflicts_with.as_ref() == Some(keep) || other.status == MemoryStatus::Active
-        }) {
-            Self::update_in(
-                &mut tx,
-                &other.id,
-                Change {
-                    status: Some(MemoryStatus::Superseded),
-                    superseded_by: Some(Some(keep.clone())),
-                    conflicts_with: Some(None),
-                    valid_to: Some(Some(now)),
-                    ..Change::default()
-                },
-                actor,
-                "the other side of a conflict was kept",
-                Some(other.revision),
-            )
-            .await?;
-        }
+        Self::update_in(
+            &mut tx,
+            &other.id,
+            Change {
+                status: Some(MemoryStatus::Superseded),
+                superseded_by: Some(Some(keep.clone())),
+                conflicts_with: Some(None),
+                valid_to: Some(Some(now)),
+                ..Change::default()
+            },
+            actor,
+            "the other side of a conflict was kept",
+            Some(other.revision),
+        )
+        .await?;
         tx.commit().await?;
         Ok((memory, other_id))
     }
@@ -1954,10 +1975,12 @@ fn proposal_texts(proposal: &MemoryProposal) -> Vec<&str> {
             reason,
             title,
             body,
+            tags,
             ..
         } => [Some(reason.as_str()), title.as_deref(), body.as_deref()]
             .into_iter()
             .flatten()
+            .chain(tags.iter().flatten().map(String::as_str))
             .collect(),
         MemoryProposal::Forget { reason, .. } => vec![reason.as_str()],
     }

@@ -802,18 +802,16 @@ export class MockMemory {
           };
         }
         const proposal = suggestion.proposal;
-        // The daemon's rule (`Change::only_title_and_body`): an accepted
-        // change to another memory carries a title and a body, nothing else.
+        // The daemon's rule (`Change::only_proposal_fields`): an accepted
+        // change to another memory carries a title, body, kind and tags.
         if (
           proposal?.kind === "update" &&
           decision.decision === "edit" &&
-          (decision.patch.kind != null ||
-            decision.patch.tags != null ||
-            decision.patch.local_only != null)
+          decision.patch.local_only != null
         ) {
           hooks.err(
             "invalid_request",
-            "a proposed change carries only a title and a body; change the memory's other fields on the memory itself",
+            "a proposed change carries only a title, a body, a kind and tags; change the memory's other fields on the memory itself",
             null,
           );
           return;
@@ -848,9 +846,17 @@ export class MockMemory {
             const edited = decision.decision === "edit" ? decision.patch : null;
             const title = edited?.title ?? proposal.title;
             const body = edited?.body ?? proposal.body;
+            const kind = edited?.kind ?? proposal.new_kind;
+            const tags = edited?.tags ?? proposal.tags;
             const next = this.bump(
               target,
-              { ...(title != null ? { title } : {}), ...(body != null ? { body } : {}) },
+              {
+                ...(title != null ? { title } : {}),
+                ...(body != null ? { body } : {}),
+                ...(kind != null ? { kind } : {}),
+                ...(tags != null ? { tags } : {}),
+                accepted: true,
+              },
               `accepted a change ${this.agentName(entry)} proposed`,
             );
             hooks.ok({ type: "memory_item", memory: next });

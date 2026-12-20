@@ -930,7 +930,15 @@ impl ToolProvider for MemoryToolsProvider {
                     return Err(ToolError::invalid("give a new title, body, kind or tags"));
                 }
                 match service
-                    .agent_update(&agent, &id, input, revision, reason)
+                    .agent_update(
+                        &agent,
+                        &id,
+                        input,
+                        revision,
+                        reason,
+                        context.admission.turn_id.clone(),
+                        context.admission.grant.is_some(),
+                    )
                     .await
                 {
                     Ok(write) => {

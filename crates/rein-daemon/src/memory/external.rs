@@ -134,8 +134,34 @@ pub fn classify(tool: &ToolCall) -> ToolOrigin {
     }
 }
 
-fn is_remember_call(tool: &ToolCall) -> bool {
-    tool.name.to_ascii_lowercase().ends_with("memory_remember")
+/// The memory write tools whose own call the gate syncs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatedTool {
+    /// `memory_remember`.
+    Remember,
+    /// `memory_update`.
+    Update,
+}
+
+impl GatedTool {
+    fn index(self) -> usize {
+        match self {
+            Self::Remember => 0,
+            Self::Update => 1,
+        }
+    }
+}
+
+/// rein's own memory write a harness reported, in any spelling.
+fn gated_call(tool: &ToolCall) -> Option<GatedTool> {
+    let name = tool.name.to_ascii_lowercase();
+    if name.ends_with("memory_remember") {
+        Some(GatedTool::Remember)
+    } else if name.ends_with("memory_update") {
+        Some(GatedTool::Update)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -148,10 +174,11 @@ struct ThreadTrack {
     finished: bool,
     /// A tool in the turn read external content (or could not be classified).
     external: bool,
-    /// Remember calls the harness reported in this turn, by tool-call id.
-    remember_calls: Vec<String>,
-    /// How many of them a request has already matched.
-    claimed: usize,
+    /// Remember and update calls the harness reported in this turn, by
+    /// tool-call id (indexed by [`GatedTool::index`]).
+    calls: [Vec<String>; 2],
+    /// How many of each a request has already matched.
+    claimed: [usize; 2],
     /// Handles `memory_search` returned to this thread.
     searched: HashMap<String, MemoryId>,
     /// Searched notes cited in this turn's assistant text.
@@ -246,8 +273,8 @@ impl TurnReader {
                 track.complete = true;
                 track.finished = false;
                 track.external = false;
-                track.remember_calls.clear();
-                track.claimed = 0;
+                track.calls = Default::default();
+                track.claimed = [0; 2];
                 track.cited.clear();
             }
             Event::ToolCall {
@@ -260,13 +287,14 @@ impl TurnReader {
                     track.complete = false;
                     track.finished = false;
                     track.external = false;
-                    track.remember_calls.clear();
-                    track.claimed = 0;
+                    track.calls = Default::default();
+                    track.claimed = [0; 2];
                     track.cited.clear();
                 }
-                if is_remember_call(tool_call) {
-                    if !track.remember_calls.contains(&tool_call.tool_call_id) {
-                        track.remember_calls.push(tool_call.tool_call_id.clone());
+                if let Some(gated) = gated_call(tool_call) {
+                    let calls = &mut track.calls[gated.index()];
+                    if !calls.contains(&tool_call.tool_call_id) {
+                        calls.push(tool_call.tool_call_id.clone());
                     }
                 } else if classify(tool_call) != ToolOrigin::Local {
                     track.external = true;
@@ -333,11 +361,23 @@ impl TurnReader {
 
     /// Whether `turn` of `thread` touched external content so far, waiting
     /// at most `wait` for the reader to catch up to the request (see the
-    /// module docs). `None` is a request outside any turn: nothing to read.
-    pub async fn external(&self, thread: &ThreadId, turn: Option<&TurnId>, wait: Duration) -> bool {
+    /// module docs). The reader is caught up once it saw the harness report
+    /// this `tool` call (or the turn end).
+    ///
+    /// A request outside any turn (a background agent after its turn ended,
+    /// a `/loop` between turns) cannot be placed in a turn the reader saw
+    /// clean, so it counts as external: fail closed (DL-54).
+    pub async fn external(
+        &self,
+        thread: &ThreadId,
+        turn: Option<&TurnId>,
+        tool: GatedTool,
+        wait: Duration,
+    ) -> bool {
         let Some(turn) = turn else {
-            return false;
+            return true;
         };
+        let slot = tool.index();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let notified = self.progressed.notified();
@@ -348,8 +388,8 @@ impl TurnReader {
                 if let Some(track) = state.threads.get_mut(thread)
                     && track.turn.as_ref() == Some(turn)
                 {
-                    let caught_up = if track.claimed < track.remember_calls.len() {
-                        track.claimed += 1;
+                    let caught_up = if track.claimed[slot] < track.calls[slot].len() {
+                        track.claimed[slot] += 1;
                         true
                     } else {
                         track.finished
@@ -448,7 +488,11 @@ mod tests {
         let waiting = {
             let reader = Arc::clone(&reader);
             let (thread, turn) = (thread.clone(), turn.clone());
-            tokio::spawn(async move { reader.external(&thread, Some(&turn), EXTERNAL_WAIT).await })
+            tokio::spawn(async move {
+                reader
+                    .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                    .await
+            })
         };
         tokio::task::yield_now().await;
         reader.observe(&thread, &call(&thread, &turn, tool("t1", "WebFetch")));
@@ -473,7 +517,11 @@ mod tests {
             &thread,
             &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
         );
-        assert!(!reader.external(&thread, Some(&turn), EXTERNAL_WAIT).await);
+        assert!(
+            !reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -485,7 +533,12 @@ mod tests {
         let started_at = std::time::Instant::now();
         assert!(
             reader
-                .external(&thread, Some(&turn), Duration::from_millis(40))
+                .external(
+                    &thread,
+                    Some(&turn),
+                    GatedTool::Remember,
+                    Duration::from_millis(40)
+                )
                 .await
         );
         assert!(started_at.elapsed() >= Duration::from_millis(40));
@@ -496,9 +549,63 @@ mod tests {
             &thread,
             &call(&thread, &unseen, tool("t10", "rein__memory_remember")),
         );
-        assert!(reader.external(&thread, Some(&unseen), EXTERNAL_WAIT).await);
-        // Outside any turn there is nothing to read.
-        assert!(!reader.external(&thread, None, EXTERNAL_WAIT).await);
+        assert!(
+            reader
+                .external(&thread, Some(&unseen), GatedTool::Remember, EXTERNAL_WAIT)
+                .await
+        );
+        // Outside any turn (a background agent, a loop between turns) the
+        // request cannot be placed in a clean turn: external.
+        assert!(
+            reader
+                .external(&thread, None, GatedTool::Remember, EXTERNAL_WAIT)
+                .await
+        );
+        assert!(
+            reader
+                .external(&thread, None, GatedTool::Update, EXTERNAL_WAIT)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_syncs_on_its_own_call_not_a_remember() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_u");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(&thread, &call(&thread, &turn, tool("t1", "Read")));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "mcp__rein__memory_update")),
+        );
+        assert!(
+            !reader
+                .external(&thread, Some(&turn), GatedTool::Update, EXTERNAL_WAIT)
+                .await,
+            "the update call is seen: a clean turn"
+        );
+        assert!(
+            reader
+                .external(
+                    &thread,
+                    Some(&turn),
+                    GatedTool::Remember,
+                    Duration::from_millis(30)
+                )
+                .await,
+            "no remember call was reported: the wait runs out"
+        );
+        reader.observe(&thread, &call(&thread, &turn, tool("t3", "WebSearch")));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t4", "mcp__rein__memory_update")),
+        );
+        assert!(
+            reader
+                .external(&thread, Some(&turn), GatedTool::Update, EXTERNAL_WAIT)
+                .await
+        );
     }
 
     #[test]

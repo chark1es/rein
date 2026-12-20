@@ -578,9 +578,9 @@ describe("reviewing a suggestion with edits", () => {
     );
   });
 
-  it("is refused with any field but the title and body, as the daemon refuses it", async () => {
+  it("is refused with a field a proposed change does not carry, as the daemon refuses it", async () => {
     await turnOn();
-    const patches: MemoryPatch[] = [{ kind: "lesson" }, { tags: ["x"] }, { local_only: true }];
+    const patches: MemoryPatch[] = [{ local_only: true }];
     for (const patch of patches) {
       const reply = new Promise<ResponseBody>((resolve, reject) => {
         backend.handle(

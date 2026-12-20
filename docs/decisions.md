@@ -16521,7 +16521,9 @@ that an agent can use without a manual. This ADR fixes that model; retrieval (AD
 - **Handles.** `m` + the first 6 characters of base32(blake3(id)), computed, never stored or
   synced. In a visible set, ids are taken in sorted order and a later id that collides is
   lengthened a character at a time. A reference is a handle, a full id or a unique id prefix of at
-  least 8 characters; one that matches two notes answers `ambiguous{candidates}`.
+  least 8 characters; one that matches two notes answers `ambiguous{candidates}`. An uncontested
+  6-character handle shared by two visible ids is ambiguous too: a block shows each note's
+  uncontested handle, so it is never resolved to the earlier one.
 - **Write path**, in one `BEGIN IMMEDIATE` transaction: secret check (patterns and live values) →
   tombstone → exact duplicate (`duplicate`, `last_used_at` touched daily) → near duplicate
   (`sim = max(J, 0.6·T + 0.4·A)` over at most 10 same-scope word-search candidates; ≥ 0.8
@@ -16533,9 +16535,13 @@ that an agent can use without a manual. This ADR fixes that model; retrieval (AD
   agents and every outside-agent write are suggestions. **External context**: a daemon reader
   follows the event stream and keeps, per thread, only the current turn's tool origins; a remember
   waits at most 250 ms for the reader to see the harness report that very call (everything before
-  it is then seen). A timeout, a turn whose start the reader missed, a tool it cannot classify, or
-  a turn under an outside agent's grant counts as external (fail closed). No thread-record state is
-  added. The gate does not catch repository text read with `Read`/`cat`.
+  it is then seen). A timeout, a turn whose start the reader missed, a tool it cannot classify, a
+  turn under an outside agent's grant, or a request outside any turn (a background agent after its
+  turn ended, a `/loop` between turns) counts as external (fail closed). `memory_update` runs the
+  same gate on its own call: an update that would create a conflict sibling in an external turn is
+  a proposal instead, since the sibling would become the version agents get. A supersede sent as a
+  suggestion (external content, the review switch) is always a proposal and never retires or links
+  the old note. No thread-record state is added. The gate does not catch repository text read with `Read`/`cat`.
 - **The 7-day lineage rule** (update, forget, supersedes). An agent changes an agent-origin,
   unaccepted, unpinned note in place, unless its **synced `updated_at`** is under 7 days old and its
   latest revision came from **another lineage**: a thread outside the caller's own and its fork,
@@ -16543,15 +16549,18 @@ that an agent can use without a manual. This ADR fixes that model; retrieval (AD
   computer, the person, rein). Then an update creates an active sibling with `conflicts_with` on
   both, a forget becomes a proposal, and `supersedes` creates the same pair with the target still
   active. Pairs stay binary: a write to either side updates the newer side in place if allowed,
-  else it is a proposal; a target already paired gets a proposal. Recency never comes from a local
-  revision row. Person, pinned and accepted notes get proposals. In injection only the newer side
+  else it is a proposal; a target already paired gets a proposal. A note that leaves `active`
+  (archive, forget, supersede) leaves its pair on both rows in the same transaction, and Keep this
+  one works only on an open pair (both active, each naming the other). Recency never comes from a
+  local revision row. Person, pinned and accepted notes get proposals. In injection only the newer side
   is used (WP02/WP04); a person resolves a pair with **Keep this one**, which accepts it and
   supersedes the other.
 - **Core** = active and (pinned ∨ written by the person ∨ accepted), in global or project scope,
   pinned first, then project before global, then the newest change. A person accepts by accepting
   a suggestion, pressing Accept, editing the note, or keeping it in a pair.
 - **Five harness tools**: `memory_search`, `memory_get`, `memory_remember`, `memory_update`,
-  `memory_forget` with the DESIGN §3.7 schemas and outcomes (`created`, `duplicate`, `similar`,
+  `memory_forget` with the DESIGN §3.7 schemas (a proposed change carries title, body, kind and tags,
+  applied on accept) and outcomes (`created`, `duplicate`, `similar`,
   `proposed`, `sibling`, `updated`, `archived`, `stale`, `ambiguous`, `refused{secret:<kind> |
   tombstoned | rate_limited}`); the five descriptions are pinned under 1,000 bytes by a test.
   `memory_feedback` is folded into `forget{as}` and `update{reason}`; a **citation** in a completed

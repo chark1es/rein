@@ -391,6 +391,15 @@ pub enum MemoryProposal {
         #[serde(default)]
         #[ts(optional = nullable)]
         body: Option<String>,
+        /// The new kind, when the agent changed it (ADR-240). Not `kind`,
+        /// which names the variant.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        new_kind: Option<MemoryKind>,
+        /// The new tags, when the agent changed them (ADR-240).
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        tags: Option<Vec<String>>,
     },
     /// Delete `target`, only while it is still at `target_revision`
     /// (otherwise the person is told it changed).

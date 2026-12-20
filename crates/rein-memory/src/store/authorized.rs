@@ -408,7 +408,12 @@ impl MemoryStore {
                     .into(),
             ));
         }
-        let must_suggest = authority.suggests(new.scope_kind) || authority.external;
+        // A note the service sends as a suggestion (the project review
+        // switch, external content) is one: it never retires another note
+        // before the person has seen it.
+        let must_suggest = authority.suggests(new.scope_kind)
+            || authority.external
+            || new.status == MemoryStatus::Suggested;
         if must_suggest && new.status != MemoryStatus::Suggested {
             return Err(MemoryError::Forbidden(
                 "this note can only be a suggestion; the person decides".into(),
@@ -484,8 +489,12 @@ impl MemoryStore {
                     &mut tx,
                     &target,
                     authority,
-                    Some(new.title.clone()),
-                    Some(new.body.clone()),
+                    AgentChange {
+                        title: Some(new.title.clone()),
+                        body: Some(new.body.clone()),
+                        kind: new.kind.filter(|kind| Some(*kind) != target.kind),
+                        tags: (new.tags != target.tags).then(|| new.tags.clone()),
+                    },
                     reason,
                 )
                 .await?;
@@ -554,25 +563,36 @@ impl MemoryStore {
         tx: &mut WriteTx<'_>,
         target: &Memory,
         authority: &WriteAuthority,
-        title: Option<String>,
-        body: Option<String>,
+        change: AgentChange,
         reason: &str,
     ) -> Result<Result<Memory, Memory>, MemoryError> {
+        let AgentChange {
+            title,
+            body,
+            kind: new_kind,
+            tags,
+        } = change;
         let new_title = title.clone().unwrap_or_else(|| target.title.clone());
         let new_body = body.clone().unwrap_or_else(|| target.body.clone());
         let hash = content_hash(&new_title, &new_body);
         let (kind, scope_id) = (target.scope.kind, target.scope.id.clone());
-        if let Some(existing) = live_duplicate(tx, &hash, kind, &scope_id, None).await? {
+        // The target itself never counts: a kind- or tags-only change keeps
+        // its text. Another suggestion or note with this text does.
+        if let Some(existing) = live_duplicate(tx, &hash, kind, &scope_id, Some(&target.id)).await?
+        {
             return Ok(Err(existing));
         }
+        if title.is_none() && body.is_none() && new_kind.is_none() && tags.is_none() {
+            return Err(MemoryError::Invalid("this change changes nothing".into()));
+        }
         let suggestion = NewMemory {
-            kind: target.kind,
+            kind: new_kind.or(target.kind),
             scope_kind: kind,
             scope_id,
             title: new_title,
             body: new_body,
             details: None,
-            tags: target.tags.clone(),
+            tags: tags.clone().unwrap_or_else(|| target.tags.clone()),
             origin: MemoryOrigin::AgentProposed,
             status: MemoryStatus::Suggested,
             pinned: false,
@@ -586,6 +606,8 @@ impl MemoryStore {
                 target_revision: target.revision,
                 title,
                 body,
+                new_kind,
+                tags,
             }),
             source_harness: authority.harness(),
             source_thread_id: authority.thread_id.clone(),
@@ -620,14 +642,7 @@ impl MemoryStore {
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         authority.check(&current)?;
-        if current.revision != read_revision {
-            return Ok(AgentWrite::Stale {
-                current_revision: current.revision,
-            });
-        }
-        if current.status == MemoryStatus::Suggested {
-            return Err(waiting_for_review());
-        }
+        // Secrets first: a refused text is refused whatever the note's state.
         let texts = [
             change.title.as_deref(),
             change.body.as_deref(),
@@ -640,6 +655,14 @@ impl MemoryStore {
                 .chain(change.tags.iter().flatten().map(String::as_str)),
             tx.live.as_ref(),
         )?;
+        if current.revision != read_revision {
+            return Ok(AgentWrite::Stale {
+                current_revision: current.revision,
+            });
+        }
+        if current.status == MemoryStatus::Suggested {
+            return Err(waiting_for_review());
+        }
         let new_title = change
             .title
             .clone()
@@ -680,27 +703,13 @@ impl MemoryStore {
                 tx.commit().await?;
                 return Ok(AgentWrite::Updated(memory));
             }
-            let proposal = Self::propose_update(
-                &mut tx,
-                &current,
-                authority,
-                change.title,
-                change.body,
-                reason,
-            )
-            .await?;
+            let proposal =
+                Self::propose_update(&mut tx, &current, authority, change, reason).await?;
             return Self::finish_proposal(tx, proposal).await;
         }
         if is_protected(&current) || authority.suggests(kind) {
-            let proposal = Self::propose_update(
-                &mut tx,
-                &current,
-                authority,
-                change.title,
-                change.body,
-                reason,
-            )
-            .await?;
+            let proposal =
+                Self::propose_update(&mut tx, &current, authority, change, reason).await?;
             return Self::finish_proposal(tx, proposal).await;
         }
         if let Some(existing) =
@@ -709,6 +718,13 @@ impl MemoryStore {
             return Ok(AgentWrite::Duplicate(existing));
         }
         if Self::lineage_rule_fires(&mut tx, &current, authority, now).await? {
+            // A sibling is the version agents get in an open pair; one
+            // written in a turn that read external content only proposes.
+            if authority.external {
+                let proposal =
+                    Self::propose_update(&mut tx, &current, authority, change, reason).await?;
+                return Self::finish_proposal(tx, proposal).await;
+            }
             let sibling = NewMemory {
                 kind: change.kind.or(current.kind),
                 scope_kind: kind,
@@ -772,6 +788,8 @@ impl MemoryStore {
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         authority.check(&current)?;
+        let reason = format!("{}: {reason}", as_.as_str());
+        guard_live([reason.as_str()], tx.live.as_ref())?;
         if current.revision != read_revision {
             return Ok(AgentWrite::Stale {
                 current_revision: current.revision,
@@ -780,8 +798,6 @@ impl MemoryStore {
         if current.status == MemoryStatus::Suggested {
             return Err(waiting_for_review());
         }
-        let reason = format!("{}: {reason}", as_.as_str());
-        guard_live([reason.as_str()], tx.live.as_ref())?;
         let now = Utc::now();
         if is_protected(&current)
             || authority.suggests(current.scope.kind)
@@ -868,7 +884,7 @@ impl MemoryStore {
     /// - accepting a new memory makes it active and accepted, with the
     ///   person's edits;
     /// - accepting a proposed change applies only the fields the agent
-    ///   changed (title, body), or the person's edits of those, while the
+    ///   changed (title, body, kind, tags), or the person's edits of those, while the
     ///   target is still at the revision the agent read, and accepts it;
     /// - accepting a proposed delete removes the target (and every other
     ///   suggestion about it) while it is still at the revision the agent
@@ -951,26 +967,33 @@ impl MemoryStore {
                 target_revision,
                 title,
                 body,
+                new_kind: kind,
+                tags,
                 ..
             }) => {
-                let (title, body) = match edit {
+                let (title, body, kind, tags) = match edit {
                     Some(edit) => {
-                        if !edit.only_title_and_body() {
+                        if !edit.only_proposal_fields() {
                             return Err(MemoryError::Invalid(
-                                "a proposed change carries only a title and a body; change the \
-                                 memory's other fields on the memory itself"
+                                "a proposed change carries only a title, a body, a kind and \
+                                 tags; change the memory's other fields on the memory itself"
                                     .into(),
                             ));
                         }
-                        (edit.title.or(title), edit.body.or(body))
+                        (
+                            edit.title.or(title),
+                            edit.body.or(body),
+                            edit.kind.or(kind),
+                            edit.tags.or(tags),
+                        )
                     }
-                    None => (title, body),
+                    None => (title, body, kind, tags),
                 };
                 let current = Self::read_in(&mut tx, &target).await?.ok_or_else(gone)?;
                 if current.revision != target_revision {
                     return Err(changed(&current.title));
                 }
-                if title.is_none() && body.is_none() {
+                if title.is_none() && body.is_none() && kind.is_none() && tags.is_none() {
                     return Err(MemoryError::Invalid(
                         "this suggestion changes nothing".into(),
                     ));
@@ -981,6 +1004,8 @@ impl MemoryStore {
                     Change {
                         title,
                         body,
+                        kind,
+                        tags,
                         accepted: Some(true),
                         ..Change::default()
                     },
