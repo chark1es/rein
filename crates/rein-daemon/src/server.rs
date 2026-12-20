@@ -4208,6 +4208,7 @@ enum Source {
     Overflowed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn writer_loop<S>(
     mut sink: futures::stream::SplitSink<S, Message>,
     mut rx: mpsc::Receiver<Outbound>,
