@@ -4756,6 +4756,88 @@ async fn a_reused_refresh_token_closes_the_sockets_of_its_session_family() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_recheck_keeps_a_socket_whose_family_has_one_live_row_among_many() {
+    // Rotation leaves a family's earlier rows unrevoked until they run out;
+    // the socket stays as long as any row of its family is live, and the
+    // check asks once per family however many rows it has.
+    let state = test_state().await;
+    let laptop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut socket = relay_socket(&base, &laptop).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.relay.online(laptop.device.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the socket registers");
+
+    // The laptop refreshes a few times; then every row but the newest runs
+    // out.
+    let mut refresh = laptop.refresh.clone();
+    for _ in 0..3 {
+        let (status, body) = send(
+            &state,
+            request(
+                Method::POST,
+                "/v1/auth/refresh",
+                None,
+                Some(serde_json::json!({"refresh_token": refresh})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        refresh = body["refresh_token"].as_str().unwrap().to_owned();
+    }
+    let family: Uuid = sqlx::query_scalar("SELECT family_id FROM sessions WHERE refresh_hash = $1")
+        .bind(rein_connect::crypto::hash_refresh_token(&refresh))
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+    let expired = sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second'
+         WHERE family_id = $1 AND refresh_hash <> $2",
+    )
+    .bind(family)
+    .bind(rein_connect::crypto::hash_refresh_token(&refresh))
+    .execute(state.store.pool())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(expired, 3, "the predecessors ran out");
+    let other = Uuid::now_v7();
+    let live = state.store.live_families(&[family, other]).await.unwrap();
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), [family]);
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        0,
+        "a socket with a live successor was closed"
+    );
+    assert!(state.relay.online(laptop.device.id).await);
+    // The newest runs out too: now it closes.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE family_id = $1",
+    )
+    .bind(family)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rein_connect::relay::recheck_credentials(&state.store, &state.relay).await,
+        1
+    );
+    assert_eq!(
+        close_of(&mut socket).await,
+        Some((
+            rein_connect::relay::CREDENTIAL_CLOSE_CODE,
+            "credential_expired".to_owned()
+        ))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn the_recheck_closes_a_socket_whose_session_ran_out() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
@@ -7203,6 +7285,89 @@ async fn approval_codes_reach_only_the_apps_that_can_approve() {
     .await;
     assert_eq!(status, StatusCode::OK, "{me}");
     assert!(me.get("waiting").is_none(), "{me}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_device_waiting_for_approval_is_told_so_every_time_and_takes_no_replay_room() {
+    // A waiting device's proofs are checked for approval before they are
+    // remembered (ADR-218): the same signed request, or the same relay
+    // upgrade, sent twice is refused as waiting both times, never as a
+    // replay, and leaves nothing in the replay cache.
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PUT,
+            "/v1/account/settings",
+            Some(&desktop),
+            Some(serde_json::json!({"require_device_approval": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let phone = another_device(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let remembered = state.replay.len();
+
+    let headers = phone.headers(Method::GET, "/v1/machines");
+    for attempt in 0..2 {
+        let mut builder = Request::builder().method(Method::GET).uri("/v1/machines");
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let (status, body) = send(&state, builder.body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "attempt {attempt}: {body}");
+        assert_eq!(
+            body["code"], "device_approval_pending",
+            "attempt {attempt}: {body}"
+        );
+    }
+    assert_eq!(
+        state.replay.len(),
+        remembered,
+        "a waiting device's proof was remembered"
+    );
+
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let proof = SigningKey::from_bytes(&phone.seed)
+        .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let url = format!(
+        "{base}/relay?access_token={}&proof={}&timestamp={timestamp}&nonce={nonce}",
+        phone.access,
+        b64(&proof),
+    );
+    for attempt in 0..2 {
+        match tokio_tungstenite::connect_async(url.clone()).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "attempt {attempt}"
+                );
+                let body: serde_json::Value =
+                    serde_json::from_slice(response.body().as_deref().expect("an error body"))
+                        .unwrap();
+                assert_eq!(
+                    body["code"], "device_approval_pending",
+                    "attempt {attempt}: {body}"
+                );
+            }
+            Err(other) => panic!("attempt {attempt}: {other}"),
+            Ok(_) => panic!("attempt {attempt}: a waiting device reached the relay"),
+        }
+    }
+    assert_eq!(
+        state.replay.len(),
+        remembered,
+        "a waiting device's upgrade proof was remembered"
+    );
+    assert!(!state.relay.online(phone.device.id).await);
+    server.abort();
 }
 
 #[tokio::test]

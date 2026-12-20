@@ -1936,6 +1936,12 @@ impl Store {
     /// Which of `families` are still live: some row of the family is neither
     /// revoked nor run out, and its device is not removed. One query for a
     /// whole batch of relay sockets (ADR-218).
+    ///
+    /// Rotation leaves every earlier row of a family unrevoked until it runs
+    /// out, so a family refreshed every ten minutes has thousands of rows
+    /// that match. Each family is therefore asked with `EXISTS`, which stops
+    /// at its first live row (through `sessions_family_idx`), instead of
+    /// collecting every matching row and reducing them.
     pub async fn live_families(
         &self,
         families: &[Uuid],
@@ -1944,11 +1950,12 @@ impl Store {
             return Ok(std::collections::HashSet::new());
         }
         let live: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT s.family_id
-             FROM sessions s JOIN devices d ON d.id = s.device_id
-             WHERE s.family_id = ANY($1)
-               AND s.revoked_at IS NULL AND s.expires_at > now()
-               AND d.revoked_at IS NULL",
+            "SELECT f.id FROM unnest($1::uuid[]) AS f(id)
+             WHERE EXISTS (
+                 SELECT 1 FROM sessions s JOIN devices d ON d.id = s.device_id
+                 WHERE s.family_id = f.id
+                   AND s.revoked_at IS NULL AND s.expires_at > now()
+                   AND d.revoked_at IS NULL)",
         )
         .bind(families)
         .fetch_all(&self.pool)
