@@ -35,6 +35,8 @@
   },
   "threadActions": {
     "theHost": "el host",
+    "mayNotHaveSent": "Puede que esto no haya llegado a {{host}}.",
+    "mayNotHaveSentHint": "Si llegó, el hilo se actualiza aquí. Si no cambia nada, vuelve a intentarlo.",
     "settle": "No se pudo resolver el hilo en {{host}}.",
     "pin": "No se pudo fijar el hilo en {{host}}.",
     "unpin": "No se pudo desfijar el hilo en {{host}}.",

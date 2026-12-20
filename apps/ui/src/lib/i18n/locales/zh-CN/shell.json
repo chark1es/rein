@@ -35,6 +35,8 @@
   },
   "threadActions": {
     "theHost": "主机",
+    "mayNotHaveSent": "这项操作可能没有送达 {{host}}。",
+    "mayNotHaveSentHint": "如果已送达，线程会在这里更新。如果没有变化，请重试。",
     "settle": "在 {{host}} 上了结失败。",
     "pin": "在 {{host}} 上置顶失败。",
     "unpin": "在 {{host}} 上取消置顶失败。",

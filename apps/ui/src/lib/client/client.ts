@@ -723,15 +723,44 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
 ]);
 
 /**
- * Requests that are safe to send a second time: reads, a thread start that
- * carries a start id (the daemon runs one start id once, ADR-062), and a
- * message that carries a client message id when the daemon deduplicates them
- * (`hello.client_message_ids`, ADR-093). An older daemon ignores the id and
- * would append the message twice, so its sends are never resent.
+ * Thread actions that set a state rather than change it by a step: a second
+ * copy lands on the state the first one set, on every daemon (ADR-210).
  */
-export function isIdempotent(body: ClientRequest, clientMessageIds: boolean): boolean {
+const ABSOLUTE_THREAD_ACTIONS = new Set<ClientRequest["type"]>([
+  "pin_thread",
+  "unpin_thread",
+  "settle_thread",
+  "unsettle_thread",
+  "set_thread_tab",
+  "rename_thread",
+  "set_thread_runtime_mode",
+  "set_thread_model",
+  "set_thread_reasoning_effort",
+  "set_thread_fast",
+  "set_thread_auto_settle",
+  "set_thread_continue_after_restart",
+]);
+
+/**
+ * Requests that are safe to send a second time: reads, a thread start that
+ * carries a start id (the daemon runs one start id once, ADR-062), a message
+ * that carries a client message id when the daemon deduplicates them
+ * (`hello.client_message_ids`, ADR-093), and the thread actions that set an
+ * absolute state. A Stop that names the turn it meant and an approval answer
+ * are resent only to a daemon that reports `hello.idempotent_actions`
+ * (ADR-210): an older one would stop the turn that took the first one's
+ * place, or refuse an answer it already took.
+ */
+export function isIdempotent(
+  body: ClientRequest,
+  clientMessageIds: boolean,
+  idempotentActions = false,
+): boolean {
   if (body.type === "create_thread") return body.start_id !== undefined;
   if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
+  if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
+  if (body.type === "respond_approval") return idempotentActions;
+  if (ABSOLUTE_THREAD_ACTIONS.has(body.type)) return true;
   if (body.type === "mcp_list") return true;
   if (body.type === "mcp") {
     const inner = (body as { request?: { type?: string } }).request?.type ?? "";
@@ -1227,6 +1256,11 @@ export class ReinClient {
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /**
+   * Whether a Stop naming its turn and an approval answer may be resent after
+   * a drop (`hello.idempotent_actions`, ADR-210).
+   */
+  private idempotentActionsSupported = false;
+  /**
    * Whether the daemon answers `ping` ahead of running requests
    * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
    * waits behind whatever request the daemon is running.
@@ -1639,6 +1673,15 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached takes a resent Stop or approval answer
+   * as the first one (ADR-210). `false` before the first hello and for an
+   * older daemon.
+   */
+  get idempotentActions(): boolean {
+    return this.idempotentActionsSupported;
+  }
+
+  /**
    * Whether the daemon last reached lists a thread's dev servers and opens
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
@@ -1817,7 +1860,7 @@ export class ReinClient {
         if (
           error instanceof ReinRequestError &&
           DISCONNECTED.has(error) &&
-          isIdempotent(body, this.clientMessageIdsSupported) &&
+          isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported) &&
           deadline - Date.now() > 0
         ) {
           await this.untilHandshaken(Math.max(1, deadline - Date.now()));
@@ -1825,7 +1868,10 @@ export class ReinClient {
           // its own hello says whether it deduplicates; one that does not
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
-          if (!isIdempotent(body, this.clientMessageIdsSupported)) throw error;
+          if (
+            !isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported)
+          )
+            throw error;
           continue;
         }
         throw error;
@@ -2207,6 +2253,7 @@ export class ReinClient {
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
+      this.idempotentActionsSupported = hello.idempotent_actions ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

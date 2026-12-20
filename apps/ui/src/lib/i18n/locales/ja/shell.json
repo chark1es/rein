@@ -35,6 +35,8 @@
   },
   "threadActions": {
     "theHost": "ホスト",
+    "mayNotHaveSent": "{{host}} に届かなかった可能性があります。",
+    "mayNotHaveSentHint": "届いていれば、ここでスレッドが更新されます。変化がなければもう一度お試しください。",
     "settle": "{{host}} でスレッドを整理できませんでした。",
     "pin": "{{host}} でピン留めできませんでした。",
     "unpin": "{{host}} でピン留めを解除できませんでした。",

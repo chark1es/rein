@@ -4996,6 +4996,22 @@ async function runThreadAction(
       (sliceFor(key)?.threads[own]?.turn_controls?.stopping || proto.code === "conflict")
     )
       return true;
+    // Written, but no reply came back even after any resend: it may have
+    // landed, and the thread's own update shows it if it did. That is not a
+    // failure to report as one (ADR-210).
+    if (outcomeUnknown(error) && !neverDispatched(error)) {
+      const unclear = i18n.t("shell:threadActions.mayNotHaveSent", { host: threadHost(threadId) });
+      if (report) {
+        report(unclear);
+        return false;
+      }
+      pushToast({
+        variant: "info",
+        title: unclear,
+        description: i18n.t("shell:threadActions.mayNotHaveSentHint"),
+      });
+      return false;
+    }
     if (report) {
       report(proto.hint ?? proto.message);
       return false;
@@ -5848,7 +5864,14 @@ export async function interruptThread(threadId: ThreadId): Promise<void> {
   const slice = sliceFor(key);
   if (slice?.pendingActions[own] === "interrupt" || slice?.threads[own]?.turn_controls?.stopping)
     return;
-  await runThreadAction(threadId, "interrupt", { type: "interrupt", thread_id: threadId });
+  // The Stop names the turn the person saw, so one resent after a dropped
+  // connection never stops the turn that took its place (ADR-210).
+  const turnId = observedTurn(threadId);
+  await runThreadAction(threadId, "interrupt", {
+    type: "interrupt",
+    thread_id: threadId,
+    ...(turnId ? { turn_id: turnId } : {}),
+  });
 }
 
 export async function forceStopTurn(threadId: ThreadId, target: string): Promise<void> {
@@ -5969,7 +5992,7 @@ export function pendingApprovalIn(log: ThreadLog | undefined): string | null {
     for (const item of turn.items) {
       if (item.kind !== "approval") continue;
       const status = log.approvals[item.approvalId]?.status ?? "pending";
-      if (status === "pending" || status === "error") return item.approvalId;
+      if (status === "pending" || status === "error" || status === "unclear") return item.approvalId;
     }
   }
   return null;
@@ -5997,10 +6020,12 @@ export async function respondApproval(
   // The answer goes to the thread's own computer and its card is marked
   // there (ADR-115), whichever computer is in front when the answer lands.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  const markApproval = (status: "sending" | "error") =>
+  const markApproval = (status: "sending" | "error" | "unclear") =>
     patchMachine(key, (slice) => {
       const log = slice.logs[own];
-      if (!log) return null;
+      // The daemon's `approval_resolved` may already have settled the card
+      // (an answer that arrived although its reply was lost): it stays so.
+      if (!log || log.approvals[approvalId]?.status === "resolved") return null;
       return {
         logs: {
           ...slice.logs,
@@ -6022,6 +6047,13 @@ export async function respondApproval(
       option_id: optionId ?? null,
     });
   } catch (error) {
+    // Written, but no reply came back: the answer may have arrived. The card
+    // says so and stays answerable, and the replayed `approval_resolved`
+    // settles it if it did, so no failure is reported (ADR-210).
+    if (outcomeUnknown(error) && !neverDispatched(error)) {
+      markApproval("unclear");
+      return;
+    }
     const proto = toProtoError(error);
     markApproval("error");
     pushToast({

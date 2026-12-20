@@ -36,7 +36,9 @@ export function ApprovalCard({
     .filter((item) => item.kind === "approval")
     .filter((item) => {
       const status = log?.approvals?.[item.approvalId]?.status ?? "pending";
-      return status === "pending" || status === "sending" || status === "error";
+      return (
+        status === "pending" || status === "sending" || status === "error" || status === "unclear"
+      );
     });
 
   const first = pending[0];
@@ -164,6 +166,12 @@ function ApprovalCardBody({
         {blocked ? (
           <span className="q-faint" style={{ fontSize: 12 }}>
             {t("approval.reconnect")}
+          </span>
+        ) : status === "unclear" ? (
+          // The answer was written, but the connection dropped before the
+          // reply: the card clears itself if it arrived (ADR-210).
+          <span className="q-faint" style={{ fontSize: 12 }} data-approval-unclear>
+            {t("approval.mayNotHaveSent")}
           </span>
         ) : isQuestion || isPlan ? null : (
           <Tip label={t("approval.notAvailable")}>

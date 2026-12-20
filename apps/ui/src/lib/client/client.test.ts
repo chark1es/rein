@@ -25,6 +25,7 @@ import {
   appPausedMs,
   CREDENTIALS_CHANGED_EVENT,
   chunkText,
+  isIdempotent,
   LONG_BACKGROUND_MS,
   NETWORK_CHANGED_EVENT,
   ReinClient,
@@ -2404,6 +2405,142 @@ describe("ReinClient", () => {
       vi.useRealTimers();
     }
   });
+
+  it("treats absolute thread actions as safe to resend, and a Stop or answer only when the daemon says so (ADR-210)", () => {
+    const pin = { type: "pin_thread", thread_id: "t1" } as const;
+    const rename = { type: "rename_thread", thread_id: "t1", title: "x" } as const;
+    const stop = { type: "interrupt", thread_id: "t1", turn_id: "turn_1" } as const;
+    const unnamedStop = { type: "interrupt", thread_id: "t1" } as const;
+    const answer = {
+      type: "respond_approval",
+      thread_id: "t1",
+      approval_id: "ap_1",
+      decision: "approve",
+      option_id: null,
+    } as const;
+    expect(isIdempotent(pin, false)).toBe(true);
+    expect(isIdempotent(rename, false)).toBe(true);
+    expect(isIdempotent(stop, false, false)).toBe(false);
+    expect(isIdempotent(stop, false, true)).toBe(true);
+    // A Stop that names no turn could stop the next one.
+    expect(isIdempotent(unnamedStop, false, true)).toBe(false);
+    expect(isIdempotent(answer, false, false)).toBe(false);
+    expect(isIdempotent(answer, false, true)).toBe(true);
+    // A relative or one-shot action is never resent.
+    expect(isIdempotent({ type: "snooze", thread_id: "t1", until: null }, false, true)).toBe(
+      false,
+    );
+  });
+
+  it("resends a pin cut off by a drop on the next socket, once", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness((context) =>
+        context.attempt === 0
+          ? new FakeTransport((frame) => frame.body.type === "pin_thread")
+          : new FakeTransport((frame, reply) => {
+              if (frame.body.type !== "pin_thread") return false;
+              reply({ type: "ack" });
+              return true;
+            }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const pin = client.request({ type: "pin_thread", thread_id: "t1" });
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(pin).resolves.toMatchObject({ type: "ack" });
+      expect(
+        transports[1]?.sent.filter((frame) => frame.body.type === "pin_thread"),
+      ).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  for (const idempotentActions of [true, false]) {
+    it(`${idempotentActions ? "resends" : "never resends"} a Stop naming its turn and an approval answer to a daemon that ${idempotentActions ? "reports" : "does not report"} idempotent_actions`, async () => {
+      vi.useFakeTimers();
+      try {
+        const cut = new Set(["interrupt", "respond_approval"]);
+        let sockets = 0;
+        const { client, transports } = harness(() => {
+          const first = sockets++ === 0;
+          return new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "Europe/Berlin",
+                ...(idempotentActions ? { idempotent_actions: true } : {}),
+              });
+              return true;
+            }
+            if (!cut.has(frame.body.type)) return false;
+            // The first socket drops before it answers; the next one answers.
+            if (!first) reply({ type: "ack" });
+            return true;
+          });
+        });
+        client.start();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(client.idempotentActions).toBe(idempotentActions);
+        const outcome = (request: Promise<unknown>) =>
+          request.then(
+            () => "resolved",
+            () => "rejected",
+          );
+        const stop = outcome(
+          client.request({ type: "interrupt", thread_id: "t1", turn_id: "turn_1" }),
+        );
+        const unnamedStop = outcome(client.request({ type: "interrupt", thread_id: "t2" }));
+        const answer = outcome(
+          client.request({
+            type: "respond_approval",
+            thread_id: "t1",
+            approval_id: "ap_1",
+            decision: "approve",
+            option_id: null,
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        transports[0]?.drop();
+        await vi.advanceTimersByTimeAsync(20);
+
+        const expected = idempotentActions ? "resolved" : "rejected";
+        await expect(stop).resolves.toBe(expected);
+        await expect(answer).resolves.toBe(expected);
+        await expect(unnamedStop).resolves.toBe("rejected");
+        const resent = (transports[1]?.sent ?? [])
+          .filter((frame) => cut.has(frame.body.type))
+          .map((frame) => frame.body)
+          .sort((left, right) => left.type.localeCompare(right.type));
+        expect(resent).toEqual(
+          idempotentActions
+            ? [
+                { type: "interrupt", thread_id: "t1", turn_id: "turn_1" },
+                {
+                  type: "respond_approval",
+                  thread_id: "t1",
+                  approval_id: "ap_1",
+                  decision: "approve",
+                  option_id: null,
+                },
+              ]
+            : [],
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
 
   it("resumes the subscription from the last applied sequence", async () => {
     const { client, transports } = harness();

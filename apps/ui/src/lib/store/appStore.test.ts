@@ -65,6 +65,7 @@ import {
   flushEvents,
   forkThread,
   getState,
+  interruptThread,
   loadThread,
   loadThreadQueue,
   loadThreads,
@@ -85,6 +86,7 @@ import {
   requestUnpin,
   resetOutboxForTests,
   restartConnection,
+  respondApproval,
   restoreHeldReplies,
   retryUnsentMessage,
   rewindThread,
@@ -1443,6 +1445,93 @@ describe("thread action failures", () => {
     fake.request.mockRejectedValueOnce(new Error("the host is unreachable"));
     await pinThread("thread_settle");
     expect(lastToast()?.title).toBe("No se pudo fijar el hilo en atlas.");
+  });
+});
+
+describe("actions cut off by a dropped connection (ADR-210)", () => {
+  const dropped = () => new ReinRequestError(clientProto("internal", "closed"));
+  const sentBodies = () => fake.request.mock.calls.map((call) => call[0] as { type: string });
+
+  function seedThread(threadId: string, patch: Partial<ThreadSummary> = {}) {
+    const state = getState();
+    const log = createThreadLog();
+    log.loaded = true;
+    log.approvals = { ap_1: { status: "pending" } };
+    store.setState({
+      ...state,
+      threads: {
+        ...state.threads,
+        [threadId]: { ...threadSummary({ threadId, host: "atlas" }), ...patch },
+      },
+      logs: { ...state.logs, [threadId]: log },
+    });
+  }
+
+  const approvalStatus = (threadId: string) => getState().logs[threadId]?.approvals.ap_1?.status;
+
+  beforeEach(() => {
+    fake.response.current = { type: "ack" };
+    fake.request.mockClear();
+  });
+
+  it("say a thread action may not have been sent, not that it failed", async () => {
+    seedThread("thread_cut");
+    fake.request.mockRejectedValueOnce(dropped());
+    await pinThread("thread_cut");
+    expect(lastToast()).toMatchObject({
+      title: "This may not have reached atlas.",
+      variant: "info",
+    });
+    expect(getState().pendingActions.thread_cut).toBeUndefined();
+  });
+
+  it("still report a thread action that never left this device as failed", async () => {
+    seedThread("thread_unsent");
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(clientProto("internal", "notConnected")),
+    );
+    await pinThread("thread_unsent");
+    expect(lastToast()).toMatchObject({ title: "Pinning failed on atlas.", variant: "error" });
+  });
+
+  it("mark an approval answer cut off by a drop as unclear, with no failure toast", async () => {
+    seedThread("thread_answer");
+    const toastsBefore = shownToasts().length;
+    fake.request.mockRejectedValueOnce(dropped());
+    await respondApproval("thread_answer", "ap_1", "approve");
+    expect(approvalStatus("thread_answer")).toBe("unclear");
+    expect(shownToasts()).toHaveLength(toastsBefore);
+  });
+
+  it("leave a card settled when the replay resolved it before the drop was reported", async () => {
+    seedThread("thread_replayed");
+    fake.request.mockImplementationOnce(async () => {
+      // The answer arrived: the daemon's `approval_resolved` came back on the
+      // new socket before this request gave up.
+      store.setState(
+        applyEvent(getState(), {
+          seq: 1,
+          event: {
+            type: "approval_resolved",
+            thread_id: "thread_replayed",
+            approval_id: "ap_1",
+            option_id: null,
+            by_device: null,
+          },
+        } as EventEnvelope),
+      );
+      throw dropped();
+    });
+    await respondApproval("thread_replayed", "ap_1", "approve");
+    expect(approvalStatus("thread_replayed")).toBe("resolved");
+  });
+
+  it("name the turn a Stop is for", async () => {
+    seedThread("thread_stop", { active_turn_id: "turn_seen" });
+    await interruptThread("thread_stop");
+    expect(sentBodies()).toEqual([
+      { type: "interrupt", thread_id: "thread_stop", turn_id: "turn_seen" },
+    ]);
   });
 });
 

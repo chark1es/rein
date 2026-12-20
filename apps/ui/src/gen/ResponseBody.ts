@@ -469,7 +469,15 @@ daemon_now?: string,
  * older daemon omits it and cannot parse them, so a client's editor
  * falls back to `upsert` there.
  */
-mcp_edits?: boolean, } | { "type": "host_update", 
+mcp_edits?: boolean, 
+/**
+ * A Stop or an approval answer may be sent again after a dropped
+ * connection (ADR-210): the daemon ignores a Stop whose `turn_id`
+ * is no longer the running turn, and answers a repeat of an
+ * approval answer it already took with `Ack`. An older daemon omits
+ * it, and a client then never resends either.
+ */
+idempotent_actions?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
