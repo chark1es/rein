@@ -8786,7 +8786,7 @@ async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved(
 }
 
 /// The prompts a thread's events carry, in order.
-fn prompts_in(events: &[rein_protocol::WireEvent]) -> Vec<String> {
+fn prompts_in(events: &[rein_protocol::SeqEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|wire| match &wire.event {
@@ -8811,7 +8811,7 @@ async fn read_window(
     thread_id: &ThreadId,
     tail_turns: Option<u32>,
     before_seq: Option<u64>,
-) -> (Vec<rein_protocol::WireEvent>, Option<u64>) {
+) -> (Vec<rein_protocol::SeqEvent>, Option<u64>) {
     match client
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),

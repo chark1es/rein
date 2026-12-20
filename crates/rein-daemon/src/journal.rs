@@ -7565,12 +7565,13 @@ mod tests {
         }
         let before = journal.read_journaled_turns(&thread).await.unwrap();
         let head = journal.head().await.unwrap();
+        // Each turn's prompt is a completed message too, with no deltas.
         let first = journal.compact_deltas(head, 200).await.unwrap();
-        assert_eq!(first.walked, 3, "the third reply crosses the budget");
+        assert_eq!(first.walked, 6, "the third reply crosses the budget");
         assert!(first.more);
         assert!(first.removed >= DELTA_COMPACTION_ROWS);
         let second = journal.compact_deltas(head, 200).await.unwrap();
-        assert_eq!(second.walked, 1);
+        assert_eq!(second.walked, 2);
         assert!(!second.more);
         for turn in 0..4 {
             assert_eq!(

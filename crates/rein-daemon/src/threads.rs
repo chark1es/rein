@@ -66402,19 +66402,25 @@ mod tests {
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         let thread_id = created.thread_id.clone();
         let handle = manager.inner.handle(&thread_id).await.expect("handle");
-        let first_turn = manager
+        manager
+            .send_message(&thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let second_turn = manager
             .inner
             .journal
             .read_wire_since(&thread_id, 0)
             .await
             .expect("read")
             .into_iter()
-            .find_map(|wire| match wire.event {
+            .filter_map(|wire| match wire.event {
                 Event::TurnStarted { turn_id, .. } => Some(turn_id),
                 _ => None,
             })
-            .expect("a turn");
-        // A child's question, shown on the parent after its first turn.
+            .nth(1)
+            .expect("a second turn");
+        // A child's question, shown on the parent in its second turn.
         let meta = handle.lock().await.meta.clone();
         let asked = manager
             .inner
@@ -66424,7 +66430,7 @@ mod tests {
                 &[],
                 &[Event::ApprovalRequested {
                     thread_id: thread_id.clone(),
-                    turn_id: first_turn,
+                    turn_id: second_turn,
                     approval_id: "a_child".into(),
                     subagent_id: None,
                     native_subagent: None,
@@ -66437,7 +66443,7 @@ mod tests {
             .await
             .expect("append")[0];
         // The parent runs on while the child waits.
-        for prompt in ["second", "third", "fourth"] {
+        for prompt in ["third", "fourth", "fifth"] {
             manager
                 .send_message(&thread_id, prompt.into(), Vec::new())
                 .await
@@ -66467,6 +66473,10 @@ mod tests {
             .expect("tail");
         let earlier = tail.earlier.expect("the first turn is left out");
         assert!(earlier <= asked, "the tail reaches the waiting card");
+        assert!(
+            tail.events.iter().all(|wire| wire.seq >= earlier),
+            "only the tail's own events"
+        );
         assert!(tail.events.iter().any(|wire| matches!(
             &wire.event,
             Event::ApprovalRequested { approval_id, .. } if approval_id == "a_child"
