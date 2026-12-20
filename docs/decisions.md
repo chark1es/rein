@@ -15667,43 +15667,67 @@ the card as an error and toasted "Couldn't send Go … still pending", and answe
 refused as "not pending". A pin or a settle toasted a failure although it had landed. t3code
 resends such commands with the same command id after socket loss, and the server deduplicates.
 
+A plain resend of an "absolute" action is not harmless either: a phone's rename or mode change
+that landed, then a change on the desktop, then the phone's resend would undo the desktop's
+change.
+
 ### Decision
 
-1. **Absolute thread actions are resent.** `pin_thread`, `unpin_thread`, `settle_thread`,
-   `unsettle_thread`, `set_thread_tab`, `rename_thread`, `set_thread_runtime_mode`,
-   `set_thread_model`, `set_thread_reasoning_effort`, `set_thread_fast`,
-   `set_thread_auto_settle` and `set_thread_continue_after_restart` set a state, so a copy lands
-   where the first one did, on any daemon. The client's request loop asks them again on the next
-   socket while the caller's deadline lasts.
-2. **A Stop names its turn.** `Interrupt` carries an optional `turn_id`: the running turn the
-   client saw. While another turn runs, the daemon answers `Ack`, stops nothing and leaves no Stop
-   mark (ADR-225), checked under the thread lock that sets the mark and again under the one the
-   stop takes. With no turn running it ends a wait as before (ADR-078). Without `turn_id` it stops
-   whatever runs, as before.
-3. **Approval answers are remembered.** The daemon keeps the last 256 answers it took, keyed by
+1. **An action runs once per action id.** `ClientRequest::Once { action_id, request }` wraps one
+   action; every copy of it carries the same client-chosen id. The daemon keeps the last 512
+   actions by sending device and id. The first copy runs; a later copy, on any socket, gets that
+   copy's answer and runs nothing; one that arrives while the first runs waits for it. A first
+   copy cut off before it answered (its connection went away mid-request) is forgotten, so the
+   next copy runs it. The same id with another request, a nested `once`, or anything but the
+   actions below is refused as `invalid_request`. The ledger is per daemon process.
+2. **What is wrapped and resent.** `pin_thread`, `unpin_thread`, `settle_thread`,
+   `unsettle_thread`, `set_thread_tab`, `rename_thread`, `set_thread_model`,
+   `set_thread_reasoning_effort`, `set_thread_fast`, `set_thread_auto_settle`,
+   `set_thread_continue_after_restart`, a Stop that names its turn and an approval answer. Only a
+   copy sent wrapped is ever resent, and only to a daemon that reports `hello.idempotent_actions`:
+   to an older daemon these go bare, once, and a drop leaves the outcome unknown (point 6).
+3. **A permission mode change is never resent.** A raise whose first copy never arrived would
+   still land after a downgrade made meanwhile on another device. Its outcome is left unknown
+   instead; the thread's own update shows the mode it has.
+4. **A Stop names its turn.** `Interrupt` carries an optional `turn_id`: the running turn the
+   client saw. When that turn no longer runs (another one does, or none does), the daemon answers
+   `Ack`, stops nothing, ends no wait and leaves no Stop mark (ADR-225), checked under the thread
+   lock that sets the mark and again under the one the stop takes. A Stop on a Waiting thread
+   names no turn (the summary has no running one), so it still ends the wait (ADR-078). Without
+   `turn_id` it stops whatever runs, as before, and is never resent.
+5. **Approval answers are remembered.** The daemon keeps the last 256 answers it took, keyed by
    thread and approval id, with the decision and option the person chose. A repeat of the same
    answer for a card that is no longer pending is `Ack`; a repeat that arrives while the first is
    still on its way to the harness waits for it, then reads the outcome (taken, or the card is
    back to answer). Another choice, or a card answered before a restart, is refused as before.
-   Copies of a mirrored card and answers routed to another computer are remembered too.
-4. **Gated on hello.** `hello.idempotent_actions` says the daemon does 2 and 3. Only then does the
-   client resend a Stop that names a turn or an approval answer; a Stop that names no turn is
-   never resent.
-5. **Unknown is not failed.** When a request was written and no answer came back (a timeout or a
-   drop after the deadline, or a daemon without the flag), a thread action shows an info toast
-   ("This may not have reached atlas.") instead of a failure, and an approval card is marked
-   `unclear`: it says the answer may not have been sent and stays answerable, and the replayed
-   `approval_resolved` settles it. A card the replay already resolved is never put back. A request
-   that never left the device still fails as before.
+   Every id of the card is remembered: its mirrored copies, and, for a subagent on another
+   computer, the id the client answered and the copies on the ancestors, read before the answer
+   goes over the peer link (that computer's update can take them down first).
+6. **Unknown is not failed.** When a request was written and no answer came back (a timeout, a
+   drop after the deadline, a daemon without the flag, or a reconnect that never finished or a
+   socket that closed again before the resend went out), the client reports the original drop,
+   never "not sent". A thread action shows an info toast ("This may not have reached atlas.");
+   a bulk action counts it apart from refusals and says it in its own info note, never as a
+   thread that "did not change". An approval card is marked `unclear`: it says the answer may not
+   have been sent (offline too, where "Nothing runs until you do" would not be true, with the
+   controls off) and stays answerable once connected. A catch-up or fresh reload keeps the answer
+   state this device set while it ran for a card still pending, and a resolved card stays
+   resolved. A refusal for a card the replay already resolved says nothing, and a refusal for a
+   card the daemon no longer has never claims it is "still pending". A request that never left the
+   device still fails as before.
 
 ### Consequences
 
-- A phone that loses its relay for a moment while Stop or Approve is pressed ends up with the
-  state the person asked for, and no false failure.
-- The memory is per daemon process: an answer resent after the daemon restarted is refused as "not
-  pending", and the card already shows its replayed outcome.
-- `unsettle_thread` without `restore` stamps `unsettled_at` again when resent; the thread's place
-  in Active can move by that much.
+- A phone that loses its relay for a moment while Stop, Approve, Pin or Rename is pressed ends up
+  with the state the person asked for, no false failure, and no undoing of a change made on
+  another device meanwhile.
+- Both memories are per daemon process: a copy resent after the daemon restarted runs again (an
+  action) or is refused as "not pending" (an answer, whose card already shows its replayed
+  outcome).
+- A copy whose first one never arrived lands when it arrives, as a slow first copy would; only a
+  permission change is held back from that (point 3).
+- Two different devices answering the same remote subagent card at the same moment can still both
+  reach the other computer; each device's own resends cannot.
 - Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
   not part of this.
 

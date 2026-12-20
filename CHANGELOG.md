@@ -9,9 +9,11 @@ All notable changes to rein are recorded here. The format follows
 
 - **A Stop, an approval or a thread action survives a dropped connection.** When the link drops
   just as you press Stop, Approve, Pin, Settle or Rename, rein asks again on the next connection
-  instead of saying it failed. A resent Stop never stops a newer turn, and a resent answer is
-  taken once. When rein can't tell whether it arrived, it says it may not have been sent, and the
-  thread or the approval card updates by itself if it did (ADR-210).
+  instead of saying it failed. The computer takes each action once, so a resend never undoes a
+  change made on another device meanwhile, a resent Stop never stops a newer turn or ends a wait,
+  and a permission change is never sent twice. When rein can't tell whether it arrived, it says it
+  may not have been sent, and the thread or the approval card updates by itself if it did
+  (ADR-210).
 
 - **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
   out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing

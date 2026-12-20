@@ -869,18 +869,21 @@ map as it was, so nothing redraws.
 
 A request cut off by a dropped connection is asked again on the next socket,
 while its deadline lasts, when a second copy cannot do anything the first did
-not (ADR-210): reads, a thread start with its `start_id`, a reply with its
-`client_message_id`, and the thread actions that set a state (pin and unpin,
-settle and unsettle, `set_thread_tab`, rename, and the `set_thread_*` mode,
-model, effort, fast, auto-settle and continue-after-restart settings). A Stop
-that names the turn the person saw (`interrupt.turn_id`) and an approval
-answer are asked again only of a daemon whose `hello` reports
-`idempotent_actions`: it answers a Stop for a turn that has ended while
-another runs with `Ack` and stops nothing, and remembers the last 256 approval
-answers it took, so the same answer again is `Ack` (one still on its way is
-waited for) and another choice is refused. When no answer comes back at all,
+not (ADR-210): reads, a thread start with its `start_id`, and a reply with its
+`client_message_id`. A daemon whose `hello` reports `idempotent_actions` also
+gets the thread actions (pin and unpin, settle and unsettle, `set_thread_tab`,
+rename, and the model, effort, fast, auto-settle and continue-after-restart
+settings), a Stop that names the turn the person saw (`interrupt.turn_id`) and
+an approval answer wrapped in `once` with an action id. It runs each id once:
+a later copy gets the first copy's answer and changes nothing, so a resend
+never undoes a change another device made in between. It answers a Stop for a
+turn that no longer runs with `Ack` and stops nothing, and remembers the last
+256 approval answers it took, so the same answer again is `Ack`. A permission
+mode change is never resent. An older daemon gets these bare and never twice.
+When no answer comes back at all, even because the reconnect never finished,
 the app does not call it a failure: a thread action says it may not have
-reached the computer, and an approval card says the answer may not have been
+reached the computer, a bulk action says how many may not have changed apart
+from the ones refused, and an approval card says the answer may not have been
 sent and stays answerable until the replayed `approval_resolved` clears it.
 
 A slow daemon request can delay the app's liveness check. Before replacing the session the
