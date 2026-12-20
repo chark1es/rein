@@ -723,15 +723,69 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
 ]);
 
 /**
- * Requests that are safe to send a second time: reads, a thread start that
- * carries a start id (the daemon runs one start id once, ADR-062), and a
- * message that carries a client message id when the daemon deduplicates them
- * (`hello.client_message_ids`, ADR-093). An older daemon ignores the id and
- * would append the message twice, so its sends are never resent.
+ * Actions sent wrapped in `once` to a daemon that reports
+ * `hello.idempotent_actions` (ADR-210): the daemon runs each action id once
+ * and answers a later copy with the first one's answer, so a copy resent
+ * after a drop never lands on top of a change another device made since.
+ *
+ * A permission mode change is not here: it is never resent. A copy of a
+ * raise that never arrived would still land after a change made meanwhile
+ * on another device, so its outcome is left unknown instead.
  */
-export function isIdempotent(body: ClientRequest, clientMessageIds: boolean): boolean {
+const ONCE_ACTIONS = new Set<ClientRequest["type"]>([
+  "pin_thread",
+  "unpin_thread",
+  "settle_thread",
+  "unsettle_thread",
+  "set_thread_tab",
+  "rename_thread",
+  "set_thread_model",
+  "set_thread_reasoning_effort",
+  "set_thread_fast",
+  "set_thread_auto_settle",
+  "set_thread_continue_after_restart",
+  "interrupt",
+  "respond_approval",
+]);
+
+/** A fresh id for one action sent wrapped in `once` (ADR-210). */
+function newActionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `act_${crypto.randomUUID()}`;
+  }
+  return `act_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+}
+
+/** The type of the action `body` carries, looking inside a `once` copy (ADR-210). */
+function onceRequestType(body: ClientRequest): ClientRequest["type"] {
+  return body.type === "once" ? body.request.type : body.type;
+}
+
+/** Whether `body` is sent wrapped in `once` to a daemon that takes it (ADR-210). */
+export function sentOnce(body: ClientRequest): boolean {
+  return ONCE_ACTIONS.has(body.type);
+}
+
+/**
+ * Requests that are safe to send a second time: reads, a thread start that
+ * carries a start id (the daemon runs one start id once, ADR-062), a message
+ * that carries a client message id when the daemon deduplicates them
+ * (`hello.client_message_ids`, ADR-093), and, only to a daemon that reports
+ * `hello.idempotent_actions`, the thread actions, a Stop that names the turn
+ * it meant and an approval answer, each sent wrapped in `once` (ADR-210). An
+ * older daemon would apply a second copy on top of a change made since, stop
+ * the turn that took the first one's place, or refuse an answer it took.
+ */
+export function isIdempotent(
+  body: ClientRequest,
+  clientMessageIds: boolean,
+  idempotentActions = false,
+): boolean {
   if (body.type === "create_thread") return body.start_id !== undefined;
   if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
+  // A Stop that names no turn could stop the next one, or end a wait.
+  if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
+  if (ONCE_ACTIONS.has(body.type)) return idempotentActions;
   if (body.type === "mcp_list") return true;
   if (body.type === "mcp") {
     const inner = (body as { request?: { type?: string } }).request?.type ?? "";
@@ -1229,6 +1283,11 @@ export class ReinClient {
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
   /**
+   * Whether a Stop naming its turn and an approval answer may be resent after
+   * a drop (`hello.idempotent_actions`, ADR-210).
+   */
+  private idempotentActionsSupported = false;
+  /**
    * Whether the daemon answers `ping` ahead of running requests
    * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
    * waits behind whatever request the daemon is running.
@@ -1650,6 +1709,15 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached takes a resent Stop or approval answer
+   * as the first one (ADR-210). `false` before the first hello and for an
+   * older daemon.
+   */
+  get idempotentActions(): boolean {
+    return this.idempotentActionsSupported;
+  }
+
+  /**
    * Whether the daemon last reached lists a thread's dev servers and opens
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
@@ -1817,10 +1885,29 @@ export class ReinClient {
     if (body.type === "fs_search_cancel" && !this.fsSearchCancelSupported) {
       return { type: "ack" } as ResponseOf<T>;
     }
+    // An action the daemon runs once per id carries the same id on every
+    // copy (ADR-210). Only a copy sent that way may be sent again: one sent
+    // bare to an older daemon could land twice.
+    const actionId = sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
+    const resendable = () =>
+      isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported) &&
+      (!sentOnce(body) || actionId !== undefined);
+    // The drop that cut off a copy already written. Whatever goes wrong after
+    // it (a reconnect that never finishes, a socket that closes again before
+    // the resend is written) cannot say the action never arrived: the outcome
+    // stays unknown and this error is what the caller gets.
+    let written: ReinRequestError | null = null;
     for (;;) {
       try {
-        return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
+        const wire =
+          actionId === undefined
+            ? body
+            : ({ type: "once", action_id: actionId, request: body } as ClientRequest);
+        return (await this.dispatch(wire as typeof body, {
+          timeoutMs: Math.max(1, deadline - Date.now()),
+        })) as ResponseOf<T>;
       } catch (error) {
+        if (written && neverDispatched(error)) throw written;
         // A connection that drops again during the resend is the same
         // situation as the first drop: the daemon answers an idempotent
         // request once however many times it arrives, so it is asked again on
@@ -1828,15 +1915,20 @@ export class ReinClient {
         if (
           error instanceof ReinRequestError &&
           DISCONNECTED.has(error) &&
-          isIdempotent(body, this.clientMessageIdsSupported) &&
+          resendable() &&
           deadline - Date.now() > 0
         ) {
-          await this.untilHandshaken(Math.max(1, deadline - Date.now()));
+          written ??= error;
+          try {
+            await this.untilHandshaken(Math.max(1, deadline - Date.now()));
+          } catch {
+            throw written;
+          }
           // The resend goes to whatever daemon this new socket reached. Only
           // its own hello says whether it deduplicates; one that does not
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
-          if (!isIdempotent(body, this.clientMessageIdsSupported)) throw error;
+          if (!resendable()) throw written;
           continue;
         }
         throw error;
@@ -1990,7 +2082,11 @@ export class ReinClient {
         reject(
           new ReinRequestError(
             clientProto("internal", "requestTimeout", {
-              params: { request: body.type, seconds: Math.round(timeoutMs / 1000) },
+              // A `once` copy is named by the action it carries (ADR-210).
+              params: {
+                request: onceRequestType(body),
+                seconds: Math.round(timeoutMs / 1000),
+              },
             }),
             id,
           ),
@@ -2219,6 +2315,7 @@ export class ReinClient {
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
+      this.idempotentActionsSupported = hello.idempotent_actions ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

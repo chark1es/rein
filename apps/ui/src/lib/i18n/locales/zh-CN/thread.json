@@ -192,6 +192,7 @@
     "more_other": "另有 {{count, number}} 个",
     "now": "刚刚",
     "reconnect": "重新连接后才能批准或拒绝。在此之前不会运行任何内容。",
+    "mayNotHaveSent": "你的回答可能没有发出。如果已送达，这张卡片会消失；如果它还在，请再回答一次。",
     "alwaysAllow": "始终允许",
     "notAvailable": "暂不可用",
     "deny": "拒绝",

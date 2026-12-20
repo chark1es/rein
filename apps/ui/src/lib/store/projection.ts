@@ -208,7 +208,12 @@ export type PendingMessage = {
 };
 
 export type ApprovalState = {
-  status: "pending" | "sending" | "resolved" | "error";
+  /**
+   * `unclear`: the answer was written but no reply came back (the connection
+   * dropped). The card stays answerable; the daemon's `approval_resolved`
+   * settles it if the answer arrived (ADR-210).
+   */
+  status: "pending" | "sending" | "resolved" | "error" | "unclear";
   decision?: ApprovalDecision;
 };
 

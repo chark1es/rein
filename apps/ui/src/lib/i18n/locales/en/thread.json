@@ -198,6 +198,7 @@
     "more_other": "+{{count, number}} more",
     "now": "now",
     "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
+    "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
     "alwaysAllow": "Always allow",
     "notAvailable": "Not available yet",
     "deny": "Deny",

@@ -76,11 +76,14 @@ export function PhoneApprovalSummary({
   thread,
   hostName,
   approval,
+  unclear = false,
   onReview,
 }: {
   thread: ThreadSummary;
   hostName: string;
   approval: ApprovalItem;
+  /** An answer went out but its reply was lost (ADR-210). */
+  unclear?: boolean;
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
@@ -107,6 +110,11 @@ export function PhoneApprovalSummary({
       <div className={plainHand(approval) ? "q-ph-ask-cmd q-ph-ask-text" : "q-ph-ask-cmd"}>
         {approvalPreview(approval)}
       </div>
+      {unclear ? (
+        <div className="q-faint" style={{ fontSize: 12 }} data-approval-unclear>
+          {t("approval.mayNotHaveSent")}
+        </div>
+      ) : null}
       <div className="q-ph-ask-f">
         <button type="button" className="q-btn secondary sm" onClick={onReview}>
           {t("approval.phone.details")}
