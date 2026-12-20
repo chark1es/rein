@@ -30,7 +30,11 @@ impl Repo {
     }
 
     fn write(&self, name: &str, content: &str) {
-        std::fs::write(self.path().join(name), content).expect("write file");
+        let path = self.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent directories");
+        }
+        std::fs::write(path, content).expect("write file");
     }
 
     fn read(&self, name: &str) -> String {
@@ -1126,12 +1130,103 @@ fn commit_input_with_unstaged_names_untracked_files_without_reading_them() {
 #[test]
 fn commit_input_is_capped() {
     let repo = Repo::new();
-    let huge = "line\n".repeat(DIFF_MAX_CHARS);
-    repo.write("a.txt", &huge);
-    repo.git(&["add", "a.txt"]);
+    // Each file is under the per-file budget, together well over the cap.
+    let lines = |name: &str| {
+        (0..1_000)
+            .map(|index| format!("{name} line {index}\n"))
+            .collect::<String>()
+    };
+    repo.write("a.txt", &lines("a"));
+    repo.write("b.txt", &lines("b"));
+    repo.git(&["add", "a.txt", "b.txt"]);
     let input = commit_input_blocking(repo.path(), false, None).expect("input");
     assert!(input.diff.chars().count() <= DIFF_MAX_CHARS + "\n[truncated]".chars().count());
     assert!(input.diff.ends_with("[truncated]"), "{}", input.diff);
+}
+
+/// A staged file far past what the message can use (a lockfile rewrite, a
+/// generated dump) is named with its line counts, never read whole; the
+/// small change next to it is still described.
+#[test]
+fn commit_input_names_a_huge_file_instead_of_reading_it() {
+    let repo = Repo::new();
+    let huge = (0..20_000)
+        .map(|index| format!("generated row {index}\n"))
+        .collect::<String>();
+    repo.write("dump.sql", &huge);
+    repo.write("a.txt", "small change\n");
+    repo.git(&["add", "dump.sql", "a.txt"]);
+    let input = commit_input_blocking(repo.path(), false, None).expect("input");
+    assert!(input.diff.contains("+small change"), "{}", input.diff);
+    assert!(input.diff.contains("- dump.sql (+20000"), "{}", input.diff);
+    assert!(
+        !input.diff.contains("generated row"),
+        "the huge file was read: {}",
+        &input.diff[..input.diff.len().min(400)]
+    );
+}
+
+/// A one-line file counts `+1` in the plan, so its bytes are bounded at the
+/// reader: a few megabytes on one line are cut to what the message can use.
+#[test]
+fn commit_input_bounds_a_huge_single_line_file_by_bytes() {
+    let repo = Repo::new();
+    let line = "x".repeat(4 * 1024 * 1024);
+    repo.write("dist/app.min.js", &format!("{line}\n"));
+    repo.git(&["add", "dist/app.min.js"]);
+
+    let args = [
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+        "dist/app.min.js",
+    ];
+    let (patch, cut) =
+        git_read_capped(repo.path(), &args, INPUT_TIMEOUT, DIFF_READ_MAX_BYTES).expect("read");
+    assert!(cut, "the patch was not cut");
+    assert_eq!(patch.len(), DIFF_READ_MAX_BYTES);
+
+    let input = commit_input_blocking(repo.path(), false, None).expect("input");
+    assert!(input.diff.chars().count() <= DIFF_MAX_CHARS + "\n[truncated]".chars().count());
+    assert!(input.diff.ends_with("[truncated]"), "not marked as cut");
+}
+
+#[test]
+fn a_capped_read_keeps_the_head_and_reads_to_the_end() {
+    let data = vec![b'a'; 100_000];
+    let (kept, cut) = read_capped(&data[..], 1_000);
+    assert_eq!(kept.len(), 1_000);
+    assert!(cut);
+    let (kept, cut) = read_capped(&data[..10], 1_000);
+    assert_eq!(kept.len(), 10);
+    assert!(!cut);
+}
+
+#[test]
+fn a_diff_plan_names_binary_large_and_over_budget_files() {
+    let numstat = [
+        "3\t1\tsrc/lib.rs",
+        "-\t-\tlogo.png",
+        "5000\t0\tCargo.lock",
+        "1400\t0\tone.rs",
+        "1400\t0\ttwo.rs",
+        "1400\t0\tthree.rs",
+    ]
+    .join("\0");
+    let plan = plan_diff(numstat.as_bytes());
+    assert_eq!(plan.read, ["src/lib.rs", "one.rs", "two.rs"]);
+    assert_eq!(
+        plan.named,
+        [
+            "logo.png (binary)",
+            "Cargo.lock (+5000 −0)",
+            "three.rs (+1400 −0)"
+        ]
+    );
 }
 
 #[test]

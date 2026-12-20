@@ -27,7 +27,7 @@ use crate::common::{
     validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::{ForgeHttp, header_u64, next_link};
+use crate::http::{ForgeHttp, header_u64};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
@@ -54,10 +54,32 @@ pub struct GitLabClient {
 impl GitLabClient {
     /// Builds a client for one account.
     pub fn new(base_url: &str, token: &str, requests_per_minute: u32) -> Result<Self> {
+        Self::with_scheme(base_url, token, requests_per_minute, false)
+    }
+
+    /// Builds a client that sends the token as `Authorization: Bearer`.
+    ///
+    /// For a token imported from `glab`: after `glab auth login` in the
+    /// browser it is an OAuth access token, which GitLab accepts only as a
+    /// Bearer token, never in `PRIVATE-TOKEN`. GitLab takes personal,
+    /// project and group access tokens as Bearer too, so a `glab` holding
+    /// one of those works the same.
+    pub fn with_bearer(base_url: &str, token: &str, requests_per_minute: u32) -> Result<Self> {
+        Self::with_scheme(base_url, token, requests_per_minute, true)
+    }
+
+    fn with_scheme(
+        base_url: &str,
+        token: &str,
+        requests_per_minute: u32,
+        bearer: bool,
+    ) -> Result<Self> {
         let base_url = validate_base_url(base_url)?;
         let api = api_base_url(ForgeKind::GitLab, &base_url);
         let auth = if token.trim().is_empty() {
             None
+        } else if bearer {
+            crate::http::auth_header("authorization", &format!("Bearer {}", token.trim()))
         } else {
             crate::http::auth_header("private-token", token.trim())
         };
@@ -107,7 +129,7 @@ impl GitLabClient {
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("invalid GitLab list".into()))?;
             values.extend(array.iter().cloned());
-            next = next_link(&headers);
+            next = self.http.next_page(&headers, &current)?;
             if next.is_none()
                 && (header_u64(&headers, "x-total")
                     .is_some_and(|total| total > values.len() as u64)
@@ -176,7 +198,7 @@ impl GitLabClient {
                     max_pages = usize::try_from(pages).map_err(|_| incomplete())?;
                 }
             }
-            next = next_link(&headers);
+            next = self.http.next_page(&headers, &current)?;
             if next.is_none()
                 && (total.is_some_and(|count| count != values.len() as u64)
                     || header_u64(&headers, "x-next-page").is_some_and(|page| page > 0))
