@@ -7,8 +7,7 @@ use super::*;
 #[tokio::test]
 async fn a_resent_approval_answer_is_answered_ok_and_another_choice_is_refused() {
     let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
-    let (manager, _events, thread_id, _turn_id, handle, _workspace) =
-        running_thread(harness).await;
+    let (manager, _events, thread_id, _turn_id, handle, _workspace) = running_thread(harness).await;
     injector.emit(approval("again", ApprovalKind::Command));
     let cue = approval_cue(&handle, "again").await;
 
@@ -64,8 +63,7 @@ async fn an_answer_for_a_card_this_daemon_never_answered_is_still_refused() {
 #[tokio::test]
 async fn a_resend_that_arrives_while_the_first_answer_is_delivered_waits_for_it() {
     let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
-    let (manager, _events, thread_id, _turn_id, handle, _workspace) =
-        running_thread(harness).await;
+    let (manager, _events, thread_id, _turn_id, handle, _workspace) = running_thread(harness).await;
     injector.emit(approval("racing", ApprovalKind::Command));
     let cue = approval_cue(&handle, "racing").await;
     let pause = Arc::new(ApprovalPause::default());
@@ -89,10 +87,11 @@ async fn a_resend_that_arrives_while_the_first_answer_is_delivered_waits_for_it(
         pause.resume.notify_one();
         resend.await
     };
-    let (first, resend) =
-        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(first, resend) })
-            .await
-            .expect("both answers finished");
+    let (first, resend) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(first, resend)
+    })
+    .await
+    .expect("both answers finished");
     first.expect("the first answer is taken");
     resend.expect("the resend reads the first answer's outcome");
     assert!(handle.lock().await.pending_approvals.is_empty());

@@ -14045,7 +14045,9 @@ impl ThreadManager {
                 record.restart_steer = Some(message_id.clone());
             }
         }
-        self.request_stop(handle.clone(), Some(expected), None).await.ok();
+        self.request_stop(handle.clone(), Some(expected), None)
+            .await
+            .ok();
     }
 
     /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
@@ -28213,11 +28215,9 @@ impl<'a> AnsweringGuard<'a> {
 
 impl Drop for AnsweringGuard<'_> {
     fn drop(&mut self) {
-        self.manager.resolved_approvals().finish(
-            &self.thread_id,
-            &self.approval_id,
-            self.answered,
-        );
+        self.manager
+            .resolved_approvals()
+            .finish(&self.thread_id, &self.approval_id, self.answered);
     }
 }
 
