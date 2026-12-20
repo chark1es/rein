@@ -256,9 +256,16 @@ impl From<ForgeServiceError> for PrSourceError {
     fn from(error: ForgeServiceError) -> Self {
         match error {
             ForgeServiceError::Forge(ForgeError::RateLimited {
-                retry_after_secs, ..
+                retry_after_secs,
+                retry_at,
+                ..
             }) => Self::RateLimited {
-                retry_after: retry_after_secs,
+                // A primary limit names its reset as a time, not a wait.
+                retry_after: retry_after_secs.or_else(|| {
+                    retry_at.map(|at| {
+                        u64::try_from((at - chrono::Utc::now()).num_seconds().max(1)).unwrap_or(1)
+                    })
+                }),
             },
             other => Self::Other(other.to_string()),
         }

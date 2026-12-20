@@ -60,6 +60,9 @@ const LISTENED_POLL: Duration = Duration::from_secs(5 * 60);
 /// How many of its most recently read PRs one connection keeps listening for.
 /// A window left open for days reads many PRs and never says it left one.
 const READS_PER_LISTENER: usize = 20;
+/// How often an account imported from `gh` or `glab` may re-read its token
+/// after the forge rejected it.
+const CLI_REIMPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a repository write-ownership answer is reused.
 const WRITE_OWNERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -456,6 +459,8 @@ pub struct ForgeService {
     /// a fork's parent does not change under a running daemon.
     repo_infos: Mutex<HashMap<String, rein_protocol::ForgeRepoInfo>>,
     requests_per_minute: u32,
+    /// When each CLI-imported account last re-read its token.
+    reimports: Mutex<HashMap<String, Instant>>,
 }
 
 impl ForgeService {
@@ -486,6 +491,7 @@ impl ForgeService {
             owned_repos: Mutex::new(HashMap::new()),
             repo_infos: Mutex::new(HashMap::new()),
             requests_per_minute,
+            reimports: Mutex::new(HashMap::new()),
         });
         service.start_poller();
         Ok(service)
@@ -738,9 +744,9 @@ impl ForgeService {
             ForgeKind::GitHub => {
                 let base_url =
                     validate_base_url(base_url.as_deref().unwrap_or("https://github.com"))?;
-                let hostname = (base_url != "https://github.com").then(|| base_url.clone());
+                let hostname = auth::cli_hostname(&base_url, "github.com");
                 (
-                    auth::import_gh_token(hostname.as_deref())?,
+                    auth::import_gh_token(hostname.as_deref()).await?,
                     ForgeCredentialSource::GhCli,
                     base_url,
                 )
@@ -748,9 +754,9 @@ impl ForgeService {
             ForgeKind::GitLab => {
                 let base_url =
                     validate_base_url(base_url.as_deref().unwrap_or("https://gitlab.com"))?;
-                let hostname = (base_url != "https://gitlab.com").then(|| base_url.clone());
+                let hostname = auth::cli_hostname(&base_url, "gitlab.com");
                 (
-                    auth::import_glab_token(hostname.as_deref())?,
+                    auth::import_glab_token(hostname.as_deref()).await?,
                     ForgeCredentialSource::GlabCli,
                     base_url,
                 )
@@ -765,6 +771,145 @@ impl ForgeService {
         };
         self.add_account(forge, &base_url, &token, None, source, None)
             .await
+    }
+
+    /// Reads the token again from the CLI an account was imported from, and
+    /// swaps the account's client when the CLI now holds a different one.
+    ///
+    /// glab's OAuth tokens expire after about two hours and glab refreshes
+    /// them itself; the copy rein imported does not. Only accounts the user
+    /// imported from `gh` or `glab` are refreshed, at most once per
+    /// [`CLI_REIMPORT_INTERVAL`], and the CLI is bounded by
+    /// [`auth::CLI_IMPORT_TIMEOUT`].
+    async fn reimport_cli_token(&self, account_id: &str) -> bool {
+        let Some(account) = self
+            .accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|account| account.account_id == account_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !matches!(
+            account.source,
+            ForgeCredentialSource::GhCli | ForgeCredentialSource::GlabCli
+        ) {
+            return false;
+        }
+        {
+            let mut attempts = self
+                .reimports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if attempts
+                .get(account_id)
+                .is_some_and(|at| at.elapsed() < CLI_REIMPORT_INTERVAL)
+            {
+                return false;
+            }
+            attempts.insert(account_id.to_owned(), Instant::now());
+        }
+        let token = match account.source {
+            ForgeCredentialSource::GhCli => {
+                auth::import_gh_token(
+                    auth::cli_hostname(&account.base_url, "github.com").as_deref(),
+                )
+                .await
+            }
+            _ => {
+                auth::import_glab_token(
+                    auth::cli_hostname(&account.base_url, "gitlab.com").as_deref(),
+                )
+                .await
+            }
+        };
+        let token = match token {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::debug!(%error, account = account_id, "CLI token re-import failed");
+                return false;
+            }
+        };
+        if self.tokens.load(account_id).ok().flatten().as_deref() == Some(token.as_str()) {
+            return false;
+        }
+        let Ok(client) = client_for_with_budget(&account, &token, self.requests_per_minute) else {
+            return false;
+        };
+        if self.tokens.save(account_id, &token).is_err() {
+            return false;
+        }
+        self.clients
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(account_id.to_owned(), client);
+        self.audit.record(
+            "account.token_reimported",
+            account_id,
+            &ForgeRepoRef {
+                forge: account.forge,
+                base_url: account.base_url.clone(),
+                owner: String::new(),
+                repo: String::new(),
+            },
+            0,
+            json!({"source": account.source.label()}),
+        );
+        true
+    }
+
+    /// Runs one forge call with the repository's client. When the forge
+    /// rejects the token of an account imported from `gh` or `glab`, the
+    /// token is read from the CLI again and the call is retried once with the
+    /// new one (a `401` means the forge did nothing).
+    async fn with_client<T, F, Fut>(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+        call: F,
+    ) -> Result<(String, T), ForgeServiceError>
+    where
+        F: Fn(Arc<dyn Forge>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ForgeError>>,
+    {
+        let (account, client) = self.resolve_client(account_id, repo)?;
+        match call(client).await {
+            Err(ForgeError::Unauthorized { forge, message }) => {
+                if self.reimport_cli_token(&account).await {
+                    let (_, client) = self.resolve_client(Some(account.as_str()), repo)?;
+                    return Ok((account, call(client).await?));
+                }
+                Err(ForgeError::Unauthorized {
+                    forge,
+                    message: self.cli_login_hint(&account, message),
+                }
+                .into())
+            }
+            result => Ok((account, result?)),
+        }
+    }
+
+    /// Adds "log in with the CLI again" to a rejected token's message for an
+    /// account imported from `gh` or `glab`.
+    fn cli_login_hint(&self, account_id: &str, message: String) -> String {
+        let source = self
+            .accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|account| account.account_id == account_id)
+            .map(|account| account.source);
+        match source {
+            Some(ForgeCredentialSource::GhCli) => {
+                format!("{message}; run `gh auth login`, then try again")
+            }
+            Some(ForgeCredentialSource::GlabCli) => {
+                format!("{message}; run `glab auth login`, then try again")
+            }
+            _ => message,
+        }
     }
 
     fn forget_flow(&self, flow_id: &str) {
@@ -934,8 +1079,12 @@ impl ForgeService {
         filter: &ForgePrFilter,
         page: u32,
     ) -> Result<PrPage, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client.list_prs(repo, filter, page.max(1)).await?)
+        let (_account, page) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_prs(repo, filter, page.max(1)).await
+            })
+            .await?;
+        Ok(page)
     }
 
     /// Fetches one PR and starts watching its checks.
@@ -969,8 +1118,16 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let (account, client) = self.resolve_client(account_id, repo)?;
-        let pr = client.get_pr(repo, number).await?;
+        let read = self.with_client(account_id, repo, |client| async move {
+            client.get_pr(repo, number).await
+        });
+        // A quiet read is a background poll (a PR watch, the settle sweep):
+        // it leaves the rate-limit reserve to the person's own requests.
+        let (account, pr) = if register {
+            read.await?
+        } else {
+            rein_forge::background(read).await?
+        };
         if register {
             self.watch(&account, repo, number);
             self.note_pr_state(&account, repo, number, pr.summary.state);
@@ -997,15 +1154,13 @@ impl ForgeService {
         page: u32,
         per_page: Option<u32>,
     ) -> Result<ForgeDiffPage, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client
-            .get_diff(
-                repo,
-                number,
-                page.max(1),
-                per_page.unwrap_or(30).clamp(1, 100),
-            )
-            .await?)
+        let per_page = per_page.unwrap_or(30).clamp(1, 100);
+        let (_account, diff) = self
+            .with_client(account_id, repo, |client| async move {
+                client.get_diff(repo, number, page.max(1), per_page).await
+            })
+            .await?;
+        Ok(diff)
     }
 
     /// Fetches comments, review threads and reviews.
@@ -1037,8 +1192,14 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeCommentPage, ForgeServiceError> {
-        let (account, client) = self.resolve_client(account_id, repo)?;
-        let page = client.list_comments(repo, number).await?;
+        let read = self.with_client(account_id, repo, |client| async move {
+            client.list_comments(repo, number).await
+        });
+        let (account, page) = if register {
+            read.await?
+        } else {
+            rein_forge::background(read).await?
+        };
         if register {
             self.watch(&account, repo, number);
         }
@@ -1073,8 +1234,14 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeChecks, ForgeServiceError> {
-        let (account, client) = self.resolve_client(account_id, repo)?;
-        let checks = client.list_checks(repo, number).await?;
+        let read = self.with_client(account_id, repo, |client| async move {
+            client.list_checks(repo, number).await
+        });
+        let (account, checks) = if register {
+            read.await?
+        } else {
+            rein_forge::background(read).await?
+        };
         if register {
             self.remember_checks(&account, repo, number, &checks);
         }
@@ -1088,8 +1255,12 @@ impl ForgeService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<rein_protocol::ForgeCommits, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client.list_commits(repo, number).await?)
+        let (_account, commits) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_commits(repo, number).await
+            })
+            .await?;
+        Ok(commits)
     }
 
     /// Re-runs a PR's failed checks and returns the refreshed checks.
@@ -1774,13 +1945,17 @@ impl ForgeService {
                 &live,
             );
             for (account_id, repo, number) in due {
-                let result = match self.client_for_account(&account_id, &repo) {
-                    Ok((_account, client)) => client
-                        .list_checks(&repo, number)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
+                // Nobody is waiting on this read: it is a background poll and
+                // leaves the rate-limit reserve to the person's own clicks.
+                let repo_ref = &repo;
+                let result = rein_forge::background(self.with_client(
+                    Some(account_id.as_str()),
+                    repo_ref,
+                    move |client| async move { client.list_checks(repo_ref, number).await },
+                ))
+                .await
+                .map(|(_account, checks)| checks)
+                .map_err(|error| error.to_string());
                 let key = (account_id, repo.clone(), number);
                 let mut watches = self
                     .watches
@@ -1810,28 +1985,6 @@ impl ForgeService {
             }
             tokio::time::sleep(base).await;
         }
-    }
-
-    fn client_for_account(
-        &self,
-        account_id: &str,
-        _repo: &ForgeRepoRef,
-    ) -> Result<(String, Arc<dyn Forge>), ForgeServiceError> {
-        let account = {
-            let accounts = self
-                .accounts
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            accounts
-                .iter()
-                .find(|account| account.account_id == account_id)
-                .cloned()
-                .ok_or_else(|| {
-                    ForgeError::NotConfigured(format!("no forge account {account_id}"))
-                })?
-        };
-        let client = self.client(&account)?;
-        Ok((account.account_id, client))
     }
 }
 

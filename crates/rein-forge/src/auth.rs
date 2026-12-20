@@ -14,7 +14,8 @@
 //!
 //! This module never persists a token. The daemon owns storage (ADR-016).
 
-use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::time::sleep;
@@ -275,23 +276,29 @@ pub async fn poll_github_device_flow(
     }
 }
 
+/// How long `gh` or `glab` may take to print a token.
+///
+/// Either can hang on a keyring unlock (Secret Service, a macOS Keychain
+/// prompt nobody sees) or a slow token refresh. The import is the user's own
+/// click, so it fails with a clear message instead of holding the request.
+pub const CLI_IMPORT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Imports a token from the GitHub CLI.
 ///
-/// Only call this after the user explicitly asks to import. `hostname` selects
-/// a GHES host; `None` reads the default host.
-pub fn import_gh_token(hostname: Option<&str>) -> Result<String> {
-    let mut command = Command::new("gh");
-    command.args(["auth", "token"]);
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `gh`. `hostname` is a bare host
+/// (`ghe.example.com`, never a URL) and selects a GHES host; `None` reads the
+/// default host.
+pub async fn import_gh_token(hostname: Option<&str>) -> Result<String> {
+    let mut args = vec!["auth", "token"];
     if let Some(hostname) = hostname {
-        command.args(["--hostname", hostname]);
+        args.extend(["--hostname", hostname]);
     }
-    let output = command
-        .output()
-        .map_err(|error| ForgeError::Local(format!("run gh auth token: {error}")))?;
+    let output = run_cli("gh", &args, CLI_IMPORT_TIMEOUT).await?;
     if !output.status.success() {
         return Err(ForgeError::Local(format!(
             "gh auth token failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::http::redact(String::from_utf8_lossy(&output.stderr).trim())
         )));
     }
     let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -305,34 +312,79 @@ pub fn import_gh_token(hostname: Option<&str>) -> Result<String> {
 
 /// Imports a token from the GitLab CLI.
 ///
-/// Only call this after the user explicitly asks to import. `hostname` selects
-/// a self-hosted GitLab; `None` reads the default host.
-pub fn import_glab_token(hostname: Option<&str>) -> Result<String> {
-    let mut command = Command::new("glab");
-    command.args(["auth", "status", "--show-token"]);
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `glab` (its OAuth tokens expire after about
+/// two hours). `hostname` is a bare host and selects a self-hosted GitLab;
+/// `None` reads the default host.
+pub async fn import_glab_token(hostname: Option<&str>) -> Result<String> {
+    let mut args = vec!["auth", "status", "--show-token"];
     if let Some(hostname) = hostname {
-        command.args(["--hostname", hostname]);
+        args.extend(["--hostname", hostname]);
     }
-    let output = command
-        .output()
-        .map_err(|error| ForgeError::Local(format!("run glab auth status: {error}")))?;
-    if !output.status.success() {
-        return Err(ForgeError::Local(format!(
-            "glab auth status failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let output = run_cli("glab", &args, CLI_IMPORT_TIMEOUT).await?;
+    // `glab auth status` prints to stderr on some versions.
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let token = text
         .lines()
         .filter_map(|line| line.split_once("Token:"))
         .map(|(_, token)| token.trim())
-        .find(|token| !token.is_empty());
+        .find(|token| !token.is_empty() && !token.chars().all(|ch| ch == '*'));
     match token {
         Some(token) => Ok(token.to_owned()),
+        None if !output.status.success() => Err(ForgeError::Local(format!(
+            "glab auth status failed: {}; run `glab auth login`",
+            crate::http::redact(String::from_utf8_lossy(&output.stderr).trim())
+        ))),
         None => Err(ForgeError::Local(
             "glab is installed but reported no token; run `glab auth login`".into(),
         )),
+    }
+}
+
+/// The host a CLI's `--hostname` takes for a forge base URL: the bare host
+/// (with a non-default port), or `None` for the CLI's default host.
+pub fn cli_hostname(base_url: &str, default_host: &str) -> Option<String> {
+    let url = url::Url::parse(base_url).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let host = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    (!host.eq_ignore_ascii_case(default_host)).then_some(host)
+}
+
+/// Runs a credential CLI without a terminal, prompts or colour, and kills it
+/// if it has not finished within `timeout`.
+///
+/// Async, so a CLI waiting on a keyring never blocks a runtime worker.
+pub(crate) async fn run_cli(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GLAB_NO_PROMPT", "1")
+        .env("NO_COLOR", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(ForgeError::Local(format!("run {program}: {error}"))),
+        Err(_) => Err(ForgeError::Local(format!(
+            "`{program}` did not answer within {} seconds; it may be waiting for a keyring \
+             to unlock. Unlock it and try again",
+            timeout.as_secs().max(1)
+        ))),
     }
 }
 
@@ -403,6 +455,65 @@ mod tests {
             "bad code"
         );
         assert_eq!(oauth_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn cli_hostnames_are_bare_hosts() {
+        assert_eq!(cli_hostname("https://github.com", "github.com"), None);
+        assert_eq!(
+            cli_hostname("https://ghe.example.com", "github.com").as_deref(),
+            Some("ghe.example.com")
+        );
+        assert_eq!(
+            cli_hostname("https://gitlab.example.com:8443/", "gitlab.com").as_deref(),
+            Some("gitlab.example.com:8443")
+        );
+        assert_eq!(cli_hostname("https://GitLab.com", "gitlab.com"), None);
+    }
+
+    /// A CLI stuck on a keyring prompt fails within the timeout, and the
+    /// runtime keeps serving other tasks while it waits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_cli_times_out_without_blocking_the_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let error = run_cli("sh", &["-c", "sleep 30"], Duration::from_millis(400))
+            .await
+            .expect_err("timed out");
+        ticker.abort();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(ticks.load(Ordering::SeqCst) >= 5, "the runtime was blocked");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_gets_no_stdin_and_no_prompts() {
+        let output = run_cli(
+            "sh",
+            &["-c", "printf '%s' \"$GH_PROMPT_DISABLED\"; cat"],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("ran");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1");
     }
 
     #[test]
