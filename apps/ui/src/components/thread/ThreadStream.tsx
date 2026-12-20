@@ -388,21 +388,37 @@ export function ThreadStream({
   }, [realTurns, virtualizer, follow]);
 
   // Older turns arrive above the reader: the row they were reading keeps its
-  // place on screen instead of being pushed down by what was added.
-  const firstRow = useRef<{ key: string; start: number } | null>(null);
+  // place on screen instead of being pushed down by what was added. The new
+  // rows are laid out at an estimate first and shrink or grow as they are
+  // measured, so the place is set again over a few frames until it holds.
+  const shown = useRef<{ firstKey: string; key: string; inView: number } | null>(null);
+  const placing = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(placing.current), []);
   useLayoutEffect(() => {
-    const previous = firstRow.current;
-    const first = rows[0];
-    if (previous && first && first.key !== previous.key && !follow.following) {
-      const index = rows.findIndex((row) => row.key === previous.key);
-      const start = index > 0 ? virtualizer.measurementsCache[index]?.start : undefined;
-      if (start !== undefined && start !== previous.start) {
-        virtualizer.scrollToOffset((virtualizer.scrollOffset ?? 0) + start - previous.start);
-      }
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const previous = shown.current;
+    if (previous && rows[0] && rows[0].key !== previous.firstKey && !follow.following) {
+      const oldFirst = rows.findIndex((row) => row.key === previous.firstKey);
+      const index = oldFirst > 0 ? rows.findIndex((row) => row.key === previous.key) : -1;
+      const place = (left: number) => {
+        const start = virtualizer.measurementsCache[index]?.start;
+        if (start === undefined) return;
+        const wanted = start - previous.inView;
+        if (Math.abs(scroller.scrollTop - wanted) > 1) virtualizer.scrollToOffset(wanted);
+        if (left > 0) placing.current = requestAnimationFrame(() => place(left - 1));
+      };
+      cancelAnimationFrame(placing.current);
+      if (index >= 0) place(8);
     }
-    firstRow.current = first
-      ? { key: first.key, start: virtualizer.measurementsCache[0]?.start ?? paddingStart }
-      : null;
+    // The first row on screen, and how far into the view it starts.
+    const offset = scroller.scrollTop;
+    const anchor = virtualizer.getVirtualItemForOffset(offset);
+    const row = anchor ? rows[anchor.index] : undefined;
+    shown.current =
+      rows[0] && anchor && row
+        ? { firstKey: rows[0].key, key: row.key, inView: anchor.start - offset }
+        : null;
   });
 
   // The earlier line loads the turns before once it scrolls into view.
