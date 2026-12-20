@@ -342,6 +342,19 @@ startup. The daemon only imports after the user explicitly chooses "import from
 CLI"; the result is recorded with source `gh_cli` or `glab_cli`. If the CLI is
 missing or has no token, the error is reported and nothing is stored.
 
+The CLI runs without a terminal, stdin or prompts (`GH_PROMPT_DISABLED=1`), and
+is stopped after 15 seconds: a keyring that waits to be unlocked fails the
+import with that hint instead of holding the request. A GitHub Enterprise or
+self-hosted GitLab account passes its bare host (`ghe.example.com`, with a port
+when it has one) as `--hostname`.
+
+glab's OAuth tokens expire after about two hours, and glab refreshes its own
+copy. When the forge rejects the token of an account imported from `gh` or
+`glab`, the daemon reads the CLI's token again (at most once a minute per
+account); if it changed, the new one is stored, the account's client is
+rebuilt and the read is retried once. Otherwise the error says to run
+`gh auth login` or `glab auth login`.
+
 ## Capability matrix
 
 `ForgeListAccounts` returns one `ForgeCapabilityEntry` per forge. Clients should
@@ -850,15 +863,56 @@ Each account gets a client with a local request budget,
 `REIN_FORGE_RPM` (default 120 requests/minute). Every response is also checked
 against the forge's own limits:
 
-- `retry-after` on 429/403 is honoured and surfaced as
-  `ForgeError::RateLimited { retry_after_secs }`; the daemon does not spin.
-- `x-ratelimit-reset` is used when `retry-after` is absent.
-- GitHub responses with an `etag` are cached in memory and revalidated with
-  `if-none-match`; a `304` serves the cached body without counting as new data.
-  Lists paged by `Link: next` are fetched without revalidation, because a `304`
-  has no `Link` header to say whether more pages follow.
+- Each rate-limit window is tracked on its own, named by
+  `x-ratelimit-resource`: GitHub's REST (`core`), GraphQL and search (30 a
+  minute) windows never stop or reopen each other. Other forges have one
+  window. Replies can arrive out of order, so a late reply from the same
+  window (same `x-ratelimit-reset`) never raises what is left; the real reset
+  is stored, up to an hour.
+- Background reads (PR watches, the checks poller, the auto-settle sweep) stop
+  while a tenth of a window, or of the local budget, is left, and never sleep
+  waiting for a reset: they fail at once and back off, so a person's own click
+  is never queued behind them. Once a window drops below that reserve it stays
+  closed to background reads until its reset. Interactive requests spend a
+  window down to zero.
+- `retry-after` on a 429 is honoured and surfaced as
+  `ForgeError::RateLimited { retry_after_secs, retry_at }`; the daemon does not
+  spin. A 403 is a rate limit only when `x-ratelimit-remaining` is `0` or the
+  body names a limit (GitHub's secondary and abuse limits): an enterprise
+  proxy's 403 with only a `Retry-After` is a refusal and pauses nothing. A
+  watch paused by a primary limit resumes at its reset time.
+- GitHub responses with an `etag` (bodies up to 1 MiB) are cached in memory and
+  revalidated with `if-none-match`; a `304` serves the cached body and GitHub
+  does not count it against the quota. List reads (comments, reviews, commits,
+  rulesets) are revalidated too: the cached page keeps its own `Link` header,
+  so a `304` page one still leads to page two. A background read reuses a body
+  the forge confirmed in the last 10 seconds without asking again, so one
+  watch poll reads the PR and its reviews once; any write through the account
+  ends that reuse.
+- A branch without classic protection (`404`, or `403` without admin access)
+  is remembered for 10 minutes instead of being asked on every checks poll.
 - Pagination follows `link: rel="next"` when present and otherwise the
   page/`limit` contract, with a hard cap so a misbehaving server cannot loop.
+  Gitea and Forgejo may serve fewer rows than `limit=50` asks for, so whether
+  another page exists comes from their `Link` and `x-total-count` headers; a
+  later page that fails is an error, never a shorter list.
+- Response bodies are capped at 32 MiB. Bitbucket and Gitea serve a PR's diff
+  as one patch: it is parsed once per head and base commit and later Code-tab
+  pages are slices of it; a patch over the cap is listed file by file (the
+  diffstat or `/files`), without its lines.
+
+The account's token only goes to the forge's own web and API origins. A `Link`
+next page on another host is an error, not a request, and a redirect is
+followed only while it stays on the same origin: reqwest strips
+`Authorization` on a cross-host redirect but not GitLab's `PRIVATE-TOKEN`, so a
+moved or misconfigured instance's redirect stops with "redirected to another
+host" instead.
+
+Opening a pull request is idempotent. If the create request times out after
+the forge made the PR, or is refused because one already exists, the daemon
+looks up the open PR for the same head branch inside the remaining budget and
+returns it when it targets the same base. A PR into another base, or a closed
+one, is never reused.
 
 Error messages redact the account's own configured credential first, verbatim
 and in every form an error body or URL can echo it: quoted inside a JSON

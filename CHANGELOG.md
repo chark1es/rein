@@ -104,6 +104,26 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
+  host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
+  at another host stops with an error, and no request ever carries an account's token to a host
+  other than its forge.
+- **Background PR polls no longer spend your rate limit.** GitHub's REST, GraphQL and search
+  limits are counted apart; watches and the checks poller stop while a tenth of the quota is left
+  and never make your own clicks wait. A corporate proxy's 403 is no longer mistaken for a rate
+  limit.
+- **Importing a token from `gh` or `glab` works for GitHub Enterprise and self-hosted GitLab**, no
+  longer hangs on a locked keyring (it stops after 15 seconds), and an expired glab login is
+  refreshed from glab on its own.
+- **Opening a pull request after a timeout finds the one already opened** instead of failing with
+  "already exists".
+- **Each PR poll costs less**: list reads are revalidated, the PR and its reviews are read once,
+  and a missing branch-protection rule is remembered. Bitbucket and Gitea read a PR's diff once
+  for all its pages and list a too-large one by file; Gitea lists no longer stop early on servers
+  that cap the page size.
+- **Commit-message text skips huge files**, naming a large lockfile or dump instead of reading it,
+  and a thread's linked issues load together.
+
 - **A computer whose clock is off no longer confuses the app.** Each daemon now says its clock
   in its hello, and the app compares that computer's times on it: a thread's age in the sidebar,
   and whether a message is still about to start its turn (when Snooze is unavailable). A WSL or VM
