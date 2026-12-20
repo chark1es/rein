@@ -188,7 +188,8 @@ Retrieval is lexical and calls no model. A prompt that starts with `/` skips it.
    and multiplied by a bounded prior: pinned, yours or accepted, project scope and recent use raise
    it; an agent's note nobody used or one written after reading outside content lowers it. How
    often a note was injected never raises it.
-4. **Gate.** A note qualifies with an anchor hit, or with matched words that cover at least half of
+4. **Gate.** A note qualifies with a hit on an anchor that is not in more than a quarter of the
+   notes (`cargo test` in a Rust project ranks, but lets nothing through), or with matched words that cover at least half of
    the prompt's rarest terms and are either two uncommon words or one rare word in its title. It
    must also score at least half of the best note. Only live notes take part: not suggested,
    superseded, expired or the older side of an open conflict pair. At most two notes with the same
@@ -204,8 +205,10 @@ first, at most 300 tokens) is chosen without the prompt; the turn-channel bundle
 
 The thresholds are measured, not guessed: `crates/rein-memory/tests/eval.rs` runs about 150
 labelled queries over about 200 notes in CI and fails if identifier and path recall@5 drop below
-0.90, error recall below 0.85, concept recall below 0.60, injection precision below 0.80, more than
-10 % of off-topic prompts inject anything, or the mean injected tokens pass 400.
+0.90, error recall below 0.85, concept recall below 0.60, the right note reaches fewer than 80 % of
+identifier, path and error prompts (short ones and realistic 25–60-word ones), injection precision
+falls below 0.80, more than 10 % of off-topic prompts inject anything, or the mean injected tokens
+pass 400. Long concept questions are the weak spot: half of them get their note.
 
 The block looks like this, in front of your prompt; the transcript keeps only what you typed:
 

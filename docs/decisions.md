@@ -16633,8 +16633,10 @@ and it has to be able to say "nothing here".
 - **Query.** Words and identifiers (`MemoryStore` searches `("memorystore" OR ("memory" AND
   "store"))`), anchors, and identifier-like substrings. IDF is BM25's
   `ln(1 + (N − df + 0.5)/(df + 0.5))` with N and df over **active** notes in the caller's scope
-  set, from a per-scope cache counted once under the writer lock and kept current by every
-  commit's deltas (a commit that changed notes another way clears it). A prompt drops words in more
+  set, from a per-scope cache kept current by every commit's deltas (a commit that changed notes
+  another way clears it). A scope is counted once, without the writer lock and tokenised off the
+  runtime; the count is dropped if a commit touching that scope began or landed meanwhile. The cache
+  also counts anchors (and every path's bare file name). A prompt drops words in more
   than 25 % of those notes when N ≥ 8; a search keeps them (BM25 already ranks them low).
 - **Lists and rank.** Anchors (exact, and a path by `/`-suffix either way or under the thread's
   directory) weight 1.5; words weight 1.0 (every term first, any term for what that missed; BM25
@@ -16644,9 +16646,12 @@ and it has to be able to say "nothing here".
   − 0.10·external_ctx)`. Importance, priority, verification and usefulness votes are not read;
   injection and read counts never raise rank. One note per content hash; a superseded note gives
   way to its head.
+- **Common anchors.** An anchor in more than 25 % of the accessible notes (N ≥ 8), such as
+  `cargo test` or `Cargo.toml` in a Rust project, still ranks in list A but is not evidence, like
+  a common word.
 - **Inject mode (the relevant tier).** Live notes only (active, not expired, not superseded, no
   `valid_to`, not the older side of an open pair; the newer side says "(conflicts with m…)"). The
-  **gate**: an anchor hit, or matched terms covering at least half of the IDF of the prompt's five
+  **gate**: a hit on an uncommon anchor, or matched terms covering at least half of the IDF of the prompt's five
   rarest terms that are either ≥ 2 terms with summed IDF ≥ 4.0 or one title term with IDF ≥ 2.5;
   and a score ≥ 0.5 × the best qualified note (including ones the session already has, which are
   then skipped). At most 5 items (2 per anchor set), 1,000 tokens (or the Settings budget, lower),
@@ -16665,27 +16670,34 @@ and it has to be able to say "nothing here".
   cut to 300 tokens; WP04 delivers it behind `TITLE_INDEX_DEFAULT_ON`.
 - **Near duplicates** now count anchors: candidates come from the word index and from notes sharing
   an anchor, and A in `max(J, 0.6·T + 0.4·A)` is the anchor-set Jaccard.
-- **Eval set.** `crates/rein-memory/tests/eval/` (215 notes: three projects, a monorepo, a 5-note
-  project, global; 150 queries of six types plus 10 guard cases) runs in CI and fails below
-  identifier+path recall@5 0.90, error 0.85, concept 0.60, injection precision 0.80, above 10 %
-  off-topic false injection or 400 mean injected tokens (with the title index counted on every
-  prompt while `TITLE_INDEX_DEFAULT_ON`). At merge: recall 1.00 / 1.00 / 1.00, paraphrase 0.64,
-  precision 0.92, off-topic 4 %, 43 relevant + 256 index tokens per prompt.
+- **Eval set.** `crates/rein-memory/tests/eval/` (233 notes: three projects, a monorepo, a 5-note
+  project, a CLI project where most notes name `cargo test`, and global notes; 163 short queries of
+  six types, a slice of 35 realistic 25–60-word prompts, and 10 guard cases) runs in CI. It fails
+  below identifier+path recall@5 0.90, error 0.85, concept 0.60, below an identifier+path+error
+  **inject-hit** (the right note injected) of 0.80 on the short set or the long slice, below
+  injection precision 0.80, above 10 % off-topic false injection (short or long), or above 400
+  mean injected tokens (with the title index counted on every prompt while
+  `TITLE_INDEX_DEFAULT_ON`). At merge: recall 1.00 / 1.00 / 1.00, paraphrase recall 0.64;
+  inject-hit 0.92 short and 1.00 long; concept inject-hit 0.76 short and **0.50 long**; precision
+  0.92; off-topic 8 % short and 0 % long; 45 relevant + 256 index tokens per prompt.
 
 **Deviation from DESIGN §3.5, measured.** As written, the gate injected at precision 0.45 and 44 %
 of off-topic prompts ("what time is it in Tokyo" → "Works in US Pacific time"): in a scope of about
 a hundred notes every English word in under ten of them has IDF ≥ 2.5, so one title word was
 enough. The coverage condition (half the IDF mass of the prompt's five rarest terms) is the one
-added rule; the 4.0 / 2.5 / 0.5 constants are unchanged.
+added rule; the 4.0 / 2.5 / 0.5 constants are unchanged. The mass is over the five rarest terms: over
+the three rarest, long concept prompts inject the right note every time, but 20 % of long off-topic
+prompts inject something and precision falls to 0.82, so five stays.
 
 **Embeddings stay out** (DESIGN §3.5 gate): they would be considered only if concept + paraphrase
-recall@5 falls below 0.70 while identifier + path stay ≥ 0.90, and a hybrid prototype lifts
-concept recall by ≥ 0.15 without lowering injection precision below 0.80 (today 0.82). Ambient
+recall@5 falls below 0.70 while identifier + path stay ≥ 0.90 (today 0.82 and 1.00), and a hybrid
+prototype lifts concept recall by ≥ 0.15 without lowering injection precision below 0.80. Ambient
 anchors (DL-44) stay deferred.
 
 **Consequences.** Small scopes inject only on anchors: with five notes no word is rare enough,
 which the eval's small project pins down. Long prompts inject mostly on anchors too, since word
-evidence has to cover their rarest terms. The guard stats a few paths per prompt on the turn path,
+evidence has to cover their rarest terms: on the eval's long slice, prompts naming an identifier,
+path or error find their note every time, and concept questions half the time. The guard stats a few paths per prompt on the turn path,
 and the first prompt after the daemon starts counts each scope once. On 10,000 notes (release
 build, loaded box) that count took 329 ms and every query after it at most 45 ms; the count runs
 on its own task, so a turn that gives up at its 150 ms deadline does not throw it away. Tools (`memory_search`) use Tool mode: no gate, the caller's

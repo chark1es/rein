@@ -353,14 +353,13 @@ pub(crate) struct WriteTx<'s> {
 impl WriteTx<'_> {
     /// Commits a change to memory content, scope, status or who receives it.
     pub(crate) async fn commit(self) -> Result<(), MemoryError> {
-        self.tx.commit().await.map_err(store_error)?;
         // A content commit that went around insert/update/delete leaves the
-        // counts unknown: forget them rather than guess.
-        if self.notes_touched {
-            self.stats.apply(&self.deltas);
-        } else {
-            self.stats.clear();
-        }
+        // counts unknown: they are forgotten rather than guessed.
+        self.stats.begin(&self.deltas, self.notes_touched);
+        let committed = self.tx.commit().await;
+        self.stats
+            .finish(&self.deltas, self.notes_touched, committed.is_ok());
+        committed.map_err(store_error)?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -744,12 +743,6 @@ impl MemoryStore {
     /// another computer would.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
-    }
-
-    /// Waits for the writer lock: retrieval builds a scope's document
-    /// frequencies under it, so no commit lands half-counted.
-    pub(crate) async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.writer.lock().await
     }
 
     /// Forgets the cached document frequencies (the next query recounts).

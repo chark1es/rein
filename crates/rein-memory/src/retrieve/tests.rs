@@ -687,6 +687,88 @@ async fn a_count_abandoned_at_the_deadline_still_finishes() {
 }
 
 #[tokio::test]
+async fn counting_needs_no_writer_lock_and_drops_a_count_a_commit_overtook() {
+    let (_dir, store) = file_store().await;
+    filler(&store, 20).await;
+    store.forget_term_stats();
+    // A write in progress holds the writer lock; counting does not wait
+    // for it (and so never makes a write wait).
+    {
+        let _write = store.begin_write().await.unwrap();
+        let counted = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            term_stats(&store, &access(), &["relay".into()]),
+        )
+        .await;
+        assert!(matches!(counted, Ok(Ok((20, _)))), "{counted:?}");
+    }
+    // A count that a commit to its scope overtook is thrown away.
+    let key = ScopeKey::Scope(MemoryScopeKind::Project, PROJECT.into());
+    store.forget_term_stats();
+    let seen = store.stats.snapshot(&key);
+    add(&store, project_note("Zebra crossings", "")).await;
+    assert!(!store.stats.keep(&key, seen, ScopeStats::default()));
+    // So is one taken while a commit is between begin and finish.
+    let seen = store.stats.snapshot(&key);
+    let delta = Delta {
+        scope: (MemoryScopeKind::Project, PROJECT.into()),
+        sign: 1,
+        terms: HashSet::new(),
+    };
+    store.stats.begin(std::slice::from_ref(&delta), true);
+    assert!(!store.stats.keep(&key, seen, ScopeStats::default()));
+    store
+        .stats
+        .finish(std::slice::from_ref(&delta), true, false);
+    let seen = store.stats.snapshot(&key);
+    assert!(store.stats.keep(&key, seen, ScopeStats::default()));
+}
+
+#[tokio::test]
+async fn a_common_anchor_ranks_but_does_not_open_the_gate() {
+    let (_dir, store) = file_store().await;
+    let topics = [
+        "relay", "sidebar", "composer", "release", "phone", "update", "worktree", "terminal",
+        "preview", "schedule", "subagent", "provider", "harness", "token", "session", "journal",
+        "rewind", "handoff", "footer", "picker",
+    ];
+    for (index, topic) in topics.iter().enumerate() {
+        add(
+            &store,
+            project_note(
+                &format!("The {topic} keeps its state per thread"),
+                &format!(
+                    "Lesson about the {topic}. Verified with `cargo test -p rein-crate{index}` \
+                     and crates/rein-crate{index}/src/{topic}.rs."
+                ),
+            ),
+        )
+        .await;
+    }
+    for prompt in [
+        "run cargo test and fix whatever fails",
+        "`cargo test` is slow today",
+        "write a haiku, then run `cargo test`",
+    ] {
+        let injected = inject(&store, prompt, None).await;
+        assert!(injected.is_empty(), "{prompt}: {:?}", titles(&injected));
+    }
+    // A search still ranks them, and a rare anchor in the same prompt still
+    // opens the gate for its own note.
+    assert!(!tool(&store, "cargo test").await.is_empty());
+    let injected = inject(
+        &store,
+        "`cargo test` fails in crates/rein-crate6/src/worktree.rs",
+        None,
+    )
+    .await;
+    assert_eq!(
+        titles(&injected),
+        vec!["The worktree keeps its state per thread"]
+    );
+}
+
+#[tokio::test]
 async fn editing_and_archiving_a_note_removes_its_trigram_rows() {
     let (_dir, store) = file_store().await;
     let memory = add(&store, project_note("SnoozeWidget renders twice", "")).await;

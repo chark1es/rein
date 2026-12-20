@@ -182,38 +182,115 @@ impl Delta {
     }
 }
 
+/// What the document-frequency cache counts for one note: its stemmed
+/// terms (tokens.rs) and its anchors as [`anchor_key`]s, plus a bare file
+/// name key for every path, so a prompt naming `Cargo.toml` knows how many
+/// notes name one.
 fn note_terms(title: &str, body: &str, tags: &str) -> HashSet<String> {
-    tokens::term_set([title, body, tags])
+    let mut terms = tokens::term_set([title, body, tags]);
+    for anchor in anchors::extract(&format!("{title}\n{body}\n{tags}")) {
+        let value = anchor.value_lc();
+        if anchor.kind == AnchorKind::Path
+            && let Some((_, name)) = value.rsplit_once('/')
+        {
+            terms.insert(anchor_key(AnchorKind::Path, name));
+        }
+        terms.insert(anchor_key(anchor.kind, &value));
+    }
+    terms
+}
+
+/// An anchor's key in the document-frequency cache. The leading control
+/// character keeps it apart from every word.
+fn anchor_key(kind: AnchorKind, value_lc: &str) -> String {
+    format!("\u{1}{}:{value_lc}", kind.as_str())
 }
 
 /// Per-scope document frequencies over **active** notes (DESIGN §3.5).
 /// `memory_fts_vocab` counts every row of every scope and status, so IDF
-/// comes from here. A scope is counted once, under the writer lock, and
-/// then kept current by every commit's deltas; a commit that changed notes
-/// some other way clears everything.
+/// comes from here. A scope is counted once and then kept current by every
+/// commit's deltas; a commit that changed notes some other way clears
+/// everything.
+///
+/// Counting reads the rows without the writer lock (a large store takes a
+/// while, and memory writes must not wait for it) and is kept only if no
+/// commit touching that scope began or finished meanwhile: every commit
+/// marks its scopes in flight before it commits and bumps their version
+/// when its deltas land.
 #[derive(Debug, Default)]
 pub(crate) struct TermStats {
-    scopes: Mutex<HashMap<ScopeKey, ScopeStats>>,
+    state: Mutex<StatsState>,
+}
+
+#[derive(Debug, Default)]
+struct StatsState {
+    scopes: HashMap<ScopeKey, ScopeStats>,
+    versions: HashMap<ScopeKey, u64>,
+    in_flight: HashMap<ScopeKey, u32>,
+    /// Commits in flight whose effect on the counts is unknown.
+    unknown_in_flight: u32,
+    /// Moves on with every clear.
+    cleared: u64,
+}
+
+/// What a count saw before reading: it is kept only if nothing moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Snapshot {
+    version: u64,
+    cleared: u64,
+}
+
+fn delta_keys(delta: &Delta) -> [ScopeKey; 2] {
+    [
+        ScopeKey::Scope(delta.scope.0, delta.scope.1.clone()),
+        ScopeKey::All,
+    ]
 }
 
 impl TermStats {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ScopeKey, ScopeStats>> {
-        self.scopes
+    fn lock(&self) -> std::sync::MutexGuard<'_, StatsState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Applies a commit's deltas to the scopes already counted. Runs under
-    /// the writer lock, after the commit.
-    pub(crate) fn apply(&self, deltas: &[Delta]) {
-        let mut scopes = self.lock();
+    /// Marks a commit's scopes in flight, just before it commits.
+    pub(crate) fn begin(&self, deltas: &[Delta], known: bool) {
+        let mut state = self.lock();
+        if !known {
+            state.unknown_in_flight += 1;
+            return;
+        }
         for delta in deltas {
-            let keys = [
-                ScopeKey::Scope(delta.scope.0, delta.scope.1.clone()),
-                ScopeKey::All,
-            ];
-            for key in keys {
-                let Some(stats) = scopes.get_mut(&key) else {
+            for key in delta_keys(delta) {
+                *state.in_flight.entry(key).or_default() += 1;
+            }
+        }
+    }
+
+    /// Ends a commit begun with [`Self::begin`]: applies its deltas to the
+    /// scopes already counted when it committed, forgets every count when
+    /// its effect is unknown, and changes nothing when it failed.
+    pub(crate) fn finish(&self, deltas: &[Delta], known: bool, committed: bool) {
+        let mut state = self.lock();
+        if !known {
+            state.unknown_in_flight = state.unknown_in_flight.saturating_sub(1);
+            if committed {
+                state.scopes.clear();
+                state.cleared += 1;
+            }
+            return;
+        }
+        for delta in deltas {
+            for key in delta_keys(delta) {
+                if let Some(count) = state.in_flight.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                }
+                *state.versions.entry(key.clone()).or_default() += 1;
+                if !committed {
+                    continue;
+                }
+                let Some(stats) = state.scopes.get_mut(&key) else {
                     continue;
                 };
                 stats.notes += delta.sign;
@@ -230,16 +307,48 @@ impl TermStats {
 
     /// Forgets every count.
     pub(crate) fn clear(&self) {
-        self.lock().clear();
+        let mut state = self.lock();
+        state.scopes.clear();
+        state.cleared += 1;
+    }
+
+    fn snapshot(&self, key: &ScopeKey) -> Snapshot {
+        let state = self.lock();
+        Snapshot {
+            version: state.versions.get(key).copied().unwrap_or(0),
+            cleared: state.cleared,
+        }
+    }
+
+    /// Keeps a finished count if no commit touching its scope began or
+    /// finished since `seen`.
+    fn keep(&self, key: &ScopeKey, seen: Snapshot, stats: ScopeStats) -> bool {
+        let mut state = self.lock();
+        let still = Snapshot {
+            version: state.versions.get(key).copied().unwrap_or(0),
+            cleared: state.cleared,
+        };
+        let quiet =
+            state.unknown_in_flight == 0 && state.in_flight.get(key).copied().unwrap_or(0) == 0;
+        if still == seen && quiet {
+            state.scopes.insert(key.clone(), stats);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn counted(&self, key: &ScopeKey) -> bool {
+        self.lock().scopes.contains_key(key)
     }
 
     /// N and each term's df over `keys`, or `None` while a key is uncounted.
     fn lookup(&self, keys: &[ScopeKey], terms: &[String]) -> Option<(u32, Vec<u32>)> {
-        let scopes = self.lock();
+        let state = self.lock();
         let mut notes = 0i64;
         let mut df = vec![0i64; terms.len()];
         for key in keys {
-            let stats = scopes.get(key)?;
+            let stats = state.scopes.get(key)?;
             notes += stats.notes;
             for (slot, term) in df.iter_mut().zip(terms) {
                 *slot += stats.df.get(term).copied().unwrap_or(0);
@@ -269,13 +378,14 @@ fn scope_keys(access: &Access) -> Vec<ScopeKey> {
     }
 }
 
-/// Counts one scope's active notes. Under the writer lock, so no commit's
-/// delta can land between the read and the insert.
+/// Counts one scope's active notes: the rows are read without the writer
+/// lock and tokenised off the runtime; the count is dropped if a commit
+/// touched the scope meanwhile (the next query counts again).
 async fn count_scope(store: &MemoryStore, key: &ScopeKey) -> Result<(), MemoryError> {
-    let _writes = store.lock_writes().await;
-    if store.stats.lock().contains_key(key) {
+    if store.stats.counted(key) {
         return Ok(());
     }
+    let seen = store.stats.snapshot(key);
     let mut builder: QueryBuilder<'_, Sqlite> =
         QueryBuilder::new("SELECT title, body, tags_text FROM memories WHERE status = 'active'");
     if let ScopeKey::Scope(kind, id) = key {
@@ -286,24 +396,27 @@ async fn count_scope(store: &MemoryStore, key: &ScopeKey) -> Result<(), MemoryEr
             builder.push_bind(id.clone());
         }
     }
-    let rows = builder
+    let rows: Vec<(String, String, String)> = builder
         .build()
         .fetch_all(store.pool())
         .await
-        .map_err(store_error)?;
-    let mut stats = ScopeStats::default();
-    for row in &rows {
-        stats.notes += 1;
-        let terms = note_terms(
-            &row.get::<String, _>("title"),
-            &row.get::<String, _>("body"),
-            &row.get::<String, _>("tags_text"),
-        );
-        for term in terms {
-            *stats.df.entry(term).or_default() += 1;
+        .map_err(store_error)?
+        .iter()
+        .map(|row| (row.get("title"), row.get("body"), row.get("tags_text")))
+        .collect();
+    let stats = tokio::task::spawn_blocking(move || {
+        let mut stats = ScopeStats::default();
+        for (title, body, tags) in &rows {
+            stats.notes += 1;
+            for term in note_terms(title, body, tags) {
+                *stats.df.entry(term).or_default() += 1;
+            }
         }
-    }
-    store.stats.lock().insert(key.clone(), stats);
+        stats
+    })
+    .await
+    .map_err(|error| MemoryError::Store(format!("counting terms: {error}")))?;
+    store.stats.keep(key, seen, stats);
     Ok(())
 }
 
@@ -337,7 +450,7 @@ async fn term_stats(
                 .map_err(|error| MemoryError::Store(format!("counting terms: {error}")))??;
         }
     }
-    // Writes cleared the counts three times over: no IDF this once.
+    // Writes moved the counts three times over: no IDF this once.
     Ok((0, vec![0; terms.len()]))
 }
 
@@ -358,6 +471,10 @@ struct PlanTerm {
 struct Plan {
     terms: Vec<PlanTerm>,
     anchors: Vec<Anchor>,
+    /// The anchors rare enough to be evidence on their own: an anchor in
+    /// more than a quarter of the notes (`cargo test`, `Cargo.toml`) still
+    /// ranks, like a common word, but does not open the gate.
+    rare_anchors: Vec<Anchor>,
     trigrams: Vec<String>,
 }
 
@@ -391,7 +508,11 @@ async fn plan(
     mode: Mode,
 ) -> Result<Plan, MemoryError> {
     let terms = usable_terms(text);
-    let mut keys: Vec<String> = Vec::new();
+    let query_anchors = anchors::extract(text);
+    let mut keys: Vec<String> = query_anchors
+        .iter()
+        .map(|anchor| anchor_key(anchor.kind, &anchor.value_lc()))
+        .collect();
     for term in &terms {
         keys.push(tokens::stem(&term.joined));
         if term.is_identifier() {
@@ -430,9 +551,15 @@ async fn plan(
         Mode::Inject => all.into_iter().filter(|term| !high(&term.key)).collect(),
         Mode::Tool => all,
     };
+    let rare_anchors = query_anchors
+        .iter()
+        .filter(|anchor| !high(&anchor_key(anchor.kind, &anchor.value_lc())))
+        .cloned()
+        .collect();
     Ok(Plan {
         terms,
-        anchors: anchors::extract(text),
+        anchors: query_anchors,
+        rare_anchors,
         // A pasted log can hold thousands; the first ones are enough.
         trigrams: tokens::identifier_terms(text)
             .into_iter()
@@ -716,11 +843,39 @@ fn evidence(plan: &Plan, memory: &Memory) -> Evidence {
 /// Whether the gate's evidence rule passes (DESIGN §3.5 step 5): an anchor
 /// hit, or terms that cover half the query and are either two uncommon ones
 /// or one rare title word.
-fn qualifies(candidate: &Candidate, evidence: &Evidence) -> bool {
-    !candidate.anchors.is_empty()
+fn qualifies(anchored: bool, evidence: &Evidence) -> bool {
+    anchored
         || (evidence.coverage >= EVIDENCE_COVERAGE
             && ((evidence.matched.len() >= 2 && evidence.idf_sum >= EVIDENCE_TERMS_IDF)
                 || evidence.title_idf >= EVIDENCE_TITLE_IDF))
+}
+
+/// Whether one of a note's matched anchors (`kind value`, as list A
+/// reports them) matches a query anchor rare enough to be evidence, by the
+/// same rules list A matched it.
+fn rare_anchor_hit(plan: &Plan, cwd_rel: Option<&str>, matched: &[String]) -> bool {
+    let suffix = |long: &str, short: &str| {
+        long.len() > short.len()
+            && long.ends_with(short)
+            && long[..long.len() - short.len()].ends_with('/')
+    };
+    matched.iter().any(|hit| {
+        let Some((kind, value)) = hit.split_once(' ') else {
+            return false;
+        };
+        let value = value.to_lowercase();
+        plan.rare_anchors.iter().any(|anchor| {
+            if anchor.kind.as_str() != kind {
+                return false;
+            }
+            if anchor.kind != AnchorKind::Path {
+                return anchor.value_lc() == value;
+            }
+            path_forms(&anchor.value_lc(), cwd_rel)
+                .iter()
+                .any(|form| *form == value || suffix(&value, form) || suffix(form, &value))
+        })
+    })
 }
 
 /// What the missing-file guard found for one note.
@@ -898,7 +1053,8 @@ async fn gate(
         .into_iter()
         .filter_map(|candidate| {
             let found = evidence(plan, &candidate.memory);
-            qualifies(&candidate, &found).then_some((candidate, found))
+            let anchored = rare_anchor_hit(plan, query.cwd_rel, &candidate.anchors);
+            qualifies(anchored, &found).then_some((candidate, found))
         })
         .take(RELEVANT_MAX_ITEMS * 4)
         .collect();

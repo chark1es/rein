@@ -54,6 +54,9 @@ struct Query {
     cwd: Option<String>,
     #[serde(default)]
     access: Option<String>,
+    /// `long` for the realistic multi-sentence prompts.
+    #[serde(default)]
+    slice: Option<String>,
     #[serde(default)]
     files: Vec<String>,
     #[serde(default)]
@@ -153,8 +156,30 @@ struct Row {
     injected: usize,
     injected_relevant: usize,
     prompts_injecting: usize,
+    /// Labelled prompts that injected at least one relevant note.
+    hits: usize,
     tokens: u64,
 }
+
+fn row_of<'a>(
+    rows: &'a HashMap<(&'static str, &'static str), Row>,
+    slice: &'static str,
+    kind: &'static str,
+) -> &'a Row {
+    rows.get(&(slice, kind)).unwrap_or(&EMPTY)
+}
+
+static EMPTY: Row = Row {
+    queries: 0,
+    labelled: 0,
+    recall: 0.0,
+    mrr: 0.0,
+    injected: 0,
+    injected_relevant: 0,
+    prompts_injecting: 0,
+    hits: 0,
+    tokens: 0,
+};
 
 #[tokio::test]
 async fn retrieval_meets_the_design_thresholds() {
@@ -172,7 +197,8 @@ async fn retrieval_meets_the_design_thresholds() {
         "paraphrase",
         "offtopic",
     ];
-    let mut rows: HashMap<&str, Row> = HashMap::new();
+    // Keyed by (slice, type); the slice is "short" or "long".
+    let mut rows: HashMap<(&'static str, &'static str), Row> = HashMap::new();
     let mut misses: Vec<String> = Vec::new();
     let mut wrong: Vec<String> = Vec::new();
 
@@ -182,15 +208,17 @@ async fn retrieval_meets_the_design_thresholds() {
         }
         let access = access(query);
         let relevant: HashSet<&str> = query.relevant.iter().map(String::as_str).collect();
-        let row = rows
-            .entry(
-                types
-                    .iter()
-                    .find(|t| **t == query.kind)
-                    .copied()
-                    .unwrap_or("?"),
-            )
-            .or_default();
+        let kind = types
+            .iter()
+            .find(|t| **t == query.kind)
+            .copied()
+            .unwrap_or("?");
+        let slice = if query.slice.as_deref() == Some("long") {
+            "long"
+        } else {
+            "short"
+        };
+        let row = rows.entry((slice, kind)).or_default();
         row.queries += 1;
 
         // Tool mode: recall@5 and reciprocal rank.
@@ -236,6 +264,9 @@ async fn retrieval_meets_the_design_thresholds() {
         if !injected.is_empty() {
             row.prompts_injecting += 1;
         }
+        if injected_keys.iter().any(|key| relevant.contains(key)) {
+            row.hits += 1;
+        }
         for key in injected_keys.iter().filter(|key| !relevant.contains(*key)) {
             wrong.push(format!(
                 "{} [{}] {:?} injected {key}",
@@ -258,7 +289,7 @@ async fn retrieval_meets_the_design_thresholds() {
 
     // The title index, as if every prompt began a session.
     let mut index_tokens: HashMap<String, u64> = HashMap::new();
-    for project in ["rein", "orbit", "ledger", "mono", "tiny"] {
+    for project in ["rein", "orbit", "ledger", "mono", "tiny", "cli"] {
         let probe = Query {
             id: String::new(),
             kind: String::new(),
@@ -267,6 +298,7 @@ async fn retrieval_meets_the_design_thresholds() {
             relevant: Vec::new(),
             cwd: None,
             access: None,
+            slice: None,
             files: Vec::new(),
             inject: Vec::new(),
             not_inject: Vec::new(),
@@ -283,47 +315,68 @@ async fn retrieval_meets_the_design_thresholds() {
     }
 
     // ----- the table --------------------------------------------------------------
+    // Precision counts every injected note, including the person's own
+    // notes; in a real session those already went in the core tier and
+    // would be skipped, so the figure is a little pessimistic.
+    let per = |value: f64, n: usize| if n == 0 { 0.0 } else { value / n as f64 };
     let mut table = String::from(
-        "\ntype        n   recall@5   MRR    injected  relevant  prompts-injecting  tokens/prompt\n",
+        "\nslice type        n  recall@5   MRR  inject-hit  injected  relevant  prompts-injecting  tokens/prompt\n",
     );
     let mut all = Row::default();
-    for kind in types {
-        let row = rows.remove(kind).unwrap_or_default();
-        let per = |value: f64, n: usize| if n == 0 { 0.0 } else { value / n as f64 };
-        table.push_str(&format!(
-            "{kind:<10} {:>3}   {:>6.2}   {:>6.2}   {:>6}   {:>7}   {:>12}       {:>8.1}\n",
-            row.queries,
-            per(row.recall, row.labelled),
-            per(row.mrr, row.labelled),
-            row.injected,
-            row.injected_relevant,
-            row.prompts_injecting,
-            per(row.tokens as f64, row.queries),
-        ));
-        all.queries += row.queries;
-        all.injected += row.injected;
-        all.injected_relevant += row.injected_relevant;
-        all.tokens += row.tokens;
-        all.recall += if kind == "identifier" || kind == "path" {
-            row.recall
-        } else {
-            0.0
-        };
-        all.labelled += if kind == "identifier" || kind == "path" {
-            row.labelled
-        } else {
-            0
-        };
-        rows.insert(kind, row);
+    for slice in ["short", "long"] {
+        for kind in types {
+            let Some(row) = rows.get(&(slice, kind)) else {
+                continue;
+            };
+            table.push_str(&format!(
+                "{slice:<5} {kind:<10} {:>3}    {:>5.2}  {:>5.2}      {:>5.2}    {:>6}    {:>6}   {:>16}       {:>8.1}\n",
+                row.queries,
+                per(row.recall, row.labelled),
+                per(row.mrr, row.labelled),
+                per(row.hits as f64, row.labelled),
+                row.injected,
+                row.injected_relevant,
+                row.prompts_injecting,
+                per(row.tokens as f64, row.queries),
+            ));
+            all.queries += row.queries;
+            all.injected += row.injected;
+            all.injected_relevant += row.injected_relevant;
+            all.tokens += row.tokens;
+        }
     }
-    let recall = |kind: &str| {
-        let row = &rows[kind];
-        row.recall / row.labelled.max(1) as f64
+    let short = |kind: &'static str| row_of(&rows, "short", kind);
+    let long = |kind: &'static str| row_of(&rows, "long", kind);
+    let recall = |kind: &'static str| per(short(kind).recall, short(kind).labelled);
+    let id_path_recall = per(
+        short("identifier").recall + short("path").recall,
+        short("identifier").labelled + short("path").labelled,
+    );
+    let hit_rate = |slice: &'static str| {
+        let kinds = ["identifier", "path", "error"];
+        per(
+            kinds
+                .iter()
+                .map(|kind| row_of(&rows, slice, kind).hits as f64)
+                .sum(),
+            kinds
+                .iter()
+                .map(|kind| row_of(&rows, slice, kind).labelled)
+                .sum(),
+        )
     };
-    let id_path_recall = all.recall / all.labelled.max(1) as f64;
+    let short_hits = hit_rate("short");
+    let long_hits = hit_rate("long");
+    let long_concept_hits = per(long("concept").hits as f64, long("concept").labelled);
     let precision = all.injected_relevant as f64 / all.injected.max(1) as f64;
-    let offtopic = &rows["offtopic"];
-    let false_injection = offtopic.prompts_injecting as f64 / offtopic.queries.max(1) as f64;
+    let false_injection = per(
+        short("offtopic").prompts_injecting as f64,
+        short("offtopic").queries,
+    );
+    let long_false_injection = per(
+        long("offtopic").prompts_injecting as f64,
+        long("offtopic").queries,
+    );
     let mean_tokens = all.tokens as f64 / all.queries.max(1) as f64;
     let mean_index: f64 = {
         let counted: Vec<u64> = queries
@@ -335,14 +388,18 @@ async fn retrieval_meets_the_design_thresholds() {
     };
     table.push_str(&format!(
         "\nidentifier+path recall@5 {id_path_recall:.2} (≥ 0.90)   error {:.2} (≥ 0.85)   concept {:.2} (≥ 0.60)\n\
-         injection precision {precision:.2} (≥ 0.80)   off-topic false injection {:.0} % (≤ 10 %)\n\
+         identifier+path+error inject-hit {short_hits:.2} short, {long_hits:.2} long (≥ 0.80)   long concept {long_concept_hits:.2}\n\
+         injection precision {precision:.2} (≥ 0.80)   off-topic false injection {:.0} % short, {:.0} % long (≤ 10 %)\n\
          mean injected tokens {mean_tokens:.0} relevant + {mean_index:.0} title index (≤ 400)\n\
          embeddings gate (future): concept+paraphrase recall@5 {:.2} (< 0.70 opens it)\n",
         recall("error"),
         recall("concept"),
         false_injection * 100.0,
-        (rows["concept"].recall + rows["paraphrase"].recall)
-            / (rows["concept"].labelled + rows["paraphrase"].labelled).max(1) as f64,
+        long_false_injection * 100.0,
+        per(
+            short("concept").recall + short("paraphrase").recall,
+            short("concept").labelled + short("paraphrase").labelled,
+        ),
     ));
     table.push_str("\nTool-mode misses (no relevant note in the top 5):\n");
     for miss in &misses {
@@ -452,6 +509,20 @@ async fn retrieval_meets_the_design_thresholds() {
     assert!(
         !RELEVANT_TIER_DEFAULT_ON || false_injection <= 0.10,
         "off-topic false injection {false_injection:.2}{table}"
+    );
+    assert!(
+        !RELEVANT_TIER_DEFAULT_ON || long_false_injection <= 0.10,
+        "long off-topic false injection {long_false_injection:.2}{table}"
+    );
+    // A gate that never injects would pass everything above: the right note
+    // has to reach identifier, path and error prompts, short and long.
+    assert!(
+        short_hits >= 0.80,
+        "identifier+path+error inject-hit {short_hits:.2}{table}"
+    );
+    assert!(
+        long_hits >= 0.80,
+        "long-prompt identifier+path+error inject-hit {long_hits:.2}{table}"
     );
     assert!(
         mean_tokens <= 400.0,
