@@ -938,6 +938,155 @@ pub struct AccountLimitsSnapshots {
     pub machines: Vec<AccountLimitsMachineSnapshot>,
 }
 
+impl AccountLimitsSnapshots {
+    /// Reads connect's reply the way [`AccountLimitsReport::from_value_lenient`]
+    /// reads one report: a machine, source, account, harness or window that
+    /// this build cannot read (a newer rein on another computer reports a
+    /// harness, state or window kind this one does not know) is left out, and
+    /// every other machine's limits still show. Fails only when the reply is
+    /// not JSON or not this shape at all.
+    pub fn from_slice_lenient(bytes: &[u8]) -> Result<(Self, LenientSkips), serde_json::Error> {
+        let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let machines = take_items(&mut value, "machines");
+        let mut snapshots: Self = serde_json::from_value(value)?;
+        let mut skips = LenientSkips::default();
+        for mut machine in machines {
+            let report = machine
+                .as_object_mut()
+                .and_then(|object| object.remove("report"))
+                .unwrap_or(serde_json::Value::Null);
+            let Ok(mut snapshot) =
+                serde_json::from_value::<AccountLimitsMachineSnapshot>(machine)
+            else {
+                skips.machines += 1;
+                continue;
+            };
+            if !report.is_null() {
+                match AccountLimitsReport::lenient(report, &mut skips) {
+                    Some(report) => snapshot.report = report,
+                    None => {
+                        skips.machines += 1;
+                        skips.machine_names.push(snapshot.machine_name);
+                        continue;
+                    }
+                }
+            }
+            snapshots.machines.push(snapshot);
+        }
+        Ok((snapshots, skips))
+    }
+}
+
+/// What a lenient decode left out because this build could not read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LenientSkips {
+    /// Whole machine snapshots left out.
+    pub machines: usize,
+    /// The names of the machines whose whole report was unreadable.
+    pub machine_names: Vec<String>,
+    /// Sources, accounts, harnesses and windows left out inside readable
+    /// reports.
+    pub items: usize,
+}
+
+impl LenientSkips {
+    /// Whether nothing was left out.
+    pub fn is_empty(&self) -> bool {
+        self.machines == 0 && self.items == 0
+    }
+}
+
+impl AccountLimitsReport {
+    /// Reads a shared account-limits report (one machine's snapshot) leaving
+    /// out what this build cannot read instead of rejecting all of it: a
+    /// source or account whose kind, state or harness is newer than this
+    /// build, a harness it lists, and a window of a newer kind. Fails only
+    /// when the report itself is not readable.
+    pub fn from_value_lenient(
+        value: serde_json::Value,
+    ) -> Result<(Self, LenientSkips), serde_json::Error> {
+        let mut skips = LenientSkips::default();
+        let mut value = value;
+        let sources = take_items(&mut value, "sources");
+        let mut report: Self = serde_json::from_value(value)?;
+        report.sources = sources
+            .into_iter()
+            .filter_map(|source| lenient_source(source, &mut skips))
+            .collect();
+        Ok((report, skips))
+    }
+
+    fn lenient(value: serde_json::Value, skips: &mut LenientSkips) -> Option<Self> {
+        let (report, inner) = Self::from_value_lenient(value).ok()?;
+        skips.items += inner.items;
+        Some(report)
+    }
+}
+
+/// Removes `key`'s list from a JSON object so its items can be read one by
+/// one. A value that is not a list stays where it is, so the strict read of
+/// the object then rejects it.
+fn take_items(value: &mut serde_json::Value, key: &str) -> Vec<serde_json::Value> {
+    let Some(object) = value.as_object_mut() else {
+        return Vec::new();
+    };
+    match object.remove(key) {
+        Some(serde_json::Value::Array(items)) => items,
+        Some(serde_json::Value::Null) | None => Vec::new(),
+        Some(other) => {
+            object.insert(key.to_string(), other);
+            Vec::new()
+        }
+    }
+}
+
+/// Reads each item on its own, leaving out (and counting) those that fail.
+fn decode_each<T: serde::de::DeserializeOwned>(
+    items: Vec<serde_json::Value>,
+    skips: &mut LenientSkips,
+) -> Vec<T> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let decoded = serde_json::from_value(item).ok();
+            if decoded.is_none() {
+                skips.items += 1;
+            }
+            decoded
+        })
+        .collect()
+}
+
+fn lenient_source(
+    mut value: serde_json::Value,
+    skips: &mut LenientSkips,
+) -> Option<AccountLimitSource> {
+    let accounts = take_items(&mut value, "accounts");
+    let harnesses = take_items(&mut value, "harnesses");
+    let Ok(mut source) = serde_json::from_value::<AccountLimitSource>(value) else {
+        skips.items += 1;
+        return None;
+    };
+    source.harnesses = decode_each(harnesses, skips);
+    source.accounts = accounts
+        .into_iter()
+        .filter_map(|account| lenient_account(account, skips))
+        .collect();
+    Some(source)
+}
+
+fn lenient_account(mut value: serde_json::Value, skips: &mut LenientSkips) -> Option<AccountLimit> {
+    let windows = take_items(&mut value, "windows");
+    let also_in = take_items(&mut value, "also_in");
+    let Ok(mut account) = serde_json::from_value::<AccountLimit>(value) else {
+        skips.items += 1;
+        return None;
+    };
+    account.windows = decode_each(windows, skips);
+    account.also_in = decode_each(also_in, skips);
+    Some(account)
+}
+
 /// One ledger row as synced to rein-connect.
 ///
 /// `row_id` is the idempotency key: connect stores one row per
@@ -1087,6 +1236,93 @@ pub enum UsageStreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One computer on a newer rein reports a window kind, account state,
+    /// harness and source kind this build does not know. The strict read
+    /// rejects connect's whole reply; the lenient one leaves out only those
+    /// items, so every other computer's limits (and the known parts of the
+    /// newer one's) still show.
+    #[test]
+    fn a_newer_computers_unknown_values_leave_the_rest_readable() {
+        let reply = serde_json::json!({
+            "machines": [
+                {
+                    "machine_id": "m-old",
+                    "machine_name": "Desk",
+                    "received_at": "2026-12-20T10:00:00Z",
+                    "report": {"sources": [{
+                        "id": "local",
+                        "harnesses": ["codex"],
+                        "accounts": [{"id": "codex", "harness": "codex", "windows": [
+                            {"id": "five_hour", "kind": "session", "used_percent": 12.0}
+                        ]}]
+                    }]}
+                },
+                {
+                    "machine_id": "m-new",
+                    "machine_name": "Laptop",
+                    "received_at": "2026-12-20T10:00:00Z",
+                    "report": {"sources": [
+                        {
+                            "id": "local",
+                            "harnesses": ["claude_code", "grok"],
+                            "accounts": [
+                                {"id": "claude_code", "harness": "claude_code", "windows": [
+                                    {"id": "five_hour", "kind": "session", "used_percent": 40.0},
+                                    {"id": "fortnight", "kind": "fortnight", "used_percent": 5.0}
+                                ]},
+                                {"id": "grok", "harness": "grok"},
+                                {"id": "codex", "harness": "codex", "state": "paused"}
+                            ]
+                        },
+                        {"id": "hub", "kind": "gateway"}
+                    ]}
+                },
+                {
+                    "machine_id": "m-broken",
+                    "machine_name": "Tablet",
+                    "received_at": "2026-12-20T10:00:00Z",
+                    "report": {"sources": [], "remote_state": "something_new"}
+                }
+            ]
+        });
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        assert!(
+            serde_json::from_slice::<AccountLimitsSnapshots>(&bytes).is_err(),
+            "the strict read rejects every machine"
+        );
+
+        let (snapshots, skips) = AccountLimitsSnapshots::from_slice_lenient(&bytes).unwrap();
+        assert_eq!(snapshots.machines.len(), 2, "only the unreadable report is left out");
+        assert_eq!(skips.machines, 1);
+        assert_eq!(skips.machine_names, vec!["Tablet".to_string()]);
+        // `grok` in harnesses, the `grok` account, the `paused` account, the
+        // `fortnight` window and the `gateway` source.
+        assert_eq!(skips.items, 5);
+
+        let old = &snapshots.machines[0].report.sources[0];
+        assert_eq!(old.harnesses, vec![HarnessKind::Codex]);
+        assert_eq!(old.accounts[0].windows[0].used_percent, Some(12.0));
+
+        let new = &snapshots.machines[1];
+        assert_eq!(new.machine_id, "m-new");
+        assert_eq!(new.report.sources.len(), 1);
+        let local = &new.report.sources[0];
+        assert_eq!(local.harnesses, vec![HarnessKind::ClaudeCode]);
+        assert_eq!(local.accounts.len(), 1);
+        assert_eq!(local.accounts[0].windows.len(), 1);
+        assert_eq!(local.accounts[0].windows[0].kind, LimitWindowKind::Session);
+    }
+
+    /// A reply that is not the snapshots shape at all still fails.
+    #[test]
+    fn a_lenient_read_still_rejects_a_reply_of_the_wrong_shape() {
+        assert!(AccountLimitsSnapshots::from_slice_lenient(b"not json").is_err());
+        assert!(AccountLimitsSnapshots::from_slice_lenient(br#"{"machines": 3}"#).is_err());
+        let (empty, skips) = AccountLimitsSnapshots::from_slice_lenient(b"{}").unwrap();
+        assert!(empty.machines.is_empty());
+        assert!(skips.is_empty());
+    }
 
     #[test]
     fn account_limits_read_from_an_older_or_newer_peer() {

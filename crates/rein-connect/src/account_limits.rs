@@ -43,12 +43,21 @@ pub fn normalize_snapshot(body: &[u8]) -> Result<String, AppError> {
             format!("an account-limits snapshot may be at most {MAX_SNAPSHOT_BYTES} bytes"),
         ));
     }
-    let mut report: AccountLimitsReport = serde_json::from_slice(body).map_err(|_| {
+    let invalid = || {
         AppError::bad_request(
             "account_limits_invalid",
             "the body is not an account-limits report",
         )
-    })?;
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    // Cleared below anyway, so a newer daemon's value there refuses nothing.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("remote_state");
+    }
+    // A daemon newer than this connect may report a harness, state or window
+    // kind it does not know: store the rest rather than refuse the push.
+    let (mut report, _skips) =
+        AccountLimitsReport::from_value_lenient(value).map_err(|_| invalid())?;
     if report.sources.len() > MAX_SOURCES {
         return Err(too_many("sources", MAX_SOURCES));
     }
@@ -107,7 +116,8 @@ pub fn snapshot_view(
     report: &str,
     now: DateTime<Utc>,
 ) -> Option<AccountLimitsMachineSnapshot> {
-    let report: AccountLimitsReport = serde_json::from_str(report).ok()?;
+    let value = serde_json::from_str(report).ok()?;
+    let (report, _skips) = AccountLimitsReport::from_value_lenient(value).ok()?;
     Some(AccountLimitsMachineSnapshot {
         machine_id,
         machine_name,
@@ -166,6 +176,28 @@ mod tests {
             remote_state: Some(AccountLimitsRemoteState::Ok),
             ..AccountLimitsReport::default()
         }
+    }
+
+    /// A daemon newer than this connect reports a window kind and a remote
+    /// state connect does not know: the push is stored without them, not
+    /// refused (it used to answer "the body is not an account-limits
+    /// report").
+    #[test]
+    fn a_newer_daemons_snapshot_is_stored_without_what_connect_cannot_read() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "remote_state": "something_new",
+            "sources": [{"id": "local", "accounts": [{"id": "codex", "windows": [
+                {"id": "five_hour", "kind": "session", "used_percent": 10.0},
+                {"id": "fortnight", "kind": "fortnight"}
+            ]}]}]
+        }))
+        .unwrap();
+        let stored = normalize_snapshot(&body).expect("stored");
+        let stored: AccountLimitsReport = serde_json::from_str(&stored).expect("decode");
+        assert_eq!(stored.remote_state, None);
+        let windows = &stored.sources[0].accounts[0].windows;
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, "five_hour");
     }
 
     #[test]
