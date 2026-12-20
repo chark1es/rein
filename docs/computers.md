@@ -199,7 +199,9 @@ phone and the web app don't offer this.
   anything else you set stay as they were (when the service runs reind from another path, the
   new reind is put there too). Otherwise this app downloads the release,
   checks its signature exactly as `reind update` does, copies it to `~/.rein/bin` and checks it
-  again there. It never
+  again there. Each add copies it under a name of its own, so two desktops adding the same
+  computer at once never spoil each other's copy, and a copy left behind by an add that stopped
+  half-way is cleared a day later. It never
   installs a binary that isn't signed, so a development build of the app can only add computers
   that already have reind. reind then runs as your user's service (or in the background where
   there is no service manager), or the one already running is used.
@@ -210,6 +212,15 @@ phone and the web app don't offer this.
   it; if the computer refuses, it says so and nothing is left half-added. After sleep or a network change it reconnects by itself; **Reconnect**
   in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
   its threads in the one inbox.
+- **Slow and lost links.** A computer about a second of round trip away (satellite, tethering
+  abroad, a far server behind a jump host) still connects: SSH gets up to a minute to sign in and
+  open the tunnel, and only then does reind have 20 seconds to answer through it, with each check
+  given a few seconds. When this computer wakes, a tunnel that still answers is kept; it is checked
+  twice, with time to match how fast it answered before, and replaced only if neither check gets
+  an answer. Every SSH call rein makes sends keep-alives, so when the link goes quiet (this computer
+  sleeps or changes network) an install or a pairing fails in about a minute instead of waiting
+  out its whole time limit. A call that runs out of time, or a tunnel that is closed, ends together
+  with anything SSH started for it, such as a `ProxyCommand` helper (`cloudflared`, `aws ssm`).
 - **Pair again** shows when the computer refused this app (you revoked it there, or the first
   pairing didn't finish); the row says so instead of "Connecting". It pairs with a new key and
   then revokes the one it replaced on that computer. If a different rein answers there now

@@ -104,6 +104,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Computers added over SSH connect over slow links and clean up after themselves.** A computer
+  about a second of round trip away now connects: SSH's own sign-in no longer counts against the
+  time reind has to answer, and each check through the tunnel gets seconds, not two. Waking this
+  computer keeps a tunnel that still answers instead of replacing it (and dropping the app's
+  connection) each time. Every SSH call sends keep-alives, so an install over a link that died
+  fails in about a minute rather than ten. A timed-out call or a closed tunnel also ends its
+  `ProxyCommand` helper instead of leaving it running (or hanging the call), and two adds of one
+  computer at once no longer spoil each other's upload.
+
 - **Desktop updates are found within the hour, even after the laptop slept.** The app checks
   hourly by the wall clock instead of every four awake hours, tries a failed check again two
   minutes later, and a check that fails (no Wi-Fi yet after waking) no longer takes away an update
