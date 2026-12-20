@@ -88,6 +88,7 @@ import {
   planAssignments,
   planMove,
 } from "@/lib/threadDrop";
+import { harnessUpdateWait } from "@/lib/threadErrors";
 import {
   beginUndoClaim,
   executeThreadUndo,
@@ -5074,7 +5075,7 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
  * The summary as an event leaves it until the daemon's next upsert says
  * otherwise; the same object when the event changes nothing it shows.
  */
-function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummary {
+export function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummary {
   const patch: Partial<ThreadSummary> = {};
   if (event.type === "agent_state_changed") {
     patch.agent_state = event.state;
@@ -5098,7 +5099,8 @@ function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummary {
     patch.agent_state = "rate_limited";
     patch.needs_attention = !event.auto_resume;
   }
-  if (event.type === "error") {
+  // A turn waiting for its CLI's update is no failure to look at (ADR-227).
+  if (event.type === "error" && harnessUpdateWait(event.message) === null) {
     patch.needs_attention = true;
   }
   if (event.type === "turn_completed") {

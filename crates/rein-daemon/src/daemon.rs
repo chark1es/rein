@@ -1144,14 +1144,19 @@ impl DaemonBuilder {
         workflows.start_ticker_after_held_turns(&manager).await;
         workflows.start();
 
-        let harness_versions = Arc::new(crate::harness_versions::HarnessVersionService::new(
-            Arc::clone(&catalog),
-            self.harness_registry
-                .unwrap_or_else(|| Arc::new(rein_harness::NpmRegistry::new())),
-            self.update_runner
-                .unwrap_or_else(|| Arc::new(rein_harness::ProcessUpdateRunner)),
-            Arc::clone(&manager) as Arc<dyn crate::harness_versions::TurnBusy>,
-        ));
+        let harness_versions = Arc::new(
+            crate::harness_versions::HarnessVersionService::new(
+                Arc::clone(&catalog),
+                self.harness_registry
+                    .unwrap_or_else(|| Arc::new(rein_harness::NpmRegistry::new())),
+                self.update_runner
+                    .unwrap_or_else(|| Arc::new(rein_harness::ProcessUpdateRunner)),
+                Arc::clone(&manager) as Arc<dyn crate::harness_versions::TurnBusy>,
+            )
+            .with_data_dir(self.config.data_dir.clone()),
+        );
+        // A session start waits while an update replaces its CLI (ADR-227).
+        manager.set_update_gate(harness_versions.update_gate());
 
         let harness_commands = Arc::new(crate::harness_commands::HarnessCommandService::new(
             Arc::clone(&catalog),
