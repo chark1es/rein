@@ -51,6 +51,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "DIRECTIVE", env = "REIN_LOG")]
     pub log_level: Option<String>,
 
+    /// Write `serve`'s log to this file instead of standard output, capped
+    /// at 10 MB with two older files kept beside it.
+    #[arg(long, global = true, value_name = "PATH", env = "REIN_LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+
     /// Finish an interrupted update and exit (used by the Windows logon task).
     #[arg(long, hide = true)]
     pub recover_only: bool,
@@ -295,9 +300,33 @@ impl Cli {
     }
 }
 
+/// The log file `command` writes to: only `serve` uses one. Every other
+/// command prints to the terminal, even when it inherited `REIN_LOG_FILE`
+/// from the service it runs beside.
+pub fn log_file_for(command: &Command, log_file: Option<PathBuf>) -> Option<PathBuf> {
+    log_file.filter(|_| matches!(command, Command::Serve))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_serve_writes_to_the_log_file() {
+        let cli =
+            Cli::try_parse_from(["reind", "--log-file", "/var/log/reind.log", "serve"]).unwrap();
+        let log_file = cli.log_file.clone();
+        let (_, command) = cli.into_parts().unwrap();
+        assert_eq!(
+            log_file_for(&command, log_file.clone()),
+            Some(PathBuf::from("/var/log/reind.log"))
+        );
+        let (_, doctor) = Cli::try_parse_from(["reind", "doctor"])
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(log_file_for(&doctor, log_file), None);
+    }
 
     #[test]
     fn the_approve_link_opens_the_web_app_on_the_same_relay() {

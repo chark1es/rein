@@ -117,7 +117,8 @@ jobs:
               - 'PRIVACY.md'
             # The desktop and mobile shells are their own Cargo workspaces; their
             # path dependencies on crates/* are the preview forward (ADR-158)
-            # and, for the desktop, the login shell's environment (ADR-220).
+            # and, for the desktop, the login shell's environment (ADR-220) and the
+            # size-capped log file it shares with reind.
             # tauri-desktop tests both.
             desktop:
               - *ci
@@ -125,6 +126,7 @@ jobs:
               - 'apps/mobile/**'
               - 'crates/rein-port-forward/**'
               - 'crates/rein-shell-env/**'
+              - 'crates/rein-log-file/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'

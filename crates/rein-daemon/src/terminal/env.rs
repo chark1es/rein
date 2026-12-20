@@ -24,7 +24,8 @@ use std::ffi::OsString;
 /// and the like act on the unrelated pane `reind` was started from (t3code
 /// #13359). The rest are rein's own secrets and launch markers: the operator's
 /// one-time pairing secret (and its 1.x name), the MCP bearer tokens a harness
-/// is given, the relay's key and the desktop control-channel marker.
+/// is given, the relay's key, the desktop control-channel marker and the
+/// service's log file (a `reind serve` run there would write into it).
 pub const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
     "TMUX",
     "TMUX_PANE",
@@ -36,6 +37,7 @@ pub const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
     "REIN_MCP_BEARER_TOKEN",
     "REIN_CONNECT_KEK",
     "REIN_DESKTOP_CONTROL",
+    "REIN_LOG_FILE",
 ];
 
 /// Inherited variables with this prefix are dropped too: zellij sets

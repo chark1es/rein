@@ -35,6 +35,10 @@
     <!-- launchd starts agents without the login shell's PATH, locale, CA
          or SSH agent variables; reind reads them from $SHELL at start and
          keeps any value set here (ADR-220). -->
+    <!-- reind writes its log here itself, capped at 10 MB with two older
+         files beside it; launchd never rotates the files below. -->
+    <key>REIN_LOG_FILE</key>
+    <string>__HOME__/Library/Logs/rein/reind.log</string>
     <key>REIN_LOGIN_SHELL_ENV</key>
     <string>1</string>
     <!-- The same values under h4rn 1.x's names, so a daemon that reind
@@ -56,8 +60,9 @@
   <string>Interactive</string>
   <key>ThrottleInterval</key>
   <integer>2</integer>
+  <!-- Only what bypasses the log (a crash before it opens) lands here. -->
   <key>StandardOutPath</key>
-  <string>__HOME__/Library/Logs/rein/reind.log</string>
+  <string>__HOME__/Library/Logs/rein/reind.err.log</string>
   <key>StandardErrorPath</key>
   <string>__HOME__/Library/Logs/rein/reind.err.log</string>
 </dict>

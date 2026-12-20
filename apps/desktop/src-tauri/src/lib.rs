@@ -35,7 +35,6 @@ mod keychain;
 mod leftovers;
 mod legacy;
 mod lifecycle;
-mod log_file;
 mod main_view;
 mod navigation_guard;
 mod platform;

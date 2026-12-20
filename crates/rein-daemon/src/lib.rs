@@ -172,6 +172,60 @@ pub fn init_tracing(log_level: &str) {
         .try_init();
 }
 
+/// The size at which `serve --log-file` rotates its file.
+pub const LOG_FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// How many older files `serve --log-file` keeps beside the active one.
+pub const LOG_FILE_BACKUPS: usize = 2;
+
+/// A log file larger than this was written by an older release that let the
+/// service append to it without limit; it is emptied rather than kept.
+const LOG_FILE_INHERITED_LIMIT: u64 = 4 * LOG_FILE_MAX_BYTES;
+
+/// [`init_tracing`], writing to `log_file` instead of standard output when
+/// one is given: a size-capped file with [`LOG_FILE_BACKUPS`] older files, so
+/// a service that runs for months keeps at most a few tens of MB. Returns a
+/// line to log once tracing is up.
+pub fn init_tracing_to(log_level: &str, log_file: Option<&std::path::Path>) -> Option<String> {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let Some(path) = log_file else {
+        init_tracing(log_level);
+        return None;
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        init_tracing(log_level);
+        return Some(format!(
+            "could not create the log folder {}, logging to standard output: {error}",
+            parent.display()
+        ));
+    }
+    let note = rein_log_file::clear_if_larger_than(path, LOG_FILE_INHERITED_LIMIT).map(|size| {
+        format!(
+            "emptied {}: an older release had let it grow to {} MB",
+            path.display(),
+            size / (1024 * 1024)
+        )
+    });
+    let log =
+        rein_log_file::RotatingLog::new(path, LOG_FILE_MAX_BYTES).with_backups(LOG_FILE_BACKUPS);
+    let _ = tracing_subscriber::registry()
+        .with(frame_ceiling())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log))
+                .with_filter(log_filter(log_level)),
+        )
+        .try_init();
+    note
+}
+
 /// How much of a panic's text the log keeps, in characters.
 const PANIC_TEXT_CHARS: usize = 120;
 
