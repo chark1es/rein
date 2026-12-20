@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 use crate::engine::PathId;
 use crate::keys::{DeviceIdentity, KEY_LEN};
 use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureChannel};
-use crate::session::{AppFrame, Incoming, Outgoing, SessionError, SessionLayer};
+use crate::session::{AppFrame, Incoming, IncomingKind, Outgoing, SessionError, SessionLayer};
 use crate::wire::{Control, OpenMode, RejectReason, SessionId, TOKEN_LEN};
 
 /// The daemon's retransmit timeout.
@@ -343,9 +343,10 @@ pub struct ServerSession {
     ///
     /// `None` for sessions opened by legacy 2.7.0 peers that omit `OpenMode`.
     engine_id: Option<u64>,
-    /// Whether the client's latest record said it inflates compressed
-    /// frames (ADR-211). Shared with the application's sender, which
-    /// compresses bulk frames only while it is set.
+    /// Whether the engine attached last said it inflates compressed frames
+    /// (ADR-211). Shared with the application's sender, which compresses
+    /// bulk frames only while it is set; written only under the session
+    /// lock, as a path attaches.
     peer_inflates: Arc<AtomicBool>,
 }
 
@@ -394,12 +395,34 @@ impl ServerSession {
         }
     }
 
-    /// Notes what the client's latest authenticated record said about
-    /// inflating compressed frames (ADR-211). The latest record decides, so
-    /// an older engine that takes the session over (a downgrade restoring a
-    /// saved ticket) stops compression from its first record on.
+    /// Notes whether the engine that just attached inflates compressed
+    /// frames (ADR-211), from the record that opened its path: the `Open`
+    /// itself, or the proof that follows a one-round-trip handshake. Set
+    /// under the session lock when a path attaches, so an older engine that
+    /// takes the session over (a downgrade restoring a saved ticket) gets no
+    /// compressed frame from then on: the daemon's command loop inflates any
+    /// queued frame again before it enters the window.
     pub fn note_peer_inflates(&self, inflates: bool) {
         self.peer_inflates.store(inflates, Ordering::Relaxed);
+    }
+
+    /// Whether the client inflates compressed frames, as the latest attach
+    /// said.
+    pub fn inflates(&self) -> bool {
+        self.peer_inflates.load(Ordering::Relaxed)
+    }
+
+    /// Whether attaching an engine that does not inflate, with this `mode`
+    /// and receive position, would send it a compressed frame again: an
+    /// unacknowledged compressed record the resume keeps in the window
+    /// (ADR-211). Such a resume must be refused, so the client starts a
+    /// fresh session instead of reading deflate bytes as JSON. A takeover by
+    /// a new engine resets the window and never does.
+    pub fn would_replay_compressed(&self, client_recv_next: u64, mode: OpenMode) -> bool {
+        match mode {
+            OpenMode::Fresh(id) if self.engine_id != Some(id) => false,
+            _ => self.layer.has_compressed_from(client_recv_next),
+        }
     }
 
     /// The flag [`Self::note_peer_inflates`] sets, for the application's
@@ -551,9 +574,19 @@ impl ServerSession {
         if !self.attached.contains(&path) {
             return Err(SessionError::BadTicket);
         }
+        // Only the daemon compresses (ADR-211): a client never does, so the
+        // daemon inflates nothing a client sends.
+        if record.compressed && record.kind == IncomingKind::Data {
+            return Err(SessionError::Protocol("a client sent a compressed frame"));
+        }
         self.mark_seen(now_ms);
         self.active_path = Some(path);
         self.layer.on_record(record, now_ms)?;
+        // Uncompressed frames are bounded by the receive window already, so
+        // the daemon hands on everything in order at once.
+        while self.layer.has_ready() {
+            self.layer.drain_ready()?;
+        }
         Ok(self.layer.take_deliveries())
     }
 
@@ -733,6 +766,58 @@ mod tests {
         session.attach(1, 1, 1, 0).unwrap();
         let frames = session.on_record(1, record, 0).unwrap();
         assert_eq!(frames, vec![AppFrame::text("hello")]);
+    }
+
+    #[test]
+    fn a_compressed_frame_from_a_client_is_refused() {
+        // Only the daemon compresses (ADR-211): it inflates nothing a client
+        // sends.
+        let mut session = ServerSession::with_token([4u8; SESSION_ID_LEN], [1u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        let record = Incoming {
+            kind: IncomingKind::Data,
+            binary: false,
+            compressed: true,
+            msg_id: 1,
+            frag_index: 0,
+            frag_last: true,
+            seq: 1,
+            ack: 0,
+            ack_bits: 0,
+            payload: miniz_oxide::deflate::compress_to_vec(b"hello", 1),
+        };
+        assert_eq!(
+            session.on_record(1, record, 0),
+            Err(SessionError::Protocol("a client sent a compressed frame"))
+        );
+    }
+
+    #[test]
+    fn only_a_resume_that_keeps_a_compressed_record_would_replay_one() {
+        let mut session = ServerSession::with_token([5u8; SESSION_ID_LEN], [1u8; TOKEN_LEN], 0);
+        let engine = 0xBB01u64;
+        session
+            .attach_with_mode(1, 1, 1, 0, OpenMode::Fresh(engine))
+            .unwrap();
+        session.send(AppFrame::text("plain"), 0).unwrap();
+        session
+            .send(
+                AppFrame {
+                    binary: false,
+                    compressed: true,
+                    payload: vec![7; 16],
+                },
+                0,
+            )
+            .unwrap();
+        // A two-round-trip resume from the first position keeps seq 2.
+        assert!(session.would_replay_compressed(1, OpenMode::Legacy));
+        assert!(session.would_replay_compressed(2, OpenMode::Continuing(engine)));
+        // Past it, nothing compressed is sent again.
+        assert!(!session.would_replay_compressed(3, OpenMode::Legacy));
+        // A takeover by another engine resets the window.
+        assert!(!session.would_replay_compressed(1, OpenMode::Fresh(0xBB02)));
+        assert!(session.would_replay_compressed(1, OpenMode::Fresh(engine)));
     }
 
     #[test]

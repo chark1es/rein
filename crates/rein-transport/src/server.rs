@@ -234,6 +234,9 @@ impl SessionSender {
     /// a live token delta, and never a frame that carries a credential, so a
     /// secret is never compressed together with text someone else chose.
     /// Ordering with [`Self::send`] is kept: both go down the same queue.
+    /// Should an engine that does not inflate take the session over before
+    /// the frame enters the retransmit window, the frame is inflated again
+    /// there, so it never reaches that engine compressed.
     pub fn send_bulk(&self, frame: AppFrame) -> Result<(), SecureError> {
         let frame = if self.peer_inflates.load(Ordering::Relaxed) {
             crate::compress::deflate_frame(frame)
@@ -419,6 +422,10 @@ struct OpenPlan {
     recv_next: u64,
     send_next: u64,
     reservation: Option<Reservation>,
+    /// Whether the two-round-trip `Open` record said its engine inflates
+    /// compressed frames (ADR-211). `None` for a one-round-trip open, whose
+    /// proof record says it instead.
+    open_inflates: Option<bool>,
 }
 
 /// The daemon's secure transport service.
@@ -942,7 +949,7 @@ impl SecureService {
             None
         };
 
-        let (token, recv_next, send_next, mode, one_rtt) = match piggybacked_open {
+        let (token, recv_next, send_next, mode, one_rtt, open_inflates) = match piggybacked_open {
             Some(Control::Open {
                 token,
                 recv_next,
@@ -955,7 +962,7 @@ impl SecureService {
                     let _ = reject(&mut *link, session_id, reason).await;
                     return Err(SecureError::Rejected(reason));
                 }
-                (token, recv_next, send_next, mode, true)
+                (token, recv_next, send_next, mode, true, None)
             }
             _ => {
                 // 2.7.0 client or `IKpsk2` pairing: finish the handshake with
@@ -1029,12 +1036,12 @@ impl SecureService {
                         return Err(SecureError::Rejected(reason));
                     }
                 }
-                (token, recv_next, send_next, mode, false)
+                (token, recv_next, send_next, mode, false, Some(record.inflates))
             }
         };
 
         let planned = self.plan_open(session_id, device, token, recv_next, send_next, mode);
-        let (plan, welcome, ack, bits) = match planned {
+        let (mut plan, welcome, ack, bits) = match planned {
             Ok(plan) => plan,
             Err(reason) => {
                 let _ = reject(&mut *link, session_id, reason).await;
@@ -1045,6 +1052,7 @@ impl SecureService {
                 });
             }
         };
+        plan.open_inflates = open_inflates;
         if one_rtt {
             let reply = path.finish_handshake(&encode_handshake_welcome(&welcome, ack, bits))?;
             send_handshake(&mut *link, session_id, reply).await?;
@@ -1137,6 +1145,7 @@ impl SecureService {
                 recv_next,
                 send_next,
                 reservation,
+                open_inflates: None,
             },
             welcome,
             ack.0,
@@ -1161,6 +1170,7 @@ impl SecureService {
             recv_next,
             send_next,
             reservation,
+            open_inflates,
         } = plan;
         let session_id = ticket.session_id;
         let mut link: Box<dyn Link> = Box::new(BoundedWrites {
@@ -1194,6 +1204,14 @@ impl SecureService {
             let _ = reject(&mut *link, session_id, reason).await;
             return Err(SecureError::Rejected(reason));
         }
+        // What the attaching engine said about compressed frames (ADR-211):
+        // the proof of a one-round-trip open, or the two-round-trip `Open`.
+        // An engine from before ADR-211 leaves the byte zero.
+        let inflates = proof
+            .as_ref()
+            .map(|record| record.inflates)
+            .or(open_inflates)
+            .unwrap_or(false);
 
         let now = self.now_ms();
         let path_id = self.next_path.fetch_add(1, Ordering::Relaxed);
@@ -1238,6 +1256,15 @@ impl SecureService {
             if guard.device != Some(device) || !guard.token_matches(&expected) {
                 break 'attach None;
             }
+            // An engine that cannot inflate (a downgrade restoring a saved
+            // ticket) must never be sent a compressed record still waiting
+            // for an acknowledgement. Refuse the resume and end the session:
+            // the client opens a fresh one and asks again (ADR-211).
+            if !inflates && guard.would_replay_compressed(recv_next, mode) {
+                endpoint.closed.store(true, Ordering::SeqCst);
+                endpoint.notify.notify_waiters();
+                break 'attach None;
+            }
             if winner {
                 pending.remove(&session_id);
                 guard.token = ticket.token;
@@ -1249,6 +1276,7 @@ impl SecureService {
                 }
             }
             let attach = guard.attach_with_mode(path_id, recv_next, send_next, now, mode)?;
+            guard.note_peer_inflates(inflates);
             if attach.detached_others {
                 endpoint.notify.notify_waiters();
             }
@@ -1426,6 +1454,9 @@ impl SecureService {
                         if !session.token_matches(&ticket.token) {
                             continue;
                         }
+                        let Some(frame) = for_peer(frame, &session) else {
+                            continue;
+                        };
                         if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES {
                             endpoint.closed.store(true, Ordering::SeqCst);
                             endpoint.notify.notify_waiters();
@@ -1794,15 +1825,11 @@ impl SecureService {
                 return false;
             }
             guard.mark_seen(now);
-            guard.note_peer_inflates(record.inflates);
         }
         match record.kind {
             RecordKind::Data | RecordKind::Ack => {
                 let deliveries = {
                     let mut guard = lock(session);
-                    if guard.attached.contains(&path_id) {
-                        guard.note_peer_inflates(record.inflates);
-                    }
                     let incoming = Incoming {
                         kind: if record.kind == RecordKind::Ack {
                             IncomingKind::Ack
@@ -1960,6 +1987,25 @@ async fn send_handshake(
     .map_err(|error| SecureError::Link(error.to_string()))
 }
 
+/// `frame` as the attached client can read it: a frame compressed while an
+/// engine that inflates was attached is inflated again once one that does
+/// not has taken over (ADR-211). Compression is decided when the
+/// application queues a frame, and the client can change before the frame
+/// enters the window, so it is checked again here, under the session lock
+/// the attach also takes. `None` only for a frame that does not inflate,
+/// which this daemon never compresses.
+fn for_peer(frame: AppFrame, session: &ServerSession) -> Option<AppFrame> {
+    if !frame.compressed || session.inflates() {
+        return Some(frame);
+    }
+    let payload = crate::compress::inflate(&frame.payload)?;
+    Some(AppFrame {
+        binary: frame.binary,
+        compressed: false,
+        payload,
+    })
+}
+
 /// Frames queued beyond a full retransmit window, bounded by count and bytes.
 #[derive(Default)]
 struct Overflow {
@@ -1988,7 +2034,18 @@ impl Overflow {
 
     /// Moves queued frames into the session window, in order, while they fit.
     fn drain(&mut self, session: &mut ServerSession, now: u64) {
-        while let Some(front) = self.frames.front() {
+        while let Some(front) = self.frames.front_mut() {
+            if front.compressed && !session.inflates() {
+                // Compressed for an engine that has since been replaced by
+                // one that does not inflate (ADR-211).
+                let Some(plain) = for_peer(front.clone(), session) else {
+                    self.bytes -= front.payload.len();
+                    self.frames.pop_front();
+                    continue;
+                };
+                self.bytes = self.bytes - front.payload.len() + plain.payload.len();
+                *front = plain;
+            }
             if !session.has_room_for(front.payload.len()) {
                 return;
             }
@@ -4502,23 +4559,67 @@ mod tests {
             .collect()
     }
 
+    /// Opens a session the way an engine of either age does over two round
+    /// trips: `inflates` is the capability byte its `Open` record carries
+    /// (zero from an engine older than ADR-211).
+    async fn attach_as(
+        service: &Arc<SecureService>,
+        device: &DeviceIdentity,
+        session: SessionId,
+        token: Option<[u8; TOKEN_LEN]>,
+        recv_next: u64,
+        inflates: bool,
+    ) -> (
+        MemLink,
+        SecureChannel,
+        Result<AcceptOutcome, SecureError>,
+        Option<Vec<u8>>,
+    ) {
+        let (mut client, server) = mem_pair();
+        let task = tokio::spawn({
+            let service = Arc::clone(service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        let mut channel = client_handshake(&mut client, service, device, session, None).await;
+        let mut record = Record::control(&Control::Open {
+            token,
+            recv_next,
+            send_next: 1,
+            mode: OpenMode::Legacy,
+        });
+        record.inflates = inflates;
+        let open = Packet {
+            kind: PacketKind::Record,
+            session_id: session,
+            body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
+        }
+        .encode();
+        client.send_packet(open).await.unwrap();
+        let answer = client.recv_packet().await.unwrap();
+        let outcome = task.await.unwrap();
+        (client, channel, outcome, answer)
+    }
+
     #[tokio::test]
-    async fn a_bulk_frame_is_compressed_only_while_the_client_says_it_inflates() {
+    async fn a_bulk_frame_is_compressed_only_for_an_engine_that_inflates_when_it_attached() {
         let device = DeviceIdentity::generate().unwrap();
         let service = allowed_service(&device);
+        let bulk = bulk_text();
+
+        // An older engine's Open leaves the capability byte zero: bulk goes
+        // out as it is.
         let session = [83u8; SESSION_ID_LEN];
         let (mut client, mut channel, outcome, welcome) =
-            attach(&service, &device, session, None).await;
+            attach_as(&service, &device, session, None, 0, false).await;
         welcome_token(&mut channel, &welcome.unwrap());
         let Ok(AcceptOutcome::New(handle)) = outcome else {
             panic!("new session");
         };
         let (sender, mut frames) = handle.into_parts();
-        let bulk = bulk_text();
         let mut after = 0;
-
-        // An older client never says it inflates: bulk goes out as it is.
-        client_data(&mut client, &mut channel, session, 1, false).await;
+        assert!(!sender.peer_inflates());
+        // The attach decides: a later record cannot switch it on.
+        client_data(&mut client, &mut channel, session, 1, true).await;
         frames.recv().await.expect("frame 1");
         assert!(!sender.peer_inflates());
         sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
@@ -4526,9 +4627,27 @@ mod tests {
         assert!(plain.iter().all(|record| !record.compressed));
         assert_eq!(joined(&plain), bulk.as_bytes());
 
-        // A current client does: the same frame is deflated before sealing.
-        client_data(&mut client, &mut channel, session, 2, true).await;
-        frames.recv().await.expect("frame 2");
+        // A frame compressed while a current engine was attached, which
+        // enters the window only after an older one took over, goes out
+        // inflated again.
+        let packed = crate::compress::deflate_frame(AppFrame::text(bulk.clone()));
+        assert!(packed.compressed);
+        sender.send(packed).unwrap();
+        let again = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert!(again.iter().all(|record| !record.compressed));
+        assert_eq!(joined(&again), bulk.as_bytes());
+
+        // A current engine's Open says it inflates: the same frame is
+        // deflated before sealing.
+        let session = [85u8; SESSION_ID_LEN];
+        let (mut client, mut channel, outcome, welcome) =
+            attach_as(&service, &device, session, None, 0, true).await;
+        welcome_token(&mut channel, &welcome.unwrap());
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+        let mut after = 0;
         assert!(sender.peer_inflates());
         sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
         let packed = daemon_frame(&mut client, &mut channel, &mut after).await;
@@ -4546,24 +4665,27 @@ mod tests {
         sender.send(AppFrame::text(bulk.clone())).unwrap();
         let live = daemon_frame(&mut client, &mut channel, &mut after).await;
         assert!(live.iter().all(|record| !record.compressed));
-
-        // The latest record decides: an older engine that takes over stops it.
-        client_data(&mut client, &mut channel, session, 3, false).await;
-        frames.recv().await.expect("frame 3");
-        assert!(!sender.peer_inflates());
     }
 
-    #[tokio::test]
-    async fn an_engine_receives_a_bulk_frame_inflated_in_fewer_bytes() {
-        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+    /// A current engine with an established session on `service`: the
+    /// engine, its path, the client end of its link and the daemon's side.
+    async fn engine_session(
+        service: &Arc<SecureService>,
+        device: &DeviceIdentity,
+        session: SessionId,
+    ) -> (
+        crate::engine::TransportEngine,
+        PathId,
+        MemLink,
+        SessionSender,
+        mpsc::Receiver<AppFrame>,
+    ) {
+        use crate::engine::{EngineConfig, PathSpec, TransportEngine};
         use rein_protocol::TransportPathKind;
 
-        let device = DeviceIdentity::generate().unwrap();
-        let service = allowed_service(&device);
-        let session = [84u8; SESSION_ID_LEN];
         let (mut client_link, server_link) = mem_pair();
         let accept = tokio::spawn({
-            let service = Arc::clone(&service);
+            let service = Arc::clone(service);
             async move { service.accept(Box::new(server_link)).await }
         });
         let mut engine = TransportEngine::new(EngineConfig::new(
@@ -4576,33 +4698,44 @@ mod tests {
             kind: TransportPathKind::Direct,
             endpoint: "direct".into(),
         });
-        let forward = |effects: Vec<Effect>| {
-            effects
-                .into_iter()
-                .filter_map(|effect| match effect {
-                    Effect::Send { packet, .. } => Some(packet),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        for packet in forward(engine.on_path_open(path, 10).unwrap()) {
+        for packet in sends(engine.on_path_open(path, 10).unwrap()) {
             client_link.send_packet(packet).await.unwrap();
         }
         let msg2 = client_link.recv_packet().await.unwrap().expect("msg2");
-        for packet in forward(engine.on_packet(path, &msg2, 20).unwrap()) {
+        for packet in sends(engine.on_packet(path, &msg2, 20).unwrap()) {
             client_link.send_packet(packet).await.unwrap();
         }
         let Ok(AcceptOutcome::New(handle)) = accept.await.unwrap() else {
             panic!("expected new session");
         };
         let (sender, mut frames) = handle.into_parts();
-        for packet in forward(engine.send(AppFrame::text("hello"), 30).unwrap()) {
+        for packet in sends(engine.send(AppFrame::text("hello"), 30).unwrap()) {
             client_link.send_packet(packet).await.unwrap();
         }
         assert_eq!(frames.recv().await, Some(AppFrame::text("hello")));
+        (engine, path, client_link, sender, frames)
+    }
+
+    fn sends(effects: Vec<crate::engine::Effect>) -> Vec<Vec<u8>> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                crate::engine::Effect::Send { packet, .. } => Some(packet),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_engine_receives_a_bulk_frame_inflated_in_fewer_bytes() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [84u8; SESSION_ID_LEN];
+        let (mut engine, path, mut client_link, sender, _frames) =
+            engine_session(&service, &device, session).await;
         assert!(
             sender.peer_inflates(),
-            "every engine record says it inflates"
+            "the proof of a current engine says it inflates"
         );
 
         let bulk = bulk_text();
@@ -4620,7 +4753,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
-                    Effect::Frame(frame) => Some(frame),
+                    crate::engine::Effect::Frame(frame) => Some(frame),
                     _ => None,
                 });
             if let Some(frame) = delivered {
@@ -4633,5 +4766,95 @@ mod tests {
             "{wire} bytes on the wire for {}",
             bulk.len()
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_engine_restoring_a_ticket_with_compressed_frames_in_flight_starts_fresh() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [86u8; SESSION_ID_LEN];
+        // A current engine asks for a thread page and the daemon sends it
+        // compressed. The app is rolled back before anything is acknowledged.
+        let (engine, _path, _client_link, sender, _frames) =
+            engine_session(&service, &device, session).await;
+        assert!(sender.peer_inflates());
+        sender.send_bulk(AppFrame::text(bulk_text())).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let in_window = service
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&session)
+                    .is_some_and(|endpoint| {
+                        lock(&endpoint.session).would_replay_compressed(1, OpenMode::Legacy)
+                    });
+                if in_window {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page is in the window");
+        let ticket = engine.ticket().expect("a ticket");
+
+        // The older engine restores the saved ticket and resumes from its
+        // first position, as 2.7 does. Resending the window would hand it
+        // deflate bytes it reads as JSON: the resume is refused instead.
+        let (_old, _channel, outcome, answer) =
+            attach_as(&service, &device, session, Some(ticket.token), 1, false).await;
+        assert_eq!(
+            reject_reason(&answer.expect("an answer")),
+            Some(RejectReason::SessionExpired)
+        );
+        assert!(matches!(outcome, Err(SecureError::NotPaired)), "{outcome:?}");
+
+        // The session ends, so the client starts a fresh one.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.session_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session ended");
+        let (_fresh, _channel, outcome, _answer) =
+            attach_as(&service, &device, [87u8; SESSION_ID_LEN], None, 0, false).await;
+        assert!(matches!(outcome, Ok(AcceptOutcome::New(_))));
+    }
+
+    #[tokio::test]
+    async fn an_older_engine_resuming_past_every_compressed_frame_gets_plain_frames_after() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [88u8; SESSION_ID_LEN];
+        let (mut first, mut channel, outcome, welcome) =
+            attach_as(&service, &device, session, None, 0, true).await;
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+        let bulk = bulk_text();
+        let mut after = 0;
+        sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
+        let packed = daemon_frame(&mut first, &mut channel, &mut after).await;
+        assert!(packed.iter().all(|record| record.compressed));
+
+        // The older engine already holds everything up to `after`: nothing
+        // compressed would be sent again, so its resume is accepted, and
+        // from then on bulk goes out as it is.
+        let (mut old, mut old_channel, outcome, answer) =
+            attach_as(&service, &device, session, Some(token), after + 1, false).await;
+        assert!(
+            matches!(outcome, Ok(AcceptOutcome::Resumed { .. })),
+            "{outcome:?}"
+        );
+        welcome_token(&mut old_channel, &answer.unwrap());
+        assert!(!sender.peer_inflates());
+        sender.send_bulk(AppFrame::text(bulk.clone())).unwrap();
+        let plain = daemon_frame(&mut old, &mut old_channel, &mut after).await;
+        assert!(plain.iter().all(|record| !record.compressed));
+        assert_eq!(joined(&plain), bulk.as_bytes());
     }
 }

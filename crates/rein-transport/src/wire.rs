@@ -248,7 +248,7 @@ pub struct Record {
     pub compressed: bool,
     /// The sender inflates compressed frames (ADR-211). Every record a
     /// current client engine sends says so; a daemon compresses bulk frames
-    /// only for a peer whose latest record did.
+    /// only for a peer whose record opening its path did.
     pub inflates: bool,
     /// Groups the fragments of one application frame.
     pub msg_id: u64,

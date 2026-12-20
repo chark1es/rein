@@ -9,7 +9,8 @@
 //!
 //! Only frames the application marks as bulk are ever compressed, each on its
 //! own (no dictionary shared between frames), and only for a peer whose
-//! latest record said it inflates. Compress-then-encrypt lets the compressed
+//! engine said it inflates when its path attached; an engine that does not
+//! never receives a compressed record (see `server`). Compress-then-encrypt lets the compressed
 //! length depend on how much of a frame repeats, which is the CRIME/BREACH
 //! class of leak; see the threat-model note in `docs/transport.md` for why
 //! limiting compression to server-generated bulk frames keeps that
