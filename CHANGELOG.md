@@ -122,6 +122,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A Codex turn that hits "model at capacity" tries again by itself.** When Codex ends a turn
+  because the selected model is overloaded, rein keeps the turn going and asks Codex to continue
+  the same conversation after a short wait (2, 4, 8, 16, then 30 seconds, five tries at most),
+  showing **Retrying (1/5)** meanwhile. Your message is not sent again, a steer sent during the
+  wait reaches the retried turn, and Stop ends the wait at once. Only after the fifth try fails does
+  the turn fail, with Codex's own words (ADR-212).
+
 - **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
   `reind update` or an update started from another device: rein retries it up to three times and
   resumes a broken or very slow download where it left off. An agent-tool update that takes longer

@@ -244,7 +244,9 @@ Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
   whose text is hidden never counts as silence, and neither does a computer that slept. When the provider retries a failed request by
   itself, the turn shows **Retrying (2/10)**, or just **Retrying** when the provider gives
   no count (tap it for the provider's words), until the agent answers again; a retry followed by 15 minutes of silence
-  fails with the provider's own words. `REIN_TURN_STALL_MINUTES` on the computer changes
+  fails with the provider's own words. When Codex ends a turn because the model is at capacity,
+  rein retries it the same way (up to five times, waiting 2 to 30 seconds) without sending your
+  message again; Stop ends the wait and a steer reaches the retried turn (ADR-212). `REIN_TURN_STALL_MINUTES` on the computer changes
   the wait; `0` turns it off (ADR-201).
 - **Send now** starts the selected message and resumes a held queue when idle. While
   working it steers when possible. If the agent is still starting or the message has
