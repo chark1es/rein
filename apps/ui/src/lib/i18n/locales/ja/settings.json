@@ -1033,7 +1033,7 @@
       "nameOneLine": "表示名は 1 行にしてください。",
       "commandRequired": "コマンドが必要です。",
       "commandOneLine": "コマンドは 1 行にしてください。",
-      "commandPath": "PATH 上の実行ファイル名、または絶対パスを使ってください。",
+      "commandPath": "PATH 上の実行ファイル名、絶対パス、または ~/bin/agent のようなホームフォルダからのパスを使ってください。",
       "argNul": "引数 {{row}} に NUL バイトが含まれています。",
       "envName": "環境変数の {{row}} 行目には NAME や NAME_2 のような名前が必要です。",
       "envNul": "環境変数の {{row}} 行目に NUL バイトが含まれています。",

@@ -1033,7 +1033,7 @@
       "nameOneLine": "显示名称必须为单行。",
       "commandRequired": "需要填写命令。",
       "commandOneLine": "命令必须为单行。",
-      "commandPath": "请使用 PATH 中的可执行文件名，或绝对路径。",
+      "commandPath": "请使用 PATH 中的可执行文件名、绝对路径，或从主文件夹开始的路径，例如 ~/bin/agent。",
       "argNul": "参数 {{row}} 包含 NUL 字节。",
       "envName": "环境变量第 {{row}} 行需要类似 NAME 或 NAME_2 的名称。",
       "envNul": "环境变量第 {{row}} 行包含 NUL 字节。",

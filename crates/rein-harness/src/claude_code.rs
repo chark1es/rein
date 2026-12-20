@@ -393,10 +393,12 @@ impl Harness for ClaudeCodeHarness {
                 feature: "that rewind boundary; Claude Code resumes at a message id".into(),
             });
         }
-        let install =
-            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_claude)
-                .await
-                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install = crate::versions::detect_for_start(
+            self.kind(),
+            self.install.clone(),
+            probe_claude_install,
+        )
+        .await?;
         // An older CLI refuses to start on `--prompt-suggestions`: it starts
         // without suggestions instead (ADR-143). The flag lasts for the
         // session, so the gate is asked once, here: a session that starts
@@ -2437,12 +2439,18 @@ pub fn detect_claude() -> Option<HarnessInstall> {
 /// Like [`detect_claude`], telling a CLI that did not answer `--version` in time
 /// from one that is not there.
 pub fn detect_claude_install() -> crate::Detection {
+    probe_claude_install(crate::versions::VERSION_TIMEOUT).detection
+}
+
+/// Like [`detect_claude_install`] with `timeout` per candidate, also naming the candidates
+/// that timed out. A session start uses it with its longer budget.
+pub fn probe_claude_install(timeout: std::time::Duration) -> crate::versions::Probed {
     let candidates = candidate_dirs().into_iter().flat_map(|directory| {
         candidate_names()
             .into_iter()
             .map(move |name| directory.join(name))
     });
-    crate::versions::detect_first(candidates, probe_version)
+    crate::versions::probe_first(candidates, |path| probe_version(path, timeout))
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
@@ -2466,11 +2474,14 @@ fn candidate_names() -> Vec<&'static str> {
     }
 }
 
-fn probe_version(path: &Path) -> Result<Option<String>, crate::versions::VersionError> {
+fn probe_version(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
     let output = {
         let mut command = cli_command(path);
         command.arg("--version");
-        crate::versions::run_version(command, crate::versions::VERSION_TIMEOUT)?
+        crate::versions::run_version(command, timeout)?
     };
     if !output.status.success() {
         return Ok(None);
@@ -2614,7 +2625,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("claude");
         crate::test_scripts::write_script(&path, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
-        assert_eq!(probe_version(&path), Ok(Some("2.1.323".to_owned())));
+        assert_eq!(
+            probe_version(&path, crate::versions::VERSION_TIMEOUT),
+            Ok(Some("2.1.323".to_owned()))
+        );
     }
 
     #[test]

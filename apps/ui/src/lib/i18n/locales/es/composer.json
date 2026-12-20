@@ -271,7 +271,12 @@
     "interrupted": "La grabación se detuvo antes de que terminaras, así que no se añadió nada. Revisa el micrófono e inténtalo de nuevo.",
     "serviceDown": "El servicio de voz de este navegador no respondió. Elige El host en Ajustes → Voz.",
     "unavailable": "El dictado no está configurado en este dispositivo",
-    "openSettings": "Ajustes de voz"
+    "openSettings": "Ajustes de voz",
+    "tryAgain": "Reintentar",
+    "tooLarge": "Esta grabación es más larga de lo que el host puede transcribir (25 MB). Graba una más corta.",
+    "connectionLost": "La conexión se cortó antes de que el host la transcribiera. Tu grabación se conserva; pulsa el micrófono para enviarla de nuevo.",
+    "kept": "Tu grabación se conserva durante 10 minutos; pulsa el micrófono para enviarla de nuevo.",
+    "sendAgain": "Enviar la grabación de nuevo"
   },
   "suggestion": {
     "use": "Usar sugerencia",

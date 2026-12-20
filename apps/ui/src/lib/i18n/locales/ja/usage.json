@@ -254,6 +254,7 @@
     "alsoOnVia": "{{machines}} にも、{{proxies}} 経由でもあり",
     "readOn": "{{machine}}: {{when}}に取得",
     "staleHint": "最後の共有: {{time}}。そのマシンから新しい値は届いていません。",
+    "standInHint": "今は読み取れませんでした。{{time}} の値を表示しています。",
     "remote": {
       "signed_out": "このマシンのみ表示中 — 他のマシンも含めるには Connect にサインインしてください",
       "unreachable": "Connect に接続できないため、このマシンのみ表示しています",

@@ -2,7 +2,8 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import type { DictationSettings, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { dismissToast, getClient, useApp } from "@/lib/store/appStore";
+import type { ToastId } from "@/lib/toast";
 
 /**
  * The host's dictation settings: which text generator transcribes a
@@ -100,4 +101,119 @@ export function useHostDictationData(): void {
 /** Whether the host can transcribe: a generator and a model are picked. */
 export function hostDictationReady(settings: DictationSettings | null): boolean {
   return Boolean(settings?.generator_id && settings.model);
+}
+
+/**
+ * How long a recording whose transcription failed is kept for Try again. It
+ * stays only on this device, in memory, and is dropped after this.
+ */
+export const FAILED_RECORDING_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * The largest recording the host transcribes (the daemon's
+ * `MAX_RECORDING_BYTES`): a larger one fails every time, so it is neither
+ * uploaded nor kept for Try again.
+ */
+export const MAX_DICTATION_BYTES = 25 * 1024 * 1024;
+
+type FailedRecording = {
+  /** Which recording this is, so a Try again bound to it never sends another. */
+  id: number;
+  recording: Blob;
+  scope: string;
+  keptAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  /** The failure toast offering Try again, closed when the recording goes. */
+  toast: ToastId | null;
+};
+
+let failedRecording: FailedRecording | null = null;
+let nextRecordingId = 1;
+const keptListeners = new Set<() => void>();
+
+function changed(): void {
+  for (const listener of keptListeners) listener();
+}
+
+function expired(kept: FailedRecording): boolean {
+  return Date.now() - kept.keptAt >= FAILED_RECORDING_TTL_MS;
+}
+
+/**
+ * Keeps the last recording whose transcription failed, for the draft
+ * `scope` it was made in, so Try again (or the next press of the mic for
+ * that draft) can send it without recording it again. Replaces any earlier
+ * one. Answers its id, or `null` when it is too large for the host to ever
+ * transcribe (it is not kept).
+ */
+export function keepFailedRecording(recording: Blob, scope: string): number | null {
+  dropFailedRecording();
+  if (recording.size > MAX_DICTATION_BYTES) return null;
+  const id = nextRecordingId++;
+  const kept: FailedRecording = {
+    id,
+    recording,
+    scope,
+    keptAt: Date.now(),
+    timer: setTimeout(() => {
+      if (failedRecording === kept) dropFailedRecording();
+    }, FAILED_RECORDING_TTL_MS),
+    toast: null,
+  };
+  failedRecording = kept;
+  changed();
+  return id;
+}
+
+/** Names the toast that offers Try again for recording `id`. */
+export function setFailedRecordingToast(id: number, toast: ToastId): void {
+  if (failedRecording?.id === id) failedRecording.toast = toast;
+}
+
+/**
+ * Takes the kept recording for `scope` (it is no longer kept): `null` when
+ * there is none, it expired, it belongs to another draft, or `id` names
+ * another recording.
+ */
+export function takeFailedRecording(scope: string, id?: number): Blob | null {
+  const kept = failedRecording;
+  if (!kept || kept.scope !== scope || (id !== undefined && kept.id !== id)) return null;
+  dropFailedRecording();
+  return expired(kept) ? null : kept.recording;
+}
+
+/**
+ * Forgets the kept recording and closes its toast: a new recording, its
+ * draft went away, or the account was left. With `scope`, only a recording
+ * kept for that draft.
+ */
+export function dropFailedRecording(scope?: string): void {
+  const kept = failedRecording;
+  if (!kept || (scope !== undefined && kept.scope !== scope)) return;
+  clearTimeout(kept.timer);
+  failedRecording = null;
+  if (kept.toast !== null) dismissToast(kept.toast);
+  changed();
+}
+
+/** Whether a failed recording is kept, and for which draft. */
+export function failedRecordingScope(): string | null {
+  const kept = failedRecording;
+  if (kept && expired(kept)) {
+    dropFailedRecording();
+    return null;
+  }
+  return kept?.scope ?? null;
+}
+
+/** Whether a recording is kept for `scope` now; re-renders when that changes. */
+export function useKeptRecording(scope: string): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      keptListeners.add(listener);
+      return () => keptListeners.delete(listener);
+    },
+    () => failedRecording?.scope === scope,
+    () => false,
+  );
 }

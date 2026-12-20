@@ -59,7 +59,11 @@ export function validateAcpAgentForm(
   if (/[\n\r\0]/.test(name)) return i18n.t("settings:harnesses.validate.nameOneLine");
   if (!command) return i18n.t("settings:harnesses.validate.commandRequired");
   if (/[\n\r\0]/.test(command)) return i18n.t("settings:harnesses.validate.commandOneLine");
-  if ((command.includes("/") || command.includes("\\")) && !isAbsolutePath(command)) {
+  if (
+    (command.includes("/") || command.includes("\\")) &&
+    !isAbsolutePath(command) &&
+    !isHomeRelativeCommand(command)
+  ) {
     return i18n.t("settings:harnesses.validate.commandPath");
   }
 
@@ -100,6 +104,18 @@ function isAbsolutePath(path: string): boolean {
     // A UNC share `\\server\share`.
     /^\\\\[^\\]/.test(path)
   );
+}
+
+/**
+ * A command written from the home folder: `~/bin/agent`, or `~\\bin\\agent`
+ * for a Windows host. The daemon expands it when the agent starts. Either
+ * form is accepted here for the same reason as {@link isAbsolutePath}: the
+ * host's platform decides, and the daemon refuses `~\\` on Unix. `~user/` and
+ * a bare `~` are not home paths. Only the command gets this; a fixed working
+ * directory stays absolute.
+ */
+export function isHomeRelativeCommand(command: string): boolean {
+  return /^~[\\/]./.test(command);
 }
 
 /** Exported for tests: both absolute forms are accepted, on any device. */

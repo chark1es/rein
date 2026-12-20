@@ -9,6 +9,7 @@ import {
   acpPickerOptions,
   EMPTY_ACP_FORM,
   formFromAcpAgent,
+  isHomeRelativeCommand,
   isPlatformAbsolutePath,
   validateAcpAgentForm,
 } from "./acpForm";
@@ -121,6 +122,38 @@ describe("ACP agent form", () => {
     expect(
       validateAcpAgentForm({ ...base, workingDir: "fixed_path", path: "\\\\server\\share" }),
     ).toBeNull();
+  });
+
+  it("accepts a command from the home folder, spaces included, on either platform", () => {
+    const base = { ...EMPTY_ACP_FORM, id: "demo", name: "Demo" };
+    for (const command of [
+      "~/bin/agent",
+      "~/My Tools/my agent",
+      "~\\My Tools\\agent.exe",
+      "  ~/.local/bin/agent  ",
+    ]) {
+      expect(validateAcpAgentForm({ ...base, command }), command).toBeNull();
+    }
+    const saved = acpAgentSpecFromForm({ ...base, command: "  ~/My Tools/my agent " });
+    expect(saved.command).toBe("~/My Tools/my agent");
+    // Round trip through the edit form keeps it valid.
+    const edited = formFromAcpAgent({ ...saved, env: {} });
+    expect(validateAcpAgentForm(edited, { editingId: "demo" })).toBeNull();
+
+    for (const command of ["~other/agent", "bin/~/agent", "My Tools/agent"]) {
+      expect(validateAcpAgentForm({ ...base, command }), command).toContain("absolute path");
+    }
+    expect(isHomeRelativeCommand("~")).toBe(false);
+    expect(isHomeRelativeCommand("~/")).toBe(false);
+    // The fixed directory still has to be absolute.
+    expect(
+      validateAcpAgentForm({
+        ...base,
+        command: "~/bin/agent",
+        workingDir: "fixed_path",
+        path: "~/work",
+      }),
+    ).toContain("absolute path");
   });
 
   it("counts display-name characters the way the daemon does", () => {

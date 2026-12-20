@@ -98,8 +98,19 @@ aliases: Array<string>,
  */
 read_on: AccountLimitMachine | null, 
 /**
- * The reading shown comes from another machine's snapshot that is old
- * (connect calls it stale, or connect is unreachable and the last good
- * one stands in). Filled by the merge; `false` in a snapshot.
+ * The reading shown is old: it comes from another machine's snapshot
+ * that is old (connect calls it stale, or connect is unreachable and the
+ * last good one stands in), or it is a machine's last good read standing
+ * in for a read that just failed. In a machine's own snapshot it is set
+ * only for such a stand-in, which is shared as an error row (see
+ * [`Self::last_good_windows`]).
  */
-stale: boolean, };
+stale: boolean, 
+/**
+ * In a shared snapshot, the windows of the last good read that stands
+ * in for a failed one. The row itself is shared as `error` with no
+ * windows, so a reader older than this field shows the failure rather
+ * than old bars as fresh; a newer reader puts these back as the row's
+ * windows, marked stale. Empty everywhere else.
+ */
+last_good_windows?: Array<LimitWindow>, };
