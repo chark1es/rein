@@ -211,7 +211,107 @@ pub struct PushDeviceRow {
     pub created_at: DateTime<Utc>,
     /// Last registration or rotation.
     pub updated_at: DateTime<Utc>,
+    /// Times the provider refused this token for the app since it last took
+    /// an alert (ADR-219).
+    pub token_strikes: i32,
 }
+
+/// One alert claimed from the push outbox (ADR-219), with the registration it
+/// is for as it stands now.
+#[derive(Clone, Debug)]
+pub struct PushRetryRow {
+    /// Row id; also the alert's `apns-id`.
+    pub id: Uuid,
+    /// Owner.
+    pub user_id: Uuid,
+    /// The registration it goes to.
+    pub device: PushDeviceRow,
+    /// The alert's APNs collapse id, or empty.
+    pub thread_key: String,
+    /// `attention`, `finished`, `working` or `device`.
+    pub kind: String,
+    /// The sealed alert fields.
+    pub sealed: SealedSecret,
+    /// Attempts made so far, this one included.
+    pub attempts: i32,
+    /// When the relay stops trying.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// One transition an outbox alert announces (ADR-219).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushAlertMember {
+    /// The thread, as the baseline (`push_thread_states`) keys it.
+    pub thread_id: String,
+    /// The transition id.
+    pub transition: String,
+    /// The computer it came from, when its daemon has one.
+    pub machine_id: Option<Uuid>,
+}
+
+/// One sealed copy of an alert for one registration.
+#[derive(Clone, Debug)]
+pub struct NewPushRow {
+    /// The row's id, the same on every attempt; also the APNs id.
+    pub id: Uuid,
+    /// The registration it goes to.
+    pub push_device_id: Uuid,
+    /// The alert's fields, sealed for this row.
+    pub sealed: SealedSecret,
+}
+
+/// An alert to write to the outbox before it is sent (ADR-219).
+#[derive(Clone, Debug)]
+pub struct NewPushAlert<'a> {
+    /// Owner.
+    pub user_id: Uuid,
+    /// The alert's APNs collapse id, or empty.
+    pub thread_key: &'a str,
+    /// `attention`, `finished`, `working` or `device`.
+    pub kind: &'a str,
+    /// The transitions it announces; empty for a sign-in.
+    pub members: &'a [PushAlertMember],
+    /// When the relay stops trying.
+    pub expires_at: DateTime<Utc>,
+    /// One row per registration.
+    pub rows: Vec<NewPushRow>,
+}
+
+/// Whether outbox row `o` still announces something (ADR-219): it names no
+/// thread (a sign-in), or one of its transitions is still its thread's latest
+/// for its kind and that thread's computer is switched on.
+///
+/// A request for the person (`attention`) and a Live Update (`working`) are
+/// replaced by any later state of their thread; a finish only by a later
+/// finish, so an iPhone's waiting finish survives the next turn's start (the
+/// same rules as the in-memory `superseded_by`). A grouped alert stays while
+/// any of its threads still stands. A thread with no baseline row (swept long
+/// after) counts as standing. The computer check is `Store::machine_enabled`.
+const PUSH_OUTBOX_LIVE: &str = "(cardinality(o.thread_ids) = 0 OR EXISTS (
+    SELECT 1
+    FROM unnest(o.thread_ids, o.transitions, o.machine_ids)
+         AS m(thread_id, transition, machine_id)
+    LEFT JOIN push_thread_states s ON s.user_id = o.user_id AND s.thread_id = m.thread_id
+    WHERE (s.user_id IS NULL
+           OR (o.kind = 'finished'
+               AND (s.finished_transition IS NULL OR s.finished_transition = m.transition))
+           OR (o.kind <> 'finished' AND s.transition = m.transition))
+      AND (m.machine_id IS NULL OR COALESCE((
+           SELECT COALESCE(hs.enabled, TRUE)
+           FROM machine_hosts h
+           LEFT JOIN machine_host_settings hs ON hs.machine_id = h.machine_id AND hs.name = h.name
+           WHERE h.machine_id = m.machine_id
+           ORDER BY (h.kind = 'host') DESC, h.ordinal ASC, h.created_at ASC, h.id ASC
+           LIMIT 1), TRUE))))";
+
+/// Whether outbox row `o`'s registration may still be sent to: it belongs to
+/// the row's account, is not dead, and its device is the account's and not
+/// removed.
+const PUSH_OUTBOX_ELIGIBLE: &str = "EXISTS (
+    SELECT 1 FROM push_devices rp
+    JOIN devices rd ON rd.id::text = rp.device_id
+    WHERE rp.id = o.push_device_id AND rp.user_id = o.user_id AND rp.dead_at IS NULL
+      AND rd.user_id = o.user_id AND rd.revoked_at IS NULL)";
 
 /// A machine row.
 #[derive(Clone, Debug, FromRow)]
@@ -1214,7 +1314,8 @@ impl Store {
     }
 
     /// Deletes push registrations no alert can use (ADR-218): those whose
-    /// device is removed or gone, at any age, and, when `stale_before` is
+    /// device is removed or gone, or whose token the provider kept refusing
+    /// (marked dead, ADR-219), at any age, and, when `stale_before` is
     /// set, those the app has not renewed since then. Alerts already skip the
     /// first kind (`push_devices`); the rows only kept a token for good.
     pub async fn sweep_push_devices(&self, stale_before: Option<DateTime<Utc>>) -> Result<u64> {
@@ -1223,16 +1324,16 @@ impl Store {
                 "WITH picked AS (
                      SELECT p.id FROM push_devices p
                      WHERE p.updated_at < $1
-                       AND NOT EXISTS (
+                       AND (p.dead_at IS NOT NULL OR NOT EXISTS (
                            SELECT 1 FROM devices d
-                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL))
                      LIMIT $2),
                  done AS (
                      DELETE FROM push_devices AS p USING picked
                      WHERE p.id = picked.id
-                       AND NOT EXISTS (
+                       AND (p.dead_at IS NOT NULL OR NOT EXISTS (
                            SELECT 1 FROM devices d
-                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL)
+                           WHERE d.id::text = p.device_id AND d.revoked_at IS NULL))
                      RETURNING 1)
                  SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                 Utc::now(),
@@ -2065,9 +2166,10 @@ impl Store {
              (id, user_id, device_id, token, platform, package_name, app_version)
              VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (user_id, device_id) DO UPDATE SET
-                 token = $4, platform = $5, package_name = $6, app_version = $7, updated_at = now()
+                 token = $4, platform = $5, package_name = $6, app_version = $7, updated_at = now(),
+                 token_strikes = 0, first_strike_at = NULL, dead_at = NULL
              RETURNING id, user_id, device_id, token, platform, package_name, app_version,
-                       created_at, updated_at",
+                       created_at, updated_at, token_strikes",
         )
         .bind(Uuid::now_v7())
         .bind(user_id)
@@ -2107,14 +2209,15 @@ impl Store {
     ///
     /// A device whose `revoked_at` is set never receives an alert even if a
     /// registration row survived (revocation deletes it; this is the second
-    /// line of defence).
+    /// line of defence). A registration marked dead (ADR-219) gets none
+    /// either.
     pub async fn push_devices(&self, user_id: Uuid) -> Result<Vec<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT p.id, p.user_id, p.device_id, p.token, p.platform, p.package_name,
-                    p.app_version, p.created_at, p.updated_at
+                    p.app_version, p.created_at, p.updated_at, p.token_strikes
              FROM push_devices p
              JOIN devices d ON d.id::text = p.device_id
-             WHERE p.user_id = $1 AND d.revoked_at IS NULL
+             WHERE p.user_id = $1 AND d.revoked_at IS NULL AND p.dead_at IS NULL
              ORDER BY p.created_at",
         )
         .bind(user_id)
@@ -2122,7 +2225,10 @@ impl Store {
         .await?)
     }
 
-    /// One install's registration, when it exists.
+    /// One install's registration, when it exists and can still get alerts.
+    ///
+    /// A registration marked dead (ADR-219) is not reported as registered:
+    /// it gets no alerts, so the phone must register again.
     pub async fn push_device(
         &self,
         user_id: Uuid,
@@ -2130,8 +2236,8 @@ impl Store {
     ) -> Result<Option<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT id, user_id, device_id, token, platform, package_name, app_version,
-                    created_at, updated_at
-             FROM push_devices WHERE user_id = $1 AND device_id = $2",
+                    created_at, updated_at, token_strikes
+             FROM push_devices WHERE user_id = $1 AND device_id = $2 AND dead_at IS NULL",
         )
         .bind(user_id)
         .bind(device_id)
@@ -2139,13 +2245,8 @@ impl Store {
         .await?)
     }
 
-    /// Claims one activity transition for a thread.
-    ///
-    /// Returns true only when this transition has not been delivered before.
-    /// The insert/update is one statement, so two relays or two retries of the
-    /// same frame cannot both claim it. A later transition carries a different
-    /// id even when its state repeats, so a thread alerts again in the same
-    /// state.
+    /// [`Self::claim_push_transition`] for a relay with no push outbox: a
+    /// transition seen once is never delivered again.
     pub async fn claim_push_thread_state(
         &self,
         user_id: Uuid,
@@ -2153,21 +2254,381 @@ impl Store {
         state: &str,
         transition: &str,
     ) -> Result<bool> {
+        self.claim_push_transition(user_id, thread_id, state, transition, false)
+            .await
+    }
+
+    /// Claims one activity transition for a thread.
+    ///
+    /// Returns true when this transition has not been seen before, or, for a
+    /// `durable` relay (one with a push outbox, ADR-219), when it was seen but
+    /// its alerts were never written to the outbox: a replay of it is then
+    /// delivered again. The insert/update is one statement, so two relays or
+    /// two retries of the same frame cannot both claim it. A later transition
+    /// carries a different id even when its state repeats, so a thread alerts
+    /// again in the same state.
+    ///
+    /// The row is also the thread's latest state for superseding: a waiting
+    /// alert is sent only while its transition is still the thread's latest
+    /// (a finish: its latest finish), so recording a newer one here, before
+    /// the account's delivery worker sees it, already cancels the older alert.
+    pub async fn claim_push_transition(
+        &self,
+        user_id: Uuid,
+        thread_id: &str,
+        state: &str,
+        transition: &str,
+        durable: bool,
+    ) -> Result<bool> {
         let claimed: Option<bool> = sqlx::query_scalar(
-            "INSERT INTO push_thread_states (user_id, thread_id, state, transition, updated_at)
-             VALUES ($1,$2,$3,$4,now())
+            "INSERT INTO push_thread_states
+                 (user_id, thread_id, state, transition, updated_at, delivered,
+                  finished_transition)
+             VALUES ($1, $2, $3, $4, now(), NOT $5,
+                     CASE WHEN $3 IN ('completed', 'failed') THEN $4 END)
              ON CONFLICT (user_id, thread_id) DO UPDATE
-                 SET state = excluded.state, transition = excluded.transition, updated_at = now()
+                 SET state = excluded.state, transition = excluded.transition,
+                     updated_at = now(), delivered = excluded.delivered,
+                     finished_transition = COALESCE(excluded.finished_transition,
+                                                    push_thread_states.finished_transition)
                  WHERE push_thread_states.transition <> excluded.transition
+                    OR ($5 AND NOT push_thread_states.delivered)
              RETURNING true",
         )
         .bind(user_id)
         .bind(thread_id)
         .bind(state)
         .bind(transition)
+        .bind(durable)
         .fetch_optional(&self.pool)
         .await?;
         Ok(claimed.unwrap_or(false))
+    }
+
+    /// Writes one alert to the outbox, one sealed row per registration, before
+    /// any of it is sent (ADR-219). Returns how many rows it kept.
+    ///
+    /// In the same transaction the alert's transitions are marked delivered on
+    /// their baseline, so either both happen or neither does and a replay of
+    /// the transition delivers it again. An alert all of whose transitions
+    /// another delivery already wrote is not written twice, and an alert a
+    /// newer state of its thread already replaced keeps no rows. The
+    /// registrations are locked first, so one registration's rows are numbered
+    /// in the order their transactions commit.
+    pub async fn queue_push_alert(&self, alert: NewPushAlert<'_>) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let registrations: Vec<Uuid> = alert.rows.iter().map(|row| row.push_device_id).collect();
+        if !registrations.is_empty() {
+            sqlx::query("SELECT id FROM push_devices WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                .bind(&registrations)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let thread_ids: Vec<&str> = alert
+            .members
+            .iter()
+            .map(|member| member.thread_id.as_str())
+            .collect();
+        let transitions: Vec<&str> = alert
+            .members
+            .iter()
+            .map(|member| member.transition.as_str())
+            .collect();
+        let machine_ids: Vec<Option<Uuid>> = alert
+            .members
+            .iter()
+            .map(|member| member.machine_id)
+            .collect();
+        if !alert.members.is_empty() {
+            let delivered: Vec<bool> = sqlx::query_scalar(
+                "SELECT s.delivered FROM push_thread_states s
+                 JOIN unnest($2::text[], $3::text[]) AS m(thread_id, transition)
+                   ON s.thread_id = m.thread_id AND s.transition = m.transition
+                 WHERE s.user_id = $1
+                 ORDER BY s.thread_id
+                 FOR UPDATE OF s",
+            )
+            .bind(alert.user_id)
+            .bind(&thread_ids)
+            .bind(&transitions)
+            .fetch_all(&mut *tx)
+            .await?;
+            if delivered.len() == alert.members.len() && delivered.iter().all(|done| *done) {
+                // A replay already went out through another delivery.
+                tx.commit().await?;
+                return Ok(0);
+            }
+            sqlx::query(
+                "UPDATE push_thread_states s SET delivered = TRUE
+                 FROM unnest($2::text[], $3::text[]) AS m(thread_id, transition)
+                 WHERE s.user_id = $1 AND s.thread_id = m.thread_id
+                   AND s.transition = m.transition AND NOT s.delivered",
+            )
+            .bind(alert.user_id)
+            .bind(&thread_ids)
+            .bind(&transitions)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let mut ids = Vec::with_capacity(alert.rows.len());
+        for row in &alert.rows {
+            sqlx::query(
+                "INSERT INTO push_outbox
+                 (id, user_id, push_device_id, thread_key, kind, thread_ids, transitions,
+                  machine_ids, dek_nonce, wrapped_dek, nonce, ciphertext, expires_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            )
+            .bind(row.id)
+            .bind(alert.user_id)
+            .bind(row.push_device_id)
+            .bind(alert.thread_key)
+            .bind(alert.kind)
+            .bind(&thread_ids)
+            .bind(&transitions)
+            .bind(&machine_ids)
+            .bind(&row.sealed.dek_nonce)
+            .bind(&row.sealed.wrapped_dek)
+            .bind(&row.sealed.nonce)
+            .bind(&row.sealed.ciphertext)
+            .bind(alert.expires_at)
+            .execute(&mut *tx)
+            .await?;
+            ids.push(row.id);
+        }
+        let mut kept = ids.len();
+        if !ids.is_empty() {
+            let dropped = sqlx::query(&format!(
+                "DELETE FROM push_outbox o WHERE o.id = ANY($1)
+                   AND (o.expires_at <= now() OR NOT {PUSH_OUTBOX_LIVE})"
+            ))
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            kept = kept.saturating_sub(dropped as usize);
+        }
+        tx.commit().await?;
+        Ok(kept)
+    }
+
+    /// Takes up to `limit` alerts that may be sent now, marking each as being
+    /// sent until `lease` from now (ADR-219).
+    ///
+    /// Each registration's alerts go one at a time and in order: only a
+    /// registration's oldest row is taken, only once it is due, and never
+    /// while another relay is sending it. Only registrations on `platforms`
+    /// (those this relay has a sender for) are taken; the others' rows wait
+    /// for a relay that can send them. `scope` limits it to one account.
+    ///
+    /// Each taken row is checked again as it is taken: unexpired, its
+    /// registration still the account's, live and not dead, its device not
+    /// removed, and its alert not replaced by a newer state of its thread or
+    /// muted by switching its computer off. Rows that fail are deleted first,
+    /// as are rows whose send started and never answered (the relay stopped
+    /// mid-send, so the provider may have taken it): neither is sent again.
+    pub async fn claim_push_sends(
+        &self,
+        scope: Option<Uuid>,
+        platforms: &[&str],
+        lease: std::time::Duration,
+        limit: i64,
+    ) -> Result<Vec<PushRetryRow>> {
+        sqlx::query(&format!(
+            "DELETE FROM push_outbox o
+             WHERE ($1::uuid IS NULL OR o.user_id = $1)
+               AND (o.sending_until < now()
+                    OR (o.sending_until IS NULL
+                        AND (o.expires_at <= now() OR NOT {PUSH_OUTBOX_ELIGIBLE}
+                             OR NOT {PUSH_OUTBOX_LIVE})))"
+        ))
+        .bind(scope)
+        .execute(&self.pool)
+        .await?;
+        if limit <= 0 || platforms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lease = Duration::from_std(lease).unwrap_or(Duration::seconds(60));
+        let rows = sqlx::query(&format!(
+            "WITH heads AS (
+                 SELECT DISTINCT ON (o.push_device_id)
+                        o.id, o.push_device_id, o.sending_until, o.next_attempt_at
+                 FROM push_outbox o
+                 WHERE ($1::uuid IS NULL OR o.user_id = $1)
+                 ORDER BY o.push_device_id, o.seq),
+             ready AS (
+                 SELECT h.id FROM heads h
+                 JOIN push_devices p ON p.id = h.push_device_id
+                 WHERE h.sending_until IS NULL AND h.next_attempt_at <= now()
+                   AND p.platform = ANY($2)
+                 ORDER BY h.next_attempt_at
+                 LIMIT $3)
+             UPDATE push_outbox o
+                SET sending_until = now() + $4::interval, attempts = o.attempts + 1
+               FROM ready, push_devices p
+              WHERE o.id = ready.id AND o.sending_until IS NULL
+                AND p.id = o.push_device_id AND o.expires_at > now()
+                AND {PUSH_OUTBOX_ELIGIBLE} AND {PUSH_OUTBOX_LIVE}
+             RETURNING o.id, o.user_id, o.thread_key, o.kind, o.dek_nonce, o.wrapped_dek,
+                       o.nonce, o.ciphertext, o.attempts, o.expires_at,
+                       p.id AS p_id, p.user_id AS p_user_id, p.device_id, p.token, p.platform,
+                       p.package_name, p.app_version, p.created_at, p.updated_at,
+                       p.token_strikes"
+        ))
+        .bind(scope)
+        .bind(platforms)
+        .bind(limit)
+        .bind(format!("{} milliseconds", lease.num_milliseconds().max(1)))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut claimed = Vec::with_capacity(rows.len());
+        for row in rows {
+            claimed.push(PushRetryRow {
+                id: row.try_get("id")?,
+                user_id: row.try_get("user_id")?,
+                thread_key: row.try_get("thread_key")?,
+                kind: row.try_get("kind")?,
+                sealed: SealedSecret {
+                    dek_nonce: row.try_get("dek_nonce")?,
+                    wrapped_dek: row.try_get("wrapped_dek")?,
+                    nonce: row.try_get("nonce")?,
+                    ciphertext: row.try_get("ciphertext")?,
+                },
+                attempts: row.try_get("attempts")?,
+                expires_at: row.try_get("expires_at")?,
+                device: PushDeviceRow {
+                    id: row.try_get("p_id")?,
+                    user_id: row.try_get("p_user_id")?,
+                    device_id: row.try_get("device_id")?,
+                    token: row.try_get("token")?,
+                    platform: row.try_get("platform")?,
+                    package_name: row.try_get("package_name")?,
+                    app_version: row.try_get("app_version")?,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                    token_strikes: row.try_get("token_strikes")?,
+                },
+            });
+        }
+        Ok(claimed)
+    }
+
+    /// Removes an alert from the outbox: delivered, given up, or replaced.
+    pub async fn finish_push_send(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM push_outbox WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Puts a claimed alert back to wait until `next_attempt_at`, unless a
+    /// newer state of its thread replaced it while it was being sent; then
+    /// it is deleted. Returns whether it still waits.
+    pub async fn reschedule_push_send(
+        &self,
+        id: Uuid,
+        next_attempt_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let kept = sqlx::query(&format!(
+            "UPDATE push_outbox o SET sending_until = NULL, next_attempt_at = $2
+             WHERE o.id = $1 AND o.expires_at > $2 AND {PUSH_OUTBOX_LIVE}"
+        ))
+        .bind(id)
+        .bind(next_attempt_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !kept {
+            sqlx::query("DELETE FROM push_outbox WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(kept)
+    }
+
+    /// When this relay should next look at the outbox: the earliest moment a
+    /// registration's oldest row on one of `platforms` comes due, or, for a
+    /// row being sent, when its lease runs out.
+    pub async fn next_push_send_at(&self, platforms: &[&str]) -> Result<Option<DateTime<Utc>>> {
+        if platforms.is_empty() {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(
+            "WITH heads AS (
+                 SELECT DISTINCT ON (o.push_device_id)
+                        o.push_device_id, COALESCE(o.sending_until, o.next_attempt_at) AS at
+                 FROM push_outbox o
+                 ORDER BY o.push_device_id, o.seq)
+             SELECT min(h.at) FROM heads h
+             JOIN push_devices p ON p.id = h.push_device_id
+             WHERE p.platform = ANY($1)",
+        )
+        .bind(platforms)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Counts one refusal of a registration's token (ADR-219), and marks the
+    /// registration dead once it has `strikes` of them spread over at least
+    /// `span`. Returns whether it is dead now; a dead registration's waiting
+    /// alerts are dropped with it.
+    ///
+    /// `version` is the registration's `updated_at` when the refused alert
+    /// was sent: a phone that registered again since then has a fresh
+    /// registration, which an old answer must not count against.
+    pub async fn strike_push_device(
+        &self,
+        id: Uuid,
+        version: DateTime<Utc>,
+        strikes: i32,
+        span: std::time::Duration,
+    ) -> Result<bool> {
+        let span = Duration::from_std(span).unwrap_or(Duration::days(1));
+        let dead: Option<bool> = sqlx::query_scalar(
+            "UPDATE push_devices SET
+                 token_strikes = token_strikes + 1,
+                 first_strike_at = COALESCE(first_strike_at, now()),
+                 dead_at = CASE
+                     WHEN dead_at IS NULL AND token_strikes + 1 >= $3
+                          AND COALESCE(first_strike_at, now()) <= now() - $4::interval
+                     THEN now() ELSE dead_at END
+             WHERE id = $1 AND updated_at = $2
+             RETURNING dead_at IS NOT NULL",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(strikes)
+        .bind(format!("{} milliseconds", span.num_milliseconds().max(0)))
+        .fetch_optional(&self.pool)
+        .await?;
+        let dead = dead.unwrap_or(false);
+        if dead {
+            sqlx::query("DELETE FROM push_outbox WHERE push_device_id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(dead)
+    }
+
+    /// Clears a registration's strikes, and a dead mark, once the provider
+    /// took an alert for it: the token works. `version` is as for
+    /// [`Self::strike_push_device`].
+    pub async fn clear_push_strikes(&self, id: Uuid, version: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "UPDATE push_devices SET token_strikes = 0, first_strike_at = NULL, dead_at = NULL
+             WHERE id = $1 AND updated_at = $2
+               AND (token_strikes > 0 OR first_strike_at IS NOT NULL OR dead_at IS NOT NULL)",
+        )
+        .bind(id)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Marks a device seen.
