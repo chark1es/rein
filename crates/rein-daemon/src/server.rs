@@ -5248,9 +5248,13 @@ mod tests {
             frames,
         });
         let (tx, rx) = mpsc::channel(4);
-        tx.send(Outbound::Text("before".into())).await.expect("queue");
+        tx.send(Outbound::Text("before".into()))
+            .await
+            .expect("queue");
         tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
-        tx.send(Outbound::Text("after".into())).await.expect("queue");
+        tx.send(Outbound::Text("after".into()))
+            .await
+            .expect("queue");
         drop(tx);
         writer_loop(
             sink,

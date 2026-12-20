@@ -1036,7 +1036,14 @@ impl SecureService {
                         return Err(SecureError::Rejected(reason));
                     }
                 }
-                (token, recv_next, send_next, mode, false, Some(record.inflates))
+                (
+                    token,
+                    recv_next,
+                    send_next,
+                    mode,
+                    false,
+                    Some(record.inflates),
+                )
             }
         };
 
@@ -4781,14 +4788,15 @@ mod tests {
         sender.send_bulk(AppFrame::text(bulk_text())).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let in_window = service
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(&session)
-                    .is_some_and(|endpoint| {
-                        lock(&endpoint.session).would_replay_compressed(1, OpenMode::Legacy)
-                    });
+                let in_window =
+                    service
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(&session)
+                        .is_some_and(|endpoint| {
+                            lock(&endpoint.session).would_replay_compressed(1, OpenMode::Legacy)
+                        });
                 if in_window {
                     break;
                 }
@@ -4808,7 +4816,10 @@ mod tests {
             reject_reason(&answer.expect("an answer")),
             Some(RejectReason::SessionExpired)
         );
-        assert!(matches!(outcome, Err(SecureError::NotPaired)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(SecureError::NotPaired)),
+            "{outcome:?}"
+        );
 
         // The session ends, so the client starts a fresh one.
         tokio::time::timeout(Duration::from_secs(10), async {
