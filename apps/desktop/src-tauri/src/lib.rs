@@ -396,7 +396,6 @@ pub fn run() {
                 );
                 std::process::exit(0);
             }
-            updates::recheck_pending_install(&handle);
             // Reads persisted WSL settings before daemon::bootstrap decides
             // whether WSL-only mode is active (ADR-179).
             app.manage(wsl::WslState::new(&handle));
@@ -492,7 +491,13 @@ pub fn run() {
             // demo mode.
 
             tauri::async_runtime::spawn(async move {
-                daemon::bootstrap(handle).await;
+                // The same decision as the "did not apply" notice: while a
+                // Windows update install may still be running and nothing
+                // could tell, no daemon starts (an old reind.exe would hold
+                // files the installer replaces).
+                if updates::settle_pending_install(&handle).await {
+                    daemon::bootstrap(handle).await;
+                }
             });
 
             Ok(())
