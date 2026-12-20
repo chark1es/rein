@@ -1155,32 +1155,62 @@ impl Store {
                 REVOKED_SWEEP_BATCH,
             )
             .await?;
-        let machines = self
-            .in_batches_of(
-                "WITH picked AS (
-                     SELECT m.id FROM machines m
-                     WHERE m.created_at < $1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM devices d
-                           WHERE (d.machine_id = m.id OR d.host_machine_id = m.id
-                                  OR d.id = m.daemon_device_id)
-                             AND (d.revoked_at IS NULL OR d.revoked_at >= $1))
-                     LIMIT $2),
-                 done AS (
-                     DELETE FROM machines AS m USING picked
-                     WHERE m.id = picked.id
-                       AND NOT EXISTS (
-                           SELECT 1 FROM devices d
-                           WHERE (d.machine_id = m.id OR d.host_machine_id = m.id
-                                  OR d.id = m.daemon_device_id)
-                             AND (d.revoked_at IS NULL OR d.revoked_at >= $1))
-                     RETURNING 1)
-                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
-                before,
-                REVOKED_SWEEP_BATCH,
-            )
-            .await?;
+        let machines = self.sweep_orphan_machines(before).await?;
         Ok((devices, machines))
+    }
+
+    /// Deletes computers that no live or recently removed device names, made
+    /// before `before` (ADR-218).
+    ///
+    /// A daemon coming back reclaims its computer by name in a transaction
+    /// that holds the machine row (`attach_daemon_machine`), then points its
+    /// device at it. One statement that picked and deleted orphans could see
+    /// the computer as an orphan, wait for that transaction, and still delete
+    /// it after it committed, because the statement's check kept its old
+    /// snapshot: the live daemon then lost its computer, hosts and links.
+    /// Here each batch locks its candidates with `SKIP LOCKED`, so a computer
+    /// being reclaimed is left for the next sweep, and a second statement with
+    /// a fresh snapshot checks again before deleting. A device that points at
+    /// a locked computer has to wait for this transaction (its foreign key
+    /// takes a share lock), so none can appear unseen. A reclaim that waits
+    /// for a computer this sweep deletes finds none and makes a new one.
+    async fn sweep_orphan_machines(&self, before: DateTime<Utc>) -> Result<u64> {
+        const ORPHAN: &str = "NOT EXISTS (
+            SELECT 1 FROM devices d
+            WHERE (d.machine_id = m.id OR d.host_machine_id = m.id
+                   OR d.id = m.daemon_device_id)
+              AND (d.revoked_at IS NULL OR d.revoked_at >= $1))";
+        let mut total = 0;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let picked: Vec<Uuid> = sqlx::query_scalar(&format!(
+                "SELECT m.id FROM machines m
+                 WHERE m.created_at < $1 AND {ORPHAN}
+                 ORDER BY m.id LIMIT $2
+                 FOR UPDATE OF m SKIP LOCKED"
+            ))
+            .bind(before)
+            .bind(REVOKED_SWEEP_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+            if picked.is_empty() {
+                tx.rollback().await?;
+                return Ok(total);
+            }
+            let deleted = sqlx::query(&format!(
+                "DELETE FROM machines m WHERE m.id = ANY($2) AND {ORPHAN}"
+            ))
+            .bind(before)
+            .bind(&picked)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            total += deleted;
+            if (picked.len() as i64) < REVOKED_SWEEP_BATCH {
+                return Ok(total);
+            }
+        }
     }
 
     /// Deletes push registrations no alert can use (ADR-218): those whose

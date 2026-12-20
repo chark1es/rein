@@ -5840,6 +5840,169 @@ async fn the_sweep_deletes_long_removed_devices_their_computers_and_dead_push_ro
     assert_eq!(status, StatusCode::OK);
 }
 
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_sweep_never_deletes_a_computer_a_returning_daemon_is_reclaiming() {
+    use chrono::TimeZone as _;
+
+    // A computer whose daemon was removed long ago, and whose device row an
+    // earlier sweep already deleted: an orphan by every check.
+    let state = test_state().await;
+    let pool = state.store.pool();
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let subject = Uuid::now_v7().to_string();
+    let gone = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("reclaimed"),
+        &subject,
+    )
+    .await;
+    let machine = gone.device.machine_id.unwrap();
+    sqlx::query("UPDATE machines SET created_at = $1 WHERE id = $2")
+        .bind(old)
+        .bind(machine)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM devices WHERE id = $1")
+        .bind(gone.device.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let hosts: i64 = sqlx::query_scalar("SELECT count(*) FROM machine_hosts WHERE machine_id = $1")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(hosts > 0);
+
+    // The daemon comes back. Its enrolment holds the computer's row while it
+    // adds its new device, as `attach_daemon_machine` does...
+    let mut enrol = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM machines WHERE id = $1 FOR UPDATE")
+        .bind(machine)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    let returned = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO devices (id, user_id, kind, name, proof_public_key, last_seen)
+         VALUES ($1, $2, 'daemon', 'returning daemon', $3, now())",
+    )
+    .bind(returned)
+    .bind(gone.user.id)
+    .bind(random_bytes(32))
+    .execute(&mut *enrol)
+    .await
+    .unwrap();
+    // ...while the sweep runs on another connection.
+    let sweep = tokio::spawn({
+        let store = state.store.clone();
+        async move { store.sweep_revoked_devices(cutoff).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sqlx::query("UPDATE machines SET daemon_device_id = $2, updated_at = now() WHERE id = $1")
+        .bind(machine)
+        .bind(returned)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET machine_id = $1 WHERE id = $2")
+        .bind(machine)
+        .bind(returned)
+        .execute(&mut *enrol)
+        .await
+        .unwrap();
+    enrol.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sweep)
+        .await
+        .expect("the sweep finishes")
+        .unwrap()
+        .unwrap();
+
+    let kept: Option<Uuid> = sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
+        .bind(returned)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        Some(machine),
+        "the returning daemon lost its computer"
+    );
+    let hosts_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM machine_hosts WHERE machine_id = $1")
+            .bind(machine)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(hosts_after, hosts, "the computer's hosts went");
+
+    // Once nothing holds it and a live device names it, later sweeps keep it
+    // too.
+    state.store.sweep_revoked_devices(cutoff).await.unwrap();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1)")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(exists);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_daemon_reclaiming_its_computer_during_sweeps_always_keeps_one() {
+    use chrono::TimeZone as _;
+
+    // The real enrolment and the real sweep, run together on separate
+    // connections: whichever locks the computer first, the daemon ends up
+    // on a computer that exists.
+    let state = test_state().await;
+    let pool = state.store.pool();
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let subject = Uuid::now_v7().to_string();
+    for round in 0..12 {
+        let name = format!("race-{round}");
+        let gone =
+            actor_with_subject(&state, ConnectDeviceKind::Daemon, Some(&name), &subject).await;
+        sqlx::query("UPDATE machines SET created_at = $1 WHERE id = $2")
+            .bind(old)
+            .bind(gone.device.machine_id.unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(gone.device.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let store = state.store.clone();
+        let (back, swept) = tokio::join!(
+            actor_with_subject(&state, ConnectDeviceKind::Daemon, Some(&name), &subject),
+            async move { store.sweep_revoked_devices(cutoff).await },
+        );
+        swept.unwrap();
+        let machine: Option<Uuid> =
+            sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
+                .bind(back.device.id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let machine =
+            machine.unwrap_or_else(|| panic!("round {round}: the daemon lost its computer"));
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT daemon_device_id FROM machines WHERE id = $1")
+                .bind(machine)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(back.device.id), "round {round}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Relay liveness, sessions and restarts over a real socket (ADR-089)
 // ---------------------------------------------------------------------------
