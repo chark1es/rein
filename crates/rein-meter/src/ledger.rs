@@ -197,6 +197,39 @@ pub struct MeterStore {
     merge_save_pause: MergeSavePause,
 }
 
+/// The columns a usage row is read from. Reads name them rather than `*`:
+/// SQLite re-prepares a statement whose table changed after the connection
+/// read the schema (a column added by an upgrade's migration on another
+/// connection), and a `*` that grew then has more columns than sqlx counted
+/// when it prepared it, which panics its worker thread (WP66).
+macro_rules! usage_columns {
+    () => {
+        "row_id, thread_id, parent_thread_id, run_id, workspace, machine, account, harness, \
+         model, provider, credential, source, correlation_id, tokens_in, tokens_out, \
+         tokens_cached_read, tokens_cached_creation, cost_micros, cost_source, price_table, \
+         ttft_ms, tps, generation_ms, wall_ms, started_at, completed_at, ts, raw_json, deduped, \
+         synced"
+    };
+}
+
+/// The columns a resume schedule is read from (named for the reason
+/// `usage_columns` gives).
+macro_rules! schedule_columns {
+    () => {
+        "schedule_id, thread_id, scheduled_at, resume_at, attempt, state, reason, prompt, \
+         failover_json, last_error, mode_ceiling, grant_json"
+    };
+}
+
+/// The columns a limit record is read from (named for the reason
+/// `usage_columns` gives).
+macro_rules! limit_columns {
+    () => {
+        "record_id, thread_id, harness, account, provider, model, reset_at, message, consumed, \
+         limit_units, observed_at, source"
+    };
+}
+
 impl MeterStore {
     /// Opens (or creates) a ledger file.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -554,9 +587,12 @@ impl MeterStore {
         &self,
     ) -> Result<std::collections::BTreeMap<String, rein_protocol::ModelPriceOverride>, StoreError>
     {
-        let rows = sqlx::query("SELECT * FROM meter_price_overrides")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT model, input_per_million, output_per_million, cache_read_per_million, \
+             cache_write_per_million FROM meter_price_overrides",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut prices = std::collections::BTreeMap::new();
         for row in rows {
             let rate = |column: &str| -> Result<u64, StoreError> {
@@ -895,15 +931,17 @@ impl MeterStore {
 
     /// Reads rows matching a filter, oldest first.
     pub async fn rows(&self, filter: &UsageFilter) -> Result<Vec<UsageRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT * FROM meter_usage
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            usage_columns!(),
+            " FROM meter_usage
              WHERE (? IS NULL OR started_at >= ?)
                AND (? IS NULL OR started_at < ?)
                AND (? IS NULL OR thread_id = ? OR (? = 1 AND parent_thread_id = ?))
                AND (? IS NULL OR workspace = ?)
                AND (? IS NULL OR machine = ?)
              ORDER BY started_at ASC",
-        )
+        ))
         .bind(filter.since.map(|value| value.to_rfc3339()))
         .bind(filter.since.map(|value| value.to_rfc3339()))
         .bind(filter.until.map(|value| value.to_rfc3339()))
@@ -928,10 +966,12 @@ impl MeterStore {
 
     /// Rows rein-connect has not accepted yet.
     pub async fn unsynced(&self, limit: u32) -> Result<Vec<UsageRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT * FROM meter_usage WHERE synced = 0
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            usage_columns!(),
+            " FROM meter_usage WHERE synced = 0
              ORDER BY completed_at ASC LIMIT ?",
-        )
+        ))
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
@@ -995,10 +1035,14 @@ impl MeterStore {
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             return Err(StoreError::Data("injected limit read failure".to_owned()));
         }
-        let rows = sqlx::query("SELECT * FROM meter_limits ORDER BY observed_at DESC LIMIT ?")
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            limit_columns!(),
+            " FROM meter_limits ORDER BY observed_at DESC LIMIT ?"
+        ))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(limit_from_sql).collect()
     }
 
@@ -1060,11 +1104,12 @@ impl MeterStore {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Option<ResumeSchedule>, StoreError> {
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             "UPDATE meter_schedules SET state = ?
              WHERE thread_id = ? AND state IN (?, ?)
-             RETURNING *",
-        )
+             RETURNING ",
+            schedule_columns!()
+        ))
         .bind(state_str(ResumeState::Cancelled))
         .bind(thread_id.as_str())
         .bind(state_str(ResumeState::Scheduled))
@@ -1124,11 +1169,12 @@ impl MeterStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             "UPDATE meter_schedules SET state = ?, last_error = ?, failover_json = ?
              WHERE schedule_id = ? AND attempt = ? AND state <> ?
-             RETURNING *",
-        )
+             RETURNING ",
+            schedule_columns!()
+        ))
         .bind(state_str(state))
         .bind(error)
         .bind(failover)
@@ -1143,9 +1189,13 @@ impl MeterStore {
     /// Every schedule, soonest first.
     pub async fn schedules(&self) -> Result<Vec<ResumeSchedule>, StoreError> {
         self.injected_schedule_read_failure()?;
-        let rows = sqlx::query("SELECT * FROM meter_schedules ORDER BY resume_at ASC")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            schedule_columns!(),
+            " FROM meter_schedules ORDER BY resume_at ASC"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(schedule_from_sql).collect()
     }
 
@@ -1183,10 +1233,14 @@ impl MeterStore {
                 "injected schedule query failure".to_owned(),
             ));
         }
-        let row = sqlx::query("SELECT * FROM meter_schedules WHERE schedule_id = ?")
-            .bind(schedule_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            schedule_columns!(),
+            " FROM meter_schedules WHERE schedule_id = ?"
+        ))
+        .bind(schedule_id)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(schedule_from_sql).transpose()
     }
 
@@ -1200,9 +1254,11 @@ impl MeterStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<ResumeSchedule>, StoreError> {
         self.injected_schedule_read_failure()?;
-        let rows = sqlx::query(
-            "SELECT * FROM meter_schedules WHERE state IN (?, ?) ORDER BY resume_at ASC",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            schedule_columns!(),
+            " FROM meter_schedules WHERE state IN (?, ?) ORDER BY resume_at ASC"
+        ))
         .bind(state_str(ResumeState::Scheduled))
         .bind(state_str(ResumeState::Waiting))
         .fetch_all(&self.pool)
@@ -1428,6 +1484,138 @@ fn harness_from_slug(slug: &str) -> Option<HarnessKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP66: SQLite re-prepares a statement whose table changed after the
+    /// connection read the schema (an upgrade adding a column on another
+    /// connection), and a `*` that grew then has more columns than sqlx
+    /// counted, which panicked its worker thread ("index out of bounds") and
+    /// failed the read. Every read names its columns.
+    #[tokio::test]
+    async fn a_column_added_on_another_connection_leaves_reads_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        let store = MeterStore::connect(&path).await.unwrap();
+        let now = Utc::now();
+        store
+            .insert_row(&row("row_1", UsageProvenance::SelfMetered))
+            .await
+            .unwrap();
+        store
+            .insert_limit(&LimitRecord {
+                record_id: "limit_1".into(),
+                thread_id: None,
+                harness: None,
+                account: None,
+                provider: Some("anthropic".into()),
+                model: None,
+                reset_at: None,
+                message: None,
+                consumed: None,
+                limit: None,
+                observed_at: now,
+                source: rein_protocol::LimitSource::Provider,
+            })
+            .await
+            .unwrap();
+        let schedule = |id: &str, thread: &str| ResumeSchedule {
+            schedule_id: id.into(),
+            thread_id: ThreadId::new(thread),
+            scheduled_at: now,
+            resume_at: now - chrono::Duration::seconds(5),
+            attempt: 0,
+            state: ResumeState::Scheduled,
+            reason: "reset".into(),
+            prompt: "continue".into(),
+            mode_ceiling: None,
+            grant: None,
+            failover: None,
+            last_error: None,
+        };
+        store
+            .upsert_schedule(&schedule("s1", "th_1"))
+            .await
+            .unwrap();
+        store
+            .upsert_schedule(&schedule("s2", "th_2"))
+            .await
+            .unwrap();
+        store
+            .set_price_overrides(&std::collections::BTreeMap::from([(
+                "claude-sonnet".to_owned(),
+                Some(rein_protocol::ModelPriceOverride {
+                    input_per_million: 1,
+                    output_per_million: 2,
+                    cache_read_per_million: None,
+                    cache_write_per_million: None,
+                }),
+            )]))
+            .await
+            .unwrap();
+
+        // Every pooled connection reads the schema; then another connection
+        // adds a column to each table.
+        let max = store.pool.options().get_max_connections() as usize;
+        let mut held = Vec::new();
+        for _ in 0..max {
+            let mut conn = store.pool.acquire().await.unwrap();
+            sqlx::query(
+                "SELECT 1 FROM meter_usage, meter_limits, meter_schedules, \
+                 meter_price_overrides LIMIT 1",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            held.push(conn);
+        }
+        let other = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        for table in [
+            "meter_usage",
+            "meter_limits",
+            "meter_schedules",
+            "meter_price_overrides",
+        ] {
+            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN later TEXT"))
+                .execute(&other)
+                .await
+                .unwrap();
+        }
+        other.close().await;
+        drop(held);
+        // A dropped connection goes back to the pool on a task of its own.
+        for _ in 0..200 {
+            if store.pool.num_idle() == max {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.pool.num_idle(), max);
+
+        assert_eq!(store.all_rows().await.unwrap().len(), 1);
+        assert_eq!(store.unsynced(10).await.unwrap().len(), 1);
+        assert_eq!(store.limits(10).await.unwrap().len(), 1);
+        assert_eq!(store.schedules().await.unwrap().len(), 2);
+        assert!(store.schedule("s1").await.unwrap().is_some());
+        assert_eq!(store.due_schedules(now).await.unwrap().len(), 2);
+        assert!(
+            store
+                .finish_schedule(&schedule("s1", "th_1"), ResumeState::Fired, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .cancel_schedule(&ThreadId::new("th_2"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.price_overrides().await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
