@@ -97,7 +97,8 @@ impl Attached {
             snapshot: if self.parts {
                 String::new()
             } else {
-                std::mem::take(&mut self.snapshot.ansi)
+                // The JSON reply only carries text (ADR-197).
+                rein_vt::snapshot_text(std::mem::take(&mut self.snapshot.ansi))
             },
             start_seq: self.snapshot.seq,
             snapshot_follows: self.parts,

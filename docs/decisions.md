@@ -14849,6 +14849,63 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 - The recovery also releases a native fork's copy gate the panicked generation held, so the
   source thread is not held until the copy's deadline.
 
+## ADR-197: Terminal snapshots carry the terminal's state, the alternate screen and the unfinished sequence
+
+**Status:** Accepted (2026-12-20). Amends ADR-007 (snapshot) and ADR-192. Ports t3code #36380,
+#41420 and #9748.
+
+ADR-007's snapshot rendered only the active grid's cells and the cursor. A viewer that attached,
+or resynced after lagging, while vim, htop, less or an agent CLI ran got a terminal with no mouse
+reporting, normal arrow-key encoding, bracketed paste off and no alternate screen: clicks and the
+wheel did nothing, a multi-line paste arrived as separate lines, the shell's scrollback was gone,
+and when the program exited its screen stayed under the prompt. A snapshot taken while the parser
+was inside `ESC[38;5;`, an OSC title or a multi-byte character made the next chunk print as text.
+
+- **Layout.** The primary grid (scrollback, then screen) comes first. Under a full-screen program
+  the primary cursor is placed, `ESC[?1049h` follows (it saves that cursor, as the program's own
+  switch did), then each non-blank row of the alternate screen at its own row. Then the state:
+  DECSTBM when the scroll region is not the whole screen, DECOM, the cursor, the DEC private modes
+  set (`?1`, `?1000`/`?1002`/`?1003`, `?1004`, `?1005`/`?1006`, `?2004`) and reset (`?7`, `?25`),
+  DECKPAM, IRM, DECSCUSR (or `?12h`), OSC 2 with controls removed, and the pen (SGR of the
+  cursor's template). Last come the bytes of the unfinished sequence. Only modes xterm.js 6
+  implements are written: not Kitty keyboard flags or `?1007`, and not LNM, which xterm.js maps
+  to an option its reset does not undo.
+- **Cursor.** Rows count from the first line the client shows, so the cursor lands on its screen
+  row when there is scrollback (it used to fall to the bottom row after `clear`). A cursor waiting
+  past the last column reprints that cell, the only way to put xterm in the same wrap-pending
+  state. DECSTBM and DECOM home the cursor, so they precede it; with DECOM the row is relative to
+  the region.
+- **Reaching the primary grid.** `alacritty_terminal` exposes only the active grid. Capture swaps
+  the primary grid in, copies it, swaps back and restores the alternate grid from a copy taken
+  first. The only lasting effect is that the primary grid's saved cursor equals its cursor, which
+  entering the alternate screen had already made so. Capture therefore takes `&mut`; the daemon
+  holds the screen lock for it, as before.
+- **State alacritty keeps private.** The scroll region is followed by the same byte scan that
+  finds the unfinished sequence: DECSTBM with alacritty's own validation, reset by RIS, DECCOLM
+  and resize. A cursor style no program set is told apart from an explicit steady block by
+  configuring the headless model with a hollow block, which no escape selects.
+- **Unfinished sequence.** A scanner mirrors vte 0.15's state machine and keeps the bytes since
+  the parser last left ground state (an ESC in any state starts over, since it ends a string or
+  abandons a sequence). Controls the parser executes inside a sequence are left out, since the
+  snapshot shows their effect. Past 4 KiB only the introducer stays, plus `??` for a CSI or DCS
+  or `!` for an OSC so the client discards the rest instead of acting on a fragment (a DCS
+  remainder could otherwise look like a DECRQSS query xterm answers).
+- **Bytes, not text.** The tail may end inside a UTF-8 character, so a snapshot is `Vec<u8>`.
+  Binary snapshot frames carry it as is. The inline JSON attach reply (older clients) drops only a
+  split character at the very end.
+- **Synchronized updates.** vte holds output between `ESC[?2026h` and `ESC[?2026l`, and rein never
+  ran its timeout, so a snapshot missed the bytes of a frame in progress. The headless model now
+  applies held bytes after every feed.
+- **Scrollback by memory.** History is `min(5000, 16 MiB / (columns × cell size))` lines, set on
+  creation and before every resize (so a widening resize reflows only what it keeps). That is
+  5,000 lines up to about 139 columns and about 700 at 1,000. This also bounds ADR-192's
+  per-snapshot grid copy.
+- **Queries split by a snapshot.** A query whose final byte arrives after the snapshot is now
+  answered by the viewer, named by the snapshot's position. That position is snapshot-only for
+  the viewer, so under ADR-192's rules it gives way to a viewer that saw the chunk raw.
+- **Known gaps** (follow-ups): Kitty keyboard flags (xterm.js 6 lacks them), the active G0/G1
+  charset, custom tab stops, a soft-wrapped line replayed as a hard break, and the title after RIS.
+
 ## ADR-198: OpenCode's event stream reconnects quietly and catches up from OpenCode's state
 
 **Status:** Accepted (2026-12-19). Extends ADR-005 (the OpenCode adapter) and ADR-156 (OpenCode

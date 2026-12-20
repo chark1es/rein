@@ -104,6 +104,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Full-screen programs keep working when you open a terminal on another device or it catches
+  up.** Opening a running terminal, or a resync after falling behind, now restores the alternate
+  screen (so the shell's scrollback survives vim, htop, less or an agent CLI and returns when it
+  exits), mouse and wheel input, application arrow keys and keypad, bracketed paste, focus
+  reports, the scroll region, wrap/origin/insert modes, the cursor's shape, the title, the current
+  colours and a line waiting to wrap. Output cut off in the middle of an escape sequence or a
+  UTF-8 character continues correctly instead of printing as stray text, and a synchronized
+  update in progress is no longer missing from the screen. Scrollback is now also bounded by
+  memory (16 MiB per terminal), so a very wide terminal keeps fewer than 5,000 lines (ADR-197).
 - **Phone alerts arrive once, survive a push-provider blip, and an answered approval stops
   buzzing.** Connect now sends to all of an account's phones at the same time, so one phone whose
   route to Apple or Google hangs no longer delays the others by up to a minute, and a request that

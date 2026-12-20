@@ -230,14 +230,24 @@ pub struct OutputChunk {
 
 /// A consistent view of the screen at one sequence.
 pub struct Snapshot {
-    /// ANSI that recreates the screen and scrollback.
-    pub ansi: String,
+    /// ANSI that recreates the screen, scrollback and terminal state.
+    ///
+    /// Bytes, not text: it ends with the escape sequence or UTF-8 character
+    /// the output stopped inside, which the next chunk completes (ADR-197).
+    pub ansi: Vec<u8>,
     /// Last chunk sequence contained in `ansi`.
     pub seq: u64,
     /// Effective columns.
     pub cols: u16,
     /// Effective rows.
     pub rows: u16,
+}
+
+impl Snapshot {
+    /// The snapshot as text, as a client that only takes strings gets it.
+    pub fn text(&self) -> String {
+        rein_vt::snapshot_text(self.ansi.clone())
+    }
 }
 
 /// How output is framed for one attached viewer.
@@ -335,7 +345,7 @@ impl Viewer {
             permit.send(Outbound::Binary(snapshot_frame(stream_id, snapshot)));
             return true;
         }
-        let data = snapshot.ansi.as_bytes();
+        let data = snapshot.ansi.as_slice();
         let size = self.payload_limit - SNAPSHOT_PART_HEADER_LEN;
         for (index, slice) in data.chunks(size).enumerate() {
             let Ok(permit) = self.tx.reserve().await else {
@@ -717,7 +727,9 @@ pub(super) struct CapturedSnapshot {
 }
 
 impl Screen {
-    fn capture(&self) -> CapturedSnapshot {
+    /// `&mut` because the model briefly swaps grids to copy the shell's
+    /// screen from under a full-screen program (rein-vt `capture`).
+    fn capture(&mut self) -> CapturedSnapshot {
         CapturedSnapshot {
             grid: self.vt.capture(),
             seq: self.seq,
@@ -838,7 +850,7 @@ impl Session {
     /// already been flushed, even if a close has reaped the process earlier.
     pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
         let exit = self.exited.borrow().clone();
-        let screen = lock(&self.screen);
+        let mut screen = lock(&self.screen);
         // From here on a viewer answers: every later chunk reaches it raw.
         self.viewed.store(true, Ordering::SeqCst);
         (self.info_at(&screen, exit), screen.capture())
@@ -2640,7 +2652,7 @@ pub fn snapshot_frame(stream_id: u32, snapshot: &Snapshot) -> Vec<u8> {
         kind: BinaryKind::PtySnapshot,
         stream_id,
         seq: snapshot.seq,
-        payload: snapshot.ansi.as_bytes().to_vec(),
+        payload: snapshot.ansi.clone(),
     }
     .encode()
 }
@@ -3042,7 +3054,7 @@ mod tests {
                 assert_eq!(frame.payload[4..8], (full.ansi.len() as u32).to_le_bytes());
                 joined.extend_from_slice(&frame.payload[8..]);
                 if joined.len() >= full.ansi.len() {
-                    assert_eq!(joined, full.ansi.as_bytes());
+                    assert_eq!(joined, full.ansi);
                     break;
                 }
             }
@@ -3300,8 +3312,8 @@ mod tests {
         assert!(terminal.exit.is_none());
         assert!(session.capture_for_attach().0.exit.is_some());
         assert_eq!(snapshot.seq, 1);
-        assert!(snapshot.ansi.contains("history"));
-        assert!(!snapshot.ansi.contains("last"));
+        assert!(snapshot.text().contains("history"));
+        assert!(!snapshot.text().contains("last"));
 
         viewer.reset_credit(snapshot.seq);
         let task = tokio::spawn(run_viewer(session, 1, viewer.clone(), output, snapshot.seq));
@@ -4156,7 +4168,7 @@ mod tests {
             .expect("exit");
         assert_eq!(exit.status, 3);
         assert!(
-            session.snapshot().ansi.contains("rein-done"),
+            session.snapshot().text().contains("rein-done"),
             "the last output is drained before the exit"
         );
     }
