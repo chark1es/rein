@@ -3157,10 +3157,11 @@ describe("tail-first thread reads (ADR-229)", () => {
     expect(getState().logs[threadId]?.earlier).toBe(cut + 50);
   });
 
-  const tail = () => page(
-    entries.filter(({ seq }) => seq > cut),
-    { earlier: cut + 1 },
-  );
+  const tail = () =>
+    page(
+      entries.filter(({ seq }) => seq > cut),
+      { earlier: cut + 1 },
+    );
   const last = entries.at(-1)?.seq ?? 0;
   const allTurns = ["turn_0", "turn_1", "turn_2", "turn_3", "turn_4", "turn_5"];
   /** Another device edited turn_1's prompt: turn_0 alone stands. */
@@ -3313,9 +3314,9 @@ describe("tail-first thread reads (ADR-229)", () => {
   });
 
   it("reads older pages until Find's text turns up", async () => {
-    const lower = entries.find(
-      ({ event }) => event.type === "turn_completed" && event.turn_id === "turn_1",
-    )?.seq ?? 0;
+    const lower =
+      entries.find(({ event }) => event.type === "turn_completed" && event.turn_id === "turn_1")
+        ?.seq ?? 0;
     fake.request.mockResolvedValueOnce(tail());
     await loadThread(threadId, 0, { fresh: true });
     fake.request.mockResolvedValueOnce(

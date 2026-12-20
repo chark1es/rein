@@ -116,7 +116,9 @@ function insertAfter(entries: Entry[], afterSeq: number, events: Event[]): Entry
 }
 
 function startOf(entries: Entry[], turn: string): number {
-  const found = entries.find(({ event }) => event.type === "turn_started" && event.turn_id === turn);
+  const found = entries.find(
+    ({ event }) => event.type === "turn_started" && event.turn_id === turn,
+  );
   if (!found) throw new Error(`no start for ${turn}`);
   return found.seq;
 }
@@ -212,7 +214,12 @@ describe("a partial log meets what it cannot place (ADR-229)", () => {
     };
     let entries = insertAfter(base, startOf(base, "turn_1"), [asked]);
     entries = insertAfter(entries, completionOf(entries, "turn_4"), [
-      { type: "secret_request_resolved", thread_id: "th", request_id: "sr_child", status: "declined" },
+      {
+        type: "secret_request_resolved",
+        thread_id: "th",
+        request_id: "sr_child",
+        status: "declined",
+      },
     ]);
     const whole = fold(entries);
     const cut = completionOf(entries, "turn_2");
@@ -232,18 +239,19 @@ describe("a partial log meets what it cannot place (ADR-229)", () => {
   it("shows a task that finished many turns after it started once, finished", () => {
     const base = longThreadEvents("th", { turns: 6, deltasPerTurn: 1, toolsPerTurn: 0 });
     let entries = insertAfter(base, startOf(base, "turn_1"), [nativeTask("running", "turn_1")]);
-    entries = insertAfter(entries, startOf(entries, "turn_4"), [
-      nativeTask("completed", "turn_1"),
-    ]);
+    entries = insertAfter(entries, startOf(entries, "turn_4"), [nativeTask("completed", "turn_1")]);
     const whole = fold(entries);
     const cut = completionOf(entries, "turn_2");
     const tail = foldTail(entries, cut);
     // Not shown in the tail's own turns: its row is older.
-    expect(tail.turns.flatMap((turn) => turn.items).some((item) => item.itemId === "native:task_1"))
-      .toBe(false);
+    expect(
+      tail.turns.flatMap((turn) => turn.items).some((item) => item.itemId === "native:task_1"),
+    ).toBe(false);
     const joined = prependEarlier(fold(entries.filter(({ seq }) => seq <= cut)), tail, undefined);
     expect(joined.turns).toEqual(whole.turns);
-    const rows = joined.turns.flatMap((turn) => turn.items).filter((item) => item.itemId === "native:task_1");
+    const rows = joined.turns
+      .flatMap((turn) => turn.items)
+      .filter((item) => item.itemId === "native:task_1");
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ subagent: { status: "completed" } });
   });
@@ -251,9 +259,7 @@ describe("a partial log meets what it cannot place (ADR-229)", () => {
   it("keeps an update its first older page cannot place for the page after", () => {
     const base = longThreadEvents("th", { turns: 6, deltasPerTurn: 1, toolsPerTurn: 0 });
     let entries = insertAfter(base, startOf(base, "turn_0"), [nativeTask("running", "turn_0")]);
-    entries = insertAfter(entries, startOf(entries, "turn_4"), [
-      nativeTask("completed", "turn_0"),
-    ]);
+    entries = insertAfter(entries, startOf(entries, "turn_4"), [nativeTask("completed", "turn_0")]);
     const whole = fold(entries);
     const upper = completionOf(entries, "turn_3");
     const lower = completionOf(entries, "turn_0");
