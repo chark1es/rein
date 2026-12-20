@@ -79,7 +79,6 @@ import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
 import { type BulkThreadAction, failuresByComputer, runPerComputer } from "@/lib/threadBulk";
-import { harnessUpdateWait } from "@/lib/threadErrors";
 import {
   applyDrop,
   type DropPlan,
@@ -89,6 +88,7 @@ import {
   planAssignments,
   planMove,
 } from "@/lib/threadDrop";
+import { harnessUpdateWait } from "@/lib/threadErrors";
 import {
   beginUndoClaim,
   executeThreadUndo,

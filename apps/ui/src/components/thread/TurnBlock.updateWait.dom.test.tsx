@@ -109,12 +109,7 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
       retryable: true,
     };
     const { container } = view(
-      folded([
-        started,
-        notice,
-        failed,
-        { ...completed, status: "failed" } as Event,
-      ]),
+      folded([started, notice, failed, { ...completed, status: "failed" } as Event]),
     );
     expect(container.querySelector(".q-banner.err")?.textContent).toContain(
       "still running, so this turn did not start",

@@ -108,6 +108,7 @@ import {
   steerOldestQueued,
   steerQueuedMessage,
   store,
+  summaryAfter,
   syncQueueWithSummary,
   TAIL_TURNS,
   threadArrangeSupported,
@@ -115,7 +116,6 @@ import {
   unpinThread,
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
-  summaryAfter,
 } from "./appStore";
 import { setHeldReplyStorageForTests } from "./heldReplies";
 import { createThreadLog, foldEvents } from "./projection";

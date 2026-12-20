@@ -1,7 +1,6 @@
-import { describe, expect, it } from "vitest";
-
-import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
 import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
 import { harnessUpdateWait, localizeThreadError } from "./threadErrors";
 
 const t = i18n.getFixedT("en", "thread");
@@ -137,10 +136,16 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
         await ensureNamespaces(["thread"]);
         const local = i18n.getFixedT(locale, "thread");
         const shown = localizeThreadError(waiting, null, local);
-        expect(shown.message).toBe(local("turn.errors.harnessUpdating", { harness: "Claude Code" }));
+        expect(shown.message).toBe(
+          local("turn.errors.harnessUpdating", { harness: "Claude Code" }),
+        );
         expect(shown.message).not.toBe(waiting);
         expect(shown.message).toContain("Claude Code");
-        const failed = localizeThreadError(tooLong, "Send the message again once the update finishes.", local);
+        const failed = localizeThreadError(
+          tooLong,
+          "Send the message again once the update finishes.",
+          local,
+        );
         expect(failed.message).toBe(
           local("turn.errors.harnessUpdateTooLong", { harness: "Claude Code" }),
         );
@@ -152,4 +157,3 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
     }
   });
 });
-
