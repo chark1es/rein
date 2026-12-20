@@ -670,7 +670,9 @@
     "badDirectLinkHosted": "Este enlace de vinculación está incompleto o dañado. Inicia sesión en rein-connect en el ordenador con esta cuenta y aparecerá aquí por sí solo.",
     "daemonLinkHosted": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Inicia sesión en rein-connect en el ordenador con esta cuenta.",
     "enterUrl": "Escribe la URL del daemon.",
-    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
+    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven).",
+    "daemonLinkRepeated": "El enlace indica la dirección del daemon o el token de acceso más de una vez, así que no se ha usado.",
+    "daemonLinkBadAddress": "La dirección del daemon del enlace no es una dirección ws:// o wss:// que este navegador pueda usar, así que no se ha usado."
   },
   "appearanceReset": {
     "title": "Apariencia restablecida",

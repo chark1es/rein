@@ -16418,8 +16418,64 @@ pairing form.
   first usable pairing link of a cold start is offered; the other pairing links in the same launch
   set are recorded then, so none surfaces later as a stale offer.
 
+- **A browser tab's `?daemon=` and `?token=` are links from outside too** (amended for WP65).
+  Before this, a browser tab running the UI outside the shells and the hosted app (`vite dev` or
+  `vite preview`, a self-hosted copy, the e2e harness) stored a `?token=` over the saved one and dialed a `?daemon=` outright, and
+  never took `?daemon=` off the address bar. A link like
+  `http://127.0.0.1:47800/?daemon=ws://attacker/ws&token=T` therefore sent the person's prompts, in
+  plain text, to the link's daemon, and every reload stayed there. Now, in a browser tab
+  (`addressBarIsTrusted()` is false: no Tauri shell), boot takes every `daemon` and `token` value
+  off the address bar and stores none (`takeBootDaemonLink`); `readBootConfig` never reads them
+  from the address bar either. The tab dials the daemon the person said yes to, saved as the
+  `rein.pairing` record `{ daemon, token }` with its own token, or else the default loopback
+  daemon with the token saved for it (`rein.token`), as before. `preparePlatform` measures the
+  link against that and against what boot dials before it (`browserWayIn`: a rein-connect computer
+  in front, a direct pairing stored, waiting or pinned) with `readBrowserDaemonLink`, in
+  `lib/platform/daemonLink.ts`:
+  - a link that changes nothing (the same daemon and token, or the daemon in use with no token)
+    is simply gone from the address bar, with no card. While a direct pairing is dialed instead,
+    every daemon link changes something and is offered;
+  - any other is offered on the same card: the daemon's full address and `host:port`, the daemon
+    the tab uses now, whether the link brings a token (never shown), and a warning when the address
+    is plain `ws://` to a host that is not loopback. A link with only `?token=` is a token for the
+    daemon in use ("Use a new access token for …?"). **Connect** saves the daemon and the link's
+    token and starts the page again on the inbox, without the link's `?secure=`, `?relay=` or
+    `?connect=`, so the link cannot choose the transport for that daemon; **Don't connect**
+    forgets it;
+  - what boot would dial first gives way on a yes, like `adoptDaemon`, and the card says so with a
+    row and a sentence each: the direct pairing is forgotten (`forgetDirectPairing`) and the
+    rein-connect computer in front steps back (it stays on the account). Without this, the yes was
+    shadowed by the pairing or the computer, the card named a daemon the tab did not use, and the
+    tab switched to the link's daemon silently weeks later, when the pairing went. The daemon is
+    saved first, so a store that refuses it leaves the pairing and the computer in front as they
+    were. If either changed between the card and the yes, the card is redrawn with the new facts
+    and waits for a fresh yes. A new token for the tab's own daemon says the saved one is replaced;
+  - the default daemon keeps its token in `rein.token` through a yes to another daemon, whose
+    token goes in the `rein.pairing` record; a link back to the default with no token uses it, and
+    the card says so. Connect by URL on Add a computer (debug builds, `commitPairing`) saves the
+    same way in a browser tab;
+  - a link to another daemon carries only its own token: the saved token belongs to the daemon in
+    use and is never handed to another, even on a yes;
+  - a parameter given twice (even once empty), an address that is not an absolute `ws://`/`wss://`
+    URL, or one with a user name (`ws://127.0.0.1@evil.example/ws` reads as loopback but dials
+    `evil.example`), a password or a fragment (even a bare `#`, which `URL.hash` reports as empty
+    but `new WebSocket()` refuses) makes no offer and is reported once. Percent-encoding is decoded
+    once, so a double-encoded address is refused, not dialed;
+  - with a `?pair=` in the same link, the daemon and token are dropped and only the pairing is
+    offered: a pairing link carries no daemon token. Demo mode makes no offer.
+  The desktop and phone shells are not browser tabs. The desktop shell builds its own boot URL
+  (`?daemon=…&token=…[&wsl_primary=…]`, ADR-220) on an origin no outside page can open, and the
+  phone's `commitPairing` writes `?daemon=` itself; both keep reading the address bar with no
+  prompt, and the shell's token still moves to the keychain at boot. `?wsl_primary=` is read only
+  in the desktop shell. The hosted web app (ADR-098) still drops both values unread. The e2e
+  harnesses answer the card on the first visit in each browser profile.
+
 Not covered: an offer is still not kept across a restart: it is offered again only because the
-same link opens the app again.
+same link opens the app again. The shells trust their address bar by origin, not by URL: if
+something on the app's own origin ever navigated the desktop main view to a crafted `?daemon=`,
+it would be read like the boot URL. Links in agent output open with `target="_blank"`, not in the
+main view, and the navigation guard (ADR-231) keeps foreign pages out; checking the URL against
+the shell's own boot URL is a follow-up.
 
 ## ADR-231: Credentials stay on their host, reads never run repository commands, and preview pages are sandboxed by their response
 

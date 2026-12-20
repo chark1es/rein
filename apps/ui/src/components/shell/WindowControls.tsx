@@ -10,6 +10,7 @@ import {
   windowBridge,
   windowPlatform,
 } from "@/lib/platform/windowChrome";
+import { useBarePane } from "./barePane";
 
 type Glyph = "minimize" | "maximize" | "restore" | "close";
 
@@ -101,6 +102,8 @@ function Controls({ bridge, windows }: { bridge: WindowBridge; windows: boolean 
   const [active, setActive] = useState(() => document.hasFocus());
   const font = useMemo(() => windows && hasCaptionFont(), [windows]);
   const ref = useRef<HTMLDivElement | null>(null);
+  // Over a headerless pane's empty strip the separator has nothing to set apart.
+  useBarePane(ref);
   const snap = useMemo(
     () =>
       windows

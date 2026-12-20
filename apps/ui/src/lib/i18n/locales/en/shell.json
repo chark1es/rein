@@ -658,7 +658,9 @@
     "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
     "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead.",
     "enterUrl": "Enter a daemon URL.",
-    "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
+    "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work).",
+    "daemonLinkRepeated": "The link names the daemon address or access token more than once, so it wasn't used.",
+    "daemonLinkBadAddress": "The link's daemon address isn't a ws:// or wss:// address this browser can use, so it wasn't used."
   },
   "appearanceReset": {
     "title": "Appearance reset",

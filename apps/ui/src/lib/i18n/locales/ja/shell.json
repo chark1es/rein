@@ -646,7 +646,9 @@
     "badDirectLinkHosted": "このペアリングリンクは不完全か破損しています。代わりにコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
     "daemonLinkHosted": "デーモンリンクはデバッグビルドでのみ使えます。代わりにコンピューターでこのアカウントの rein-connect にサインインしてください。",
     "enterUrl": "デーモンの URL を入力してください。",
-    "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
+    "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。",
+    "daemonLinkRepeated": "リンクでデーモンのアドレスまたはアクセストークンが複数回指定されているため、使用しませんでした。",
+    "daemonLinkBadAddress": "リンクのデーモンアドレスが、このブラウザーで使える ws:// または wss:// のアドレスではないため、使用しませんでした。"
   },
   "appearanceReset": {
     "title": "外観をリセットしました",

@@ -98,6 +98,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
+  a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
+  copy), a link
+  with `?daemon=` and `?token=` used to replace your saved token and dial the link's daemon in
+  plain text, and kept doing so on every reload, so a crafted link could send your prompts to
+  someone else's computer. Now both values leave the address bar at once and nothing is saved:
+  Add a computer asks first, naming the daemon's full address and warning when it is unencrypted
+  `ws://` off this computer, and only **Connect** saves it. A link that changes nothing asks
+  nothing, your saved token is never sent to another daemon (and stays saved for the daemon on
+  this computer), and a link that names a value twice or an address with a user name or `#` in it
+  is refused. If the tab uses a directly paired computer or one on your rein-connect account, the
+  card names it and says that **Connect** replaces it, and it does. The desktop and phone apps' own start-up
+  address keeps working with no prompt (ADR-230).
 - **A browser link with `?pair=` no longer pairs by itself.** Opening the page your computer
   serves, or the web app at `/app/`, with a `?pair=` link used to store that pairing and connect to
   it. Any web page could link there with a pairing for its own computer. Now it opens Add a
@@ -146,6 +159,13 @@ All notable changes to rein are recorded here. The format follows
   failed request by itself the turn says **Retrying (2/10)** instead of failing; tap it to read the
   provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0` to turn it off
   (ADR-201).
+- **A turn whose new agent session ends it before rein writes the prompt now ends instead of
+  staying Working.** rein claims a turn's prompt and then writes it. A session started for that
+  turn that reported usage, a limit and the turn's end in between had its end and usage dropped as
+  an earlier turn's late output while the limit was applied, so the thread kept spinning. This
+  covers a person's Send and a queued message that starts on a fresh session. The test agent
+  triggers it; no shipping agent is known to report before its first prompt, so this is a
+  robustness fix in the daemon.
 - **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
   (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
   shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for
@@ -536,6 +556,13 @@ All notable changes to rein are recorded here. The format follows
   changed, and a thread whose turn is running is saved when the turn ends or the app is put away
   instead of every 5 seconds. The browser tab's unread count is no longer recounted on every
   update.
+- **A streamed reply no longer restyles much of the window on each new block.** Two chrome
+  rules asked the window's root whether the sidebar or right panel was open (`.q-app:has(…)`), so
+  every paragraph, list item or code block an agent added made the browser restyle each sidebar
+  row's title and time, every button and every tooltip trigger in the thread, more as the reply
+  grew. The app now marks those states itself, and a new block restyles only itself (about 3
+  elements instead of 25 on desktop and 28 to 66 on a phone, measured in Chromium). The window
+  looks the same.
 - **The thread view keeps the newest output in sight, and lets you read.** It follows the end
   whenever anything below grows: the composer gaining lines or a tray, an image decoding, a code
   block highlighting after the reply ends. Scrolling up even a little (wheel, finger, Page Up,

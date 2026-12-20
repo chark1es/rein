@@ -2937,6 +2937,40 @@ fn is_held_lifecycle(event: &HarnessEvent) -> bool {
     )
 }
 
+/// Tags the pump's held output with the dispatch and write attempt it waits on,
+/// before the next event is held.
+///
+/// An owner for the same dispatch whose attempt is still held is kept: the
+/// first event held decides the attempt. A session started for this turn holds
+/// its first report for the write about to begin; an event read after its
+/// completion (when the session has finished a turn) would otherwise re-tag the
+/// whole hold to the current attempt, which that write leaves behind, and drop
+/// the report.
+///
+/// Any other owner is stale: a finished turn's late output held before this
+/// turn's write began, or another dispatch's. What it holds can no longer be
+/// released, so it is dropped here, exactly as the top of the pump's loop would
+/// drop it, before the new event joins the hold. Keeping the stale owner would
+/// put this turn's own first event behind it and drop both; re-tagging the
+/// stale output would publish the finished turn's words under this one.
+fn claim_held_owner(
+    owner: &mut Option<(Arc<TurnDispatch>, u64)>,
+    held: &mut VecDeque<HarnessEvent>,
+    held_counted: &mut usize,
+    dispatch: Arc<TurnDispatch>,
+    attempt: u64,
+) {
+    if let Some((existing, existing_attempt)) = owner.as_ref()
+        && Arc::ptr_eq(existing, &dispatch)
+        && dispatch.holds_attempt(*existing_attempt)
+    {
+        return;
+    }
+    held.clear();
+    *held_counted = 0;
+    *owner = Some((dispatch, attempt));
+}
+
 /// Where a prompt goes after the session that claimed it was detached.
 enum DeliveryRetarget {
     /// No session: a fresh startup takes the prompt.
@@ -3437,6 +3471,48 @@ impl TurnDispatch {
     /// The number of the write attempt that is handing the prompt over now.
     fn write_attempt(&self) -> u64 {
         self.write_attempt.load(Ordering::SeqCst)
+    }
+
+    /// Whether output the pump held for `attempt` still waits on that write.
+    ///
+    /// It is the write handing the prompt over now, or the one about to begin
+    /// for a prompt not on the wire yet: a session started for this turn can
+    /// report on it (a limit on start) between the claim and the write, and
+    /// that report is held for the write that follows (see
+    /// [`Self::hold_attempt`]).
+    fn holds_attempt(&self, attempt: u64) -> bool {
+        let current = self.write_attempt();
+        current == attempt || (current + 1 == attempt && !self.is_on_the_wire())
+    }
+
+    /// Whether output session `generation` reports now, before this turn's
+    /// prompt is on the wire, is this turn's own.
+    ///
+    /// Output read before the write is normally a finished turn's late report.
+    /// A session started for this very turn that has finished no turn has
+    /// nothing earlier to report on: what it says before the write (an agent
+    /// out of quota says so as it starts, then ends the turn failed) is this
+    /// turn's.
+    fn startup_report(&self, generation: u64, session_finished_a_turn: bool) -> bool {
+        !self.is_on_the_wire()
+            && !session_finished_a_turn
+            && self.started_generation() == Some(generation)
+    }
+
+    /// The write attempt a completion read now is held for.
+    ///
+    /// Normally the current one: before the prompt is on the wire the coming
+    /// write leaves it behind, so a finished turn's late completion is dropped.
+    /// A [`Self::startup_report`] is held for the write about to begin instead
+    /// and ends the turn once that write's acceptance is durable. Dropping it
+    /// left the turn Working forever, while the limit beside it was applied.
+    fn hold_attempt(&self, generation: u64, session_finished_a_turn: bool) -> u64 {
+        let current = self.write_attempt();
+        if self.startup_report(generation, session_finished_a_turn) {
+            current + 1
+        } else {
+            current
+        }
     }
 
     /// Wakes the pump that holds this attempt's output.
@@ -23387,8 +23463,8 @@ impl Inner {
             if let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
             {
-                let holding = dispatch.state() == DispatchState::Claimed
-                    && dispatch.write_attempt() == *attempt;
+                let holding =
+                    dispatch.state() == DispatchState::Claimed && dispatch.holds_attempt(*attempt);
                 let active = {
                     let record = handle.lock().await;
                     record
@@ -23506,7 +23582,7 @@ impl Inner {
                 if let Some((dispatch, attempt)) = held_owner.as_ref()
                     && !held.is_empty()
                     && dispatch.state() == DispatchState::Claimed
-                    && dispatch.write_attempt() == *attempt
+                    && dispatch.holds_attempt(*attempt)
                     && !dispatch.write_durable()
                 {
                     let settled = dispatch.write_settled.notified();
@@ -23541,7 +23617,7 @@ impl Inner {
                 && let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
                 && dispatch.state() == DispatchState::Claimed
-                && dispatch.write_attempt() == *attempt
+                && dispatch.holds_attempt(*attempt)
             {
                 if dispatch.write_durable() {
                     pending.extend(held.drain(..));
@@ -23633,6 +23709,8 @@ impl Inner {
                 pending.push_back(event);
                 continue;
             }
+            // Whether this session finished a turn before the event read now.
+            let finished_a_turn = completed_turn;
             if matches!(
                 &event,
                 HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProviderTurnCompleted { .. }
@@ -23969,14 +24047,27 @@ impl Inner {
             if record.holds_promoted_write() {
                 let counted = !is_held_lifecycle(&event);
                 if counted || !held.is_empty() {
+                    // A session started for this turn that has finished no
+                    // turn reports on this turn before its write, exactly as
+                    // on a person's Send: what it says is held for the write
+                    // about to begin, not dropped with the current attempt.
                     let (dispatch, attempt) = {
                         let active = record.active.as_ref().expect("a held write");
                         (
                             Arc::clone(&active.dispatch),
-                            active.dispatch.write_attempt(),
+                            active.dispatch.hold_attempt(generation, finished_a_turn),
                         )
                     };
                     drop(record);
+                    #[cfg(test)]
+                    dispatch.note_held_event();
+                    claim_held_owner(
+                        &mut held_owner,
+                        &mut held,
+                        &mut held_counted,
+                        dispatch,
+                        attempt,
+                    );
                     let mut coalesced = false;
                     if let HarnessEvent::TextDelta { text } = &event
                         && let Some(HarnessEvent::TextDelta { text: last }) = held.back_mut()
@@ -24001,9 +24092,6 @@ impl Inner {
                             );
                         }
                     }
-                    #[cfg(test)]
-                    dispatch.note_held_event();
-                    held_owner = Some((dispatch, attempt));
                     continue;
                 }
             }
@@ -24030,7 +24118,7 @@ impl Inner {
                         .then(|| {
                             (
                                 Arc::clone(&active.dispatch),
-                                active.dispatch.write_attempt(),
+                                active.dispatch.hold_attempt(generation, finished_a_turn),
                             )
                         })
                 })
@@ -24039,10 +24127,16 @@ impl Inner {
             };
             if let Some((dispatch, attempt)) = held_completion {
                 drop(record);
-                held.push_back(event);
                 #[cfg(test)]
                 dispatch.note_held_event();
-                held_owner = Some((dispatch, attempt));
+                claim_held_owner(
+                    &mut held_owner,
+                    &mut held,
+                    &mut held_counted,
+                    dispatch,
+                    attempt,
+                );
+                held.push_back(event);
                 continue;
             }
             // A turn whose prompt is not on the wire yet cannot own this
@@ -24056,12 +24150,14 @@ impl Inner {
             // (and journal a delta under a turn that never ran). A turn whose
             // prompt was claimed but not written is handled where its write
             // fails: nothing it collected can be its own then
-            // (`RequeueReason::WriteFailed`).
+            // (`RequeueReason::WriteFailed`). A session started for this very
+            // turn has no finished turn, so what it reports first (the usage
+            // beside a limit on start) is applied to this turn.
             if record.active_turn_prompt_not_on_the_wire()
-                && !record
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.provider_inside)
+                && !record.active.as_ref().is_some_and(|active| {
+                    active.provider_inside
+                        || active.dispatch.startup_report(generation, finished_a_turn)
+                })
                 && matches!(
                     &event,
                     HarnessEvent::TextDelta { .. }
@@ -28572,6 +28668,7 @@ mod tests {
     mod secrets;
     mod session_cleanup;
     mod session_lifetime;
+    mod startup_report;
     mod suggestions;
     mod watchdog;
     mod write_path;

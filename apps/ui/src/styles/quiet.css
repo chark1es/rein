@@ -8332,6 +8332,21 @@ dl.q-tool-io-in {
   color: var(--fg);
   overflow-wrap: anywhere;
 }
+/* A risk to read before the yes (plain ws:// off this computer): the
+   warning tone on its own soft fill, quieter than an error. */
+.q-ac-offer-warning {
+  display: flex;
+  gap: 8px;
+  margin: 2px 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.q-ac-offer-warning .q-icon {
+  flex: none;
+  margin-top: 3px;
+}
 /* A long name in another language wraps inside the card, never past it. */
 .q-ac-offer .q-ac-note-acts .q-btn {
   height: auto;
@@ -8956,12 +8971,11 @@ html.q-scanning #root {
   background: var(--line-2);
 }
 /* Over an empty top strip (the right panel's, or a headerless pane's) there
-   is nothing to set apart. */
-.q-app:has(
-    .q-rp:not(.q-rp-max > .q-rp),
-    .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child
-  )
-  .q-winctl-sep {
+   is nothing to set apart. AppShell marks the panel beside the thread and
+   WindowControls a headerless pane: a `:has()` on `.q-app` would restyle much
+   of the app on every insertion in the thread (WP32). */
+.q-app[data-panel="beside"] .q-winctl-sep,
+.q-winctl[data-bare-pane] .q-winctl-sep {
   display: none;
 }
 .q-winctl-btn {
@@ -9080,15 +9094,16 @@ html.q-scanning #root {
    leaves beside the 48px rail otherwise. A page header reads it in its own
    rule; a headerless pane gets the top strip below. lightsRoom.sweep.test.ts
    renders every screen in Chromium, sidebar open and collapsed, and checks
-   that no control's box meets the room. */
-[data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) {
+   that no control's box meets the room. AppShell marks an open sidebar
+   (`data-sidebar`); the collapsed rail sits right before the pane host
+   (`.q-side-rail + .q-pane-host`, after `.q-pane-host` below). No
+   `:has()` on `.q-app`: it would restyle much of the app on every insertion
+   in the thread (WP32, styles/streamRestyle.sweep.test.ts). */
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:not([data-sidebar="open"]) {
   --q-lights-l: var(--chrome-inset-w);
 }
-[data-chrome="inset"]:not([data-fullscreen]) .q-app:has(.q-side-rail) {
-  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
-}
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side))
+  .q-app:not([data-sidebar="open"])
   :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head, .q-ph-nav) {
   padding-left: var(--q-lights-l);
 }
@@ -9109,7 +9124,7 @@ html.q-scanning #root {
    otherwise the main pane's while no panel is open beside it. */
 [data-chrome="controls"] .q-rp-max .q-rp-head,
 [data-chrome="controls"]
-  .q-app:not(:has(.q-rp:not(.q-rp-max > .q-rp)))
+  .q-app:not([data-panel="beside"])
   :is(.q-th-head, .q-pv-full-bar, .q-ph-nav) {
   padding-right: var(--chrome-controls-w);
 }
@@ -9188,14 +9203,14 @@ html.q-scanning #root {
    (the collapsed rail sits below the banners), under the macOS traffic
    lights: its content starts after them. */
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side))
+  .q-app:not([data-sidebar="open"])
   [data-slot="resizable-panel"]
   > .q-device-notice:first-child
   > .q-device-notice-row:first-child {
   padding-left: var(--chrome-inset-w);
 }
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side))
+  .q-app:not([data-sidebar="open"])
   [data-slot="resizable-panel"]
   > .q-banner:first-child {
   --q-top-banner-l: var(--chrome-inset-w);
@@ -9213,6 +9228,11 @@ html.q-scanning #root {
   flex: 1;
   min-width: 0;
   min-height: 0;
+}
+/* With the sidebar collapsed to its rail, the room left beside the 48px
+   rail (--q-lights-l above). */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail + .q-pane-host {
+  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
 }
 .q-pane-strip {
   display: none;
