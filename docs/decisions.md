@@ -16613,8 +16613,9 @@ Decisions:
   **Show earlier messages** line instead of adding a row, so turn indices used by the turn
   shortcuts and Find in thread do not move. It loads when it comes within 400 px of view, says
   when it is loading, and offers Try again after a failure instead of retrying in a loop. When
-  older turns arrive above a reader who is not following the end, the scroll moves by their
-  height, so the row being read stays put.
+  older turns arrive above a reader who is not following the end, the first row on screen is put
+  back at the same distance from the top, re-checked for a few frames while the new rows are
+  measured (their first layout uses the virtualizer's estimate), so the row being read stays put.
 
 Measured with `measure_long_thread_open` (2,000 turns, 60 deltas and one tool call each, framed
 pages of 256 KiB as over the relay): see the pull request for the numbers on the CI box.
