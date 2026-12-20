@@ -59,7 +59,7 @@ provider session — can only use a handoff.
 | Harness | Method | What it does |
 |---|---|---|
 | Codex | Native | On the next session start, resumes the thread and calls `thread/revert` before the removed prompt's own recorded provider turn. A later prompt's turn is never borrowed, because reverting before it would keep the edited message. |
-| Claude Code | Native | The next session resumes with `--resume-session-at <message id>`. Every prompt is sent through the tagged frame, and rein records the uuid of the **last kept chain entry**: the assistant reply before the removed prompt, or the kept prompt itself when its turn wrote no reply (stopped, or failed first). That flag is inclusive, so the boundary is the last kept message, never the removed prompt. |
+| Claude Code | Native | The next session resumes with `--resume-session-at <message id>`. Every prompt is sent through the tagged frame with a fresh uuid for each write (Claude skips a prompt whose uuid its transcript already holds, ADR-214), and rein records the uuid of the **last kept chain entry**: the assistant reply before the removed prompt, or the kept prompt itself when its turn wrote no reply (stopped, or failed first). A prompt Claude marked done without running never becomes that entry. That flag is inclusive, so the boundary is the last kept message, never the removed prompt. |
 | OpenCode, Antigravity, configured ACP agents | Handoff | These harnesses cannot truncate a live conversation through the protocol rein speaks. rein starts a fresh session and gives it a bounded handoff of the kept history, using the same builder as imported threads. |
 
 When no provider session exists yet (a thread whose first turn never started a
