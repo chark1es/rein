@@ -16875,6 +16875,101 @@ every resolved thread as open.
 - A required check that is configured but never runs keeps the PR pending, as it does on the forge.
 - One extra GitHub request per checks read, only when a cancelled check run is present.
 
+## ADR-227: Updates finish on their own, and nothing launches a half-installed tool
+
+**Status:** Accepted (2026-12-20). Amends ADR-138 (the install time limit) and ADR-161 (remote
+updates). Ports t3code #33896, #52014, #42171, #53561 and #55391.
+
+**Problem.** Three ways an update hurt the machine it ran on:
+
+- `reind update` and a remote "update this computer" failed on one transient GitHub error. The
+  release lookup and the three downloads each `bail!`ed on any non-success status or broken body,
+  so a 504 during a GitHub incident failed the update, and a machine nobody was at stayed on the
+  old version until someone noticed and pressed Retry. A connection that sent a few bytes every
+  29 seconds never hit the 30 s idle timeout and held the update for hours.
+- An agent-tool update was killed at 15 minutes. By then npm or Homebrew may have moved the
+  working CLI aside, so killing it partway could leave `claude`, `codex` or `opencode` missing on a
+  machine the person may only reach through rein. Homebrew's curl had no stall limit at all, so a
+  dead download ran into that kill.
+- A turn could launch the agent CLI while rein was replacing it. The update checked once, at its
+  start, that no turn ran on the harness, and nothing stopped a Send, a schedule, a workflow step
+  or a subagent that started afterwards from running a missing or half-written binary.
+
+### Decision
+
+1. **Release requests retry brief failures.** `ReleaseClient` retries the release metadata and
+   each download up to 3 times, waiting 2/4/8 s (or the server's `Retry-After` when that is
+   longer, capped at 60 s), after a 5xx, 429 or 408 answer or a body that broke off after the
+   headers. No answer at all, the idle timeout, any other 4xx and checksum failures fail at once.
+   A download keeps the bytes it has, the size the server gave and the file's validator (a strong
+   `ETag`, else `Last-Modified`), and resumes with `Range: bytes=<n>-` and `If-Range`. A `206` must
+   continue exactly there, to the end, with the same size and validator; anything else drops the
+   bytes and the retry starts over. A `200` (a changed file, or a server that ignores `Range`)
+   starts over in place. A `416` ends the download only when the held bytes are as long as the
+   known size; otherwise it starts over. A 404 or 403 is final whatever its body does. The signed
+   checksums still decide.
+2. **A trickle reconnects.** Each attempt measures bytes per 60 s window from its first byte.
+   Under 256 KiB in a window, it drops the connection and resumes with `Range` at once, without
+   using a retry. After 10 such reconnects, or when the server does not resume, it stops measuring
+   and lets the link finish at its own pace under the idle timeout.
+3. **An installer is never stopped partway.** At 15 minutes the update's log says it is still
+   running and that rein stops it only after 2 hours; the run goes on, holding the machine's
+   install slot. That 2-hour ceiling remains as a leak guard for an installer that hangs without
+   any network wait; only then is its tree killed, as before. Clients follow it: an update that
+   has logged anything waits for its `finished` up to the ceiling (plus 2 minutes) after its
+   latest line, and only an update that said nothing at all for 17 minutes reads as "stopped
+   reporting back". Clients already shipped still give up at 17 minutes; a later `finished`
+   still settles the row. Vendor installs keep their 15-minute limit.
+4. **Downloaders get their own stall limits.** A Homebrew upgrade runs with `HOMEBREW_CURLRC`
+   pointing at `<data dir>/homebrew-curlrc` (`connect-timeout = 30`, `speed-limit = 1`,
+   `speed-time = 120`), written once, atomically, owner-only, unless the person set
+   `HOMEBREW_CURLRC` themselves. curl then fails a stalled download and Homebrew exits through its
+   own error path with its locks released. npm (`fetch-timeout`, 5 minutes by default), pnpm and
+   Yarn already end a request that does not answer; rein does not lower npm's, because it bounds
+   the whole request, body included, and a large native package on a slow link would fail. A
+   stalled download's output (curl exit 28, npm `ESOCKETTIMEDOUT`, `network timeout`) reads as
+   `RegistryUnreachable`, an existing reason, so no client needs a new one.
+5. **An update gate.** `HarnessVersionService` closes a per-harness `UpdateGate` right before the
+   package manager runs and opens it once the result has been read. The update closes the gate
+   *before* its last turn check, and a turn is active before its session checks the gate, so
+   either the update sees the turn and is refused (`TurnRunning`), or the session sees the gate.
+   `ThreadManager`'s session start, the one path every Send, queued message, schedule, workflow
+   step and subagent takes to launch a CLI, takes a launch permit from the gate, waiting while its
+   harness is in it. Taking a permit and closing the gate are decided under one lock, and the
+   permit is held until the harness process has launched (or failed to), even when a Stop settled
+   the turn meanwhile: the update also refuses (`TurnRunning`) while a permit is out. Each turn the
+   startup carries waits against its own 15-minute deadline (a turn promoted into the waiting
+   startup starts its clock and its notice afresh, as `AdmissionClock` does for host pressure);
+   past it the turn fails, retryable, and the queue moves on. The wait notices a Stop or shutdown
+   every quarter second. Other harnesses start as usual. One daemon serves a machine, so the gate
+   is in process. Before the gate opens, the session starts' remembered installs are forgotten
+   (ADR-125), so the first session after the update reads the new CLI's version.
+6. **The wait is a notice, not a failure.** It travels as the existing `Error` event (no protocol
+   change), with the daemon's fixed wording ("… is being updated on this computer. This turn
+   starts once the update finishes."). Clients that know it (`threadErrors.ts`) show it as a quiet
+   line in the person's language, drop it once the turn has ended, and never mark the thread as
+   needing attention for it; the daemon never records it as a subagent's error. The timeout's
+   failure is translated too. Older clients show the wait as an error row.
+7. **Nothing asks a gated CLI what it can do.** A subagent's target check and
+   `subagent_capabilities` list a harness being updated as `updating`, with no models, without
+   running its `--version` or reading a model list that was never read: the check then checks
+   nothing, and the child's session waits at the gate.
+
+### Consequences
+
+- A real outage is reported up to ~14 s later than before, and a slow archive can be fetched in
+  several pieces.
+- A truly hung installer holds the machine's install slot, and new sessions of that harness, for
+  up to the ceiling. The tools keep working, and a daemon restart clears it.
+- Title and commit-message generation (`text_generation`) and an idle session that wakes during an
+  update are not gated: a follow-up. Vendor installs (`harness_setup`, ADR-116) keep their own
+  limit.
+- No protocol field: old clients see the same events, and show the wait as an error row.
+- A panic inside an update still ends it with a `finished`, and the harness leaves `running`.
+- Homebrew's curlrc is written only when the person has no `HOMEBREW_CURLRC` of their own, and at
+  an absolute path even when the daemon runs with a relative `--data-dir`. npm's idle timeout
+  (`EIDLETIMEOUT`) also reads as `RegistryUnreachable`.
+
 ## ADR-228: A session lives as long as the work inside it, and a limit after Stop does not resume
 
 **Status:** Accepted

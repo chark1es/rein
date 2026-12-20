@@ -127,6 +127,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
+  `reind update` or an update started from another device: rein retries it up to three times and
+  resumes a broken or very slow download where it left off. An agent-tool update that takes longer
+  than 15 minutes is no longer killed partway, which could leave the tool missing; Homebrew
+  downloads now give up on their own when the network stops. While Claude Code, Codex or OpenCode
+  is being updated, a new turn on that tool waits for the update to finish, and says so quietly in
+  your language, instead of starting a half-installed program; a thread that is just starting
+  holds an update off until its program is running. The app follows a slow update for as long as
+  rein lets it run (up to 2 hours) instead of giving up after 17 minutes (ADR-227).
 - **Full-screen programs keep working when you open a terminal on another device or it catches
   up.** Opening a running terminal, or a resync after falling behind, now restores the alternate
   screen (so the shell's scrollback survives vim, htop, less or an agent CLI and returns when it

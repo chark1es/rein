@@ -108,6 +108,7 @@ import {
   steerOldestQueued,
   steerQueuedMessage,
   store,
+  summaryAfter,
   syncQueueWithSummary,
   TAIL_TURNS,
   threadArrangeSupported,
@@ -3591,5 +3592,31 @@ describe("tail-first thread reads (ADR-229)", () => {
     expect(turnIds()).toEqual(allTurns);
     await loadEarlierUntil(threadId, () => false);
     expect(fake.request).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("a turn waiting for its CLI's update (ADR-227)", () => {
+  const error = (message: string, retryable: boolean) =>
+    ({ type: "error", thread_id: "thread_wait", message, hint: null, retryable }) as const;
+
+  it("does not ask for attention, while a real failure does", () => {
+    const summary = { ...threadSummary({ threadId: "thread_wait", host: "atlas" }) };
+    const waiting = summaryAfter(
+      summary,
+      error(
+        "Codex is being updated on this computer. This turn starts once the update finishes.",
+        false,
+      ),
+    );
+    expect(waiting.needs_attention).toBe(false);
+    expect(waiting).toBe(summary);
+    const failed = summaryAfter(
+      summary,
+      error(
+        "The Codex update on this computer is still running, so this turn did not start.",
+        true,
+      ),
+    );
+    expect(failed.needs_attention).toBe(true);
   });
 });
