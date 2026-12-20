@@ -443,8 +443,13 @@ where
 {
     let bytes = match read_verified().await {
         Ok(bytes) => Some(bytes),
-        Err(error) if download_again(error).await => read_verified().await.ok(),
-        Err(_) => None,
+        Err(error) => {
+            if download_again(error).await {
+                read_verified().await.ok()
+            } else {
+                None
+            }
+        }
     };
     match bytes {
         Some(bytes) => stop_and_install(bytes).await,
