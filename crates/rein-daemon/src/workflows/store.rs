@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS workflow_stops (
 "#;
 
 const ACTIVE: &str = "('queued', 'running', 'waiting')";
+/// The columns a run is read from. Reads name them rather than `*`: SQLite
+/// re-prepares a statement whose table changed after the connection read the
+/// schema (an upgrade adding `queued_at` on the writer while a reader holds
+/// the old schema), and a `*` that grew then has more columns than sqlx
+/// counted when it prepared it, which panics its worker thread (WP66).
+const RUN_COLUMNS: &str = "run_id, workflow, version, title, definition, trigger, payload, \
+    untrusted, status, step_index, detail, created_at, updated_at, finished_at";
 
 /// A storage failure, in words.
 #[derive(Debug)]
@@ -467,17 +474,20 @@ impl Store {
 
     /// One run.
     pub async fn run(&self, run_id: &WorkflowRunId) -> Result<Option<RunRow>> {
-        let row = sqlx::query("SELECT * FROM workflow_runs WHERE run_id = ?")
-            .bind(&run_id.0)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE run_id = ?"
+        ))
+        .bind(&run_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(run_from).transpose()
     }
 
     /// Every active run, oldest first.
     pub async fn active_runs(&self) -> Result<Vec<RunRow>> {
         let rows = sqlx::query(&format!(
-            "SELECT * FROM workflow_runs WHERE status IN {ACTIVE} ORDER BY created_at, run_id"
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE status IN {ACTIVE} \
+             ORDER BY created_at, run_id"
         ))
         .fetch_all(&self.pool)
         .await?;
@@ -495,7 +505,7 @@ impl Store {
             ""
         };
         let sql = format!(
-            "SELECT * FROM workflow_runs
+            "SELECT {RUN_COLUMNS} FROM workflow_runs
              WHERE (status IN {ACTIVE} {filter})
                 OR run_id IN (
                     SELECT run_id FROM workflow_runs
@@ -547,9 +557,10 @@ impl Store {
     /// is when a run was queued, so a retried run waits behind the runs
     /// already in line.
     pub async fn oldest_queued(&self, workflow: &str) -> Result<Option<RunRow>> {
-        let row = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workflow = ? AND status = 'queued' ORDER BY COALESCE(queued_at, created_at), run_id LIMIT 1",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE workflow = ? AND status = 'queued' \
+             ORDER BY COALESCE(queued_at, created_at), run_id LIMIT 1"
+        ))
         .bind(workflow)
         .fetch_optional(&self.pool)
         .await?;
