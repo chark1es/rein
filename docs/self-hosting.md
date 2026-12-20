@@ -161,8 +161,8 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_CORS_ORIGINS` | empty | Comma-separated browser origins. Empty disables CORS. Native clients do not need it. |
 | `REIN_CONNECT_WEB_DIR` | empty (`/srv/site` in `deploy/docker-compose.yml`) | Directory served at `/`, such as the built web UI or the website (ADR-071). Empty disables static serving. |
 | `REIN_CONNECT_OIDC_PROVIDERS` | `[]` | JSON array of provider objects (below). |
-| `REIN_CONNECT_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for rate limiting. Only behind a proxy that overwrites it. |
-| `REIN_CONNECT_FORWARDED_FOR_HOPS` | `1` | How many proxies in front of the relay append to `X-Forwarded-For`. With `REIN_CONNECT_TRUST_FORWARDED_FOR=true` the relay reads the client's address that many entries from the right, because entries further left are whatever the client sent. Behind a CDN and a reverse proxy (Cloudflare in front of Traefik) set `2`. |
+| `REIN_CONNECT_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for rate limiting. Only when every way into the relay passes through your proxies. |
+| `REIN_CONNECT_FORWARDED_FOR_HOPS` | `1` | How many proxies in front of the relay append to `X-Forwarded-For`. With `REIN_CONNECT_TRUST_FORWARDED_FOR=true` the relay reads the client's address that many entries from the right, because entries further left are whatever the client sent. Behind a CDN and a reverse proxy (Cloudflare in front of Traefik) set `2`. Every path into the relay must pass through exactly that many trusted proxies. |
 | `REIN_CONNECT_ALLOW_INSECURE` | `false` | Allow HTTP public URLs/issuers. Local development only. |
 | `REIN_CONNECT_SESSION_TTL_SECS` | `600` | rein access-token lifetime. |
 | `REIN_CONNECT_REFRESH_TTL_SECS` | `2592000` | Refresh-token lifetime (30 days). |
@@ -288,7 +288,13 @@ their source address and evade rate limits. When you trust it, set
 `REIN_CONNECT_FORWARDED_FOR_HOPS` to the number of proxies that append to the header (one
 reverse proxy: `1`; a CDN in front of it: `2`). The relay reads the entry that many from the
 right; reading the leftmost entry, as rein 2.7 and earlier did, trusted whatever the client
-sent. Rate limits key an IPv6 client by its /64, because one host may use any address in it.
+sent. Every way into the relay must pass through exactly that many trusted proxies: if the
+relay's port, or the reverse proxy behind a CDN, can also be reached directly, a client can
+add an entry of its own and choose the address the relay reads. Close those paths (firewall
+the origin to the CDN's ranges) or leave trust off. `deploy/docker-compose.yml`,
+`deploy/coolify.compose.yml` and the Helm chart (`config.forwardedForHops`) pass the setting
+through. Rate limits key an IPv6 client by its /64, because one host may use any address in
+it; the address stored with a sign-in is the client's own.
 
 To serve the web app from the relay, build it and put it at `app/` in the web directory:
 
@@ -393,11 +399,14 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   session was revoked or ran out. Apps and daemons reconnect as after any drop and sign in with a
   fresh token, or learn that their sign-in is gone. If the database cannot answer the check, no
   socket is closed for it.
-- **Slow database:** a relay socket's read loop never waits on Postgres (ADR-218). Session opens
-  are authorised in their own task, with the data sent right behind an open held for it and
-  delivered in order once the session is registered, and a computer's thread activity is turned
-  into alerts by a task of its own. A slow database delays a new session or an alert, never the
-  traffic of sessions that are already open.
+- **Slow database:** once a relay socket is up, its read loop never waits on a Postgres query
+  (ADR-218). Session opens are authorised in their own task, with the data sent right behind an
+  open held for it and delivered in order once the session is registered, even if the session is
+  closed and opened again meanwhile. At most half the database pool
+  (`REIN_CONNECT_DATABASE_MAX_CONNECTIONS`) checks opens at once. Each computer's thread
+  activity is turned into alerts by one task of its own, across reconnects, and a daemon's
+  hello is recorded by the socket's ordered writer. A slow database delays a new session or an
+  alert, never the traffic of sessions that are already open.
 - **Account deletion:** `DELETE /v1/me` with `{"confirm": "DELETE"}` deletes the caller's
   account in one transaction (ADR-068): identities, machines, devices and keys, sessions,
   pairings, presence, the provider refresh token, usage, account-limit snapshots, skill sync,
