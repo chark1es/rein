@@ -1,7 +1,11 @@
 import { Terminal } from "@xterm/xterm";
 import { describe, expect, it } from "vitest";
 
-import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
+import {
+  registerTerminalQueryHooks,
+  SNAPSHOT_ORDINAL_BASE,
+  TerminalQueryTracker,
+} from "./terminal-reply";
 
 type Handler = (value: never) => boolean;
 
@@ -748,60 +752,159 @@ describe("terminal query replies", () => {
     expect(await runViewer(dcs)).toEqual(dcsFirst);
   });
 
-  it("keeps an open colour query across a snapshot the way xterm does", async () => {
-    // Chunk 5 ends inside `OSC 10;?`. The early viewer gets the real BEL in
-    // chunk 6; the late viewer's chunk 6 is a resync snapshot whose leading
-    // ESC completes the same query. Both name it (5, 0), so the daemon writes
-    // one answer.
-    const open: ViewerChunk[] = [{ seq: 5, bytes: bytes("\x1b]10;?") }];
-    const early = await runViewer([...open, { seq: 6, bytes: bytes("\x07") }]);
-    const late = await runViewer([
-      ...open,
-      { seq: 6, bytes: bytes("\x1b[0m\x1b[H"), resync: true },
-    ]);
-    expect(early).toEqual([{ position: 5, ordinal: 0 }]);
-    expect(late).toEqual(early);
+  it("abandons a query left open before a snapshot and answers the one its tail reopens once", async () => {
+    // A reconnect keeps the same xterm: `reset()` keeps its parser, so it is
+    // still inside the DCS or OSC chunk 5 left open. The snapshot starts with
+    // CAN, which xterm aborts the sequence on without answering, and ends
+    // with the same unfinished query, which the real terminator in chunk 6
+    // completes: one answer, named from the carried range (ADR-197).
+    for (const [open, end] of [
+      ["\x1bP$qm", "\x1b\\"],
+      ["\x1b]10;?", "\x07"],
+    ] as const) {
+      const chunk5 = bytes(`\x1b[5n${open}`);
+      const early = await runViewer([
+        { seq: 5, bytes: chunk5 },
+        { seq: 6, bytes: bytes(end) },
+      ]);
+      expect(early, open).toEqual([
+        { position: 5, ordinal: 0 },
+        { position: 5, ordinal: 1 },
+      ]);
+      const late = await runViewer([
+        { seq: 5, bytes: chunk5 },
+        { seq: 5, bytes: snapshotWithTail(open), resync: true },
+        { seq: 6, bytes: bytes(end) },
+      ]);
+      expect(late, open).toEqual([
+        { position: 5, ordinal: 0 },
+        { position: 5, ordinal: SNAPSHOT_ORDINAL_BASE },
+      ]);
+      // Led by ESC instead, xterm ends the stale sequence and answers it at
+      // the snapshot, then answers the reopened one again.
+      const escLed = await runViewer([
+        { seq: 5, bytes: chunk5 },
+        { seq: 5, bytes: bytes(`\x1b[0m\x1b[Hrein$ ${open}`), resync: true },
+        { seq: 6, bytes: bytes(end) },
+      ]);
+      expect(escLed, open).toHaveLength(3);
+    }
   });
 
-  it("keeps a split DECRQSS across a snapshot the way xterm does", async () => {
-    // Chunk 5 ends inside `DCS $ q m`. xterm reports DECRQSS when the DCS is
-    // ended, by the real ST for the early viewer or by the snapshot's leading
-    // ESC for the late one; both name the chunk that carried `ESC P`.
-    const open: ViewerChunk[] = [{ seq: 5, bytes: bytes("\x1bP$qm") }];
-    const early = await runViewer([...open, { seq: 6, bytes: bytes("\x1b\\") }]);
-    const late = await runViewer([
-      ...open,
-      { seq: 6, bytes: bytes("\x1b[0m\x1b[H"), resync: true },
+  it("names a query a snapshot carried apart from the chunk's other queries", async () => {
+    // Chunk 5 is `ESC[5n ESC[6` and chunk 6 is `n ESC[c`. A viewer seeded
+    // from the snapshot at 5 never saw the status query, so it cannot count
+    // the cursor query's ordinal in chunk 5; it names it from the carried
+    // range. Under the daemon's rules (ADR-192, and the session.rs test
+    // `a_query_a_snapshot_carried_is_answered_once_by_whoever_parsed_it`)
+    // that identity gives way to the raw viewer while it is attached and
+    // never collides with the status answer once it has gone.
+    const chunks: ViewerChunk[] = [
+      { seq: 5, bytes: bytes("\x1b[5n\x1b[6") },
+      { seq: 6, bytes: bytes("n\x1b[c") },
+    ];
+    const raw = await runViewer(chunks);
+    expect(raw).toEqual([
+      { position: 5, ordinal: 0 },
+      { position: 5, ordinal: 1 },
+      { position: 6, ordinal: 0 },
     ]);
-    expect(early).toEqual([{ position: 5, ordinal: 0 }]);
-    expect(late).toEqual(early);
+    const late = await runViewer([
+      { seq: 5, bytes: snapshotWithTail("\x1b[6"), resync: true },
+      { seq: 6, bytes: bytes("n\x1b[c") },
+    ]);
+    expect(late).toEqual([
+      { position: 5, ordinal: SNAPSHOT_ORDINAL_BASE },
+      { position: 6, ordinal: 0 },
+    ]);
+
+    // The daemon's arbitration, for both layouts: every query is written once.
+    const arbitrate = (rawLeavesAfterFirst: boolean) => {
+      const written = new Set<string>();
+      const write = (reply: { position: number; ordinal: number }, fromLate: boolean) => {
+        const rawAttached = !rawLeavesAfterFirst || written.size === 0;
+        // Position 5 is in the late viewer's snapshot only.
+        if (fromLate && reply.position <= 5 && rawAttached) return;
+        written.add(`${reply.position}:${reply.ordinal}`);
+      };
+      if (rawLeavesAfterFirst) {
+        const [status] = raw;
+        if (status) write(status, false);
+        for (const reply of late) write(reply, true);
+      } else {
+        for (const reply of [...late, ...raw]) write(reply, late.includes(reply));
+      }
+      return written.size;
+    };
+    expect(arbitrate(false)).toBe(3);
+    expect(arbitrate(true)).toBe(3);
   });
 
-  it("keeps a split UTF-8 character across a snapshot the way xterm does", async () => {
-    // Chunk 5 carries only the lead byte of U+009B. The early viewer completes
-    // it with chunk 6; the late viewer's snapshot starts with the continuation
-    // byte, and xterm's decoder is not reset by `term.reset()`, so it sees the
-    // same C1 CSI. A tracker that flushed its decoder at the snapshot would
-    // drop the lead and never name the query.
+  it("names a split C1 opener a snapshot carried from the carried range", async () => {
+    // Chunk 5 asks for status, then ends on the lead byte of U+009B; the
+    // snapshot at 5 ends on that byte too. The raw viewer names the cursor
+    // query (5, 1); the late viewer cannot count to 1, so it names it from
+    // the carried range.
+    const chunk5 = concat(bytes("\x1b[5n"), Uint8Array.of(0xc2));
+    const chunk6 = concat(Uint8Array.of(0x9b), bytes("6n"));
     const early = await runViewer([
-      { seq: 5, bytes: Uint8Array.of(0xc2) },
-      { seq: 6, bytes: concat(Uint8Array.of(0x9b), bytes("6n")) },
+      { seq: 5, bytes: chunk5 },
+      { seq: 6, bytes: chunk6 },
+    ]);
+    expect(early).toEqual([
+      { position: 5, ordinal: 0 },
+      { position: 5, ordinal: 1 },
     ]);
     const late = await runViewer([
-      { seq: 5, bytes: Uint8Array.of(0xc2) },
-      { seq: 6, bytes: concat(Uint8Array.of(0x9b), bytes("6n")), resync: true },
+      { seq: 5, bytes: concat(snapshotWithTail(""), Uint8Array.of(0xc2)), resync: true },
+      { seq: 6, bytes: chunk6 },
     ]);
-    expect(early).toEqual([{ position: 5, ordinal: 0 }]);
-    expect(late).toEqual(early);
+    expect(late).toEqual([{ position: 5, ordinal: SNAPSHOT_ORDINAL_BASE }]);
 
-    // A snapshot that leads with a real ESC is not a continuation: xterm
-    // discards the dangling lead and no query exists in it.
+    // The snapshot's CAN discards a lead byte left dangling before it.
     expect(
       await runViewer([
         { seq: 5, bytes: Uint8Array.of(0xc2) },
-        { seq: 6, bytes: bytes("\x1b[0m\x1b[H"), resync: true },
+        { seq: 6, bytes: snapshotWithTail(""), resync: true },
+        { seq: 7, bytes: chunk6 },
       ]),
     ).toEqual([]);
+  });
+
+  it("acts on encoded C1 controls inside a title, which the snapshot tail follows", async () => {
+    // xterm decodes UTF-8 before it parses, so U+009C ends the title and
+    // U+009B starts a cursor query. rein-vt's tail scan follows xterm here
+    // (its `encoded_c1_controls_end_and_start_sequences_as_in_xterm` test),
+    // so a snapshot never replays the finished query.
+    const term = new Terminal({ cols: 80, rows: 24 });
+    const answers: string[] = [];
+    const onData = term.onData((data) => answers.push(data));
+    try {
+      await parse(term, bytes("\x1b]2;foo\u009c\u009b6n"));
+      expect(answers).toEqual(["\x1b[1;1R"]);
+    } finally {
+      onData.dispose();
+      term.dispose();
+    }
+  });
+
+  it("keeps an oversized ESC sequence inert the way xterm does", async () => {
+    // Past 4 KiB rein-vt keeps `ESC ( SP` of a charset designation: two
+    // intermediates, which no handler takes. Keeping `ESC (` alone would let
+    // the next `0` select line drawing where the live viewer prints text.
+    const line = async (...writes: string[]) => {
+      const term = new Terminal({ cols: 80, rows: 24 });
+      try {
+        for (const data of writes) await parse(term, data);
+        return term.buffer.active.getLine(0)?.translateToString(true) ?? "";
+      } finally {
+        term.dispose();
+      }
+    };
+    const live = await line(`\x1b(${" ".repeat(4_095)}`, "0qqqq");
+    expect(live).toBe("qqqq");
+    expect(await line("\x1b( ", "0qqqq")).toBe(live);
+    expect(await line("\x1b(", "0qqqq")).not.toBe(live);
   });
 
   it("aborts an OSC identifier at the first non-digit like xterm", async () => {
@@ -992,12 +1095,19 @@ const FUZZ_SEEDS = Array.from({ length: 2000 }, (_, index) => index);
 const RESYNC_FUZZ_SEEDS = Array.from({ length: 500 }, (_, index) => index);
 
 /**
- * A resync snapshot's real shape: a reset, a home cursor and rendered text.
+ * A resync snapshot's real shape: CAN, a reset, a home cursor and rendered
+ * text.
  *
- * The leading `ESC[0m` matters: xterm's reset keeps the escape parser, so a
- * chunk that ended inside an OSC or DCS query is completed by these bytes.
+ * The leading CAN matters: xterm's reset keeps the escape parser, so a chunk
+ * that ended inside an OSC or DCS query would be completed by a leading ESC.
+ * CAN abandons it instead (ADR-197).
  */
-const RESYNC_SNAPSHOT = bytes("\x1b[0m\x1b[Hrein$ ls\x1b[0m");
+const RESYNC_SNAPSHOT = bytes("\x18\x1b[0m\x1b[Hrein$ ls\x1b[0m");
+
+/** A snapshot shaped as rein-vt renders one, ending with `tail`. */
+function snapshotWithTail(tail: string): Uint8Array {
+  return bytes(`\x18\x1b[0m\x1b[Hrein$\x1b[0m\x1b[7G${tail}`);
+}
 
 /** A small deterministic PRNG (mulberry32). */
 function seededRandom(seed: number): () => number {
