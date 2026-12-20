@@ -3692,7 +3692,7 @@ impl Connection {
             {
                 crate::threads::action_ledger::Claim::Run(running) => break running,
                 crate::threads::action_ledger::Claim::Done(outcome) => {
-                    return outcome_frame(id, outcome, self.frame_limit());
+                    return outcome_frame(id, *outcome, self.frame_limit());
                 }
                 crate::threads::action_ledger::Claim::Wait(mut first) => {
                     // Closed when the first copy finished or was cut off.

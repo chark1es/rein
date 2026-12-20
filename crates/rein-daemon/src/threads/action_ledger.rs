@@ -31,7 +31,7 @@ enum State {
     /// The first copy is running; the receiver closes when it finishes or is
     /// cut off.
     Running(watch::Receiver<()>),
-    Done(Outcome),
+    Done(Box<Outcome>),
 }
 
 struct Entry {
@@ -53,7 +53,7 @@ pub(crate) enum Claim {
     /// It is the first: run it, then [`Running::finish`] with the answer.
     Run(Running),
     /// An earlier copy ran: answer with what it answered.
-    Done(Outcome),
+    Done(Box<Outcome>),
     /// An earlier copy is still running: wait for the receiver to close, then
     /// claim again.
     Wait(watch::Receiver<()>),
@@ -127,7 +127,7 @@ impl Running {
     /// waiting.
     pub(crate) fn finish(mut self, outcome: &Outcome) {
         if let Some(entry) = lock(&self.ledger).entries.get_mut(&self.key) {
-            entry.state = State::Done(outcome.clone());
+            entry.state = State::Done(Box::new(outcome.clone()));
         }
         self.finished = true;
     }
@@ -158,7 +158,7 @@ mod tests {
         first.finish(&Ok(ResponseBody::Ack));
         assert!(matches!(
             claim(&ledger, "d/a".into(), "pin".into()),
-            Claim::Done(Ok(ResponseBody::Ack))
+            Claim::Done(ref outcome) if matches!(**outcome, Ok(ResponseBody::Ack))
         ));
         // Another request under the same id is refused.
         assert!(matches!(
@@ -186,7 +186,7 @@ mod tests {
         assert!(waiting.changed().await.is_err());
         assert!(matches!(
             claim(&ledger, "d/a".into(), "pin".into()),
-            Claim::Done(Ok(ResponseBody::Ack))
+            Claim::Done(ref outcome) if matches!(**outcome, Ok(ResponseBody::Ack))
         ));
     }
 
