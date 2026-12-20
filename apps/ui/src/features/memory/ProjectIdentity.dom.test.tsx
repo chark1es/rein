@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MemoryRequest, ResponseBody } from "@/gen";
+import type { InstructionLayer, InstructionsRequest, MemoryRequest, ResponseBody } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -38,15 +38,19 @@ vi.mock("@/lib/store/appStore", () => ({
 const screenSize = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }));
 
+import { LayerEditor } from "@/features/instructions/LayerEditor";
+import { setInstructionsRequesterForTests } from "@/features/instructions/store";
+import type { ReinClient } from "@/lib/client/client";
 import { MemoryPage } from "./MemoryPage";
 import {
   applyMemoryEvent,
+  loadMemorySettings,
   resetMemoryStoreForTests,
   saveMemorySettings,
   setMemoryRequesterForTests,
 } from "./store";
 
-await ensureNamespaces(["memory"]);
+await ensureNamespaces(["memory", "instructions"]);
 
 const REIN = "git:3f9a1c0e7d2b4a6f8e1c3b5d7f9a1c0e7d2b4a6f";
 const CONNECT = "git:8b2e4d6f0a1c3e5f7b9d2a4c6e8f0b1d3f5a7c9e";
@@ -90,6 +94,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   setMemoryRequesterForTests(null);
+  setInstructionsRequesterForTests(null);
   resetMemoryStoreForTests();
 });
 
@@ -147,12 +152,19 @@ describe("project identity on the Memory page", () => {
   it("dismisses a suggestion, and a device without admin cannot merge", async () => {
     backend.hints = [{ kind: "merge", subject: CONNECT, target: REIN }];
     await turnOn();
-    // The page reads settings when it opens: this device holds approve only.
+    // This device holds approve only: settings say so on the next read.
     backend.editable = false;
+    await act(async () => {
+      await loadMemorySettings();
+    });
     render(<MemoryPage path="/memory" />);
-    const list = await screen.findByRole("list", { name: "Project suggestions" });
-    await waitFor(() => expect(within(list).queryByRole("button", { name: "Merge" })).toBeNull());
-    fireEvent.click(within(list).getByRole("button", { name: "Not now" }));
+    await screen.findByRole("list", { name: "Project suggestions" });
+    // The list re-renders once the settings arrive: query it fresh each time.
+    const suggestions = () => screen.getByRole("list", { name: "Project suggestions" });
+    await waitFor(() =>
+      expect(within(suggestions()).queryByRole("button", { name: "Merge" })).toBeNull(),
+    );
+    fireEvent.click(within(suggestions()).getByRole("button", { name: "Not now" }));
     await waitFor(() =>
       expect(projectActions()).toEqual([
         {
@@ -202,5 +214,58 @@ describe("project identity on the Memory page", () => {
     for (const locale of [es, ja, zh]) {
       expect(names(locale)).toEqual(names(en));
     }
+  });
+});
+
+describe("a merged project's instruction layers", () => {
+  it("flags two layers and merges the other into this one", async () => {
+    const puts: InstructionsRequest[] = [];
+    let head: InstructionLayer = {
+      project: { project_id: REIN, name: "rein" },
+      body: "Use pnpm.",
+      inherit_global: true,
+      revision: 2,
+      updated_at: "2026-12-19T10:00:00Z",
+      merged_layers: [
+        { project: { project_id: CONNECT, name: "rein-connect" }, body: "Use bun.", revision: 1 },
+      ],
+    };
+    setInstructionsRequesterForTests(async (request) => {
+      if (request.type === "get") return { type: "instruction_layer", layer: head };
+      if (request.type !== "put") throw new Error(`unexpected ${request.type}`);
+      puts.push(request);
+      if (request.layer.kind === "project" && request.layer.project_id === REIN) {
+        head = { ...head, body: request.body, revision: head.revision + 1, merged_layers: [] };
+        return { type: "instruction_put", outcome: { outcome: "saved", layer: head } };
+      }
+      return {
+        type: "instruction_put",
+        outcome: { outcome: "saved", layer: { ...head, body: "", revision: 2 } },
+      };
+    });
+    render(
+      <LayerEditor
+        client={client as unknown as ReinClient}
+        layer={{ kind: "project", project_id: REIN }}
+        project
+        label="This project"
+        placeholder=""
+        editable
+      />,
+    );
+    expect(await screen.findByText(/This merged project has two instruction layers/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Merge them here" }));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[0]).toMatchObject({
+      layer: { kind: "project", project_id: REIN },
+      body: "Use pnpm.\n\nUse bun.",
+      base_revision: 2,
+    });
+    expect(puts[1]).toMatchObject({
+      layer: { kind: "project", project_id: CONNECT },
+      body: "",
+      base_revision: 1,
+    });
+    await waitFor(() => expect(screen.queryByText(/two instruction layers/)).toBeNull());
   });
 });

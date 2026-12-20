@@ -12,7 +12,7 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatDateTime, formatNumber } from "@/lib/i18n";
+import { formatDateTime, formatList, formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
@@ -215,7 +215,7 @@ export function LayerEditor({
         <div className="q-ins-note" role="status">
           <span>
             {t("editor.twoLayers", {
-              names: merged.map((other) => other.project.name).join(", "),
+              names: formatList(merged.map((other) => other.project.name)),
             })}
           </span>{" "}
           {editable ? (
