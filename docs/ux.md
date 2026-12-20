@@ -165,9 +165,16 @@ what it refuses and how links leave it are in [html-preview.md](html-preview.md)
 | Right panel | Third column or hidden | Overlay | `Changes \| Subagents \| Preview` sheet |
 | Settings | Takes over the sidebar | Takes over the sidebar | Pushed page |
 
+### Following the newest output
+
+The thread view follows its end while you are there: any size change below (new output, the composer growing, an image decoding, a code block highlighting after the reply ends) brings the end back into sight. It stops following on your intent, not a distance: a wheel or finger moving up, Page Up, Home, Arrow Up or Shift+Space in the thread, or dragging the scrollbar up. Reaching the end again, End, or **Jump to latest** (a small button above the composer while you are away from the end) follows again. Find in thread and the turn shortcuts stop following too, so the next token does not pull you away from what they showed.
+
+A fork or a side chat that takes a moment opens only if you are still where you started it. Otherwise it waits in the list, and a toast offers to open it.
+
 ### Persistence
 
 - Last route, last thread, last tab, list scroll position, context tab, pane widths and theme persist per device.
+- Device settings saved as one value (shortcuts, notification switches, the sidebar's project order and sorts, thread row items, tool call modes) save on top of what is stored now, not a copy read at load, and follow another tab's change, so two tabs of the web app never erase each other's settings.
 - Pane widths are per form factor, not global: a user can have a wide list on desktop and a default list on tablet.
 - Selection is restored only if the object still exists.
 

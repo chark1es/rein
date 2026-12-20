@@ -386,6 +386,64 @@ describe("loadThread", () => {
       .flatMap((item) => (item.kind === "message" ? [item.text] : []));
     expect(texts).toEqual(["first page", "second page"]);
   });
+
+  it("shows a send accepted during a rebuild once, not again below the transcript", async () => {
+    const threadId = "rebuilt_thread";
+    const summary = threadSummary({ threadId, host: "page_host" });
+    const sent = {
+      seq: 4,
+      event: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: "turn-4",
+        item: {
+          kind: "message",
+          item_id: "item_client_sent",
+          role: "user",
+          text: "ship it",
+          attachments: [],
+        },
+      },
+    };
+    // On screen: the accepted send, and its live event held during the load.
+    store.setState({
+      ...getState(),
+      logs: {
+        ...getState().logs,
+        [threadId]: {
+          ...createThreadLog(),
+          loaded: true,
+          pending: [
+            {
+              id: "item_client_sent",
+              text: "ship it",
+              attachments: [],
+              at: "2026-12-19T10:00:00.000Z",
+              sending: false,
+            },
+          ],
+          held: [sent as never],
+        },
+      },
+    });
+    // The page already carries the journaled message.
+    fake.request.mockResolvedValueOnce({
+      type: "thread",
+      summary,
+      events: [sent],
+      next_seq: 4,
+      more: false,
+    });
+
+    await loadThread(threadId, 0, { fresh: true });
+
+    const log = getState().logs[threadId];
+    expect(log?.pending).toEqual([]);
+    const copies = (log?.turns ?? [])
+      .flatMap((turn) => turn.items)
+      .filter((item) => item.kind === "message" && item.text === "ship it");
+    expect(copies).toHaveLength(1);
+  });
 });
 
 describe("a create reply and a generated title in either order", () => {
@@ -585,6 +643,65 @@ describe("forkThread", () => {
       turn_id: "turn_1",
     });
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
+  });
+
+  /** A fork request the test answers when it chooses. */
+  function holdFork(threadId = "thread_fork") {
+    const fork = threadSummary({ threadId, host: "fork_host" });
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fake.request.mockImplementation(async (raw: unknown) => {
+      const request = raw as { type: string };
+      if (request.type === "fork_thread") {
+        await held;
+        return { type: "thread_forked", thread_id: threadId, summary: fork };
+      }
+      if (request.type === "get_thread") {
+        return { type: "thread", summary: fork, events: [], next_seq: 0, more: false };
+      }
+      return { type: "ack" };
+    });
+    return () => release();
+  }
+
+  it("leaves the person where they went when the fork arrives late, and offers it", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const forking = forkThread("thread_source", "turn_1");
+    // The person opens another thread while the fork is still being made.
+    navigate({ kind: "thread", threadId: "thread_other" });
+    release();
+    expect(await forking).toBe(true);
+
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_other" });
+    // The fork is in the list, and a toast opens it.
+    expect(getState().threads.thread_fork).toBeDefined();
+    const entry = toast.getHistory().at(-1) as {
+      title?: unknown;
+      action?: { label: string; onClick: () => void };
+    };
+    expect(entry.title).toBe("Fork ready");
+    entry.action?.onClick();
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
+  });
+
+  it("makes one fork for a double press", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const first = forkThread("thread_source", "turn_1");
+    const second = forkThread("thread_source", "turn_1");
+    release();
+    expect(await first).toBe(true);
+    expect(await second).toBe(false);
+    const forks = fake.request.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === "fork_thread",
+    );
+    expect(forks).toHaveLength(1);
+    // Once it is made, the same turn can be forked again.
+    holdFork("thread_fork_2")();
+    expect(await forkThread("thread_source", "turn_1")).toBe(true);
   });
 
   it("names the problem when the turn is still running", async () => {
@@ -2465,6 +2582,16 @@ describe("the send outbox (ADR-093)", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("says a message is too long instead of sending one the daemon would refuse", async () => {
+    fake.request.mockResolvedValue(accepted);
+    const outcome = await sendMessage(threadId, "x".repeat(9 * 1024 * 1024));
+
+    expect(outcome).toBe("failed");
+    expect(sends()).toHaveLength(0);
+    expect(pending()).toHaveLength(0);
+    expect(lastToast()?.title).toMatch(/too long to send/);
   });
 
   it("holds a message sent while offline and sends it once on reconnect", async () => {

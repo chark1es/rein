@@ -398,6 +398,65 @@ describe("draft store", () => {
     expect(store.readThreadDraft("host_a", "t4")).toBe("four");
   });
 
+  it("gives up the spare file copies kept with attachment trays before draft text", () => {
+    // A store full of trays whose committed files kept spare byte copies.
+    const stored = new Map<string, string>();
+    const spare = "x".repeat(4_000);
+    for (const tray of ["a", "b", "c", "d"]) {
+      stored.set(
+        `rein.attachments.v1.thread%3A${tray}`,
+        JSON.stringify({
+          updatedAt: 1_000,
+          items: [
+            {
+              key: `att-${tray}`,
+              name: "shot.png",
+              mime: "image/png",
+              size: 3_000,
+              blob: { id: tray.repeat(64), name: "shot.png", mime: "image/png", size: 3_000 },
+              data: spare,
+            },
+          ],
+        }),
+      );
+    }
+    // Room for what is stored and a little more, as a full origin has.
+    const quota = [...stored.values()].reduce((sum, value) => sum + value.length, 0) + 500;
+    const storage: DraftStorage = {
+      getItem: (key) => stored.get(key) ?? null,
+      setItem: (key, value) => {
+        const others = [...stored].reduce(
+          (sum, [other, text]) => (other === key ? sum : sum + text.length),
+          0,
+        );
+        if (others + value.length > quota) throw new Error("QuotaExceededError");
+        stored.set(key, value);
+      },
+      removeItem: (key) => {
+        stored.delete(key);
+      },
+      key: (index) => [...stored.keys()][index] ?? null,
+      get length() {
+        return stored.size;
+      },
+    };
+    const store = createDraftStore(storage);
+    const reply = "a long reply ".repeat(300);
+
+    store.writeThreadDraft("host_a", "t5", reply);
+    store.flush();
+
+    // The text reached storage, not only memory: it survives a reload.
+    expect(createDraftStore(storage).readThreadDraft("host_a", "t5")).toBe(reply);
+    // The trays keep their references, so the files still go by id.
+    for (const [key, value] of stored) {
+      if (!key.startsWith("rein.attachments.v1.")) continue;
+      const [item] = (JSON.parse(value) as { items: Record<string, unknown>[] }).items;
+      expect(item?.blob).toBeDefined();
+      expect(item?.data).toBeUndefined();
+    }
+  });
+
   it("does not count a quota-failed write against the cap", () => {
     const stored = new Map<string, string>();
     const quotaKey = threadKey("host_a", "t3");

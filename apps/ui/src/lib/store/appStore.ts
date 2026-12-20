@@ -71,6 +71,7 @@ import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
+import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
@@ -141,6 +142,7 @@ import {
   type PendingMessage,
   type StreamTurn,
   type ThreadLog,
+  withoutDeliveredPending,
 } from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
@@ -4562,8 +4564,9 @@ export async function loadThread(
       if (!page.more || pages > 10_000) {
         const current = getState();
         const onScreen = current.logs[threadId];
-        // A fresh log keeps the sends this device still has in flight.
-        if (fresh && onScreen) log = { ...log, pending: onScreen.pending };
+        // A fresh log keeps the sends this device still has in flight, but
+        // not one its pages already carried: that would show it twice.
+        if (fresh && onScreen) log = withoutDeliveredPending({ ...log, pending: onScreen.pending });
         const held = [...(onScreen?.held ?? [])].sort((left, right) => left.seq - right.seq);
         log = foldEvents(log, held);
         // More arrived than were held: what the log has is right but may stop
@@ -6812,6 +6815,12 @@ export async function sendMessage(
 ): Promise<SendResult> {
   const body = text.trim();
   if (!body && attachments.length === 0) return "failed";
+  // Over the daemon's frame limit it would only be refused: say so, keep the draft.
+  if (messageTooLong(body)) {
+    const words = tooLongError(body);
+    pushToast({ variant: "error", title: words.message, description: words.hint });
+    return "failed";
+  }
   // The thread's own computer (ADR-115): the message is sent through it and
   // its row is kept on its log, even after another computer comes to the
   // front (a send-and-next does that at once).
@@ -7619,6 +7628,15 @@ function untilCreateReconciled(key: MachineKey | null, tempId: ThreadId): Promis
  * A second call with a start id that is already running joins it.
  */
 export function startThread(input: CreateThreadInput): Promise<StartThreadResult> {
+  // Over the daemon's frame limit the start would only be refused.
+  if (messageTooLong(input.prompt)) {
+    const words = tooLongError(input.prompt);
+    pushToast({ variant: "error", title: words.message, description: words.hint });
+    return Promise.resolve({
+      ok: false,
+      error: { code: "invalid_request", message: words.message, hint: words.hint },
+    });
+  }
   const startId = input.startId ?? (startIdsSupported() ? newStartId() : undefined);
   if (startId === undefined) return runStart(input, undefined);
   const running = activeStarts.get(startId);
@@ -7890,6 +7908,14 @@ function failStart(
 export async function forkThread(threadId: ThreadId, turnId: string): Promise<boolean> {
   // A fork is made on the thread's own computer and opens there (ADR-115).
   const { key, threadId: own, client: app } = threadTarget(threadId);
+  // One press makes one fork: a second press (or the menu and the palette at
+  // once) while the first is still copying the transcript asks nothing more.
+  const flight = `${key ?? ""}\u0000${own}\u0000${turnId}`;
+  if (forksInFlight.has(flight)) return false;
+  forksInFlight.add(flight);
+  // Over the relay a fork can take seconds; a person who opened something
+  // else meanwhile stays there.
+  const mark = screenMark();
   try {
     if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
     const response = await app.request({
@@ -7899,7 +7925,10 @@ export async function forkThread(threadId: ThreadId, turnId: string): Promise<bo
     });
     if (response.type !== "thread_forked") return false;
     upsertThreadOn(key, response.summary);
-    openThread(idOn(key, response.thread_id));
+    openWhereStarted(mark, idOn(key, response.thread_id), {
+      title: i18n.t("shell:fork.ready"),
+      openLabel: i18n.t("shell:fork.open"),
+    });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
@@ -7909,7 +7938,42 @@ export async function forkThread(threadId: ThreadId, turnId: string): Promise<bo
       description: joinSentences([proto.message, proto.hint]),
     });
     return false;
+  } finally {
+    forksInFlight.delete(flight);
   }
+}
+
+/** The forks still being made, by computer, thread and turn. */
+const forksInFlight = new Set<string>();
+
+/**
+ * Where the person is: the computer in front and the route. A result that
+ * arrives late compares it with the mark taken when the action started.
+ */
+export function screenMark(state: AppState = getState()): string {
+  return JSON.stringify([state.focus ?? null, state.ui.route]);
+}
+
+/**
+ * Opens what a slow action made, if the person is still where they started
+ * it. Otherwise it waits in the list, and a toast offers to open it: a late
+ * result never pulls the person out of what they opened meanwhile.
+ */
+export function openWhereStarted(
+  mark: string,
+  threadId: ThreadId,
+  words: { title: string; openLabel: string },
+  open: () => void = () => openThread(threadId),
+): void {
+  if (screenMark() === mark) {
+    open();
+    return;
+  }
+  pushToast({
+    variant: "success",
+    title: words.title,
+    action: { label: words.openLabel, onClick: open },
+  });
 }
 
 export async function refreshHosts(): Promise<void> {

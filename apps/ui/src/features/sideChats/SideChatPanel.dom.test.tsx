@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store, visitThread } from "@/lib/store/appStore";
+import { focusMachine, getState, navigate, store, visitThread } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
 
@@ -28,6 +28,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   ensureThread: vi.fn(),
   visitThread: vi.fn(),
+  focusMachine: vi.fn(() => false),
 }));
 
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
@@ -354,6 +355,65 @@ describe("/btw in a thread's composer", () => {
     expect(extras.startSideChat).toHaveBeenCalledWith("parent", "t1", "why is CI red?");
   });
 
+  it("leaves the person where they went when the side chat starts late", async () => {
+    seed([summary(), summary({ thread_id: "other", title: "Another thread" })], {
+      parent: parentTurns,
+    });
+    navigate({ kind: "thread", threadId: "parent" });
+    let release: (id: string) => void = () => undefined;
+    extras.startSideChat.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const asking = sendAsSideChat(summary(), "/btw why is CI red?", true);
+    // The person opens another thread while the side chat starts.
+    navigate({ kind: "thread", threadId: "other" });
+    release("side_new");
+    expect(await asking).toBe("asked");
+
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "other" });
+    const shown = toasts.pushToast.mock.calls.at(-1)?.[0] as {
+      title: string;
+      action?: { onClick: () => void };
+    };
+    expect(shown.title).toBe("Side chat ready");
+    act(() => shown.action?.onClick());
+    expect(selectedSideChat("parent")).toBe("side_new");
+  });
+
+  it("brings the thread's computer back to the front when Open is pressed after a switch", async () => {
+    seed([summary()], { parent: parentTurns });
+    store.setState({ ...getState(), focus: "machine_a" });
+    navigate({ kind: "thread", threadId: "parent" });
+    let release: (id: string) => void = () => undefined;
+    extras.startSideChat.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const asking = sendAsSideChat(summary(), "/btw why is CI red?", true);
+    // Another computer comes to the front while the side chat starts.
+    store.setState({ ...getState(), focus: "machine_b" });
+    release("side_new");
+    expect(await asking).toBe("asked");
+
+    vi.mocked(focusMachine).mockImplementationOnce((key) => {
+      store.setState({ ...getState(), focus: key });
+      return true;
+    });
+    const shown = toasts.pushToast.mock.calls.at(-1)?.[0] as {
+      action?: { onClick: () => void };
+    };
+    act(() => shown.action?.onClick());
+    expect(focusMachine).toHaveBeenCalledWith("machine_a");
+    expect(getState().focus).toBe("machine_a");
+    expect(selectedSideChat("parent")).toBe("side_new");
+    expect(getState().ui.layout.panelTab).toBe("side-chat");
+  });
+
   it("opens the ask dialog for a bare /side", async () => {
     const seen: Array<string | null> = [];
     render(<AskProbe seen={seen} />);
@@ -436,6 +496,41 @@ describe("Ask a side question from another thread's menu", () => {
     expect(getState().ui.layout.panelOpen).toBe(true);
     expect(getState().ui.layout.panelTab).toBe("side-chat");
     expect(selectedSideChat("parent")).toBe("side_new");
+  });
+  it("brings the thread's computer back to the front when Open is pressed after a switch", async () => {
+    seed([summary()], { parent: parentTurns });
+    store.setState({ ...getState(), focus: "machine_a" });
+    navigate({ kind: "thread", threadId: "parent" });
+    let release: (id: string) => void = () => undefined;
+    extras.startSideChat.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          release = resolve;
+        }),
+    );
+    render(<ThreadExtrasDialogs />);
+    openSideChatAsk("parent");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Ask" }), {
+      target: { value: "why is CI red?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await vi.waitFor(() => expect(extras.startSideChat).toHaveBeenCalled());
+    // Another computer comes to the front while the side chat starts.
+    store.setState({ ...getState(), focus: "machine_b" });
+    await act(async () => release("side_new"));
+
+    vi.mocked(focusMachine).mockImplementationOnce((key) => {
+      store.setState({ ...getState(), focus: key });
+      return true;
+    });
+    const shown = toasts.pushToast.mock.calls.at(-1)?.[0] as {
+      action?: { onClick: () => void };
+    };
+    act(() => shown.action?.onClick());
+    expect(focusMachine).toHaveBeenCalledWith("machine_a");
+    expect(getState().focus).toBe("machine_a");
+    expect(selectedSideChat("parent")).toBe("side_new");
+    expect(getState().ui.layout.panelTab).toBe("side-chat");
   });
 });
 

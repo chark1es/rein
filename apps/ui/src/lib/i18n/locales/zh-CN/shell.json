@@ -76,7 +76,9 @@
     "ignoredMore_other": "另外 {{count, number}} 个"
   },
   "fork": {
-    "failed": "无法从这个回合分叉。"
+    "failed": "无法从这个回合分叉。",
+    "ready": "分叉已就绪",
+    "open": "打开"
   },
   "mcp": {
     "saveFailed": "无法保存 {{name}}。",
@@ -188,6 +190,10 @@
     "draftMoved": {
       "message": "这个草稿已移到另一台电脑。",
       "hint": "确认它在哪台电脑上开始，然后再按“开始”。"
+    },
+    "messageTooLong": {
+      "message": "这条消息太长，无法发送（{{size}}）。",
+      "hint": "一条消息最多 {{max}}。请把文本作为文件附加：粘贴到空的附件栏，或保存后再附加。"
     },
     "stopped": {
       "message": "客户端已停止。",

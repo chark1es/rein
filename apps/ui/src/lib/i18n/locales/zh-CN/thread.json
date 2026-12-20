@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "对话内容",
+    "jumpToLatest": "跳到最新",
     "sending": "正在发送…",
     "sent": "已发送",
     "waiting": "等待连接",
@@ -568,6 +569,8 @@
   },
   "sideChat": {
     "pick": "旁聊",
+    "ready": "旁聊已就绪",
+    "open": "打开",
     "newQuestion": "新的旁支问题",
     "none": "还没有旁聊",
     "openAsThread": "作为会话打开",
@@ -666,5 +669,9 @@
     "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
     "removeFailed": "请移除无法附加的附件。",
     "checking": "正在确认附件仍在这台电脑上…"
+  },
+  "attachmentsLeftOut": {
+    "title_other": "有 {{count, number}} 个文件未附加",
+    "description": "一条消息最多可附带 {{max}} 个附件。移除一个后才能再添加。"
   }
 }

@@ -5,10 +5,12 @@ import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { LazyImageAnnotator } from "./LazyMedia";
+import { useTileUrl } from "./tileImage";
 import { describeUploadFailure, formatBytes } from "./upload";
 import { type AttachmentDraft, takeAnnotateRequest } from "./use-attachments";
 import { useBlobUrl } from "./use-blob";
@@ -91,6 +93,8 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
   const percent = progressPercent(task);
   const busy = !task.invalid && task.snapshot.phase !== "done" && task.snapshot.phase !== "failed";
   const editable = canAnnotate(task);
+  // A phone tile shows a small copy, never the full photo (`tileImage.ts`).
+  const tileUrl = useTileUrl(task.file, task.previewUrl, useIsPhone());
   // The browser adds a screenshot and asks for the editor on it (ADR-148).
   useEffect(() => {
     if (editable && takeAnnotateRequest(task.key)) setEditing(true);
@@ -109,7 +113,11 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
             onClick={() => setEditing(true)}
             aria-label={t("attachments.annotate.open", { name: task.file.name })}
           >
-            <img src={task.previewUrl} alt="" />
+            {tileUrl ? (
+              <img src={tileUrl} alt="" />
+            ) : (
+              <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
+            )}
             <span className="q-att-edit-badge" aria-hidden>
               <PencilIcon className="q-icon s12" strokeWidth={2} />
             </span>
@@ -118,7 +126,11 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
       ) : (
         <span className="q-att-ic" aria-hidden>
           {task.previewUrl ? (
-            <img src={task.previewUrl} alt="" />
+            tileUrl ? (
+              <img src={tileUrl} alt="" />
+            ) : (
+              <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
+            )
           ) : task.restored?.mime.startsWith("image/") && task.thumbnail !== false && !failed ? (
             <RestoredThumbnail id={task.restored.id} />
           ) : failed ? (
