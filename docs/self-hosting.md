@@ -155,7 +155,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_DATABASE_URL` (or `DATABASE_URL`) | required | Postgres connection string. |
 | `REIN_CONNECT_DATABASE_MAX_CONNECTIONS` | `16` | Most Postgres connections the relay holds. |
 | `REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS` | `30` | Postgres cancels a statement that runs longer, so a hung query gives its connection back. `0` turns the limit off. Migrations run without it, and the retention sweep deletes in batches of 5,000 rows to stay inside it. |
-| `REIN_CONNECT_KEK` | required | 32 bytes, base64 or hex. Envelope-encrypts provider refresh tokens and the refresh-successor window (ADR-016). |
+| `REIN_CONNECT_KEK` | required | 32 bytes, base64 or hex. Envelope-encrypts provider refresh tokens, the refresh-successor window (ADR-016), synced skills, and phone alerts while they wait in `push_outbox` (ADR-219). |
 | `REIN_CONNECT_SIGNING_KEY` | generated per boot in self-hosted mode | 32-byte Ed25519 seed for rein access tokens. Required in hosted mode so sessions survive a restart. |
 | `REIN_CONNECT_MODE` | `self_hosted` | `self_hosted` or `hosted`. Hosted requires HTTPS and a stable signing key. |
 | `REIN_CONNECT_CORS_ORIGINS` | empty | Comma-separated browser origins. Empty disables CORS. Native clients do not need it. |
@@ -185,7 +185,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_APNS_TOPICS` | `dev.spwnd.rein,dev.h4rn.app` | Bundle ids an iPhone may register with; each phone's alerts go out under its own as the APNs topic. `REIN_CONNECT_APNS_TOPIC` is always allowed. |
 | `REIN_CONNECT_APNS_URL` | `https://api.push.apple.com` | APNs base URL; tests point it at a mock, and a development build needs `https://api.sandbox.push.apple.com`. |
 | `REIN_CONNECT_PUSH_GROUP_WINDOW_MS` | `1000` | Window that groups simultaneous transitions into one alert. |
-| `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` | `120` | Finished work older than this never alerts. |
+| `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` | `120` | Finished work older than this never alerts, and a finish a provider turned away is not tried again past this age (ADR-219). |
 | `REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS` | `120` | How long Connect waits for a relayed guest exchange's answer before forgetting the exchange. |
 | `REIN_CONNECT_RELAY_MAX_FRAME_BYTES` | `8388608` | Largest relay frame payload a device may send (8 MiB). The relay socket refuses a larger WebSocket message and closes; a larger decoded payload is answered `frame_too_large`. |
 | `REIN_CONNECT_RELAY_QUEUE_DEPTH` | `1024` | How many data frames (session data, guest requests and chunks) one relay socket may have waiting to be written. |
@@ -433,8 +433,13 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   after 30 days untouched. Removed devices are deleted 30 days after removal
   (`REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS`), with their keys, pairings and presence; their
   audit rows stay with the actor cleared. A computer goes once every device on it is gone or was
-  removed that long ago. Push registrations go once their device is removed, and when the app
-  has not renewed them in 270 days (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`). Audit rows are
+  removed that long ago. Push registrations go once their device is removed, once FCM or APNs
+  has refused their token three times over at least a day (ADR-219), and when the app
+  has not renewed them in 270 days (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`). Every alert is
+  written to `push_outbox` (sealed with the KEK) just before it is sent and deleted once
+  delivered, replaced or given up. It is tried for at most 10 minutes; a row whose time is up is
+  deleted the next time a relay's outbox loop looks (within 30 s while one runs, or when one
+  starts), so rows can outlast 10 minutes only while no relay is running. Audit rows are
   kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
   `0` keeps them while the account exists) and usage rows while the account exists unless
   `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your

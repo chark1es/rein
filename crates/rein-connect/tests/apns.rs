@@ -6,16 +6,18 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::{EncodePrivateKey, LineEnding};
-use rein_connect::apns::ApnsClient;
+
+use rein_connect::apns::{ApnsClient, ApnsHeaders};
 use rein_connect::config::Config;
 use rein_connect::push::PushMessage;
 use rein_connect::push::PushPlatform;
 use rein_connect::push::SendError;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn key_pem() -> String {
     let key = SigningKey::random(&mut rand_core::OsRng);
@@ -161,67 +163,127 @@ async fn a_gone_device_token_is_reported_for_deletion() {
 }
 
 #[tokio::test]
-async fn a_bad_device_token_is_not_enough_to_delete_the_row() {
-    // A development build pointed at the production host answers this for a
-    // token that is still valid elsewhere; keeping the row is safer.
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/3/device/mismatch"))
-        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-            "reason": "BadDeviceToken",
-        })))
-        .mount(&server)
-        .await;
-    let client = client(&server, true);
-    let error = client
-        .send("mismatch", &message().apns_payload())
-        .await
-        .expect_err("bad device token");
-    assert!(
-        matches!(error, SendError::Failed(ref reason) if reason.contains("BadDeviceToken")),
-        "{error:?}"
-    );
-}
-
-struct Flaky {
-    calls: AtomicUsize,
-}
-
-impl Respond for Flaky {
-    fn respond(&self, _request: &Request) -> ResponseTemplate {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            ResponseTemplate::new(429).set_body_json(serde_json::json!({
-                "reason": "TooManyRequests",
-            }))
-        } else {
-            ResponseTemplate::new(200)
-        }
+async fn a_bad_device_token_is_a_strike_not_a_deletion() {
+    // A development build pointed at the production host answers these for
+    // a token that is still valid elsewhere, so one answer only counts
+    // against the row (ADR-219).
+    for reason in ["BadDeviceToken", "DeviceTokenNotForTopic"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/3/device/mismatch"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "reason": reason,
+            })))
+            .mount(&server)
+            .await;
+        let client = client(&server, true);
+        let error = client
+            .send("mismatch", &message().apns_payload())
+            .await
+            .expect_err("bad device token");
+        assert!(
+            matches!(error, SendError::BadToken(ref described) if described.contains(reason)),
+            "{error:?}"
+        );
     }
 }
 
-#[tokio::test]
-async fn a_429_is_retried_with_backoff() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/3/device/flaky"))
-        .respond_with(Flaky {
-            calls: AtomicUsize::new(0),
-        })
-        .mount(&server)
-        .await;
-    let client = client(&server, true);
-    client
-        .send("flaky", &message().apns_payload())
-        .await
-        .expect("retry after 429");
-    let sends = server
+async fn device_sends(server: &MockServer, token: &str) -> usize {
+    let wanted = format!("/3/device/{token}");
+    server
         .received_requests()
         .await
         .expect("requests")
         .iter()
-        .filter(|request| request.url.path() == "/3/device/flaky")
-        .count();
-    assert_eq!(sends, 2);
+        .filter(|request| request.url.path() == wanted)
+        .count()
+}
+
+#[tokio::test]
+async fn a_429_is_handed_back_with_its_retry_after_and_sent_once() {
+    // The alert service retries from its outbox, as late as Apple asks
+    // (ADR-219).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/3/device/busy"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .set_body_json(serde_json::json!({"reason": "TooManyRequests"})),
+        )
+        .mount(&server)
+        .await;
+    let client = client(&server, true);
+    let error = client
+        .send("busy", &message().apns_payload())
+        .await
+        .expect_err("429");
+    assert!(
+        matches!(
+            error,
+            SendError::Retry { after: Some(after), .. } if after == Duration::from_secs(7)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(device_sends(&server, "busy").await, 1);
+}
+
+#[tokio::test]
+async fn a_send_that_timed_out_is_never_sent_again() {
+    // Apple may have taken it, and it does not drop a second copy (ADR-219).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/3/device/slow"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+        .mount(&server)
+        .await;
+    let client = client(&server, true).with_request_timeout(Duration::from_millis(300));
+    let error = client
+        .send("slow", &message().apns_payload())
+        .await
+        .expect_err("timed out");
+    assert!(matches!(error, SendError::Failed(_)), "{error:?}");
+    assert_eq!(
+        device_sends(&server, "slow").await,
+        1,
+        "a timed-out send was retried"
+    );
+}
+
+#[tokio::test]
+async fn an_alert_carries_its_collapse_id_and_apns_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/3/device/collapse"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = client(&server, true);
+    let id = uuid::Uuid::now_v7();
+    client
+        .send_alert(
+            "collapse",
+            None,
+            &message().apns_payload(),
+            &ApnsHeaders {
+                collapse_id: Some("t0123456789abcdef".to_string()),
+                apns_id: Some(id),
+            },
+        )
+        .await
+        .expect("sent");
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests[0].headers["apns-collapse-id"], "t0123456789abcdef");
+    assert_eq!(requests[0].headers["apns-id"], id.to_string().as_str());
+
+    // Without them, neither header is sent.
+    client
+        .send("collapse", &message().apns_payload())
+        .await
+        .expect("sent");
+    let requests = server.received_requests().await.expect("requests");
+    assert!(requests[1].headers.get("apns-collapse-id").is_none());
+    assert!(requests[1].headers.get("apns-id").is_none());
 }
 
 #[tokio::test]

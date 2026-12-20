@@ -120,6 +120,27 @@ All notable changes to rein are recorded here. The format follows
   and a call cancelled by Stop no longer leaves a waiting entry behind.
 - **An ACP agent command like `~/.local/bin/agent` is found** in your home folder instead of
   showing as unavailable.
+- **Phone alerts arrive once, survive a push-provider blip, and an answered approval stops
+  buzzing.** Connect now sends to all of an account's phones at the same time, so one phone whose
+  route to Apple or Google hangs no longer delays the others by up to a minute, and a request that
+  timed out is never sent again (it could have shown twice). An alert Apple or Google turned away
+  for now (a 429, a 5xx, a connection that never opened) waits, encrypted, in Connect's database
+  and is tried again with backoff and the provider's `Retry-After` for up to 10 minutes, across
+  relay restarts, instead of being lost after a third of a second. An approval or question answered
+  on another device before its alert left is no longer sent, and an iPhone's alert for a thread is
+  replaced by that thread's next alert instead of stacking. A phone token APNs or FCM keeps refusing
+  for this app gets no more alerts after three refusals over a day, and is deleted (ADR-219). Each
+  phone now gets its alerts one at a time and in order, even across several relays, so an older
+  alert can no longer land after a newer one; an iPhone keeps a finish that is waiting when the
+  next turn starts, and Android gets that finish before the next turn's update; a waiting alert is
+  not sent to a phone removed meanwhile or for a computer switched off meanwhile; a finish is never
+  sent past the completion cutoff; and a sign-in alert is not sent again once its code is no longer
+  the one waiting.
+- **MCP servers, sync state, usage and workflow runs no longer go missing after a database
+  change.** When a table gained a column on one connection (a fresh `mcp.db`, or the first start
+  after an upgrade), a read on another connection could crash SQLite's worker thread and return
+  nothing, with no error, so a shared or synced MCP server looked absent. Reads now name their
+  columns, and a new `mcp.db` is created in its final shape.
 - **Computers added over SSH connect over slow links and clean up after themselves.** A computer
   about a second of round trip away now connects: SSH's own sign-in no longer counts against the
   time reind has to answer, and each check through the tunnel gets seconds, not two, and never
