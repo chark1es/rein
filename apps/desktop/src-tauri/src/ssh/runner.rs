@@ -61,7 +61,9 @@ pub struct Output {
 /// The process leads a group of its own: at the deadline the whole group is
 /// ended (a `ProxyCommand` helper with it), and its output is only waited
 /// for a moment after, so nothing it started can hold the call past its
-/// deadline (`process`).
+/// deadline (`process`). The same happens when `ssh` fails by itself first
+/// (exit 255: its own `ConnectTimeout`, a dropped link), keeping that exit
+/// code: a helper that outlived it would otherwise keep running.
 pub fn run(
     program: &Path,
     arguments: &[String],
@@ -79,21 +81,24 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_console(&mut command);
-    process::own_group(&mut command);
-    let mut child = spawn(&mut command)?;
+    let mut owned = process::spawn(&mut command)?;
     let writer = stdin.and_then(|bytes| {
-        let mut pipe = child.stdin.take()?;
+        let mut pipe = owned.child.stdin.take()?;
         Some(std::thread::spawn(move || {
             // A remote side that stops reading is reported by its own exit.
             let _ = pipe.write_all(&bytes);
         }))
     });
-    let stdout = process::Reader::start(child.stdout.take());
-    let stderr = process::Reader::start(child.stderr.take());
+    let stdout = process::Reader::start(owned.child.stdout.take());
+    let stderr = process::Reader::start(owned.child.stderr.take());
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     loop {
-        if process::exited(&mut child) {
+        if let Some(code) = process::exit(&mut owned) {
+            if code == Some(process::SSH_FAILED) {
+                // Before reaping: helpers in its group end too.
+                process::end(&mut owned);
+            }
             break;
         }
         if Instant::now() >= deadline {
@@ -104,9 +109,9 @@ pub fn run(
     }
     if timed_out {
         // Ends what the process left in its group too, then reaps it.
-        process::end(&mut child);
+        process::end(&mut owned);
     }
-    let status = child.wait().ok();
+    let status = owned.child.wait().ok();
     if let Some(writer) = writer {
         let _ = process::join_for(writer, process::DRAIN_GRACE);
     }
@@ -120,25 +125,6 @@ pub fn run(
         stderr: stderr.finish(process::DRAIN_GRACE),
         timed_out,
     })
-}
-
-/// Starts `command`. A program file another thread has just written can
-/// briefly refuse to run ("text file busy") while a sibling process forked
-/// in between still holds it open; that is retried a few times.
-pub fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
-    const TEXT_FILE_BUSY: i32 = 26;
-    let mut attempt = 0;
-    loop {
-        match command.spawn() {
-            Err(error)
-                if cfg!(unix) && error.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 10 =>
-            {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => return result,
-        }
-    }
 }
 
 /// Keeps a console window from flashing up for each `ssh` on Windows.
@@ -1501,6 +1487,70 @@ mod tests {
             !process::tests::running(helper),
             "the proxy helper ended with ssh"
         );
+    }
+
+    #[test]
+    fn an_ssh_that_gives_up_first_ends_its_proxy_helper_and_keeps_its_exit_code() {
+        // `ssh`'s own ConnectTimeout ends it with 255 long before rein's
+        // deadline, while a `ProxyCommand` helper that ignores SIGHUP and
+        // SIGTERM lingers holding its standard error. The call only waited
+        // for that pipe and left the helper running.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let ssh = fake(
+            dir.path(),
+            "ssh",
+            &format!(
+                "sh -c 'trap \"\" TERM HUP; i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done' &\n\
+                 echo $! > {pid}\n\
+                 echo 'ssh: connect to host box port 22: Connection timed out' >&2\n\
+                 exit 255",
+                pid = pid_file.display(),
+            ),
+        );
+        let started = Instant::now();
+        let output = run(&ssh, &[], None, Duration::from_secs(30)).unwrap();
+        assert!(!output.timed_out);
+        assert_eq!(output.code, Some(255));
+        assert!(output.stderr.contains("timed out"), "{}", output.stderr);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "returned {:?} after it started",
+            started.elapsed()
+        );
+        let helper = process::tests::wait_for_pid(&pid_file);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::tests::running(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process::tests::running(helper),
+            "the proxy helper ended with ssh"
+        );
+    }
+
+    #[test]
+    fn a_call_that_succeeds_leaves_its_group_alone() {
+        // Only a failed `ssh` (255) or a timeout ends the group: a helper a
+        // successful call leaves behind is not rein's to judge.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper");
+        let program = fake(
+            dir.path(),
+            "ok",
+            &format!(
+                "sh -c 'i=0; while [ $i -lt 5 ]; do sleep 1; i=$((i+1)); done' >/dev/null 2>&1 &\n\
+                 echo $! > {pid}\necho done",
+                pid = pid_file.display(),
+            ),
+        );
+        let output = run(&program, &[], None, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout, "done\n");
+        let helper = process::tests::wait_for_pid(&pid_file);
+        assert!(process::tests::running(helper));
+        // SAFETY: ends the test's own helper.
+        unsafe { libc::kill(helper, libc::SIGKILL) };
     }
 
     #[test]

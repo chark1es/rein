@@ -22,7 +22,7 @@
 //! keeps open; when it ends, for any reason, the master is told to cancel
 //! exactly that forward, so nothing outlives Remove.
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -365,9 +365,8 @@ fn run_forward(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     runner::hide_console(&mut command);
-    process::own_group(&mut command);
-    let mut child = match runner::spawn(&mut command) {
-        Ok(child) => child,
+    let mut child = match process::spawn(&mut command) {
+        Ok(owned) => owned,
         Err(error) => {
             return Ended::Failed {
                 reason: if error.kind() == std::io::ErrorKind::NotFound {
@@ -381,17 +380,17 @@ fn run_forward(
     };
     // Held for the life of this dial: the mux client's session reads it
     // until it closes, so its exit means the tunnel is gone.
-    let _held_stdin = child.stdin.take();
+    let _held_stdin = child.child.stdin.take();
     // Drained for the forward's life, so ssh never blocks on a full pipe.
-    let stderr = process::Reader::start(child.stderr.take());
-    let reason_of = |child: &mut Child, stderr: process::Reader| {
+    let stderr = process::Reader::start(child.child.stderr.take());
+    let reason_of = |child: &mut process::Owned, stderr: process::Reader| {
         process::end(child);
         match classify(&stderr.finish(process::DRAIN_GRACE)) {
             FailureKind::Other => FailureKind::ForwardFailed,
             kind => kind,
         }
     };
-    let failed = |child: &mut Child, stderr: process::Reader| {
+    let failed = |child: &mut process::Owned, stderr: process::Reader| {
         let _ = reason_of(child, stderr);
         Ended::Failed {
             reason: FailureKind::ForwardFailed,
