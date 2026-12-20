@@ -104,6 +104,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Phone alerts arrive once, survive a push-provider blip, and an answered approval stops
+  buzzing.** Connect now sends to all of an account's phones at the same time, so one phone whose
+  route to Apple or Google hangs no longer delays the others by up to a minute, and a request that
+  timed out is never sent again (it could have shown twice). An alert Apple or Google turned away
+  for now (a 429, a 5xx, a connection that never opened) waits, encrypted, in Connect's database
+  and is tried again with backoff and the provider's `Retry-After` for up to 10 minutes, across
+  relay restarts, instead of being lost after a third of a second. An approval or question answered
+  on another device before its alert left is no longer sent, and an iPhone's alert for a thread is
+  replaced by that thread's next alert instead of stacking. A phone token APNs or FCM keeps refusing
+  for this app gets no more alerts after three refusals over a day, and is deleted (ADR-219).
 - **Desktop updates are found within the hour, even after the laptop slept.** The app checks
   hourly by the wall clock instead of every four awake hours, tries a failed check again two
   minutes later, and a check that fails (no Wi-Fi yet after waking) no longer takes away an update

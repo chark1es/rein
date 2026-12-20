@@ -433,8 +433,11 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   after 30 days untouched. Removed devices are deleted 30 days after removal
   (`REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS`), with their keys, pairings and presence; their
   audit rows stay with the actor cleared. A computer goes once every device on it is gone or was
-  removed that long ago. Push registrations go once their device is removed, and when the app
-  has not renewed them in 270 days (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`). Audit rows are
+  removed that long ago. Push registrations go once their device is removed, once FCM or APNs
+  has refused their token three times over at least a day (ADR-219), and when the app
+  has not renewed them in 270 days (`REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS`). An alert waiting
+  for another attempt (`push_outbox`, sealed with the KEK) is deleted once delivered, replaced or
+  given up, and at most 10 minutes after it was first sent. Audit rows are
   kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
   `0` keeps them while the account exists) and usage rows while the account exists unless
   `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your

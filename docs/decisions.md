@@ -15885,6 +15885,86 @@ cached per machine; clients could refresh before reconnecting on 4001 instead of
 upgrade's refusal; a database error on an activity frame still drops that alert after the
 daemon's outbox counted it as written.
 
+## ADR-219: Phone alerts go to every phone at once, wait in a sealed outbox when a provider is down, and give way to newer states
+
+**Status:** Accepted. Amends ADR-051 (alerts), ADR-052 (APNs), ADR-127 (the account delivery
+queue) and ADR-218 (retention).
+
+Four gaps in push delivery from the t3code reliability round (findings-r2-relay §1, §4, §5,
+§10; t3code #32183, #9734, #10849, #38971, #55878, #42477).
+
+- **One phone stalled every other.** Each account's worker awaited its phones one after another,
+  and each send retried any transport error (timeouts included) twice on a 15 s client timeout: a
+  phone whose route to APNs or FCM hung held up the account's other phones, and every later alert,
+  by up to ~46 s per alert. A request that timed out after the provider took it was sent again, so
+  the alert could show twice.
+- **A provider blip lost the alert.** The transition is claimed (`push_thread_states`) before
+  delivery, so the daemon's replay cannot fix a failed send, and a 429 or 5xx was retried twice
+  within ~0.3 s, ignoring `Retry-After`. Apple's maintenance 503 or an FCM quota burst lost the
+  "Needs approval" for good.
+- **Queued alerts were not superseded.** An approval answered on the desktop inside the group
+  window still sent "Needs approval" and then "Working"; behind a slow provider, a thread's older
+  queued state was sent though a newer one waited behind it; iPhones stacked a thread's alerts.
+- **Dead iOS tokens were tried forever.** APNs `BadDeviceToken` left the row in place, so every
+  alert paid for it (and, with the first gap, delayed the account's other phones).
+
+**Decision.**
+
+1. *One attempt per send.* `FcmClient::send` and `ApnsClient::send_alert` make one request
+   (10 s deadline, `PUSH_REQUEST_TIMEOUT`; the OAuth 401 and `ExpiredProviderToken` re-sign stay)
+   and say what failed: `Retry { after }` for 429, 5xx and a connection that never opened (the
+   `Retry-After` header, seconds or HTTP date, rides along); `BadToken` for APNs `BadDeviceToken`
+   / `DeviceTokenNotForTopic` and FCM `SENDER_ID_MISMATCH`; `Unregistered` as before; `Failed`
+   for everything else. A timeout is `Failed`: neither APNs nor FCM drops a second copy of a
+   request (`apns-id` only labels a notification), so an attempt whose answer never came is never
+   repeated. A failed FCM token exchange is `Retry` when Google did not answer or answered 429/5xx,
+   since no alert left.
+2. *Concurrent phones.* `AlertService::deliver` sends to an account's phones with
+   `for_each_concurrent(10)`; each phone gets its alerts in order, and the account worker still
+   serialises jobs, so ADR-053's order (a finish before the next turn's start) holds per phone. A
+   whole attempt, token exchange included, is bounded by `DEVICE_DEADLINE` (30 s).
+3. *A durable outbox for what a provider turned away.* With `with_outbox(envelope)` (the relay
+   always sets it), a `Retry` puts the alert in `push_outbox`: one row per alert and registration,
+   the alert's fields sealed with the KEK (bound to the row and registration id), the thread key,
+   kind, attempt count, next attempt and expiry. `spawn_outbox` claims due rows
+   (`FOR UPDATE SKIP LOCKED`, a lease of deadline + 30 s), sends them, and deletes a row once
+   it is delivered or given up, or reschedules it: 2 s, 8 s, 30 s, 1 min, then every 2 min, or the
+   provider's `Retry-After`, for at most 8 attempts and until the kind's expiry (attention and
+   sign-ins 10 min, finishes 5 min to match the providers' own 300 s TTL, Live Updates 2 min). A
+   row whose lease ran out was being sent when a relay stopped; like a timeout, it may have
+   reached the phone, so it is deleted unsent. Rows a previous run left waiting are picked up on
+   start. Only alerts a provider turned away are stored: the first attempt goes straight from
+   memory, so a healthy provider costs no extra writes, and the collecting window and the account
+   queue stay in memory (a relay that stops loses those, as before).
+4. *Newer states win.* A transition `superseded_by` a later one on the same thread is dropped:
+   any later state replaces a request for the person (approval, input, limit), and a later finish
+   replaces a finish; a finish is never dropped for the next turn's start or request. This applies
+   to the collecting group a turn start takes (`take_group_with`), to the jobs waiting in the
+   account queue (`supersede_queued` on every enqueue), and to the outbox: a job deletes waiting
+   rows for its threads on every registration before it sends (`supersede_push_retries`), and a
+   newer retry for the same thread and registration replaces an older one. A `working` frame
+   therefore drops an iPhone's waiting "Needs approval" though the iPhone is never sent `working`.
+   A single iPhone alert carries `apns-collapse-id` = the thread key (`t` + 32 hex of SHA-256 over
+   computer and thread id, which names neither) and a stable `apns-id`, so the thread's next alert
+   replaces it in Notification Centre. FCM gets no collapse key: FCM keeps at most four collapse
+   keys per offline phone and drops the rest without saying which, and the Android app already
+   replaces a thread's notification through its notification id. Grouped alerts are not
+   superseded.
+5. *Strikes, not deletion, for a refused token.* `BadToken` counts a strike on the registration
+   (`token_strikes`, `first_strike_at`); three strikes over at least a day, with no delivery in
+   between (a delivery clears them), set `dead_at`. A dead registration is skipped by
+   `push_devices`, its waiting alerts are deleted, and the retention sweep deletes it. A relay
+   briefly pointed at the wrong APNs host or Firebase project therefore cannot wipe every
+   registration. Registering again clears strikes and `dead_at`.
+
+**Consequences.** One stalled phone costs only its own alert; a provider outage shorter than the
+kind's lifetime delays alerts instead of losing them; an answered request is not sent late; and a
+dead token stops costing a request per alert after a day. Alert text now rests in Postgres while a
+provider refuses it, sealed and for minutes at most; PRIVACY.md says so. Not done: removing an
+alert already on the phone when its request is answered elsewhere (an iOS background push and
+handler, and an Android path for when Live Updates are off) needs app changes and a device test;
+superseding grouped alerts; persisting the collecting window and account queue.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099

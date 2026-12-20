@@ -203,7 +203,8 @@ pub struct PushMessage<'a> {
     pub package_name: Option<&'a str>,
     /// The fixed alert fields. Android renders them itself; iOS gets the
     /// title and body in its alert block and the rest as custom data. Connect
-    /// stores no copy.
+    /// stores no readable copy: an alert kept for another attempt is sealed
+    /// (ADR-219).
     pub data: BTreeMap<String, String>,
 }
 
