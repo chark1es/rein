@@ -60,10 +60,15 @@ If you sign in to the rein service, the relay keeps the following:
   project's folder name, the state, and an id. We pass the title, project name
   and state to Apple or Google to show the alert, with the thread's id and your
   computer's rein id so a tap opens it on the right computer, and keep only the
-  thread id and its latest state, so the same event never alerts twice. If
-  Apple or Google cannot take an alert right away, we keep that alert,
-  encrypted, until it is delivered or for at most 10 minutes, so we can try
-  again.
+  thread id and its latest state, so the same event never alerts twice. When
+  a new device signs in to your account, we alert your other phones with its
+  name, kind and, if you require approval, its approval code. Each alert is
+  written to our database, encrypted with a key the server holds, just before
+  it is sent, and deleted once Apple or Google takes it. If they cannot take it
+  right away, we keep trying for up to 10 minutes (a finished agent for up to
+  2 minutes after it finished). An alert whose time is up is deleted the next
+  time the server checks, normally within 30 seconds; if the server was down,
+  when it starts again.
 - **Usage and cost reports.** When your computer is signed in, it uploads a
   record of each agent turn: the thread and run ids, the project folder path,
   the agent tool and model used, the provider, token counts, estimated cost and
@@ -189,6 +194,10 @@ Two features are exceptions, and the server can read what they carry:
 - **Skill sync.** Synced skills are encrypted in the database with a server
   key, so a copy of the database alone doesn't reveal them, but the server can
   decrypt them.
+- **Phone alerts.** The thread title, project name and state in an alert, and a
+  new sign-in's device name and approval code, reach the server readable, so
+  it can pass them to Apple or Google. While an alert waits to be sent it is
+  encrypted in the database with a server key, the same way as synced skills.
 
 On your phone, sign-in and pairing secrets are kept in the iOS Keychain or the
 Android Keystore. App settings stay in the app's own storage on the phone. So the app can open on

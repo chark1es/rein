@@ -113,7 +113,13 @@ All notable changes to rein are recorded here. The format follows
   relay restarts, instead of being lost after a third of a second. An approval or question answered
   on another device before its alert left is no longer sent, and an iPhone's alert for a thread is
   replaced by that thread's next alert instead of stacking. A phone token APNs or FCM keeps refusing
-  for this app gets no more alerts after three refusals over a day, and is deleted (ADR-219).
+  for this app gets no more alerts after three refusals over a day, and is deleted (ADR-219). Each
+  phone now gets its alerts one at a time and in order, even across several relays, so an older
+  alert can no longer land after a newer one; an iPhone keeps a finish that is waiting when the
+  next turn starts, and Android gets that finish before the next turn's update; a waiting alert is
+  not sent to a phone removed meanwhile or for a computer switched off meanwhile; a finish is never
+  sent past the completion cutoff; and a sign-in alert is not sent again once its code is no longer
+  the one waiting.
 - **Forge tokens stay on the forge's own host.** A self-hosted GitLab that redirects to another
   host no longer receives the `PRIVATE-TOKEN` there, a GitHub or GitLab list whose next page points
   at another host stops with an error, and no request ever carries an account's token to a host
