@@ -12,7 +12,7 @@
 //! used only to maintain the allowlist, never to bypass a handshake.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1608,8 +1608,19 @@ async fn run_writer(
     mut outbound: mpsc::Receiver<RelayFrame>,
     mut alerts: mpsc::Receiver<(RelayFrame, oneshot::Sender<()>)>,
     mut control: mpsc::Receiver<WriterControl>,
+    binary: Arc<AtomicBool>,
 ) {
     let text = |frame: &RelayFrame| serde_json::to_string(frame).ok();
+    // A data frame goes as a binary message once the relay has sent one,
+    // which says it reads them (ADR-211); everything else stays JSON.
+    let data = |frame: &RelayFrame| {
+        if binary.load(Ordering::Relaxed)
+            && let Some(bytes) = frame.encode_binary()
+        {
+            return Some(Message::Binary(bytes.into()));
+        }
+        text(frame).map(|body| Message::Text(body.into()))
+    };
     loop {
         tokio::select! {
             biased;
@@ -1648,8 +1659,8 @@ async fn run_writer(
             }
             frame = outbound.recv() => {
                 let Some(frame) = frame else { return };
-                let Some(body) = text(&frame) else { continue };
-                if !write(&mut sink, Message::Text(body.into())).await {
+                let Some(message) = data(&frame) else { continue };
+                if !write(&mut sink, message).await {
                     return;
                 }
             }
@@ -1692,7 +1703,16 @@ async fn serve_socket(
     let (out_tx, out_rx) = mpsc::channel::<RelayFrame>(256);
     let (alerts_tx, alerts_rx) = mpsc::channel(64);
     let (control_tx, control_rx) = mpsc::channel(4);
-    let mut writer = tokio::spawn(run_writer(sink, out_rx, alerts_rx, control_rx));
+    // Set by the first binary message from the relay: a relay that writes
+    // them reads them too (ADR-211).
+    let binary = Arc::new(AtomicBool::new(false));
+    let mut writer = tokio::spawn(run_writer(
+        sink,
+        out_rx,
+        alerts_rx,
+        control_rx,
+        Arc::clone(&binary),
+    ));
     dialer.attach(DialerState {
         outbound: out_tx.clone(),
         connections: Arc::clone(&connections),
@@ -1800,6 +1820,32 @@ async fn serve_socket(
                         };
                         if let Err(error) = handle_event(
                             event, state, service, client, registry, &connections, &out_tx, &guests,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "relay sent an event the daemon could not use");
+                            break LinkEnd::Failed(RelayLinkError::Closed, None);
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        // A `data` frame in its binary form (ADR-211).
+                        let frame = match RelayFrame::decode_binary(&bytes) {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                tracing::warn!(error = error.as_str(), "ignoring a malformed binary relay frame");
+                                continue;
+                            }
+                        };
+                        binary.store(true, Ordering::Relaxed);
+                        if let Err(error) = handle_event(
+                            RelayServerEvent::Frame { frame },
+                            state,
+                            service,
+                            client,
+                            registry,
+                            &connections,
+                            &out_tx,
+                            &guests,
                         )
                         .await
                         {
@@ -4494,6 +4540,110 @@ mod tests {
             "the ping went out while a session queue was full"
         );
         assert_eq!(dial.dials(), 1);
+        task.abort();
+    }
+
+    /// The next data frame the daemon wrote, in whichever form it used.
+    async fn next_data(relay: &mut ServerSocket) -> (bool, RelayFrame) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match relay.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        break (true, RelayFrame::decode_binary(&bytes).expect("binary frame"));
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: RelayFrame = serde_json::from_str(&text).expect("frame");
+                        if frame.kind == RelayFrameKind::Data {
+                            break (false, frame);
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("socket ended: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a data frame in time")
+    }
+
+    #[tokio::test]
+    async fn data_goes_binary_once_the_relay_sends_binary_and_both_forms_are_read() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        let mut link = harness
+            .context
+            .dialer
+            .dial(
+                "machine-peer",
+                RelayService::SecureMcp,
+                RelayRequest {
+                    endpoint: String::new(),
+                    session_id: [5; rein_transport::wire::SESSION_ID_LEN],
+                    role: RelayRole::Client,
+                    token: None,
+                },
+            )
+            .await
+            .expect("dial");
+        let conn_id = loop {
+            if let Some(Ok(Message::Text(text))) = relay.next().await {
+                let frame: RelayFrame = serde_json::from_str(&text).expect("frame");
+                if frame.kind == RelayFrameKind::Open {
+                    break frame.conn_id;
+                }
+            }
+        };
+        let packet = |bytes: &[u8]| LinkFrame::Data {
+            session_id: [5; rein_transport::wire::SESSION_ID_LEN],
+            packet: bytes.to_vec(),
+        };
+
+        // Until the relay has written a binary frame, data goes as JSON: an
+        // older relay refuses binary messages.
+        link.send(packet(b"first")).await.expect("send");
+        assert_eq!(
+            next_data(&mut relay).await,
+            (false, RelayFrame::data(conn_id.clone(), b"first".to_vec()))
+        );
+
+        // A JSON data frame from the relay is read as before.
+        relay
+            .send(Message::Text(
+                serde_json::to_string(&RelayServerEvent::Frame {
+                    frame: RelayFrame::data(conn_id.clone(), b"json in".to_vec()),
+                })
+                .expect("json")
+                .into(),
+            ))
+            .await
+            .expect("json in");
+        match link.recv().await.expect("recv") {
+            Some(LinkFrame::Data { packet, .. }) => assert_eq!(packet, b"json in"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // A binary one is read too, and says the relay takes them.
+        relay
+            .send(Message::Binary(
+                RelayFrame::data(conn_id.clone(), b"binary in".to_vec())
+                    .encode_binary()
+                    .expect("data")
+                    .into(),
+            ))
+            .await
+            .expect("binary in");
+        match link.recv().await.expect("recv") {
+            Some(LinkFrame::Data { packet, .. }) => assert_eq!(packet, b"binary in"),
+            other => panic!("unexpected {other:?}"),
+        }
+        link.send(packet(b"second")).await.expect("send");
+        assert_eq!(
+            next_data(&mut relay).await,
+            (true, RelayFrame::data(conn_id.clone(), b"second".to_vec()))
+        );
         task.abort();
     }
 

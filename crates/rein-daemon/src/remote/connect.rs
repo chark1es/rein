@@ -1328,6 +1328,10 @@ impl ConnectClient {
             // relay fails closed for a marked socket whose hello is late, and
             // keeps the legacy upload path only for a socket without it.
             query.append_pair("hello", "1");
+            // This daemon reads `data` frames as binary messages, and sends
+            // its own that way once the relay has (ADR-211). An older relay
+            // ignores the parameter and keeps JSON.
+            query.append_pair(rein_protocol::RELAY_BINARY_QUERY, "1");
         }
         Ok(url.to_string())
     }
@@ -3192,6 +3196,12 @@ mod tests {
         assert!(
             (stamp - (Utc::now().timestamp() + AHEAD)).abs() <= 5,
             "the next relay proof is dated with the time the refresh answer gave"
+        );
+        // The socket asks for binary data frames (ADR-211).
+        assert!(
+            url.query_pairs()
+                .any(|(name, value)| name == "binary" && value == "1"),
+            "{url}"
         );
         server.verify().await;
     }
