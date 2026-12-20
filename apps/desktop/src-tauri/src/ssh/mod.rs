@@ -59,12 +59,30 @@ pub struct SshState {
 }
 
 impl SshState {
-    /// Stops every forward: the app is quitting, or entered demo mode.
+    /// Stops every forward: the app entered demo mode.
     pub fn stop_all(&self) {
         let forwards = lock(&self.forwards).take_all();
         for forward in forwards {
             forward.stop();
         }
+    }
+
+    /// Stops every forward and starts none from now on: the app is quitting
+    /// or installing an update. Returns how many were running.
+    pub fn close_all(&self) -> usize {
+        let forwards = lock(&self.forwards).close();
+        let count = forwards.len();
+        for forward in forwards {
+            forward.stop();
+        }
+        count
+    }
+
+    /// Lets forwards start again after [`SshState::close_all`] (an update
+    /// install that did not start). Returns the generation to pass to
+    /// [`restore_forwards`].
+    pub fn reopen(&self) -> u64 {
+        lock(&self.forwards).reopen()
     }
 }
 
@@ -210,15 +228,37 @@ fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
     Some(Forward::start(computer.local_port, command_for, listener))
 }
 
-/// Starts keeping `computer`'s forward up, replacing one it had.
+/// Starts keeping `computer`'s forward up, replacing one it had. Started
+/// under the registry's lock, so quitting or an update install either stops
+/// it or comes first, and then nothing starts.
 fn start_forward(app: &AppHandle, computer: &SshComputer) {
-    let Some(started) = new_forward(app, computer) else {
-        return;
-    };
-    let previous = lock(&app.state::<SshState>().forwards).insert(computer.id.clone(), started);
-    if let Some(previous) = previous {
-        previous.stop();
+    let state = app.state::<SshState>();
+    let started = lock(&state.forwards).start_one(&computer.id, || new_forward(app, computer));
+    match started {
+        session::StartOne::Started(Some(previous)) => previous.stop(),
+        session::StartOne::Started(None) | session::StartOne::Failed => {}
+        session::StartOne::Closed => {
+            diagnostics::info("not starting an SSH forward: the app is quitting or updating");
+        }
     }
+}
+
+/// Starts the forwards again after an update install that did not start,
+/// unless the app has since quit or stopped them again (`generation` is the
+/// one [`SshState::reopen`] gave).
+pub async fn restore_forwards(app: AppHandle, generation: u64) -> Result<(), Failure> {
+    blocking(move || {
+        let computers = load_store(&app);
+        let state = app.state::<SshState>();
+        let started = lock(&state.forwards).run_in(generation, &computers, |computer| {
+            new_forward(&app, computer)
+        });
+        if started > 0 {
+            diagnostics::info(&format!("started {started} SSH forward(s) again"));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// The normal desktop session asks for the forwards of every computer added

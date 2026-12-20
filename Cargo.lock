@@ -3449,6 +3449,7 @@ dependencies = [
  "rein-core",
  "rein-forge",
  "rein-harness",
+ "rein-log-file",
  "rein-mcp",
  "rein-memory",
  "rein-meter",
@@ -3532,6 +3533,13 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "wiremock",
+]
+
+[[package]]
+name = "rein-log-file"
+version = "2.7.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

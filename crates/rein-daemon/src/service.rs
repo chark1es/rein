@@ -715,10 +715,13 @@ pub fn logs() -> Result<()> {
         ServicePlatform::Launchd => {
             let home = home_dir()?;
             let logs = home.join("Library").join("Logs").join("rein");
-            println!("Standard output: {}", logs.join("reind.log").display());
-            println!("Standard error:  {}", logs.join("reind.err.log").display());
+            println!(
+                "Log:    {} (capped at 10 MB; reind.log.1 and reind.log.2 are older)",
+                logs.join("reind.log").display()
+            );
+            println!("Errors: {}", logs.join("reind.err.log").display());
             println!();
-            println!("  tail -n 200 {}", logs.join("reind.err.log").display());
+            println!("  tail -n 200 {}", logs.join("reind.log").display());
             Ok(())
         }
         ServicePlatform::Windows => {
@@ -3759,6 +3762,18 @@ mod tests {
         assert!(rendered.contains("<string>/Applications/Rein &amp; Co/reind</string>"));
         assert!(rendered.contains("<string>/Users/a/&lt;data&gt;</string>"));
         assert!(rendered.contains("<string>/Users/a &amp; b/Library/Logs/rein/reind.log</string>"));
+        // reind writes and caps the log itself; launchd's own redirect, which
+        // nothing rotates, gets only what bypasses it.
+        let environment = launchd_environment(&rendered);
+        assert!(
+            environment.iter().any(|(key, value)| key == "REIN_LOG_FILE"
+                && value == "/Users/a & b/Library/Logs/rein/reind.log"),
+            "{environment:?}"
+        );
+        let compact: String = rendered.split_whitespace().collect();
+        assert!(compact.contains(
+            "<key>StandardOutPath</key><string>/Users/a&amp;b/Library/Logs/rein/reind.err.log</string>"
+        ));
         assert!(!rendered.contains("__HOME__"));
         assert!(!rendered.contains("/usr/local/bin/reind"));
         assert_eq!(

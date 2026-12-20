@@ -51,6 +51,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "DIRECTIVE", env = "REIN_LOG")]
     pub log_level: Option<String>,
 
+    /// Write `serve`'s log to this file instead of standard output, capped
+    /// at 10 MB with two older files kept beside it. `REIN_LOG_FILE` sets the
+    /// same; `reind` takes that out of its environment at startup (see
+    /// [`capture_log_file_env`]), so clap never reads it.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
     /// Finish an interrupted update and exit (used by the Windows logon task).
     #[arg(long, hide = true)]
     pub recover_only: bool,
@@ -295,9 +302,147 @@ impl Cli {
     }
 }
 
+/// The variable a service manager (the launch agent, the SSH start script)
+/// names `serve`'s log file in.
+pub const LOG_FILE_ENV: &str = "REIN_LOG_FILE";
+
+/// The log file [`capture_log_file_env`] took out of the environment.
+static CAPTURED_LOG_FILE: std::sync::OnceLock<Option<std::ffi::OsString>> =
+    std::sync::OnceLock::new();
+
+/// Takes [`LOG_FILE_ENV`] out of the process environment and keeps it for
+/// [`log_file_for`] and [`log_file_for_restart`].
+///
+/// Every agent, its tools, MCP servers, git and terminals inherit the
+/// daemon's environment. A `reind serve` one of them starts (a test run, a
+/// try-out) would otherwise log into the service's own file and rotate it
+/// with a size count of its own, so the service's log would go missing.
+/// Removing it once at startup keeps it from every child at once, as for the
+/// pairing secret (ADR-231).
+///
+/// # Safety
+///
+/// Changes the environment: call it before any other thread exists.
+pub unsafe fn capture_log_file_env() {
+    // SAFETY: the caller guarantees no other thread reads the environment.
+    let value = unsafe { take_env_os(LOG_FILE_ENV) };
+    let _ = CAPTURED_LOG_FILE.set(value);
+}
+
+/// Reads `name` and removes it from the environment.
+///
+/// # Safety
+///
+/// Changes the environment: no other thread may read or write it meanwhile.
+unsafe fn take_env_os(name: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(name).filter(|value| !value.is_empty());
+    // SAFETY: the caller guarantees exclusive access to the environment.
+    unsafe { std::env::remove_var(name) };
+    value
+}
+
+/// The captured log file as the variable a restarted `reind` reads: an
+/// in-place restart after an update starts the new binary (or the watcher
+/// that starts it) from this process's environment, from which the variable
+/// is gone, so the restart hands it to that `reind` alone and a standalone
+/// daemon keeps its capped log across the update.
+pub(crate) fn log_file_for_restart() -> Option<(&'static str, std::ffi::OsString)> {
+    CAPTURED_LOG_FILE
+        .get()?
+        .clone()
+        .map(|value| (LOG_FILE_ENV, value))
+}
+
+/// The log file `command` writes to: `--log-file`, else the captured
+/// `REIN_LOG_FILE`, and only for `serve`. Every other command prints to the
+/// terminal, even when it inherited `REIN_LOG_FILE` from the service it runs
+/// beside.
+pub fn log_file_for(command: &Command, log_file: Option<PathBuf>) -> Option<PathBuf> {
+    let captured = CAPTURED_LOG_FILE
+        .get()
+        .and_then(|value| value.clone())
+        .map(PathBuf::from);
+    choose_log_file(command, log_file, captured)
+}
+
+fn choose_log_file(
+    command: &Command,
+    explicit: Option<PathBuf>,
+    captured: Option<PathBuf>,
+) -> Option<PathBuf> {
+    explicit
+        .or(captured)
+        .filter(|_| matches!(command, Command::Serve))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_serve_writes_to_the_log_file() {
+        let cli =
+            Cli::try_parse_from(["reind", "--log-file", "/var/log/reind.log", "serve"]).unwrap();
+        let log_file = cli.log_file.clone();
+        let (_, command) = cli.into_parts().unwrap();
+        assert_eq!(
+            choose_log_file(&command, log_file.clone(), None),
+            Some(PathBuf::from("/var/log/reind.log"))
+        );
+        let (_, doctor) = Cli::try_parse_from(["reind", "doctor"])
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(choose_log_file(&doctor, log_file.clone(), None), None);
+        // The captured variable is the fallback, and only for `serve`.
+        let captured = Some(PathBuf::from("/home/u/.rein/reind.log"));
+        assert_eq!(
+            choose_log_file(&command, None, captured.clone()),
+            captured.clone()
+        );
+        assert_eq!(
+            choose_log_file(&command, log_file.clone(), captured.clone()),
+            log_file
+        );
+        assert_eq!(choose_log_file(&doctor, None, captured), None);
+    }
+
+    #[test]
+    fn a_taken_log_file_reaches_no_child_process() {
+        // A name of its own, so no other test sees the variable come and go.
+        let name = format!("REIN_TEST_TAKEN_LOG_FILE_{}", std::process::id());
+        let path = format!("/tmp/reind-{}.log", std::process::id());
+        // SAFETY: the variable is unique to this test; nothing else reads it.
+        unsafe { std::env::set_var(&name, &path) };
+        // SAFETY: as above.
+        let taken = unsafe { take_env_os(&name) };
+        assert_eq!(taken, Some(std::ffi::OsString::from(&path)));
+        assert!(std::env::var_os(&name).is_none());
+        #[cfg(unix)]
+        let output = std::process::Command::new("env").output().unwrap();
+        #[cfg(windows)]
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "set"])
+            .output()
+            .unwrap();
+        let child_env = String::from_utf8_lossy(&output.stdout);
+        assert!(!child_env.contains(&name), "a child inherited {name}");
+        // SAFETY: as above.
+        assert_eq!(unsafe { take_env_os(&name) }, None);
+    }
+
+    #[test]
+    fn clap_no_longer_reads_the_log_file_variable() {
+        // `REIN_LOG_FILE` is taken out of the environment before parsing; a
+        // clap `env` binding would make a child `reind` read it again.
+        use clap::CommandFactory as _;
+        let cli = Cli::command();
+        let arg = cli
+            .get_arguments()
+            .find(|arg| arg.get_id() == "log_file")
+            .unwrap();
+        assert_eq!(arg.get_env(), None);
+    }
 
     #[test]
     fn the_approve_link_opens_the_web_app_on_the_same_relay() {

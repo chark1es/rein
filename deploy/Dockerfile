@@ -31,6 +31,7 @@ COPY crates/rein-core/Cargo.toml crates/rein-core/Cargo.toml
 COPY crates/rein-daemon/Cargo.toml crates/rein-daemon/Cargo.toml
 COPY crates/rein-forge/Cargo.toml crates/rein-forge/Cargo.toml
 COPY crates/rein-harness/Cargo.toml crates/rein-harness/Cargo.toml
+COPY crates/rein-log-file/Cargo.toml crates/rein-log-file/Cargo.toml
 COPY crates/rein-mcp/Cargo.toml crates/rein-mcp/Cargo.toml
 COPY crates/rein-memory/Cargo.toml crates/rein-memory/Cargo.toml
 COPY crates/rein-meter/Cargo.toml crates/rein-meter/Cargo.toml
