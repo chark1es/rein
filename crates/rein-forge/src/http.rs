@@ -2292,13 +2292,11 @@ mod tests {
             .await;
         let client = github(&server);
         let url = format!("{}/api/v3/repos/a/b/issues/1/comments", server.uri());
-        let (posted, read) = tokio::join!(
-            client.post_json(&url, &serde_json::json!({"body": "hi"})),
-            async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                background(client.get_json(&url)).await
-            }
-        );
+        let comment = serde_json::json!({"body": "hi"});
+        let (posted, read) = tokio::join!(client.post_json(&url, &comment), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            background(client.get_json(&url)).await
+        });
         posted.expect("posted");
         read.expect("read during the write");
         assert_eq!(gets(&server).await, 1);

@@ -333,7 +333,7 @@ pub async fn open_pr_idempotent(
                 // between the list and the detail read.
                 Ok(is_same_request(&detail.summary, request, pushed_sha).then_some(detail))
             }
-            None => Ok(None),
+            None => Ok::<_, ForgeError>(None),
         }
     };
     match tokio::time::timeout(left, lookup).await {
