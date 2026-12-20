@@ -57,6 +57,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Threads open with far fewer bytes over the relay and cellular.** A thread page, the thread
+  list and a catch-up after a reconnect are now compressed inside the encrypted channel, and the
+  relay carries data as compact binary instead of base64 text. Opening a long thread through
+  rein-connect now moves a quarter or less of the data it used to. Older apps, computers and
+  relays keep working with newer ones; they just send the old way (ADR-211).
 - **Long threads open fast, on every device.** Opening a thread you have not read on this device
   now loads its newest 20 turns first; older turns load as you scroll up, behind a quiet **Show
   earlier messages** line. Before, a new phone, a cleared browser or the web app read every event

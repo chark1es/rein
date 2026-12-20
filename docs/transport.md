@@ -7,8 +7,9 @@ behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agn
 [ADR-010](decisions.md#adr-010-noise-e2e-between-device-and-daemon-the-relay-sees-metadata-only),
 [ADR-031](decisions.md#adr-031-one-noise-ik-handshake-per-path-pinned-daemon-key-and-device-allowlist),
 [ADR-032](decisions.md#adr-032-the-session-layer-owns-reliability-and-resume-not-the-socket),
-[ADR-033](decisions.md#adr-033-wasm-owns-the-crypto-javascript-owns-sockets-and-timers) and
-[ADR-091](decisions.md#adr-091-a-lost-path-is-re-dialed-and-resumed-not-torn-down).
+[ADR-033](decisions.md#adr-033-wasm-owns-the-crypto-javascript-owns-sockets-and-timers),
+[ADR-091](decisions.md#adr-091-a-lost-path-is-re-dialed-and-resumed-not-torn-down) and
+[ADR-211](decisions.md#adr-211-bulk-frames-are-compressed-inside-the-noise-channel-and-relay-data-goes-binary).
 
 ## Goals
 
@@ -70,8 +71,8 @@ A record body is a Noise transport message. Its plaintext is:
 offset  size  field
 0       1     version
 1       1     kind (1 data, 2 control, 3 ack)
-2       1     flags (bit 0 = binary application frame)
-3       1     reserved
+2       1     flags (bit 0 = binary application frame, bit 1 = compressed)
+3       1     sender capabilities (bit 0 = inflates compressed frames)
 4       8     message id (groups fragments of one application frame)
 12      2     fragment index
 14      1     last-fragment flag
@@ -109,6 +110,30 @@ final output, even when it had to wait for credit (ADR-192).
 
 Padding to 256-byte buckets hides exact prompt and chunk sizes from the relay.
 It is not a defence against traffic analysis over time.
+
+### Compressed bulk frames (ADR-211)
+
+A thread page, the thread list and a replayed event are JSON full of repeated
+keys and ids. Every record a current client engine sends sets capability bit 0
+("I inflate compressed frames"); an older daemon ignores the byte. The daemon
+tracks the bit from the client's latest record, and while it is set, a frame
+the daemon itself composed in bulk (`get_thread` and `list_threads` replies,
+and each event a `subscribe` replays) is deflated (raw deflate, level 1) before
+the session layer fragments and seals it, when it is at least 8 KiB and
+shrinks by at least an eighth. Every fragment of such a frame carries flag
+bit 1; the receiving session layer reassembles the frame, inflates it, and
+delivers it exactly as it was sent. Inflating stops at the 512 KiB frame
+limit, so a peer can never make the client allocate more than an
+uncompressed frame could. Each frame is compressed on its own, with no
+dictionary shared between frames. Live events (token deltas, tool updates,
+terminal output) and every other reply are never compressed, and an older
+client (whose records leave the bit clear) never gets a compressed frame.
+Compression happens inside the Noise channel: the relay still sees only
+ciphertext, now smaller. See the threat model below for what that costs.
+
+On the relay path a long thread's first page now costs a quarter or less of
+the bytes it did (measured with `cargo test -p rein-transport --test
+wire_size -- --ignored --nocapture`; the numbers are in the ADR).
 
 ## Handshake and identity
 
@@ -654,7 +679,12 @@ headers; the proof is single-use. The daemon converts the connect `http(s)`
 base URL to `ws(s)` itself.
 
 The relay speaks JSON `RelayFrame { conn_id, kind, payload }` with base64
-payloads; the transport speaks binary `HR` packets. An `open` starts a
+payloads; the transport speaks binary `HR` packets. The daemon's `/relay` URL
+also carries `binary=1`: a current relay then sends it every `data` frame as
+one binary message (`[kind = 1][conn_id length][conn_id][payload]`), and once
+the first one arrives the daemon sends its own `data` frames that way too.
+Control frames stay JSON, and an older relay ignores the parameter and keeps
+JSON for everything (ADR-211). An `open` starts a
 `serve_secure_link` task for that `conn_id`, `data` is pushed into its inbound
 queue, and the task's packets become `data` frames. The daemon pings every
 15 s (a WebSocket ping and the relay's JSON ping); a socket that delivers no
@@ -959,8 +989,13 @@ base path, which keeps ordinary settings from colliding. The relay serves it und
 
 When the relay path is used, the browser opens an authenticated
 `/relay` WebSocket whose URL is minted by connect (single-use proof in the
-query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps
-`data` frames for the core. The relay still cannot read them.
+query string) and adds `binary=1` to it. It wraps outgoing binary packets in
+`RelayFrame` JSON until the relay has sent it a binary `data` frame, and in
+the binary form (`[1][conn_id length][conn_id][packet]`) from then on; it
+reads both forms. A relay that predates this sends JSON and never binary, so
+the browser keeps JSON with it. The relay writes each socket in the form that
+socket asked for, so a session between a current and an older peer works in
+both directions (ADR-211). The relay still cannot read the packets.
 
 Direct and Tailscale sockets open at once; the relay never holds them up.
 Every relay socket, including a re-dial, gets a URL minted when it is dialed
@@ -1064,6 +1099,21 @@ every re-dial, and a fresh restart dials the current addresses.
 - Traffic analysis. The relay learns connection ids, timing, packet counts
   and coarse size buckets. It does not learn thread counts (those are inside
   encrypted frames).
+- Compression length leaks, within limits (ADR-211). A compressed frame's
+  size depends on how much of it repeats, so an observer who can put chosen
+  text into a frame that also holds a secret, and see the size, could in
+  principle guess the secret byte by byte (CRIME/BREACH). rein compresses
+  only frames the daemon composes in bulk from the journal (thread pages, the
+  thread list, replayed events), never live deltas or frames that carry
+  credentials (tokens, pairing secrets, resume tickets, forge or MCP
+  configuration), and each frame on its own. An attacker would have to get
+  text into a transcript (for example a web page an agent reads) and then make
+  the same page be fetched again many times while watching the relay's 256-byte
+  size buckets. A page is read again only when a person opens the thread or a
+  device reconnects, never on anything a web page or an agent's input
+  controls, so the attack stays impractical. A secret a person pastes into a conversation shares its
+  page with the rest of that transcript; the size bucket and the per-frame
+  compression are what keep that from being an oracle.
 - Denial of service. An unauthenticated peer can open sockets and force
   handshake work; rate limiting belongs to the listener and the host firewall.
 - Post-quantum adversaries. X25519 and Ed25519 are not PQ-safe. A future
@@ -1097,6 +1147,7 @@ every re-dial, and a fresh restart dials the current addresses.
 | Test | What it proves |
 | --- | --- |
 | `rein-transport` unit tests | Framing, Noise handshake, pinned key, PSK, revocation, rekey, session acks/retransmit. |
+| `crates/rein-transport/tests/wire_size.rs` | A long thread page through the real session layer: bytes direct and over the relay before and after compression and binary relay frames (ADR-211). |
 | `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session, a replacement beside a dead socket taking over once it answers (ADR-113). |
 | `rein-transport` `server` tests | A session detached for 60 s resumes its application loop; after the grace, or with a wrong token, the resume is refused as `session expired`; detached sessions per device are capped. |
 | `crates/rein-daemon/tests/secure.rs` | Real daemon over Noise WebSocket: `CreateThread` with `FakeHarness`, revoked device, PSK pairing, a quiet session keeps its path, an idle session resumes after its path detaches. |
