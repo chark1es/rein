@@ -708,6 +708,11 @@ All notable changes to rein are recorded here. The format follows
   phone, 96 MiB elsewhere), an image that leaves before it loads stops downloading, and a large
   image on a slow link fails only when no bytes arrive for 30 seconds. A phone's tray tiles draw a
   small copy of a photo instead of decoding the whole photo.
+- **A Claude message is never silently skipped.** Each message rein writes to Claude Code now
+  carries its own id, so a message sent again onto a resumed conversation cannot match one Claude
+  already has and be skipped. If Claude still marks a message done without running it, the turn
+  fails at once with "Send it again to retry" instead of staying Working until the 15-minute
+  silence check (ADR-214).
 
 ## 2.7.0 — 2026-12-15
 

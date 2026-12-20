@@ -22611,9 +22611,11 @@ impl Inner {
         // until the write returns `Ok`, because until then the adapter could
         // still be draining the finished turn's output into this stream.
         let attempt = dispatch.begin_write();
-        // Claude Code records its own uuid for every user message; the turn id
-        // is the message id a later truncating resume can name. Adapters that
-        // record no prompt id ignore the tag.
+        // The tag asks the adapter to record a boundary a later truncating
+        // resume can name. It is not the provider's message id: Claude Code
+        // writes every prompt under a fresh uuid of its own (ADR-214), and
+        // `provider_turn()` reports the boundary. Adapters that record no
+        // prompt id ignore the tag.
         let prompt_tag = turn_suffix(&turn_id).to_owned();
         // The memory block goes in front of everything (the handoff, then
         // the request as written), composed here, at the write, and only
