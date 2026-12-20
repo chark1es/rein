@@ -166,7 +166,7 @@ fn shingles(words: &[String]) -> std::collections::HashSet<String> {
 /// How alike two notes are, 0 to 1: `max(J, 0.6·T + 0.4·A)`, where J is the
 /// Jaccard of word 3-shingles over the normalised title and body, T the
 /// Jaccard of title words, and A the Jaccard of their anchors (`anchors`,
-/// 0 until WP02 extracts anchors).
+/// from `anchors::jaccard`).
 pub fn similarity(a: (&str, &str), b: (&str, &str), anchors: f64) -> f64 {
     let a_all = words(&format!("{} {}", a.0, a.1));
     let b_all = words(&format!("{} {}", b.0, b.1));

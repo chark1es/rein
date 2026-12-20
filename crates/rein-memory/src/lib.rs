@@ -10,6 +10,8 @@
 
 #![deny(missing_docs)]
 
+pub mod anchors;
+pub mod backfill;
 pub mod budget;
 pub mod handles;
 pub mod layers;
@@ -22,6 +24,7 @@ pub mod retrieve;
 pub mod search;
 pub mod secrets;
 pub mod store;
+pub mod tokens;
 
 pub use store::{Access, Actor, MemoryStore, ScopeSet};
 
