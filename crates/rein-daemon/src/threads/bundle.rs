@@ -1,0 +1,438 @@
+//! The turn-channel bundle (ADR-243, DESIGN §6.4).
+//!
+//! Everything rein adds to a conversation that is not the person's own
+//! text travels in one place, the same way on every harness: in front of a
+//! **plain** prompt (never a steer, never a `/` command, which wait for the
+//! next plain one). The slots, in order:
+//!
+//! ```text
+//! instruction slot   <rein_instructions_update> | <rein_instructions> | nothing
+//! <rein_memory_update>        withdrawals and replacements
+//! <rein_memory tier="core">   first plain prompt of each session key
+//! <rein_memory tier="index">  first plain prompt of each session key
+//! <rein_checkpoint>           after a compaction (compaction checkpoints)
+//! <rein_note>                 the memory nudge
+//! [handoff history]           ADR-177, when a fresh session owes it
+//! <rein_memory tier="relevant">  per prompt
+//! the person's text, unchanged
+//! ```
+//!
+//! The instruction slot is decided **only** from the live session's own
+//! `instruction_channel_applied()` and the conversation's delivery record
+//! ([`crate::instructions::decide`]): an adapter that gains a channel
+//! changes nothing here. It may fire on any plain prompt (a layer edited
+//! mid-session reaches a channel-less session on its next message). Every
+//! block opens with its fixed framing sentence (DL-47), and the journal keeps
+//! the person's text as written (the ADR-087 seam).
+//!
+//! This module also owns how a compaction and a Claude Code spawn change
+//! what a conversation is known to hold (DL-61, DL-62), and the threads side
+//! of "Start them fresh".
+
+use chrono::{DateTime, Utc};
+use rein_protocol::{MemoryDeliveryThread, MemoryStartedFresh};
+
+use super::*;
+use crate::instructions::{Composed, InstructionDelivery};
+use crate::memory::MemorySlots;
+
+/// Never equal to a fingerprint (those are hex): a delivery record holding
+/// it means "what was sent in-band may be gone" (DL-61).
+const STALE: &str = "stale";
+
+/// What one plain prompt carries in front of the person's text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Bundle {
+    /// `<rein_instructions_update>` or `<rein_instructions>`.
+    pub(super) instructions: Option<String>,
+    /// The memory slots, when they passed the pre-send check.
+    pub(super) memory: Option<MemorySlots>,
+    /// `<rein_checkpoint>`: filled by compaction checkpoints.
+    pub(super) checkpoint: Option<String>,
+    /// `<rein_note>`: filled by the memory nudge.
+    pub(super) note: Option<String>,
+}
+
+impl Bundle {
+    /// The text the harness receives: the session slots, then a handoff
+    /// that went inline (`history`, already ending with its request lead),
+    /// then the relevant tier, then the person's text exactly as written.
+    pub(super) fn apply(&self, text: &str, history: Option<&str>) -> String {
+        let memory = self.memory.as_ref();
+        let mut tail = text.to_owned();
+        if let Some(relevant) = memory.and_then(|slots| slots.relevant.as_deref()) {
+            tail = rein_memory::render::with_prompt(relevant, &tail);
+        }
+        if let Some(history) = history {
+            tail = crate::handoff::with_request(history, &tail);
+        }
+        let head: Vec<&str> = [
+            self.instructions.as_deref(),
+            memory.and_then(|slots| slots.update.as_deref()),
+            memory.and_then(|slots| slots.core.as_deref()),
+            memory.and_then(|slots| slots.index.as_deref()),
+            self.checkpoint.as_deref(),
+            self.note.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if head.is_empty() {
+            tail
+        } else {
+            rein_memory::render::with_prompt(&head.join("\n\n"), &tail)
+        }
+    }
+}
+
+/// Whether a prompt is plain: a `/` command is the harness's, never the
+/// model's, so it carries no bundle.
+pub(super) fn is_plain(text: &str) -> bool {
+    !text.trim_start().starts_with('/')
+}
+
+/// The instruction slot of the next plain prompt (DESIGN §6.4 rules a–c),
+/// from the live session's own answer and the conversation's record.
+pub(super) fn instruction_slot(
+    delivery: &InstructionDelivery,
+    applied: bool,
+    current: &Composed,
+    session_key: &str,
+) -> Option<String> {
+    crate::instructions::decide(delivery, applied, current, session_key)
+        .map(|prefix| crate::instructions::prefix_text(prefix, current))
+}
+
+/// The checkpoint slot (compaction checkpoints fill it).
+pub(super) fn checkpoint_slot(_record: &ThreadRecord) -> Option<String> {
+    None
+}
+
+/// The note slot (the memory nudge fills it).
+pub(super) fn note_slot(_record: &ThreadRecord) -> Option<String> {
+    None
+}
+
+/// The conversation's history was cut (DL-61): an in-band block it was
+/// given may be gone, so the next plain prompt sends the full block again
+/// (rule b). A record that never held one stays as it is: rule (c) decides
+/// for it.
+///
+/// Kept beside the bundle until the instructions module offers the same
+/// helper (it marks a native rewind the same way); then this forwards there.
+pub(super) fn history_cut(delivery: &mut InstructionDelivery) {
+    if delivery.fallback_sent_fp.is_some() {
+        delivery.fallback_sent_fp = Some(STALE.to_owned());
+    }
+    delivery.update_sent = None;
+}
+
+/// The harness compacted the conversation (any harness, auto or manual):
+/// memory session keys move on, so the core tier and the title index are
+/// sent again (`memory_epoch`); Claude re-records its prompt from the
+/// running process's launch text (VT-12, DL-62); and anything sent in-band
+/// may be gone (DL-61).
+pub(super) fn compacted(record: &mut ThreadRecord, live: bool) {
+    record.memory_epoch += 1;
+    let delivery = &mut record.meta.instructions;
+    if live {
+        delivery.compacted();
+        if delivery.launch_fp.is_some() {
+            delivery.snapshot_fp = delivery.launch_fp.clone();
+        }
+    }
+    history_cut(delivery);
+}
+
+/// Whether a Claude Code spawn that resumes a conversation should ask for
+/// `--system-prompt-snapshot off` (ADR-243): always once a spawn of the
+/// conversation used it (a spawn without it goes back to the first
+/// request's prompt, VT-1), else when the prompt its record holds is not the
+/// current one (an unknown record counts only for a meaningful block).
+pub(super) fn wants_snapshot_off(delivery: &InstructionDelivery, current: &Composed) -> bool {
+    if delivery.snapshot_off {
+        return true;
+    }
+    match delivery
+        .snapshot_fp
+        .as_ref()
+        .or(delivery.effective_fp.as_ref())
+    {
+        Some(recorded) => *recorded != current.fp,
+        None => current.meaningful,
+    }
+}
+
+/// What a Claude Code spawn means for the prompt its conversation runs on
+/// (DL-62). `launch_fp` is already recorded for this launch.
+///
+/// - A fresh conversation records the launch block at its first request.
+/// - A spawn with snapshot-off runs on the launch block, and every later
+///   spawn of the conversation must ask for it too.
+/// - A spawn without it (an older CLI, or one downgraded after snapshot-off
+///   was used) runs on the record: the in-band update fires when that is
+///   not the current block.
+pub(super) fn snapshot_launched(delivery: &mut InstructionDelivery, fresh: bool, snapshot_off: bool) {
+    if fresh {
+        delivery.snapshot_fp = delivery.effective_fp.clone();
+        return;
+    }
+    if delivery.snapshot_fp.is_none() {
+        // A conversation from before ADR-243 held its record here.
+        delivery.snapshot_fp = delivery.effective_fp.clone();
+    }
+    if snapshot_off {
+        delivery.snapshot_off = true;
+        delivery.effective_fp = delivery.launch_fp.clone();
+    } else {
+        delivery.effective_fp = delivery.snapshot_fp.clone();
+    }
+}
+
+impl ThreadManager {
+    /// The live threads whose current conversation was shown a note, from
+    /// the store's `(thread, last shown)` pairs: threads that are closed, or
+    /// that were shown it only in a conversation they have since replaced,
+    /// are left out.
+    pub async fn memory_holders(
+        &self,
+        shown: Vec<(ThreadId, DateTime<Utc>)>,
+    ) -> Vec<MemoryDeliveryThread> {
+        let mut out = Vec::new();
+        for (thread_id, at) in shown {
+            let Ok(handle) = self.inner.handle(&thread_id).await else {
+                continue;
+            };
+            let record = handle.lock().await;
+            if record.closed {
+                continue;
+            }
+            if record
+                .meta
+                .instructions
+                .conversation_since
+                .is_some_and(|since| at < since)
+            {
+                continue;
+            }
+            out.push(MemoryDeliveryThread {
+                thread_id,
+                title: record.meta.title.clone(),
+                at,
+                working: record.active.is_some(),
+            });
+        }
+        out
+    }
+
+    /// Start them fresh (ADR-243): each idle thread's next turn starts a new
+    /// provider conversation, handed the visible history through the
+    /// ADR-177 handoff, so what a note put in the old one is gone. A live
+    /// session is ended now. A working, closed or unknown thread is skipped.
+    pub async fn start_fresh(&self, thread_ids: &[ThreadId]) -> MemoryStartedFresh {
+        let mut started = Vec::new();
+        let mut skipped = Vec::new();
+        for thread_id in thread_ids {
+            let Ok(handle) = self.inner.handle(thread_id).await else {
+                skipped.push(thread_id.clone());
+                continue;
+            };
+            let detached = {
+                let mut record = handle.lock().await;
+                if record.closed
+                    || record.active.is_some()
+                    || matches!(record.session, SessionSlot::Starting(_))
+                {
+                    skipped.push(thread_id.clone());
+                    continue;
+                }
+                let generation = record.session.generation();
+                let previous = record.meta.clone();
+                record.meta.resume_id = None;
+                record.meta.agent_fingerprint = None;
+                record.meta.handoff_pending = true;
+                if matches!(
+                    record.meta.pending_rewind,
+                    Some(rein_protocol::PendingRewind::Native { .. })
+                ) {
+                    record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
+                }
+                if let Some(imported) = record.meta.imported.as_mut() {
+                    imported.native_resume = false;
+                }
+                if let Some(forked) = record.meta.forked_from.as_mut() {
+                    forked.native_fork = false;
+                }
+                // A late write from the session being left names the old
+                // generation and is refused.
+                record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
+                record.meta.instructions.conversation_replaced();
+                if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(%thread_id, %error, "could not start a thread fresh");
+                    record.meta = previous;
+                    skipped.push(thread_id.clone());
+                    continue;
+                }
+                started.push(thread_id.clone());
+                generation.and_then(|generation| record.detach_session(generation))
+            };
+            if let Some(session) = detached
+                && let Err(error) = session.lock().await.shutdown().await
+            {
+                tracing::warn!(%thread_id, %error, "harness shutdown for Start them fresh failed");
+            }
+        }
+        MemoryStartedFresh { started, skipped }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instructions::{ComposeInput, compose};
+    use rein_memory::layers::{LayerId, LayerRow};
+
+    fn composed(global: Option<&str>) -> Composed {
+        let row = global.map(|body| LayerRow {
+            id: LayerId::Global,
+            body: body.into(),
+            inherit_global: true,
+            local_only: false,
+            revision: 1,
+            content_hash: String::new(),
+            updated_at: Utc::now(),
+            updated_by: "p".into(),
+        });
+        compose(&ComposeInput {
+            global: row.as_ref(),
+            ..ComposeInput::default()
+        })
+    }
+
+    fn slots() -> MemorySlots {
+        MemorySlots {
+            update: Some("<rein_memory_update>u</rein_memory_update>".into()),
+            core: Some("<rein_memory tier=\"core\">c</rein_memory>".into()),
+            index: Some("<rein_memory tier=\"index\">i</rein_memory>".into()),
+            relevant: Some("<rein_memory tier=\"relevant\">r</rein_memory>".into()),
+        }
+    }
+
+    #[test]
+    fn the_slots_go_in_order_and_the_persons_text_last_and_unchanged() {
+        let bundle = Bundle {
+            instructions: Some("<rein_instructions>x</rein_instructions>".into()),
+            memory: Some(slots()),
+            checkpoint: Some("<rein_checkpoint>k</rein_checkpoint>".into()),
+            note: Some("<rein_note>n</rein_note>".into()),
+        };
+        let text = "  Fix the build\n\nthanks ";
+        let sent = bundle.apply(text, Some("History…\nMy next message:\n"));
+        let at = |needle: &str| sent.find(needle).unwrap_or_else(|| panic!("{needle}: {sent}"));
+        let order = [
+            at("<rein_instructions>"),
+            at("<rein_memory_update>"),
+            at("tier=\"core\""),
+            at("tier=\"index\""),
+            at("<rein_checkpoint>"),
+            at("<rein_note>"),
+            at("History…"),
+            at("tier=\"relevant\""),
+            at("Fix the build"),
+        ];
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{sent}");
+        assert!(sent.ends_with(text));
+        assert_eq!(Bundle::default().apply(text, None), text);
+    }
+
+    #[test]
+    fn a_slash_command_or_a_steer_is_not_plain() {
+        assert!(!is_plain("/goal ship it"));
+        assert!(!is_plain("  /compact"));
+        assert!(is_plain("fix /tmp handling"));
+    }
+
+    #[test]
+    fn the_live_session_alone_decides_the_instruction_slot() {
+        let layer = composed(Some("Use pnpm."));
+        let mut delivery = InstructionDelivery::default();
+        delivery.launched(Some(&layer.fp), true, true);
+        // A session whose channel took this very block: nothing.
+        assert_eq!(instruction_slot(&delivery, true, &layer, "k"), None);
+        // The same record, but this session has no channel: the block goes
+        // in the message.
+        let fallback = instruction_slot(&InstructionDelivery::default(), false, &layer, "k").unwrap();
+        assert!(fallback.starts_with("<rein_instructions>\n"), "{fallback}");
+        assert!(fallback.contains(crate::instructions::core_text::FALLBACK_FRAMING));
+        // No channel, empty layers, memory off: nothing at all.
+        assert_eq!(
+            instruction_slot(&InstructionDelivery::default(), false, &composed(None), "k"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_compaction_re_sends_an_in_band_block_and_nothing_else() {
+        let layer = composed(Some("Use pnpm."));
+        let mut delivery = InstructionDelivery::default();
+        delivery.delivered(&layer.fp, "k1", false);
+        assert_eq!(instruction_slot(&delivery, false, &layer, "k1"), None);
+        history_cut(&mut delivery);
+        let again = instruction_slot(&delivery, false, &layer, "k2").unwrap();
+        assert!(again.starts_with("<rein_instructions_update"), "{again}");
+        assert!(again.contains("Use pnpm."));
+        delivery.delivered(&layer.fp, "k2", false);
+        assert_eq!(instruction_slot(&delivery, false, &layer, "k2"), None);
+        // A record that never held an in-band block is left to rule (c).
+        let mut never = InstructionDelivery::default();
+        history_cut(&mut never);
+        assert_eq!(never.fallback_sent_fp, None);
+    }
+
+    #[test]
+    fn snapshot_off_is_asked_for_when_the_record_differs_and_then_on_every_spawn() {
+        let x = composed(Some("X"));
+        let y = composed(Some("Y"));
+        let mut delivery = InstructionDelivery::default();
+        // A fresh conversation at X.
+        delivery.launched(Some(&x.fp), true, true);
+        snapshot_launched(&mut delivery, true, false);
+        assert_eq!(delivery.snapshot_fp.as_deref(), Some(x.fp.as_str()));
+        assert!(!wants_snapshot_off(&delivery, &x));
+        assert!(wants_snapshot_off(&delivery, &y));
+        // Resumed at Y with the flag: the conversation runs on Y.
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, true);
+        assert!(delivery.snapshot_off);
+        assert_eq!(delivery.effective_fp.as_deref(), Some(y.fp.as_str()));
+        assert_eq!(instruction_slot(&delivery, true, &y, "k"), None);
+        // Every later spawn asks for it, even with an unchanged block.
+        assert!(wants_snapshot_off(&delivery, &y));
+        // A spawn that could not pass it (a downgraded CLI) runs on the
+        // first request's record again, so the update fires.
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, false);
+        assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
+        assert!(instruction_slot(&delivery, true, &y, "k2").is_some());
+    }
+
+    #[test]
+    fn a_compaction_moves_claudes_record_to_the_launch_block() {
+        // DL-62: started at X, resumed on an old CLI with Y current.
+        let x = composed(Some("X"));
+        let y = composed(Some("Y"));
+        let mut delivery = InstructionDelivery::default();
+        delivery.launched(Some(&x.fp), true, true);
+        snapshot_launched(&mut delivery, true, false);
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, false);
+        assert!(instruction_slot(&delivery, true, &y, "k1").is_some());
+        // The process compacts: the record is now its launch block, Y.
+        delivery.compacted();
+        delivery.snapshot_fp = delivery.launch_fp.clone();
+        // The next spawn without the flag needs nothing.
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, false);
+        assert_eq!(instruction_slot(&delivery, true, &y, "k2"), None);
+    }
+}

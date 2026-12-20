@@ -17,8 +17,8 @@ use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::threads::ThreadManagerOptions;
 use rein_harness::{
-    ContextSource, EventInjector, FakeHarness, HarnessEvent, InstructionsVia, SentPrompts,
-    StableInstructionsLog,
+    ContextSource, ENV_SYSTEM_PROMPT_SNAPSHOT_OFF, EventInjector, FakeHarness, HarnessEvent,
+    InstructionsVia, SentPrompts, SessionMcp, StableInstructionsLog,
 };
 use rein_protocol::{
     ClientFrame, ClientRequest, DeviceId, DeviceInfo, EffectiveInstructions, Event, HarnessKind,
@@ -44,6 +44,7 @@ struct TestDaemon {
     claude_prompts: SentPrompts,
     claude_stable: StableInstructionsLog,
     claude_injector: EventInjector,
+    claude_mcp: SessionMcp,
     codex_prompts: SentPrompts,
     codex_stable: StableInstructionsLog,
     codex_injector: EventInjector,
@@ -75,6 +76,7 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
     let (claude, claude_prompts) = claude(FakeHarness::new()).with_sent_prompts();
     let (claude, claude_stable) = claude.with_stable_instructions();
     let (claude, claude_injector) = claude.with_event_injector();
+    let (claude, claude_mcp) = claude.with_mcp_injection();
     let (codex, codex_prompts) = FakeHarness::new()
         .with_kind(HarnessKind::Codex)
         .with_sent_prompts();
@@ -118,6 +120,7 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
         claude_prompts,
         claude_stable,
         claude_injector,
+        claude_mcp,
         codex_prompts,
         codex_stable,
         codex_injector,
@@ -827,7 +830,8 @@ async fn a_project_that_does_not_inherit_drops_the_global_layer_and_memory_edits
     assert!(!view.text.contains("Global rule."));
     assert!(view.text.contains("inherit_global=\"false\""));
 
-    // P1 memory rides beside the block, outside its fingerprint.
+    // Memory never rides the block (ADR-243): a note edit changes nothing
+    // in it.
     client
         .request(ClientRequest::Memory {
             request: MemoryRequest::SetSettings {
@@ -860,5 +864,188 @@ async fn a_project_that_does_not_inherit_drops_the_global_layer_and_memory_edits
         .expect("create memory");
     client.send(&thread, "second").await;
     assert!(!last(&daemon.claude_prompts).contains(UPDATE));
+    daemon.stop().await;
+}
+
+// ----- ADR-243: memory section, snapshot-off, compaction ---------------------
+
+async fn memory_on(client: &mut Client) {
+    client
+        .request(ClientRequest::Memory {
+            request: MemoryRequest::SetSettings {
+                update: MemorySettingsUpdate {
+                    enabled: Some(true),
+                    ..MemorySettingsUpdate::default()
+                },
+            },
+        })
+        .await
+        .expect("memory on");
+}
+
+/// Whether each Claude start so far asked for `--system-prompt-snapshot off`.
+fn snapshot_asks(daemon: &TestDaemon) -> Vec<bool> {
+    daemon
+        .claude_mcp
+        .get()
+        .iter()
+        .map(|start| start.env.contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF))
+        .collect()
+}
+
+#[tokio::test]
+async fn turning_memory_on_sends_one_update_carrying_the_memory_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
+        .await;
+    let launched = daemon.claude_stable.get()[0].clone().unwrap();
+    assert!(!launched.text.contains("## rein memory"));
+    memory_on(&mut client).await;
+    client.send(&thread, "second").await;
+    let update = last(&daemon.claude_prompts);
+    assert!(update.starts_with(UPDATE), "{update}");
+    assert!(
+        update.contains(rein_memory::prompt::MEMORY_SECTION.trim()),
+        "{update}"
+    );
+    assert!(update.contains("</rein_core>\n</rein_instructions_update>"));
+    client.send(&thread, "third").await;
+    assert!(!last(&daemon.claude_prompts).contains(UPDATE));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_cli_resumes_on_the_current_block_and_asks_for_it_on_every_later_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let new_cli = |fake: FakeHarness| fake.with_snapshot_off_support(true);
+    let daemon = boot_with(dir.path(), new_cli).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(client.put(InstructionLayerRef::Global, "X rule.", None).await);
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
+        .await;
+    assert_eq!(snapshot_asks(&daemon), [false], "a fresh start never asks");
+    saved(client.put(InstructionLayerRef::Global, "Y rule.", None).await);
+    daemon.stop().await;
+
+    // Resumed with a changed block: the flag, and no update text.
+    let daemon = boot_with(dir.path(), new_cli).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "resumed").await;
+    assert_eq!(snapshot_asks(&daemon), [true]);
+    assert_eq!(last(&daemon.claude_prompts), "resumed");
+    // The file is read once at launch: an edit now goes in-band.
+    saved(client.put(InstructionLayerRef::Global, "Z rule.", None).await);
+    client.send(&thread, "mid-process").await;
+    let update = last(&daemon.claude_prompts);
+    assert!(update.starts_with(UPDATE) && update.contains("Z rule."), "{update}");
+    daemon.stop().await;
+
+    // Every later spawn of this conversation asks again, even with the
+    // block unchanged since the last launch.
+    let daemon = boot_with(dir.path(), new_cli).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "again").await;
+    assert_eq!(snapshot_asks(&daemon), [true]);
+    assert_eq!(last(&daemon.claude_prompts), "again");
+    daemon.stop().await;
+}
+
+/// DESIGN DL-62: a conversation started at X and resumed on a CLI too old
+/// for snapshot-off with Y current runs on X, so it gets the update; after a
+/// compaction its record is the launch block, Y, and the next spawn without
+/// the flag needs nothing.
+#[tokio::test]
+async fn an_old_cli_runs_on_the_recorded_block_until_a_compaction_records_the_launch_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(client.put(InstructionLayerRef::Global, "X rule.", None).await);
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
+        .await;
+    saved(client.put(InstructionLayerRef::Global, "Y rule.", None).await);
+    daemon.stop().await;
+
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "resumed").await;
+    let update = last(&daemon.claude_prompts);
+    assert!(update.starts_with(UPDATE) && update.contains("Y rule."), "{update}");
+    assert_eq!(snapshot_asks(&daemon), [true], "asked, but this CLI cannot");
+    daemon.claude_injector.emit(HarnessEvent::ContextUsage {
+        used_tokens: 1_000,
+        window: Some(200_000),
+        source: ContextSource::Compaction,
+    });
+    settle().await;
+    client.send(&thread, "after compaction").await;
+    assert_eq!(last(&daemon.claude_prompts), "after compaction");
+    daemon.stop().await;
+
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "next spawn").await;
+    assert_eq!(last(&daemon.claude_prompts), "next spawn");
+    daemon.stop().await;
+}
+
+/// DESIGN DL-61: a compaction may drop the in-band block of a session
+/// without a channel, so the next plain prompt carries the full block
+/// again. A `/` command right after it carries nothing.
+#[tokio::test]
+async fn a_compaction_re_sends_the_in_band_block_on_the_next_plain_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(client.put(InstructionLayerRef::Global, "Be brief.", None).await);
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    assert!(last(&daemon.codex_prompts).starts_with(FALLBACK));
+    client.send(&thread, "second").await;
+    assert_eq!(last(&daemon.codex_prompts), "second");
+    daemon.codex_injector.emit(HarnessEvent::ContextUsage {
+        used_tokens: 1_000,
+        window: Some(200_000),
+        source: ContextSource::Compaction,
+    });
+    settle().await;
+    client.send(&thread, "/status").await;
+    assert_eq!(last(&daemon.codex_prompts), "/status");
+    client.send(&thread, "third").await;
+    let again = last(&daemon.codex_prompts);
+    assert!(again.starts_with(UPDATE), "{again}");
+    assert!(again.contains("Be brief.") && again.contains("<rein_core>"));
+    client.send(&thread, "fourth").await;
+    assert_eq!(last(&daemon.codex_prompts), "fourth");
+
+    // rein's own fresh session (Start them fresh, the same path a full
+    // context takes): a new conversation gets the block again too. Start
+    // them fresh is a memory request, so memory is on for it.
+    memory_on(&mut client).await;
+    match client
+        .request(ClientRequest::Memory {
+            request: MemoryRequest::StartFresh {
+                thread_ids: vec![thread.clone()],
+            },
+        })
+        .await
+        .expect("start fresh")
+    {
+        ResponseBody::MemoryStartedFresh { result } => assert_eq!(result.started, [thread.clone()]),
+        other => panic!("{other:?}"),
+    }
+    client.send(&thread, "fresh").await;
+    let fresh = last(&daemon.codex_prompts);
+    assert!(fresh.starts_with(FALLBACK), "{fresh}");
+    assert!(fresh.contains("Be brief."));
     daemon.stop().await;
 }

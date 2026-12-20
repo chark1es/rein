@@ -657,6 +657,7 @@ impl Drop for WorktreeRollback {
     }
 }
 
+mod bundle;
 mod context;
 mod extras;
 mod goals;
@@ -1921,19 +1922,8 @@ struct ThreadRecord {
     force_stopping: Option<u64>,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
-    /// keys change and the core tier is sent again (ADR-087).
+    /// keys change and the core tier is sent again (ADR-087, ADR-243).
     memory_epoch: u64,
-    /// The memory block the live session took as native session
-    /// instructions (ADR-087), until its first prompt is written. It is
-    /// re-checked right before that write: memory turned off, or anything it
-    /// was read under changed, means the session is replaced by one started
-    /// without it before any request reaches the provider. It is recorded as
-    /// delivered only once that first write succeeded.
-    native_memory: Option<crate::memory::PreparedMemory>,
-    /// The next session start goes without native memory: the last one's
-    /// went stale before its first prompt, and its prompt carries memory
-    /// instead (re-read, under the same checks as every prompt).
-    skip_native_memory: bool,
     /// The live session's own answer to `instruction_channel_applied()`
     /// (ADR-242): whether its harness took the instruction block through its
     /// channel. Only meaningful while a session is live.
@@ -4211,6 +4201,19 @@ impl Inner {
                 fp: session.composed.fp.clone(),
             });
         }
+        // A resumed Claude conversation whose record holds another block
+        // runs on this launch's block instead, and keeps doing so on every
+        // later spawn (ADR-243). The adapter drops the ask on a CLI too old
+        // for it and says so; the next message then carries the update.
+        if harness == HarnessKind::ClaudeCode
+            && spec.resume_id.is_some()
+            && bundle::wants_snapshot_off(&delivery, &session.composed)
+        {
+            spec.env_overrides.insert(
+                rein_harness::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.to_owned(),
+                "1".to_owned(),
+            );
+        }
         Some(session)
     }
 
@@ -4238,20 +4241,7 @@ impl Inner {
             generation,
             session_key: self.memory_session_key(record, generation),
             prompt,
-            // What the session's own instructions already carry, while that
-            // delivery waits for the first prompt to confirm it.
-            exclude: record
-                .native_memory
-                .as_ref()
-                .filter(|native| native.generation == generation)
-                .map(|native| {
-                    native
-                        .entries
-                        .iter()
-                        .map(|entry| (entry.memory_id.clone(), entry.revision))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            since: record.meta.instructions.conversation_since,
             context_window: record
                 .meta
                 .context
@@ -6115,7 +6105,6 @@ impl ThreadRecord {
             || !self.meta.queued.is_empty()
             || self.meta.parked.is_some()
             || !self.meta.claimed.is_empty()
-            || self.native_memory.is_some()
             || working_children > 0
             || self.waits.holds_session(generation);
         let resumable = self.resumes_natively()
@@ -9480,8 +9469,6 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -9857,8 +9844,6 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -10472,8 +10457,6 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -19489,8 +19472,6 @@ impl Inner {
                 retiring: None,
                 force_stopping: None,
                 memory_epoch: 0,
-                native_memory: None,
-                skip_native_memory: false,
                 instruction_channel: None,
                 instruction_notice_fp: None,
                 started_generation: None,
@@ -20747,7 +20728,6 @@ impl Inner {
             turn,
             started_settings,
             launch_revision,
-            session_memory_request,
         ) = {
             let mut record = handle.lock().await;
             if record.closed || self.closed.load(Ordering::Relaxed) {
@@ -20938,25 +20918,13 @@ impl Inner {
                     _ => None,
                 },
             };
-            // A fresh conversation on a harness with its own session
-            // instructions takes the core memories there (ADR-087). A resumed
-            // one does not: Claude Code keeps the system prompt its
-            // conversation started with (`--system-prompt-snapshot`), so the
-            // block goes with the prompt instead.
-            // The project behind this workspace is resolved while the harness
-            // starts, so the first prompt finds it cached.
+            // Memory never rides a session's own instructions: every harness
+            // gets it with the prompt (ADR-243). The project behind this
+            // workspace is resolved while the harness starts, so the first
+            // prompt finds it cached.
             if let Some(source) = self.memory.get() {
                 source.warm(&record.meta.workspace_path);
             }
-            let skip_native_memory = std::mem::take(&mut record.skip_native_memory);
-            // Only Claude Code takes memory beside its instructions; every
-            // other harness gets it with the prompt (ADR-087).
-            let session_memory_request = (self.memory.get().is_some()
-                && harness_kind == HarnessKind::ClaudeCode
-                && spec.resume_id.is_none()
-                && !spec.native_fork
-                && !skip_native_memory)
-                .then(|| self.memory_request(&record, generation, String::new()));
             (
                 harness,
                 snapshot,
@@ -20965,7 +20933,6 @@ impl Inner {
                 turn,
                 started_settings,
                 launch_revision,
-                session_memory_request,
             )
         };
 
@@ -20978,6 +20945,7 @@ impl Inner {
             .as_ref()
             .map(|stable| stable.fp.clone());
         let fresh_conversation = spec.resume_id.is_none();
+        let harness_kind_started = harness.kind();
 
         // `op://` values in an ACP agent's environment are read now, for this
         // one start, after the command was fingerprinted: the stored
@@ -21040,37 +21008,6 @@ impl Inner {
             merge_proxy_env(&mut spec.env_overrides, applied.env);
         }
 
-        // Memory never delays a start past the turn's one deadline: a late
-        // or failed answer starts the session without it, and the prompt's
-        // own retrieval gets only what is left of the same deadline.
-        let session_memory = match (session_memory_request, self.memory.get()) {
-            (Some(request), Some(source)) => {
-                match tokio::time::timeout_at(
-                    turn.memory_deadline(source.budget()),
-                    source.session_context(request),
-                )
-                .await
-                {
-                    // Re-checked as the block is handed over: memory turned
-                    // off (or a thread or project excluded, or the checkout
-                    // changed) while it was read means it is not sent.
-                    Ok(Some(prepared)) => {
-                        if source.still_valid(&prepared).await {
-                            spec.session_instructions = Some(prepared.block.clone());
-                            Some(prepared)
-                        } else {
-                            None
-                        }
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        source.note_timeout();
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
         let native_attempt = spec.native_fork;
         // Set only for a native fork: the pump reports the copy's confirmation
         // here, and the startup waits for it after writing the prompt.
@@ -21097,28 +21034,14 @@ impl Inner {
             .await
             .map_err(StartFailure::Failed)
         };
-        let mut native_memory = None;
         let channel_applied = started
             .as_ref()
             .is_ok_and(|started| started.instruction_channel_applied());
+        let snapshot_off = started
+            .as_ref()
+            .is_ok_and(|started| started.system_prompt_snapshot_off());
         let session = match started {
-            Ok(started) => {
-                if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
-                    // An adapter that could not hand the block to its
-                    // harness (Claude's prompt file could not be written)
-                    // started without it: that is a failed injection, and
-                    // the first prompt carries the core tier instead. One
-                    // that took it holds it until the first prompt: nothing
-                    // has reached the provider yet, so the block is checked
-                    // again right before that write and recorded after it.
-                    if channel_applied {
-                        native_memory = Some(prepared);
-                    } else {
-                        source.note_failure("the harness started without its memory instructions");
-                    }
-                }
-                started
-            }
+            Ok(started) => started,
             Err(StartFailure::Failed(error)) => {
                 // An imported conversation prefers its harness-native resume.
                 // A resume the harness cannot honour falls back to a bounded
@@ -21244,7 +21167,6 @@ impl Inner {
                         ),
                     );
             }
-            record.native_memory = native_memory.take();
             // The live session's own answer decides how instructions reach
             // it from here on (DL-49).
             record.instruction_channel = Some(channel_applied);
@@ -21254,6 +21176,15 @@ impl Inner {
                     channel_applied,
                     fresh_conversation,
                 );
+                // What Claude's conversation runs on after this spawn
+                // (ADR-243, DL-62).
+                if harness_kind_started == HarnessKind::ClaudeCode {
+                    bundle::snapshot_launched(
+                        &mut record.meta.instructions,
+                        fresh_conversation,
+                        snapshot_off,
+                    );
+                }
                 if channel_applied
                     && instruction_fp.is_some()
                     && let Some(service) = self.instructions.get()
@@ -22485,12 +22416,11 @@ impl Inner {
             if let Some(mcp) = self.mcp.get() {
                 mcp.touch_thread(&record.meta.thread_id);
             }
-            // The instruction block (ADR-242) goes only with a plain prompt:
-            // a `/` command is the harness's, never the model's, and the
-            // block waits for the next plain one.
-            let instruction_request = (self.instructions.get().is_some()
-                && !dispatch.original_text().trim_start().starts_with('/'))
-            .then(|| {
+            // The bundle (ADR-243) goes only with a plain prompt: a `/`
+            // command is the harness's, never the model's, and the bundle
+            // waits for the next plain one. Steers never come here.
+            let plain = bundle::is_plain(&dispatch.original_text());
+            let instruction_request = (self.instructions.get().is_some() && plain).then(|| {
                 (
                     record.meta.workspace_path.clone(),
                     record
@@ -22502,7 +22432,7 @@ impl Inner {
             });
             // Memory reads its own store, after this lock is released; the
             // request is built here so it names the session it was read for.
-            let memory_request = if self.memory.get().is_none() {
+            let memory_request = if self.memory.get().is_none() || !plain {
                 None
             } else {
                 record.session.generation().map(|generation| {
@@ -22541,8 +22471,7 @@ impl Inner {
         };
         // Keyword retrieval only, under the turn's one deadline: a slow or
         // failing memory store leaves the prompt exactly as the person sent
-        // it. A deadline a fresh session's native retrieval already spent
-        // is not started again.
+        // it.
         let memory = match (memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
                 let deadline = dispatch.memory_deadline(source.budget());
@@ -22693,74 +22622,58 @@ impl Inner {
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
         };
-        // A fresh session that took memory as its native instructions sends
-        // them with this first request, together with the prompt's own
-        // block: the two are one decision, made here, right before the
-        // write. Memory turned off (or the thread or project excluded, or
-        // anything either block was read under changed) while either was
-        // checked means this session must not make a request at all: it is
-        // replaced by one started without instructions, and the prompt goes
-        // there, re-claimed from the start, with no block. Without native
-        // instructions a stale prompt block is simply not sent.
-        let native = {
-            let record = handle.lock().await;
-            record
-                .native_memory
-                .clone()
-                .filter(|native| native.generation == generation)
-        };
-        // A block read for another session is not this prompt's to send.
-        let prompt_memory = memory.filter(|prepared| prepared.generation == generation);
-        let source = self.memory.get();
-        let mut native_ok = match (&native, source) {
-            (Some(native), Some(source)) => source.still_valid(native).await,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        let mut prompt_ok = native_ok
-            && match (&prompt_memory, source) {
-                (Some(prepared), Some(source)) => source.still_valid(prepared).await,
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
-        // The checks above awaited git; settings and memory are read again
-        // now, in memory, with no await between this and the write.
-        let fresh = |prepared: &crate::memory::PreparedMemory| {
-            source.is_some_and(|source| source.still_fresh(prepared))
-        };
-        native_ok = native_ok && native.as_ref().is_none_or(fresh);
-        prompt_ok = prompt_ok && prompt_memory.as_ref().is_none_or(fresh);
-        if native.is_some() && !(native_ok && prompt_ok) {
-            drop(write_ticket);
-            self.replace_stale_native_session(handle, dispatch, generation, guard)
-                .await;
-            return;
-        }
-        let memory = prompt_memory.filter(|_| prompt_ok);
         // The instruction slot (ADR-242), decided from this live session's
         // own answer: a session whose channel took the block gets a full
         // replacement when its conversation holds another one; a session
         // without a channel gets the block in the message, and every change
         // after it, an emptied block included.
         let channel_applied = guard.instruction_channel_applied();
-        let instruction_slot = match &instruction_session {
-            Some(current) => {
-                let record = handle.lock().await;
-                let key = self.memory_session_key(&record, generation);
-                crate::instructions::decide(
+        let (instruction_slot, checkpoint, note) = {
+            let record = handle.lock().await;
+            let key = self.memory_session_key(&record, generation);
+            let slot = instruction_session.as_ref().and_then(|current| {
+                bundle::instruction_slot(
                     &record.meta.instructions,
                     channel_applied,
                     &current.composed,
                     &key,
                 )
-                .map(|prefix| {
-                    (
-                        crate::instructions::prefix_text(prefix, &current.composed),
-                        key,
-                    )
-                })
-            }
-            None => None,
+                .map(|text| (text, key))
+            });
+            let plain = bundle::is_plain(&dispatch.original_text());
+            (
+                slot,
+                plain.then(|| bundle::checkpoint_slot(&record)).flatten(),
+                plain.then(|| bundle::note_slot(&record)).flatten(),
+            )
+        };
+        // Every memory slot of the bundle (withdrawals, core, index) and
+        // the relevant tier are one prepared unit, checked once more right
+        // before the write (DESIGN DL-50): memory turned off, a thread or
+        // project excluded, a note deleted or edited, or the checkout
+        // replaced since it was read means none of them is sent. The
+        // instruction, checkpoint and note slots still go.
+        // A block read for another session is not this prompt's to send.
+        let prompt_memory = memory.filter(|prepared| prepared.generation == generation);
+        let source = self.memory.get();
+        let mut prompt_ok = match (&prompt_memory, source) {
+            (Some(prepared), Some(source)) => source.still_valid(prepared).await,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        // The check above awaited git; settings and memory are read again
+        // now, in memory, with no await between this and the write (the
+        // instruction slot above already took the record lock it needs).
+        prompt_ok = prompt_ok
+            && prompt_memory
+                .as_ref()
+                .is_none_or(|prepared| source.is_some_and(|source| source.still_fresh(prepared)));
+        let memory = prompt_memory.filter(|_| prompt_ok);
+        let turn_bundle = bundle::Bundle {
+            instructions: instruction_slot.as_ref().map(|(text, _)| text.clone()),
+            memory: memory.as_ref().map(|prepared| prepared.slots.clone()),
+            checkpoint,
+            note,
         };
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
@@ -22772,10 +22685,8 @@ impl Inner {
         // is the message id a later truncating resume can name. Adapters that
         // record no prompt id ignore the tag.
         let prompt_tag = turn_suffix(&turn_id).to_owned();
-        // The memory block goes in front of everything (the handoff, then
-        // the request as written), composed here, at the write, and only
-        // when it was read for the session this prompt is about to reach
-        // and passed the check above.
+        // The bundle goes in front of the request as written, composed
+        // here, at the write (ADR-243).
         let mut input = dispatch.input();
         let attachments = input.attachments.len();
         let history = dispatch
@@ -22785,22 +22696,17 @@ impl Inner {
             .clone();
         let mut native_history = false;
         let sent = async {
+            let mut inline = None;
             if let Some(history) = history {
                 // Only a definite method-not-found response rules out a
                 // provider-side change. Keep the fence through turn/start.
                 native_history = true;
                 if !guard.inject_history(&history.0).await? {
                     native_history = false;
-                    input.text = crate::handoff::with_request(&history.inline(), &input.text);
+                    inline = Some(history.inline());
                 }
             }
-            if let Some(prepared) = &memory {
-                input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
-            }
-            // The instruction slot leads, before memory and the handoff.
-            if let Some((text, _)) = &instruction_slot {
-                input.text = rein_memory::render::with_prompt(text, &input.text);
-            }
+            input.text = turn_bundle.apply(&input.text, inline.as_deref());
             let fence = session.cancel.lock().await;
             if dispatch.state() == DispatchState::ClaimedStopped {
                 return Err(rein_harness::HarnessError::NotSent {
@@ -22831,22 +22737,7 @@ impl Inner {
                     );
                 // Only a prompt the harness took counts as an injection: the
                 // audit rows and the session's dedupe set are written now,
-                // never for a write that failed. The session's native block
-                // went with this first request, so it counts now too.
-                if let Some(native) = native {
-                    let mut record = handle.lock().await;
-                    if record
-                        .native_memory
-                        .as_ref()
-                        .is_some_and(|pending| pending.generation == generation)
-                    {
-                        record.native_memory = None;
-                    }
-                    drop(record);
-                    if let Some(source) = self.memory.get() {
-                        source.delivered(native, None);
-                    }
-                }
+                // never for a write that failed.
                 if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
                     source.delivered(prepared, Some(turn_id.clone()));
                 }
@@ -23390,56 +23281,6 @@ impl Inner {
                 false
             }
         }
-    }
-
-    /// Replaces a fresh session whose native memory instructions went stale
-    /// before its first prompt (ADR-087).
-    ///
-    /// Nothing has reached the provider: the session was started with the
-    /// instructions and has not been sent a request. It is detached and shut
-    /// down, the thread forgets any conversation id it reported (there is no
-    /// conversation yet, and resuming one would bring the instructions
-    /// back), the next start goes without native memory, and the claimed
-    /// prompt goes back to be delivered on that session. A promoted prompt
-    /// already marked `sending` is put back to `claimed` first.
-    async fn replace_stale_native_session(
-        self: &Arc<Self>,
-        handle: ThreadHandle,
-        dispatch: Arc<TurnDispatch>,
-        generation: u64,
-        guard: tokio::sync::MutexGuard<'_, Box<dyn HarnessSession>>,
-    ) {
-        let detached = {
-            let mut record = handle.lock().await;
-            record.native_memory = None;
-            record.skip_native_memory = true;
-            if record.mark_promoted_claim(&dispatch.turn_id, QueuedClaimState::Claimed) {
-                let _ = self
-                    .save_claim_change(&mut record, "a prompt held back from a stale session")
-                    .await;
-            }
-            let detached = record.detach_session(generation);
-            if detached.is_some() && record.meta.resume_id.take().is_some() {
-                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                    tracing::warn!(
-                        %error,
-                        "could not save a thread after dropping a session that never got a prompt"
-                    );
-                }
-            }
-            detached
-        };
-        drop(guard);
-        if let Some(source) = self.memory.get() {
-            source.note_failure(
-                "memory changed before the first prompt; the session was restarted without its \
-                 memory instructions",
-            );
-        }
-        if let Some(detached) = detached {
-            let _ = detached.lock().await.shutdown().await;
-        }
-        self.requeue_claim(handle, dispatch).await;
     }
 
     /// Gives a claimed prompt back when its session disappeared before the
@@ -24918,12 +24759,11 @@ impl Inner {
                     // the harness names is learned for its model, so other
                     // threads on it have one before their first report.
                     if source == rein_harness::ContextSource::Compaction {
-                        record.memory_epoch += 1;
-                        // Claude re-records its prompt from this process's
-                        // launch text when it compacts (ADR-242, VT-12).
-                        if record.session.is_live(&session) {
-                            record.meta.instructions.compacted();
-                        }
+                        // Core and the title index go again, Claude's record
+                        // is its launch text now, and an in-band block may
+                        // be gone (ADR-243, DL-61, DL-62).
+                        let live = record.session.is_live(&session);
+                        bundle::compacted(&mut record, live);
                     }
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(

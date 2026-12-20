@@ -16,7 +16,10 @@ use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::memory::MEMORY_DEADLINE;
 use rein_daemon::threads::ThreadManagerOptions;
-use rein_harness::{EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp};
+use rein_harness::{
+    EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp,
+    StableInstructionsLog,
+};
 use rein_protocol::{
     ClientFrame, ClientRequest, DeviceId, DeviceInfo, Event, HarnessKind, HostId, Memory,
     MemoryDeleteScope, MemoryDraft, MemoryFilter, MemoryKind, MemoryPatch, MemoryRequest,
@@ -39,6 +42,7 @@ struct Fakes {
     claude_prompts: SentPrompts,
     claude_mcp: SessionMcp,
     claude_instructions: SessionInstructions,
+    claude_stable: StableInstructionsLog,
     codex_prompts: SentPrompts,
     codex_mcp: SessionMcp,
     codex_injector: EventInjector,
@@ -90,6 +94,7 @@ async fn boot_with(
     let (claude, claude_prompts) = claude(FakeHarness::new()).with_sent_prompts();
     let (claude, claude_mcp) = claude.with_mcp_injection();
     let (claude, claude_instructions) = claude.with_session_instructions();
+    let (claude, claude_stable) = claude.with_stable_instructions();
     let (codex, codex_prompts) =
         codex(FakeHarness::new().with_kind(HarnessKind::Codex)).with_sent_prompts();
     let (codex, codex_mcp) = codex.with_mcp_injection();
@@ -137,11 +142,38 @@ async fn boot_with(
             claude_prompts,
             claude_mcp,
             claude_instructions,
+            claude_stable,
             codex_prompts,
             codex_mcp,
             codex_injector,
         },
     }
+}
+
+/// Every prompt a fake was asked to write, without rein's instruction
+/// block in front (ADR-242). While memory is on, rein core carries its
+/// memory section, so a session without an instruction channel gets the
+/// block with its first message, and a conversation started before memory
+/// was turned on gets one update.
+fn stripped(log: &SentPrompts) -> Vec<String> {
+    log.get()
+        .iter()
+        .map(|prompt| without_instructions(prompt).to_owned())
+        .collect()
+}
+
+fn without_instructions(prompt: &str) -> &str {
+    for (open, close) in [
+        ("<rein_instructions>", "</rein_instructions>\n\n"),
+        ("<rein_instructions_update", "</rein_instructions_update>\n\n"),
+    ] {
+        if prompt.starts_with(open)
+            && let Some(end) = prompt.find(close)
+        {
+            return &prompt[end + close.len()..];
+        }
+    }
+    prompt
 }
 
 // ----- protocol client ------------------------------------------------------
@@ -564,7 +596,7 @@ async fn while_labs_is_off_nothing_is_listed_injected_or_reachable() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, prompt)
         .await;
-    assert_eq!(daemon.fakes.codex_prompts.get(), vec![prompt.to_owned()]);
+    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec![prompt.to_owned()]);
     assert_eq!(
         client.journaled_user_messages(&thread).await,
         vec![prompt.to_owned()]
@@ -802,9 +834,9 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
     let codex = client
         .thread(&daemon.host, project.path(), HarnessKind::Codex, prompt)
         .await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].starts_with("<rein_memory>\n"), "{}", sent[0]);
+    assert!(sent[0].starts_with("<rein_memory tier="), "{}", sent[0]);
     assert!(
         sent[0].contains(&format!(
             "[relevant {handle}] Run the integration suite with make check (project · by Claude Code · "
@@ -1076,7 +1108,7 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
         .await;
     client.send_message(&thread, "second question").await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     assert!(
         sent[0].contains("Prefers terse answers (about you · by you · "),
         "{}",
@@ -1115,7 +1147,7 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     client.send_message(&thread, "third question").await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     assert!(
         sent[2].contains("Prefers terse answers (about you · by you · "),
         "{}",
@@ -1134,7 +1166,7 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
 }
 
 #[tokio::test]
-async fn claude_takes_core_memory_as_session_instructions_on_a_fresh_conversation() {
+async fn a_claude_fresh_session_gets_core_in_its_first_prompt_and_no_memory_in_its_append_file() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
@@ -1147,15 +1179,70 @@ async fn claude_takes_core_memory_as_session_instructions_on_a_fresh_conversatio
     client
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, prompt)
         .await;
-    let instructions = daemon.fakes.claude_instructions.get();
-    let first = instructions[0].as_deref().expect("session instructions");
-    assert!(first.starts_with("<rein_memory>"));
-    assert!(first.contains("Prefers terse answers (about you · by you · "));
-    assert_eq!(
-        daemon.fakes.claude_prompts.get(),
-        vec![prompt.to_owned()],
-        "the prompt does not repeat what the session already has"
+    // The append file holds the instruction block: rein core with its
+    // memory section, and never a note (ADR-243).
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    let stable = daemon.fakes.claude_stable.get()[0]
+        .clone()
+        .expect("the instruction block");
+    assert!(
+        stable
+            .text
+            .contains(rein_memory::prompt::MEMORY_SECTION.trim()),
+        "{}",
+        stable.text
     );
+    assert!(!stable.text.contains("Prefers terse answers"));
+    assert!(!stable.text.contains("<rein_memory"));
+    // The core tier goes in the first prompt's bundle, framed as data.
+    let sent = daemon.fakes.claude_prompts.get();
+    assert!(
+        sent[0].starts_with(&format!(
+            "<rein_memory tier=\"core\">\n{}\n",
+            rein_memory::render::PREAMBLE
+        )),
+        "{}",
+        sent[0]
+    );
+    assert!(sent[0].contains("Prefers terse answers (about you · by you · "));
+    assert!(sent[0].ends_with(&format!("</rein_memory>\n\n{prompt}")));
+    daemon.stop().await;
+}
+
+/// A Claude conversation resumed after a daemon restart is a new session
+/// key: its first plain prompt carries the core tier again, and its append
+/// file still holds no note.
+#[tokio::test]
+async fn a_claude_resume_after_a_restart_gets_the_bundle_again_never_through_the_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "first")
+        .await;
+    client.send_message(&thread, "second").await;
+    assert_eq!(stripped(&daemon.fakes.claude_prompts)[1], "second");
+    drop(client);
+    daemon.stop().await;
+
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send_message(&thread, "after restart").await;
+    let sent = stripped(&daemon.fakes.claude_prompts);
+    assert!(
+        sent[0].contains("Prefers terse answers (about you · by you · ")
+            && sent[0].ends_with("after restart"),
+        "{}",
+        sent[0]
+    );
+    for stable in daemon.fakes.claude_stable.get().into_iter().flatten() {
+        assert!(!stable.text.contains("Prefers terse answers"));
+    }
     daemon.stop().await;
 }
 
@@ -1170,11 +1257,11 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
         .await;
     let work = tempfile::tempdir().unwrap();
 
-    // A fresh Claude conversation asks twice (native instructions, then the
-    // prompt) but has one deadline: the store is far slower than it, so
-    // exactly one retrieval is abandoned, and the second is never started.
-    // Counting the abandoned retrievals measures the memory path itself; a
-    // wall clock around the whole turn would also time the harness.
+    // A turn asks once, on its prompt (memory never rides a session's own
+    // instructions, ADR-243), under one deadline: the store is far slower
+    // than it, so exactly one retrieval is abandoned. Counting the abandoned
+    // retrievals measures the memory path itself; a wall clock around the
+    // whole turn would also time the harness.
     daemon.memory.set_budget_for_tests(MEMORY_DEADLINE);
     daemon
         .memory
@@ -1188,7 +1275,7 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
         )
         .await;
     assert_eq!(
-        daemon.fakes.claude_prompts.get(),
+        stripped(&daemon.fakes.claude_prompts),
         vec!["slow store".to_owned()]
     );
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
@@ -1205,7 +1292,7 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
     daemon.memory.delay_retrieval_for_tests(None);
     daemon.memory.fail_retrieval_for_tests(true);
     client.send_message(&slow, "failing store").await;
-    assert_eq!(daemon.fakes.claude_prompts.get()[1], "failing store");
+    assert_eq!(stripped(&daemon.fakes.claude_prompts)[1], "failing store");
     match client.memory(MemoryRequest::Stats).await.unwrap() {
         ResponseBody::MemoryStats { stats } => {
             assert_eq!(stats.injection_timeouts, 1, "{stats:?}");
@@ -1235,7 +1322,7 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "warm")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
     let before = memory_stats(&mut client).await;
 
     let bin = tempfile::tempdir().unwrap();
@@ -1252,7 +1339,7 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
     let started = Instant::now();
     client.send_message(&thread, "Hung git keyword").await;
     let took = started.elapsed();
-    assert_eq!(daemon.fakes.codex_prompts.get()[1], "Hung git keyword");
+    assert_eq!(stripped(&daemon.fakes.codex_prompts)[1], "Hung git keyword");
     let stats = memory_stats(&mut client).await;
     // Measured on the memory path: exactly the retrieval was abandoned at
     // its deadline (the pre-send check never ran without a block). The wall
@@ -1270,7 +1357,7 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
         .use_git_for_project_tests(PathBuf::from("git"));
     daemon.memory.set_budget_for_tests(FUNCTIONAL_BUDGET);
     client.send_message(&thread, "Hung git keyword again").await;
-    assert!(daemon.fakes.codex_prompts.get()[2].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[2].contains("<rein_memory tier="));
     daemon.stop().await;
 }
 
@@ -1292,7 +1379,7 @@ async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retriev
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "warm")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
     client
         .create_memory(global_draft("Check deadline keyword note"))
         .await;
@@ -1311,7 +1398,7 @@ async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retriev
     });
     client.send_message(&thread, "Check deadline keyword").await;
     assert_eq!(
-        daemon.fakes.codex_prompts.get()[1],
+        stripped(&daemon.fakes.codex_prompts)[1],
         "Check deadline keyword"
     );
     let stats = memory_stats(&mut client).await;
@@ -1337,7 +1424,7 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "first run")
         .await;
     assert!(
-        daemon.fakes.codex_prompts.get()[0]
+        stripped(&daemon.fakes.codex_prompts)[0]
             .contains("Prefers terse answers (about you · by you · ")
     );
     drop(client);
@@ -1356,7 +1443,7 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
         other => panic!("the memory and the Labs switch survive a restart: {other:?}"),
     }
     client.send_message(&thread, "after the restart").await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     let last = sent.last().expect("a prompt after the restart");
     assert!(
         last.contains("Prefers terse answers (about you · by you · "),
@@ -1404,7 +1491,7 @@ async fn turning_memory_off_for_a_thread_stops_injection_and_tools() {
         });
     tokio::time::sleep(Duration::from_millis(200)).await;
     client.send_message(&thread, "again").await;
-    assert_eq!(daemon.fakes.codex_prompts.get()[1], "again");
+    assert_eq!(stripped(&daemon.fakes.codex_prompts)[1], "again");
     daemon.stop().await;
 }
 
@@ -1438,9 +1525,9 @@ async fn after_a_harness_switch_memory_comes_first_then_the_handoff_then_the_req
         .expect("switch");
     let request = "now add structured logs";
     client.send_message(&thread, request).await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     let first = &sent[0];
-    let memory_at = first.find("<rein_memory>").expect("the memory block");
+    let memory_at = first.find("<rein_memory tier=").expect("the memory block");
     let handoff_at = first
         .find("Implement the parser")
         .expect("the journaled history");
@@ -1652,7 +1739,7 @@ async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
     client
         .thread(&daemon.host, project.path(), HarnessKind::Codex, "first")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
     let key = match client.memory(MemoryRequest::GetSettings).await.unwrap() {
         ResponseBody::MemorySettings { settings } => {
             settings
@@ -1674,7 +1761,7 @@ async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
     client
         .thread(&daemon.host, project.path(), HarnessKind::Codex, "second")
         .await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     assert_eq!(sent[1], "second", "no memory block: {}", sent[1]);
     let token = last_token(&daemon.fakes.codex_mcp);
     let tools = tool_names(&daemon.mcp_url(), &token).await;
@@ -1710,7 +1797,7 @@ async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
         .await;
-    assert_eq!(daemon.fakes.codex_prompts.get(), vec!["hello".to_owned()]);
+    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec!["hello".to_owned()]);
     assert!(
         daemon
             .memory
@@ -1722,78 +1809,32 @@ async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
         "nothing is recorded as sent"
     );
 
-    // The native path: a fresh Claude conversation's instructions.
+    // A Claude thread: its first prompt's bundle, after the append file
+    // (which never holds memory) was written.
     client.enable().await;
     daemon.memory.turn_off_after_next_prepare_for_tests();
     client
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
         .await;
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
-    assert_eq!(daemon.fakes.claude_prompts.get(), vec!["hi".to_owned()]);
+    assert_eq!(stripped(&daemon.fakes.claude_prompts), vec!["hi".to_owned()]);
     daemon.stop().await;
 }
 
-#[tokio::test]
-async fn memory_turned_off_before_a_fresh_sessions_first_prompt_never_reaches_a_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = boot(dir.path()).await;
-    let mut client = Client::connect(&daemon).await;
-    client.enable().await;
-    client
-        .create_memory(global_draft("Prefers terse answers"))
-        .await;
-    let work = tempfile::tempdir().unwrap();
-    // The session starts with the core tier as its instructions; Labs goes
-    // off as the first prompt is prepared, before it is written.
-    daemon.memory.turn_off_before_next_prompt_for_tests();
-    let thread = client
-        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
-        .await;
-    let instructions = daemon.fakes.claude_instructions.get();
-    assert_eq!(instructions.len(), 2, "{instructions:?}");
-    assert!(
-        instructions[0]
-            .as_deref()
-            .is_some_and(|block| block.contains("Prefers terse answers (about you · by you · ")),
-        "the first session was started with them: {instructions:?}"
-    );
-    assert_eq!(
-        instructions[1], None,
-        "the prompt went to a session started without them"
-    );
-    assert_eq!(
-        daemon.fakes.claude_prompts.get(),
-        vec!["hi".to_owned()],
-        "the prompt was written once, to the second session"
-    );
-    assert!(
-        daemon
-            .memory
-            .store()
-            .thread_injections(&thread, 10)
-            .await
-            .unwrap()
-            .is_empty(),
-        "nothing is recorded as delivered"
-    );
-    daemon.stop().await;
-}
-
-/// A fresh Claude conversation's first request carries two blocks: the
-/// session's native instructions and the prompt's own. They are one
-/// decision: Labs going off while git answers the second check stops both,
-/// and the prompt goes to a session started without instructions.
+/// Every memory slot of a prompt (the core tier, the relevant tier) is one
+/// prepared unit: Labs going off while git answers its pre-send check stops
+/// all of them (DESIGN DL-50).
 #[tokio::test]
 async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     client.enable().await;
-    // Core: the session's native instructions.
+    // Core.
     client
         .create_memory(global_draft("Prefers terse answers"))
         .await;
-    // An agent's unaccepted note, so only a matching prompt's block
+    // An agent's unaccepted note, so only a matching prompt's relevant tier
     // carries it.
     agent_written(&daemon, "Zebra deploys run on Fridays").await;
     let work = tempfile::tempdir().unwrap();
@@ -1806,22 +1847,11 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
             "When do zebra deploys run",
         )
         .await;
-    let instructions = daemon.fakes.claude_instructions.get();
-    assert_eq!(instructions.len(), 2, "{instructions:?}");
-    assert!(
-        instructions[0]
-            .as_deref()
-            .is_some_and(|block| block.contains("Prefers terse answers (about you · by you · ")),
-        "the first session was started with them: {instructions:?}"
-    );
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
     assert_eq!(
-        instructions[1], None,
-        "the prompt went to a session started without them"
-    );
-    assert_eq!(
-        daemon.fakes.claude_prompts.get(),
+        stripped(&daemon.fakes.claude_prompts),
         vec!["When do zebra deploys run".to_owned()],
-        "the prompt was written once, with no block"
+        "the prompt was written once, with no memory slot"
     );
     assert!(
         daemon
@@ -1837,42 +1867,7 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
 }
 
 #[tokio::test]
-async fn native_memory_is_recorded_only_after_the_first_prompt_was_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = boot(dir.path()).await;
-    let mut client = Client::connect(&daemon).await;
-    client.enable().await;
-    client
-        .create_memory(global_draft("Prefers terse answers"))
-        .await;
-    let work = tempfile::tempdir().unwrap();
-    let thread = client
-        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
-        .await;
-    // The audit is written on its own task once the write succeeded.
-    let started = Instant::now();
-    let rows = loop {
-        let rows = daemon
-            .memory
-            .store()
-            .thread_injections(&thread, 10)
-            .await
-            .unwrap();
-        if !rows.is_empty() {
-            break rows;
-        }
-        assert!(started.elapsed() < WAIT, "the delivery was never recorded");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].0.delivery, rein_protocol::MemoryDelivery::Session);
-    // The prompt did not carry the core tier again.
-    assert_eq!(daemon.fakes.claude_prompts.get(), vec!["hi".to_owned()]);
-    daemon.stop().await;
-}
-
-#[tokio::test]
-async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
+async fn a_claude_instructions_file_failure_still_gets_memory_in_the_first_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot_with(
         dir.path(),
@@ -1890,27 +1885,14 @@ async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "go")
         .await;
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
-    // The session did not get the core tier, so the first prompt carries it.
+    // The instruction block goes in the message instead, then the core
+    // tier: memory never depended on the file.
     let sent = daemon.fakes.claude_prompts.get();
-    assert!(
-        sent[0].contains("Prefers terse answers (about you · by you · "),
-        "{}",
-        sent[0]
-    );
+    assert!(sent[0].starts_with("<rein_instructions>\n"), "{}", sent[0]);
+    let core = sent[0].find("<rein_memory tier=\"core\">").expect("core");
+    assert!(core > sent[0].find("</rein_instructions>\n\n").unwrap());
+    assert!(sent[0].contains("Prefers terse answers (about you · by you · "));
     assert!(sent[0].ends_with("\n\ngo"));
-    match client.memory(MemoryRequest::Stats).await.unwrap() {
-        ResponseBody::MemoryStats { stats } => {
-            assert_eq!(stats.injection_failures, 1, "{stats:?}");
-            assert!(
-                stats
-                    .last_error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("without its memory instructions")),
-                "{stats:?}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
     daemon.stop().await;
 }
 
@@ -1940,7 +1922,7 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
     let session_rows = |rows: &[(rein_memory::store::InjectionRecord, Option<String>)]| {
         rows.iter().filter(|(row, _)| row.turn_id.is_some()).count()
     };
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     let refused = sent
         .iter()
         .position(|prompt| prompt.ends_with("second"))
@@ -1950,7 +1932,7 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
     // next one) still carries the core tier: the refusal did not mark it
     // as received.
     client.send_message(&thread, "third").await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     let delivered: Vec<&String> = sent[refused + 1..]
         .iter()
         .filter(|prompt| prompt.contains("Prefers terse answers (about you · by you · "))
@@ -1997,7 +1979,7 @@ async fn a_checkout_replaced_after_its_block_was_read_gets_no_block() {
     client
         .thread(&daemon.host, &work, HarnessKind::Codex, "warm")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
 
     // The prompt path: another repository takes the path after the block
     // was read and before the prompt is written.
@@ -2011,15 +1993,15 @@ async fn a_checkout_replaced_after_its_block_was_read_gets_no_block() {
     client
         .thread(&daemon.host, &work, HarnessKind::Codex, "hello")
         .await;
-    assert_eq!(daemon.fakes.codex_prompts.get()[1], "hello");
+    assert_eq!(stripped(&daemon.fakes.codex_prompts)[1], "hello");
 
-    // The native path: a fresh Claude conversation's instructions.
+    // A Claude thread's first prompt.
     let native = parent.path().join("native");
     repo_at(&native, "third");
     client
         .thread(&daemon.host, &native, HarnessKind::Codex, "warm again")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[2].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[2].contains("<rein_memory tier="));
     let replacement = parent.path().join("replacement");
     repo_at(&replacement, "fourth");
     let (from, to, aside) = (replacement, native.clone(), parent.path().join("aside2"));
@@ -2031,6 +2013,7 @@ async fn a_checkout_replaced_after_its_block_was_read_gets_no_block() {
         .thread(&daemon.host, &native, HarnessKind::ClaudeCode, "hi")
         .await;
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    assert_eq!(stripped(&daemon.fakes.claude_prompts), vec!["hi".to_owned()]);
     // Both blocks were read in time: what stopped them was the check.
     assert_eq!(memory_stats(&mut client).await.injection_timeouts, 0);
     daemon.stop().await;
@@ -2051,7 +2034,7 @@ async fn a_thread_whose_project_is_not_known_gets_no_memory_and_no_tools() {
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
         .await;
     // Not even personal memory.
-    assert_eq!(daemon.fakes.codex_prompts.get(), vec!["hello".to_owned()]);
+    assert_eq!(stripped(&daemon.fakes.codex_prompts), vec!["hello".to_owned()]);
     let token = last_token(&daemon.fakes.codex_mcp);
     let tools = tool_names(&daemon.mcp_url(), &token).await;
     assert!(
@@ -2072,7 +2055,7 @@ async fn a_thread_whose_project_is_not_known_gets_no_memory_and_no_tools() {
     client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "again")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[1].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[1].contains("<rein_memory tier="));
     daemon.stop().await;
 }
 
@@ -2103,7 +2086,7 @@ async fn an_excluded_project_recloned_at_its_path_gets_nothing_while_it_is_resol
     client
         .thread(&daemon.host, &work, HarnessKind::Codex, "first")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
     let key = match client.memory(MemoryRequest::GetSettings).await.unwrap() {
         ResponseBody::MemorySettings { settings } => {
             settings
@@ -2129,7 +2112,7 @@ async fn an_excluded_project_recloned_at_its_path_gets_nothing_while_it_is_resol
     let second = client
         .thread(&daemon.host, &work, HarnessKind::Codex, "second")
         .await;
-    assert_eq!(daemon.fakes.codex_prompts.get()[1], "second");
+    assert_eq!(stripped(&daemon.fakes.codex_prompts)[1], "second");
     let token = last_token(&daemon.fakes.codex_mcp);
     assert!(
         tool_names(&daemon.mcp_url(), &token)
@@ -2143,11 +2126,11 @@ async fn an_excluded_project_recloned_at_its_path_gets_nothing_while_it_is_resol
     client
         .thread(&daemon.host, &work, HarnessKind::Codex, "fourth")
         .await;
-    let sent = daemon.fakes.codex_prompts.get();
+    let sent = stripped(&daemon.fakes.codex_prompts);
     assert!(
         sent[2..]
             .iter()
-            .all(|prompt| !prompt.contains("<rein_memory>")),
+            .all(|prompt| !prompt.contains("<rein_memory tier=")),
         "{sent:#?}"
     );
     tool_failed(
@@ -2159,5 +2142,370 @@ async fn an_excluded_project_recloned_at_its_path_gets_nothing_while_it_is_resol
         )
         .await,
     );
+    daemon.stop().await;
+}
+
+// ----- delivery: withdrawals, index, Start them fresh (ADR-243) --------------
+
+async fn delete_memory(client: &mut Client, id: &rein_protocol::MemoryId) {
+    client
+        .memory(MemoryRequest::Delete { id: id.clone() })
+        .await
+        .expect("delete");
+}
+
+async fn edit_body(client: &mut Client, id: &rein_protocol::MemoryId, body: &str) -> Memory {
+    match client
+        .memory(MemoryRequest::Update {
+            id: id.clone(),
+            patch: MemoryPatch {
+                body: Some(body.into()),
+                ..MemoryPatch::default()
+            },
+            expected_revision: None,
+        })
+        .await
+    {
+        Ok(ResponseBody::MemoryItem { memory }) => memory,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An agent's unaccepted project note: in the title index, not in core.
+async fn agent_project_note(daemon: &TestDaemon, key: &str, title: &str) -> Memory {
+    daemon
+        .memory
+        .store()
+        .insert(
+            rein_memory::store::NewMemory {
+                kind: Some(MemoryKind::Fact),
+                scope_kind: rein_protocol::MemoryScopeKind::Project,
+                scope_id: key.into(),
+                title: title.into(),
+                body: "a body the index never shows".into(),
+                details: None,
+                tags: Vec::new(),
+                origin: rein_protocol::MemoryOrigin::AgentProposed,
+                status: MemoryStatus::Active,
+                pinned: false,
+                accepted: false,
+                local_only: true,
+                external_ctx: false,
+                origin_model: None,
+                proposal: None,
+                source_harness: Some(HarnessKind::Codex),
+                source_thread_id: Some(ThreadId::new("th_elsewhere")),
+                source_turn_id: None,
+                expires_at: None,
+            },
+            &rein_memory::Actor::System("test"),
+            "test",
+        )
+        .await
+        .expect("an agent's project note")
+}
+
+async fn project_key(client: &mut Client) -> String {
+    match client.memory(MemoryRequest::GetSettings).await.unwrap() {
+        ResponseBody::MemorySettings { settings } => {
+            settings
+                .projects
+                .into_iter()
+                .find(|row| row.key.starts_with("git:"))
+                .expect("the project row")
+                .key
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn last_stripped(log: &SentPrompts) -> String {
+    stripped(log).last().cloned().expect("a prompt")
+}
+
+#[tokio::test]
+async fn a_deleted_note_is_withdrawn_and_an_edited_one_replaced_once_per_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let gone = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let edited = client.create_memory(global_draft("Uses tabs")).await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    let first = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(first.contains("Prefers terse answers") && first.contains("Uses tabs"));
+
+    delete_memory(&mut client, &gone.id).await;
+    edit_body(&mut client, &edited.id, "Tabs of width 4").await;
+    client.send_message(&thread, "second").await;
+    let second = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(
+        second.starts_with(&format!(
+            "{}\n{}\n",
+            rein_memory::render::UPDATE_OPEN,
+            rein_memory::render::UPDATE_PREAMBLE
+        )),
+        "{second}"
+    );
+    assert!(second.contains(&format!("{} withdrawn\n", gone.handle)), "{second}");
+    assert!(
+        second.contains(&format!("{} replaced: Uses tabs — Tabs of width 4\n", edited.handle)),
+        "{second}"
+    );
+    assert!(!second.contains("[core "), "the line carries it: {second}");
+    assert!(second.ends_with("</rein_memory_update>\n\nsecond"));
+
+    // Once: the next message carries nothing.
+    client.send_message(&thread, "third").await;
+    assert_eq!(last_stripped(&daemon.fakes.codex_prompts), "third");
+    drop(client);
+    daemon.stop().await;
+
+    // A restart is a new session key of the same conversation: core again,
+    // but the lines are not repeated.
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send_message(&thread, "after restart").await;
+    let resumed = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(resumed.contains("[core "), "{resumed}");
+    assert!(resumed.contains("Tabs of width 4"));
+    assert!(!resumed.contains("<rein_memory_update>"), "{resumed}");
+    assert!(!resumed.contains("Prefers terse answers"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn more_than_twenty_withdrawals_show_twenty_lines_and_a_count_then_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let mut notes = Vec::new();
+    for n in 0..22 {
+        notes.push(client.create_memory(global_draft(&format!("N{n:02}"))).await);
+    }
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    let first = last_stripped(&daemon.fakes.codex_prompts);
+    assert_eq!(first.matches("[core ").count(), 22, "{first}");
+    for note in &notes {
+        delete_memory(&mut client, &note.id).await;
+    }
+    client.send_message(&thread, "second").await;
+    let second = last_stripped(&daemon.fakes.codex_prompts);
+    assert_eq!(second.matches(" withdrawn\n").count(), 20, "{second}");
+    assert!(second.contains("and 2 more; search to check a note\n"), "{second}");
+    // The two not shown are still owed, and go next.
+    client.send_message(&thread, "third").await;
+    let third = last_stripped(&daemon.fakes.codex_prompts);
+    assert_eq!(third.matches(" withdrawn\n").count(), 2, "{third}");
+    client.send_message(&thread, "fourth").await;
+    assert_eq!(last_stripped(&daemon.fakes.codex_prompts), "fourth");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn the_title_index_goes_once_per_session_key_is_recorded_and_is_withdrawable() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("indexed");
+    let thread = client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, "first")
+        .await;
+    let key = project_key(&mut client).await;
+    let note = agent_project_note(&daemon, &key, "Zebra builds use make").await;
+    // A new session key (a compaction): the index goes with core.
+    daemon
+        .fakes
+        .codex_injector
+        .emit(rein_harness::HarnessEvent::ContextUsage {
+            used_tokens: 900,
+            window: None,
+            source: rein_harness::ContextSource::Compaction,
+        });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.send_message(&thread, "second").await;
+    let second = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(
+        second.contains(&format!(
+            "<rein_memory tier=\"index\">\n{}\n[index {}] Zebra builds use make\n</rein_memory>",
+            rein_memory::render::PREAMBLE,
+            note.handle
+        )),
+        "{second}"
+    );
+    assert!(!second.contains("a body the index never shows"));
+    client.send_message(&thread, "third").await;
+    assert_eq!(last_stripped(&daemon.fakes.codex_prompts), "third");
+    let started = Instant::now();
+    loop {
+        let rows = daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 20)
+            .await
+            .unwrap();
+        if rows
+            .iter()
+            .any(|(row, _)| row.tier == MemoryTier::Index && row.memory_id == note.id)
+        {
+            break;
+        }
+        assert!(started.elapsed() < WAIT, "the index was never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Deleted: the conversation is told.
+    delete_memory(&mut client, &note.id).await;
+    client.send_message(&thread, "fourth").await;
+    let fourth = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(fourth.contains(&format!("{} withdrawn", note.handle)), "{fourth}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_slash_prompt_carries_no_bundle_and_the_next_plain_prompt_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "/goal ship it")
+        .await;
+    // Neither memory nor the instruction block rides a `/` command.
+    assert_eq!(daemon.fakes.codex_prompts.get(), ["/goal ship it"]);
+    client.send_message(&thread, "plain").await;
+    let plain = daemon
+        .fakes
+        .codex_prompts
+        .get()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(plain.starts_with("<rein_instructions>\n"), "{plain}");
+    assert!(plain.contains("<rein_memory tier=\"core\">"), "{plain}");
+    assert!(plain.ends_with("\n\nplain"));
+    daemon.stop().await;
+}
+
+/// A note deleted after the prompt's memory was prepared and before it is
+/// written: no memory slot goes, not the note and not the relevant tier
+/// read with it (DESIGN DL-50).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_deleted_between_preparation_and_the_write_sends_no_memory_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let core = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
+    let store = daemon.memory.store().clone();
+    daemon.memory.after_next_prepare_for_tests(move || {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                store
+                    .delete(&core.id, &rein_memory::Actor::User)
+                    .await
+                    .expect("delete");
+            });
+        });
+    });
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::Codex,
+            "When do zebra deploys run",
+        )
+        .await;
+    assert_eq!(
+        stripped(&daemon.fakes.codex_prompts),
+        ["When do zebra deploys run"]
+    );
+    assert!(
+        daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn start_them_fresh_hands_off_and_the_new_bundle_leaves_a_deleted_note_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let note = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "Implement the parser")
+        .await;
+    // Wait for the delivery to be recorded, then ask who holds it.
+    let started = Instant::now();
+    let holders = loop {
+        match client
+            .memory(MemoryRequest::Deliveries {
+                id: note.id.clone(),
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::MemoryDeliveries { deliveries } if !deliveries.threads.is_empty() => {
+                break deliveries.threads;
+            }
+            ResponseBody::MemoryDeliveries { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < WAIT, "the delivery was never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders[0].thread_id, thread);
+    assert!(!holders[0].working);
+
+    delete_memory(&mut client, &note.id).await;
+    let result = match client
+        .memory(MemoryRequest::StartFresh {
+            thread_ids: vec![thread.clone(), ThreadId::new("th_unknown")],
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryStartedFresh { result } => result,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(result.started, [thread.clone()]);
+    assert_eq!(result.skipped, [ThreadId::new("th_unknown")]);
+
+    client.send_message(&thread, "now add logs").await;
+    let fresh = last_stripped(&daemon.fakes.codex_prompts);
+    // A new conversation, handed the history (ADR-177), and nothing of the
+    // deleted note: not its text, and no withdrawal it never needed.
+    assert!(fresh.contains("Implement the parser"), "{fresh}");
+    assert!(fresh.ends_with("now add logs"));
+    assert!(!fresh.contains("Prefers terse answers"), "{fresh}");
+    assert!(!fresh.contains("<rein_memory_update>"), "{fresh}");
     daemon.stop().await;
 }

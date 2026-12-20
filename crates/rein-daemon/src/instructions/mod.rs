@@ -69,6 +69,21 @@ pub struct InstructionDelivery {
     /// The last block delivered by any route, for "View instructions sent".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sent_fp: Option<String>,
+    /// Claude Code: the fingerprint of the prompt the conversation's own
+    /// record holds (DESIGN DL-62): set at its first request, replaced by the
+    /// launch block at each compaction. A spawn without
+    /// `--system-prompt-snapshot off` runs on it (ADR-243).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_fp: Option<String>,
+    /// Claude Code: a spawn of this conversation used
+    /// `--system-prompt-snapshot off`, so every later spawn must too, or the
+    /// CLI goes back to the first request's prompt (VT-1, ADR-243).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_off: bool,
+    /// When this provider conversation started, so memory withdrawals cover
+    /// only what it was shown (ADR-243). `None` for one from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_since: Option<chrono::DateTime<Utc>>,
 }
 
 /// An update sent within one session.
@@ -99,9 +114,13 @@ impl InstructionDelivery {
         *self == Self::default()
     }
 
-    /// The provider conversation was replaced: nothing it held carries over.
+    /// The provider conversation was replaced: nothing it held carries over,
+    /// and what it is shown from now on is counted from now.
     pub fn conversation_replaced(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            conversation_since: Some(Utc::now()),
+            ..Self::default()
+        };
     }
 
     /// A session started. `applied` is the live session's own answer;
@@ -260,7 +279,13 @@ pub struct InstructionService {
     host: String,
     program: Mutex<PathBuf>,
     projects: Mutex<HashMap<String, (Instant, Arc<ProjectIdentity>)>>,
+    /// Whether memory is on, so rein core carries its memory section
+    /// (ADR-243). Off until the daemon wires memory in.
+    memory_on: RwLock<Option<MemorySwitch>>,
 }
+
+/// Answers whether memory is on now.
+pub type MemorySwitch = Arc<dyn Fn() -> bool + Send + Sync>;
 
 fn store_error(error: rein_memory::MemoryError) -> ProtoError {
     ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
@@ -286,6 +311,7 @@ impl InstructionService {
             host,
             program: Mutex::new(PathBuf::from("git")),
             projects: Mutex::new(HashMap::new()),
+            memory_on: RwLock::new(None),
         };
         // An unreadable store composes with no layers: a layer never fails
         // a turn, and the store's own error reaches Settings on the next read.
@@ -303,6 +329,21 @@ impl InstructionService {
             tracing::debug!(%error, "could not prune instruction snapshots");
         }
         service
+    }
+
+    /// Tells composition whether memory is on: while it is, rein core ends
+    /// with the memory section (ADR-243), which changes the fingerprint, so
+    /// turning memory on or off sends each conversation one update.
+    pub fn set_memory_switch(&self, switch: MemorySwitch) {
+        *self.memory_on.write().unwrap_or_else(|e| e.into_inner()) = Some(switch);
+    }
+
+    fn memory_on(&self) -> bool {
+        self.memory_on
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|on| on())
     }
 
     /// Runs `program` instead of `git` (tests).
@@ -389,17 +430,22 @@ impl InstructionService {
         let project_row = project
             .as_ref()
             .and_then(|project| self.row(&LayerId::Project(project.project_id.clone())));
+        let live = self.layers.live_secrets();
         let composed = compose(&ComposeInput {
             global: global.as_ref(),
             project: project.as_ref().map(|project| ProjectLayer {
                 name: &project.name,
                 layer: project_row.as_ref(),
             }),
-            // Memory and recall sections arrive with ADR-243 and later; P1's
-            // memory text stays outside the block and outside the fp.
-            memory_section: None,
+            // The memory section of rein core while memory is on (ADR-243):
+            // instructions only, never a note. The recall section arrives
+            // with compaction checkpoints.
+            memory_section: self
+                .memory_on()
+                .then_some(rein_memory::prompt::MEMORY_SECTION),
             recall_section: None,
             context_window,
+            live: Some(live.as_ref()),
         });
         SessionInstructions { composed, project }
     }
@@ -513,7 +559,8 @@ impl InstructionService {
                 LayerId::Project(_) => 0,
             }
         };
-        if let Err(refusal) = validate::check(&body, companion) {
+        let live = self.layers.live_secrets();
+        if let Err(refusal) = validate::check_live(&body, companion, live.as_ref()) {
             return Ok(InstructionPutOutcome::Refused { refusal });
         }
         let outcome = self
@@ -725,7 +772,8 @@ mod tests {
         state.delivered(&empty.fp, "k", false);
         assert_eq!(decide(&state, false, &empty, "k2"), None);
         state.conversation_replaced();
-        assert!(state.is_empty());
+        assert_eq!(state.fallback_sent_fp, None);
+        assert!(state.conversation_since.is_some());
     }
 
     #[test]

@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 
 use super::external::{EXTERNAL_WAIT, TurnReader};
 use super::inject::{
-    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
+    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedMemory,
 };
 use super::scope::{ProjectResolver, RESOLVE_WAIT};
 use super::settings::MemorySettingsStore;
@@ -1047,6 +1047,7 @@ impl MemoryService {
         for (row, title) in rows {
             if Some(&row.session_key) == current.as_ref() {
                 injections.push(MemoryInjection {
+                    handle: rein_memory::handles::handle(&row.memory_id),
                     memory_id: row.memory_id,
                     title,
                     revision: row.revision,
@@ -1967,8 +1968,7 @@ impl MemoryService {
         let Some(context) = self.agent_context(&request.thread_id).await? else {
             return Ok(None);
         };
-        let mut already = self.already_sent(&request.thread_id, &request.session_key);
-        already.extend(request.exclude.iter().cloned());
+        let already = self.already_sent(&request.thread_id, &request.session_key);
         let core_budget = rein_memory::budget::clamp_to_window(
             settings.core_budget_tokens,
             request.context_window,
@@ -2000,7 +2000,21 @@ impl MemoryService {
             core_budget,
             if with_relevant { relevant_budget } else { 0 },
         );
-        let Some(block) = assembly.block else {
+        // The bundle's memory slots (ADR-243): withdrawals, core, the title
+        // index and the relevant tier.
+        let live = self.store.live_secrets();
+        let Some((slots, entries)) = super::inject::finish(
+            &self.store,
+            super::inject::FinishInput {
+                request: &request,
+                access: &context.access,
+                assembly,
+                already: &already,
+                live: live.as_ref(),
+            },
+        )
+        .await?
+        else {
             return Ok(None);
         };
         if self.test_off_after_prepare.swap(false, Ordering::SeqCst) {
@@ -2024,19 +2038,9 @@ impl MemoryService {
             settings_epoch,
             store_generation,
             project: context.project,
-            block,
+            slots,
             delivery,
-            entries: assembly
-                .chosen
-                .into_iter()
-                .map(|item| PreparedEntry {
-                    memory_id: item.memory.id,
-                    revision: item.memory.revision,
-                    tier: item.tier,
-                    tokens: item.tokens,
-                    reasons: item.reasons,
-                })
-                .collect(),
+            entries,
         }))
     }
 
@@ -2055,16 +2059,6 @@ impl MemoryContextSource for MemoryService {
     fn warm(&self, workspace_path: &str) {
         if self.enabled() {
             self.resolver.warm(workspace_path);
-        }
-    }
-
-    async fn session_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
-        match self.prepare(request, false, MemoryDelivery::Session).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.record_failure(error);
-                None
-            }
         }
     }
 
@@ -2183,11 +2177,6 @@ impl MemoryContextSource for MemoryService {
     fn note_timeout(&self) {
         self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
         self.note_error("retrieval missed its 150 ms deadline; the turn went without memory");
-    }
-
-    fn note_failure(&self, message: &str) {
-        self.counters.failures.fetch_add(1, Ordering::Relaxed);
-        self.note_error(format!("injection failed: {message}"));
     }
 }
 

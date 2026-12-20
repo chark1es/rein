@@ -13,7 +13,8 @@ pub mod tools;
 
 pub use external::TurnReader;
 pub use inject::{
-    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
+    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, MemorySlots, PreparedEntry,
+    PreparedMemory, TITLE_INDEX_MAX, TITLE_INDEX_TOKENS, tier_block,
 };
 pub use rein_memory::store::AgentWrite;
 pub use scope::ProjectResolver;

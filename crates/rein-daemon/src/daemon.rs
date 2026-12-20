@@ -1067,6 +1067,11 @@ impl DaemonBuilder {
             )
             .await,
         );
+        // While memory is on, rein core carries its memory section (ADR-243).
+        {
+            let memory = Arc::clone(&memory);
+            instructions.set_memory_switch(Arc::new(move || memory.enabled()));
+        }
         manager.set_instructions(Arc::clone(&instructions));
 
         // Agents using a desktop app's built-in browser (ADR-148): the tools
