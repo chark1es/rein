@@ -114,13 +114,16 @@ All notable changes to rein are recorded here. The format follows
   state or window kind this rein does not know yet is left out on its own, and the rest of that
   computer's limits, and every other computer's, still show. The same holds for the computer list.
 - **One failed limits read no longer blanks an account's bars.** The last good reading stays,
-  marked stale, until the retry answers; a second failure in a row shows the error.
-- **A failed dictation keeps your recording.** When the host cannot transcribe, the note offers
-  **Try again**, which sends the same recording again; it is kept on the device for ten minutes.
+  marked "Couldn't read just now", until the retry answers; a second failure in a row shows the
+  error. Other computers see it as stale too, never as a fresh reading.
+- **A failed dictation keeps your recording.** When the host cannot transcribe for a reason that
+  may pass (including the connection dropping mid-upload), the note offers **Try again**, which
+  sends the same recording again, and for ten minutes the microphone does the same; a rejected key
+  or missing settings still points at Settings → Voice.
 - **Browser tabs for agents stay within the four-tab limit** when an agent opens several at once,
   and a call cancelled by Stop no longer leaves a waiting entry behind.
 - **An ACP agent command like `~/.local/bin/agent` is found** in your home folder instead of
-  showing as unavailable.
+  showing as unavailable, and Settings now accepts it.
 - **Phone alerts arrive once, survive a push-provider blip, and an answered approval stops
   buzzing.** Connect now sends to all of an account's phones at the same time, so one phone whose
   route to Apple or Google hangs no longer delays the others by up to a minute, and a request that

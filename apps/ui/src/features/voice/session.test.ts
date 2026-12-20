@@ -42,11 +42,14 @@ vi.mock("../attachments/upload", () => {
   return { AttachmentUploader: FakeUploader, describeUploadFailure: () => null };
 });
 
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationCallbacks,
   microphoneFailure,
   retryTranscription,
   startDictation,
+  transientTranscribeError,
 } from "./session";
 
 await ensureNamespaces(["composer"]);
@@ -204,6 +207,95 @@ describe("a recording the host transcribes", () => {
     await settle();
     expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "blob-late" });
     expect(again.onText).not.toHaveBeenCalled();
+  });
+
+  it("keeps the recording only for a failure a retry may fix", async () => {
+    const failWith = async (error: unknown) => {
+      mocks.request.mockReset();
+      mocks.request.mockRejectedValueOnce(error);
+      mocks.uploads.length = 0;
+      const out = callbacks();
+      retryTranscription(new Blob(["audio"], { type: "audio/webm" }), out);
+      await settle();
+      mocks.uploads[0]?.resolve({ id: "blob" });
+      await settle();
+      const failure = out.onFailure.mock.calls[0]?.[0];
+      return failure?.kind === "host" ? failure.recording : "not a host failure";
+    };
+    const daemon = (code: "internal" | "unauthorized" | "not_found" | "rate_limited") =>
+      new ReinRequestError({ code, message: "it failed", hint: null });
+    // A provider or server error, a rate limit: kept.
+    expect(await failWith(daemon("internal"))).toBeInstanceOf(Blob);
+    expect(await failWith(daemon("rate_limited"))).toBeInstanceOf(Blob);
+    // A timeout or a dropped connection: kept.
+    expect(
+      await failWith(new ReinRequestError(clientProto("internal", "requestTimeout"))),
+    ).toBeInstanceOf(Blob);
+    // A rejected key or missing settings fail the same way again: not kept.
+    expect(await failWith(daemon("unauthorized"))).toBeNull();
+    expect(await failWith(daemon("not_found"))).toBeNull();
+    expect(await failWith(new ReinRequestError(clientProto("unauthorized", "sessionExpired")))).toBeNull();
+  });
+
+  it("names which failures may pass", () => {
+    const daemon = (code: Parameters<typeof clientProto>[0]) => ({
+      code,
+      message: "x",
+      hint: null,
+    });
+    expect(transientTranscribeError(daemon("internal"))).toBe(true);
+    expect(transientTranscribeError(daemon("origin_unavailable"))).toBe(true);
+    expect(transientTranscribeError(daemon("invalid_request"))).toBe(false);
+    expect(transientTranscribeError(daemon("unsupported"))).toBe(false);
+    expect(transientTranscribeError(daemon("forbidden"))).toBe(false);
+    expect(transientTranscribeError(clientProto("internal", "socketClosed"))).toBe(true);
+    expect(transientTranscribeError(clientProto("internal", "notConnected"))).toBe(true);
+    expect(transientTranscribeError(clientProto("internal", "relaySignedOut"))).toBe(false);
+  });
+
+  it("refuses a recording larger than the host transcribes before uploading it", async () => {
+    const out = callbacks();
+    const tooLarge = new Blob([new Uint8Array(MAX_DICTATION_BYTES + 1)], { type: "audio/webm" });
+    retryTranscription(tooLarge, out);
+    await settle();
+    expect(mocks.uploads).toHaveLength(0);
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "tooLarge" });
+  });
+
+  it("keeps a finished recording when the connection drops while it uploads", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    await settle();
+    expect(mocks.uploads).toHaveLength(1);
+
+    // The connection drops while a chunk waits for its acknowledgement.
+    session.suspend();
+    expect(mocks.uploads[0]?.cancelled).toBe(true);
+    expect(out.onFailure).toHaveBeenCalledTimes(1);
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind).toBe("disconnected");
+    const recording = failure?.kind === "disconnected" ? failure.recording : null;
+    expect(await recording?.text()).toBe("audio");
+
+    // An upload that finishes anyway is deleted, and nothing is inserted.
+    mocks.uploads[0]?.resolve({ id: "blob-late" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "blob-late" });
+    expect(out.onText).not.toHaveBeenCalled();
+  });
+
+  it("drops a recording still being made when the connection drops", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.suspend();
+    await settle();
+    expect(out.onFailure).not.toHaveBeenCalled();
+    expect(out.onText).not.toHaveBeenCalled();
+    expect(mocks.uploads).toHaveLength(0);
+    expect(tracks[0]?.stopped).toBe(true);
   });
 
   it("ends with a message, sending nothing, when the recorder fails", async () => {
