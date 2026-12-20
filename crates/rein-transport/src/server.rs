@@ -4818,7 +4818,8 @@ mod tests {
         );
         assert!(
             matches!(outcome, Err(SecureError::NotPaired)),
-            "{outcome:?}"
+            "{:?}",
+            outcome.err()
         );
 
         // The session ends, so the client starts a fresh one.
@@ -4859,7 +4860,8 @@ mod tests {
             attach_as(&service, &device, session, Some(token), after + 1, false).await;
         assert!(
             matches!(outcome, Ok(AcceptOutcome::Resumed { .. })),
-            "{outcome:?}"
+            "{:?}",
+            outcome.as_ref().err()
         );
         welcome_token(&mut old_channel, &answer.unwrap());
         assert!(!sender.peer_inflates());
