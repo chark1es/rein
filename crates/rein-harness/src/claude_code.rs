@@ -147,6 +147,11 @@ const ENV_MCP_NONBLOCKING: &str = "MCP_CONNECTION_NONBLOCKING";
 /// t3code #52479).
 const STRAY_LINE_LIMIT: u32 = 100;
 
+/// The failure a prompt reports when Claude marks it done without running a
+/// turn for it (ADR-214).
+const PROMPT_NOT_RUN_MESSAGE: &str =
+    "Claude took this message but never ran it. Send it again to retry.";
+
 /// The variable a resumed start sets so the CLI waits for rein's MCP server
 /// before its first request (t3code #34822), unless the person set it
 /// themselves.
@@ -3287,6 +3292,215 @@ read -r more
                 ..
             })
         ));
+        session.shutdown().await.unwrap();
+    }
+
+    /// A Claude 2.1.352 session over `script`, with one prompt written under
+    /// `tag`.
+    #[cfg(unix)]
+    async fn tagged_claude(
+        workspace: &std::path::Path,
+        script: &str,
+        tag: &str,
+    ) -> (
+        Box<dyn HarnessSession>,
+        futures::stream::BoxStream<'static, HarnessEvent>,
+    ) {
+        let path = workspace.join("claude");
+        crate::test_scripts::write_script(&path, script);
+        let harness = ClaudeCodeHarness::with_install(HarnessInstall {
+            path,
+            version: "2.1.352".into(),
+        });
+        let mut session = harness.start_session(spec(workspace)).await.unwrap();
+        let events = session.events();
+        session
+            .send_tagged(
+                UserInput {
+                    text: "first".into(),
+                    attachments: vec![],
+                },
+                Some(tag),
+            )
+            .await
+            .unwrap();
+        (session, events)
+    }
+
+    // A prompt written again under the same tag (a requeued turn delivered
+    // onto the resumed conversation) must not reuse a uuid the transcript may
+    // already hold: Claude Code 2.1.353 answers such a prompt with only its
+    // echo and a `completed` lifecycle, and never runs it (ADR-214). The
+    // boundary a rewind records is the uuid that was really written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_write_of_a_tagged_prompt_carries_a_fresh_uuid() {
+        let workspace = tempfile::tempdir().unwrap();
+        let written = workspace.path().join("written");
+        let script = format!(
+            r#"#!/bin/sh
+read -r first
+printf '%s\n' "$first" >> '{written}'
+read -r second
+printf '%s\n' "$second" >> '{written}'
+read -r more
+"#,
+            written = written.display()
+        );
+        let tag = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let (mut session, _events) = tagged_claude(workspace.path(), &script, tag).await;
+        session
+            .send_tagged(
+                UserInput {
+                    text: "first".into(),
+                    attachments: vec![],
+                },
+                Some(tag),
+            )
+            .await
+            .unwrap();
+        let uuids = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(&written).unwrap_or_default();
+                let uuids: Vec<String> = text
+                    .lines()
+                    .map(|line| {
+                        let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+                        frame["uuid"].as_str().expect("a uuid").to_owned()
+                    })
+                    .collect();
+                if uuids.len() == 2 {
+                    return uuids;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both prompts were written");
+        assert_ne!(uuids[0], uuids[1], "each write has its own uuid");
+        for uuid in &uuids {
+            assert_eq!(uuid.len(), 36, "a plain uuid: {uuid}");
+            assert_eq!(uuid.matches('-').count(), 4, "a plain uuid: {uuid}");
+        }
+        assert_eq!(
+            session.provider_turn().last_message_id.as_deref(),
+            Some(uuids[0].as_str()),
+            "the boundary names the uuid the first write really carried"
+        );
+        session.shutdown().await.unwrap();
+    }
+
+    // Captured from Claude Code 2.1.353 resuming a session with a prompt whose
+    // uuid the transcript already held: the echo and a `completed` lifecycle,
+    // with no `queued`, `started`, `init` or `result`. t3code saw the same
+    // answer without the echo. Either way the turn fails at once instead of
+    // waiting out the silence watchdog (ADR-214).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_claude_completes_without_starting_fails_its_turn() {
+        for echo in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let echo_line = if echo {
+                r#"printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":[{"type":"text","text":"first"}]}}\n' "$id""#
+            } else {
+                ""
+            };
+            let script = format!(
+                r#"#!/bin/sh
+read -r first
+id=$(printf '%s' "$first" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+{echo_line}
+printf '{{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}}\n' "$id"
+read -r more
+"#
+            );
+            let (mut session, mut events) = tagged_claude(
+                workspace.path(),
+                &script,
+                "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            )
+            .await;
+            let seen = until_completion(&mut events).await;
+            assert!(
+                seen.iter().any(|event| matches!(
+                    event,
+                    HarnessEvent::Error { message, .. } if message == PROMPT_NOT_RUN_MESSAGE
+                )),
+                "echo {echo}: {seen:?}"
+            );
+            assert!(
+                matches!(
+                    seen.last(),
+                    Some(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        ..
+                    })
+                ),
+                "echo {echo}: {seen:?}"
+            );
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    // The lifecycle of a prompt Claude ran ends with `completed` after the
+    // turn's result (Claude Code 2.1.353, slash commands included). That is
+    // no drop: each turn completes once, as it ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_started_prompt_settles_once_from_its_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+turn() {
+  read -r line
+  id=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+  printf '{"type":"command_lifecycle","state":"queued","command_uuid":"%s"}\n' "$id"
+  printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id"
+  printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-x","tools":[]}'
+  printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":[{"type":"text","text":"go"}]}}\n' "$id"
+  printf '%s\n' '{"type":"assistant","uuid":"reply","message":{"role":"assistant","model":"claude-x","content":[{"type":"text","text":"ok"}]}}'
+  printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","user_message_uuid":"%s"}\n' "$id"
+  printf '{"type":"command_lifecycle","state":"completed","command_uuid":"%s"}\n' "$id"
+}
+turn
+turn
+read -r more
+"#;
+        let (mut session, mut events) = tagged_claude(
+            workspace.path(),
+            script,
+            "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        )
+        .await;
+        let first = until_completion(&mut events).await;
+        session
+            .send_tagged(
+                UserInput {
+                    text: "second".into(),
+                    attachments: vec![],
+                },
+                Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"),
+            )
+            .await
+            .unwrap();
+        let second = until_completion(&mut events).await;
+        for seen in [&first, &second] {
+            assert!(
+                !seen
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::Error { .. })),
+                "{seen:?}"
+            );
+            assert!(
+                matches!(
+                    seen.last(),
+                    Some(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Completed,
+                        ..
+                    })
+                ),
+                "{seen:?}"
+            );
+        }
         session.shutdown().await.unwrap();
     }
 
