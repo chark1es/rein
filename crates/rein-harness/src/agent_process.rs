@@ -503,6 +503,9 @@ mod tests {
         let mut command = std::process::Command::new("agent");
         command.env("KEEP", "1");
         as_agent(&mut command);
+        // The service's log file too: a `reind serve` an agent runs would
+        // write into, and rotate, the service's own log.
+        assert!(AGENT_ENV_BLOCKLIST.contains(&"REIN_LOG_FILE"));
         for key in AGENT_ENV_BLOCKLIST {
             assert!(
                 command

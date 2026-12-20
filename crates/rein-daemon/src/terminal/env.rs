@@ -300,6 +300,7 @@ mod tests {
                 ("REIN_PAIRING_PSK", &secret),
                 ("H4RN_PAIRING_PSK", &secret),
                 ("REIN_MCP_AUTH_TOKEN", &secret),
+                ("REIN_LOG_FILE", "/home/me/.rein/reind.log"),
                 ("HOME", "/home/me"),
                 ("PATH", "/usr/bin"),
             ]),
@@ -311,6 +312,7 @@ mod tests {
             removed,
             [
                 "H4RN_PAIRING_PSK",
+                "REIN_LOG_FILE",
                 "REIN_MCP_AUTH_TOKEN",
                 "REIN_PAIRING_PSK",
                 "STY",
