@@ -346,6 +346,64 @@ mod tests {
         assert_eq!(ids, ["machine_c"], "machine_b is switched off");
     }
 
+    /// A machine whose main host is of a kind this build does not know keeps
+    /// that host's switch through the lenient read: switched off, it is never
+    /// a peer, and this daemon's own switched-off host stays off instead of
+    /// being cleared by an empty list. An unknown secondary decides nothing.
+    #[test]
+    fn an_unknown_main_host_kind_never_turns_a_machine_on() {
+        let raw = |id: &str, hosts: serde_json::Value| {
+            serde_json::json!({"id": id, "name": id, "online": true, "last_seen": null,
+                "daemon_device_id": null, "addresses": ["10.0.0.9:7000"], "hosts": hosts})
+        };
+        let machines = crate::remote::connect::lenient_machines(vec![
+            raw(
+                "machine_a",
+                serde_json::json!([{"id": "a", "name": "atlas", "kind": "pod",
+                    "distro": null, "enabled": false}]),
+            ),
+            raw(
+                "machine_b",
+                serde_json::json!([{"id": "b", "name": "box", "kind": "pod",
+                    "distro": null, "enabled": false}]),
+            ),
+            raw(
+                "machine_c",
+                serde_json::json!([
+                    {"id": "c", "name": "cube", "kind": "host", "distro": null, "enabled": true},
+                    {"id": "c2", "name": "pod", "kind": "pod", "distro": null, "enabled": false}
+                ]),
+            ),
+        ]);
+        let me = me_with_daemons(&[
+            ("dev_a", "machine_a", 1),
+            ("dev_b", "machine_b", 2),
+            ("dev_c", "machine_c", 3),
+        ]);
+
+        // From a third machine: b is off, c (unknown secondary) is a peer.
+        let peers = peers_from(&me, &machines, Some("machine_z"));
+        let ids: Vec<_> = peers
+            .iter()
+            .filter_map(|peer| peer.machine_id.as_deref())
+            .collect();
+        assert!(!ids.contains(&"machine_b"), "a switched-off machine: {ids:?}");
+        assert!(ids.contains(&"machine_c"), "an unknown secondary: {ids:?}");
+        // machine_a itself is switched off, so it has no peers.
+        assert!(peers_from(&me, &machines, Some("machine_a")).is_empty());
+
+        // machine_a's own switch survives: its host stays disabled.
+        let catalog = std::sync::Arc::new(crate::harnesses::StaticHarnessCatalog::new());
+        let inventory = HostInventory::detect(catalog).with_local(HostId::new("host_atlas"), "atlas");
+        let mine = machines
+            .iter()
+            .find(|machine| machine.id == "machine_a")
+            .expect("machine_a is listed");
+        assert!(!mine.hosts.is_empty(), "the list must not come back empty");
+        inventory.apply_switches(&mine.hosts);
+        assert!(!inventory.is_enabled(&inventory.local_id()));
+    }
+
     #[test]
     fn a_switched_off_daemon_has_no_peers() {
         let me = me_with_daemons(&[("dev_a", "machine_a", 1), ("dev_c", "machine_c", 3)]);

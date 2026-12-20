@@ -965,7 +965,6 @@ impl AccountLimitsSnapshots {
                     Some(report) => snapshot.report = report,
                     None => {
                         skips.machines += 1;
-                        skips.machine_names.push(snapshot.machine_name);
                         continue;
                     }
                 }
@@ -979,10 +978,9 @@ impl AccountLimitsSnapshots {
 /// What a lenient decode left out because this build could not read it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LenientSkips {
-    /// Whole machine snapshots left out.
+    /// Whole machine snapshots left out. Only counts are kept: a caller logs
+    /// them, and a machine's name is the person's own text.
     pub machines: usize,
-    /// The names of the machines whose whole report was unreadable.
-    pub machine_names: Vec<String>,
     /// Sources, accounts, harnesses and windows left out inside readable
     /// reports.
     pub items: usize,
@@ -1298,7 +1296,6 @@ mod tests {
             "only the unreadable report is left out"
         );
         assert_eq!(skips.machines, 1);
-        assert_eq!(skips.machine_names, vec!["Tablet".to_string()]);
         // `grok` in harnesses, the `grok` account, the `paused` account, the
         // `fortnight` window and the `gateway` source.
         assert_eq!(skips.items, 5);

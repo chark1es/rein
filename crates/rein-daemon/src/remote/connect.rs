@@ -1270,9 +1270,14 @@ impl ConnectClient {
     // ------------------------------------------------------------------
 
     /// The signed-in user and devices.
+    ///
+    /// A device of a kind this build does not know is left out, not the
+    /// whole answer.
     pub async fn me(&self) -> Result<ConnectMeResponse> {
-        self.authorized_json(Method::GET, "/v1/me", None::<&()>)
-            .await
+        let value: serde_json::Value = self
+            .authorized_json(Method::GET, "/v1/me", None::<&()>)
+            .await?;
+        lenient_me(value)
     }
 
     /// The machines owned by the signed-in user.
@@ -1713,11 +1718,24 @@ impl ConnectClient {
 /// Connect's account-limits route (ADR-065).
 const ACCOUNT_LIMITS_PATH: &str = "/v1/account-limits";
 
-/// Reads each machine on its own, leaving out a host this build cannot read
-/// (and a machine that is unreadable even without its hosts), so one value
-/// from a newer connect or daemon does not hide every computer.
-fn lenient_machines(machines: Vec<serde_json::Value>) -> Vec<rein_protocol::MachineSummary> {
-    let mut skipped = 0usize;
+/// Reads each machine on its own, so one value from a newer connect or daemon
+/// (a host kind this build does not know) does not hide every computer.
+///
+/// A secondary host this build cannot read is left out: it is not the
+/// daemon's own host, so it never decides whether the machine is switched on.
+/// The machine's main host (the first `kind = host` entry, else the first
+/// entry, as [`rein_protocol::MachineSummary::main_host`] picks it) keeps its
+/// place and its switch even when its kind is unknown: it is read as the main
+/// host, with its id, name, distribution and `enabled` as sent, so a switched-off
+/// machine stays switched off (ADR-057) and this daemon's own switches are not
+/// cleared. A main host whose name or id cannot be read leaves the whole
+/// machine out, which is the closed side: it is not a peer, and this daemon
+/// does not apply switches from it.
+pub(crate) fn lenient_machines(
+    machines: Vec<serde_json::Value>,
+) -> Vec<rein_protocol::MachineSummary> {
+    let mut skipped_machines = 0usize;
+    let mut skipped_hosts = 0usize;
     let list = machines
         .into_iter()
         .filter_map(|mut machine| {
@@ -1730,46 +1748,98 @@ fn lenient_machines(machines: Vec<serde_json::Value>) -> Vec<rein_protocol::Mach
             }
             let Ok(mut summary) = serde_json::from_value::<rein_protocol::MachineSummary>(machine)
             else {
-                skipped += 1;
+                skipped_machines += 1;
                 return None;
             };
-            summary.hosts = hosts
-                .into_iter()
-                .filter_map(|host| {
-                    let host = serde_json::from_value(host).ok();
-                    skipped += usize::from(host.is_none());
-                    host
-                })
-                .collect();
+            let primary = hosts
+                .iter()
+                .position(|host| host.get("kind").and_then(serde_json::Value::as_str) == Some("host"))
+                .or_else(|| (!hosts.is_empty()).then_some(0));
+            let mut read = Vec::with_capacity(hosts.len());
+            for (index, host) in hosts.into_iter().enumerate() {
+                if let Ok(host) = serde_json::from_value::<rein_protocol::MachineHost>(host.clone())
+                {
+                    read.push(host);
+                } else if Some(index) == primary {
+                    let Some(host) = unreadable_main_host(&host) else {
+                        skipped_machines += 1;
+                        return None;
+                    };
+                    skipped_hosts += 1;
+                    read.push(host);
+                } else {
+                    skipped_hosts += 1;
+                }
+            }
+            summary.hosts = read;
             Some(summary)
         })
         .collect();
-    if skipped > 0 {
-        tracing::debug!(skipped, "left out machine entries this rein cannot read");
-    }
+    note_skips("machines", skipped_machines);
+    note_skips("machine hosts", skipped_hosts);
     list
 }
 
-/// Logs what a lenient account-limits read left out, once per change, so a
-/// background poll every few minutes does not repeat the same line.
-fn note_account_limit_skips(skips: &rein_protocol::LenientSkips) {
-    static LAST: std::sync::Mutex<Option<rein_protocol::LenientSkips>> =
-        std::sync::Mutex::new(None);
+/// A main host whose kind this build does not know, read as the main host
+/// with its own switch. `enabled` that is present but not a boolean reads as
+/// switched off. `None` when its id or name cannot be read.
+fn unreadable_main_host(host: &serde_json::Value) -> Option<rein_protocol::MachineHost> {
+    let text = |key: &str| host.get(key)?.as_str().map(str::to_owned);
+    Some(rein_protocol::MachineHost {
+        id: text("id")?,
+        name: text("name")?,
+        kind: rein_protocol::MachineHostKind::Host,
+        distro: text("distro"),
+        enabled: match host.get("enabled") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => value.as_bool().unwrap_or(false),
+        },
+    })
+}
+
+/// Reads `/v1/me` leaving out a device this build cannot read (a device kind
+/// a newer connect added), instead of failing the whole answer: peer
+/// discovery and the session check read the rest. A device of an unknown kind
+/// is never a daemon, so it is never a peer.
+pub(crate) fn lenient_me(mut value: serde_json::Value) -> Result<ConnectMeResponse> {
+    let mut skipped = 0usize;
+    if let Some(serde_json::Value::Array(devices)) = value.get_mut("devices") {
+        devices.retain(|device| {
+            let readable =
+                serde_json::from_value::<rein_protocol::ConnectDevice>(device.clone()).is_ok();
+            skipped += usize::from(!readable);
+            readable
+        });
+    }
+    note_skips("account devices", skipped);
+    serde_json::from_value(value).context("decode the rein-connect response")
+}
+
+/// Logs how many entries of one list a lenient read left out, once per
+/// change, so a refresh every few minutes does not repeat the line. Only the
+/// count is logged, never a name or other value from the payload.
+fn note_skips(list: &'static str, skipped: usize) {
+    static LAST: std::sync::Mutex<Vec<(&'static str, usize)>> = std::sync::Mutex::new(Vec::new());
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if last.as_ref() == Some(skips) || (last.is_none() && skips.is_empty()) {
+    let previous = last
+        .iter()
+        .find(|(name, _)| *name == list)
+        .map_or(0, |(_, count)| *count);
+    if previous == skipped {
         return;
     }
-    if !skips.is_empty() {
+    last.retain(|(name, _)| *name != list);
+    last.push((list, skipped));
+    drop(last);
+    if skipped > 0 {
         tracing::warn!(
-            machines = skips.machines,
-            machine_names = ?skips.machine_names,
-            items = skips.items,
-            "left out account limits this rein cannot read (another computer runs a newer rein)"
+            list,
+            skipped,
+            "left out entries this rein cannot read (another computer or rein-connect is newer)"
         );
     }
-    *last = Some(skips.clone());
 }
 
 /// Fixed words for a failed account-limits call, which the service logs.
@@ -1828,7 +1898,8 @@ impl RemoteLimits for ConnectClient {
         // other computers' limits still show.
         let (snapshots, skips) =
             AccountLimitsSnapshots::from_slice_lenient(&bytes).map_err(|_| unreadable())?;
-        note_account_limit_skips(&skips);
+        note_skips("account-limit machines", skips.machines);
+        note_skips("account-limit items", skips.items);
         Ok(snapshots.machines)
     }
 }
@@ -2746,6 +2817,81 @@ mod tests {
         assert_eq!(list[0].hosts.len(), 1);
         assert_eq!(list[0].hosts[0].id, "h-1");
         assert_eq!(list[1].name, "laptop");
+    }
+
+    /// The main host keeps its switch when its kind is unknown; an unknown
+    /// secondary host is left out without deciding anything.
+    #[test]
+    fn an_unknown_main_host_keeps_its_switch() {
+        let base = |id: &str, hosts: serde_json::Value| {
+            serde_json::json!({"id": id, "name": id, "online": true, "last_seen": null,
+                "daemon_device_id": null, "hosts": hosts})
+        };
+        let list = lenient_machines(vec![
+            // A sole main host of a newer kind, switched off.
+            base(
+                "m-off",
+                serde_json::json!([{"id": "h-1", "name": "pod", "kind": "container",
+                    "distro": null, "enabled": false}]),
+            ),
+            // A known main host, and a newer secondary that is switched off.
+            base(
+                "m-on",
+                serde_json::json!([
+                    {"id": "h-2", "name": "desk", "kind": "host", "distro": null, "enabled": true},
+                    {"id": "h-3", "name": "pod", "kind": "container", "distro": null,
+                        "enabled": false}
+                ]),
+            ),
+            // A main host of a newer kind whose switch is not a boolean.
+            base(
+                "m-odd",
+                serde_json::json!([{"id": "h-4", "name": "pod", "kind": "container",
+                    "enabled": "no"}]),
+            ),
+            // A main host whose name cannot be read leaves the machine out.
+            base(
+                "m-bad",
+                serde_json::json!([{"id": "h-5", "kind": "container"}]),
+            ),
+        ]);
+        let ids: Vec<_> = list.iter().map(|machine| machine.id.as_str()).collect();
+        assert_eq!(ids, ["m-off", "m-on", "m-odd"]);
+
+        let off = &list[0];
+        assert_eq!(off.hosts.len(), 1, "the main host is kept, not emptied");
+        assert_eq!(off.main_host().map(|host| host.id.as_str()), Some("h-1"));
+        assert!(!off.main_host_enabled(), "a switched-off machine stays off");
+
+        let on = &list[1];
+        assert_eq!(on.hosts.len(), 1, "the unknown secondary is left out");
+        assert!(on.main_host_enabled(), "a secondary never decides the machine");
+
+        assert!(!list[2].main_host_enabled(), "an unreadable switch is off");
+    }
+
+    /// A device of a kind this build does not know is left out of `/v1/me`,
+    /// not the whole answer.
+    #[test]
+    fn an_unknown_device_kind_leaves_the_rest_of_me_readable() {
+        let device = |id: &str, kind: &str| {
+            serde_json::json!({"id": id, "kind": kind, "name": id, "machine_id": "m-1",
+                "proof_public_key": "proof", "noise_static_public_key": null,
+                "platform": null, "created_at": "2026-12-20T10:00:00Z", "last_seen": null,
+                "revoked_at": null})
+        };
+        let me = serde_json::json!({
+            "user": {"id": "user_1", "email": null, "display_name": null, "avatar_url": null},
+            "devices": [device("dev-1", "daemon"), device("dev-2", "watch")]
+        });
+        assert!(
+            serde_json::from_value::<ConnectMeResponse>(me.clone()).is_err(),
+            "the strict read rejects the whole answer"
+        );
+        let me = lenient_me(me).expect("lenient read");
+        assert_eq!(me.devices.len(), 1);
+        assert_eq!(me.devices[0].id, "dev-1");
+        assert!(lenient_me(serde_json::json!({"devices": []})).is_err());
     }
 
     /// One computer on a newer rein reports a window kind this one does not
