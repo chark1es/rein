@@ -1070,7 +1070,9 @@ async fn a_compaction_re_sends_the_in_band_block_on_the_next_plain_prompt() {
         .await
         .expect("start fresh")
     {
-        ResponseBody::MemoryStartedFresh { result } => assert_eq!(result.started, [thread.clone()]),
+        ResponseBody::MemoryStartedFresh { result } => {
+            assert_eq!(result.started, std::slice::from_ref(&thread))
+        }
         other => panic!("{other:?}"),
     }
     client.send(&thread, "fresh").await;

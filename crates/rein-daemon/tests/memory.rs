@@ -2533,7 +2533,7 @@ async fn start_them_fresh_hands_off_and_the_new_bundle_leaves_a_deleted_note_out
         ResponseBody::MemoryStartedFresh { result } => result,
         other => panic!("{other:?}"),
     };
-    assert_eq!(result.started, [thread.clone()]);
+    assert_eq!(result.started, std::slice::from_ref(&thread));
     assert_eq!(result.skipped, [ThreadId::new("th_unknown")]);
 
     client.send_message(&thread, "now add logs").await;
