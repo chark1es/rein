@@ -276,10 +276,7 @@ mod tests {
 
         // The install did not start: the restore it queued runs.
         let generation = forwards.reopen();
-        assert_eq!(
-            forwards.run_in(generation, &computers, starter(&ssh)),
-            1
-        );
+        assert_eq!(forwards.run_in(generation, &computers, starter(&ssh)), 1);
         assert_eq!(wait_for_spawns(&log, 1).len(), 1);
         stop(&mut forwards);
     }

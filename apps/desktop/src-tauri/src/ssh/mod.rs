@@ -233,8 +233,7 @@ fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
 /// it or comes first, and then nothing starts.
 fn start_forward(app: &AppHandle, computer: &SshComputer) {
     let state = app.state::<SshState>();
-    let started =
-        lock(&state.forwards).start_one(&computer.id, || new_forward(app, computer));
+    let started = lock(&state.forwards).start_one(&computer.id, || new_forward(app, computer));
     match started {
         session::StartOne::Started(Some(previous)) => previous.stop(),
         session::StartOne::Started(None) | session::StartOne::Failed => {}

@@ -2073,9 +2073,7 @@ pub fn spawn_background_reconcile(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let snap = manager.refresh();
         emit_state(&app, &snap);
-        manager.supervise_managed_pass(generation, Instant::now(), &|next| {
-            emit_state(&app, next)
-        });
+        manager.supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
         // Only run background upgrades when the desktop is not quitting; idle
         // check inside `upgrade_idle_managed_in` guarantees active turns are safe.
         manager.upgrade_idle_managed_in(generation, &|next| emit_state(&app, next));
@@ -2086,9 +2084,8 @@ pub fn spawn_background_reconcile(app: AppHandle) {
             if !manager.supervising(generation) {
                 break;
             }
-            manager.supervise_managed_pass(generation, Instant::now(), &|next| {
-                emit_state(&app, next)
-            });
+            manager
+                .supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
             tick_count = tick_count.wrapping_add(1);
             // Retry deferred idle upgrades every ~60 seconds.
             if tick_count % 12 == 0 {
