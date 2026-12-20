@@ -1125,8 +1125,15 @@ impl ForgeService {
         if let Some(known) = self.cached_repo_info(repo) {
             return Ok(known);
         }
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        self.repo_info_with(client.as_ref(), repo).await
+        let (_account, info) = self
+            .with_client(account_id, repo, |client| async move {
+                client.repo_info(repo).await
+            })
+            .await?;
+        if let Ok(mut cache) = self.repo_infos.lock() {
+            cache.insert(repo_info_key(repo), info.clone());
+        }
+        Ok(info)
     }
 
     /// [`Self::repo_info`] through `client`, sharing the session cache.
@@ -1396,8 +1403,13 @@ impl ForgeService {
         page: u32,
         query: Option<&str>,
     ) -> Result<rein_protocol::ForgeIssuePage, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client.list_issues(repo, filter, page.max(1), query).await?)
+        let filter = &filter;
+        let (_account, issues) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_issues(repo, *filter, page.max(1), query).await
+            })
+            .await?;
+        Ok(issues)
     }
 
     /// Reads one issue.
@@ -1407,8 +1419,12 @@ impl ForgeService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<rein_protocol::ForgeIssue, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client.get_issue(repo, number).await?)
+        let (_account, issue) = self
+            .with_client(account_id, repo, |client| async move {
+                client.get_issue(repo, number).await
+            })
+            .await?;
+        Ok(issue)
     }
 
     /// Reads one issue's comments.
@@ -1419,8 +1435,12 @@ impl ForgeService {
         number: u32,
         cursor: Option<&str>,
     ) -> Result<rein_protocol::ForgeIssueCommentPage, ForgeServiceError> {
-        let (_account, client) = self.resolve_client(account_id, repo)?;
-        Ok(client.list_issue_comments(repo, number, cursor).await?)
+        let (_account, comments) = self
+            .with_client(account_id, repo, |client| async move {
+                client.list_issue_comments(repo, number, cursor).await
+            })
+            .await?;
+        Ok(comments)
     }
 
     /// Posts a comment on an issue.
@@ -1720,10 +1740,15 @@ impl ForgeService {
         thread_id: Option<&ThreadId>,
         target: Option<ForgeAgentTarget>,
     ) -> Result<ForgeHandoff, ForgeServiceError> {
-        let (account, client) = self.resolve_client(account_id, repo)?;
-        let pr = client.get_pr(repo, number).await?;
-        let comments = client.list_comments(repo, number).await?;
-        let checks = client.list_checks(repo, number).await?;
+        // One read set, retried as a whole once if a CLI token was refreshed.
+        let (account, (pr, comments, checks)) = self
+            .with_client(account_id, repo, |client| async move {
+                let pr = client.get_pr(repo, number).await?;
+                let comments = client.list_comments(repo, number).await?;
+                let checks = client.list_checks(repo, number).await?;
+                Ok((pr, comments, checks))
+            })
+            .await?;
         let context = pr_context_for_agent(&pr, &comments.threads, &checks);
         self.watch(&account, repo, number);
         self.remember_checks(&account, repo, number, &checks);
@@ -3554,6 +3579,29 @@ mod tests {
             fixture.reads_of("/api/v3/repos/acme/widget/pulls").await,
             1,
             "no retry with the same token"
+        );
+    }
+
+    /// Issue reads take the same bounded refresh as PR reads: an issues-only
+    /// person with an expired CLI token is not stuck on 401s.
+    #[tokio::test]
+    async fn an_issue_read_succeeds_after_one_cli_refresh() {
+        let fixture = CliFixture::new(ForgeCredentialSource::GhCli).await;
+        fixture
+            .service
+            .list_issues(
+                Some("acct_cli"),
+                &fixture.repo,
+                rein_protocol::ForgeIssueFilter::Open,
+                1,
+                None,
+            )
+            .await
+            .expect("retried with the new token");
+        assert_eq!(fixture.runs(), 1);
+        assert_eq!(
+            fixture.reads_of("/api/v3/repos/acme/widget/issues").await,
+            2
         );
     }
 
