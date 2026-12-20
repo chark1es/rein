@@ -5012,7 +5012,8 @@ mod tests {
         for late_first in [false, true] {
             let written = Arc::new(Mutex::new(Vec::new()));
             let writer = recording_writer(&written);
-            let (raw, _raw_rx) = attached_viewer(2);
+            // It parsed chunks 1 and 2 raw.
+            let (raw, _raw_rx) = viewer_since_snapshot(0, 2);
             let (late, _late_rx) = viewer_since_snapshot(1, 2);
             let (viewers, answers) = input_state(&[(1, raw), (2, late)]);
             write_input_locked(&writer, &viewers, &answers, 1, b"S", at(1, 0))
@@ -5036,7 +5037,7 @@ mod tests {
         // be dropped; from the carried range it is written.
         let written = Arc::new(Mutex::new(Vec::new()));
         let writer = recording_writer(&written);
-        let (raw, _raw_rx) = attached_viewer(1);
+        let (raw, _raw_rx) = viewer_since_snapshot(0, 1);
         let (late, _late_rx) = viewer_since_snapshot(1, 2);
         let (viewers, answers) = input_state(&[(1, raw), (2, late)]);
         write_input_locked(&writer, &viewers, &answers, 1, b"S", at(1, 0)).expect("status");
