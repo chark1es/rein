@@ -714,7 +714,7 @@ mod tests {
         match outbound {
             Outbound::Binary(bytes) => BinaryFrame::decode(&bytes).unwrap(),
             Outbound::TunnelAck(ack) => BinaryFrame::decode(&ack.frame()).unwrap(),
-            Outbound::Text(text) => panic!("expected binary, got {text}"),
+            Outbound::Text(text) | Outbound::Bulk(text) => panic!("expected binary, got {text}"),
         }
     }
 
@@ -724,7 +724,7 @@ mod tests {
                 ServerFrame::TunnelClosed { reason, .. } => reason,
                 other => panic!("expected tunnel_closed, got {other:?}"),
             },
-            Outbound::Binary(_) | Outbound::TunnelAck(_) => panic!("expected a close frame"),
+            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => panic!("expected a close frame"),
         }
     }
 
@@ -876,7 +876,7 @@ mod tests {
             .unwrap();
         loop {
             match next_frame(&mut rx).await {
-                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
                 text => {
                     assert_eq!(closed(text), TunnelCloseReason::ProtocolError);
                     break;
@@ -1191,7 +1191,7 @@ mod tests {
     async fn close_reason(rx: &mut mpsc::Receiver<Outbound>) -> TunnelCloseReason {
         loop {
             match next_frame(rx).await {
-                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
                 text => return closed(text),
             }
         }
@@ -1470,7 +1470,7 @@ mod tests {
                     }
                     other => panic!("unexpected {other:?}"),
                 },
-                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
             }
         };
         assert_ne!(reclaimed, busy, "a tunnel in use keeps its place");
