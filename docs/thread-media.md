@@ -8,8 +8,10 @@ the same way T3 Code does (ADR-128):
 > path, with the line when it helps, as in `[http.ts:42](/abs/path/http.ts:42)`, so the user can
 > open it in rein.
 
-Claude Code gets this in its appended system prompt; the other harnesses get it from the rein MCP
-hub's instructions, when they pass server instructions to their model.
+Claude Code gets this in its appended system prompt (rein core), and only there. The other
+harnesses get it from the rein MCP hub's instructions, when they pass server instructions to their
+model (OpenCode does, Codex does not), and also inside rein core through their own instruction
+channel once you have instructions or memory configured (ADR-244, [instructions](instructions.md)).
 
 ## Images an agent shows
 

@@ -75,10 +75,31 @@ session, a provider switch, Start them fresh, a handoff). Whether a session's ha
 block through its own channel is answered by that **live session**
 (`instruction_channel_applied()`), never decided per harness kind.
 
-| Harness | Fresh session | Resumed conversation, block unchanged | Block changed (edit, delete, rein update) |
-|---|---|---|---|
-| Claude Code | appended to the system prompt (`--append-system-prompt-file`, 0600) | nothing (the snapshot replays it) | the next plain message carries `<rein_instructions_update>` once per session key |
-| Codex, OpenCode, ACP, Antigravity (pending WP05) | `<rein_instructions>` with the first plain message, only when the block has content | nothing | `<rein_instructions_update>` with the next plain message, even when the block is now empty |
+"Channel" below means the daemon handed the session the block (`SessionSpec::stable_instructions`):
+always for Claude Code, and for any other harness only when the block has content (a layer, or the
+memory or recall section) or the conversation already holds one (DL-56). Otherwise a non-Claude
+session uses no native channel at all, turns on no experimental API, and answers `false`.
+
+| Harness | Channel | Fresh session | Resumed conversation | Block changed mid-session | After the harness compacts |
+|---|---|---|---|---|---|
+| Claude Code | `--append-system-prompt-file` (0600, read once at launch) | appended | the snapshot replays the first request's prompt; `<rein_instructions_update>` with the next plain message when it differs | `<rein_instructions_update>` once per session key | `effective_fp = launch_fp` (VT-12) |
+| Codex ≥ 0.179 | `turn/start.additionalContext` entries `rein_instructions_1..n` (kind `application`, ≤ 4,000 bytes each), `experimentalApi` asked for only by this session | with the first turn | sent again with the first turn, opening with "From rein: this supersedes the rein instructions given earlier in this conversation."; Codex records an identical set once | `<rein_instructions_update>` with the next plain message (the set is fixed per process) | sent again with the first turn after any compaction |
+| Codex, refused | Codex answered `-32600 "turn/start.additionalContext requires experimentalApi capability"` (or an unknown-field error) | the same turn is sent again without the field and with `<rein_instructions>` in front of its text; the channel is off for the rest of the session | | in-message rules below | |
+| OpenCode ≥ 2.6.4 | `PUT /api/experimental/session/{id}/instructions/entries/rein` `{"value": block}` (204) | put on session open | put again; OpenCode itself tells the model a changed value supersedes the previous one. An emptied block is put as rein core alone, never deleted | `<rein_instructions_update>` with the next plain message | the entry stays (VT-3) |
+| Antigravity | `_meta.antigravity.systemPrompt.append` on `session/new` and `session/resume`, when `agentCapabilities._meta.antigravity.systemPrompt.append` is advertised | on `session/new` | on `session/resume` (preferred over `session/load` while a block is due); the new value replaces the old one | `<rein_instructions_update>` with the next plain message | unaffected: a system prompt, not history |
+| Generic ACP agent | `systemPrompt: {mode: "append", content: [text]}` on `session/new` and `session/resume`, only when `sessionCapabilities.systemPrompt` is advertised (no installed agent does yet) | on `session/new` | on `session/resume` | `<rein_instructions_update>` with the next plain message | |
+| Everything else (OpenCode ACP, older CLIs, a refused or failed channel) | none: the in-message path | `<rein_instructions>` with the first plain message, only when the block has content | nothing when the conversation already holds this block | `<rein_instructions_update>` with the next plain message, even when the block is now empty | the next plain message carries the block again |
+
+The per-prompt `system` field of OpenCode's prompt API is never used (OpenCode drops it silently),
+and neither is Codex's `developerInstructions` (ignored on resume). A channel that replaces what the
+conversation held (every non-Claude channel; `instruction_channel_replaces()`) leaves a resumed
+conversation on the launch block, so a restart after an edit sends nothing in the message. Each
+adapter reports what it delivered by itself with `HarnessEvent::InstructionsDelivered { fp, via }`.
+
+**MCP `initialize.instructions`.** The rein hub's instructions carry the display guidance for every
+harness except Claude Code, whose appended prompt already has it in rein core. Codex does not
+surface server instructions (VT-5); OpenCode does, but drops them when the hub disappears, so rein
+core stays in OpenCode's entry too and the duplicate is accepted.
 
 - An update always carries the **full** block: every layer, an empty one written explicitly
   (`<rein_instructions scope="global"/>` means "no all-projects instructions now"), and rein core.
@@ -91,11 +112,8 @@ block through its own channel is answered by that **live session**
 - After Claude Code compacts, it re-records its prompt from the running process's launch text, so
   `effective_fp` becomes `launch_fp`.
 - With no layers, memory off and nothing ever delivered, Codex, OpenCode and ACP threads get no
-  prefix; rein's display guidance still reaches them through MCP `initialize.instructions`.
-- A non-Claude session is handed the block for its own channel only when it has content or the
-  conversation already holds one. Codex `additionalContext`, the OpenCode entries API and
-  Antigravity's `_meta` system prompt are WP05; until then every non-Claude adapter answers
-  `false` and gets the in-band path above.
+  prefix and no native channel; rein's display guidance still reaches them through MCP
+  `initialize.instructions`.
 - Text generation (titles, commit messages, pull request text) never receives your layers.
 - Claude's own subagents are not reached; rein's `spawn_subagent` children run their own sessions
   and get the block like any thread.
@@ -106,7 +124,9 @@ The **Effective prompt** tab picks a harness and a project and lists what a new 
 harness's base prompt ("managed by …"), the repository files the harness loads itself
 (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md` that exist), then each block with its
 source, whether it is sent (or why not), its size in bytes and estimated tokens, and the channel
-("Appended to Claude Code's system prompt" / "Sent with the first message of each session").
+("Appended to Claude Code's system prompt", "Developer context in Codex's conversation", "Kept with
+the OpenCode session as its instructions", or "Sent with the first message of each session"; a live
+thread whose session took no channel shows the last).
 
 Under the composer, a thread whose instructions are in force shows **Instructions** (current) or
 **Update goes with your next message**; its popover shows **View instructions sent** (the text
@@ -130,4 +150,6 @@ workspace_path}` (the daemon resolves the folder's project).
 and `instruction_snapshots(fp, text, created_at)`, the last pruned 30 days after a snapshot was
 last used. Code: `crates/rein-memory/src/layers.rs` (store),
 `crates/rein-daemon/src/instructions/` (validation, composition, rein core, the delivery rule),
-`crates/rein-daemon/src/server/handlers/instructions.rs`, `apps/ui/src/features/instructions/`.
+`crates/rein-daemon/src/server/handlers/instructions.rs`, `apps/ui/src/features/instructions/`;
+the native channels in `crates/rein-harness/src/instruction_channel.rs`, `codex/instructions.rs`,
+`opencode.rs` (`put_instructions`) and `acp/session.rs` (ADR-244).
