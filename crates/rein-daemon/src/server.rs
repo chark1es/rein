@@ -5248,15 +5248,9 @@ mod tests {
             frames,
         });
         let (tx, rx) = mpsc::channel(4);
-        tx.send(Outbound::Text("before".into()))
-            .await
-            .expect("queue");
-        tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
-        tx.send(Outbound::Text("after".into()))
-            .await
-            .expect("queue");
-        drop(tx);
-        writer_loop(
+        // The writer runs until the client has read everything: when it
+        // ends it closes the session.
+        let writer = tokio::spawn(writer_loop(
             sink,
             rx,
             mpsc::channel(1).1,
@@ -5265,8 +5259,14 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             true,
             Some(sender.clone()),
-        )
-        .await;
+        ));
+        tx.send(Outbound::Text("before".into()))
+            .await
+            .expect("queue");
+        tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
+        tx.send(Outbound::Text("after".into()))
+            .await
+            .expect("queue");
 
         // The client reads all three in order, and the page cost a fraction
         // of its size on the wire: it was deflated before it was sealed.
@@ -5297,6 +5297,8 @@ mod tests {
             "{wire} bytes on the wire for a {} byte page",
             page.len()
         );
+        drop(tx);
+        writer.await.expect("the writer ends");
     }
 
     #[tokio::test]
