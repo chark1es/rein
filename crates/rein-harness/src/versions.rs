@@ -1058,12 +1058,39 @@ speed-time = 120\n";
 /// The file in rein's data folder that holds [`HOMEBREW_CURLRC_CONTENTS`].
 pub const HOMEBREW_CURLRC_FILE: &str = "homebrew-curlrc";
 
+/// Gives a Homebrew command curl's stall limits ([`HOMEBREW_CURLRC_CONTENTS`])
+/// from rein's data folder `data_dir`.
+///
+/// A `HOMEBREW_CURLRC` the person set (inherited by the daemon as
+/// `inherited`, or already on the command) is checked first: then nothing is
+/// written anywhere, so rein never touches a file the person chose, even one
+/// at the same path as its own. A relative `data_dir` is resolved against the
+/// current folder, because Homebrew reads only an absolute path as a file.
+pub fn with_homebrew_stall_limit(
+    command: UpdateCommand,
+    data_dir: &Path,
+    inherited: Option<&std::ffi::OsStr>,
+) -> std::io::Result<UpdateCommand> {
+    if curlrc_set(&command, inherited) {
+        return Ok(command);
+    }
+    let curlrc = homebrew_curlrc(data_dir)?;
+    Ok(with_homebrew_curlrc(command, &curlrc, inherited))
+}
+
+/// Whether the person chose their own `HOMEBREW_CURLRC`.
+fn curlrc_set(command: &UpdateCommand, inherited: Option<&std::ffi::OsStr>) -> bool {
+    inherited.is_some() || command.env.iter().any(|(key, _)| key == "HOMEBREW_CURLRC")
+}
+
 /// Writes [`HOMEBREW_CURLRC_CONTENTS`] into `dir` unless it is already there,
-/// atomically and readable only by its owner, and returns its path. One file,
-/// written once, rather than a temporary file per update.
+/// atomically and readable only by its owner, and returns its absolute path.
+/// One file, written once, rather than a temporary file per update.
 pub fn homebrew_curlrc(dir: &Path) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
 
+    let dir = std::path::absolute(dir)?;
+    let dir = dir.as_path();
     let path = dir.join(HOMEBREW_CURLRC_FILE);
     if std::fs::read_to_string(&path).is_ok_and(|text| text == HOMEBREW_CURLRC_CONTENTS) {
         return Ok(path);
@@ -1101,8 +1128,7 @@ pub fn with_homebrew_curlrc(
     curlrc: &Path,
     inherited: Option<&std::ffi::OsStr>,
 ) -> UpdateCommand {
-    let set = inherited.is_some() || command.env.iter().any(|(key, _)| key == "HOMEBREW_CURLRC");
-    if !set && curlrc.is_absolute() {
+    if !curlrc_set(&command, inherited) && curlrc.is_absolute() {
         command
             .env
             .push(("HOMEBREW_CURLRC".to_string(), curlrc.display().to_string()));
@@ -1443,6 +1469,9 @@ pub fn failure_reason(
         "esockettimedout",
         "err_socket_timeout",
         "network timeout",
+        // npm's registry fetcher giving up on a stalled tarball (ADR-227).
+        "eidletimeout",
+        "idle timeout reached",
         "econnreset",
         "eai_again",
         "getaddrinfo",
@@ -2858,6 +2887,12 @@ mod tests {
                 "npm error network timeout at: https://registry.npmjs.org/@openai%2fcodex",
             ),
             (&npm, "npm error code ERR_SOCKET_TIMEOUT"),
+            // npm 11's fetcher on a tarball that stopped mid-body.
+            (&npm, "npm error code EIDLETIMEOUT"),
+            (
+                &npm,
+                "npm error Idle timeout reached for host `registry.npmjs.org:443`",
+            ),
         ] {
             assert_eq!(
                 failure_reason(method, &lines(line)),
@@ -2923,6 +2958,101 @@ mod tests {
         assert_eq!(env(&with_homebrew_curlrc(limited, &curlrc, None)).len(), 1);
         // Homebrew reads only an absolute path as a file.
         assert!(env(&with_homebrew_curlrc(command, Path::new("curlrc"), None)).is_empty());
+    }
+
+    fn brew_upgrade() -> UpdateCommand {
+        let brew = HarnessUpdateMethod::Homebrew {
+            name: "codex".into(),
+            cask: false,
+            command: String::new(),
+        };
+        update_command(&brew, Path::new("/opt/homebrew/bin/codex"), None).expect("a brew command")
+    }
+
+    /// A `HOMEBREW_CURLRC` the person set is checked before anything is
+    /// written: rein never overwrites it, even at the path rein would use.
+    #[test]
+    fn a_curlrc_the_person_set_is_never_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theirs = dir.path().join(HOMEBREW_CURLRC_FILE);
+        std::fs::write(&theirs, "proxy = http://their-proxy:3128\n").expect("theirs");
+        let command = with_homebrew_stall_limit(
+            brew_upgrade(),
+            dir.path(),
+            Some(theirs.as_os_str()),
+        )
+        .expect("left alone");
+        assert!(
+            !command.env.iter().any(|(key, _)| key == "HOMEBREW_CURLRC"),
+            "{:?}",
+            command.env
+        );
+        assert_eq!(
+            std::fs::read_to_string(&theirs).expect("read"),
+            "proxy = http://their-proxy:3128\n",
+            "the person's file is untouched"
+        );
+
+        // Set on the command itself: the same.
+        let other = tempfile::tempdir().expect("tempdir");
+        let mut set = brew_upgrade();
+        set.env
+            .push(("HOMEBREW_CURLRC".into(), theirs.display().to_string()));
+        let command = with_homebrew_stall_limit(set, other.path(), None).expect("left alone");
+        assert_eq!(
+            command
+                .env
+                .iter()
+                .filter(|(key, _)| key == "HOMEBREW_CURLRC")
+                .count(),
+            1
+        );
+        assert!(!other.path().join(HOMEBREW_CURLRC_FILE).exists(), "nothing written");
+
+        // Not set: rein's own file, written and named.
+        let command = with_homebrew_stall_limit(brew_upgrade(), other.path(), None).expect("set");
+        let written = other.path().join(HOMEBREW_CURLRC_FILE);
+        assert!(
+            command
+                .env
+                .contains(&("HOMEBREW_CURLRC".to_string(), written.display().to_string())),
+            "{:?}",
+            command.env
+        );
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("written"),
+            HOMEBREW_CURLRC_CONTENTS
+        );
+    }
+
+    /// A relative data folder (`reind --data-dir data`) still gives Homebrew
+    /// its limits: the path is made absolute, which Homebrew reads as a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_data_folder_still_gets_the_stall_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = std::env::current_dir().expect("cwd");
+        // The same folder, spelled relative to the current one.
+        let ups = cwd.components().count().saturating_sub(1);
+        let mut relative = PathBuf::new();
+        for _ in 0..ups {
+            relative.push("..");
+        }
+        relative.push(dir.path().strip_prefix("/").expect("absolute"));
+        assert!(relative.is_relative());
+
+        let command = with_homebrew_stall_limit(brew_upgrade(), &relative, None).expect("set");
+        let value = command
+            .env
+            .iter()
+            .find(|(key, _)| key == "HOMEBREW_CURLRC")
+            .map(|(_, value)| PathBuf::from(value))
+            .expect("the stall limit is not silently dropped");
+        assert!(value.is_absolute(), "{}", value.display());
+        assert_eq!(
+            std::fs::canonicalize(&value).expect("exists"),
+            std::fs::canonicalize(dir.path().join(HOMEBREW_CURLRC_FILE)).expect("written")
+        );
     }
 
     #[test]
