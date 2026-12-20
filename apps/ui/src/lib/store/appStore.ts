@@ -6120,7 +6120,9 @@ export async function respondApproval(
       description: joinSentences([
         proto.message,
         i18n.t(
-          proto.code === "not_found" ? "shell:approval.noLongerPending" : "shell:approval.stillPending",
+          proto.code === "not_found"
+            ? "shell:approval.noLongerPending"
+            : "shell:approval.stillPending",
         ),
       ]),
     });

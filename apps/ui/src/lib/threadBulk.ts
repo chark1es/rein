@@ -217,12 +217,14 @@ export async function runPerComputer(
           answer = { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
         if (answer.ok) accepted.add(id);
-        else (answer.unclear ? unclear : failed).push({ id, machine, message: answer.message ?? "" });
+        else
+          (answer.unclear ? unclear : failed).push({ id, machine, message: answer.message ?? "" });
       }
     }),
   );
   const order = new Map(ids.map((id, index) => [id, index]));
-  const byOrder = (a: BulkFailure, b: BulkFailure) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
+  const byOrder = (a: BulkFailure, b: BulkFailure) =>
+    (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
   failed.sort(byOrder);
   unclear.sort(byOrder);
   return { done: ids.filter((id) => accepted.has(id)), failed, unclear };

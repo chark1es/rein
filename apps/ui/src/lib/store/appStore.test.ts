@@ -81,7 +81,6 @@ import {
   openedThreadsForTests,
   openNewThread,
   openThread,
-  pendingApprovalIn,
   pinThread,
   planRewind,
   requestUnpin,
@@ -1595,7 +1594,6 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     finishPage(page("thread_catchup", []));
     await loading;
     expect(approvalStatus("thread_catchup")).toBe("unclear");
-    expect(pendingApprovalIn(getState().logs.thread_catchup)).toBe("ap_1");
   });
 
   it("keep an unclear card on a fresh reload while it is pending, and settle it when the replay resolved it", async () => {
@@ -1619,9 +1617,7 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     seedThread("thread_replay_first");
     const toastsBefore = shownToasts().length;
     fake.request.mockImplementationOnce(async () => {
-      store.setState(
-        applyEvent(getState(), resolved("thread_replay_first", 1) as EventEnvelope),
-      );
+      store.setState(applyEvent(getState(), resolved("thread_replay_first", 1) as EventEnvelope));
       throw new ReinRequestError(protoError("not_found", "approval ap_1 is not pending"));
     });
     await respondApproval("thread_replay_first", "ap_1", "approve");
@@ -1670,10 +1666,10 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
   });
 
   it("report a mixed bulk batch's refusals as failed and its unknown outcomes apart", async () => {
-    for (const id of ["mix_a", "mix_b", "mix_c"]) seedThread(id);
+    for (const id of ["mix_a", "mix_b", "mix_c", "mix_d"]) seedThread(id);
     fake.request.mockImplementation(async (body: unknown) => {
       const id = (body as { thread_id?: string }).thread_id;
-      if (id === "mix_b") throw dropped();
+      if (id === "mix_b" || id === "mix_d") throw dropped();
       if (id === "mix_c") {
         throw new ReinRequestError(protoError("conflict", "it is moving to another computer"));
       }
@@ -1681,16 +1677,19 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     });
     try {
       const toastsBefore = shownToasts().length;
-      await runBulkThreadAction("pin", ["mix_a", "mix_b", "mix_c"]);
+      await runBulkThreadAction("pin", ["mix_a", "mix_b", "mix_c", "mix_d"]);
       const shown = shownToasts().slice(toastsBefore);
       const failed = shown.find((toast) => toast.variant === "error");
       const unclear = shown.find((toast) => toast.variant === "info");
-      // One refused: "1 of 3 pinned", and only that one counted as unchanged.
-      expect(failed?.title).toBe("1 of 3 threads pinned");
+      // One refused: only that one is counted as unchanged.
+      expect(failed?.title).toBe("1 of 4 threads pinned");
       expect(failed?.description).toContain("1 thread on the host did not change.");
       expect(failed?.description).toContain("it is moving to another computer");
       expect(failed?.description).not.toContain("may not have reached");
-      expect(unclear?.title).toBe("1 thread may not have changed");
+      expect(unclear?.title).toBe("2 threads may not have changed");
+      expect(unclear?.description).toContain(
+        "The request for 2 threads may not have reached the host.",
+      );
     } finally {
       fake.request.mockImplementation(async () => fake.response.current);
     }

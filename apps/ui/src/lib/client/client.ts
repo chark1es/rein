@@ -756,6 +756,11 @@ function newActionId(): string {
   return `act_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
 }
 
+/** The type of the action `body` carries, looking inside a `once` copy (ADR-210). */
+function onceRequestType(body: ClientRequest): ClientRequest["type"] {
+  return body.type === "once" ? body.request.type : body.type;
+}
+
 /** Whether `body` is sent wrapped in `once` to a daemon that takes it (ADR-210). */
 export function sentOnce(body: ClientRequest): boolean {
   return ONCE_ACTIONS.has(body.type);
@@ -1872,8 +1877,7 @@ export class ReinClient {
     // An action the daemon runs once per id carries the same id on every
     // copy (ADR-210). Only a copy sent that way may be sent again: one sent
     // bare to an older daemon could land twice.
-    const actionId =
-      sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
+    const actionId = sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
     const resendable = () =>
       isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported) &&
       (!sentOnce(body) || actionId !== undefined);
@@ -2069,7 +2073,7 @@ export class ReinClient {
             clientProto("internal", "requestTimeout", {
               // A `once` copy is named by the action it carries (ADR-210).
               params: {
-                request: body.type === "once" ? body.request.type : body.type,
+                request: onceRequestType(body),
                 seconds: Math.round(timeoutMs / 1000),
               },
             }),
