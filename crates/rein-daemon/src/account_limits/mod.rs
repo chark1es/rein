@@ -1020,8 +1020,12 @@ impl AccountLimitService {
                     .await
                     .unwrap_or_else(|_| Err(late()))
             }
-            // Not installed (any more), or its detection panicked.
-            Ok(None) => return None,
+            // Not installed (any more), or its detection panicked: its last
+            // good read describes nothing on this machine now.
+            Ok(None) => {
+                self.lock().local_good.remove(&kind);
+                return None;
+            }
             Err(()) => Err(HarnessError::Spawn {
                 harness: kind,
                 message: "the CLI did not answer --version in time".into(),
@@ -1030,11 +1034,27 @@ impl AccountLimitService {
         match result {
             Ok(mut account) => {
                 account.harness = Some(kind);
+                // Codex and OpenCode Go answer a failed limits read with a
+                // successful result carrying a retryable error row: that is
+                // a failed read too, under the same rule as `read_failed`.
+                if retryable_error(&account) {
+                    let detail = account
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "the limits could not be read".to_owned());
+                    if let Some(last_good) =
+                        self.stand_in(kind, &detail, account.identity.as_deref(), Utc::now())
+                    {
+                        return Some(last_good);
+                    }
+                    return Some(account);
+                }
                 let mut state = self.lock();
                 if account.state == AccountLimitState::Ok {
                     state.local_good.insert(kind, (account.clone(), 0));
                 } else {
-                    // Signed out, too old, no plan limits: that is the answer.
+                    // Signed out, too old, no plan limits, a coded failure:
+                    // that is the answer.
                     state.local_good.remove(&kind);
                 }
                 Some(account)
@@ -1048,7 +1068,7 @@ impl AccountLimitService {
                 // adapter's error can carry what its CLI or provider said.
                 let detail = local_failure(&error);
                 tracing::debug!(?kind, detail, "reading the local account limits failed");
-                if let Some(last_good) = self.stand_in(kind, detail, Utc::now()) {
+                if let Some(last_good) = self.stand_in(kind, detail, None, Utc::now()) {
                     return Some(last_good);
                 }
                 Some(AccountLimit {
@@ -1073,13 +1093,26 @@ impl AccountLimitService {
     /// One slow CLI start or a provider blip then keeps the account's bars,
     /// labelled stale, until the retry the failure schedules (the stand-in
     /// counts as failed, so it is retried) answers, instead of blanking them.
+    ///
+    /// `identity` is the account the failed read still named, when it named
+    /// one: a failed read of another account (the CLI was signed in to
+    /// another one) never shows the old account's bars, and the old read is
+    /// dropped.
     fn stand_in(
         &self,
         kind: HarnessKind,
         detail: &str,
+        identity: Option<&str>,
         now: chrono::DateTime<Utc>,
     ) -> Option<AccountLimit> {
         let mut state = self.lock();
+        let other_account = state.local_good.get(&kind).is_some_and(|(good, _)| {
+            identity.is_some_and(|identity| good.identity.as_deref() != Some(identity))
+        });
+        if other_account {
+            state.local_good.remove(&kind);
+            return None;
+        }
         let (good, failures) = state.local_good.get_mut(&kind)?;
         *failures += 1;
         let reset = good
@@ -1333,14 +1366,25 @@ fn retry_wait(count: u32) -> Duration {
 fn read_failed(source: &AccountLimitSource) -> bool {
     source.state == AccountLimitSourceState::Unreachable
         || source.accounts.iter().any(|account| {
-            (account.state == AccountLimitState::Error && account.detail_code.is_none())
+            retryable_error(account)
                 // A last good read standing in for a failed one.
                 || account.stale
         })
 }
 
+/// Whether one account's reading is a failure a retry may fix: an error
+/// without a detail code.
+fn retryable_error(account: &AccountLimit) -> bool {
+    account.state == AccountLimitState::Error && account.detail_code.is_none()
+}
+
 /// What this machine shares with connect: its own sources as read, without
 /// any merge.
+///
+/// A last good read standing in for a failed one is shared as what it is:
+/// an error row naming the failure, with its bars in `last_good_windows`
+/// and `stale` set. A reader that knows the field shows those bars marked
+/// stale; an older one shows the failure, never the old bars as fresh.
 fn snapshot_of(local: &AccountLimitsReport) -> AccountLimitsReport {
     let mut snapshot = local.clone();
     snapshot.remote_state = None;
@@ -1351,7 +1395,14 @@ fn snapshot_of(local: &AccountLimitsReport) -> AccountLimitsReport {
             account.machines.clear();
             account.also_in.clear();
             account.read_on = None;
-            account.stale = false;
+            account.last_good_windows.clear();
+            if account.stale && account.state == AccountLimitState::Ok {
+                account.last_good_windows = std::mem::take(&mut account.windows);
+                account.state = AccountLimitState::Error;
+                account.detail_code = None;
+            } else {
+                account.stale = false;
+            }
         }
     }
     snapshot
@@ -1403,6 +1454,9 @@ fn trim_snapshot(snapshot: &mut AccountLimitsReport) -> usize {
         cut_optional(&mut source.hub);
         for account in &mut source.accounts {
             account.windows.truncate(ACCOUNT_LIMITS_MAX_WINDOWS);
+            account
+                .last_good_windows
+                .truncate(ACCOUNT_LIMITS_MAX_WINDOWS);
             account.aliases.truncate(ACCOUNT_LIMITS_MAX_ALIASES);
             cut(&mut account.id);
             cut(&mut account.provider);
@@ -1411,7 +1465,11 @@ fn trim_snapshot(snapshot: &mut AccountLimitsReport) -> usize {
             cut_optional(&mut account.detail);
             cut_optional(&mut account.identity);
             account.aliases.iter_mut().for_each(cut);
-            for window in &mut account.windows {
+            for window in account
+                .windows
+                .iter_mut()
+                .chain(account.last_good_windows.iter_mut())
+            {
                 cut(&mut window.id);
                 cut_optional(&mut window.label);
                 cut_optional(&mut window.unit);
@@ -2496,6 +2554,199 @@ mod tests {
         assert_eq!(back.state, AccountLimitState::Ok);
         assert!(!back.stale);
         assert_eq!(back.windows.len(), 1);
+    }
+
+    /// Codex answers a failed limits read with a successful result carrying
+    /// a retryable error row (`codex_exchange`), OpenCode Go with one naming
+    /// the connection failure: both keep the last good bars, marked stale,
+    /// and name the failure. A coded failure (a rejected key) shows at once.
+    #[tokio::test]
+    async fn a_retryable_error_row_keeps_the_last_good_bars() {
+        let go_identity = rein_harness::account_limits::identity::opencode_go_identity("go-key");
+        for (kind, identity, detail) in [
+            (
+                HarnessKind::Codex,
+                codex_identity(&address(), None),
+                "Codex could not read the plan's limits",
+            ),
+            (
+                HarnessKind::Opencode,
+                Some(go_identity.clone()),
+                "could not reach OpenCode Go",
+            ),
+        ] {
+            let harness = FakeHarness::new().with_kind(kind);
+            let limits = harness.account_limits();
+            let mut good = codex_with_window(Utc::now() + chrono::Duration::hours(1));
+            good.id = kind.slug().into();
+            good.identity.clone_from(&identity);
+            limits.set(good.clone());
+            let (service, _dir) = service_with(harness, None);
+            let account = |report: &AccountLimitsReport| report.sources[0].accounts[0].clone();
+            assert!(!account(&service.report(true).await).stale);
+
+            // The real shape: `Ok` with an error row of the same account.
+            limits.set(AccountLimit {
+                state: AccountLimitState::Error,
+                detail: Some(detail.into()),
+                windows: Vec::new(),
+                checked_at: Utc::now(),
+                ..good.clone()
+            });
+            service.lock().cache.clear();
+            let held = account(&service.report(true).await);
+            assert_eq!(held.state, AccountLimitState::Ok, "{kind:?}");
+            assert!(held.stale, "{kind:?}");
+            assert_eq!(held.windows.len(), 1, "{kind:?}: the bars stay");
+            assert_eq!(held.detail.as_deref(), Some(detail));
+
+            // A coded failure needs the person: it shows, and nothing stands in.
+            limits.set(AccountLimit {
+                state: AccountLimitState::Error,
+                detail: Some("OpenCode Go answered HTTP 401".into()),
+                detail_code: Some(rein_protocol::AccountLimitDetailCode::KeyRejected),
+                windows: Vec::new(),
+                ..good.clone()
+            });
+            service.lock().cache.clear();
+            let coded = account(&service.report(true).await);
+            assert_eq!(coded.state, AccountLimitState::Error, "{kind:?}");
+            assert!(!coded.stale);
+            assert!(!service.lock().local_good.contains_key(&kind));
+        }
+    }
+
+    /// A failed read that names another account (the CLI was signed in to
+    /// another one) never shows the old account's bars.
+    #[tokio::test]
+    async fn a_failed_read_of_another_account_does_not_stand_in() {
+        let harness = FakeHarness::new().with_kind(HarnessKind::Codex);
+        let limits = harness.account_limits();
+        let good = codex_with_window(Utc::now() + chrono::Duration::hours(1));
+        limits.set(good.clone());
+        let (service, _dir) = service_with(harness, None);
+        service.report(true).await;
+        limits.set(AccountLimit {
+            state: AccountLimitState::Error,
+            detail: Some("Codex could not read the plan's limits".into()),
+            identity: codex_identity("someone-else@example.test", None),
+            label: Some("someone-else@example.test".into()),
+            windows: Vec::new(),
+            ..good
+        });
+        service.lock().cache.clear();
+        let shown = service.report(true).await.sources[0].accounts[0].clone();
+        assert_eq!(shown.state, AccountLimitState::Error);
+        assert!(shown.windows.is_empty() && !shown.stale);
+        assert!(!service.lock().local_good.contains_key(&HarnessKind::Codex));
+    }
+
+    /// A CLI that is no longer installed forgets its last good read: a
+    /// failure after it is installed again shows, with no old bars.
+    #[tokio::test]
+    async fn an_uninstalled_cli_forgets_its_last_good_read() {
+        let harness = FakeHarness::new().with_kind(HarnessKind::Codex);
+        let limits = harness.account_limits();
+        limits.set(codex_with_window(Utc::now() + chrono::Duration::hours(1)));
+        let (service, _dir) = service_with(harness, None);
+        let expire = |service: &AccountLimitService| {
+            let mut state = service.lock();
+            state.cache.clear();
+            let old = Instant::now().checked_sub(DETECT_TTL * 2).expect("uptime");
+            for detection in state.detections.values_mut() {
+                if let Some((at, _)) = detection.done.as_mut() {
+                    *at = old;
+                }
+            }
+        };
+        service.report(true).await;
+        assert!(service.lock().local_good.contains_key(&HarnessKind::Codex));
+
+        limits.uninstall(true);
+        expire(&service);
+        let report = service.report(true).await;
+        assert!(
+            report.sources.iter().all(|source| source.accounts.is_empty()),
+            "nothing is listed for an uninstalled CLI"
+        );
+        assert!(!service.lock().local_good.contains_key(&HarnessKind::Codex));
+
+        limits.uninstall(false);
+        limits.fail("the CLI stopped answering");
+        expire(&service);
+        let shown = service.report(true).await.sources[0].accounts[0].clone();
+        assert_eq!(shown.state, AccountLimitState::Error);
+        assert!(!shown.stale);
+    }
+
+    /// A stand-in travels to other computers as an error row with its bars
+    /// in `last_good_windows`, through the JSON connect stores: a reader that
+    /// knows the field shows the bars marked stale, an older one (or an older
+    /// connect that dropped the field) shows the failure, never fresh bars.
+    #[test]
+    fn a_stand_in_is_shared_stale_and_an_older_reader_sees_the_failure() {
+        let mut stand_in = codex_with_window(Utc::now() + chrono::Duration::hours(1));
+        stand_in.stale = true;
+        stand_in.detail = Some("the CLI did not report its limits".into());
+        let fresh = AccountLimit {
+            id: "claude_code".into(),
+            ..codex_with_window(Utc::now() + chrono::Duration::hours(1))
+        };
+        let local = AccountLimitsReport {
+            sources: vec![AccountLimitSource {
+                id: LOCAL_ID.into(),
+                accounts: vec![stand_in, fresh],
+                checked_at: Utc::now(),
+                ..AccountLimitSource::default()
+            }],
+            ..AccountLimitsReport::default()
+        };
+        let snapshot = snapshot_of(&local);
+        let shared = &snapshot.sources[0].accounts[0];
+        assert_eq!(shared.state, AccountLimitState::Error);
+        assert!(shared.windows.is_empty());
+        assert_eq!(shared.last_good_windows.len(), 1);
+        assert!(shared.stale);
+        let plain = &snapshot.sources[0].accounts[1];
+        assert_eq!(plain.state, AccountLimitState::Ok);
+        assert!(!plain.stale && plain.last_good_windows.is_empty());
+
+        let wire = serde_json::to_value(&snapshot).expect("encode");
+        let read = |value: serde_json::Value| {
+            let report = AccountLimitsReport::from_value_lenient(value)
+                .expect("readable")
+                .0;
+            let remote = AccountLimitsMachineSnapshot {
+                machine_id: "m-2".into(),
+                machine_name: "orion".into(),
+                received_at: Utc::now(),
+                stale: false,
+                report,
+            };
+            merge::merge(
+                &AccountLimitsReport::default(),
+                &merge::ThisMachine::default(),
+                &[remote],
+                None,
+            )
+            .sources[0]
+                .accounts[0]
+                .clone()
+        };
+        let newer = read(wire.clone());
+        assert_eq!(newer.state, AccountLimitState::Ok);
+        assert!(newer.stale, "the round trip keeps it stale");
+        assert_eq!(newer.windows[0].used_percent, Some(40.0));
+
+        // An older reader has no `last_good_windows`.
+        let mut older = wire;
+        older["sources"][0]["accounts"][0]
+            .as_object_mut()
+            .expect("account")
+            .remove("last_good_windows");
+        let older = read(older);
+        assert_eq!(older.state, AccountLimitState::Error);
+        assert!(older.windows.is_empty(), "no old bars shown as fresh");
     }
 
     /// A last good read whose window has reset since no longer describes

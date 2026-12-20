@@ -817,11 +817,22 @@ pub struct AccountLimit {
     /// in a machine's own snapshot.
     #[serde(default)]
     pub read_on: Option<AccountLimitMachine>,
-    /// The reading shown comes from another machine's snapshot that is old
-    /// (connect calls it stale, or connect is unreachable and the last good
-    /// one stands in). Filled by the merge; `false` in a snapshot.
+    /// The reading shown is old: it comes from another machine's snapshot
+    /// that is old (connect calls it stale, or connect is unreachable and the
+    /// last good one stands in), or it is a machine's last good read standing
+    /// in for a read that just failed. In a machine's own snapshot it is set
+    /// only for such a stand-in, which is shared as an error row (see
+    /// [`Self::last_good_windows`]).
     #[serde(default)]
     pub stale: bool,
+    /// In a shared snapshot, the windows of the last good read that stands
+    /// in for a failed one. The row itself is shared as `error` with no
+    /// windows, so a reader older than this field shows the failure rather
+    /// than old bars as fresh; a newer reader puts these back as the row's
+    /// windows, marked stale. Empty everywhere else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<LimitWindow>>", optional)]
+    pub last_good_windows: Vec<LimitWindow>,
 }
 
 /// The span an allowance window covers.
@@ -838,8 +849,11 @@ pub enum LimitWindowKind {
     Monthly,
     /// A credit or currency balance.
     Credits,
-    /// Anything else, named by [`LimitWindow::label`].
+    /// Anything else, named by [`LimitWindow::label`]. A kind a newer
+    /// computer reports that this build does not know reads as this, so the
+    /// window still shows under its label.
     #[default]
+    #[serde(other)]
     Other,
 }
 
@@ -1065,22 +1079,43 @@ fn lenient_source(
         return None;
     };
     source.harnesses = decode_each(harnesses, skips);
+    let listed = accounts.len();
     source.accounts = accounts
         .into_iter()
         .filter_map(|account| lenient_account(account, skips))
         .collect();
+    // A credential left out here may still be on the source: no reader may
+    // take its absence as a removal (the hub folding drops credentials a
+    // complete listing no longer has).
+    source.partial |= source.accounts.len() < listed;
     Some(source)
 }
 
+/// What an account whose every window was unreadable says instead of
+/// "no limits reported", which would be untrue.
+pub const UNREADABLE_WINDOWS_DETAIL: &str =
+    "another computer reported these limits in a form this rein cannot read; update rein here";
+
 fn lenient_account(mut value: serde_json::Value, skips: &mut LenientSkips) -> Option<AccountLimit> {
     let windows = take_items(&mut value, "windows");
+    let last_good = take_items(&mut value, "last_good_windows");
     let also_in = take_items(&mut value, "also_in");
     let Ok(mut account) = serde_json::from_value::<AccountLimit>(value) else {
         skips.items += 1;
         return None;
     };
+    let reported = windows.len() + last_good.len();
     account.windows = decode_each(windows, skips);
+    account.last_good_windows = decode_each(last_good, skips);
     account.also_in = decode_each(also_in, skips);
+    // Windows were reported but none could be read: that is not an empty
+    // reading. It reads as a failure, so the merge prefers another
+    // machine's usable reading of the same account, and a person sees why.
+    if reported > 0 && account.windows.is_empty() && account.last_good_windows.is_empty() {
+        account.state = AccountLimitState::Error;
+        account.detail = Some(UNREADABLE_WINDOWS_DETAIL.to_owned());
+        account.detail_code = None;
+    }
     Some(account)
 }
 
@@ -1296,13 +1331,14 @@ mod tests {
             "only the unreadable report is left out"
         );
         assert_eq!(skips.machines, 1);
-        // `grok` in harnesses, the `grok` account, the `paused` account, the
-        // `fortnight` window and the `gateway` source.
-        assert_eq!(skips.items, 5);
+        // `grok` in harnesses, the `grok` account, the `paused` account and
+        // the `gateway` source. The `fortnight` window is kept as `other`.
+        assert_eq!(skips.items, 4);
 
         let old = &snapshots.machines[0].report.sources[0];
         assert_eq!(old.harnesses, vec![HarnessKind::Codex]);
         assert_eq!(old.accounts[0].windows[0].used_percent, Some(12.0));
+        assert!(!old.partial, "nothing was left out of this source");
 
         let new = &snapshots.machines[1];
         assert_eq!(new.machine_id, "m-new");
@@ -1310,8 +1346,62 @@ mod tests {
         let local = &new.report.sources[0];
         assert_eq!(local.harnesses, vec![HarnessKind::ClaudeCode]);
         assert_eq!(local.accounts.len(), 1);
-        assert_eq!(local.accounts[0].windows.len(), 1);
-        assert_eq!(local.accounts[0].windows[0].kind, LimitWindowKind::Session);
+        assert!(
+            local.partial,
+            "accounts were left out, so the listing is not complete"
+        );
+        let windows = &local.accounts[0].windows;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].kind, LimitWindowKind::Session);
+        assert_eq!(windows[1].kind, LimitWindowKind::Other, "a labelled bar");
+        assert_eq!(windows[1].used_percent, Some(5.0));
+    }
+
+    /// A window of a kind this build does not know reads as `other`.
+    #[test]
+    fn an_unknown_window_kind_reads_as_other() {
+        let window: LimitWindow = serde_json::from_value(serde_json::json!(
+            {"id": "fortnight", "kind": "fortnight", "label": "Fortnight", "used_percent": 5.0}
+        ))
+        .expect("an unknown kind still reads");
+        assert_eq!(window.kind, LimitWindowKind::Other);
+        assert_eq!(window.label.as_deref(), Some("Fortnight"));
+        // It is written back as `other`.
+        assert_eq!(
+            serde_json::to_value(window.kind).unwrap(),
+            serde_json::json!("other")
+        );
+    }
+
+    /// Windows that were reported but none of which could be read are not
+    /// an empty reading: the account reads as a failure that says why. Some
+    /// unreadable windows among readable ones keep the account `ok`.
+    #[test]
+    fn an_account_whose_every_window_is_unreadable_is_not_empty() {
+        let (report, skips) = AccountLimitsReport::from_value_lenient(serde_json::json!({
+            "sources": [{"id": "local", "accounts": [
+                {"id": "all", "harness": "codex", "windows": [
+                    {"id": "five_hour", "kind": "session", "used_percent": "lots"}
+                ]},
+                {"id": "mixed", "harness": "claude_code", "windows": [
+                    {"id": "five_hour", "kind": "session", "used_percent": "lots"},
+                    {"id": "seven_day", "kind": "weekly", "used_percent": 20.0}
+                ]},
+                {"id": "empty", "harness": "opencode", "windows": []}
+            ]}]
+        }))
+        .expect("readable");
+        assert_eq!(skips.items, 2);
+        let accounts = &report.sources[0].accounts;
+        assert_eq!(accounts[0].state, AccountLimitState::Error);
+        assert_eq!(
+            accounts[0].detail.as_deref(),
+            Some(UNREADABLE_WINDOWS_DETAIL)
+        );
+        assert_eq!(accounts[1].state, AccountLimitState::Ok);
+        assert_eq!(accounts[1].windows.len(), 1);
+        assert_eq!(accounts[2].state, AccountLimitState::Ok, "truly empty");
+        assert!(!report.sources[0].partial, "no account was left out");
     }
 
     /// A reply that is not the snapshots shape at all still fails.

@@ -59,6 +59,7 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/lib/client/frames", () => ({ onUsageFrame: () => () => undefined }));
 
 const { UsagePage } = await import("./UsagePage");
+const { isLocalStandIn } = await import("./AccountLimits");
 const { AutoResumeSettings } = await import("./AutoResumeSettings");
 const { resetUsageStoreForTests } = await import("./usageStore");
 const { resetScopedResourcesForTests } = await import("@/features/settingsScope/resource");
@@ -755,6 +756,39 @@ describe("the Limits view across machines", () => {
     const home = section("home");
     expect(within(home.querySelector(".aside") as HTMLElement).queryByText(/as of/)).toBeNull();
     expect(within(home).getByText("as of 20 minutes ago")).toBeTruthy();
+  });
+
+  it("says this machine's own read just failed, and why, for a local stand-in", async () => {
+    const local = report.sources[0] as AccountLimitSource;
+    const codex = local.accounts[0] as AccountLimit;
+    const standIn = account({
+      ...codex,
+      stale: true,
+      detail: "the CLI did not report its limits",
+      read_on: { id: "", label: "", local: true, observed_at: at(-5 * MIN) },
+    });
+    mock.responses.get_account_limits = {
+      type: "account_limits",
+      report: { ...report, sources: [{ ...local, accounts: [standIn] }] },
+    };
+    await openLimits();
+    expect(within(section("This machine")).getByText("as of 5 minutes ago")).toBeTruthy();
+    const tips = screen
+      .getAllByRole("tooltip", { hidden: true })
+      .map((tip) => tip.textContent ?? "");
+    const hint = tips.find((text) => text.includes("Couldn't read just now"));
+    expect(hint).toBeTruthy();
+    expect(hint).toContain("showing the reading from");
+    expect(hint).toContain("the CLI did not report its limits");
+    expect(tips.some((text) => text.includes("hasn't sent a newer reading"))).toBe(false);
+
+    expect(isLocalStandIn(standIn)).toBe(true);
+    // Another machine's old snapshot is stale for another reason.
+    expect(
+      isLocalStandIn({ ...standIn, read_on: { ...orion, observed_at: at(-5 * MIN) } }),
+    ).toBe(false);
+    expect(isLocalStandIn({ ...standIn, stale: false })).toBe(false);
+    expect(isLocalStandIn({ ...standIn, state: "error" })).toBe(false);
   });
 });
 

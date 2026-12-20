@@ -1158,6 +1158,9 @@ pub struct FakeAccountLimits {
     /// While `true`, [`Harness::detect_install`] answers that `--version`
     /// did not finish in time.
     detect_times_out: Arc<std::sync::atomic::AtomicBool>,
+    /// While `true`, [`Harness::detect_install`] answers that the CLI is not
+    /// installed (it was uninstalled).
+    detect_missing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeAccountLimits {
@@ -1207,6 +1210,13 @@ impl FakeAccountLimits {
     pub fn time_out_detect(&self, timed_out: bool) {
         self.detect_times_out
             .store(timed_out, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes later detections answer that the CLI is not installed, as after
+    /// an uninstall, or installed again.
+    pub fn uninstall(&self, gone: bool) {
+        self.detect_missing
+            .store(gone, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// How many detections have started.
@@ -2142,8 +2152,13 @@ impl Harness for FakeHarness {
             .account_limits
             .detect_times_out
             .load(std::sync::atomic::Ordering::SeqCst);
+        let missing = self
+            .account_limits
+            .detect_missing
+            .load(std::sync::atomic::Ordering::SeqCst);
         match self.detect() {
             _ if timed_out => crate::Detection::TimedOut,
+            _ if missing => crate::Detection::Missing,
             Some(install) => crate::Detection::Installed(install),
             None => crate::Detection::Missing,
         }
