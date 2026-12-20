@@ -169,6 +169,10 @@ impl HarnessSession for ScrubbedSession {
         self.inner.instruction_channel_applied()
     }
 
+    fn system_prompt_snapshot_off(&self) -> bool {
+        self.inner.system_prompt_snapshot_off()
+    }
+
     fn provider_turn(&self) -> ProviderTurn {
         self.inner.provider_turn()
     }

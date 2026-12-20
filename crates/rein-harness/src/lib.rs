@@ -77,7 +77,8 @@ pub use claude_code::{
     CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser,
     ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
     ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_GATEWAY_MODEL_DISCOVERY, ENV_MCP_AUTH_TOKEN,
-    ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL, LimitSignal, TurnReport,
+    ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL,
+    ENV_SYSTEM_PROMPT_SNAPSHOT_OFF, LimitSignal, MIN_SNAPSHOT_OFF_VERSION, TurnReport,
     build_user_frame, detect_claude, detect_limit, parse_reset_time, state_for_tool, tool_paths,
     tool_summary,
 };
@@ -1054,6 +1055,15 @@ pub trait HarnessSession: Send {
     /// file could not be written) starts anyway and answers `false`.
     /// Adapters without a channel keep the default.
     fn instruction_channel_applied(&self) -> bool {
+        false
+    }
+
+    /// Whether this session was started with Claude Code's
+    /// `--system-prompt-snapshot off` (ADR-243), so its conversation runs on
+    /// this launch's instructions instead of the ones it first recorded.
+    /// Only the Claude adapter answers `true`, and only when asked to
+    /// ([`ENV_SYSTEM_PROMPT_SNAPSHOT_OFF`]) on a CLI new enough for it.
+    fn system_prompt_snapshot_off(&self) -> bool {
         false
     }
 
