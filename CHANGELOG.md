@@ -155,7 +155,8 @@ All notable changes to rein are recorded here. The format follows
   it now reads that one timestamp. Guest message checks read one row instead of the thread.
 - **The usage ledger is cheap to open and report on.** Opening it no longer reads every usage
   row ever recorded, reports leave out each turn's raw provider answer, a subagent's token budget
-  is summed in the database, and dated reports use an index.
+  is summed in the database, and dated reports and reports for one thread or workspace seek their
+  index instead of reading the whole ledger.
 - **A burst of new threads writes at most three titles at a time.** Up to 16 more wait their
   turn, and threads past that keep their first-line title, so a fan-out of new threads no longer
   starts one title model process per thread.

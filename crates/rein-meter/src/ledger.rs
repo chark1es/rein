@@ -965,31 +965,12 @@ impl MeterStore {
     /// Reads rows matching a filter, oldest first, without their raw
     /// provider payload (`raw` is `None`): what reports and costs need.
     pub async fn rows(&self, filter: &UsageFilter) -> Result<Vec<UsageRow>, StoreError> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            report_columns!(),
-            " FROM meter_usage
-             WHERE (? IS NULL OR started_at >= ?)
-               AND (? IS NULL OR started_at < ?)
-               AND (? IS NULL OR thread_id = ? OR (? = 1 AND parent_thread_id = ?))
-               AND (? IS NULL OR workspace = ?)
-               AND (? IS NULL OR machine = ?)
-             ORDER BY started_at ASC",
-        ))
-        .bind(filter.since.map(|value| value.to_rfc3339()))
-        .bind(filter.since.map(|value| value.to_rfc3339()))
-        .bind(filter.until.map(|value| value.to_rfc3339()))
-        .bind(filter.until.map(|value| value.to_rfc3339()))
-        .bind(&filter.thread_id)
-        .bind(&filter.thread_id)
-        .bind(i64::from(filter.include_children))
-        .bind(&filter.thread_id)
-        .bind(&filter.workspace)
-        .bind(&filter.workspace)
-        .bind(&filter.machine)
-        .bind(&filter.machine)
-        .fetch_all(&self.pool)
-        .await?;
+        let (sql, binds) = rows_sql(filter);
+        let mut query = sqlx::query(&sql);
+        for value in binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         self.count_usage_rows(rows.len());
         rows.iter().map(report_row_from_sql).collect()
     }
@@ -1355,6 +1336,51 @@ impl MeterStore {
             .await?;
         Ok(())
     }
+}
+
+/// The statement [`MeterStore::rows`] runs, and its values in order.
+///
+/// Only the filters that are set become conditions. SQLite plans a statement
+/// before its values are bound, so an optional condition written as
+/// `? IS NULL OR started_at >= ?` can never seek an index: a dated or scoped
+/// report would read the whole ledger. A plain `started_at >= ?` or
+/// `thread_id = ?` uses `meter_usage_started_idx` or the scoped
+/// `(…, started_at)` indexes.
+fn rows_sql(filter: &UsageFilter) -> (String, Vec<String>) {
+    let mut conditions: Vec<&str> = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(thread_id) = &filter.thread_id {
+        if filter.include_children {
+            conditions.push("(thread_id = ? OR parent_thread_id = ?)");
+            binds.push(thread_id.clone());
+        } else {
+            conditions.push("thread_id = ?");
+        }
+        binds.push(thread_id.clone());
+    }
+    if let Some(workspace) = &filter.workspace {
+        conditions.push("workspace = ?");
+        binds.push(workspace.clone());
+    }
+    if let Some(machine) = &filter.machine {
+        conditions.push("machine = ?");
+        binds.push(machine.clone());
+    }
+    if let Some(since) = filter.since {
+        conditions.push("started_at >= ?");
+        binds.push(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        conditions.push("started_at < ?");
+        binds.push(until.to_rfc3339());
+    }
+    let mut sql = String::from(concat!("SELECT ", report_columns!(), " FROM meter_usage"));
+    if !conditions.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+    }
+    sql.push_str(" ORDER BY started_at ASC");
+    (sql, binds)
 }
 
 /// A row read with [`usage_columns`], raw payload included.
@@ -1841,7 +1867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_read_no_raw_payload_and_a_dated_range_uses_its_index() {
+    async fn reports_read_no_raw_payload() {
         let store = MeterStore::in_memory().await.unwrap();
         let mut stored = row("row_1", UsageProvenance::SelfMetered);
         stored.raw = Some(serde_json::json!({ "answer": "x".repeat(4096) }));
@@ -1855,16 +1881,93 @@ mod tests {
         assert!(store.unsynced(10).await.unwrap()[0].raw.is_some());
         assert!(store.all_rows().await.unwrap()[0].raw.is_some());
 
-        let indexes: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'meter_usage'",
-        )
-        .fetch_all(&store.pool)
-        .await
-        .unwrap();
-        assert!(
-            indexes.iter().any(|name| name == "meter_usage_started_idx"),
-            "{indexes:?}"
+    }
+
+    /// The plan SQLite picks for the statement [`MeterStore::rows`] runs.
+    async fn rows_plan(store: &MeterStore, filter: &UsageFilter) -> Vec<String> {
+        let (sql, binds) = rows_sql(filter);
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(&explain);
+        for value in binds {
+            query = query.bind(value);
+        }
+        query
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dated_and_scoped_reports_seek_their_index() {
+        let store = MeterStore::in_memory().await.unwrap();
+        let base = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for index in 0..200 {
+            let mut stored = row(&format!("row_{index}"), UsageProvenance::SelfMetered);
+            stored.thread_id = Some(format!("th_{}", index % 10));
+            stored.workspace = Some(format!("/work/{}", index % 7));
+            stored.started_at = base + chrono::Duration::minutes(index);
+            stored.completed_at = stored.started_at;
+            store.insert_row(&stored).await.unwrap();
+        }
+        let since = base + chrono::Duration::minutes(50);
+        let until = base + chrono::Duration::minutes(60);
+
+        let searches = |plan: &[String], index: &str| {
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH") && step.contains(index))
+        };
+        let dated = UsageFilter {
+            since: Some(since),
+            until: Some(until),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &dated).await;
+        assert!(searches(&plan, "meter_usage_started_idx"), "{plan:?}");
+        assert_eq!(store.rows(&dated).await.unwrap().len(), 10);
+
+        let since_only = UsageFilter {
+            since: Some(since),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &since_only).await;
+        assert!(searches(&plan, "meter_usage_started_idx"), "{plan:?}");
+
+        let thread = UsageFilter {
+            thread_id: Some("th_3".into()),
+            since: Some(base),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &thread).await;
+        assert!(searches(&plan, "meter_usage_thread_idx"), "{plan:?}");
+        assert_eq!(store.rows(&thread).await.unwrap().len(), 20);
+
+        let family = UsageFilter {
+            thread_id: Some("th_3".into()),
+            include_children: true,
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &family).await;
+        assert!(searches(&plan, "meter_usage_thread_idx"), "{plan:?}");
+        assert!(searches(&plan, "meter_usage_parent_idx"), "{plan:?}");
+
+        let workspace = UsageFilter {
+            workspace: Some("/work/2".into()),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &workspace).await;
+        assert!(searches(&plan, "meter_usage_workspace_idx"), "{plan:?}");
+        assert_eq!(
+            store.rows(&workspace).await.unwrap().len(),
+            (0..200).filter(|index| index % 7 == 2).count()
         );
+
+        // No filter at all still reads everything, oldest first.
+        let everything = store.rows(&UsageFilter::default()).await.unwrap();
+        assert_eq!(everything.len(), 200);
+        assert!(everything.windows(2).all(|pair| pair[0].started_at <= pair[1].started_at));
     }
 
     #[tokio::test]
