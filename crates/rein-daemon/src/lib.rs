@@ -44,6 +44,7 @@ pub mod auth;
 pub mod blobs;
 pub mod browser_agent;
 pub mod chats;
+pub mod compaction;
 pub mod cli;
 pub(crate) mod coalesce;
 pub mod computer_name;

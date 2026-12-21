@@ -676,6 +676,8 @@ impl Drop for WorktreeRollback {
 
 pub(crate) mod action_ledger;
 mod bundle;
+mod checkpoints;
+pub use checkpoints::CheckpointView;
 mod context;
 mod extras;
 mod goals;
@@ -1345,6 +1347,8 @@ struct Inner {
     peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
+    compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
     /// Where an ACP agent's `op://` environment values are read (ADR-151):
     /// the daemon-wide 1Password CLI unless a test names another.
     one_password: std::sync::OnceLock<Arc<rein_mcp::references::OnePassword>>,
@@ -1966,6 +1970,9 @@ struct ThreadRecord {
     /// session received before is gone from its context, so memory session
     /// keys change and the core tier is sent again (ADR-087, ADR-243).
     memory_epoch: u64,
+    /// What the next message owes after a compaction, and the compaction
+    /// running now (ADR-245).
+    compaction: crate::compaction::ThreadCompaction,
     /// The live session's own answer to `instruction_channel_applied()`
     /// (ADR-242): whether its harness took the instruction block through its
     /// channel. Only meaningful while a session is live.
@@ -5059,7 +5066,10 @@ impl ThreadRecord {
             input.attachments.iter().map(|a| &a.media_type),
         )
         .ok()?;
-        let budget = crate::handoff::budget_from_env();
+        // The checkpoint of a rein compaction goes ahead of the history
+        // (ADR-245): the verbatim tail gets what is left.
+        let budget = crate::handoff::budget_from_env()
+            .saturating_sub(self.compaction.handoff_reserve());
         // Recovery's allowance is for history alone. room already charged
         // the intact request and its attachments against the model window.
         let budget = if recovery {
@@ -7412,6 +7422,7 @@ impl ThreadManager {
             grant_authority: std::sync::OnceLock::new(),
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
+            compaction_settings: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
             title_places: tokio::sync::Semaphore::new(MAX_TITLE_JOBS),
@@ -9651,6 +9662,7 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
+            compaction: crate::compaction::ThreadCompaction::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -10027,6 +10039,7 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
+            compaction: crate::compaction::ThreadCompaction::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -10648,6 +10661,7 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
+            compaction: crate::compaction::ThreadCompaction::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -11167,6 +11181,9 @@ impl ThreadManager {
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
         record.suggested_prompt = None;
+        // A checkpoint still owed describes the cut conversation (ADR-245).
+        record.compaction.owed = None;
+        record.compaction.fresh = None;
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -20072,6 +20089,7 @@ impl Inner {
                 retiring: None,
                 force_stopping: None,
                 memory_epoch: 0,
+                compaction: crate::compaction::ThreadCompaction::default(),
                 instruction_channel: None,
                 instruction_notice_fp: None,
                 started_generation: None,
@@ -23063,6 +23081,18 @@ impl Inner {
             } else {
                 let thread_id = record.meta.thread_id.clone();
                 drop(record);
+                // A fresh session that owes the history is a rein compaction
+                // (ADR-245): its checkpoint is built first, so the history
+                // leaves room for it.
+                self.prepare_fresh_compaction(
+                    &handle,
+                    Some((
+                        &dispatch.turn_id,
+                        dispatch.recovered.load(Ordering::SeqCst),
+                    )),
+                    false,
+                )
+                .await;
                 match self.journaled_history(&thread_id).await {
                     Ok(history) => (Some(history), memory_request, instruction_request),
                     Err(error) => {
@@ -23234,7 +23264,7 @@ impl Inner {
         // without a channel gets the block in the message, and every change
         // after it, an emptied block included.
         let channel_applied = guard.instruction_channel_applied();
-        let (instruction_slot, checkpoint, note) = {
+        let (instruction_slot, (checkpoint, checkpoint_mark), note) = {
             let record = handle.lock().await;
             let key = self.memory_session_key(&record, generation);
             let slot = instruction_session.as_ref().and_then(|current| {
@@ -23249,7 +23279,12 @@ impl Inner {
             let plain = bundle::is_plain(&dispatch.original_text());
             (
                 slot,
-                plain.then(|| bundle::checkpoint_slot(&record)).flatten(),
+                bundle::checkpoint_slot(
+                    &record,
+                    plain,
+                    self.checkpoints_on(),
+                    self.redactor.get().map(Arc::as_ref),
+                ),
                 plain.then(|| bundle::note_slot(&record)).flatten(),
             )
         };
@@ -23360,6 +23395,11 @@ impl Inner {
                     (memory.filter(|_| !memory_went_stale), self.memory.get())
                 {
                     source.delivered(prepared, Some(turn_id.clone()));
+                }
+                // The checkpoint went with it (ADR-245): a rein compaction is
+                // journaled now, a native one's is no longer owed.
+                if let Some(mark) = checkpoint_mark {
+                    self.checkpoint_delivered(&handle, mark).await;
                 }
                 // The conversation now holds this block: recorded on the
                 // row, so a restart that resumes it does not send it again
@@ -25409,6 +25449,11 @@ impl Inner {
                         // be gone (ADR-243, DL-61, DL-62).
                         let live = record.session.is_live(&session);
                         bundle::compacted(&mut record, live);
+                        // The compaction's own end need not say it again
+                        // (ADR-245).
+                        if live && record.compaction.running.is_some() {
+                            record.compaction.cut = true;
+                        }
                     }
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(
@@ -25821,6 +25866,34 @@ impl Inner {
                 HarnessEvent::Progress
                 | HarnessEvent::ProviderRetry { .. }
                 | HarnessEvent::Reasoning { .. } => {}
+                HarnessEvent::Compaction {
+                    trigger,
+                    phase,
+                    pre_tokens,
+                    post_tokens,
+                    native_summary,
+                    error,
+                } => {
+                    // The harness compacted in place (ADR-245): a journaled
+                    // record, a checkpoint, and what the next message owes.
+                    // Only the live session speaks for the conversation.
+                    if record.session.is_live(&session) {
+                        self.note_harness_compaction(
+                            &handle,
+                            &mut record,
+                            checkpoints::HarnessCompaction {
+                                trigger,
+                                phase,
+                                pre_tokens,
+                                post_tokens,
+                                native_summary,
+                                error,
+                            },
+                            now,
+                            &mut wire,
+                        );
+                    }
+                }
                 HarnessEvent::InstructionsDelivered { fp, via } => {
                     // The adapter delivered a block by itself (its channel,
                     // or a refused turn it re-sent with the block in it).
@@ -26305,6 +26378,13 @@ impl Inner {
                 fell_back = true;
             }
             record.meta.handoff_pending = true;
+            // The harness lost the conversation: the fresh session's record
+            // says so, unless a native origin or rewind explains it
+            // (ADR-245).
+            if !rewinding && !matches!(reason, HandoffReason::NativeOrigin) {
+                record.compaction.pending_trigger =
+                    Some(rein_protocol::CompactionTrigger::Lost);
+            }
             if let Some(imported) = record.meta.imported.as_mut() {
                 imported.native_resume = false;
             }

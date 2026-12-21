@@ -51,6 +51,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "delete_scheduled_task",
     "run_scheduled_task_now",
     "request_secret",
+    "checkpoint_get",
 ];
 
 /// The scheduler tools; listed only when the provider has the scheduler.
@@ -341,6 +342,34 @@ impl HistoryRange {
     }
 }
 
+/// `rein__checkpoint_get` (ADR-245, DESIGN §5.4): only while Labs →
+/// Compaction checkpoints is on.
+fn checkpoint_get_tool() -> ToolDefinition {
+    read_tool(
+        "checkpoint_get",
+        "Read rein's checkpoint of what this conversation held before it was compacted: the user's rules, open plan, files, unresolved errors and pending questions, each with the history entry it came from. Omit `id` for the latest; earlier ones are named by `supersedes`.",
+        json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "additionalProperties": false
+        }),
+    )
+}
+
+/// Every string inside `value`, redacted.
+fn redact_strings(value: &mut Value, redactor: &Redactor) {
+    match value {
+        Value::String(text) => *text = redactor.redact(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_strings(item, redactor)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| redact_strings(item, redactor)),
+        _ => {}
+    }
+}
+
 fn structured(text: impl Into<String>, value: Value) -> CallToolResult {
     CallToolResult {
         content: vec![Content::text(text.into())],
@@ -486,6 +515,10 @@ impl ToolProvider for AgentToolsProvider {
         if self.secret_requests.is_some() {
             tools.push(request_secret_tool());
         }
+        // Settings → Labs → Compaction checkpoints (ADR-245).
+        if self.manager.compaction_checkpoints_enabled() {
+            tools.push(checkpoint_get_tool());
+        }
         tools
     }
 
@@ -608,6 +641,55 @@ impl ToolProvider for AgentToolsProvider {
                     .map_err(|_| ToolError::tool("Could not read this thread's history"))?;
                 let page = range.page(&history, &self.redactor);
                 Ok(structured(page.to_string(), page))
+            }
+            "checkpoint_get" => {
+                if !self.manager.compaction_checkpoints_enabled() {
+                    return Err(ToolError::tool(
+                        "compaction checkpoints are turned off on this computer (Settings → Labs)",
+                    ));
+                }
+                if context.scope.machine != self.host {
+                    return Err(ToolError::invalid(
+                        "Only this computer's own sessions can read checkpoints",
+                    ));
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: Option<String>,
+                }
+                let args: Args = if arguments.is_null() {
+                    Args { id: None }
+                } else {
+                    serde_json::from_value(arguments)
+                        .map_err(|_| ToolError::invalid("Expected only id"))?
+                };
+                let view = self
+                    .manager
+                    .checkpoint_get(&thread_id, args.id.as_deref())
+                    .await
+                    .map_err(|_| ToolError::tool("Could not read this thread's checkpoints"))?;
+                let Some(view) = view else {
+                    let text = match args.id {
+                        Some(id) => format!("No checkpoint {id} in this conversation."),
+                        None => "No checkpoint yet: this conversation has not been compacted.".into(),
+                    };
+                    return Ok(structured(text, json!({ "checkpoint": null })));
+                };
+                let mut checkpoint = serde_json::to_value(&view.record.checkpoint).unwrap_or(Value::Null);
+                redact_strings(&mut checkpoint, &self.redactor);
+                let text = view.rendered.clone().unwrap_or_else(|| {
+                    format!("Checkpoint {} has nothing to list.", view.record.id)
+                });
+                Ok(structured(
+                    text,
+                    json!({
+                        "id": view.record.id,
+                        "covers": view.record.covers,
+                        "checkpoint": checkpoint,
+                        "rendered": view.rendered,
+                    }),
+                ))
             }
             "thread_status" => {
                 let summary = self
@@ -1710,7 +1792,8 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 15);
+        assert_eq!(TOOL_NAMES.len(), 16);
+        assert_eq!(checkpoint_get_tool().name, "checkpoint_get");
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"

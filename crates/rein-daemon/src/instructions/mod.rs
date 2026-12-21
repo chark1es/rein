@@ -326,6 +326,9 @@ pub struct InstructionService {
     /// Whether memory is on, so rein core carries its memory section
     /// (ADR-243). Off until the daemon wires memory in.
     memory_on: RwLock<Option<MemorySwitch>>,
+    /// Whether compaction checkpoints are on, so rein core carries its
+    /// recall section (ADR-245). Off until the daemon wires it in.
+    recall_on: RwLock<Option<MemorySwitch>>,
 }
 
 /// Answers whether memory is on now.
@@ -381,6 +384,7 @@ impl InstructionService {
             resolver,
             projects: Mutex::new(HashMap::new()),
             memory_on: RwLock::new(None),
+            recall_on: RwLock::new(None),
         };
         // An unreadable store composes with no layers: a layer never fails
         // a turn, and the store's own error reaches Settings on the next read.
@@ -405,6 +409,21 @@ impl InstructionService {
     /// turning memory on or off sends each conversation one update.
     pub fn set_memory_switch(&self, switch: MemorySwitch) {
         *self.memory_on.write().unwrap_or_else(|e| e.into_inner()) = Some(switch);
+    }
+
+    /// Tells composition whether compaction checkpoints are on: while they
+    /// are, rein core ends with its recall section (ADR-245), which changes
+    /// the fingerprint like the memory section does.
+    pub fn set_recall_switch(&self, switch: MemorySwitch) {
+        *self.recall_on.write().unwrap_or_else(|e| e.into_inner()) = Some(switch);
+    }
+
+    fn recall_on(&self) -> bool {
+        self.recall_on
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|on| on())
     }
 
     fn memory_on(&self) -> bool {
@@ -520,12 +539,15 @@ impl InstructionService {
                 layer: project_row.as_ref(),
             }),
             // The memory section of rein core while memory is on (ADR-243):
-            // instructions only, never a note. The recall section arrives
-            // with compaction checkpoints.
+            // instructions only, never a note.
             memory_section: self
                 .memory_on()
                 .then_some(rein_memory::prompt::MEMORY_SECTION),
-            recall_section: None,
+            // How to recover what a compaction dropped, while compaction
+            // checkpoints are on (ADR-245).
+            recall_section: self
+                .recall_on()
+                .then_some(crate::compaction::render::RECALL_SECTION),
             context_window,
             live: Some(live.as_ref()),
         });
