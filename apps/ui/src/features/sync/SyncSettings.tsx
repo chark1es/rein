@@ -95,7 +95,7 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
     void load();
   }, [load]);
 
-  const act = async (action: () => Promise<VaultStatus | undefined | void>) => {
+  const act = async (action: () => Promise<VaultStatus | undefined>) => {
     setBusy(true);
     try {
       const next = await action();
@@ -208,7 +208,10 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
                 ask={ask}
                 busy={busy}
                 onDecide={(trust) =>
-                  void act(() => decideTrust(part.client, ask.device_id, ask.fingerprint, trust))
+                  void act(async () => {
+                    await decideTrust(part.client, ask.device_id, ask.fingerprint, trust);
+                    return undefined;
+                  })
                 }
               />
             ))}

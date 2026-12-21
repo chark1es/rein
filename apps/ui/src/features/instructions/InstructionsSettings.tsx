@@ -78,7 +78,7 @@ export function InstructionsSettings() {
 /** Just the computer in front: synced layers are the same on every computer. */
 function FrontComputer({ children }: { children: (part: SettingsComputer) => ReactNode }) {
   const part = useSettingsComputer();
-  return part ? <>{children(part)}</> : null;
+  return part ? children(part) : null;
 }
 
 function useComputerProjects(part: SettingsComputer): Project[] | null {
@@ -205,7 +205,12 @@ export function EffectivePrompt({ part }: { part: SettingsComputer }) {
             onChange={setHarness}
           />
           {projects && projects.length > 0 ? (
-            <ProjectPicker projects={projects} value={projectId} onChange={setProjectId} allowNone />
+            <ProjectPicker
+              projects={projects}
+              value={projectId}
+              onChange={setProjectId}
+              allowNone
+            />
           ) : null}
         </div>
         {error ? (

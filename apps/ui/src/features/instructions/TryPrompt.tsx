@@ -119,9 +119,7 @@ export function TryPrompt({
               {t("tryPrompt.summary", { count: sent, tokens: formatNumber(preview.tokens) })}
             </p>
           )}
-          {preview.slash_command ? (
-            <p className="q-ins-note">{t("tryPrompt.slash")}</p>
-          ) : null}
+          {preview.slash_command ? <p className="q-ins-note">{t("tryPrompt.slash")}</p> : null}
           {TIERS.filter((tier) => items(tier).length > 0).map((tier) => (
             <div key={tier} className="q-try-tier">
               <h3>{t(`tryPrompt.tier.${tier}`)}</h3>

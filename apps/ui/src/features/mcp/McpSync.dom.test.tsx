@@ -186,7 +186,9 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     render(<McpPage />);
     act(() => applyMcpEvent({ type: "mcp_sync_changed", status: asking }));
     const text = screen.getByRole("main").textContent ?? "";
-    expect(text).toContain("Trust studio with end-to-end data (MCP secrets, memory, instructions)?");
+    expect(text).toContain(
+      "Trust studio with end-to-end data (MCP secrets, memory, instructions)?",
+    );
     expect(text).toContain("7C1E 40A9 D35B 8F02 6E7D");
     // This computer's own key, for the other screen.
     expect(text).toContain("3F2A 91C0 7BDE 1144 09AF");
@@ -199,7 +201,9 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
       fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
       send: true,
     });
-    expect(screen.queryByText("Trust studio with end-to-end data (MCP secrets, memory, instructions)?")).toBeNull();
+    expect(
+      screen.queryByText("Trust studio with end-to-end data (MCP secrets, memory, instructions)?"),
+    ).toBeNull();
   });
 
   it("only this computer's own app can answer; elsewhere it says so", async () => {
@@ -245,8 +249,12 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     render(<McpPage />);
     act(() => applyMcpEvent({ type: "mcp_sync_changed", status: accepting }));
     const text = screen.getByRole("main").textContent ?? "";
-    expect(text).toContain("desk trusts this computer. Trust it back with end-to-end data (MCP secrets, memory, instructions)?");
-    expect(text).not.toContain("Trust desk with end-to-end data (MCP secrets, memory, instructions)?");
+    expect(text).toContain(
+      "desk trusts this computer. Trust it back with end-to-end data (MCP secrets, memory, instructions)?",
+    );
+    expect(text).not.toContain(
+      "Trust desk with end-to-end data (MCP secrets, memory, instructions)?",
+    );
     expect(text).toContain("Its key changed since you confirmed it here.");
     expect(text).toContain("Waiting for secrets — accept desk on this computer, above.");
     expect(text).toContain("accept desk here");

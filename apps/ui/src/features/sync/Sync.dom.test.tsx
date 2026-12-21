@@ -34,13 +34,13 @@ vi.mock("@/features/remote/computerSignIn", () => ({ attachedToLocalDaemon: () =
 import { LayerDraft } from "@/features/instructions/LayerDraft";
 import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { ReinClient } from "@/lib/client/client";
+import { SyncLabsGroup } from "./SyncLabsGroup";
+import { ComputerSync } from "./SyncSettings";
 import {
   setTrustConfirmerForTests,
   setVaultRequesterForTests,
   setVaultSwitchApiForTests,
 } from "./store";
-import { SyncLabsGroup } from "./SyncLabsGroup";
-import { ComputerSync } from "./SyncSettings";
 
 await ensureNamespaces(["sync", "instructions", "settings", "common"]);
 beforeAll(installPopupStubs);
@@ -139,7 +139,12 @@ describe("Settings → Sync (ADR-249)", () => {
       state: "waiting_for_key",
       waiting: 3,
       trust: [
-        { device_id: "dev_b", name: "orion", fingerprint: "1111 2222 3333 4444 5555", key_changed: false },
+        {
+          device_id: "dev_b",
+          name: "orion",
+          fingerprint: "1111 2222 3333 4444 5555",
+          key_changed: false,
+        },
       ],
     });
     const decisions: Array<[string, string, boolean]> = [];
@@ -192,7 +197,9 @@ describe("Settings → Sync (ADR-249)", () => {
   it("offers to copy another account's notes in", async () => {
     current = status({ detached: 4 });
     render(<ComputerSync part={part} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Copy my memory into this account" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Copy my memory into this account" }),
+    );
     await waitFor(() => expect(requests.map((r) => r.type)).toContain("copy_into_account"));
   });
 
@@ -246,7 +253,9 @@ describe("a layer edited on two computers", () => {
       />,
     );
     await screen.findByText("Edited on two computers at once");
-    expect(screen.getByText("orion's version is in use. Yours is kept here, so nothing was lost.")).toBeTruthy();
+    expect(
+      screen.getByText("orion's version is in use. Yours is kept here, so nothing was lost."),
+    ).toBeTruthy();
     expect(screen.getByLabelText("In use").textContent).toContain("Use bun.");
     expect(screen.getByLabelText("Yours").textContent).toContain("Prefer small commits.");
     fireEvent.click(screen.getByRole("button", { name: "Use mine" }));

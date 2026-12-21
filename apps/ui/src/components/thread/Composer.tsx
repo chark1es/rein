@@ -29,12 +29,12 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
+import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
   useCachedGoalSupport,
 } from "@/features/composer/menuSources";
-import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
 import { GoalChip } from "@/features/goals/GoalChip";
 import {
   goalActionLabel,

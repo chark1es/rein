@@ -127,7 +127,11 @@ export function AutoMemoryQuestion() {
           <Button variant="ghost" disabled={busy} onClick={() => void keepBoth()}>
             {t("autoMemory.keep")}
           </Button>
-          <Button disabled={busy} aria-busy={busy || undefined} onClick={() => void importAndSwitch()}>
+          <Button
+            disabled={busy}
+            aria-busy={busy || undefined}
+            onClick={() => void importAndSwitch()}
+          >
             {t("autoMemory.switch")}
           </Button>
         </DialogFooter>

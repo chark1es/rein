@@ -13383,15 +13383,15 @@ button.q-upd-notes {
 .q-compaction-head:not(:disabled):hover {
   color: var(--fg-2);
 }
+.q-compaction-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .q-compaction[data-status="failed"] .q-compaction-title {
   color: var(--danger, var(--fg-2));
 }
 .q-compaction[data-status="running"] .q-compaction-title {
   color: var(--fg-2);
-}
-.q-compaction-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 .q-compaction-chev {
   margin-left: auto;

@@ -38,7 +38,9 @@ vi.mock("@/lib/toast", () => ({ pushToast: toasts.push }));
 const own = vi.hoisted(() => ({ client: null as unknown }));
 vi.mock("@/features/remote/ownDaemon", () => ({
   useOwnDaemon: () =>
-    own.client ? { client: own.client, transport: "local", status: "online", hostName: null } : null,
+    own.client
+      ? { client: own.client, transport: "local", status: "online", hostName: null }
+      : null,
 }));
 
 import { AutoMemoryQuestion } from "./AutoMemoryPrompt";
@@ -78,7 +80,7 @@ const DOC: MemoryMarkdown = {
   scope: { kind: "global", id: "global", label: "" },
   text: [
     "# rein — memory about you",
-    "<!-- rein memory · about you · Each \"##\" block is one note. Delete a block to archive it. -->",
+    '<!-- rein memory · about you · Each "##" block is one note. Delete a block to archive it. -->',
     "",
     "## Prefers terse answers",
     "<!-- id=mem_1 rev=1 kind=preference -->",
@@ -114,7 +116,11 @@ beforeEach(() => {
     if (request.type === "text") {
       const outcome = answerText(request.action);
       if (outcome instanceof Error) {
-        throw new ReinRequestError({ code: "invalid_request", message: outcome.message, hint: null });
+        throw new ReinRequestError({
+          code: "invalid_request",
+          message: outcome.message,
+          hint: null,
+        });
       }
       return { type: "memory_text", outcome };
     }
@@ -158,7 +164,9 @@ describe("Edit as Markdown", () => {
             },
           };
     render(<MarkdownEditor open onClose={() => {}} />);
-    const area = (await screen.findByRole("textbox", { name: "Memory as Markdown" })) as HTMLTextAreaElement;
+    const area = (await screen.findByRole("textbox", {
+      name: "Memory as Markdown",
+    })) as HTMLTextAreaElement;
     await waitFor(() => expect(area.value).toBe(DOC.text));
     fireEvent.change(area, { target: { value: DOC.text.replace("terse", "short") } });
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
@@ -206,10 +214,14 @@ describe("Edit as Markdown", () => {
     };
     const onClose = vi.fn();
     render(<MarkdownEditor open onClose={onClose} />);
-    const area = (await screen.findByRole("textbox", { name: "Memory as Markdown" })) as HTMLTextAreaElement;
+    const area = (await screen.findByRole("textbox", {
+      name: "Memory as Markdown",
+    })) as HTMLTextAreaElement;
     await waitFor(() => expect(area.value).toBe(DOC.text));
     fireEvent.change(area, {
-      target: { value: DOC.text.replace("## Uses tabs\n<!-- id=mem_2 rev=1 kind=preference -->\n", "") },
+      target: {
+        value: DOC.text.replace("## Uses tabs\n<!-- id=mem_2 rev=1 kind=preference -->\n", ""),
+      },
     });
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     const question = await screen.findByRole("alert");
@@ -218,10 +230,9 @@ describe("Edit as Markdown", () => {
     fireEvent.click(within(question).getByRole("button", { name: "Archive it and apply" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     const applied = textActions().filter((action) => action.action === "markdown_apply");
-    expect(applied.map((action) => action.action === "markdown_apply" && action.confirm_archive)).toEqual([
-      null,
-      1,
-    ]);
+    expect(
+      applied.map((action) => action.action === "markdown_apply" && action.confirm_archive),
+    ).toEqual([null, 1]);
     expect(toasts.push).toHaveBeenCalledWith({
       title: "Memory updated: 1 archived.",
       variant: "success",
@@ -300,11 +311,11 @@ describe("Export", () => {
     URL.createObjectURL = urls.create;
     URL.revokeObjectURL = urls.revoke;
     const clicked: string[] = [];
-    const click = vi
-      .spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(function (this: HTMLAnchorElement) {
-        clicked.push(this.download);
-      });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clicked.push(this.download);
+    });
     try {
       await downloadMemoryZip(reinClient);
       expect(clicked).toEqual(["rein-memory-2026-12-21.zip"]);

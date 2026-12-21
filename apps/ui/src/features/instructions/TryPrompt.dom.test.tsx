@@ -129,7 +129,9 @@ describe("Try a prompt", () => {
       },
     ]);
     expect(out.textContent).toContain("2 notes would be added, about 54 tokens.");
-    const core = within(out).getByRole("list", { name: "Core: pinned, written or accepted by you" });
+    const core = within(out).getByRole("list", {
+      name: "Core: pinned, written or accepted by you",
+    });
     expect(core.textContent).toContain("m7k2q9");
     expect(core.textContent).toContain("Prefers terse answers");
     expect(core.textContent).toContain("Written by you");

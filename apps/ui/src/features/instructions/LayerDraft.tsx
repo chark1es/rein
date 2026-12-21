@@ -103,9 +103,9 @@ export function LayerDraft({
       <span className="ttl">{t("draft.title")}</span>
       <span>{t("draft.body", { computer: draft.from_computer })}</span>
       <div className="q-sync-compare">
-        <div className="col">
+        <section className="col" aria-label={t("draft.inUse")}>
           <div className="hd">{t("draft.inUse")}</div>
-          <pre aria-label={t("draft.inUse")}>
+          <pre>
             {theirs.map((line, index) => (
               <span
                 // biome-ignore lint/suspicious/noArrayIndexKey: lines repeat; their order is the identity
@@ -116,10 +116,10 @@ export function LayerDraft({
               </span>
             ))}
           </pre>
-        </div>
-        <div className="col">
+        </section>
+        <section className="col" aria-label={t("draft.yours")}>
           <div className="hd">{t("draft.yours")}</div>
-          <pre aria-label={t("draft.yours")}>
+          <pre>
             {mine.map((line, index) => (
               <span
                 // biome-ignore lint/suspicious/noArrayIndexKey: lines repeat; their order is the identity
@@ -130,7 +130,7 @@ export function LayerDraft({
               </span>
             ))}
           </pre>
-        </div>
+        </section>
       </div>
       {problem ? (
         <span className="q-danger" role="alert">

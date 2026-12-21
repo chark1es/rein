@@ -165,12 +165,7 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
         markdown = await editor.read(editingPath);
         setText(markdown);
       }
-      const result = await applyMarkdown(
-        scopeInput(where),
-        markdown,
-        read.ids,
-        confirmArchive,
-      );
+      const result = await applyMarkdown(scopeInput(where), markdown, read.ids, confirmArchive);
       if (result.status === "applied") {
         pushToast({ title: appliedSummary(t, result), variant: "success" });
         void loadMemories();
@@ -194,7 +189,9 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
     (line: number) => {
       const field = area.current;
       if (!field) return;
-      const offset = lines.slice(0, Math.max(0, line - 1)).reduce((sum, part) => sum + part.length + 1, 0);
+      const offset = lines
+        .slice(0, Math.max(0, line - 1))
+        .reduce((sum, part) => sum + part.length + 1, 0);
       field.focus();
       field.setSelectionRange(offset, offset + (lines[line - 1]?.length ?? 0));
     },
@@ -243,7 +240,12 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
                 </Button>
               ) : null}
               {editor && read ? (
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => void openInEditor()}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void openInEditor()}
+                >
                   {t("text.openEditor")}
                 </Button>
               ) : null}
@@ -254,11 +256,18 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
                 {errorWords(loadError).message}
               </div>
             ) : (
-              <div className={cn("q-mtx-editor", !read && "loading")} aria-busy={!read || undefined}>
+              <div
+                className={cn("q-mtx-editor", !read && "loading")}
+                aria-busy={!read || undefined}
+              >
                 <div className="q-mtx-gutter" ref={gutter} aria-hidden>
                   {lines.map((_, index) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: a line number is its index
-                    <span key={index} className={cn(bad.has(index + 1) && "bad")} data-line={index + 1}>
+                    <span
+                      // biome-ignore lint/suspicious/noArrayIndexKey: a line number is its index
+                      key={index}
+                      className={cn(bad.has(index + 1) && "bad")}
+                      data-line={index + 1}
+                    >
                       {index + 1}
                     </span>
                   ))}

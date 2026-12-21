@@ -21,7 +21,10 @@ import type { ReinClient } from "@/lib/client/client";
 
 import { sendMemoryRequest, sendMemoryTo } from "./store";
 
-async function text(client: ReinClient | null, action: MemoryTextAction): Promise<MemoryTextOutcome> {
+async function text(
+  client: ReinClient | null,
+  action: MemoryTextAction,
+): Promise<MemoryTextOutcome> {
   const request: MemoryRequest = { type: "text", action };
   const body: ResponseBody = client
     ? await sendMemoryTo(client, request)
