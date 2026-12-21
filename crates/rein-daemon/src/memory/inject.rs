@@ -1,24 +1,41 @@
-//! The seam between turns and memory (ADR-087).
+//! The seam between turns and memory (ADR-087, ADR-243).
 //!
-//! The thread manager asks a [`MemoryContextSource`] for a block right before a
-//! prompt is claimed for delivery, and (for a harness with native session
-//! instructions) before a fresh session starts. The manager enforces the
+//! The thread manager asks a [`MemoryContextSource`] for memory right before
+//! a plain prompt is claimed for delivery. Memory never travels in a channel
+//! that freezes (Claude's appended system prompt, Codex developer
+//! instructions): every harness gets it in the turn itself, as the memory
+//! slots of the bundle (`threads/bundle.rs`). The manager enforces the
 //! deadline: a source that answers late or not at all leaves the turn exactly
 //! as it was. Nothing on this path calls a model.
 //!
-//! A turn has one deadline, shared by a fresh session's native retrieval and
-//! the prompt's. A block is re-checked when it is handed over, and recorded
-//! only once the harness took it.
+//! One [`PreparedMemory`] holds every memory slot of one prompt: the
+//! `<rein_memory_update>` withdrawals, the core tier, the title index and the
+//! relevant tier. It is re-checked as one unit right before the write, and
+//! recorded only once the harness took it: a check that fails sends none of
+//! them (DESIGN DL-50).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use rein_core::secrets::LiveSecrets;
+use rein_memory::budget::{estimate_tokens, pack};
 use rein_memory::project::ProjectIdentity;
+use rein_memory::render;
+use rein_memory::retrieve::Assembly;
+use rein_memory::withdraw::{self, Change};
+use rein_memory::{Access, MemoryError, MemoryStore};
 
 use rein_protocol::{HarnessKind, MemoryDelivery, MemoryId, MemoryTier, ThreadId, TurnId};
 
 /// How long a turn waits for memory before it goes without.
 pub const MEMORY_DEADLINE: Duration = Duration::from_millis(150);
+
+/// At most this many notes in the title index (DESIGN DL-24).
+pub const TITLE_INDEX_MAX: u32 = 20;
+/// The title index's token budget (DESIGN DL-24).
+pub const TITLE_INDEX_TOKENS: u32 = 300;
 
 /// What a turn about to be delivered looks like to memory.
 #[derive(Clone, Debug)]
@@ -35,16 +52,16 @@ pub struct MemoryContextRequest {
     pub generation: u64,
     /// Thread id, daemon boot, session generation and compaction epoch: a
     /// fresh session, a switch, a rewind, a restart or a compaction all make
-    /// a new key, so the core tier is sent again.
+    /// a new key, so the core tier and the title index are sent again.
     pub session_key: String,
-    /// The person's prompt, for keyword retrieval. Empty for a session start.
+    /// The person's prompt, for keyword retrieval.
     pub prompt: String,
-    /// Memories (at these revisions) the session already holds but that are
-    /// not recorded as received yet: a fresh session's native instructions,
-    /// confirmed only by its first prompt's write. They are not sent again.
-    pub exclude: Vec<(MemoryId, u32)>,
     /// The model's context window, when the harness reported one.
     pub context_window: Option<u64>,
+    /// When the thread's current provider conversation started, so
+    /// withdrawals cover only what it was shown. `None` for a thread from
+    /// before ADR-243: everything it was ever shown counts.
+    pub since: Option<DateTime<Utc>>,
 }
 
 /// One memory in a prepared block.
@@ -52,14 +69,39 @@ pub struct MemoryContextRequest {
 pub struct PreparedEntry {
     /// The memory.
     pub memory_id: MemoryId,
-    /// The revision rendered.
+    /// The revision rendered (0 for a withdrawal line).
     pub revision: u32,
     /// Its tier.
     pub tier: MemoryTier,
     /// Its estimated tokens.
     pub tokens: u32,
-    /// Why it was picked.
+    /// Why it was picked (for an update line: `withdrawn` or `replaced`).
     pub reasons: Vec<String>,
+}
+
+/// The rendered memory slots of one prompt, each with its framing sentence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemorySlots {
+    /// `<rein_memory_update>`: notes withdrawn or replaced since the
+    /// conversation was shown them.
+    pub update: Option<String>,
+    /// `<rein_memory tier="core">`.
+    pub core: Option<String>,
+    /// `<rein_memory tier="index">`: titles of other project notes.
+    pub index: Option<String>,
+    /// `<rein_memory tier="relevant">`: notes that match this prompt. It goes
+    /// after the handoff, right before the person's text.
+    pub relevant: Option<String>,
+}
+
+impl MemorySlots {
+    /// Whether no slot has anything.
+    pub fn is_empty(&self) -> bool {
+        self.update.is_none()
+            && self.core.is_none()
+            && self.index.is_none()
+            && self.relevant.is_none()
+    }
 }
 
 /// A rendered block ready to deliver.
@@ -84,8 +126,8 @@ pub struct PreparedMemory {
     /// replaced, a nearer repository, `HEAD` moved) means the block is not
     /// sent.
     pub project: Arc<ProjectIdentity>,
-    /// The `<rein_memory>` block.
-    pub block: String,
+    /// The memory slots.
+    pub slots: MemorySlots,
     /// How it will be delivered.
     pub delivery: MemoryDelivery,
     /// What went into it.
@@ -104,11 +146,10 @@ pub trait MemoryContextSource: Send + Sync {
     /// Starts resolving a workspace's project identity off the turn path.
     fn warm(&self, workspace_path: &str);
 
-    /// The core block for a fresh session's native instructions.
-    async fn session_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory>;
-
-    /// The block for one prompt: core memories the session has not had yet,
-    /// then memories that match the prompt.
+    /// The memory slots of one plain prompt: withdrawals the conversation is
+    /// owed, the core tier and title index on the first prompt of a session
+    /// key (core notes it has not had yet on a later one), then notes that
+    /// match the prompt.
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory>;
 
     /// Whether a prepared block may still be sent, checked at the moment
@@ -124,15 +165,204 @@ pub trait MemoryContextSource: Send + Sync {
     /// after every check that awaited.
     fn still_fresh(&self, prepared: &PreparedMemory) -> bool;
 
-    /// Records a block the harness took. Called only after the write (or
-    /// the session start) succeeded, so the audit and the session's dedupe
-    /// set never claim a delivery that did not happen.
+    /// Records a block the harness took. Called only after the write
+    /// succeeded, so the audit and the session's dedupe set never claim a
+    /// delivery that did not happen.
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>);
 
     /// Counts a retrieval that missed [`MEMORY_DEADLINE`].
     fn note_timeout(&self);
+}
 
-    /// Counts a block that could not be handed over (a harness that started
-    /// without its instructions file).
-    fn note_failure(&self, message: &str);
+/// One tier's block: `<rein_memory tier="…">`, P1's framing sentence, then
+/// the already escaped entries.
+pub fn tier_block(tier: MemoryTier, entries: &[String]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "<rein_memory tier=\"{}\">\n{}\n",
+        tier.as_str(),
+        render::PREAMBLE
+    );
+    for entry in entries {
+        out.push_str(entry);
+        out.push('\n');
+    }
+    out.push_str(render::CLOSE);
+    Some(out)
+}
+
+/// What [`finish`] reads besides the store.
+pub struct FinishInput<'a> {
+    /// The turn's request.
+    pub request: &'a MemoryContextRequest,
+    /// What it may read.
+    pub access: &'a Access,
+    /// Core and relevant notes, picked and packed.
+    pub assembly: Assembly,
+    /// The (memory, revision) pairs this session key already received
+    /// (revision 0: a withdrawal line).
+    pub already: &'a HashSet<(MemoryId, u32)>,
+    /// Live secret values: a note holding one is never repeated.
+    pub live: &'a dyn LiveSecrets,
+}
+
+/// The rendered slots and what went into them.
+pub type Finished = (MemorySlots, Vec<PreparedEntry>);
+
+/// Turns the picked notes into the memory slots of one prompt: the
+/// withdrawals the conversation is owed, the core tier, the title index on
+/// the first prompt of a session key, and the relevant tier.
+///
+/// A note both owed a replacement and picked again goes as the replacement
+/// line only; a note owed a withdrawal but picked again (it is relevant
+/// now) goes as the note, and its line waits. `None` when nothing is left.
+pub async fn finish(
+    store: &MemoryStore,
+    input: FinishInput<'_>,
+) -> Result<Option<Finished>, MemoryError> {
+    let FinishInput {
+        request,
+        access,
+        assembly,
+        already,
+        live,
+    } = input;
+    let first_of_session = already.is_empty();
+    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, live)
+            .await?
+            .into_iter()
+            // Already sent in this session key, before its row was written.
+            .filter(|line| !already.contains(&(line.memory_id.clone(), line.recorded_revision())))
+            .collect();
+    let replaced: HashSet<MemoryId> = owed
+        .iter()
+        .filter(|line| matches!(line.change, Change::Replaced { .. }))
+        .map(|line| line.memory_id.clone())
+        .collect();
+    let chosen: Vec<_> = assembly
+        .chosen
+        .into_iter()
+        .filter(|item| !replaced.contains(&item.memory.id))
+        .collect();
+    let picked: HashSet<MemoryId> = chosen.iter().map(|item| item.memory.id.clone()).collect();
+    let lines: Vec<withdraw::Withdrawal> = owed
+        .into_iter()
+        .filter(|line| replaced.contains(&line.memory_id) || !picked.contains(&line.memory_id))
+        .collect();
+
+    let mut entries = Vec::new();
+    let mut slots = MemorySlots::default();
+    // The update block shows at most `UPDATE_MAX_LINES`; only those are
+    // recorded, so the rest are still owed on the next prompt.
+    let texts: Vec<String> = lines.iter().map(withdraw::Withdrawal::line).collect();
+    slots.update = render::update_block(&texts);
+    for (line, text) in lines.iter().zip(&texts).take(render::UPDATE_MAX_LINES) {
+        entries.push(PreparedEntry {
+            memory_id: line.memory_id.clone(),
+            revision: line.recorded_revision(),
+            tier: MemoryTier::Update,
+            tokens: estimate_tokens(text),
+            reasons: vec![line.reason().to_owned()],
+        });
+    }
+
+    let (core, relevant): (Vec<_>, Vec<_>) = chosen
+        .into_iter()
+        .partition(|item| item.tier == MemoryTier::Core);
+    slots.core = tier_block(
+        MemoryTier::Core,
+        &core
+            .iter()
+            .map(|item| item.entry.clone())
+            .collect::<Vec<_>>(),
+    );
+    for item in &core {
+        entries.push(PreparedEntry {
+            memory_id: item.memory.id.clone(),
+            revision: item.memory.revision,
+            tier: MemoryTier::Core,
+            tokens: item.tokens,
+            reasons: item.reasons.clone(),
+        });
+    }
+
+    if first_of_session {
+        let mut exclude = picked.clone();
+        exclude.extend(replaced.iter().cloned());
+        let titles: Vec<(MemoryId, u32, String)> =
+            withdraw::title_index(store, access, &exclude, TITLE_INDEX_MAX)
+                .await?
+                .into_iter()
+                .filter(|memory| rein_core::secrets::check(&memory.title, live).is_none())
+                .map(|memory| {
+                    let line = format!(
+                        "[index {}] {}",
+                        render::escape(&memory.handle),
+                        render::escape(memory.title.trim())
+                    );
+                    (memory.id, memory.revision, line)
+                })
+                .collect();
+        let titles = pack(titles, TITLE_INDEX_TOKENS, |(_, _, line)| {
+            estimate_tokens(line)
+        });
+        slots.index = tier_block(
+            MemoryTier::Index,
+            &titles
+                .iter()
+                .map(|(_, _, line)| line.clone())
+                .collect::<Vec<_>>(),
+        );
+        for (memory_id, revision, line) in titles {
+            entries.push(PreparedEntry {
+                memory_id,
+                revision,
+                tier: MemoryTier::Index,
+                tokens: estimate_tokens(&line),
+                reasons: vec!["title index".to_owned()],
+            });
+        }
+    }
+
+    slots.relevant = tier_block(
+        MemoryTier::Relevant,
+        &relevant
+            .iter()
+            .map(|item| item.entry.clone())
+            .collect::<Vec<_>>(),
+    );
+    for item in &relevant {
+        entries.push(PreparedEntry {
+            memory_id: item.memory.id.clone(),
+            revision: item.memory.revision,
+            tier: MemoryTier::Relevant,
+            tokens: item.tokens,
+            reasons: item.reasons.clone(),
+        });
+    }
+    Ok((!slots.is_empty()).then_some((slots, entries)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tier_block_opens_with_p1s_framing_sentence() {
+        assert!(tier_block(MemoryTier::Core, &[]).is_none());
+        for tier in [MemoryTier::Core, MemoryTier::Index, MemoryTier::Relevant] {
+            let block = tier_block(tier, &["[core m1] x".to_owned()]).unwrap();
+            assert!(
+                block.starts_with(&format!(
+                    "<rein_memory tier=\"{}\">\n{}\n",
+                    tier.as_str(),
+                    render::PREAMBLE
+                )),
+                "{block}"
+            );
+            assert!(block.ends_with("</rein_memory>"));
+        }
+    }
 }

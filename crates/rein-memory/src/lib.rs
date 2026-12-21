@@ -25,6 +25,7 @@ pub mod search;
 pub mod secrets;
 pub mod store;
 pub mod tokens;
+pub mod withdraw;
 
 pub use store::{Access, Actor, MemoryStore, ScopeSet};
 

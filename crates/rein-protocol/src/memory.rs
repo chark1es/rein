@@ -676,6 +676,12 @@ pub enum MemoryTier {
     Core,
     /// Matched the prompt.
     Relevant,
+    /// Listed by title in a session's title index (ADR-243): the agent
+    /// learns what exists and can fetch it.
+    Index,
+    /// Withdrawn or replaced in a `<rein_memory_update>` line (ADR-243): the
+    /// note changed after the conversation was shown it.
+    Update,
 }
 
 impl MemoryTier {
@@ -684,6 +690,8 @@ impl MemoryTier {
         match self {
             Self::Core => "core",
             Self::Relevant => "relevant",
+            Self::Index => "index",
+            Self::Update => "update",
         }
     }
 
@@ -692,6 +700,8 @@ impl MemoryTier {
         Some(match value {
             "core" => Self::Core,
             "relevant" => Self::Relevant,
+            "index" => Self::Index,
+            "update" => Self::Update,
             _ => return None,
         })
     }
@@ -733,11 +743,14 @@ impl MemoryDelivery {
 pub struct MemoryInjection {
     /// The memory.
     pub memory_id: MemoryId,
+    /// Its short handle, as the agent saw it (`m7k2q9`).
+    #[serde(default)]
+    pub handle: String,
     /// Its title now, or `None` when it has been deleted since.
     pub title: Option<String>,
     /// The revision that was sent.
     pub revision: u32,
-    /// Core or relevant.
+    /// Core, relevant, the title index, or a withdrawal line.
     pub tier: MemoryTier,
     /// How it was delivered.
     pub delivery: MemoryDelivery,
@@ -1145,6 +1158,58 @@ pub enum MemoryRequest {
         /// Which.
         scope: MemoryDeleteScope,
     },
+    // ----- delivery (ADR-243) -----
+    /// The live threads whose current conversation was shown a memory.
+    Deliveries {
+        /// The memory.
+        id: MemoryId,
+    },
+    /// Start these threads' next turn in a fresh session with the
+    /// conversation handed over (ADR-177), so text a note put in their
+    /// history leaves it.
+    StartFresh {
+        /// The threads.
+        thread_ids: Vec<ThreadId>,
+    },
+    /// The person says a note a thread received did not fit it (local
+    /// feedback, never synced).
+    NotRelevant {
+        /// The memory.
+        id: MemoryId,
+        /// The thread it was shown in.
+        thread_id: ThreadId,
+    },
+}
+
+/// One live thread that holds a memory in its conversation (ADR-243).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MemoryDeliveryThread {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// Its title.
+    pub title: String,
+    /// When the note was last shown to it.
+    pub at: DateTime<Utc>,
+    /// It is working now, so Start them fresh waits until it is idle.
+    pub working: bool,
+}
+
+/// Who a memory reached, for its detail page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MemoryDeliveries {
+    /// The memory.
+    pub id: MemoryId,
+    /// The live threads that hold it, newest delivery first.
+    pub threads: Vec<MemoryDeliveryThread>,
+}
+
+/// What Start them fresh did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MemoryStartedFresh {
+    /// Threads whose next turn starts a fresh session.
+    pub started: Vec<ThreadId>,
+    /// Threads left as they were: working, closed or unknown.
+    pub skipped: Vec<ThreadId>,
 }
 
 impl MemoryRequest {
@@ -1158,6 +1223,11 @@ impl MemoryRequest {
                 | Self::Stats
                 | Self::Export
                 | Self::DeleteAll { .. }
+                // Neither reads a note's words, and turning memory off stops
+                // withdrawals, so Start them fresh is the one way left to
+                // take notes out of live threads (ADR-243).
+                | Self::Deliveries { .. }
+                | Self::StartFresh { .. }
         )
     }
 
@@ -1176,6 +1246,7 @@ impl MemoryRequest {
             | Self::Revisions { .. }
             | Self::Thread { .. }
             | Self::GetSettings
+            | Self::Deliveries { .. }
             | Self::Stats => View,
             Self::Create { .. }
             | Self::Update { .. }
@@ -1186,7 +1257,9 @@ impl MemoryRequest {
             | Self::Review { .. }
             | Self::Accept { .. }
             | Self::ResolveConflict { .. }
-            | Self::SetThreadDisabled { .. } => Approve,
+            | Self::SetThreadDisabled { .. }
+            | Self::StartFresh { .. }
+            | Self::NotRelevant { .. } => Approve,
             Self::SetSettings { .. }
             | Self::SetProjectExcluded { .. }
             | Self::Export

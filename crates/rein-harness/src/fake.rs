@@ -451,6 +451,10 @@ pub struct FakeHarness {
     /// A non-Claude kind whose sessions take a handed block through a
     /// native channel that replaces the conversation's (ADR-244).
     native_instruction_channel: bool,
+    /// Act as a Claude Code new enough for `--system-prompt-snapshot off`
+    /// (ADR-243): a start asked for it reports it applied. Off by default,
+    /// like an older CLI.
+    snapshot_off_supported: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     native_history: Option<NativeHistory>,
@@ -1098,6 +1102,7 @@ impl Default for FakeHarness {
             suggestion_gates: None,
             drop_session_instructions: false,
             native_instruction_channel: false,
+            snapshot_off_supported: false,
             sent_prompts: None,
             native_history: None,
             session_settings: None,
@@ -1658,6 +1663,13 @@ impl FakeHarness {
     /// `instruction_channel_replaces` whenever it was given one.
     pub fn with_native_instruction_channel(mut self) -> Self {
         self.native_instruction_channel = true;
+        self
+    }
+
+    /// Acts as a Claude Code that knows `--system-prompt-snapshot off`
+    /// (ADR-243), or (`false`) one too old for it.
+    pub fn with_snapshot_off_support(mut self, supported: bool) -> Self {
+        self.snapshot_off_supported = supported;
         self
     }
 
@@ -2651,9 +2663,30 @@ impl Harness for FakeHarness {
             || (self.kind == HarnessKind::ClaudeCode
                 && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
                 && !self.drop_session_instructions);
+        let instructions_applied = self.kind == HarnessKind::ClaudeCode
+            && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
+            && !self.drop_session_instructions;
+        let snapshot_off = self.kind == HarnessKind::ClaudeCode
+            && self.snapshot_off_supported
+            && !self.drop_session_instructions
+            && spec
+                .env_overrides
+                .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
         Ok(Box::new(FakeSession {
             instructions_applied,
-            channel_replaces: native_channel,
+        let native_channel = self.native_instruction_channel
+            && self.kind != HarnessKind::ClaudeCode
+            && spec.stable_instructions.is_some();
+        let instructions_applied = native_channel
+            || (self.kind == HarnessKind::ClaudeCode
+                && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
+                && !self.drop_session_instructions);
+        let snapshot_off = self.kind == HarnessKind::ClaudeCode
+            && self.snapshot_off_supported
+            && !self.drop_session_instructions
+            && spec
+                .env_overrides
+                .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
@@ -2748,6 +2781,7 @@ pub struct FakeSession {
     instructions_applied: bool,
     /// Whether its channel replaced what the conversation held.
     channel_replaces: bool,
+    snapshot_off: bool,
     kind: HarnessKind,
     workspace: PathBuf,
     /// The id this session reported, so the daemon can tag provider boundaries
@@ -2949,6 +2983,10 @@ impl HarnessSession for FakeSession {
 
     fn instruction_channel_replaces(&self) -> bool {
         self.channel_replaces
+    }
+
+    fn system_prompt_snapshot_off(&self) -> bool {
+        self.snapshot_off
     }
 
     fn session_id(&self) -> Option<String> {

@@ -403,6 +403,38 @@
   overflow-wrap: anywhere;
 }
 
+/* Sent to N live threads (ADR-243). */
+.q-mem-sent-lead {
+  margin: 0 0 8px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-mem-sent-list {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+}
+.q-mem-sent-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-mem-sent-ttl {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-mem-sent-when {
+  margin-inline-start: auto;
+  flex: none;
+  font-size: 12px;
+}
+
 /* A suggestion is a decision: the one bordered object on the page. */
 .q-mem-review {
   margin: 0 0 20px;
@@ -674,6 +706,11 @@
   content: "·";
   margin: 0 5px;
   color: var(--fg-3);
+}
+.q-mem-not-rel {
+  margin-inline-start: auto;
+  color: var(--accent-tx);
+  font-size: 12px;
 }
 .q-mem-panel .ft {
   display: flex;

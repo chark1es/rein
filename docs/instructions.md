@@ -84,7 +84,7 @@ session uses no native channel at all, turns on no experimental API, and answers
 
 | Harness | Channel | Fresh session | Resumed conversation | Block changed mid-session | After the harness compacts |
 |---|---|---|---|---|---|
-| Claude Code | `--append-system-prompt-file` (0600, read once at launch) | appended | the snapshot replays the first request's prompt; `<rein_instructions_update>` with the next plain message when it differs | `<rein_instructions_update>` once per session key | `effective_fp = launch_fp` (VT-12) |
+| Claude Code | `--append-system-prompt-file` (0600, read once at launch; never a memory note) | appended | the snapshot replays the first request's prompt; when it differs, CLI 2.1.267 or newer is started with `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`, so the new file applies, and both flags go on every later spawn of that conversation (ADR-243); an older CLI gets `<rein_instructions_update>` with the next plain message | `<rein_instructions_update>` once per session key (the file is read once at launch) | `effective_fp = launch_fp` (VT-12) |
 | Codex ≥ 0.179 | `turn/start.additionalContext` entries `rein_instructions_1..n` (kind `application`, ≤ 4,000 bytes each), `experimentalApi` asked for only by this session | with the first turn; every set opens with "From rein: this supersedes any rein instructions given earlier in this conversation." | sent again with the first turn; Codex records an identical set once | `<rein_instructions_update>` with the next plain message (the set is fixed per process) | sent again with the first turn after any compaction |
 | Codex, refused | Codex answered `-32600 "turn/start.additionalContext requires experimentalApi capability"` (or an unknown-field error) | the same turn is sent again without the field and with `<rein_instructions>` (in a resumed conversation, `<rein_instructions_update>`) in front of its text; the channel is off for the rest of the session and, until the daemon restarts, for every later session of that Codex install and version | | in-message rules below | |
 | OpenCode ≥ 2.6.4 | `PUT /api/experimental/session/{id}/instructions/entries/rein` `{"value": block}` (204) | put on session open | put again; OpenCode itself tells the model a changed value supersedes the previous one. An emptied block is put as rein core alone, never deleted | `<rein_instructions_update>` with the next plain message | the entry stays (VT-3) |
@@ -117,7 +117,18 @@ core stays in OpenCode's entry too and the duplicate is accepted.
 - Never on a steer or a `/` command: the block waits for the next plain message. The journal keeps
   exactly what you typed.
 - After Claude Code compacts, it re-records its prompt from the running process's launch text, so
-  `effective_fp` becomes `launch_fp`.
+  `effective_fp` becomes `launch_fp`. The row also keeps `snapshot_fp`, the prompt Claude's own
+  record holds (the first request's, replaced by the launch block at each compaction), and
+  `snapshot_off` once a spawn used the flag: a spawn without it (an older or downgraded CLI) runs
+  on `snapshot_fp`, so the update fires when that is not the current block (ADR-243).
+- Every compaction, on any harness, marks what a session without a channel was given in-band as
+  stale, so its next plain message carries the full block again: the summary may have dropped it.
+- While memory is on, rein core ends with the memory section (instructions for the memory tools,
+  never a note), which is part of the fingerprint: turning memory on or off sends each
+  conversation one update. Notes themselves go with messages ([memory.md](memory.md)).
+- A layer holding a live secret value (a secret card's value, rein's own tokens) is refused at
+  save and, if one is already stored, left out at composition with a notice, like one a
+  credential pattern catches.
 - With no layers, memory off and nothing ever delivered, Codex, OpenCode and ACP threads get no
   prefix and no native channel; rein's display guidance still reaches them through MCP
   `initialize.instructions`.

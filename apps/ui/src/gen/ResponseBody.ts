@@ -88,11 +88,13 @@ import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
 import type { Memory } from "./Memory";
+import type { MemoryDeliveries } from "./MemoryDeliveries";
 import type { MemoryExport } from "./MemoryExport";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPage } from "./MemoryPage";
 import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
+import type { MemoryStartedFresh } from "./MemoryStartedFresh";
 import type { MemoryStats } from "./MemoryStats";
 import type { MemoryThreadView } from "./MemoryThreadView";
 import type { MessageImage } from "./MessageImage";
@@ -1350,7 +1352,19 @@ export: MemoryExport, } | { "type": "memory_deleted",
 /**
  * How many.
  */
-count: number, } | { "type": "workflow_settings", 
+count: number, } | { "type": "memory_deliveries", 
+/**
+ * The threads.
+ */
+deliveries: MemoryDeliveries, } | { "type": "memory_started_fresh", 
+/**
+ * Started and skipped threads.
+ */
+result: MemoryStartedFresh, } | { "type": "memory_feedback", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "workflow_settings", 
 /**
  * The settings.
  */

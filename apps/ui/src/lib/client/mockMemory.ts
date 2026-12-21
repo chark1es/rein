@@ -332,6 +332,8 @@ export class MockMemory {
   private memories = new Map(seeds().map((m) => [m.id, m]));
   private revisions = new Map<string, MemoryRevision[]>();
   private disabledThreads = new Set<string>();
+  /** Threads Start them fresh reached (ADR-243): they hold nothing now. */
+  private freshThreads = new Set<string>();
   private nextId = 100;
 
   constructor() {
@@ -457,6 +459,7 @@ export class MockMemory {
       const entry = this.memories.get(id);
       const injection: MemoryInjection = {
         memory_id: id,
+        handle: `m${id.slice(-2).padStart(6, "q")}`,
         title: entry?.title ?? null,
         revision: entry?.revision ?? 1,
         tier,
@@ -500,6 +503,8 @@ export class MockMemory {
       "stats",
       "export",
       "delete_all",
+      "deliveries",
+      "start_fresh",
     ];
     if (!this.settings.enabled && !allowedOff.includes(request.type)) {
       hooks.err(
@@ -519,6 +524,8 @@ export class MockMemory {
       "delete",
       "review",
       "set_thread_disabled",
+      "start_fresh",
+      "not_relevant",
     ];
     if (
       (admin.includes(request.type) && !this.editable) ||
@@ -929,6 +936,49 @@ export class MockMemory {
         else this.disabledThreads.delete(request.thread_id);
         hooks.ok({ type: "memory_thread", thread: this.threadView(request.thread_id) });
         this.changed([], "settings", request.thread_id);
+        return;
+      }
+      case "deliveries": {
+        // The demo thread was shown the notes it lists as sent (ADR-243),
+        // until it starts fresh.
+        const held =
+          !this.freshThreads.has("thr_a") &&
+          this.threadView("thr_a").injections.some((entry) => entry.memory_id === request.id);
+        hooks.ok({
+          type: "memory_deliveries",
+          deliveries: {
+            id: request.id,
+            threads: held
+              ? [
+                  {
+                    thread_id: "thr_a",
+                    title: hooks.threadTitle("thr_a") ?? "thr_a",
+                    at: iso(5 * 60_000),
+                    working: false,
+                  },
+                ]
+              : [],
+          },
+        });
+        return;
+      }
+      case "start_fresh": {
+        const started = request.thread_ids.filter((id) => hooks.threadTitle(id) !== null);
+        for (const id of started) this.freshThreads.add(id);
+        hooks.ok({
+          type: "memory_started_fresh",
+          result: {
+            started,
+            skipped: request.thread_ids.filter((id) => !started.includes(id)),
+          },
+        });
+        return;
+      }
+      case "not_relevant": {
+        const entry = this.memories.get(request.id);
+        if (entry)
+          this.memories.set(request.id, { ...entry, not_useful_count: entry.not_useful_count + 1 });
+        hooks.ok({ type: "memory_feedback", id: request.id });
         return;
       }
     }

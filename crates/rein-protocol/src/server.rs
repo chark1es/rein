@@ -1514,6 +1514,21 @@ pub enum ResponseBody {
         /// How many.
         count: u32,
     },
+    /// The live threads that hold a memory (ADR-243).
+    MemoryDeliveries {
+        /// The threads.
+        deliveries: crate::memory::MemoryDeliveries,
+    },
+    /// What Start them fresh did (ADR-243).
+    MemoryStartedFresh {
+        /// Started and skipped threads.
+        result: crate::memory::MemoryStartedFresh,
+    },
+    /// A note was marked not relevant to a thread.
+    MemoryFeedback {
+        /// The memory.
+        id: crate::memory::MemoryId,
+    },
     /// The workflow Labs switch and folder (ADR-152).
     WorkflowSettings {
         /// The settings.

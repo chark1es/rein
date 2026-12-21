@@ -163,6 +163,25 @@ pub(super) async fn handle(
             .delete_all(scope)
             .await
             .map(|count| ResponseBody::MemoryDeleted { count }),
+        // Delivery (ADR-243): who holds a note, and taking it back out.
+        MemoryRequest::Deliveries { id } => {
+            let shown = rein_memory::withdraw::deliveries(memory.store(), &id)
+                .await
+                .map_err(crate::memory::proto)?;
+            let threads = conn.state.manager.memory_holders(shown).await;
+            Ok(ResponseBody::MemoryDeliveries {
+                deliveries: rein_protocol::MemoryDeliveries { id, threads },
+            })
+        }
+        MemoryRequest::StartFresh { thread_ids } => Ok(ResponseBody::MemoryStartedFresh {
+            result: conn.state.manager.start_fresh(&thread_ids).await,
+        }),
+        MemoryRequest::NotRelevant { id, thread_id: _ } => {
+            rein_memory::withdraw::not_relevant(memory.store(), &id)
+                .await
+                .map_err(crate::memory::proto)?;
+            Ok(ResponseBody::MemoryFeedback { id })
+        }
     }
 }
 

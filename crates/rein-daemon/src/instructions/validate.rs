@@ -2,6 +2,7 @@
 //! 16 KiB together, and no credential. A refusal is never a cut: the
 //! person's text either goes in whole or not at all.
 
+use rein_core::secrets::LiveSecrets;
 use rein_memory::secrets::{SecretKind, detect};
 use rein_protocol::{
     INSTRUCTION_LAYER_MAX_BYTES, INSTRUCTION_LAYERS_TOTAL_MAX_BYTES, InstructionRefusal,
@@ -80,6 +81,23 @@ pub fn check(body: &str, companion: usize) -> Result<(), InstructionRefusal> {
     Ok(())
 }
 
+/// [`check`], then the live secret values rein holds now (a secret card's
+/// value, the owner token, rein's own tokens; DESIGN §4.6 path 2): a layer
+/// holding one is refused by kind, never by value (ADR-243).
+pub fn check_live(
+    body: &str,
+    companion: usize,
+    live: &dyn LiveSecrets,
+) -> Result<(), InstructionRefusal> {
+    check(body, companion)?;
+    if live.contains_live_secret(body) {
+        return Err(InstructionRefusal::Secret {
+            kind: InstructionSecretKind::LiveValue,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +122,32 @@ mod tests {
             check(&full, INSTRUCTION_LAYER_MAX_BYTES + 1),
             Err(InstructionRefusal::TotalTooLarge { limit: 16384, .. })
         ));
+    }
+
+    /// A low-entropy secret-card value no pattern catches (ADR-243).
+    struct Card(String);
+
+    impl LiveSecrets for Card {
+        fn contains_live_secret(&self, text: &str) -> bool {
+            text.contains(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_live_secret_value_is_refused_at_save() {
+        let value = format!("{}-{}", "harbor", "lantern-42");
+        let card = Card(value.clone());
+        let body = format!("The staging password is {value}.");
+        assert!(check(&body, 0).is_ok(), "no pattern catches it");
+        let refusal = check_live(&body, 0, &card).unwrap_err();
+        assert_eq!(
+            refusal,
+            InstructionRefusal::Secret {
+                kind: InstructionSecretKind::LiveValue
+            }
+        );
+        assert!(!format!("{refusal:?}").contains(&value));
+        assert!(check_live("Use pnpm.", 0, &card).is_ok());
     }
 
     #[test]

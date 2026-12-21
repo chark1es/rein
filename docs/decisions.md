@@ -18132,6 +18132,86 @@ Consequences: Claude's appended prompt grows by rein core's scope and precedence
 1 KB) for everyone. Non-Claude harnesses get the person's layers in a user message until WP05
 gives them native channels. Layers are per computer until vault sync (WP10).
 
+## ADR-243: Memory goes in the turn, never in a frozen channel; withdrawals and Start them fresh
+
+**Status:** Accepted. Second package of the system prompt, memory and compaction program
+(ADR-240..249). Amends ADR-087 (the session-instructions channel for memory is gone) and ADR-242
+(rein core gains its memory section; Claude spawns gain snapshot-off).
+
+P1 put Claude's core memory in its appended system prompt on a fresh conversation. That prompt is
+frozen twice: the CLI reads the file once per process, and a resumed conversation replays the
+prompt its first request recorded. A note deleted or edited after delivery stayed in force for
+the life of the conversation, with no way to take it back, and a change to the person's layers
+reached a resumed Claude conversation only through an in-band update on every new session key.
+
+- **One turn-channel bundle on every harness** (`threads/bundle.rs`). In front of a plain message,
+  in order: the instruction slot (`<rein_instructions_update>`, `<rein_instructions>` or
+  nothing), `<rein_memory_update>`, `<rein_memory tier="core">`, `<rein_memory tier="index">`, the
+  checkpoint and note slots (empty hooks for ADR-245 and ADR-246), the ADR-177 history handoff,
+  then `<rein_memory tier="relevant">` and the person's text, unchanged in the journal. Steers and
+  `/` commands carry none of it. The instruction slot is decided only from the live session's
+  `instruction_channel_applied()` and the conversation's delivery record (ADR-242 rules a–c), so
+  native channels (ADR-244) change adapters, never this file. Every block opens with its fixed
+  framing sentence.
+- **Memory out of Claude's append file.** The native path (`session_context`, the stale-session
+  replacement, the `native_memory` bookkeeping) is deleted; the append file carries only the
+  instruction block, whose rein core ends with `rein_memory::prompt::MEMORY_SECTION` while memory
+  is on (so turning memory on sends each conversation one update). The prompt-path freshness
+  guard stays and now covers every memory slot of the bundle and the relevant tier as one
+  prepared unit: if `still_valid` (after the git probe) or `still_fresh` (no await before the
+  write) fails, none of them is sent; the instruction slot still goes.
+- **Title index.** At most 20 active project notes not in core, by title and handle, newest use
+  or change first, 300 tokens, once per session key, recorded as tier `index`. A newest-first
+  query until retrieval v2 (ADR-241) replaces it behind the same signature.
+- **Withdrawal** (`rein_memory::withdraw`). From `memory_injections` for the thread since its
+  conversation started (a `conversation_since` time on the delivery record; P1 `delivery =
+  session` rows count), a note now deleted, archived, superseded, suggested, out of core or
+  holding a secret is `withdrawn`; one whose title, body or kind changed is `replaced: <title> —
+  <body>` (a pin or an accept bumps the revision but changes nothing the agent read, so it sends
+  nothing). "Out of core" is judged from the tier the note was last delivered in, so a core note
+  edited (one replacement line) and then unpinned is still withdrawn. Lines are recorded as tier
+  `update` (a withdrawal at revision 0, a replacement at its new revision), so each goes once per
+  conversation; at most 20 per block, the rest on the next message. A note owed a replacement and
+  picked again goes only as the line. The scan reads only the latest row per note (one grouped
+  query), so a long thread stays inside the turn's memory deadline. Once per conversation, not per
+  session key, is a choice: a restart would otherwise repeat every line, and a compaction that
+  summarises a line away leaves the note's own old text summarised too.
+- **Start them fresh.** `memory.deliveries{id}` lists the live threads whose current conversation
+  holds a note; `memory.start_fresh{thread_ids}` (both answered while memory is off, since
+  turning memory off stops withdrawals) ends each idle one's session, clears its resume
+  id and arms the ADR-177 handoff (the next start is a new session generation), so its next message starts a new
+  conversation that never held rein's blocks. The delete and unpin dialogs carry the DESIGN §4.7
+  sentence and offer it; the thread popover shows each note's handle and a local "Not relevant"
+  (`not_useful_count`).
+- **Claude delivery decision (snapshot-off, DL-32, DL-62, VT-1).** A Claude resume whose recorded
+  prompt (`snapshot_fp`, else `effective_fp`) differs from the current block asks for
+  `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`
+  (`REIN_CLAUDE_SYSTEM_PROMPT_SNAPSHOT_OFF`, a rein-only env key). The adapter passes both flags on
+  CLI 2.1.267 or newer and reports it (`HarnessSession::system_prompt_snapshot_off`); then
+  `effective_fp = launch_fp`, no update is needed for that spawn, and `snapshot_off` is set, so
+  every later spawn of the conversation asks again (a spawn without it brings back the first
+  request's prompt). A spawn that cannot pass it runs on `snapshot_fp` and gets the in-band
+  update. The file is read once at launch, so an edit while the process runs still goes in-band.
+  `snapshot_fp` is set at the first request and replaced by `launch_fp` at each compaction;
+  `snapshot_off` is cleared only when the conversation is replaced. The flag is never passed without
+  an appended file (the conversation would lose rein core). A native fork continues its source's
+  conversation, so it starts with the source's delivery record (not its launch or per-session
+  update), asks for snapshot-off the same way, and counts withdrawals from the source's start.
+- **Every compaction marks the in-band block stale (DL-61).** A compaction on any harness bumps
+  `memory_epoch` (core and the index go again), moves Claude's record to its launch block, and
+  turns `fallback_sent_fp` into a value no fingerprint equals, so a session without a channel gets
+  the full block again on its next plain message. A small helper beside the bundle does it until
+  the instructions module's own history-cut helper (written for native rewinds) replaces it.
+- **Live secrets for layers (DL-53).** A layer save refuses a live secret value (a secret card's
+  value, rein's tokens) by kind, and composition leaves out a stored layer that now holds one,
+  with the notice a credential pattern gives.
+
+Consequences: every harness gets memory the same way, a deleted or edited note is corrected in
+the conversation on its next message, and "Start them fresh" is the only way to remove a note's
+bytes from a provider conversation (F30, stated in the dialogs). Claude's first message of each
+session key is larger by the core and index blocks, and its append file smaller by the notes.
+Claude's own subagents still see none of it.
+
 ## ADR-244: Native instruction channels for Codex, OpenCode, Antigravity and ACP agents
 
 **Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).

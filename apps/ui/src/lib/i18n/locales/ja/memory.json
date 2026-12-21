@@ -106,7 +106,9 @@
   },
   "tier": {
     "core": "基本",
-    "relevant": "関連"
+    "relevant": "関連",
+    "index": "タイトル索引",
+    "update": "更新"
   },
   "reason": {
     "pinned": "ピン留め",
@@ -165,7 +167,7 @@
   },
   "delete": {
     "title": "このメモリを削除しますか？",
-    "body": "エージェントには送られなくなり、この範囲で同じメモを再び保存することもできなくなります。スレッドの履歴は変わりません。"
+    "body": "エージェントには送られなくなり、この範囲で同じメモを再び保存することもできなくなります。"
   },
   "suggestion": {
     "label": "あなたの判断待ち",
@@ -327,5 +329,22 @@
     "suggested": "確認待ちでメモリーに送信：",
     "undo": "元に戻す",
     "undone": "メモリーから削除："
+  },
+  "delivery": {
+    "title": "送信先のスレッド",
+    "count_other": "{{count, number}} 件の稼働中スレッドに送信済み",
+    "none": "今このメモを持つ稼働中のスレッドはありません。",
+    "lead": "このメモをすでに受け取ったスレッドは、コンテキストを圧縮するか新しく始めるまで履歴に残します。",
+    "working": "実行中",
+    "startCount_other": "{{count, number}} 件のスレッドを新しく始める",
+    "started_other": "{{count, number}} 件のスレッドが次のメッセージから新しく始まります。",
+    "skipped_other": "{{count, number}} 件のスレッドは実行中です。空いたらもう一度お試しください。",
+    "deleteAndFresh_other": "削除して {{count, number}} 件のスレッドを新しく始める",
+    "unpinTitle": "このメモリのピン留めを外しますか？",
+    "unpinBody": "新しいセッションには、プロンプトに合うときだけ送られます。",
+    "unpinAndFresh_other": "ピン留めを外して {{count, number}} 件のスレッドを新しく始める",
+    "notRelevant": "関係ない",
+    "notRelevantDone": "このメモリに記録しました。",
+    "handle": "ハンドル {{handle}}"
   }
 }

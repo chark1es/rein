@@ -11,6 +11,7 @@
 //! (over the 5%-of-window budget, or now holding a credential) is left out
 //! whole and named in a notice.
 
+use rein_core::secrets::LiveSecrets;
 use rein_memory::budget::estimate_tokens;
 use rein_memory::layers::LayerRow;
 use rein_memory::secrets::detect;
@@ -19,7 +20,7 @@ use rein_protocol::{InstructionBlock, InstructionBlockState, InstructionSource};
 use super::core_text::{FALLBACK_FRAMING, UPDATE_FRAMING, core};
 
 /// What one composition reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ComposeInput<'a> {
     /// The all-projects layer, when saved.
     pub global: Option<&'a LayerRow>,
@@ -32,6 +33,9 @@ pub struct ComposeInput<'a> {
     /// The model's context window, when known: the layers together may take
     /// at most 5% of it.
     pub context_window: Option<u64>,
+    /// The live secret values rein holds now (ADR-243): a layer holding one
+    /// is left out, with a notice, like one a pattern catches.
+    pub live: Option<&'a dyn LiveSecrets>,
 }
 
 /// The project a thread runs in, with its layer when one is saved.
@@ -173,13 +177,20 @@ pub fn compose(input: &ComposeInput<'_>) -> Composed {
         InstructionBlockState::Empty
     };
     // A layer the store took before a credential rule caught it (or one
-    // restored from history) is skipped, not sent.
-    if global.is_some_and(|body| detect(body).is_some()) {
+    // restored from history, or one holding a value that became a secret
+    // card since) is skipped, not sent.
+    let holds_secret = |body: &str| {
+        detect(body).is_some()
+            || input
+                .live
+                .is_some_and(|live| live.contains_live_secret(body))
+    };
+    if global.is_some_and(holds_secret) {
         global = None;
         global_state = InstructionBlockState::DroppedSecret;
         dropped.push(Dropped::GlobalSecret);
     }
-    if project.is_some_and(|body| detect(body).is_some()) {
+    if project.is_some_and(holds_secret) {
         project = None;
         project_state = InstructionBlockState::DroppedSecret;
         dropped.push(Dropped::ProjectSecret);
@@ -438,6 +449,33 @@ mod tests {
         assert_eq!(composed.dropped, [Dropped::GlobalSecret]);
         assert!(!composed.block.contains(&token));
         assert!(!composed.update().contains(&token));
+    }
+
+    #[test]
+    fn a_layer_holding_a_live_secret_value_is_skipped_at_compose() {
+        struct Card(String);
+        impl LiveSecrets for Card {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+        }
+        let value = format!("{}-{}", "harbor", "lantern-42");
+        let card = Card(value.clone());
+        let global = row(LayerId::Global, &format!("Password {value}"), true);
+        let project = row(LayerId::Project("git:a".into()), "Use pnpm.", true);
+        let composed = compose(&ComposeInput {
+            global: Some(&global),
+            project: Some(ProjectLayer {
+                name: "rein",
+                layer: Some(&project),
+            }),
+            live: Some(&card),
+            ..ComposeInput::default()
+        });
+        assert_eq!(composed.dropped, [Dropped::GlobalSecret]);
+        assert!(!composed.block.contains(&value));
+        assert!(!composed.update().contains(&value));
+        assert!(composed.block.contains("Use pnpm."));
     }
 
     #[test]

@@ -90,7 +90,6 @@ impl Inner {
         turn.recovered.store(true, Ordering::SeqCst);
         turn.handoff_applied.store(false, Ordering::SeqCst);
         record.context_window = window;
-        record.native_memory = None;
         record.memory_epoch += 1;
         record.take_transport_report(&turn.turn_id);
         record.clear_session(generation);

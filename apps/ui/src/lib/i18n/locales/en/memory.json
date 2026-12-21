@@ -110,7 +110,9 @@
   },
   "tier": {
     "core": "Core",
-    "relevant": "Relevant"
+    "relevant": "Relevant",
+    "index": "Title index",
+    "update": "Update"
   },
   "reason": {
     "pinned": "Pinned",
@@ -169,7 +171,7 @@
   },
   "delete": {
     "title": "Delete this memory?",
-    "body": "Agents stop getting it, and none can save the same note again in this scope. Thread history is not touched."
+    "body": "Agents stop getting it, and none can save the same note again in this scope."
   },
   "suggestion": {
     "label": "Waiting for you",
@@ -340,5 +342,28 @@
     "suggested": "Sent to memory for your review:",
     "undo": "Undo",
     "undone": "Removed from memory:"
+  },
+  "delivery": {
+    "title": "Sent to threads",
+    "count_one": "Sent to {{count, number}} live thread",
+    "count_other": "Sent to {{count, number}} live threads",
+    "none": "No live thread holds this note now.",
+    "lead": "Threads that already received this note keep it in their history until they compact or start fresh.",
+    "working": "Working",
+    "startCount_one": "Start {{count, number}} thread fresh",
+    "startCount_other": "Start {{count, number}} threads fresh",
+    "started_one": "{{count, number}} thread starts fresh with its next message.",
+    "started_other": "{{count, number}} threads start fresh with their next message.",
+    "skipped_one": "{{count, number}} thread is busy. Try again when it is idle.",
+    "skipped_other": "{{count, number}} threads are busy. Try again when they are idle.",
+    "deleteAndFresh_one": "Delete and start {{count, number}} thread fresh",
+    "deleteAndFresh_other": "Delete and start {{count, number}} threads fresh",
+    "unpinTitle": "Unpin this memory?",
+    "unpinBody": "New sessions get it only when it fits a prompt.",
+    "unpinAndFresh_one": "Unpin and start {{count, number}} thread fresh",
+    "unpinAndFresh_other": "Unpin and start {{count, number}} threads fresh",
+    "notRelevant": "Not relevant",
+    "notRelevantDone": "Noted for this memory.",
+    "handle": "Handle {{handle}}"
   }
 }
