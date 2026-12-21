@@ -523,6 +523,8 @@ pub struct FakeHarness {
     tagged_prompts: Option<TaggedPrompts>,
     /// Every approval answer that reached a session, when a test asked.
     approval_answers: Option<ApprovalAnswers>,
+    /// Failures the next approval answers return, when a test set some.
+    approval_failures: Option<ApprovalFailures>,
 }
 
 /// A shared count of prompts a fake session was asked to write.
@@ -1109,6 +1111,7 @@ impl Default for FakeHarness {
             rewind_specs: None,
             tagged_prompts: None,
             approval_answers: None,
+            approval_failures: None,
             models: FakeModels::default(),
         }
     }
@@ -2080,6 +2083,13 @@ impl FakeHarness {
         (self, answers)
     }
 
+    /// Lets the test make the next approval answers fail.
+    pub fn with_approval_failures(mut self) -> (Self, ApprovalFailures) {
+        let failures = ApprovalFailures::default();
+        self.approval_failures = Some(failures.clone());
+        (self, failures)
+    }
+
     /// Hands the test a handle on a live session's event stream.
     pub fn with_event_injector(mut self) -> (Self, EventInjector) {
         let injector = EventInjector::default();
@@ -2130,6 +2140,29 @@ impl ApprovalAnswers {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+}
+
+/// Failures the next approval answers return, oldest first: an answer that
+/// finds one queued takes it and reaches nothing.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalFailures(Arc<Mutex<std::collections::VecDeque<HarnessError>>>);
+
+impl ApprovalFailures {
+    /// Makes the next answer that has no earlier failure queued fail with
+    /// `error`.
+    pub fn push(&self, error: HarnessError) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(error);
+    }
+
+    fn take(&self) -> Option<HarnessError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
     }
 }
 
@@ -2631,6 +2664,7 @@ impl Harness for FakeHarness {
             generic_death_gate: self.generic_death_gate.clone(),
             tagged_prompts: self.tagged_prompts.clone(),
             approval_answers: self.approval_answers.clone(),
+            approval_failures: self.approval_failures.clone(),
             native_sessions: self.native_sessions.clone(),
             deferred_fork,
             deferred_fork_failure,
@@ -2769,6 +2803,8 @@ pub struct FakeSession {
     tagged_prompts: Option<TaggedPrompts>,
     /// Where approval answers are recorded, when a test asked for them.
     approval_answers: Option<ApprovalAnswers>,
+    /// Failures the next approval answers return, when a test set some.
+    approval_failures: Option<ApprovalFailures>,
     /// The provider conversations this fake kept, when a test asked for them.
     native_sessions: Option<NativeSessions>,
     /// A native fork's copy and session id, reported when the first prompt
@@ -3483,6 +3519,13 @@ impl HarnessSession for FakeSession {
         decision: ApprovalDecision,
         option_id: Option<&str>,
     ) -> Result<(), HarnessError> {
+        if let Some(error) = self
+            .approval_failures
+            .as_ref()
+            .and_then(ApprovalFailures::take)
+        {
+            return Err(error);
+        }
         if let Some(answers) = &self.approval_answers {
             answers
                 .0

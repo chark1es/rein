@@ -1512,6 +1512,23 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     expect(shownToasts()).toHaveLength(toastsBefore);
   });
 
+  it("mark an answer the daemon could not confirm as unclear, with no failure toast", async () => {
+    seedThread("thread_unconfirmed");
+    const toastsBefore = shownToasts().length;
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(
+        protoError(
+          "delivery_unclear",
+          "the answer to approval ap_1 may not have reached the agent: timed out",
+        ),
+        null,
+      ),
+    );
+    await respondApproval("thread_unconfirmed", "ap_1", "approve");
+    expect(approvalStatus("thread_unconfirmed")).toBe("unclear");
+    expect(shownToasts()).toHaveLength(toastsBefore);
+  });
+
   it("leave a card settled when the replay resolved it before the drop was reported", async () => {
     seedThread("thread_replayed");
     fake.request.mockImplementationOnce(async () => {

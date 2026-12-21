@@ -69,6 +69,10 @@ const IDLE_DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
 /// The most subagent start turns one thread remembers before starting over.
 const NATIVE_SUBAGENT_TURNS: usize = 512;
 
+/// The most harness withdrawals one thread remembers for answers still on
+/// their way (see `ThreadRecord::withdrawn_answers`).
+const WITHDRAWN_ANSWERS: usize = 32;
+
 /// Environment keys only rein sets on a session: the MCP token that lets the
 /// harness reach rein's tools and the permission wiring. A proxy route never
 /// replaces them.
@@ -2009,6 +2013,12 @@ struct ThreadRecord {
     /// on every client by the record's next append, and stays here until an
     /// append that carries it succeeds.
     dropped_approvals: Vec<(String, ApprovalKind)>,
+    /// Requests the harness withdrew (`ApprovalWithdrawn`) while their cue was
+    /// out of the map because an answer to it was on its way, by session
+    /// generation and the harness's own id. The answer's error path finds
+    /// them here and takes the card down instead of putting it back. Memory
+    /// only, and bounded.
+    withdrawn_answers: VecDeque<(u64, String)>,
     /// Tool calls a settlement closed, by the session generation that ran
     /// them (ADR-196): a late update from that session is not allowed to
     /// reopen them. Memory only, and bounded.
@@ -5038,6 +5048,27 @@ impl ThreadRecord {
     fn drop_unanswerable_approvals(&mut self) {
         let dropped = self.drop_stale_approvals();
         self.dropped_approvals.extend(dropped);
+    }
+
+    /// Remembers a withdrawal that found no cue: an answer has it out of the
+    /// map, and must not put it back.
+    fn note_withdrawn_answer(&mut self, generation: u64, provider_id: String) {
+        if self.withdrawn_answers.len() >= WITHDRAWN_ANSWERS {
+            self.withdrawn_answers.pop_front();
+        }
+        self.withdrawn_answers.push_back((generation, provider_id));
+    }
+
+    /// Whether the harness withdrew this request while an answer had it out
+    /// of the map. A match is forgotten once found.
+    fn take_withdrawn_answer(&mut self, generation: u64, provider_id: &str) -> bool {
+        let found = self
+            .withdrawn_answers
+            .iter()
+            .position(|(asked, id)| *asked == generation && id == provider_id);
+        found
+            .and_then(|at| self.withdrawn_answers.remove(at))
+            .is_some()
     }
 
     /// Drops the approvals the main agent raised during `turn_id`: the turn
@@ -9485,6 +9516,7 @@ impl ThreadManager {
             ended_crons: None,
             stopped_since_turn: false,
             dropped_approvals: Vec::new(),
+            withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -9859,6 +9891,7 @@ impl ThreadManager {
             ended_crons: None,
             stopped_since_turn: false,
             dropped_approvals: Vec::new(),
+            withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -10471,6 +10504,7 @@ impl ThreadManager {
             ended_crons: None,
             stopped_since_turn: false,
             dropped_approvals: Vec::new(),
+            withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -14527,6 +14561,41 @@ impl ThreadManager {
 
         match response {
             None | Some(Err(_)) => {
+                // The harness took the question back while this answer was on
+                // its way (a Stop answered it `cancelled`): it says so, or its
+                // withdrawal reached the pump while the cue was out of the
+                // map. The card comes down instead of being offered again.
+                let tombstoned = target
+                    .lock()
+                    .await
+                    .take_withdrawn_answer(target_generation, &target_provider);
+                if tombstoned
+                    || matches!(
+                        response,
+                        Some(Err(rein_harness::HarnessError::Withdrawn { .. }))
+                    )
+                {
+                    self.take_down_withdrawn_card(
+                        &handle,
+                        thread_id,
+                        approval_id,
+                        pending.kind,
+                        (target_thread.clone(), target_approval),
+                        copies,
+                    )
+                    .await;
+                    return Err(match response {
+                        // Sent, then withdrawn: the harness may have taken it.
+                        Some(Err(rein_harness::HarnessError::Transport { message, .. })) => {
+                            ManagerError::DeliveryUnclear(format!(
+                                "the answer to approval {approval_id} may not have reached the agent: {message}"
+                            ))
+                        }
+                        _ => ManagerError::NotFound(format!(
+                            "approval {approval_id} on thread {thread_id} was withdrawn: the agent stopped before the answer reached it"
+                        )),
+                    });
+                }
                 // While we held the cue outside the map, its session or
                 // turn could have ended. Recheck under the same lock as
                 // both cleanup paths before offering another attempt.
@@ -14545,15 +14614,25 @@ impl ThreadManager {
                         .pending_approvals
                         .insert(approval_id.to_owned(), pending);
                 }
-                if let Some(Err(error)) = response {
-                    return Err(ManagerError::Internal(error.to_string()));
+                match response {
+                    // Written, but no confirmation came back: the answer may
+                    // have reached the agent (ADR-210). The card stays
+                    // answerable, and the harness takes it down if it landed.
+                    Some(Err(rein_harness::HarnessError::Transport { message, .. }))
+                        if !expired =>
+                    {
+                        Err(ManagerError::DeliveryUnclear(format!(
+                            "the answer to approval {approval_id} may not have reached the agent: {message}"
+                        )))
+                    }
+                    Some(Err(error)) => Err(ManagerError::Internal(error.to_string())),
+                    None => Err(ManagerError::Refused {
+                        message: format!(
+                            "the harness session on {target_thread} that asked {approval_id} is gone"
+                        ),
+                        hint: Some("Ask the agent again when it is running.".into()),
+                    }),
                 }
-                Err(ManagerError::Refused {
-                    message: format!(
-                        "the harness session on {target_thread} that asked {approval_id} is gone"
-                    ),
-                    hint: Some("Ask the agent again when it is running.".into()),
-                })
             }
             Some(Ok(())) => {
                 // The harness took it: every id of this card now answers a
@@ -14570,6 +14649,9 @@ impl ThreadManager {
                 }
                 let mut target_record = target.lock().await;
                 target_record.pending_approvals.remove(&target_approval);
+                // A withdrawal that raced this answer (OpenCode's own
+                // confirmation of it, say) is about this card: forget it.
+                target_record.take_withdrawn_answer(target_generation, &target_provider);
                 let kind = pending.kind;
                 let now = self.now();
                 let domain = if kind == ApprovalKind::Question {
@@ -14613,6 +14695,52 @@ impl ThreadManager {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Takes down a card whose request the harness withdrew while an answer
+    /// to it was on its way: the cue this answer took out of `handle`'s map,
+    /// the owning cue when the answer came from a copy, and every copy.
+    async fn take_down_withdrawn_card(
+        &self,
+        handle: &ThreadHandle,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        kind: ApprovalKind,
+        target: (ThreadId, String),
+        copies: Vec<ForwardedApproval>,
+    ) {
+        {
+            let mut record = handle.lock().await;
+            let now = self.now();
+            let domain = vec![if kind == ApprovalKind::Question {
+                ThreadEvent::QuestionAnswered {
+                    at: now,
+                    automatic: true,
+                }
+            } else {
+                ThreadEvent::ApprovalResolved { at: now }
+            }];
+            let wire = vec![Event::ApprovalResolved {
+                thread_id: thread_id.clone(),
+                approval_id: approval_id.to_owned(),
+                option_id: None,
+                by_device: None,
+            }];
+            if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+                tracing::warn!(%error, "could not take down a withdrawn approval");
+            }
+        }
+        let (target_thread, target_approval) = target;
+        let owner = ForwardedApproval {
+            thread_id: target_thread,
+            approval_id: target_approval,
+        };
+        for other in std::iter::once(owner).chain(copies) {
+            if other.thread_id == *thread_id && other.approval_id == approval_id {
+                continue;
+            }
+            self.inner.withdraw_mirrored_approval(other).await;
         }
     }
 
@@ -19785,6 +19913,7 @@ impl Inner {
                 ended_crons: None,
                 stopped_since_turn: false,
                 dropped_approvals: Vec::new(),
+                withdrawn_answers: VecDeque::new(),
                 closed_tools: HashSet::new(),
                 peer_bound: None,
                 pending_secrets: BTreeMap::new(),
@@ -25065,6 +25194,11 @@ impl Inner {
                         });
                         withdrawn_mirror =
                             pending.forward.into_iter().chain(pending.also).collect();
+                    } else {
+                        // No cue: an answer may have it out of the map right
+                        // now. Its error path must take the card down, not
+                        // put it back.
+                        record.note_withdrawn_answer(generation, approval_id);
                     }
                 }
                 HarnessEvent::NativeSubagent { subagent } => {
@@ -28434,12 +28568,14 @@ fn refuse_dropped_approvals(
             }
         };
         for provider_id in provider_ids {
-            if let Err(error) = session.respond_approval(&provider_id, decision, None).await {
-                tracing::debug!(
+            match session.respond_approval(&provider_id, decision, None).await {
+                // The harness already withdrew it and answered it itself.
+                Ok(()) | Err(rein_harness::HarnessError::Withdrawn { .. }) => {}
+                Err(error) => tracing::debug!(
                     thread = %thread_id,
                     %error,
                     "a settled turn's approval was not refused on its session"
-                );
+                ),
             }
         }
     });
@@ -28849,7 +28985,8 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
         | HarnessError::ResumeUnconfirmed { .. }
         | HarnessError::ResumeGone { .. }
         | HarnessError::Deferred { .. }
-        | HarnessError::NotSent { .. } => SteerFailure::Declined,
+        | HarnessError::NotSent { .. }
+        | HarnessError::Withdrawn { .. } => SteerFailure::Declined,
         HarnessError::Transport { .. } | HarnessError::RateLimited { .. } => {
             SteerFailure::Unclear(steer_error(error))
         }
@@ -64564,6 +64701,204 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        manager.shutdown().await;
+    }
+
+    /// A thread with one approval card up, on a fake whose next answers can
+    /// be made to fail.
+    struct CardUp {
+        manager: Arc<ThreadManager>,
+        events: broadcast::Receiver<WireEvent>,
+        thread_id: ThreadId,
+        handle: ThreadHandle,
+        cue: String,
+        injector: rein_harness::EventInjector,
+        failures: rein_harness::ApprovalFailures,
+        _workspace: tempfile::TempDir,
+    }
+
+    async fn one_card_up() -> CardUp {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (harness, injector) = FakeHarness::new().with_event_injector();
+        let (harness, failures) = harness.with_approval_failures();
+        let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "approval_1".into(),
+            kind: ApprovalKind::Command,
+            prompt: "run the tests".into(),
+            options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
+        });
+        let cue = approval_cue(&handle, "approval_1").await;
+        CardUp {
+            manager,
+            events,
+            thread_id: created.thread_id,
+            handle,
+            cue,
+            injector,
+            failures,
+            _workspace: workspace,
+        }
+    }
+
+    async fn resolved(events: &mut broadcast::Receiver<WireEvent>, cue: &str) {
+        loop {
+            if let Event::ApprovalResolved { approval_id, .. } = next_event(events).await.event
+                && approval_id == cue
+            {
+                return;
+            }
+        }
+    }
+
+    /// The harness withdrew the request before the answer reached it (a Stop
+    /// answered it `cancelled`): the card comes down, and the answer is told
+    /// the card is gone, not an internal error.
+    #[tokio::test]
+    async fn an_answer_the_harness_says_was_withdrawn_takes_the_card_down() {
+        let CardUp {
+            manager,
+            mut events,
+            thread_id,
+            handle,
+            cue,
+            failures,
+            injector: _injector,
+            _workspace,
+        } = one_card_up().await;
+        failures.push(rein_harness::HarnessError::Withdrawn {
+            harness: HarnessKind::ClaudeCode,
+            message: "cancelled when the turn stopped".into(),
+        });
+        let answered = manager
+            .respond_approval(&thread_id, &cue, ApprovalDecision::Approve, None, None)
+            .await;
+        assert!(
+            matches!(answered, Err(ManagerError::NotFound(_))),
+            "{answered:?}"
+        );
+        resolved(&mut events, &cue).await;
+        assert!(
+            handle.lock().await.pending_approvals.is_empty(),
+            "the withdrawn card was not put back"
+        );
+        manager.shutdown().await;
+    }
+
+    /// The harness's withdrawal reaches the daemon while an answer has the
+    /// card out of the map, and the answer then fails: the card is not put
+    /// back, it comes down.
+    #[tokio::test]
+    async fn a_withdrawal_that_races_an_answer_is_not_undone_by_its_failure() {
+        let CardUp {
+            manager,
+            mut events,
+            thread_id,
+            handle,
+            cue,
+            injector,
+            failures,
+            _workspace,
+        } = one_card_up().await;
+        let pause = Arc::new(ApprovalPause::default());
+        *manager
+            .inner
+            .approval_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
+        let answering = {
+            let manager = Arc::clone(&manager);
+            let thread_id = thread_id.clone();
+            let cue = cue.clone();
+            tokio::spawn(async move {
+                manager
+                    .respond_approval(&thread_id, &cue, ApprovalDecision::Approve, None, None)
+                    .await
+            })
+        };
+        pause.removed.notified().await;
+        injector.emit(HarnessEvent::ApprovalWithdrawn {
+            approval_id: "approval_1".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.lock().await.withdrawn_answers.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pump saw the withdrawal");
+        // The harness no longer knows the request.
+        failures.push(rein_harness::HarnessError::Protocol {
+            harness: HarnessKind::ClaudeCode,
+            message: "approval `approval_1` is not pending".into(),
+        });
+        pause.resume.notify_one();
+        let answered = answering.await.expect("answer task");
+        assert!(
+            matches!(answered, Err(ManagerError::NotFound(_))),
+            "{answered:?}"
+        );
+        resolved(&mut events, &cue).await;
+        let record = handle.lock().await;
+        assert!(record.pending_approvals.is_empty(), "the card stayed down");
+        assert!(record.withdrawn_answers.is_empty(), "the withdrawal was used");
+        drop(record);
+        *manager
+            .inner
+            .approval_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        manager.shutdown().await;
+    }
+
+    /// An answer that was sent but never confirmed may have reached the
+    /// agent: it is reported as unclear (ADR-210), not as an internal error,
+    /// and the card stays answerable.
+    #[tokio::test]
+    async fn an_unconfirmed_answer_is_unclear_and_keeps_the_card() {
+        let CardUp {
+            manager,
+            thread_id,
+            handle,
+            cue,
+            failures,
+            events: _events,
+            injector: _injector,
+            _workspace,
+        } = one_card_up().await;
+        failures.push(rein_harness::HarnessError::Transport {
+            harness: HarnessKind::ClaudeCode,
+            message: "the reply timed out".into(),
+        });
+        let answered = manager
+            .respond_approval(&thread_id, &cue, ApprovalDecision::Approve, None, None)
+            .await;
+        assert!(
+            matches!(answered, Err(ManagerError::DeliveryUnclear(_))),
+            "{answered:?}"
+        );
+        assert!(
+            handle.lock().await.pending_approvals.contains_key(&cue),
+            "the card can be answered again"
+        );
+        manager
+            .respond_approval(&thread_id, &cue, ApprovalDecision::Approve, None, None)
+            .await
+            .expect("a second answer goes through");
         manager.shutdown().await;
     }
 

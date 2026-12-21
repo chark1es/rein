@@ -6304,11 +6304,17 @@ export async function respondApproval(
       markApproval("unclear");
       return;
     }
+    const proto = toProtoError(error);
+    // The daemon sent it to the agent and no confirmation came back (an
+    // OpenCode reply whose response timed out): the same unknown outcome.
+    if (proto.code === "delivery_unclear") {
+      markApproval("unclear");
+      return;
+    }
     // The replayed `approval_resolved` already settled the card (an answer
     // that landed before a daemon restart forgot it): nothing failed that the
     // person can still act on, so nothing is said.
     if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return;
-    const proto = toProtoError(error);
     markApproval("error");
     pushToast({
       variant: "error",

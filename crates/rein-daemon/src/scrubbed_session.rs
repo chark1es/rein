@@ -91,6 +91,10 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
             harness,
             message: scrub_text(message, guard),
         },
+        HarnessError::Withdrawn { harness, message } => HarnessError::Withdrawn {
+            harness,
+            message: scrub_text(message, guard),
+        },
         other @ HarnessError::NotDetected { .. } => other,
     }
 }
