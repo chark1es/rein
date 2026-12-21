@@ -361,6 +361,10 @@ pub fn merge_project(
                 _ => Some(a.min(b).clone()),
             }
         }
+        // Without a base nobody provably cleared the alias: a record that
+        // arrives without it never clears it (the alias converges by
+        // construction, DL-12).
+        (Some(a), None) | (None, Some(a)) if base.is_none() => Some(a.clone()),
         _ => pick(
             base.map(|b| &b.merged_into),
             &ours.merged_into,
