@@ -273,6 +273,52 @@ pub struct StableInstructions {
     pub fp: String,
 }
 
+/// The daemon's live-secret check for instruction text an adapter is about
+/// to send (ADR-244, council A2): answers whether `text` holds a value rein
+/// holds now (a secret card, an agent's 1Password value). A block is checked
+/// for patterns when it is composed, but a value can be registered after
+/// that; an adapter that keeps a block and sends it later (Codex's set due
+/// after a compaction, a refused set's re-send in the message, a capacity
+/// retry's repeat) asks this at each write and withholds a block it flags.
+#[derive(Clone)]
+pub struct InstructionGuard(std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl InstructionGuard {
+    /// A guard over the daemon's check.
+    pub fn new(holds_secret: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(holds_secret))
+    }
+
+    /// Whether `text` holds a live secret now.
+    pub fn holds_secret(&self, text: &str) -> bool {
+        (self.0)(text)
+    }
+}
+
+impl std::fmt::Debug for InstructionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InstructionGuard")
+    }
+}
+
+/// What a live channel did with a block handed to it mid-session
+/// ([`HarnessSession::refresh_instructions`], ADR-244).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstructionRefresh {
+    /// Nothing: the block is the one the channel holds, the channel cannot
+    /// change mid-session, or the change failed and the old block stands.
+    Unchanged,
+    /// The conversation holds the changed block now (OpenCode's entry was
+    /// put again), later than anything rein sent before.
+    Delivered,
+    /// The channel holds the changed block and sends it with the next turn
+    /// that carries a set (Codex). Nothing reached the conversation yet: the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] when it goes,
+    /// and a turn that never carries it (a `/compact`, a start that failed,
+    /// a cancelled write, a restart) leaves the earlier delivery standing.
+    Staged,
+}
+
 /// How a harness took the instruction block (ADR-242).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1144,15 +1190,28 @@ pub trait HarnessSession: Send {
     /// changed block there itself: Codex sends a new set with the next turn,
     /// OpenCode puts the entry again.
     ///
-    /// Answers `true` only when the channel took a **changed** block that
-    /// lands in the conversation later than anything rein sent before, saying
-    /// it supersedes the earlier block; the daemon then records the
-    /// conversation as holding it. Adapters whose channel is fixed for the
-    /// process (Claude Code's append, an ACP agent's session field) keep the
-    /// default, and the daemon's in-message update carries the change.
-    async fn refresh_instructions(&mut self, block: &StableInstructions) -> bool {
+    /// Answers [`InstructionRefresh::Delivered`] when the channel put a
+    /// **changed** block in the conversation now, later than anything rein
+    /// sent before and saying it supersedes the earlier block; the daemon
+    /// then records the conversation as holding it.
+    /// [`InstructionRefresh::Staged`] says the channel holds the change but
+    /// sends it only with a later turn: the daemon records nothing until the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] for it.
+    /// Adapters whose channel is fixed for the process (Claude Code's append,
+    /// an ACP agent's session field) keep the default, and the daemon's
+    /// in-message update carries the change.
+    async fn refresh_instructions(&mut self, block: &StableInstructions) -> InstructionRefresh {
         let _ = block;
-        false
+        InstructionRefresh::Unchanged
+    }
+
+    /// Hands the session the daemon's live-secret check (council A2). An
+    /// adapter that keeps an instruction block and writes it later asks it at
+    /// every write of that block and withholds one it flags; the daemon's
+    /// next composition leaves the value out and hands over a clean block.
+    /// Adapters that send nothing on their own keep the default.
+    fn guard_instructions(&mut self, guard: InstructionGuard) {
+        let _ = guard;
     }
 
     /// Whether this session was asked to resume a provider conversation and

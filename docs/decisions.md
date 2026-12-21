@@ -18365,8 +18365,12 @@ Antigravity resumes with `session/resume` while a block is due. Claude's MCP ini
   cached block and sends the changed set with the next turn (WP05's "whenever the fp changes");
   OpenCode puts the entry again (a failed PUT turns that off for the session). Either way a set
   re-sent after a compaction or in a refusal's re-send is the current one, never a launch block that
-  was since edited, deleted or found to hold a live secret. A channel that took a changed block
-  answers `true` and the daemon records the conversation on it (`InstructionDelivery::refreshed`).
+  was since edited, deleted or found to hold a live secret. OpenCode's PUT puts the conversation on
+  the changed block at once (`InstructionRefresh::Delivered`, `InstructionDelivery::refreshed`).
+  Codex only stages it (`InstructionRefresh::Staged`, `InstructionDelivery::staged_fp`, never
+  stored): the conversation's record changes when `start_turn` reports the accepted turn that
+  carried it (`InstructionsDelivered`), so a `/compact`, a start that failed, a cancelled write or a
+  restart leaves the earlier delivery standing and a channel-less successor still withdraws it.
   Claude's append and an ACP agent's session field stay fixed per process; rule (a) carries the
   change in the message.
 - *A resume keeps an in-band block of another fingerprint.* Recording a replacing launch clears an
@@ -18384,11 +18388,19 @@ Antigravity resumes with `session/resume` while a block is due. Claude's MCP ini
 - *Live values before composition.* An ACP agent's `op://` values are resolved (and held) before the
   block is composed, and the kept "instructions sent" snapshot is checked against live values again
   before it is written (the patterns already ran on every layer at composition).
+- *Live values at every write.* A block composed before the waits ahead of a prompt (a checkpoint, a
+  file snapshot, a grant) is checked against the live values again under the session lock: one that
+  holds a value registered meanwhile is neither handed to the channel nor put in the message, and the
+  in-band slot is checked once more at the write itself. The session is handed the same check
+  (`InstructionGuard`, `HarnessSession::guard_instructions`); Codex asks it when it builds a due set,
+  before a refusal's re-send and before a capacity retry repeats a held set, withholds a flagged
+  block, reports nothing for it and keeps the set due for the clean block the next prompt hands over.
 - *Composition enforces the stored-layer rules.* A layer over 8 KiB or holding hidden controls is
   left out whole (`InstructionBlockState::DroppedInvalid`), whatever the window; an unreadable row
   is skipped instead of panicking.
 - *Projects and windows.* A cached project is revalidated with git before use (a replaced checkout
-  is resolved again; an answer older than a minute is not trusted when git does not answer), a blank
+  is resolved again; when git does not answer no cached answer is used, however recent, so the
+  folder gets no project layer and a workspace save is refused), a blank
   project layer that turns the global layer off counts, the 5% budget reads the thread's own model's
   window (the learned or proxy one on a first spawn), and the conflict dialog and the merge action
   only act on the revisions and draft the person saw.

@@ -23412,6 +23412,21 @@ impl Inner {
         // without a channel gets the block in the message, and every change
         // after it, an emptied block included.
         let channel_applied = guard.instruction_channel_applied();
+        // The block was composed before the waits above (a checkpoint, a
+        // file snapshot, a grant): a value rein came to hold meanwhile is
+        // caught here (council A2). Such a block is neither handed to the
+        // channel nor put in the message; the next prompt composes without
+        // it. The session also gets the check itself, for what it writes
+        // later on its own (a set due after a compaction, a refused set's
+        // re-send, a capacity retry), each asked at that write.
+        let instruction_session = instruction_session.filter(|current| {
+            self.instructions
+                .get()
+                .is_none_or(|service| !service.holds_live_secret(&current.composed.block))
+        });
+        if let Some(service) = self.instructions.get() {
+            guard.guard_instructions(service.guard());
+        }
         // The live channel is handed the block as it stands now (ADR-244):
         // a set due after a compaction, or a refused set's re-send, never
         // carries one that was since edited, deleted or found to hold a
@@ -23423,19 +23438,34 @@ impl Inner {
                 text: current.composed.block.clone(),
                 fp: current.composed.fp.clone(),
             };
-            if guard.refresh_instructions(&block).await {
-                let mut record = handle.lock().await;
-                record.meta.instructions.refreshed(&block.fp);
-                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                    tracing::warn!(
-                        %error,
-                        thread = %record.meta.thread_id,
-                        "could not record the instructions a channel took"
-                    );
+            match guard.refresh_instructions(&block).await {
+                rein_harness::InstructionRefresh::Unchanged => {}
+                // Only staged (Codex): the conversation holds nothing new
+                // until the adapter reports the turn that carried it, so a
+                // `/compact`, a failed start or a cancelled write leaves the
+                // earlier delivery standing (council A5).
+                rein_harness::InstructionRefresh::Staged => {
+                    handle.lock().await.meta.instructions.staged(&block.fp);
+                    // Kept for "View instructions sent" under its fp; the
+                    // text is checked against the live values at that write.
+                    if let Some(service) = self.instructions.get() {
+                        service.remember_sent(&current.composed);
+                    }
                 }
-                drop(record);
-                if let Some(service) = self.instructions.get() {
-                    service.remember_sent(&current.composed);
+                rein_harness::InstructionRefresh::Delivered => {
+                    let mut record = handle.lock().await;
+                    record.meta.instructions.refreshed(&block.fp);
+                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                        tracing::warn!(
+                            %error,
+                            thread = %record.meta.thread_id,
+                            "could not record the instructions a channel took"
+                        );
+                    }
+                    drop(record);
+                    if let Some(service) = self.instructions.get() {
+                        service.remember_sent(&current.composed);
+                    }
                 }
             }
         }
@@ -23520,6 +23550,7 @@ impl Inner {
             .clone();
         let mut native_history = false;
         let mut memory_went_stale = false;
+        let mut instructions_withheld = false;
         let sent = async {
             let mut inline = None;
             if let Some(history) = history {
@@ -23539,6 +23570,21 @@ impl Inner {
                     turn_bundle.memory = None;
                     memory_went_stale = true;
                 }
+            }
+            // The instruction slot is checked against the live values at
+            // the write, after the last await that could precede it (the
+            // history round trip above, the memory check before it): a
+            // value registered since the block was composed never goes out
+            // in the message (council A2), and the slot is not recorded as
+            // delivered, so the next prompt carries a clean block.
+            if let Some(text) = &turn_bundle.instructions
+                && self
+                    .instructions
+                    .get()
+                    .is_some_and(|service| service.holds_live_secret(text))
+            {
+                turn_bundle.instructions = None;
+                instructions_withheld = true;
             }
             input.text = turn_bundle.apply(&input.text, inline.as_deref());
             let fence = session.cancel.lock().await;
@@ -23595,7 +23641,10 @@ impl Inner {
                     self.instructions_delivered(
                         &handle,
                         current,
-                        instruction_slot.as_ref().map(|(_, key)| key.as_str()),
+                        instruction_slot
+                            .as_ref()
+                            .filter(|_| !instructions_withheld)
+                            .map(|(_, key)| key.as_str()),
                         channel_applied,
                     )
                     .await;

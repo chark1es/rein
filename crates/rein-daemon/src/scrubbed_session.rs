@@ -181,8 +181,15 @@ impl HarnessSession for ScrubbedSession {
         self.inner.system_prompt_snapshot_off()
     }
 
-    async fn refresh_instructions(&mut self, block: &rein_harness::StableInstructions) -> bool {
+    async fn refresh_instructions(
+        &mut self,
+        block: &rein_harness::StableInstructions,
+    ) -> rein_harness::InstructionRefresh {
         self.inner.refresh_instructions(block).await
+    }
+
+    fn guard_instructions(&mut self, guard: rein_harness::InstructionGuard) {
+        self.inner.guard_instructions(guard);
     }
 
     fn opened_new_conversation(&self) -> bool {

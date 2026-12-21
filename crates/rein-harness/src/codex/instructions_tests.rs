@@ -13,9 +13,12 @@ use std::time::Duration;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use crate::{
-    CodexHarness, Harness, HarnessEvent, HarnessInstall, HarnessSession, InstructionsVia,
-    StableInstructions, UserInput,
+    CodexHarness, Harness, HarnessEvent, HarnessInstall, HarnessSession, InstructionGuard,
+    InstructionRefresh, InstructionsVia, StableInstructions, UserInput,
 };
 
 /// The thread id the recorded turn names.
@@ -496,4 +499,178 @@ async fn the_experimental_api_leaves_the_recorded_turn_unchanged() {
     channel.finish().await;
     assert!(shape(&before).iter().any(|event| event == "TextDelta pong"));
     assert_eq!(shape(&before), shape(&after));
+}
+
+fn stable(text: &str, fp: &str) -> StableInstructions {
+    StableInstructions {
+        text: text.into(),
+        fp: fp.into(),
+    }
+}
+
+/// A value built at run time, never a literal (RULES 5).
+fn live_value() -> String {
+    format!("{}-{}", "harbor", "lantern-42")
+}
+
+/// Council A A2: a value rein comes to hold after the block was composed
+/// (while the turn waited for a checkpoint, a snapshot or a grant) keeps the
+/// set out of the frame that is due it. The set stays due, and the clean
+/// block the daemon hands over next goes with the next turn.
+#[tokio::test]
+async fn a_value_registered_before_the_write_keeps_the_set_out_of_the_frame() {
+    let value = live_value();
+    let held = Arc::new(AtomicBool::new(false));
+    let mut run = Run::start(
+        Fake::default(),
+        "0.179.0",
+        Some(stable(
+            &format!("<rein_instructions>The password is {value}.</rein_instructions>"),
+            "fp-held",
+        )),
+        false,
+    )
+    .await;
+    let flag = Arc::clone(&held);
+    let probe = value.clone();
+    run.session.guard_instructions(InstructionGuard::new(move |text| {
+        flag.load(Ordering::SeqCst) && text.contains(&probe)
+    }));
+    // Registered after composition, before the write.
+    held.store(true, Ordering::SeqCst);
+    let first = run.turn("one").await;
+    assert!(delivered(&first).is_empty(), "nothing was delivered");
+    let turns = run.frames("turn/start");
+    assert!(turns[0]["params"].get("additionalContext").is_none());
+    assert_eq!(turns[0]["params"]["input"][0]["text"], "one");
+    assert!(run.session.instruction_channel_applied());
+
+    // The daemon's next composition leaves the value out.
+    assert_eq!(
+        run.session
+            .refresh_instructions(&stable("<rein_core>clean</rein_core>", "fp-clean"))
+            .await,
+        InstructionRefresh::Staged
+    );
+    let second = run.turn("two").await;
+    assert_eq!(
+        delivered(&second),
+        [("fp-clean".to_owned(), InstructionsVia::Channel)]
+    );
+    let turns = run.frames("turn/start");
+    let sent = turns[1]["params"]["additionalContext"]["rein_instructions_1"]["value"]
+        .as_str()
+        .unwrap();
+    assert!(sent.contains("<rein_core>clean</rein_core>"), "{sent}");
+    assert!(
+        !std::fs::read_to_string(&run.log)
+            .unwrap_or_default()
+            .contains(&value),
+        "no frame ever carried the value"
+    );
+    run.finish().await;
+}
+
+/// Council A A2: a value registered between the refused request and its
+/// re-send keeps the block out of the message; nothing is reported.
+#[tokio::test]
+async fn a_value_registered_before_a_refusal_keeps_the_block_out_of_the_re_send() {
+    let value = live_value();
+    let fake = Fake {
+        refuse: true,
+        ..Fake::default()
+    };
+    let mut run = Run::start(
+        fake,
+        "0.179.0",
+        Some(stable(
+            &format!("<rein_instructions>The password is {value}.</rein_instructions>"),
+            "fp-refused",
+        )),
+        false,
+    )
+    .await;
+    // The first check (the set's own frame) is clean; the value is held from
+    // the next one on (the refusal's re-send).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let probe = value.clone();
+    run.session.guard_instructions(InstructionGuard::new(move |text| {
+        counter.fetch_add(1, Ordering::SeqCst) >= 1 && text.contains(&probe)
+    }));
+    let first = run.turn("hello").await;
+    assert!(delivered(&first).is_empty(), "nothing was delivered");
+    assert!(!run.session.instruction_channel_applied());
+    let turns = run.frames("turn/start");
+    assert_eq!(turns.len(), 2, "refused, then re-sent");
+    assert!(turns[0]["params"].get("additionalContext").is_some());
+    let resent = &turns[1]["params"];
+    assert!(resent.get("additionalContext").is_none());
+    assert_eq!(resent["input"][0]["text"], "hello");
+    assert!(!resent.to_string().contains(&value));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    run.finish().await;
+}
+
+/// Council A A5: a changed set is only staged. A `/compact` carries no set,
+/// so nothing reports it; the next plain turn carries it and only that
+/// turn's acceptance reports the delivery the daemon records.
+#[tokio::test]
+async fn a_staged_set_is_reported_only_by_the_turn_that_carries_it() {
+    let mut run = Run::start(
+        Fake::default(),
+        "0.179.0",
+        Some(stable("<rein_core>x</rein_core>", "fp-x")),
+        false,
+    )
+    .await;
+    let first = run.turn("one").await;
+    assert_eq!(
+        delivered(&first),
+        [("fp-x".to_owned(), InstructionsVia::Channel)]
+    );
+    // The layer is cleared, and the person sends `/compact` first.
+    assert_eq!(
+        run.session
+            .refresh_instructions(&stable("<rein_core>emptied</rein_core>", "fp-empty"))
+            .await,
+        InstructionRefresh::Staged
+    );
+    run.session
+        .send(UserInput {
+            text: "/compact".into(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("compact");
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(500), run.events.next()).await
+    {
+        events.push(event);
+    }
+    assert!(delivered(&events).is_empty(), "{events:?}");
+    assert_eq!(run.frames("thread/compact/start").len(), 1);
+    assert_eq!(run.frames("turn/start").len(), 1, "the compaction is no turn/start");
+
+    let second = run.turn("two").await;
+    assert_eq!(
+        delivered(&second),
+        [("fp-empty".to_owned(), InstructionsVia::Channel)]
+    );
+    let turns = run.frames("turn/start");
+    assert!(
+        turns[1]["params"]["additionalContext"]["rein_instructions_1"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("emptied")
+    );
+    // Handing the same block again is not news.
+    assert_eq!(
+        run.session
+            .refresh_instructions(&stable("<rein_core>emptied</rein_core>", "fp-empty"))
+            .await,
+        InstructionRefresh::Unchanged
+    );
+    run.finish().await;
 }
