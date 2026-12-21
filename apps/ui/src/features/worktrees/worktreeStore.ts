@@ -7,7 +7,7 @@ import type {
   WorktreeOrigin,
   WorktreeSettings,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
+import { outcomeUnknown, type ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -142,6 +142,12 @@ export const WORKTREE_SKIP_REASONS = {
     "its repository could not be found",
     "git timed out",
     "registration left in place",
+    // A rename into the trash failed before anything was removed (ADR-208).
+    "could not move the checkout aside",
+    // The folder did not prove to be the registration's own checkout, or
+    // the clear could not be recorded; nothing was removed (ADR-208).
+    "could not confirm the folder is this worktree's checkout",
+    "could not record the clear",
     "the checkout was recreated during the clear",
     "not a registered worktree",
     "is a thread workspace",
@@ -307,6 +313,23 @@ export const worktreeSettingsResource: ScopedResource<WorktreeSettings> = {
 };
 
 /**
+ * How long a clear waits for its answer. The daemon removes one checkout at
+ * a time; one outside rein's folders is deleted in place and only a 30-minute
+ * leak guard bounds that (ADR-208), so a clear can outlast this. Its outcome
+ * is then reconciled ({@link CLEAR_RECONCILE_ATTEMPTS}) instead of guessed.
+ */
+export const CLEAR_TIMEOUT_MS = 600_000;
+
+/**
+ * How many times a clear whose answer never came asks again before it gives
+ * up and lets the person retry.
+ */
+export const CLEAR_RECONCILE_ATTEMPTS = 12;
+
+/** The pause after a reconcile attempt that got no answer either. */
+export const CLEAR_RECONCILE_PAUSE_MS = 5_000;
+
+/**
  * The store for one computer (ADR-159): Settings makes one per connected
  * computer through `storeForComputer`; the module's own exports below are the
  * instance for the computer in front.
@@ -440,10 +463,8 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     patch({ clearing: true, clearError: null, outcome: null, outcomeSource: null });
     try {
       const response = await client.request(
-        // Per-git-call bound is 30 s; a clear of several entries can take longer
-        // than the 60 s listing timeout, so it gets a 10x budget.
         { type: "clear_worktrees", paths, force, bulk },
-        { timeoutMs: 600_000 },
+        { timeoutMs: CLEAR_TIMEOUT_MS },
       );
       if (clientOf() !== client) {
         patch({ clearing: false });
@@ -466,12 +487,55 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
         patch({ clearing: false });
         return;
       }
+      // No answer came: the daemon may still be removing checkouts. Keep the
+      // clear pending (no retry offered meanwhile) until its outcome is known.
+      if (outcomeUnknown(error)) {
+        const settled = await reconcileClear(client);
+        if (clientOf() !== client) {
+          patch({ clearing: false });
+          return;
+        }
+        if (settled) {
+          patch({
+            rows: settled,
+            loaded: true,
+            clearing: false,
+            error: null,
+            clearError: i18n.t("settings:worktrees.clearReconciled"),
+          });
+          return;
+        }
+      }
       const proto = toProtoError(error);
       patch({
         clearing: false,
         clearError: proto.hint ? `${proto.message} ${proto.hint}` : proto.message,
       });
     }
+  }
+
+  /**
+   * Waits until a clear whose answer never came has finished on the daemon,
+   * and returns the rows as they are then; `null` when that could not be
+   * learned. An empty clear removes nothing and waits behind the daemon's
+   * clear lock, so its answer comes only once every earlier clear is done
+   * (every daemon version answers one).
+   */
+  async function reconcileClear(client: ReinClient): Promise<TrackedWorktree[] | null> {
+    for (let attempt = 0; attempt < CLEAR_RECONCILE_ATTEMPTS; attempt += 1) {
+      if (clientOf() !== client) return null;
+      try {
+        const response = await client.request(
+          { type: "clear_worktrees", paths: [], force: false, bulk: false },
+          { timeoutMs: CLEAR_TIMEOUT_MS },
+        );
+        return response.type === "worktrees_cleared" ? response.worktrees : null;
+      } catch (error) {
+        if (!outcomeUnknown(error)) return null;
+        await new Promise((done) => setTimeout(done, CLEAR_RECONCILE_PAUSE_MS));
+      }
+    }
+    return null;
   }
 
   function dismissWorktreeOutcome(): void {

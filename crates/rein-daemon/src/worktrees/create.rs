@@ -17,8 +17,45 @@ use super::settings::{
     WorktreeSettingsStore, expand_location, location_inside_repo, validate_location,
 };
 
-/// How long `git worktree add` and submodule initialisation may take.
+/// How long each short git step of a create may take: probes, the
+/// registration (`git worktree add --no-checkout`, which runs no hook), and
+/// a rollback's removal. The checkout and the submodule update run the
+/// project's own code and are long writes instead ([`LONG_WRITE`]).
 const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The only bound on the checkout (post-checkout hook, LFS smudge) and the
+/// submodule update: a leak guard, not a deadline (ADR-208). A shutdown or an
+/// abandoned request cancels them sooner ([`WorktreeCreator::close_admission`]);
+/// the submodule update's network part keeps its stall limit.
+const LONG_WRITE: Duration = crate::process_tree::LONG_WRITE_CEILING;
+
+/// [`CREATE_TIMEOUT`], or a test's shorter limit on this thread.
+fn step_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = test_hooks::STEP_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    CREATE_TIMEOUT
+}
+
+/// What a long create step's failure says: a cancel, the leak guard and a
+/// hook's leftover process holding git's output are named, any other
+/// failure is git's own message. (A step that succeeded while such a
+/// process held its output is not a failure at all.)
+fn long_step_error(step: &str, error: String) -> String {
+    if git::cancelled(&error) {
+        format!("{step} was cancelled")
+    } else if git::output_held(&error) {
+        format!("{step} failed, and {error}")
+    } else if git::timed_out(&error) {
+        format!(
+            "{step} was still running after {} minutes",
+            LONG_WRITE.as_secs() / 60
+        )
+    } else {
+        error
+    }
+}
 
 /// How long asking the remote for its default branch, or fetching it, may
 /// take. A remote that cannot be reached usually fails much sooner.
@@ -108,7 +145,7 @@ impl ProjectWorktreeOptions {
 /// The remote a start-from-origin fetches: the one the current branch
 /// tracks, else `origin`, else the only remote there is.
 fn origin_remote(repo: &Path) -> Result<String, String> {
-    let remotes = git::run_with_timeout(repo, ["remote"], CREATE_TIMEOUT)
+    let remotes = git::run_with_timeout(repo, ["remote"], step_limit())
         .map_err(|error| format!("could not list the repository's remotes: {error}"))?;
     let remotes: Vec<&str> = remotes
         .lines()
@@ -121,14 +158,14 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
     let tracked = git::run_with_timeout(
         repo,
         ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .ok()
     .and_then(|branch| {
         git::run_with_timeout(
             repo,
             ["config", "--get", &format!("branch.{branch}.remote")],
-            CREATE_TIMEOUT,
+            step_limit(),
         )
         .ok()
     })
@@ -182,7 +219,7 @@ fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
             "--quiet",
             &format!("refs/remotes/{remote}/HEAD"),
         ],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .ok()
     .and_then(|target| {
@@ -250,7 +287,7 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
             "--quiet",
             &format!("{tracking}^{{commit}}"),
         ],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .map_err(|_| format!("the remote `{remote}` has no commit on `{branch}` yet"))?;
     Ok(OriginBase {
@@ -407,6 +444,29 @@ struct PendingWorktrees {
 struct Admission {
     closed: bool,
     active: usize,
+    /// The cancel flag of every create still running its git steps, keyed
+    /// by a per-create number. Closing admission sets them all, so a
+    /// checkout hook that runs for many minutes cannot hold a shutdown
+    /// (ADR-208).
+    running: std::collections::BTreeMap<u64, crate::process_tree::Cancel>,
+    next_running: u64,
+}
+
+/// One create's entry in [`Admission::running`]. Dropping it leaves the set
+/// and sets the flag: a create whose request was abandoned (its future
+/// dropped) ends its long git step and rolls back instead of finishing for
+/// nobody.
+struct RunningCreate {
+    pending: Arc<PendingWorktrees>,
+    id: u64,
+    cancel: crate::process_tree::Cancel,
+}
+
+impl Drop for RunningCreate {
+    fn drop(&mut self) {
+        lock(&self.pending.admission).running.remove(&self.id);
+        self.cancel.cancel();
+    }
 }
 
 /// One in-flight thread-creation admission.
@@ -473,8 +533,32 @@ impl PendingWorktrees {
     }
 
     fn close_admission(&self) {
-        lock(&self.admission).closed = true;
+        let mut admission = lock(&self.admission);
+        admission.closed = true;
+        for cancel in admission.running.values() {
+            cancel.cancel();
+        }
+        drop(admission);
         self.admission_changed.notify_waiters();
+    }
+
+    /// Registers a running create's cancel flag; already set when admission
+    /// is closed.
+    fn running(self: &Arc<Self>) -> RunningCreate {
+        let cancel = crate::process_tree::Cancel::new();
+        let mut admission = lock(&self.admission);
+        if admission.closed {
+            cancel.cancel();
+        }
+        admission.next_running += 1;
+        let id = admission.next_running;
+        admission.running.insert(id, cancel.clone());
+        drop(admission);
+        RunningCreate {
+            pending: Arc::clone(self),
+            id,
+            cancel,
+        }
     }
 
     async fn wait_for_admissions(&self) {
@@ -703,7 +787,7 @@ impl CreatedWorktree {
                     std::ffi::OsStr::new("--force"),
                     self.path.as_os_str(),
                 ],
-                CREATE_TIMEOUT,
+                step_limit(),
             );
             if removed.is_err() {
                 // A locked worktree is a retry, not a reason to forget the
@@ -1219,7 +1303,7 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
     super::git::run_with_timeout(
         repo,
         ["rev-parse", "--verify", reference.as_str()],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .is_ok()
 }
@@ -1236,7 +1320,7 @@ fn branch_points_at(repo: &Path, branch: &str, head: Option<&str>) -> bool {
     super::git::run_with_timeout(
         repo,
         ["rev-parse", "--verify", reference.as_str()],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .is_ok_and(|commit| commit == head)
 }
@@ -1278,7 +1362,7 @@ fn delete_created_branch(repo: &Path, dest: &Path, branch: &str, head: Option<&s
     if !branch_points_at(repo, branch, head) {
         return true;
     }
-    git::run_with_timeout(repo, ["branch", "-D", branch], CREATE_TIMEOUT).is_ok()
+    git::run_with_timeout(repo, ["branch", "-D", branch], step_limit()).is_ok()
 }
 
 /// Creates thread worktrees with this machine's saved settings.
@@ -1345,12 +1429,16 @@ impl WorktreeCreator {
         let prompt = prompt.to_owned();
         let request = request.clone();
         let project_config = self.project_config.clone();
+        // Set by a shutdown, or by dropping this future: the checkout and
+        // submodule steps then end at once and the create rolls back.
+        let running = self.pending.running();
+        let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
             let options = project_config
                 .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
                 .unwrap_or_default();
-            create_blocking_with(
+            let created = create_blocking_cancellable(
                 &workspace,
                 &request,
                 &prompt,
@@ -1359,12 +1447,25 @@ impl WorktreeCreator {
                 dirs::home_dir().as_deref(),
                 base,
                 &options,
-            )
+                &cancel,
+            )?;
+            // Cancelled after the last long step: nobody will adopt this
+            // checkout, so it is rolled back now rather than at the next start.
+            if cancel.is_cancelled() {
+                created.rollback();
+                return Err(CreateError::Failed(
+                    "the worktree setup was cancelled; nothing was kept".to_owned(),
+                ));
+            }
+            Ok(created)
         })
         .await
         .map_err(|error| {
             CreateError::Failed(format!("the worktree setup task failed: {error}"))
         })??;
+        // Finished: leaving the set must not cancel anything that matters
+        // (the blocking steps are done).
+        drop(running);
         created.pending = Some(Arc::clone(&self.pending));
         self.pending.add(created.clone());
         Ok(created)
@@ -1374,7 +1475,9 @@ impl WorktreeCreator {
     ///
     /// Called as soon as the listener stops accepting work. A create that
     /// already passed this gate finishes through adoption or rollback before
-    /// [`Self::drain_admissions`] returns.
+    /// [`Self::drain_admissions`] returns; one still in its checkout or
+    /// submodule update is cancelled, so it rolls back promptly instead of
+    /// holding the shutdown for as long as the project's hook runs (ADR-208).
     pub fn close_admission(&self) {
         self.pending.close_admission();
     }
@@ -1497,6 +1600,33 @@ pub fn create_blocking_with(
     base: WorktreeBase,
     options: &ProjectWorktreeOptions,
 ) -> Result<CreatedWorktree, CreateError> {
+    create_blocking_cancellable(
+        workspace,
+        request,
+        prompt,
+        settings,
+        data_dir,
+        home,
+        base,
+        options,
+        &crate::process_tree::Cancel::new(),
+    )
+}
+
+/// [`create_blocking_with`] whose checkout and submodule update end as soon
+/// as `cancel` is set, rolling the create back (ADR-208).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_blocking_cancellable(
+    workspace: &Path,
+    request: &WorktreeRequest,
+    prompt: &str,
+    settings: &rein_protocol::WorktreeSettings,
+    data_dir: &Path,
+    home: Option<&Path>,
+    base: WorktreeBase,
+    options: &ProjectWorktreeOptions,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<CreatedWorktree, CreateError> {
     let base_branch = options.base_branch.as_deref();
     let moving = matches!(base, WorktreeBase::Moved(_));
     let origin = match base {
@@ -1560,6 +1690,7 @@ pub fn create_blocking_with(
         origin.as_ref(),
         options.submodules,
         moving,
+        cancel,
     )
     .map_err(CreateError::Failed)
 }
@@ -1588,7 +1719,7 @@ fn local_base(repo: &Path, branch: &str) -> Result<OriginBase, String> {
             "--quiet",
             &format!("refs/heads/{branch}^{{commit}}"),
         ],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .map_err(|_| {
         format!(
@@ -1615,6 +1746,7 @@ fn create_at(
     origin: Option<&OriginBase>,
     submodules: rein_protocol::WorktreeSubmodules,
     moving: bool,
+    cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -1625,7 +1757,7 @@ fn create_at(
     // Distinguish "git is missing" from "this is not a repository": both
     // probes fail, but only one is something the person can fix by installing
     // git.
-    if let Err(error) = git::run_with_timeout(workspace, ["--version"], CREATE_TIMEOUT)
+    if let Err(error) = git::run_with_timeout(workspace, ["--version"], step_limit())
         && error.contains("could not run git")
     {
         return Err("git is not installed or could not be run on this host".to_owned());
@@ -1639,7 +1771,7 @@ fn create_at(
     let branches = git::run_with_timeout(
         &repo,
         ["for-each-ref", "--format=%(refname)", "refs/heads"],
-        CREATE_TIMEOUT,
+        step_limit(),
     )
     .map_err(|error| format!("could not list the repository's branches: {error}"))?;
     // Full ref names are requested and the prefix stripped here: git shortens
@@ -1687,7 +1819,7 @@ fn create_at(
             let main_branch = git::run_with_timeout(
                 &repo,
                 ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                CREATE_TIMEOUT,
+                step_limit(),
             )
             .ok();
             if main_branch.as_deref() == Some(named) {
@@ -1757,7 +1889,7 @@ fn create_at(
     let start = origin.filter(|_| created_branch);
     let head = match start {
         Some(origin) => Some(origin.commit.clone()),
-        None => git::run_with_timeout(&repo, ["rev-parse", "HEAD"], CREATE_TIMEOUT).ok(),
+        None => git::run_with_timeout(&repo, ["rev-parse", "HEAD"], step_limit()).ok(),
     };
     let owner = uuid::Uuid::now_v7().simple().to_string();
     // The intent is durable before git changes anything. A kill during the
@@ -1806,7 +1938,7 @@ fn create_at(
                 &dest_text,
                 &origin.commit,
             ],
-            CREATE_TIMEOUT,
+            step_limit(),
         )
     } else if created_branch {
         git::run_with_timeout(
@@ -1819,13 +1951,13 @@ fn create_at(
                 &branch,
                 &dest_text,
             ],
-            CREATE_TIMEOUT,
+            step_limit(),
         )
     } else {
         git::run_with_timeout(
             &repo,
             ["worktree", "add", "--no-checkout", &dest_text, &branch],
-            CREATE_TIMEOUT,
+            step_limit(),
         )
     };
     if let Err(error) = add {
@@ -1886,9 +2018,18 @@ fn create_at(
     // checkout is rolled back through the same verified registration.
     // A move populates this private checkout from the working snapshot
     // directly, with hooks off. Do not run a checkout hook or project setup.
+    //
+    // The checkout runs the project's post-checkout hook and LFS smudge, which
+    // can legitimately take many minutes on a big repository: it has no
+    // deadline but the leak guard, and a cancel ends it (ADR-208).
     if !moving
-        && let Err(error) =
-            git::run_with_timeout(&dest, ["checkout", "--quiet", &branch], CREATE_TIMEOUT)
+        && let Err(error) = {
+            tracing::info!(
+                path = %dest.display(),
+                "checking out the new worktree (with the project's checkout hook)"
+            );
+            checkout(&dest, &branch, cancel)
+        }
     {
         let created = CreatedWorktree {
             registration,
@@ -1916,7 +2057,10 @@ fn create_at(
     if !moving
         && submodules != rein_protocol::WorktreeSubmodules::None
         && dest.join(".gitmodules").is_file()
-        && let Err(error) = init_submodules(&dest, submodules)
+        && let Err(error) = {
+            tracing::info!(path = %dest.display(), "checking out the new worktree's submodules");
+            init_submodules(&dest, submodules, cancel)
+        }
     {
         let created = CreatedWorktree {
             registration,
@@ -2009,7 +2153,7 @@ fn clean_failed_add(
                 std::ffi::OsStr::new("--force"),
                 registration.path.as_os_str(),
             ],
-            CREATE_TIMEOUT,
+            step_limit(),
         )
         .is_ok();
     }
@@ -2034,19 +2178,40 @@ fn clean_failed_add(
 /// (t3code #25700). Retry only that registration failure. A failed checkout
 /// can leave HEAD at the pinned commit with no files, so a second update
 /// might skip checkout and mask the failure that should trigger rollback.
-fn init_submodules(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Result<String, String> {
+///
+/// A long write (ADR-208): clones and checkouts of big submodules (LFS
+/// included) take as long as they take. The network part is bounded by the
+/// stall limit, the rest only by the leak guard and `cancel`.
+fn init_submodules(
+    dest: &Path,
+    mode: rein_protocol::WorktreeSubmodules,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<String, String> {
     let args = submodule_args(dest, mode);
     let default_ssh = git::uses_default_ssh(dest);
-    git::run_write_command(
+    git::run_long_write_command(
         || {
             let mut command = git::network_command(dest, true, default_ssh);
             command.args(&args);
             command
         },
         git::submodule_registration_lock,
-        CREATE_TIMEOUT,
+        cancel,
+        LONG_WRITE,
     )
     .and_then(git::into_text)
+    .map_err(|error| long_step_error("the submodule update", error))
+}
+
+/// `git checkout --quiet <branch>` in the new worktree: the step that runs
+/// the project's post-checkout hook and LFS smudge, as a long write.
+fn checkout(dest: &Path, branch: &str, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
+    let mut command = git::command_in(dest);
+    command.args(["checkout", "--quiet", branch]);
+    git::run_long_write(&mut command, cancel, LONG_WRITE)
+        .and_then(git::into_text)
+        .map(|_| ())
+        .map_err(|error| long_step_error("the checkout (with the project's checkout hook)", error))
 }
 
 /// `git submodule update` with the local-path permission a checkout of a
@@ -2673,7 +2838,7 @@ fn valid_branch(repo: &Path, name: &str) -> Result<bool, String> {
     if name.starts_with('-') {
         return Ok(false);
     }
-    match git::run_with_timeout(repo, ["check-ref-format", "--branch", name], CREATE_TIMEOUT) {
+    match git::run_with_timeout(repo, ["check-ref-format", "--branch", name], step_limit()) {
         Ok(_) => Ok(true),
         // `check-ref-format` reports an invalid name as a plain failure.
         Err(error) if error.contains("could not run git") => Err(error),
@@ -2729,6 +2894,14 @@ pub(crate) mod test_hooks {
     static HOLD_ROLLBACK: Mutex<Option<(PathBuf, Duration)>> = Mutex::new(None);
     static CLAIM_IDENTITY: Mutex<Vec<(PathBuf, Option<super::DirIdentity>)>> =
         Mutex::new(Vec::new());
+
+    thread_local! {
+        /// A shorter limit for a create's short steps on this thread
+        /// ([`super::step_limit`]), so a test can prove the checkout is not
+        /// one of them (ADR-208).
+        pub(crate) static STEP_LIMIT: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// Holds a cleanup of `dest` just before its destructive removal, until a
     /// test releases it. A rollback has already recorded the removal here; a
@@ -4040,6 +4213,347 @@ exec git "$@"
             "the branch the failed add made is removed"
         );
         assert!(!dest.exists(), "the claimed folder is removed");
+    }
+
+    /// Installs an executable `post-checkout` hook with `body`.
+    #[cfg(unix)]
+    fn post_checkout_hook(repo: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Waits for a file a hook writes, then reads it.
+    #[cfg(unix)]
+    fn wait_for_file(path: &Path, limit: Duration) -> String {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && !text.trim().is_empty()
+            {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the process `pid` still exists.
+    #[cfg(unix)]
+    fn alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The project's post-checkout hook is not one of a create's short steps:
+    /// a hook that runs longer than their limit still yields a worktree
+    /// (ADR-208, t3code #23802). Fails on a build that bounds the checkout by
+    /// the step limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_hook_slower_than_the_step_limit_still_creates_the_worktree() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let ran = data.path().join("hook-ran");
+        post_checkout_hook(
+            repo.path(),
+            &format!("sleep 2; echo done > '{}'", ran.display()),
+        );
+        test_hooks::STEP_LIMIT.with(|limit| limit.set(Some(Duration::from_secs(1))));
+        let created = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named("slow/hook".into()),
+            "slow hook",
+            &settings(None),
+            data.path(),
+            None,
+        );
+        test_hooks::STEP_LIMIT.with(|limit| limit.set(None));
+        let created = created.expect("a slow checkout hook finishes");
+        assert!(ran.is_file(), "the hook ran to its end");
+        assert!(
+            created.path.join("README.md").is_file(),
+            "the files are there"
+        );
+        created.keep();
+    }
+
+    /// A cancel during the checkout hook ends git and the hook's own
+    /// processes, and the create leaves no folder, registration or branch.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_during_the_checkout_hook_ends_it_and_leaves_nothing() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let pid_file = data.path().join("hook.pid");
+        post_checkout_hook(
+            repo.path(),
+            &format!("sleep 60 & echo $! > '{}'; wait", pid_file.display()),
+        );
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            "cancel/hook",
+        );
+        let cancel = crate::process_tree::Cancel::new();
+        let create = {
+            let cancel = cancel.clone();
+            let repo = repo.path().to_path_buf();
+            let data = data.path().to_path_buf();
+            std::thread::spawn(move || {
+                create_blocking_cancellable(
+                    &repo,
+                    &WorktreeRequest::Named("cancel/hook".into()),
+                    "cancel",
+                    &settings(None),
+                    &data,
+                    None,
+                    WorktreeBase::Head,
+                    &ProjectWorktreeOptions::default(),
+                    &cancel,
+                )
+            })
+        };
+        let sleeper: libc::pid_t = wait_for_file(&pid_file, Duration::from_secs(30))
+            .trim()
+            .parse()
+            .expect("pid");
+        let cancelled_at = std::time::Instant::now();
+        cancel.cancel();
+        let error = create
+            .join()
+            .expect("create thread")
+            .expect_err("a cancelled create fails");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(20),
+            "the cancel ended the hook at once"
+        );
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive(sleeper) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hook's process survived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            git::list_worktrees(repo.path()).expect("list").is_empty(),
+            "no registration is left behind"
+        );
+        assert!(
+            !branch_exists(repo.path(), "cancel/hook"),
+            "the branch the create made is removed"
+        );
+        assert!(!dest.exists(), "the folder is removed");
+    }
+
+    /// Closing admission (a shutdown) cancels a create still in its checkout
+    /// hook, so the shutdown does not wait for as long as the hook runs.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_admission_cancels_a_create_in_its_checkout_hook() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let started = data.path().join("hook.pid");
+        post_checkout_hook(
+            repo.path(),
+            &format!("echo $$ > '{}'; sleep 60", started.display()),
+        );
+        let creator = Arc::new(WorktreeCreator::new(
+            data.path().to_path_buf(),
+            Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+        ));
+        let admission = creator.admit().expect("admitted");
+        let create = {
+            let creator = Arc::clone(&creator);
+            let repo = repo.path().to_str().expect("utf-8").to_owned();
+            tokio::spawn(async move {
+                creator
+                    .create_for_thread(
+                        &repo,
+                        &WorktreeRequest::Named("closing/hook".into()),
+                        "closing",
+                    )
+                    .await
+            })
+        };
+        let pid_file = started.clone();
+        tokio::task::spawn_blocking(move || wait_for_file(&pid_file, Duration::from_secs(30)))
+            .await
+            .expect("hook started");
+        let closed_at = std::time::Instant::now();
+        creator.close_admission();
+        let error = tokio::time::timeout(Duration::from_secs(20), create)
+            .await
+            .expect("the create ended soon after admission closed")
+            .expect("task")
+            .expect_err("the create was cancelled");
+        assert!(error.contains("was cancelled"), "{error}");
+        assert!(closed_at.elapsed() < Duration::from_secs(20));
+        drop(admission);
+        tokio::time::timeout(Duration::from_secs(5), creator.drain_admissions())
+            .await
+            .expect("drained");
+        assert!(
+            git::list_worktrees(repo.path()).expect("list").is_empty(),
+            "the cancelled create rolled back"
+        );
+    }
+
+    /// Dropping the `create_for_thread` future (a request nobody waits for
+    /// any more) cancels a create still in its checkout hook: the hook ends
+    /// and the create rolls back, leaving no folder, registration or branch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_create_future_cancels_and_rolls_back() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let started = data.path().join("hook.pid");
+        post_checkout_hook(
+            repo.path(),
+            &format!("echo $$ > '{}'; sleep 60", started.display()),
+        );
+        let creator = Arc::new(WorktreeCreator::new(
+            data.path().to_path_buf(),
+            Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+        ));
+        let create = {
+            let creator = Arc::clone(&creator);
+            let repo = repo.path().to_str().expect("utf-8").to_owned();
+            tokio::spawn(async move {
+                creator
+                    .create_for_thread(
+                        &repo,
+                        &WorktreeRequest::Named("dropped/hook".into()),
+                        "dropped",
+                    )
+                    .await
+            })
+        };
+        let pid_file = started.clone();
+        let hook: libc::pid_t =
+            tokio::task::spawn_blocking(move || wait_for_file(&pid_file, Duration::from_secs(30)))
+                .await
+                .expect("hook started")
+                .trim()
+                .parse()
+                .expect("pid");
+        // Aborting the task drops the future mid-await.
+        create.abort();
+        let _ = create.await;
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            "dropped/hook",
+        );
+        let repo_path = repo.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            // The rollback removes the registration and folder, then the
+            // branch it made.
+            while alive(hook)
+                || !git::list_worktrees(&repo_path).expect("list").is_empty()
+                || dest.exists()
+                || branch_exists(&repo_path, "dropped/hook")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dropped create neither ended its hook nor rolled back"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .await
+        .expect("rolled back");
+    }
+
+    /// A cancel during the submodule update ends it (and what it started)
+    /// and rolls the create back.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_during_the_submodule_update_ends_it_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _sub) = repo_with_submodule();
+        let data = tempfile::tempdir().expect("data");
+        let pid_file = data.path().join("update.pid");
+        let wrapper = data.path().join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    *"submodule update"*)
+        sleep 60 &
+        echo $! > '{}'
+        wait
+        exit 1
+        ;;
+esac
+exec git "$@"
+"#,
+                pid_file.display()
+            ),
+        )
+        .expect("wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let branch = "cancel/submodules";
+        let cancel = crate::process_tree::Cancel::new();
+        let create = {
+            let cancel = cancel.clone();
+            let repo = repo.path().to_path_buf();
+            let data = data.path().to_path_buf();
+            std::thread::spawn(move || {
+                git::network_unix_tests::with_git(wrapper, || {
+                    create_blocking_cancellable(
+                        &repo,
+                        &WorktreeRequest::Named(branch.into()),
+                        "cancel",
+                        &settings(None),
+                        &data,
+                        None,
+                        WorktreeBase::Head,
+                        &ProjectWorktreeOptions::default(),
+                        &cancel,
+                    )
+                })
+            })
+        };
+        let sleeper: libc::pid_t = wait_for_file(&pid_file, Duration::from_secs(30))
+            .trim()
+            .parse()
+            .expect("pid");
+        let cancelled_at = std::time::Instant::now();
+        cancel.cancel();
+        let error = create
+            .join()
+            .expect("create thread")
+            .expect_err("a cancelled create fails");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(20));
+        assert!(error.to_string().contains("was cancelled"), "{error}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive(sleeper) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the update's process survived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!branch_exists(repo.path(), branch));
+        assert!(
+            !checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                branch
+            )
+            .exists()
+        );
+        assert!(git::list_worktrees(repo.path()).expect("list").is_empty());
     }
 
     /// With a symlinked location git lists the resolved path; the cleanup still

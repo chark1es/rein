@@ -41,6 +41,17 @@ const GENERATE_TIMEOUT_MS = 40_000;
 export const ACTION_TIMEOUT_MS = 200_000;
 
 /**
+ * The daemon gives a whole commit request one 30-minute budget, shared by its
+ * reads, `git add`'s filters, the commit's hooks and their lock retries
+ * (ADR-208). After the commit lands it only reads the result (a few short
+ * reads), so this waits the budget plus two minutes: a slow pre-commit hook
+ * is reported as its real outcome, never as a client timeout before a commit
+ * that lands later.
+ */
+export const COMMIT_BUDGET_MS = 30 * 60_000;
+export const COMMIT_TIMEOUT_MS = COMMIT_BUDGET_MS + 2 * 60_000;
+
+/**
  * Opening a pull request shares one 220 s budget on the daemon (lookup, push
  * and forge call); this leaves a 20 s transport margin around it.
  */
@@ -84,7 +95,7 @@ export class GitActionsApi {
         ...(expect ? { expect } : {}),
       },
       "git_committed",
-      { timeoutMs: ACTION_TIMEOUT_MS },
+      { timeoutMs: COMMIT_TIMEOUT_MS },
     );
     return response.result;
   }

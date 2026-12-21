@@ -92,7 +92,11 @@ fn run(
         .git_exclude(true)
         .parents(true)
         .max_filesize(Some(MAX_FILE_BYTES))
-        .filter_entry(|entry| entry.file_name() != ".git");
+        // The worktree trash holds checkouts on their way out (ADR-208).
+        .filter_entry(|entry| {
+            entry.file_name() != ".git"
+                && entry.file_name() != crate::worktrees::trash::TRASH_DIR
+        });
     if let Some(glob) = options.glob.as_deref() {
         match ignore::overrides::OverrideBuilder::new(&options.workspace).add(glob) {
             Ok(overrides) => {
@@ -297,6 +301,21 @@ mod tests {
             .search_slice(&matcher, text.as_bytes(), &mut sink)
             .unwrap();
         assert_eq!(sink.matches.len(), 6, "one past the cap, not every line");
+    }
+
+    /// A checkout on its way out of a worktree location is not searched
+    /// (ADR-208).
+    #[test]
+    fn the_worktree_trash_is_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join(".rein-trash").join("0123");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("old.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("live.txt"), "needle\n").unwrap();
+        let rx = spawn("s-trash", options(dir.path(), "needle", 100)).unwrap();
+        let (found, _) = collect(rx);
+        let paths: Vec<_> = found.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(paths, vec!["live.txt"]);
     }
 
     #[test]

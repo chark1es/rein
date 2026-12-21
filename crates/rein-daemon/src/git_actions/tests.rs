@@ -2785,6 +2785,98 @@ mod lock_retry_unix {
     }
 }
 
+/// A commit's hooks (a test suite, lint-staged) and `git add`'s clean filters
+/// are not raced against a three-minute deadline any more: only the long-write
+/// leak guard bounds them (ADR-208, t3code #23802).
+#[test]
+fn staging_and_committing_are_bounded_only_by_the_leak_guard() {
+    assert_eq!(COMMIT_TIMEOUT, crate::process_tree::LONG_WRITE_CEILING);
+}
+
+/// Installs an executable hook `name` with `body`.
+#[cfg(unix)]
+fn install_hook(repo: &Repo, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hooks = repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks dir");
+    let hook = hooks.join(name);
+    std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// Staging and committing share one budget (ADR-208): a clean filter and a
+/// pre-commit hook that each fit the budget alone, but not together, end
+/// the request at the budget instead of each getting its own, so the app's
+/// wait is never outlived by a commit that lands later.
+#[cfg(unix)]
+#[test]
+fn staging_and_committing_share_one_budget() {
+    let repo = Repo::new();
+    repo.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    std::fs::write(repo.path().join(".gitattributes"), "*.txt filter=slow\n").expect("attrs");
+    install_hook(&repo, "pre-commit", "sleep 2");
+    repo.write("a.txt", "changed\n");
+    let head = repo.head();
+
+    COMMIT_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(2500))));
+    let started = std::time::Instant::now();
+    let error = commit_blocking(repo.path(), "Too slow together", true, None)
+        .expect_err("the shared budget ran out");
+    let took = started.elapsed();
+    COMMIT_BUDGET.with(|budget| budget.set(None));
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        took < Duration::from_millis(5000),
+        "bounded by the one budget (plus the stop grace), not one per step: {took:?}"
+    );
+    assert_eq!(repo.head(), head, "nothing was committed");
+
+    // The same work inside a budget that fits both steps lands.
+    COMMIT_BUDGET.with(|budget| budget.set(Some(Duration::from_secs(20))));
+    let done = commit_blocking(repo.path(), "Fits together", true, None);
+    COMMIT_BUDGET.with(|budget| budget.set(None));
+    done.expect("commit");
+    assert_ne!(repo.head(), head);
+}
+
+/// A post-commit hook that leaves a process holding git's output (a
+/// watcher started with `&`) does not turn a commit that landed into a
+/// timeout: the result comes back after the short output wait, with the
+/// new commit (ADR-208).
+#[cfg(unix)]
+#[test]
+fn a_commit_whose_hook_leaves_a_process_holding_the_output_still_succeeds() {
+    let repo = Repo::new();
+    let marker = repo.path().join(".git/helper.pid");
+    install_hook(
+        &repo,
+        "post-commit",
+        &format!("sleep 60 & echo $! > '{}'", marker.display()),
+    );
+    repo.write("a.txt", "changed\n");
+    repo.git(&["add", "a.txt"]);
+    let head = repo.head();
+    crate::process_tree::OUTPUT_WAIT.with(|wait| wait.set(Some(Duration::from_millis(500))));
+    let started = std::time::Instant::now();
+    let result = commit_blocking(repo.path(), "With a watcher", false, None);
+    let took = started.elapsed();
+    crate::process_tree::OUTPUT_WAIT.with(|wait| wait.set(None));
+    if let Some(pid) = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+    {
+        // SAFETY: the helper this test's hook started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    let result = result.expect("the commit landed");
+    assert_eq!(result.subject, "With a watcher");
+    assert_ne!(repo.head(), head);
+    assert!(
+        took < Duration::from_secs(10),
+        "the output wait, not the budget: {took:?}"
+    );
+}
+
 /// Gives `name` an old mtime without changing its content, as a formatter
 /// no-op, a stash and pop, or a branch switch and back would.
 fn touch(repo: &Repo, name: &str) {
