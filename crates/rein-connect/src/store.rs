@@ -275,6 +275,9 @@ pub struct NewPushAlert<'a> {
     pub expires_at: DateTime<Utc>,
     /// One row per registration.
     pub rows: Vec<NewPushRow>,
+    /// The relay process writing it, which clears the finish it marked
+    /// pending for these threads (see [`Store::claim_push_transition`]).
+    pub relay: Option<Uuid>,
 }
 
 /// Whether outbox row `o` still announces something (ADR-219): it names no
@@ -303,6 +306,33 @@ const PUSH_OUTBOX_LIVE: &str = "(cardinality(o.thread_ids) = 0 OR EXISTS (
            WHERE h.machine_id = m.machine_id
            ORDER BY (h.kind = 'host') DESC, h.ordinal ASC, h.created_at ASC, h.id ASC
            LIMIT 1), TRUE))))";
+
+/// How long a thread's later alerts wait behind a finish another relay holds
+/// and has not written yet (ADR-219, amended 2026-12-21). A relay writes its
+/// finish within the group window (a second by default) plus its account
+/// queue; past this the holder is taken to have stopped and the wait ends.
+/// The SQL below spells the same span.
+pub const PUSH_FINISH_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether outbox row `o` must wait (ADR-219, amended 2026-12-21): one of its
+/// threads has a finish a relay marked pending at ingestion and has not
+/// written yet, and the row is not that finish. A finish's later alerts never
+/// overtake it, even when the next turn reached another relay first.
+const PUSH_OUTBOX_HELD: &str = "EXISTS (
+    SELECT 1
+    FROM unnest(o.thread_ids, o.transitions) AS fm(thread_id, transition)
+    JOIN push_thread_states fs ON fs.user_id = o.user_id AND fs.thread_id = fm.thread_id
+    WHERE fs.finish_pending_at > now() - interval '60 seconds'
+      AND fs.finished_transition IS DISTINCT FROM fm.transition)";
+
+/// When a held row (see [`PUSH_OUTBOX_HELD`]) may go at the latest, or NULL
+/// when it is not held.
+const PUSH_OUTBOX_HELD_UNTIL: &str = "(
+    SELECT max(fs.finish_pending_at) + interval '60 seconds'
+    FROM unnest(o.thread_ids, o.transitions) AS fm(thread_id, transition)
+    JOIN push_thread_states fs ON fs.user_id = o.user_id AND fs.thread_id = fm.thread_id
+    WHERE fs.finish_pending_at > now() - interval '60 seconds'
+      AND fs.finished_transition IS DISTINCT FROM fm.transition)";
 
 /// Whether outbox row `o`'s registration may still be sent to: it belongs to
 /// the row's account, is not dead, and its device is the account's and not
@@ -2195,10 +2225,21 @@ impl Store {
         Ok(removed > 0)
     }
 
-    /// Removes a token FCM reported as unregistered or unknown.
-    pub async fn delete_push_device_by_token(&self, token: &str) -> Result<bool> {
-        let removed = sqlx::query("DELETE FROM push_devices WHERE token = $1")
-            .bind(token)
+    /// Removes a registration whose token the provider reported as
+    /// unregistered or unknown.
+    ///
+    /// Only the registration version that was sent (`version`, its
+    /// `updated_at` then) goes: an answer that arrives after the phone
+    /// registered again, with the same token or a new one, never removes the
+    /// newer registration.
+    pub async fn delete_push_device_version(
+        &self,
+        id: Uuid,
+        version: DateTime<Utc>,
+    ) -> Result<bool> {
+        let removed = sqlx::query("DELETE FROM push_devices WHERE id = $1 AND updated_at = $2")
+            .bind(id)
+            .bind(version)
             .execute(&self.pool)
             .await?
             .rows_affected();
@@ -2254,7 +2295,7 @@ impl Store {
         state: &str,
         transition: &str,
     ) -> Result<bool> {
-        self.claim_push_transition(user_id, thread_id, state, transition, false)
+        self.claim_push_transition(user_id, thread_id, state, transition, false, None)
             .await
     }
 
@@ -2272,6 +2313,13 @@ impl Store {
     /// alert is sent only while its transition is still the thread's latest
     /// (a finish: its latest finish), so recording a newer one here, before
     /// the account's delivery worker sees it, already cancels the older alert.
+    ///
+    /// `hold_finish` names the relay process that will write this transition's
+    /// alert when it is a finish (ADR-219, amended 2026-12-21). The finish is
+    /// then marked pending in the same statement, so the thread's later
+    /// alerts, even ones another relay writes first, wait for it
+    /// ([`PUSH_FINISH_HOLD`] at most). A finish nobody will write (stale, or
+    /// no outbox) clears an older mark, which it replaces.
     pub async fn claim_push_transition(
         &self,
         user_id: Uuid,
@@ -2279,18 +2327,28 @@ impl Store {
         state: &str,
         transition: &str,
         durable: bool,
+        hold_finish: Option<Uuid>,
     ) -> Result<bool> {
         let claimed: Option<bool> = sqlx::query_scalar(
             "INSERT INTO push_thread_states
                  (user_id, thread_id, state, transition, updated_at, delivered,
-                  finished_transition)
+                  finished_transition, finish_pending_at, finish_pending_by)
              VALUES ($1, $2, $3, $4, now(), NOT $5,
-                     CASE WHEN $3 IN ('completed', 'failed') THEN $4 END)
+                     CASE WHEN $3 IN ('completed', 'failed') THEN $4 END,
+                     CASE WHEN $3 IN ('completed', 'failed') AND $6::uuid IS NOT NULL
+                          THEN now() END,
+                     CASE WHEN $3 IN ('completed', 'failed') THEN $6::uuid END)
              ON CONFLICT (user_id, thread_id) DO UPDATE
                  SET state = excluded.state, transition = excluded.transition,
                      updated_at = now(), delivered = excluded.delivered,
                      finished_transition = COALESCE(excluded.finished_transition,
-                                                    push_thread_states.finished_transition)
+                                                    push_thread_states.finished_transition),
+                     finish_pending_at = CASE WHEN excluded.finished_transition IS NULL
+                                              THEN push_thread_states.finish_pending_at
+                                              ELSE excluded.finish_pending_at END,
+                     finish_pending_by = CASE WHEN excluded.finished_transition IS NULL
+                                              THEN push_thread_states.finish_pending_by
+                                              ELSE excluded.finish_pending_by END
                  WHERE push_thread_states.transition <> excluded.transition
                     OR ($5 AND NOT push_thread_states.delivered)
              RETURNING true",
@@ -2300,6 +2358,7 @@ impl Store {
         .bind(state)
         .bind(transition)
         .bind(durable)
+        .bind(hold_finish)
         .fetch_optional(&self.pool)
         .await?;
         Ok(claimed.unwrap_or(false))
@@ -2315,6 +2374,16 @@ impl Store {
     /// newer state of its thread already replaced keeps no rows. The
     /// registrations are locked first, so one registration's rows are numbered
     /// in the order their transactions commit.
+    ///
+    /// It is safe to call again after an error (ADR-219, amended 2026-12-21):
+    /// a row id already written is skipped, and an alert whose transitions are
+    /// already marked delivered is not written twice.
+    ///
+    /// A finish a relay marked pending is cleared by that relay's own write of
+    /// the finish or of anything later for its thread (it either went out or
+    /// was replaced in that relay's memory). A finish written after other
+    /// relays already queued the thread's later alerts moves those, still
+    /// unsent, behind itself on each phone, so it keeps its place.
     pub async fn queue_push_alert(&self, alert: NewPushAlert<'_>) -> Result<usize> {
         let mut tx = self.pool.begin().await?;
         let registrations: Vec<Uuid> = alert.rows.iter().map(|row| row.push_device_id).collect();
@@ -2339,6 +2408,24 @@ impl Store {
             .iter()
             .map(|member| member.machine_id)
             .collect();
+        if let Some(relay) = alert.relay
+            && !alert.members.is_empty()
+        {
+            sqlx::query(
+                "UPDATE push_thread_states s
+                    SET finish_pending_at = NULL, finish_pending_by = NULL
+                   FROM unnest($2::text[], $3::text[]) AS m(thread_id, transition)
+                  WHERE s.user_id = $1 AND s.thread_id = m.thread_id
+                    AND s.finish_pending_by = $4
+                    AND (s.finished_transition = m.transition OR s.transition = m.transition)",
+            )
+            .bind(alert.user_id)
+            .bind(&thread_ids)
+            .bind(&transitions)
+            .bind(relay)
+            .execute(&mut *tx)
+            .await?;
+        }
         if !alert.members.is_empty() {
             let delivered: Vec<bool> = sqlx::query_scalar(
                 "SELECT s.delivered FROM push_thread_states s
@@ -2372,11 +2459,12 @@ impl Store {
         }
         let mut ids = Vec::with_capacity(alert.rows.len());
         for row in &alert.rows {
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO push_outbox
                  (id, user_id, push_device_id, thread_key, kind, thread_ids, transitions,
                   machine_ids, dek_nonce, wrapped_dek, nonce, ciphertext, expires_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                 ON CONFLICT (id) DO NOTHING",
             )
             .bind(row.id)
             .bind(alert.user_id)
@@ -2392,8 +2480,11 @@ impl Store {
             .bind(&row.sealed.ciphertext)
             .bind(alert.expires_at)
             .execute(&mut *tx)
-            .await?;
-            ids.push(row.id);
+            .await?
+            .rows_affected();
+            if inserted > 0 {
+                ids.push(row.id);
+            }
         }
         let mut kept = ids.len();
         if !ids.is_empty() {
@@ -2406,6 +2497,29 @@ impl Store {
             .await?
             .rows_affected();
             kept = kept.saturating_sub(dropped as usize);
+        }
+        if kept > 0 && alert.kind == "finished" && !thread_ids.is_empty() {
+            // The thread's later alerts another relay wrote while this finish
+            // was pending wait unsent; each goes behind it, in its old order.
+            let later: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT o.id FROM push_outbox o
+                  WHERE o.user_id = $1 AND o.push_device_id = ANY($2)
+                    AND o.sending_until IS NULL AND o.id <> ALL($3)
+                    AND o.thread_ids && $4::text[]
+                  ORDER BY o.seq",
+            )
+            .bind(alert.user_id)
+            .bind(&registrations)
+            .bind(&ids)
+            .bind(&thread_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for id in later {
+                sqlx::query("UPDATE push_outbox SET seq = DEFAULT WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(kept)
@@ -2426,6 +2540,10 @@ impl Store {
     /// muted by switching its computer off. Rows that fail are deleted first,
     /// as are rows whose send started and never answered (the relay stopped
     /// mid-send, so the provider may have taken it): neither is sent again.
+    /// That clean-up runs even when `platforms` is empty, so a relay with no
+    /// sender still deletes expired rows (PRIVACY.md). A registration whose
+    /// oldest row waits behind a pending finish ([`PUSH_OUTBOX_HELD`]) waits
+    /// as a whole, which keeps its order.
     pub async fn claim_push_sends(
         &self,
         scope: Option<Uuid>,
@@ -2451,7 +2569,8 @@ impl Store {
         let rows = sqlx::query(&format!(
             "WITH heads AS (
                  SELECT DISTINCT ON (o.push_device_id)
-                        o.id, o.push_device_id, o.sending_until, o.next_attempt_at
+                        o.id, o.push_device_id, o.sending_until, o.next_attempt_at,
+                        {PUSH_OUTBOX_HELD} AS held
                  FROM push_outbox o
                  WHERE ($1::uuid IS NULL OR o.user_id = $1)
                  ORDER BY o.push_device_id, o.seq),
@@ -2459,7 +2578,7 @@ impl Store {
                  SELECT h.id FROM heads h
                  JOIN push_devices p ON p.id = h.push_device_id
                  WHERE h.sending_until IS NULL AND h.next_attempt_at <= now()
-                   AND p.platform = ANY($2)
+                   AND NOT h.held AND p.platform = ANY($2)
                  ORDER BY h.next_attempt_at
                  LIMIT $3)
              UPDATE push_outbox o
@@ -2468,6 +2587,7 @@ impl Store {
               WHERE o.id = ready.id AND o.sending_until IS NULL
                 AND p.id = o.push_device_id AND o.expires_at > now()
                 AND {PUSH_OUTBOX_ELIGIBLE} AND {PUSH_OUTBOX_LIVE}
+                AND NOT {PUSH_OUTBOX_HELD}
              RETURNING o.id, o.user_id, o.thread_key, o.kind, o.dek_nonce, o.wrapped_dek,
                        o.nonce, o.ciphertext, o.attempts, o.expires_at,
                        p.id AS p_id, p.user_id AS p_user_id, p.device_id, p.token, p.platform,
@@ -2552,21 +2672,25 @@ impl Store {
 
     /// When this relay should next look at the outbox: the earliest moment a
     /// registration's oldest row on one of `platforms` comes due, or, for a
-    /// row being sent, when its lease runs out.
+    /// row being sent, when its lease runs out. A row waiting behind another
+    /// relay's pending finish is due when that wait ends at the latest; the
+    /// relay that writes the finish sends what follows it itself.
     pub async fn next_push_send_at(&self, platforms: &[&str]) -> Result<Option<DateTime<Utc>>> {
         if platforms.is_empty() {
             return Ok(None);
         }
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(&format!(
             "WITH heads AS (
                  SELECT DISTINCT ON (o.push_device_id)
-                        o.push_device_id, COALESCE(o.sending_until, o.next_attempt_at) AS at
+                        o.push_device_id,
+                        GREATEST(COALESCE(o.sending_until, o.next_attempt_at),
+                                 {PUSH_OUTBOX_HELD_UNTIL}) AS at
                  FROM push_outbox o
                  ORDER BY o.push_device_id, o.seq)
              SELECT min(h.at) FROM heads h
              JOIN push_devices p ON p.id = h.push_device_id
-             WHERE p.platform = ANY($1)",
-        )
+             WHERE p.platform = ANY($1)"
+        ))
         .bind(platforms)
         .fetch_one(&self.pool)
         .await?)
