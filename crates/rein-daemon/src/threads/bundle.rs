@@ -36,10 +36,6 @@ use super::*;
 use crate::instructions::{Composed, InstructionDelivery};
 use crate::memory::MemorySlots;
 
-/// Never equal to a fingerprint (those are hex): a delivery record holding
-/// it means "what was sent in-band may be gone" (DL-61).
-const STALE: &str = "stale";
-
 /// What one plain prompt carries in front of the person's text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Bundle {
@@ -113,20 +109,6 @@ pub(super) fn note_slot(_record: &ThreadRecord) -> Option<String> {
     None
 }
 
-/// The conversation's history was cut (DL-61): an in-band block it was
-/// given may be gone, so the next plain prompt sends the full block again
-/// (rule b). A record that never held one stays as it is: rule (c) decides
-/// for it.
-///
-/// Kept beside the bundle until the instructions module offers the same
-/// helper (it marks a native rewind the same way); then this forwards there.
-pub(super) fn history_cut(delivery: &mut InstructionDelivery) {
-    if delivery.fallback_sent_fp.is_some() {
-        delivery.fallback_sent_fp = Some(STALE.to_owned());
-    }
-    delivery.update_sent = None;
-}
-
 /// The harness compacted the conversation (any harness, auto or manual):
 /// memory session keys move on, so the core tier and the title index are
 /// sent again (`memory_epoch`); Claude re-records its prompt from the
@@ -141,7 +123,9 @@ pub(super) fn compacted(record: &mut ThreadRecord, live: bool) {
             delivery.snapshot_fp = delivery.launch_fp.clone();
         }
     }
-    history_cut(delivery);
+    // An in-band block may be gone (DL-61): the next plain prompt sends it
+    // again; a record that never held one is left to rule (c).
+    delivery.history_cut();
 }
 
 /// What a native fork starts with: the source conversation's record, since
@@ -398,7 +382,7 @@ mod tests {
         let mut delivery = InstructionDelivery::default();
         delivery.delivered(&layer.fp, "k1", false);
         assert_eq!(instruction_slot(&delivery, false, &layer, "k1"), None);
-        history_cut(&mut delivery);
+        delivery.history_cut();
         let again = instruction_slot(&delivery, false, &layer, "k2").unwrap();
         assert!(again.starts_with("<rein_instructions_update"), "{again}");
         assert!(again.contains("Use pnpm."));
@@ -406,7 +390,7 @@ mod tests {
         assert_eq!(instruction_slot(&delivery, false, &layer, "k2"), None);
         // A record that never held an in-band block is left to rule (c).
         let mut never = InstructionDelivery::default();
-        history_cut(&mut never);
+        never.history_cut();
         assert_eq!(never.fallback_sent_fp, None);
     }
 
