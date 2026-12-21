@@ -57,6 +57,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Threads open with far fewer bytes over the relay and cellular.** A thread page, the thread
+  list and a catch-up after a reconnect are now compressed inside the encrypted channel, and the
+  relay carries data as compact binary instead of base64 text. Opening a long thread through
+  rein-connect now moves about a fifth of the data it used to. Older apps, computers and
+  relays keep working with newer ones; they just send the old way (ADR-211).
 - **Long threads open fast, on every device.** Opening a thread you have not read on this device
   now loads its newest 20 turns first; older turns load as you scroll up, behind a quiet **Show
   earlier messages** line. Before, a new phone, a cleared browser or the web app read every event
@@ -130,6 +135,15 @@ All notable changes to rein are recorded here. The format follows
   and Stop ends the wait at once. Only after the fifth try fails does the turn fail, with Codex's
   own words (ADR-212).
 
+- **Looking at Changes no longer makes an agent's `git commit` fail.** Opening the Git status, the
+  commit message or the review pane while an agent staged or committed could make the agent's git
+  fail with "Another git process seems to be running": git's own `git diff` saves its file checks
+  to the index under its lock. rein now reads through a private copy of the index and replaces the
+  real one only for an instant when no other git holds the lock. New worktrees refresh their index
+  once, so later reads stop re-reading every file, and rein's own git never starts Git's automatic
+  garbage collection in your repository; what rein fetches is repacked now and then instead, unless
+  you turned automatic gc off or the repository keeps a multi-pack-index. The reads run no
+  repository hooks and follow your `diff.renames` and `diff.ignoreSubmodules` settings (ADR-207).
 - **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
   `reind update` or an update started from another device: rein retries it up to three times and
   resumes a broken or very slow download where it left off. An agent-tool update that takes longer

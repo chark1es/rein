@@ -15683,6 +15683,96 @@ against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #3710
 - Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
   Terminal.app.
 
+## ADR-207: Reading Changes never takes git's index lock; daemon git never starts auto gc
+
+**Status:** Accepted. Amends ADR-099 (read-only git) and ADR-114 (git status reads).
+
+Porcelain `git diff` against the working tree refreshes stat-dirty entries and saves that refresh
+to `.git/index` under `index.lock`, even with `GIT_OPTIONAL_LOCKS=0` (checked against git 2.47:
+after `touch` on tracked files, `git diff --name-status` and `git diff HEAD --name-status` gave the
+index a new inode; `diff-files`, `diff-index`, `diff --cached` and `status` did not). The thread's
+Git status, the commit-message input and the review pane's branch diff all ran it, so opening them
+while an agent ran `git add` or `git commit` could make the agent's git fail with "Another git
+process seems to be running" after any touch-without-change (a formatter no-op, a stash and pop, a
+branch switch and back). t3code #35770, #14718, #49875, #21341, #41200, #49648.
+
+- **Working-tree reads are plumbing through a private index.** `diff-files` and
+  `diff-index <commit>` never write, but against a stat-stale index they list every touched file.
+  So each read hard-links the index beside it (`<index>.rein-read-<pid>-<n>`), runs
+  `update-index -q --ignore-submodules --refresh` on the link with `GIT_INDEX_FILE`, and reads
+  through it. Git replaces an index by rename, so the refresh lands on a new file and the real
+  index is untouched. The refresh runs with `core.untrackedCache=keep` (after the daemon's own
+  `=false`), `splitIndex.sharedIndexExpire=never`, since the real index keeps naming its shared
+  index, and `core.hooksPath=/dev/null` (`NUL` on Windows): `update-index` runs
+  `post-index-change` after it writes, with `GIT_INDEX_FILE` naming the copy, and porcelain reads
+  ran no hook. Exit 0 and exit 1 (an unmerged entry, after every other entry was refreshed and
+  written) are a refresh; any other exit, or running out of time, leaves the copy as it was, and
+  the read still goes through it unrefreshed. The refresh may use half the read's budget; the reads
+  through the copy get what is left, so together they take no longer than the one porcelain read
+  they replace. A filesystem without hard links gets a copy that keeps the index's mtime, taken
+  from the open file (git re-reads entries stamped in the index's second, so a copy stamped now
+  would hide an edit from that second); when that mtime cannot be kept exactly there is no copy.
+  Porcelain `git diff` is used only when no link or copy can be made (no index yet, a read-only git
+  directory). Porcelain applies `diff.renames` and `diff.ignoreSubmodules` by itself and plumbing
+  does not, so one `git config --get-regexp` per read passes them on: status gets `-M` (or `-C`,
+  or nothing), so a moved file staged with `add -N` is one rename, and every working-tree read gets
+  `--ignore-submodules=<value>` for `untracked`, `dirty` or `all`. Flags are otherwise unchanged
+  (`--relative` follows `-C`'s prefix, as in porcelain).
+- **Stat-only changes are dropped as porcelain drops them.** A refresh keeps a file whose size
+  changed but whose converted content did not (an LF blob rewritten with CRLF under `text=auto`);
+  porcelain re-reads it (`skip_stat_unmatch`) and hides it. Status and the commit's change list
+  read `--raw` and ask one `git hash-object --stdin-paths` for the content id of the listed files,
+  dropping those that match the index or commit side. After a refresh only a file git converts can
+  be listed with unchanged content, so only those are hashed: one `git check-attr --stdin -z` for
+  `text`, `eol`, `crlf`, `filter`, `ident` and `working-tree-encoding`, or every file when
+  `core.autocrlf` is on. Without a refresh every listed regular file is hashed, and each symbolic
+  link's target is compared with its blob (one `cat-file --batch`; Unix only). A file over 16 MiB,
+  past 128 MiB in one read, or a path `hash-object` cannot take literally (it reads paths from the
+  top of the work tree, so each is prefixed with `rev-parse --show-prefix`, C-unquotes a leading
+  `"` and drops a trailing CR, so those and names with a newline are left out) keeps its record.
+  The branch review drops a modified entry that its own `--numstat` (which compares content) left
+  out; a mode-only or binary change is still listed, and the numstat parser splits a record at its
+  first two tabs only, since a path may hold one. `diff --cached` and two-commit diffs stay
+  porcelain: they never refresh.
+- **The refresh is saved now and then.** Without a saved refresh every read re-hashes the touched
+  files. At most every 10 s per index, a refreshed link that git rewrote, at the same size and at
+  most 64 MiB, is swapped in only if it stages exactly what the index stages (`ls-files --stage -v
+  -z -- :/` of both, byte for byte: paths, modes, blobs, stages and tags; an empty or failed
+  listing refuses): create `index.lock` as a hard link of it (which fails if any git holds the
+  lock), check the index is still the version that was linked (size, mtime, inode), and rename the
+  lock over the index; otherwise remove the lock. The lock is held for one link and one rename. A
+  copy is never swapped in.
+- **A new worktree's index is refreshed once.** A checkout writes the index in the same second as
+  most files, so every file is "racily clean" and re-read on every later status and diff. After
+  `checkout --quiet` (and the submodule update) the create runs
+  `update-index -q --refresh --force-write-index`; if that finished within the checkout's second
+  it waits for the next second (unless the clock is 2 s or more off the file timestamps) and runs
+  again, before the agent or a setup script can run git there.
+- **Daemon git never starts Git's auto maintenance.** `git_command` (so the tracker, Git actions,
+  worktree creation and network git) passes `-c gc.auto=0 -c maintenance.auto=false`. A failing
+  `gc --auto` reruns after every fetch and leaves a full-size `tmp_pack_*` each time, and a gc
+  rein starts competes with the agent's own git for `gc.pid` and ref locks at the moment rein makes
+  its worktree. The editor's `read_command` reads never start gc and are unchanged.
+- **What rein's fetch adds is repacked, bounded in time.** After the worktree-creation fetch, on a
+  background thread (which also resolves the common dir), at most hourly per common dir and a day
+  after a failure, one at a time: the check and the reservation share one lock, so of callers
+  released by one fetch exactly one goes ahead. The repository's own `gc.auto` and
+  `gc.autoPackLimit` are the thresholds (git's defaults 6,700 and 50 when unset), read with
+  `read_command`, since daemon git forces `gc.auto=0`; either at 0 or below, or
+  `maintenance.auto=false`, means the owner turned automatic gc off and nothing runs. Past them,
+  run `git repack -d -l -q --geometric=2` (5 min limit). Skipped with a multi-pack-index
+  (`git maintenance`, Scalar), since `-d` drops it and its bitmap, before git 2.41, and, before
+  2.53, in a partial clone, where a geometric repack is known to break. Peak disk use is not
+  capped: with many packs of similar size the repack may rewrite all of them, and the old packs
+  stay until the new one is written.
+
+Not done here: a leftover `<index>.rein-read-*` from a daemon killed mid-read is not swept. A sweep
+keyed on a dead process id cannot tell a live read by another machine's daemon on a shared drive
+from a dead one, and removing a live copy would make that read see an empty index. A
+per-submodule `submodule.<name>.ignore` loses to a set `diff.ignoreSubmodules` in the plumbing
+reads (the option sets git's override flag; porcelain lets the per-submodule setting win). The
+memory crate's project probe keeps its own git setup.
+
 ## ADR-209: File watches send batches with a rescan flag; searches stop when nobody listens; every store shares bounded SQLite settings
 
 **Status:** Accepted (2026-12-19).
@@ -15825,6 +15915,104 @@ change.
   reach the other computer; each device's own resends cannot.
 - Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
   not part of this.
+
+## ADR-211: Bulk frames are compressed inside the Noise channel, and relay data goes binary
+
+**Status:** Accepted (2026-12-20). Ports the technique of t3code #32288 (with #4705 and #32287)
+and #48440 (with #56437, #58409 and #4622).
+
+### Context
+
+Opening a long thread over the relay or a phone's cellular link sent everything at full size.
+WebSocket compression cannot help: what crosses the socket is Noise ciphertext. A `get_thread`
+page (up to 256 KiB of events), `list_threads` (up to 1,000 summaries) and a `subscribe` replay
+went as plain JSON, padded to 256-byte buckets, and on the relay each packet was then base64'd
+(a third larger) and wrapped in a JSON `RelayFrame` that the phone, the relay and the daemon each
+parsed and serialised again. t3code saw a snapshot reach iOS as 1.37 MB that gzip makes 88 KB,
+and moved its sockets to negotiated compression and leaner frames.
+
+### Decision
+
+1. **Compression lives in the session layer, before sealing.** Record flag bit 1 marks a frame
+   that was raw-deflated before it was fragmented; every fragment carries it, and the receiver
+   inflates the reassembled frame (refusing anything that would grow past the 512 KiB frame
+   limit) before delivery, so the application sees exactly the frame that was sent.
+2. **The client says it inflates on every record; the daemon takes it when a path attaches.**
+   Byte 3 of the record header was reserved and is ignored by older decoders; bit 0 now means
+   "this sender inflates compressed frames". Every record a current engine sends sets it. The
+   daemon reads it from the record that opens each path (the `Open` of a two-round-trip handshake,
+   or the proof record of a one-round-trip one) and sets the session's capability under the
+   session lock as the path attaches; later records do not change it. No new control message is
+   needed: an older daemon refuses unknown controls, and an `Open` cannot grow without breaking
+   current decoders.
+3. **An engine that does not inflate never receives a compressed record.** An older engine can
+   take over a session (a rolled-back app restoring a saved ticket, or a 2.7 resume over two
+   round trips) while compressed frames are on their way:
+   - A takeover by a different engine (`Fresh`) resets the window and drops queued output, as
+     before.
+   - A resume that keeps the window (a 2.7 `Legacy` resume, or `Continuing`) by an engine that
+     does not inflate is refused as `SessionExpired` when any unacknowledged record from its
+     receive position on is compressed, and the session ends. The client starts a fresh session
+     and asks again, as it does after any refused resume. A resume past every compressed record
+     is accepted.
+   - A frame compressed while an engine that inflates was attached, but still in the daemon's
+     command queue or overflow when one that does not takes over, is inflated again before it
+     enters the window. Compression is decided when the frame is queued; this check runs under
+     the same lock as the attach.
+   - The daemon never inflates anything a client sends: a compressed record from a client is a
+     protocol error.
+4. **Inflating is bounded per drain.** The receive window and reassembly budgets count bytes as
+   they arrived, so compressed frames held behind a sequence gap could inflate to many times the
+   window when it closes. One drain now hands the application at most 4 MiB of decoded frames
+   (plus one frame of at most 512 KiB); the rest stays queued, still counted against the receive
+   window, and the engine asks for a tick at once to deliver the next drain. A compressed frame
+   whose reassembly would grow past the 512 KiB frame limit is refused before its buffer grows.
+5. **Only server-generated bulk is compressed.** The daemon queues `get_thread` and
+   `list_threads` replies and each replayed event as `Outbound::Bulk`; on a paired session its
+   writer hands them to `SessionSender::send_bulk`, which deflates (level 1) a frame of at least
+   8 KiB that shrinks by at least an eighth. Live events, terminal output, file reads and every
+   reply that can carry a credential go through `send` as before and are never compressed. Each
+   frame is compressed on its own. The local `/ws` socket is never compressed.
+6. **Relay data frames go binary when both ends of a socket can.** A peer adds `binary=1` to its
+   `/relay` URL; the relay then writes that socket's `data` frames as one binary message,
+   `[kind = 1][conn_id length][conn_id][payload]`, and reads binary `data` frames from any socket.
+   A peer sends binary only after the relay has sent it a binary frame, since an older relay
+   refuses binary messages and never sends any. Every other frame stays JSON. The relay decodes
+   each frame into one queue item and each socket's writer encodes it in that socket's form, so a
+   current daemon and an older phone (or the reverse) keep working, transcoded at the relay. Only
+   a client that decodes binary messages asks: the daemon's own relay link uses
+   `ConnectClient::binary_relay_websocket_url`, while the shared `relay_websocket_url` stays
+   JSON-only for JSON clients (the relay CI client, the remote and timing test clients and the
+   Node wasm test client). A binary socket's queue budget charges each data frame its binary size
+   (`payload + conn_id + 2`), not its base64 JSON size.
+7. **Codec.** Raw deflate through `miniz_oxide`: pure Rust, so the same session layer builds for
+   the browser's wasm transport, which only links the inflate half.
+
+### Consequences
+
+- A long thread's first page (258 KiB of transcript JSON, split into two wire chunks) costs the
+  relay 73 KB instead of 373 KB and a direct socket 73 KB instead of 279 KB, in two Noise packets
+  instead of six (`cargo test -p rein-transport --test wire_size -- --ignored --nocapture`). The
+  page is a synthetic corpus (docs prose, source and test output cycled into transcript events),
+  not a recorded thread, so a real transcript may shrink somewhat less. On a 5 Mbit/s, 150 ms
+  cellular link the model puts the page on screen after about 270 ms instead of 750 ms. That
+  figure is modelled (transfer time on that link plus the measured deflate and inflate time), not
+  measured over a real relay; a device test should confirm it.
+- After a rollback that lands while a compressed reply is unacknowledged, the older app starts a
+  fresh session instead of resuming, and asks for the thread again.
+- Compress-then-encrypt lets a frame's length depend on its content (the CRIME/BREACH class).
+  Transcript text, including text a person pasted or a tool returned, can share a compressed page
+  with text an attacker got into the thread; only credential-bearing replies are kept out. What
+  keeps that from being a usable oracle is that each frame is compressed alone, deflate looks back
+  only 32 KiB, sizes are seen in 256-byte buckets, and an observer cannot change the chosen text
+  between fetches: the relay can force a re-fetch by dropping sockets, but every new guess needs a
+  new event in the transcript next to the secret. `docs/transport.md` has the threat-model note.
+- The daemon spends about 1 ms of CPU deflating a 256 KiB page (release build), and the client
+  under 1 ms inflating it natively; the wasm transport takes somewhat longer.
+- A subscribe replay is still one frame per event, so only large replayed events shrink. Batching
+  a replay into page-sized frames would let it compress like a thread page; that needs a client
+  capability and is left for later.
+- The wasm transport grows by the inflate code.
 
 ## ADR-212: Codex turns that fail at capacity are retried in place with empty input
 

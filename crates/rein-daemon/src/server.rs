@@ -1146,7 +1146,7 @@ async fn ws_handler(
     // The token was checked above, on a loopback peer: the same trust
     // boundary as an encrypted session (ADR-151).
     upgrade.on_upgrade(move |socket| {
-        handle_socket(socket, state, SessionOrigin::local_authenticated())
+        handle_socket(socket, state, SessionOrigin::local_authenticated(), None)
     })
 }
 
@@ -1224,7 +1224,8 @@ async fn secure_handler(
                 let mut origin = SessionOrigin::secure(handle.device);
                 origin.device_id = state.devices.device_for_key(&handle.device);
                 let (sender, frames) = handle.into_parts();
-                handle_socket(SecureSocket { sender, frames }, state, origin).await;
+                let bulk = Some(sender.clone());
+                handle_socket(SecureSocket { sender, frames }, state, origin, bulk).await;
             }
             // The path attached to a live session. Its application loop is
             // already running, so there is nothing to start here: returning
@@ -1288,7 +1289,8 @@ pub(crate) async fn serve_secure_link(
             origin.device_key = Some(handle.device);
             origin.device_id = state.devices.device_for_key(&handle.device);
             let (sender, frames) = handle.into_parts();
-            handle_socket(SecureSocket { sender, frames }, state, origin).await;
+            let bulk = Some(sender.clone());
+            handle_socket(SecureSocket { sender, frames }, state, origin, bulk).await;
         }
         Ok(AcceptOutcome::Resumed { session_id }) => {
             tracing::debug!(
@@ -1425,6 +1427,12 @@ pub enum Outbound {
     Binary(Vec<u8>),
     /// A preview tunnel's ack, built when the writer sends it (ADR-205).
     TunnelAck(Arc<TunnelAck>),
+    /// A JSON frame the daemon composed in bulk: a thread page, the thread
+    /// list or a replayed event. Written like [`Outbound::Text`]; on a paired
+    /// session it may be compressed before it is sealed, when the client
+    /// inflates (ADR-211). Never a live delta, and never a frame that carries
+    /// a credential.
+    Bulk(String),
 }
 
 /// A preview tunnel's ack of client bytes its server took (ADR-205).
@@ -1504,6 +1512,9 @@ struct Connection {
     browser_connection: u64,
     /// The device screens this connection watches (ADR-153).
     devices: Arc<crate::devices::ConnectionDevices>,
+    /// The request being answered asked for a thread page or the thread
+    /// list, so its reply goes out as [`Outbound::Bulk`] (ADR-211).
+    bulk_reply: bool,
 }
 
 impl Connection {
@@ -1943,8 +1954,14 @@ pub(crate) fn record_audit(
     }
 }
 
-async fn handle_socket<S, E>(socket: S, state: AppState, origin: SessionOrigin)
-where
+/// `bulk` is the paired session's sender, through which bulk frames may be
+/// compressed before sealing (ADR-211); a plain WebSocket has none.
+async fn handle_socket<S, E>(
+    socket: S,
+    state: AppState,
+    origin: SessionOrigin,
+    bulk: Option<rein_transport::server::SessionSender>,
+) where
     S: Sink<Message, Error = E> + Stream<Item = Result<Message, E>> + Unpin + Send + 'static,
     E: std::fmt::Debug + Send + 'static,
 {
@@ -1965,6 +1982,7 @@ where
         Arc::clone(&notify),
         Arc::clone(&last_seq),
         origin.is_remote(),
+        bulk,
     ));
 
     let viewer_id = state.terminals.next_viewer_id();
@@ -1996,6 +2014,7 @@ where
         )),
         browser_connection: state_browser_connection,
         devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
+        bulk_reply: false,
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -2125,7 +2144,13 @@ async fn ordered_lane(
 ) -> Connection {
     while let Some(message) = frames.recv().await {
         let reply = match message {
-            Message::Text(text) => connection.handle_text(&text).await.map(Outbound::Text),
+            Message::Text(text) => match connection.handle_text(&text).await {
+                Some(reply) => Some(connection.reply_outbound(reply)),
+                None => {
+                    connection.bulk_reply = false;
+                    None
+                }
+            },
             Message::Binary(bytes) => connection.handle_binary(&bytes),
             _ => None,
         };
@@ -2278,6 +2303,12 @@ impl Connection {
         let id = frame.id;
         let reply_id = id;
         let body = frame.body;
+        // A thread page and the thread list are the bulk the daemon composes;
+        // their replies may be compressed on a paired session (ADR-211).
+        self.bulk_reply = matches!(
+            body,
+            ClientRequest::GetThread { .. } | ClientRequest::ListThreads { .. }
+        );
 
         if !self.hello_done && !matches!(&body, ClientRequest::Hello { .. }) {
             return Some(error_frame(
@@ -3905,6 +3936,17 @@ impl Connection {
         self.tx.send(message).await
     }
 
+    /// The queued form of the reply [`Connection::handle_text`] just
+    /// returned: [`Outbound::Bulk`] for a thread page or the thread list,
+    /// [`Outbound::Text`] for anything else (ADR-211).
+    fn reply_outbound(&mut self, reply: String) -> Outbound {
+        if std::mem::take(&mut self.bulk_reply) {
+            Outbound::Bulk(reply)
+        } else {
+            Outbound::Text(reply)
+        }
+    }
+
     /// Serves `Subscribe`: replays the journal after `since_seq`, then goes
     /// live (ADR-003, ADR-094).
     ///
@@ -4023,8 +4065,10 @@ impl Connection {
                         seq: event.seq,
                         event: event.event,
                     };
+                    // A replayed event is bulk the daemon composed, not a
+                    // live delta (ADR-211).
                     if let Ok(text) = serde_json::to_string(&frame)
-                        && self.send(Outbound::Text(text)).await.is_err()
+                        && self.send(Outbound::Bulk(text)).await.is_err()
                     {
                         break 'pages;
                     }
@@ -4093,25 +4137,45 @@ const MAIN_FRAMES_PER_TUNNEL_FRAME: u32 = 4;
 pub const TUNNEL_QUEUE_CAPACITY: usize = 32;
 
 /// Sends one queued message. `Err` means the client stopped reading.
+///
+/// `bulk` is the paired session's sender: an [`Outbound::Bulk`] frame goes
+/// through it, so the transport may compress it before sealing (ADR-211).
+/// It shares the session's one queue with the sink, so order is kept.
 async fn write_outbound<S>(
     sink: &mut futures::stream::SplitSink<S, Message>,
     message: Outbound,
     chunked: bool,
+    bulk: Option<&rein_transport::server::SessionSender>,
 ) -> Result<(), ()>
 where
     S: Sink<Message> + Unpin + Send + 'static,
 {
+    // A paired transport closes on a frame over its limit. Split only there;
+    // the plain loopback path keeps delivering its listings and reads whole.
+    let split = |text: String| {
+        if chunked {
+            chunked_frames(&text, WIRE_CHUNK_BYTES)
+        } else {
+            vec![text]
+        }
+    };
+    let message = match (message, bulk) {
+        (Outbound::Bulk(text), Some(bulk)) => {
+            for frame in split(text) {
+                if bulk
+                    .send_bulk(rein_transport::AppFrame::text(frame))
+                    .is_err()
+                {
+                    return Err(());
+                }
+            }
+            return Ok(());
+        }
+        (message, _) => message,
+    };
     match message {
-        Outbound::Text(text) => {
-            // A paired transport closes on a frame over its limit. Split only
-            // there; the plain loopback path keeps delivering its listings and
-            // reads whole.
-            let frames = if chunked {
-                chunked_frames(&text, WIRE_CHUNK_BYTES)
-            } else {
-                vec![text]
-            };
-            for frame in frames {
+        Outbound::Text(text) | Outbound::Bulk(text) => {
+            for frame in split(text) {
                 let sent =
                     tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
                         .await;
@@ -4144,6 +4208,7 @@ enum Source {
     Overflowed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn writer_loop<S>(
     mut sink: futures::stream::SplitSink<S, Message>,
     mut rx: mpsc::Receiver<Outbound>,
@@ -4152,9 +4217,11 @@ async fn writer_loop<S>(
     notify: Arc<Notify>,
     last_seq: Arc<AtomicU64>,
     chunked: bool,
+    bulk: Option<rein_transport::server::SessionSender>,
 ) where
     S: Sink<Message> + Unpin + Send + 'static,
 {
+    let bulk = bulk.as_ref();
     let mut tunnel_open = true;
     // Main frames sent since the last tunnel frame, while tunnel frames wait.
     let mut main_streak: u32 = 0;
@@ -4195,7 +4262,10 @@ async fn writer_loop<S>(
                 // The connection is ending: what the tunnel queue already holds still
                 // goes, then nothing more.
                 while let Ok(message) = tunnel.try_recv() {
-                    if write_outbound(&mut sink, message, chunked).await.is_err() {
+                    if write_outbound(&mut sink, message, chunked, bulk)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -4216,7 +4286,10 @@ async fn writer_loop<S>(
                 message
             }
         };
-        if write_outbound(&mut sink, message, chunked).await.is_err() {
+        if write_outbound(&mut sink, message, chunked, bulk)
+            .await
+            .is_err()
+        {
             tracing::warn!("client write timed out; closing the connection");
             break;
         }
@@ -5060,6 +5133,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(AtomicU64::new(0)),
             false,
+            None,
         )
         .await;
         let order: Vec<String> = recording
@@ -5079,6 +5153,234 @@ mod tests {
                 "m0", "m1", "m2", "m3", "t0", "m4", "m5", "m6", "m7", "t1", "m8", "m9", "t2", "t3"
             ]
         );
+    }
+
+    /// One end of an in-memory packet link for a paired session.
+    struct MemLink {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rein_transport::server::Link for MemLink {
+        async fn send_packet(
+            &mut self,
+            packet: Vec<u8>,
+        ) -> Result<(), rein_transport::server::LinkError> {
+            self.tx
+                .send(packet)
+                .map_err(|_| rein_transport::server::LinkError::Closed)
+        }
+
+        async fn recv_packet(
+            &mut self,
+        ) -> Result<Option<Vec<u8>>, rein_transport::server::LinkError> {
+            Ok(self.rx.recv().await)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_page_goes_out_compressed_and_in_order_between_text_frames() {
+        use rein_transport::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_transport::keys::DeviceIdentity;
+        use rein_transport::server::{AcceptOutcome, SecureOptions, SecureService};
+
+        // A paired session between the daemon and a current client engine,
+        // over an in-memory link.
+        let device = DeviceIdentity::generate().expect("device");
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().expect("daemon"),
+        )));
+        service.allow(device.public().noise_public);
+        let (a_tx, b_rx) = mpsc::unbounded_channel();
+        let (b_tx, a_rx) = mpsc::unbounded_channel();
+        let mut client_link = MemLink { tx: a_tx, rx: a_rx };
+        let server_link = MemLink { tx: b_tx, rx: b_rx };
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_link)).await }
+        });
+        let session = [41u8; rein_transport::wire::SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        ))
+        .expect("engine");
+        let path = engine.add_path(PathSpec {
+            kind: rein_protocol::TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let sends = |effects: Vec<Effect>| -> Vec<Vec<u8>> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Send { packet, .. } => Some(packet),
+                    _ => None,
+                })
+                .collect()
+        };
+        for packet in sends(engine.on_path_open(path, 10).expect("open")) {
+            client_link.tx.send(packet).expect("send");
+        }
+        let msg2 = client_link.rx.recv().await.expect("message 2");
+        for packet in sends(engine.on_packet(path, &msg2, 20).expect("message 2")) {
+            client_link.tx.send(packet).expect("send");
+        }
+        let Ok(AcceptOutcome::New(handle)) = accept.await.expect("join") else {
+            panic!("a new session");
+        };
+        let (sender, frames) = handle.into_parts();
+        assert!(sender.peer_inflates(), "a current engine inflates");
+
+        // A thread page between two plain frames, through the real writer.
+        let mut page = String::from(r#"{"id":2,"result":{"events":["#);
+        let mut seq = 0u64;
+        while page.len() < 96 * 1024 {
+            page.push_str(&format!(
+                r#"{{"seq":{seq},"event":{{"type":"item_completed","thread_id":"thr_01JX","item":{{"kind":"message","text":"step {seq}: read the file and ran the tests"}}}}}},"#
+            ));
+            seq += 1;
+        }
+        page.push_str("]}}");
+        let (sink, _stream) = futures::StreamExt::split(SecureSocket {
+            sender: sender.clone(),
+            frames,
+        });
+        let (tx, rx) = mpsc::channel(4);
+        // The writer runs until the client has read everything: when it
+        // ends it closes the session.
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            rx,
+            mpsc::channel(1).1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Some(sender.clone()),
+        ));
+        tx.send(Outbound::Text("before".into()))
+            .await
+            .expect("queue");
+        tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
+        tx.send(Outbound::Text("after".into()))
+            .await
+            .expect("queue");
+
+        // The client reads all three in order, and the page cost a fraction
+        // of its size on the wire: it was deflated before it was sealed.
+        let mut wire = 0;
+        let mut delivered = Vec::new();
+        while delivered.len() < 3 {
+            let packet = tokio::time::timeout(Duration::from_secs(10), client_link.rx.recv())
+                .await
+                .expect("a packet in time")
+                .expect("link open");
+            wire += packet.len();
+            for effect in engine.on_packet(path, &packet, 40).expect("packet") {
+                if let Effect::Frame(frame) = effect {
+                    delivered.push(frame);
+                }
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                rein_transport::AppFrame::text("before"),
+                rein_transport::AppFrame::text(page.clone()),
+                rein_transport::AppFrame::text("after"),
+            ]
+        );
+        assert!(
+            wire * 4 < page.len(),
+            "{wire} bytes on the wire for a {} byte page",
+            page.len()
+        );
+        drop(tx);
+        writer.await.expect("the writer ends");
+    }
+
+    #[tokio::test]
+    async fn bulk_without_a_paired_session_is_written_like_any_text_frame() {
+        // The loopback socket has no session to compress in: a bulk frame
+        // goes out as text, split the same way a paired session splits it.
+        let recording = RecordingSink::default();
+        let (sink, _stream) = futures::StreamExt::split(recording.clone());
+        let (tx, rx) = mpsc::channel(4);
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(WIRE_CHUNK_BYTES + 10));
+        tx.send(Outbound::Bulk("small".into()))
+            .await
+            .expect("queue");
+        tx.send(Outbound::Bulk(big.clone())).await.expect("queue");
+        drop(tx);
+        writer_loop(
+            sink,
+            rx,
+            mpsc::channel(1).1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            None,
+        )
+        .await;
+        let texts: Vec<String> = recording
+            .sent
+            .lock()
+            .expect("sent")
+            .iter()
+            .filter_map(|message| match message {
+                Message::Text(text) => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec!["small".to_owned()];
+        expected.extend(chunked_frames(&big, WIRE_CHUNK_BYTES));
+        assert_eq!(texts, expected);
+    }
+
+    #[tokio::test]
+    async fn a_thread_page_and_the_thread_list_are_queued_as_bulk_and_nothing_else_is() {
+        let (_data, state, thread) = replay_fixture().await;
+        let (mut connection, _rx) = replay_connection(&state, 8);
+        let ask = |id: u64, body: ClientRequest| {
+            serde_json::to_string(&ClientFrame { id, body }).expect("frame")
+        };
+        let requests = [
+            (
+                ask(
+                    1,
+                    ClientRequest::ListThreads {
+                        filter: Default::default(),
+                    },
+                ),
+                true,
+            ),
+            (
+                ask(
+                    2,
+                    ClientRequest::GetThread {
+                        thread_id: thread.clone(),
+                        since_seq: 0,
+                        skip_summaries: false,
+                        tail_turns: None,
+                        before_seq: None,
+                    },
+                ),
+                true,
+            ),
+            (ask(3, ClientRequest::ListHosts), false),
+            (ask(4, ClientRequest::Ping), false),
+        ];
+        for (text, bulk) in requests {
+            let reply = connection.handle_text(&text).await.expect("a reply");
+            match connection.reply_outbound(reply) {
+                Outbound::Bulk(_) => assert!(bulk, "{text} was queued as bulk"),
+                Outbound::Text(_) => assert!(!bulk, "{text} was not queued as bulk"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     /// One machine's snapshot at connect's caps: a 160-credential proxy pool
@@ -5214,6 +5516,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(AtomicU64::new(0)),
             true,
+            None,
         ));
         for frame in [&reply, &pushed, &after] {
             tx.send(Outbound::Text(frame.clone())).await.expect("queue");
@@ -5383,6 +5686,7 @@ mod tests {
                 MemorySocket { inbound, outbound },
                 state.clone(),
                 SessionOrigin::local_authenticated(),
+                None,
             ));
             let mut socket = Self {
                 to_daemon,
@@ -5720,6 +6024,7 @@ mod tests {
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
             browser_connection: state.browser_agent.connection_id(),
             devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
+            bulk_reply: false,
         };
         (connection, rx)
     }
@@ -5853,7 +6158,7 @@ mod tests {
                             return id;
                         }
                     }
-                    Some(Outbound::Binary(_) | Outbound::TunnelAck(_)) => {}
+                    Some(Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_)) => {}
                     None => panic!("the connection closed"),
                 }
             }
@@ -6049,7 +6354,9 @@ mod tests {
             loop {
                 tokio::select! {
                     answer = &mut replay => break answer.expect("join").expect("subscribe"),
-                    Some(Outbound::Text(text)) = rx.recv() => {
+                    // A replayed event is queued as bulk (ADR-211): one
+                    // queued as a plain frame is not counted.
+                    Some(Outbound::Bulk(text)) = rx.recv() => {
                         if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
                             seqs.push(seq);
                         }
@@ -6089,7 +6396,7 @@ mod tests {
     fn queued_seqs(rx: &mut mpsc::Receiver<Outbound>) -> Vec<u64> {
         let mut seqs = Vec::new();
         while let Ok(message) = rx.try_recv() {
-            if let Outbound::Text(text) = message
+            if let Outbound::Text(text) | Outbound::Bulk(text) = message
                 && let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text)
             {
                 seqs.push(seq);
@@ -6129,7 +6436,8 @@ mod tests {
         // lock held while streaming, it would wait for a replay that cannot
         // finish, and the guard fails the test instead of letting it hang.
         let mut seqs = Vec::new();
-        if let Some(Outbound::Text(text)) = within("the first replay frame", rx.recv()).await
+        if let Some(Outbound::Text(text) | Outbound::Bulk(text)) =
+            within("the first replay frame", rx.recv()).await
             && let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text)
         {
             seqs.push(seq);
@@ -6145,7 +6453,7 @@ mod tests {
             loop {
                 tokio::select! {
                     answer = &mut replay => break answer.expect("join").expect("subscribe"),
-                    Some(Outbound::Text(text)) = rx.recv() => {
+                    Some(Outbound::Text(text) | Outbound::Bulk(text)) = rx.recv() => {
                         if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
                             seqs.push(seq);
                         }
@@ -6705,7 +7013,7 @@ mod tests {
         within("the expected frame", async {
             let mut seqs = Vec::new();
             while let Some(message) = rx.recv().await {
-                if let Outbound::Text(text) = message
+                if let Outbound::Text(text) | Outbound::Bulk(text) = message
                     && let Ok(ServerFrame::Event { seq: sent, .. }) = serde_json::from_str(&text)
                 {
                     seqs.push(sent);
@@ -6821,7 +7129,7 @@ mod tests {
         let mut seqs = Vec::new();
         while seqs.len() < 30 {
             match within("a held frame", rx.recv()).await.expect("frame") {
-                Outbound::Text(text) => {
+                Outbound::Text(text) | Outbound::Bulk(text) => {
                     if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
                         seqs.push(seq);
                     }

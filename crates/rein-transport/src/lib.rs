@@ -12,6 +12,9 @@
 //!   not the socket, assigns sequence numbers, a path switch cannot drop or
 //!   duplicate an application frame.
 //!
+//! - [`compress`] deflates server-generated bulk frames inside the Noise
+//!   channel, for a peer that says it inflates them (ADR-211).
+//!
 //! The core is a synchronous, clock-injected state machine so it compiles to
 //! `wasm32-unknown-unknown` and can be tested without real sockets. Native
 //! async plumbing lives behind the `native` feature; the wasm wrapper is a
@@ -19,6 +22,7 @@
 
 #![deny(missing_docs)]
 
+pub mod compress;
 pub mod engine;
 pub mod keys;
 pub mod noise;

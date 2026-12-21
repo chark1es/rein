@@ -273,7 +273,7 @@
       "hint": "Check that the daemon is running, then reconnect."
     },
     "relayBinary": {
-      "message": "The relay sent a binary frame; only JSON is expected.",
+      "message": "The relay sent a binary frame rein couldn't read.",
       "hint": "Check that the daemon is running, then reconnect."
     },
     "plaintext": {

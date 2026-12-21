@@ -53,6 +53,9 @@ hex = "0.4.3"
 hkdf = "0.12.4"
 iana-time-zone = "0.1.64"
 minisign-verify = "0.3.0"
+# Raw deflate for bulk frames inside the Noise channel (ADR-211); pure Rust, so
+# it also builds for the wasm transport.
+miniz_oxide = "0.9.1"
 semver = "1.0.28"
 tar = "0.4.46"
 js-sys = "0.3.81"

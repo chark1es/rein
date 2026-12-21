@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
-
+import { decodeBinaryRelayData, encodeBinaryRelayData } from "./relayFrames";
 import {
   ACTIVE_TICK_WINDOW_MS,
   createSecureTransportFactory,
@@ -322,7 +322,7 @@ describe("secure transport cancellation", () => {
       mints[1]?.("wss://relay.invalid/second");
       await flush();
 
-      expect(FakeSocket.opened).toEqual(["wss://relay.invalid/second"]);
+      expect(FakeSocket.opened).toEqual(["wss://relay.invalid/second?binary=1"]);
       replacement.close();
     } finally {
       Object.defineProperty(globalThis, "WebSocket", {
@@ -888,7 +888,7 @@ describe("secure transport while every path is down", () => {
       expect(core.calls).toContainEqual(["path_closed", 1, expect.any(String), expect.any(Number)]);
       (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
       (core.callbacks.redial as (index: number) => void)(1);
-      await waitFor(() => FakeSocket.opened.includes("wss://relay.invalid/relay"));
+      await waitFor(() => FakeSocket.opened.includes("wss://relay.invalid/relay?binary=1"));
     });
   });
 
@@ -970,8 +970,8 @@ describe("secure transport while every path is down", () => {
       const second = FakeSocket.instances[1] as FakeSocket;
       second.accept();
       expect(FakeSocket.opened).toEqual([
-        "wss://relay.invalid/relay?attempt=1",
-        "wss://relay.invalid/relay?attempt=2",
+        "wss://relay.invalid/relay?attempt=1&binary=1",
+        "wss://relay.invalid/relay?attempt=2&binary=1",
       ]);
       const connId = (socket: FakeSocket) =>
         (JSON.parse(String(socket.sent[0])) as { conn_id: string; kind: string }).conn_id;
@@ -1641,6 +1641,50 @@ describe("secure transport and the relay", () => {
       });
       expect(core.calls.some(([name]) => name === "path_closed")).toBe(false);
       expect(frames).toEqual([]);
+    });
+  });
+
+  it("reads binary data frames and sends its own in binary only once the relay has", async () => {
+    await withSockets(async () => {
+      start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.relay-binary"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay?access_token=t",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      // The socket asks for binary data frames on the minted URL.
+      expect(socket.url).toBe("wss://relay.invalid/relay?access_token=t&binary=1");
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      const open = JSON.parse(String(socket.sent[0])) as { conn_id: string; kind: string };
+      expect(open.kind).toBe("open");
+      const packet = core.callbacks.packet as (index: number, bytes: Uint8Array) => void;
+
+      // Until the relay has sent binary, our data goes as JSON: an older
+      // relay refuses binary messages.
+      packet(0, Uint8Array.of(1, 2, 3));
+      const json = JSON.parse(String(socket.sent.at(-1))) as { kind: string; payload: string };
+      expect(json.kind).toBe("data");
+
+      // A binary data frame for this socket reaches the engine as is.
+      const incoming = encodeBinaryRelayData(open.conn_id, Uint8Array.of(9, 8, 7));
+      socket.onmessage?.({ data: (incoming as Uint8Array).slice().buffer });
+      const received = core.calls.filter(([name]) => name === "receive");
+      expect(received).toHaveLength(1);
+      expect(Array.from(received[0]?.[2] as Uint8Array)).toEqual([9, 8, 7]);
+
+      // From then on our data goes in binary too.
+      packet(0, Uint8Array.of(4, 5, 6));
+      const sent = socket.sent.at(-1);
+      expect(sent).toBeInstanceOf(Uint8Array);
+      const decoded = decodeBinaryRelayData(sent as Uint8Array);
+      expect(decoded?.connId).toBe(open.conn_id);
+      expect(Array.from(decoded?.payload ?? [])).toEqual([4, 5, 6]);
+
+      // Another connection's binary frame is not ours.
+      const other = encodeBinaryRelayData("someone-else", Uint8Array.of(1));
+      socket.onmessage?.({ data: (other as Uint8Array).slice().buffer });
+      expect(core.calls.filter(([name]) => name === "receive")).toHaveLength(1);
     });
   });
 

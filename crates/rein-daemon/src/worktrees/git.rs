@@ -14,6 +14,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+mod index_refresh;
+mod repack;
+
+#[cfg(test)]
+pub(crate) use index_refresh::hold_swaps;
+pub(crate) use index_refresh::{ReadIndex, content_changes, refresh_new_checkout, refreshed_index};
+pub(crate) use repack::repack_fetched_objects_when_due;
+
 /// Deadline for every git call the observation watcher makes.
 ///
 /// Observation runs on the same loop as every thread's events, so one wedged
@@ -473,12 +481,29 @@ fn command(dir: &Path) -> Command {
 /// Every daemon git built here carries [`NO_MONITOR_CONFIG`], so no status,
 /// diff, commit-input read, thread move or subagent finalize can run a
 /// repository's own filesystem-monitor command.
+///
+/// It also carries [`NO_AUTO_MAINTENANCE_CONFIG`]: no daemon fetch, commit or
+/// worktree add starts Git's own `gc --auto` in someone's repository.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new(program());
     sanitize(&mut command);
-    command.stdin(Stdio::null()).args(NO_MONITOR_CONFIG);
+    command
+        .stdin(Stdio::null())
+        .args(NO_MONITOR_CONFIG)
+        .args(NO_AUTO_MAINTENANCE_CONFIG);
     command
 }
+
+/// Config for every daemon git ([`git_command`]): never start Git's automatic
+/// maintenance (t3code #41200, ADR-207). A failing `gc --auto` (a repository
+/// with missing objects, say) reruns after every fetch and leaves a full-size
+/// `tmp_pack_*` behind each time, and a gc rein starts competes with the
+/// agent's own git for `gc.pid` and the ref locks, at the moment rein creates
+/// the worktree that agent is about to use. The person's and the agents' own
+/// git still run it; what rein's fetches add is packed by
+/// [`repack_fetched_objects_when_due`].
+pub(crate) const NO_AUTO_MAINTENANCE_CONFIG: [&str; 4] =
+    ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
 /// Config for every daemon git, whichever constructor built it
 /// ([`git_command`], [`command`], [`read_command`]): a repository's own
@@ -672,10 +697,11 @@ where
 
 /// [`run_bytes_with_timeout`] with `GIT_INDEX_FILE` pointed at a scratch index.
 ///
-/// Only the checkpoint capture needs this: it stages the whole worktree in a
-/// copy of the real index, so the checkout's own index and lock are never
+/// The checkpoint capture stages the whole worktree in a copy of the real
+/// index, and the working-tree reads go through a refreshed private copy
+/// ([`refreshed_index`]), so the checkout's own index and lock are never
 /// touched.
-fn run_bytes_with_index(
+pub(crate) fn run_bytes_with_index(
     dir: &Path,
     index: &Path,
     args: &[&str],
