@@ -107,6 +107,14 @@ describe("phone.css", () => {
     const imports = [...globals.matchAll(/@import "\.\/([a-z]+)\.css";/g)].map((match) => match[1]);
     expect(imports.at(-1)).toBe("phone");
   });
+
+  it("leaves the lazily loaded memory screens to memory.css", () => {
+    // memory.css loads with the memory screens, after phone.css, so a tie
+    // would go to memory.css: their phone rules live there instead.
+    const globals = readFileSync(new URL("./globals.css", import.meta.url), "utf8");
+    expect(code(globals)).not.toMatch(/@import "\.\/memory\.css"/);
+    expect(code(phone)).not.toMatch(/\.q-mem-/);
+  });
 });
 
 describe("the phone draft", () => {

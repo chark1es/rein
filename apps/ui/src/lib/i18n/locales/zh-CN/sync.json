@@ -20,7 +20,7 @@
     "needs_update": "这台电脑使用的 rein-connect 需要更新才能同步记忆。",
     "off": "你的账户已关闭同步。"
   },
-  "waiting_other": "{{count}} 项更改等待同步",
+  "waiting_other": "{{count, number}} 项更改等待同步",
   "syncNow": "立即同步",
   "memoryOff": "这台电脑已关闭记忆，因此这里只同步指令和项目。",
   "thisKey": "这台电脑的密钥",
@@ -53,8 +53,8 @@
     "project": "项目",
     "prompt": "指令"
   },
-  "unreadable_other": "来自其他电脑的 {{count}} 项更改暂时无法打开。收到密钥后会再试。",
-  "detached_other": "{{count}} 条笔记和指令层属于你在这台电脑上用过的另一个账户。",
+  "unreadable_other": "来自其他电脑的 {{count, number}} 项更改暂时无法打开。收到密钥后会再试。",
+  "detached_other": "{{count, number}} 条笔记和指令层属于你在这台电脑上用过的另一个账户。",
   "copyIn": "把我的记忆复制到这个账户",
   "copied": "已复制。今后它会与这个账户同步。",
   "restored": "“{{title}}”已恢复，因为它在 {{computer}} 上被编辑过。",

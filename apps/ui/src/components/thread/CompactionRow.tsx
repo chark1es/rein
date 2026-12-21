@@ -11,8 +11,9 @@ import { ChevronRightIcon, LayersIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { Checkpoint, CompactionRecord, CompactionTrigger } from "@/gen";
+import type { Checkpoint, CheckpointFileRole, CompactionRecord, CompactionTrigger } from "@/gen";
 import { formatTokens } from "@/lib/format";
+import { formatList } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 import "@/styles/compaction.css";
@@ -28,6 +29,12 @@ const TRIGGER_KEYS = {
   import: "compaction.trigger.import",
   lost: "compaction.trigger.lost",
 } as const satisfies Record<CompactionTrigger, string>;
+
+const ROLE_KEYS = {
+  edited: "compaction.role.edited",
+  created: "compaction.role.created",
+  read: "compaction.role.read",
+} as const satisfies Record<CheckpointFileRole, string>;
 
 /** The row's one line, in the active language. */
 export function compactionTitle(t: TFunction<"thread">, record: CompactionRecord): string {
@@ -94,7 +101,7 @@ function CheckpointList({ checkpoint }: { checkpoint: Checkpoint }) {
       lines: checkpoint.files.map((file) =>
         file.adds > 0 || file.dels > 0
           ? `${file.path} +${file.adds} -${file.dels}`
-          : `${file.path} (${file.roles.join(", ")})`,
+          : `${file.path} (${formatList(file.roles.map((role) => t(ROLE_KEYS[role])))})`,
       ),
     },
   ].filter((section) => section.lines.length > 0);

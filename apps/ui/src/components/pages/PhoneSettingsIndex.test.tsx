@@ -54,6 +54,7 @@ describe("Phone Settings list", () => {
       "Auto-resume",
       "Forges",
       "Instructions",
+      "Sync",
       "Secrets",
       "Labs",
       "MCP servers",
