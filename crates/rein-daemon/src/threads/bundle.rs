@@ -117,18 +117,28 @@ pub(super) fn instruction_slot_for(
 
 /// The checkpoint slot (ADR-245), with the mark its acceptance records.
 ///
+/// - A `/` command carries nothing and takes nothing: a fresh session's
+///   checkpoint (and the history behind it) and an owed one wait for the
+///   next plain prompt.
 /// - A fresh session that owes the thread's history is a rein compaction:
 ///   its full checkpoint goes ahead of the history (with the switch `on`),
-///   and its record is journaled once the message is accepted, plain or not.
+///   and its record is journaled once the message is accepted.
 /// - After a native compaction, the next plain message carries the
 ///   checkpoint it owes: a delta of what the harness's summary left out, or
-///   the full checkpoint when none was visible.
+///   the full checkpoint when none was visible. One still being built is
+///   left owed ([`Inner::ensure_owed_checkpoint`] waits for it first).
+/// - A debt is paid without a block when there is nothing left to say, or
+///   when the switch was turned off since (the row's debt included): a
+///   stale checkpoint never lands hours later.
 pub(super) fn checkpoint_slot(
     record: &ThreadRecord,
     plain: bool,
     on: bool,
     redactor: Option<&crate::mcp_server::Redactor>,
 ) -> (Option<String>, Option<checkpoints::CheckpointMark>) {
+    if !plain {
+        return (None, None);
+    }
     if let Some(fresh) = record
         .compaction
         .fresh
@@ -139,25 +149,33 @@ pub(super) fn checkpoint_slot(
             id: fresh.record.id.clone(),
             fresh: true,
         };
-        return (fresh.block.clone().filter(|_| plain && on), Some(mark));
+        return (fresh.block.clone().filter(|_| on), Some(mark));
     }
-    if !plain || !on {
-        return (None, None);
-    }
-    let Some(owed) = record.compaction.owed.as_ref() else {
-        return (None, None);
+    let paid = |id: &str| {
+        Some(checkpoints::CheckpointMark {
+            id: id.to_owned(),
+            fresh: false,
+        })
     };
-    let kind = crate::compaction::render::kind_for(owed);
-    match crate::compaction::render::render(owed, kind, redactor) {
-        Some(block) => (
-            Some(block),
-            Some(checkpoints::CheckpointMark {
-                id: owed.id.clone(),
-                fresh: false,
-            }),
-        ),
-        None => (None, None),
+    let Some(owed) = record.compaction.owed.as_ref() else {
+        // A debt only the row names (a restart) is read back while the
+        // switch is on; with it off, this prompt pays it.
+        return match record.meta.instructions.checkpoint_owed.as_deref() {
+            Some(id) if !on => (None, paid(id)),
+            _ => (None, None),
+        };
+    };
+    if !on {
+        return (None, paid(&owed.id));
     }
+    if owed.checkpoint.is_none() {
+        return (None, None);
+    }
+    let kind = crate::compaction::render::kind_for(owed);
+    (
+        crate::compaction::render::render(owed, kind, redactor),
+        paid(&owed.id),
+    )
 }
 
 /// The note slot: the memory nudge (ADR-246), with the compaction epoch its

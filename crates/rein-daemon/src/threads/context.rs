@@ -210,6 +210,11 @@ impl Inner {
     /// Writes the `/compact` and holds the deadline. A write that fails, a
     /// Stop that came first, or a compaction still running at the deadline
     /// ends in [`Self::overflow_compact_fallback`].
+    ///
+    /// The deadline is one absolute instant from the moment the compaction
+    /// is asked for: waiting for the session and cancel locks and the write
+    /// itself count against it, and a write still blocked at the deadline is
+    /// dropped (its guards with it) so the fallback can run.
     async fn run_overflow_compact(
         self: Arc<Self>,
         handle: ThreadHandle,
@@ -217,33 +222,39 @@ impl Inner {
         turn: Arc<TurnDispatch>,
         session: SharedSession,
     ) {
-        let written = {
+        let deadline = tokio::time::Instant::now() + self.overflow_compact_deadline();
+        let write = async {
             let mut guard = session.lock().await;
             // The same fence a prompt write takes: a Stop is ordered either
             // before the write (the turn settles interrupted) or after it,
             // where its cancel reaches the running compaction.
             let fence = session.cancel.lock().await;
             if turn.state() != DispatchState::Claimed {
-                false
-            } else {
-                let sent = guard
-                    .send(rein_harness::UserInput {
-                        text: checkpoints::compact_prompt(None),
-                        attachments: Vec::new(),
-                    })
-                    .await;
-                drop(fence);
-                match sent {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::info!(%error, "could not ask the harness to compact; starting a fresh session");
-                        false
-                    }
+                return false;
+            }
+            let sent = guard
+                .send(rein_harness::UserInput {
+                    text: checkpoints::compact_prompt(None),
+                    attachments: Vec::new(),
+                })
+                .await;
+            drop(fence);
+            match sent {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::info!(%error, "could not ask the harness to compact; starting a fresh session");
+                    false
                 }
             }
         };
-        if written {
-            tokio::time::sleep(self.overflow_compact_deadline()).await;
+        match tokio::time::timeout_at(deadline, write).await {
+            Ok(true) => tokio::time::sleep_until(deadline).await,
+            Ok(false) => {}
+            Err(_) => {
+                tracing::info!(
+                    "the harness did not take the /compact in time; starting a fresh session"
+                );
+            }
         }
         self.overflow_compact_fallback(&handle, generation, &turn, &session)
             .await;
@@ -280,10 +291,23 @@ impl Inner {
                 TurnEnd::new(TurnStatus::Interrupted, Usage::default())
             }
             DispatchState::Claimed => {
+                // The harness's compaction never finished: its row ends now,
+                // before the session it ran in is retired (ADR-245).
+                self.close_running_compaction_now(
+                    &mut record,
+                    rein_protocol::CompactionStatus::Failed,
+                    Some("the compaction did not finish in time"),
+                )
+                .await;
                 match self.recover_context(&mut record, generation, turn).await {
                     Ok(true) => {
                         drop(record);
-                        let _ = session.lock().await.shutdown().await;
+                        // The new session does not wait for the hung one:
+                        // its shutdown may wait on a write still stuck in it.
+                        let session = Arc::clone(session);
+                        tokio::spawn(async move {
+                            let _ = session.lock().await.shutdown().await;
+                        });
                         self.spawn_session(handle.clone());
                         return;
                     }
@@ -327,6 +351,14 @@ impl Inner {
             return Some(OverflowEnd::Stopped);
         }
         if status != TurnStatus::Completed || !armed.compacted || !record.session.is_live(session) {
+            // The compaction cut nothing: its row ends failed before the
+            // turn moves to a fresh session (ADR-245).
+            self.close_running_compaction_now(
+                record,
+                rein_protocol::CompactionStatus::Failed,
+                Some("the compaction did not finish"),
+            )
+            .await;
             return Some(OverflowEnd::Fallback(turn, armed.message));
         }
         match turn.recover_lost_session().await {

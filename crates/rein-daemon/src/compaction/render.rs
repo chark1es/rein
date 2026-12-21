@@ -15,7 +15,6 @@
 //!   session: everything, cut to [`FULL_TOKENS`] by dropping lower-priority
 //!   items whole.
 
-use rein_core::secrets::detect;
 use rein_memory::budget::estimate_tokens;
 use rein_protocol::{
     Checkpoint, CheckpointError, CheckpointFile, CheckpointFileRole, CheckpointText,
@@ -43,10 +42,6 @@ numbers.";
 
 /// The most a full checkpoint may take, in estimated tokens.
 pub const FULL_TOKENS: u32 = 1_500;
-
-/// What replaces a piece of text that still looks like a credential after
-/// redaction.
-const WITHHELD: &str = "[withheld: looks like a credential]";
 
 /// Which form a block takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,37 +71,19 @@ pub fn kind_for(record: &CompactionRecord) -> Kind {
     }
 }
 
-/// `text` with every credential-shaped value removed: the daemon's redactor
-/// (or the forge's patterns without one), then `detect` word by word, and
-/// the whole text withheld when it still finds one.
+/// `text` with every credential-shaped value removed (path 9): the one
+/// mask every transcript text that leaves the journal goes through
+/// ([`super::mask::mask_all`]).
 pub fn mask(text: &str, redactor: Option<&Redactor>) -> String {
-    let cleaned = match redactor {
-        Some(redactor) => redactor.redact(text),
-        None => rein_forge::redact(text),
-    };
-    if detect(&cleaned).is_none() {
-        return cleaned;
-    }
-    let mut out = String::with_capacity(cleaned.len());
-    for piece in cleaned.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        if detect(word).is_some() {
-            out.push_str("[redacted]");
-            out.push_str(&piece[word.len()..]);
-        } else {
-            out.push_str(piece);
-        }
-    }
-    if detect(&out).is_some() {
-        return WITHHELD.to_owned();
-    }
-    out
+    super::mask::mask_all(text, redactor)
 }
 
-/// One piece of quoted text, masked, escaped and on one line.
+/// One piece of quoted text, masked (whole, before it is flattened), escaped
+/// and on one line.
 fn quote(text: &str, redactor: Option<&Redactor>) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    escape(&mask(&flat, redactor))
+    let masked = mask(text, redactor);
+    let flat = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+    escape(&flat)
 }
 
 /// Whether the native summary mentions `needle` (case and spacing aside).

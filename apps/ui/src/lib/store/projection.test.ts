@@ -94,6 +94,27 @@ describe("compaction records (ADR-245)", () => {
     expect(log.turns[0]?.divider).toBe(true);
     expect(log.turns[0]?.items[0]?.kind).toBe("compaction");
   });
+
+  it("reads a turn id of null (as an older daemon wrote it) as no turn, on a full and a partial log", () => {
+    const rein = { ...COMPACTION, id: "cp_3", owner: "rein" as const, turn_id: null };
+    // What the wire carried before the field was left out: `null`.
+    const recorded = {
+      type: "compaction_recorded",
+      thread_id: "t1",
+      turn_id: null,
+      record: rein,
+    } as unknown as Parameters<typeof foldEvent>[1];
+    for (const start of [createThreadLog(), { ...createThreadLog(), earlier: 40 }]) {
+      const log = foldEvent(start, recorded);
+      expect(log.turns).toHaveLength(1);
+      expect(log.turns[0]?.divider).toBe(true);
+      expect(log.turns[0]?.status).toBe("completed");
+      expect(log.turns[0]?.items[0]?.kind).toBe("compaction");
+      // No running row with a null id for the stream to trip over.
+      expect(() => log.turns.filter(isRealTurn)).not.toThrow();
+      expect(log.turns.filter(isRealTurn)).toHaveLength(0);
+    }
+  });
 });
 
 describe("foldEvent", () => {

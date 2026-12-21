@@ -722,5 +722,42 @@ async fn the_memory_nudge_goes_once_per_epoch_and_only_with_memory_on() {
     client.send(&thread, "fifth").await;
     let fifth = last(&daemon.codex_prompts);
     assert!(fifth.contains(NOTE), "{fifth}");
+
+    // Another epoch, and a crossing in it.
+    daemon.codex_injector.emit(HarnessEvent::Compaction {
+        trigger: CompactionTrigger::Auto,
+        phase: CompactionStatus::Completed,
+        pre_tokens: Some(12_345),
+        post_tokens: Some(700),
+        native_summary: None,
+        error: None,
+    });
+    client
+        .record(&thread, |record| {
+            record.status == CompactionStatus::Completed && record.pre_tokens == Some(12_345)
+        })
+        .await;
+    daemon.codex_injector.emit(past());
+    settle().await;
+    // A failed compaction cut nothing (ADR-245): the note owed before it is
+    // still owed after it.
+    daemon.codex_injector.emit(HarnessEvent::Compaction {
+        trigger: CompactionTrigger::Auto,
+        phase: CompactionStatus::Failed,
+        pre_tokens: None,
+        post_tokens: None,
+        native_summary: None,
+        error: Some("remote compaction failed".into()),
+    });
+    client
+        .record(&thread, |record| record.status == CompactionStatus::Failed)
+        .await;
+    // A `/` command never carries the note, and does not use it up.
+    client.send(&thread, "/status").await;
+    assert_eq!(last(&daemon.codex_prompts), "/status");
+    client.send(&thread, "sixth").await;
+    let sixth = last(&daemon.codex_prompts);
+    assert!(sixth.contains(NOTE), "{sixth}");
+    assert!(sixth.ends_with("sixth"), "{sixth}");
     daemon.stop().await;
 }

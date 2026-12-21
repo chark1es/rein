@@ -175,3 +175,96 @@ async fn a_fork_finds_its_sources_entries_but_not_what_came_after_the_fork() {
     );
     manager.shutdown().await;
 }
+
+/// Entries a rewind removed can outrank everything the history still holds
+/// (short, strong matches): the search pages past them instead of answering
+/// with nothing.
+#[tokio::test]
+async fn removed_entries_never_crowd_out_what_the_history_still_holds() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_recall");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    recall_on(&manager).await;
+    let mut events = manager.subscribe();
+    // One long entry with the word once: a weak match.
+    let long = format!(
+        "{} the wombat importer {}",
+        "alpha beta gamma ".repeat(40),
+        "delta epsilon ".repeat(40)
+    );
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), &long))
+        .await
+        .expect("create");
+    completed(&mut events, &created.turn_id).await;
+    // Twenty short, strong matches (forty entries with their echoes), more
+    // than one page of candidates, then rewound away.
+    let mut cut = None;
+    for n in 0..20 {
+        let sent = manager
+            .send_message(&created.thread_id, format!("wombat {n}"), Vec::new())
+            .await
+            .expect("send");
+        completed(&mut events, &sent.turn_id).await;
+        cut.get_or_insert(sent.turn_id);
+    }
+    manager
+        .rewind_thread(&created.thread_id, &user_item_id(&cut.unwrap()), false)
+        .await
+        .expect("rewind");
+    let hits = manager
+        .thread_search(&created.thread_id, "wombat", None, 1)
+        .await
+        .expect("search");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!([1, 2].contains(&hits[0].entry), "{hits:?}");
+    manager.shutdown().await;
+}
+
+/// A value only `detect` knows (a vendor key the forge rules miss) never
+/// comes back from `thread_search` or `thread_read {entries}`, even in the
+/// person's own message.
+#[tokio::test]
+async fn search_and_entries_never_return_a_detect_only_secret() {
+    use crate::compaction::mask::tests::fake_key;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_recall");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    recall_on(&manager).await;
+    let mut events = manager.subscribe();
+    let key = fake_key("AKIA");
+    let created = manager
+        .create_thread(new_thread(
+            host,
+            workspace.path(),
+            &format!("The deploy with {key} fails as unauthorized"),
+        ))
+        .await
+        .expect("create");
+    completed(&mut events, &created.turn_id).await;
+    let hits = manager
+        .thread_search(&created.thread_id, "unauthorized deploy", None, 10)
+        .await
+        .expect("search");
+    assert!(!hits.is_empty());
+    for hit in &hits {
+        assert!(!hit.snippet.contains(&key), "{hit:?}");
+    }
+    assert!(
+        manager
+            .thread_search(&created.thread_id, &key, None, 10)
+            .await
+            .expect("search")
+            .is_empty()
+    );
+    let read = manager
+        .thread_entries(&created.thread_id, &[1, 2])
+        .await
+        .expect("entries");
+    assert_eq!(read.entries.len(), 2);
+    for entry in &read.entries {
+        assert!(!entry.text.contains(&key), "{entry:?}");
+        assert!(entry.text.contains("unauthorized"), "{entry:?}");
+    }
+    manager.shutdown().await;
+}

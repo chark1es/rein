@@ -746,6 +746,11 @@
       "edited": "edited",
       "created": "created",
       "read": "read"
+    },
+    "stepStatus": {
+      "pending": "pending",
+      "in_progress": "in progress",
+      "completed": "done"
     }
   }
 }

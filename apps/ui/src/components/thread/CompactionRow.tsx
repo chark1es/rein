@@ -36,6 +36,20 @@ const ROLE_KEYS = {
   read: "compaction.role.read",
 } as const satisfies Record<CheckpointFileRole, string>;
 
+/** The plan step statuses the harnesses report, in the active language. */
+const STEP_STATUS_KEYS = {
+  pending: "compaction.stepStatus.pending",
+  in_progress: "compaction.stepStatus.in_progress",
+  completed: "compaction.stepStatus.completed",
+} as const;
+
+/** A plan step's status as a person reads it: a known one translated, any
+ * other (a harness's own word) as it came. */
+export function stepStatusLabel(t: TFunction<"thread">, status: string): string {
+  const key = STEP_STATUS_KEYS[status as keyof typeof STEP_STATUS_KEYS];
+  return key ? t(key) : status;
+}
+
 /** The row's one line, in the active language. */
 export function compactionTitle(t: TFunction<"thread">, record: CompactionRecord): string {
   const trigger = t(TRIGGER_KEYS[record.trigger]);
@@ -80,7 +94,9 @@ function CheckpointList({ checkpoint }: { checkpoint: Checkpoint }) {
     {
       key: "plan",
       title: t("compaction.sections.plan"),
-      lines: (checkpoint.plan?.steps ?? []).map((step) => `${step.text} (${step.status})`),
+      lines: (checkpoint.plan?.steps ?? []).map(
+        (step) => `${step.text} (${stepStatusLabel(t, step.status)})`,
+      ),
     },
     {
       key: "pending",

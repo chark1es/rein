@@ -719,6 +719,11 @@
       "edited": "編集済み",
       "created": "作成済み",
       "read": "読み取り済み"
+    },
+    "stepStatus": {
+      "pending": "未着手",
+      "in_progress": "進行中",
+      "completed": "完了"
     }
   }
 }
