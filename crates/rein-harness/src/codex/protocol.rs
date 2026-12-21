@@ -305,6 +305,16 @@ impl CodexParser {
         self.capacity_failure.take()
     }
 
+    /// The failure row of a capacity notice whose turn never completed,
+    /// because Codex stopped first (ADR-212): shown as it would have been.
+    pub(super) fn take_held_notice(&mut self) -> Vec<HarnessEvent> {
+        let Some(held) = self.held_error.take() else {
+            return Vec::new();
+        };
+        let message = crate::context::provider_error(&held, "codex reported an error");
+        self.terminal_error(&held, &message, false)
+    }
+
     fn on_notification(&mut self, method: &str, params: &Value) -> Vec<HarnessEvent> {
         match method {
             "thread/started" => self.on_thread_started(params),
@@ -831,11 +841,14 @@ impl CodexParser {
             .get("error")
             .filter(|error| !error.is_null())
             .map(|error| crate::context::provider_error(error, ""));
+        // The attempts a capacity retry replaced count too, also when this
+        // end carries no timing of its own (a Stop during the backoff, or a
+        // retry Codex refused).
         let duration_ms = turn["durationMs"]
             .as_u64()
             .or_else(|| duration_from_timestamps(turn))
-            .map(|own| own + self.carried_duration_ms)
-            .unwrap_or(self.usage.duration_ms);
+            .unwrap_or(self.usage.duration_ms)
+            .saturating_add(self.carried_duration_ms);
         self.usage.duration_ms = duration_ms;
         self.carried_duration_ms = 0;
         self.continuing = false;
@@ -2331,6 +2344,47 @@ mod capacity_tests {
         assert_eq!(errors(&events), vec!["upstream failure".to_string()]);
         assert_eq!(completions(&events)[0].0, TurnStatus::Failed);
         assert_eq!(parser.take_capacity_failure(), None);
+    }
+
+    /// A Stop during the backoff (or a retry Codex refused) ends the turn
+    /// with a completion that has no timing: the failed attempt's time still
+    /// counts.
+    #[test]
+    fn an_end_without_timing_keeps_the_failed_attempts_duration() {
+        for status in ["interrupted", "failed"] {
+            let mut parser = CodexParser::new();
+            parser.set_capacity_retry(true);
+            parser.push_value(&started("turn-1"));
+            parser.push_value(&failed("turn-1"));
+            assert!(parser.take_capacity_failure().is_some());
+            parser.set_capacity_retry(false);
+            let mut turn = json!({"id":"turn-1","status":status});
+            if status == "failed" {
+                turn["error"] = overloaded();
+            }
+            let events = parser.push_value(&json!({"method":"turn/completed","params":{
+                "threadId":"thread-1","turn":turn}}));
+            let done = completions(&events);
+            assert_eq!(done.len(), 1, "{status}: {events:?}");
+            assert_eq!(done[0].1.duration_ms, 1_000, "{status}");
+            assert_eq!(
+                parser.last_turn().map(|turn| turn.duration_ms),
+                Some(1_000),
+                "{status}"
+            );
+        }
+    }
+
+    /// A notice whose turn never completed (Codex exited first) is still
+    /// shown once, when the session asks for it.
+    #[test]
+    fn a_held_notice_is_shown_when_codex_stops_first() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(true);
+        parser.push_value(&started("turn-1"));
+        assert!(parser.push_value(&error_notice()).is_empty());
+        assert_eq!(errors(&parser.take_held_notice()), vec![AT_CAPACITY.to_string()]);
+        assert!(parser.take_held_notice().is_empty(), "once");
     }
 
     /// A capacity notice the turn then survived is still reported, as it was
