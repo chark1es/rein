@@ -88,11 +88,11 @@ pub use codex::{
     codex_history_item, detect_codex,
 };
 pub use fake::{
-    EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
-    Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory, RewindSpecs, SendCount,
-    SentPrompts, SessionCount, SessionEfforts, SessionInstructions, SessionMcp, SessionModels,
-    SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, SuggestionGates,
-    test_spec,
+    ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
+    FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
+    RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
+    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StartSpec,
+    SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
@@ -793,6 +793,19 @@ pub enum HarnessError {
         /// Harness involved.
         harness: HarnessKind,
         /// What the harness said.
+        message: String,
+    },
+    /// The harness took the approval back before this answer reached it (a
+    /// Stop or a shutdown answered it `cancelled` and sent
+    /// [`HarnessEvent::ApprovalWithdrawn`]), so nothing was sent.
+    ///
+    /// The daemon takes the card down instead of offering it again: an answer
+    /// can no longer reach the question.
+    #[error("{harness:?} withdrew this approval: {message}")]
+    Withdrawn {
+        /// Harness involved.
+        harness: HarnessKind,
+        /// Why it was withdrawn.
         message: String,
     },
 }

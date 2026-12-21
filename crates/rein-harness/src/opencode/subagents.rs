@@ -72,6 +72,10 @@ pub(crate) struct OpenCodeSubagentTracker {
     approvals: HashMap<String, String>,
     /// Open approvals this session has replied to, until OpenCode confirms.
     replied: HashSet<String>,
+    /// Approvals whose reply this session is sending right now.
+    answering: HashSet<String>,
+    /// Of those, the ones OpenCode confirmed while the reply was on its way.
+    confirmed: HashSet<String>,
 }
 
 impl OpenCodeSubagentTracker {
@@ -159,6 +163,20 @@ impl OpenCodeSubagentTracker {
         if self.approvals.contains_key(approval_id) {
             self.replied.insert(approval_id.to_owned());
         }
+    }
+
+    /// Records that this session is sending its reply to an approval: a
+    /// `permission.replied` meanwhile confirms it instead of withdrawing it.
+    pub(crate) fn note_answering(&mut self, approval_id: &str) {
+        self.confirmed.remove(approval_id);
+        self.answering.insert(approval_id.to_owned());
+    }
+
+    /// The reply came back (or gave up). Returns whether OpenCode confirmed
+    /// it on its event stream in the meantime.
+    pub(crate) fn finish_answering(&mut self, approval_id: &str) -> bool {
+        self.answering.remove(approval_id);
+        self.confirmed.remove(approval_id)
     }
 
     /// Records that an approval was answered.
@@ -431,6 +449,17 @@ impl OpenCodeSubagentTracker {
                 };
                 answered.sort();
                 for id in answered {
+                    if self.answering.contains(&id) {
+                        // The reply this session is sending landed.
+                        self.confirmed.insert(id.clone());
+                    } else if !self.replied.contains(&id) {
+                        // Settled without a reply this session saw go
+                        // through (one that timed out but landed, or an
+                        // answer given elsewhere): the card comes down.
+                        events.push(HarnessEvent::ApprovalWithdrawn {
+                            approval_id: id.clone(),
+                        });
+                    }
                     events.extend(self.note_answered(&id));
                 }
             }
@@ -721,6 +750,50 @@ mod tests {
         assert_eq!(withdrawn, ["per_1"]);
         assert_eq!(tracker.approval_session("per_1"), None);
         assert_eq!(tracker.approval_session("per_2"), Some(SIBLING));
+    }
+
+    /// A child's request OpenCode settles without a reply rein saw go
+    /// through (one that timed out but landed) is withdrawn, so its card
+    /// comes down. One confirmed while rein's reply is still out is that
+    /// reply's, and is not withdrawn.
+    #[test]
+    fn a_childs_request_settled_without_rein_s_reply_is_withdrawn() {
+        let withdrawn = |events: &[HarnessEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut tracker = OpenCodeSubagentTracker::default();
+        tracker.route(
+            Some(OWN),
+            &json!({"type":"session.created","data":{"sessionID":CHILD,"parentID":OWN}}),
+            at(),
+        );
+        tracker.note_asked(CHILD, "per_1");
+        tracker.note_asked(CHILD, "per_2");
+
+        tracker.note_answering("per_1");
+        let replied = json!({"type":"permission.replied","data":{"sessionID":CHILD,"requestID":"per_1","reply":"once"}});
+        let Route::Child { events, .. } = tracker.route(Some(OWN), &replied, at()) else {
+            panic!("the child's event");
+        };
+        assert!(withdrawn(&events).is_empty(), "rein's own reply landed");
+        assert!(
+            tracker.finish_answering("per_1"),
+            "the confirmation is the reply's"
+        );
+        assert_eq!(tracker.approval_session("per_1"), None);
+
+        let late = json!({"type":"permission.replied","data":{"sessionID":CHILD,"requestID":"per_2","reply":"once"}});
+        let Route::Child { events, .. } = tracker.route(Some(OWN), &late, at()) else {
+            panic!("the child's event");
+        };
+        assert_eq!(withdrawn(&events), ["per_2"]);
+        assert_eq!(tracker.approval_session("per_2"), None);
     }
 
     /// Answering one of two requests from one child retires only that one:

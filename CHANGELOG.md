@@ -136,6 +136,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Stop reaches an ACP agent that is waiting for your permission.** Pressing Stop (or closing the
+  session) while an ACP agent such as Antigravity asks for permission now answers that request
+  `cancelled` before cancelling, as the ACP spec asks, so the agent can stop instead of waiting for
+  an answer that never comes. The permission card closes when you press Stop, and a request the
+  agent sends while it stops is cancelled without a card. An Approve tapped at the same moment as
+  Stop runs nothing and shows no error.
+- **A stuck OpenCode server no longer holds a thread for two minutes.** Answering an approval or
+  stopping a subagent now gives up after 10 seconds, like Stop, so the thread's Stop, approvals and
+  messages stay usable. An approval answer whose reply timed out is shown as "may not have been
+  sent" instead of failed, and its card closes once OpenCode confirms it.
 - **Another user on the same Linux machine can no longer use your preview forward through IPv6.**
   A program that connected to a forward's port with an IPv6 socket was let in without its owner
   being checked. Now every desktop finds the owner of such a connection, and refuses one it cannot

@@ -12,7 +12,7 @@
 //! adapter supplies the facts only it knows; it never re-implements the
 //! mapping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -49,6 +49,12 @@ const MAX_TOTAL_IMAGE_BYTES: usize = 80 * 1024 * 1024;
 const MAX_TEXT_RESOURCE_BYTES: u64 = 2 * 1024 * 1024;
 const TOUCHED_PATH_LIMIT: usize = 512;
 const TURN_TEXT_LIMIT: usize = 16 * 1024;
+/// How many withdrawn approval ids a session remembers, so a late answer to
+/// one is told apart from an id the agent never sent.
+const WITHDRAWN_LIMIT: usize = 256;
+/// How long a Stop or a shutdown waits to hand its withdrawals to a stalled
+/// event consumer. A lost one only leaves the card up until the turn settles.
+const WITHDRAW_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a prompt that just lost its transport waits for the supervisor's
 /// exit report before it publishes the turn's one failure row.
 ///
@@ -210,6 +216,10 @@ pub(crate) struct AcpSession {
     // single task consumes the replies in wire order under one generation.
     following: Arc<tokio::sync::Mutex<std::collections::VecDeque<crate::acp::PendingPrompt>>>,
     shared: Arc<Mutex<AcpShared>>,
+    /// The bridge's event channel, held weakly (like Codex's interrupt handle
+    /// holds stdin) so the session never keeps the stream open after the
+    /// bridge ends. A Stop or a shutdown withdraws the cards it cancels here.
+    events_tx: mpsc::WeakSender<HarnessEvent>,
     prompt_running: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
@@ -517,6 +527,7 @@ impl AcpSession {
         let interrupt_requested = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let bridge = spawn_event_bridge(
+            client.clone(),
             events,
             events_tx.clone(),
             shared.clone(),
@@ -544,6 +555,7 @@ impl AcpSession {
                 native_steer,
                 following: Default::default(),
                 shared,
+                events_tx: events_tx.downgrade(),
                 prompt_running,
                 interrupt_requested,
                 shutting_down,
@@ -1353,14 +1365,24 @@ impl HarnessSession for AcpSession {
         let session_id = self.session_id.clone();
         let prompt_running = self.prompt_running.clone();
         let interrupt_requested = self.interrupt_requested.clone();
+        let shared = self.shared.clone();
+        let events = self.events_tx.clone();
         Some(crate::InterruptHandle::new(move || {
             let client = client.clone();
             let session_id = session_id.clone();
             let prompt_running = prompt_running.clone();
             let interrupt_requested = interrupt_requested.clone();
+            let shared = shared.clone();
+            let events = events.clone();
             async move {
                 if prompt_running.load(Ordering::SeqCst) {
                     interrupt_requested.store(true, Ordering::SeqCst);
+                    // An agent blocked on a permission answer may never reach
+                    // its cancel point: the ACP spec has the client answer
+                    // every open request `cancelled` when it cancels. They are
+                    // only queued: `session/cancel` takes the same writer, so
+                    // it cannot overtake them.
+                    cancel_pending_permissions(&client, &shared, &events, false).await;
                     client
                         .cancel(&session_id)
                         .await
@@ -1379,17 +1401,32 @@ impl HarnessSession for AcpSession {
     ) -> Result<(), HarnessError> {
         let harness = self.policy.harness;
         if self.closed || self.shutting_down.load(Ordering::SeqCst) {
-            return Err(HarnessError::Transport {
+            return Err(HarnessError::NotSent {
                 harness,
                 message: "session is shut down".into(),
             });
         }
-        let pending = lock(&self.shared).pending.remove(approval_id);
-        let Some(pending) = pending else {
-            return Err(HarnessError::Protocol {
-                harness,
-                message: format!("approval `{approval_id}` is not pending"),
-            });
+        let pending = {
+            let mut shared = lock(&self.shared);
+            match shared.pending.remove(approval_id) {
+                Some(pending) => pending,
+                // A Stop or a shutdown already answered it `cancelled` and
+                // withdrew the card: this answer came too late to count.
+                None if shared.withdrawn.contains(approval_id) => {
+                    return Err(HarnessError::Withdrawn {
+                        harness,
+                        message: format!(
+                            "approval `{approval_id}` was cancelled when the turn stopped"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(HarnessError::Protocol {
+                        harness,
+                        message: format!("approval `{approval_id}` is not pending"),
+                    });
+                }
+            }
         };
         let selected = select_permission_option(&pending.options, decision, option_id);
         if decision == ApprovalDecision::Approve && selected.is_none() {
@@ -1398,10 +1435,16 @@ impl HarnessSession for AcpSession {
                 message: "the agent offered no allow option for this request".into(),
             });
         }
+        // The answer is only queued for the writer. A closed writer, or a
+        // queue that stayed full until the transport was torn down, never
+        // wrote it.
         self.client
             .respond_permission(&pending.request_id, selected.as_deref())
             .await
-            .map_err(|error| map_acp_error(error, harness))?;
+            .map_err(|error| HarnessError::NotSent {
+                harness,
+                message: error.to_string(),
+            })?;
         self.set_state(AgentState::Thinking);
         Ok(())
     }
@@ -1448,6 +1491,11 @@ impl HarnessSession for AcpSession {
         }
         self.closed = true;
         self.shutting_down.store(true, Ordering::SeqCst);
+        // No one answers these after the session closes: tell the agent now.
+        // This also flushes what was queued before, such as the `cancelled`
+        // answer the daemon sent for a turn that just settled, so closing
+        // stdin cannot drop it.
+        cancel_pending_permissions(&self.client, &self.shared, &self.events_tx, true).await;
 
         if self.close_session
             && let Err(error) = self.client.close_session(&self.session_id).await
@@ -1499,6 +1547,13 @@ struct AcpShared {
     tool_started: HashMap<String, DateTime<Utc>>,
     tool_labels: HashMap<String, ToolLabel>,
     pending: HashMap<String, PendingApproval>,
+    /// Approvals a Stop or a shutdown answered `cancelled` and withdrew: a
+    /// late answer to one is [`HarnessError::Withdrawn`]. Bounded.
+    withdrawn: HashSet<String>,
+    /// The newest prompt generation whose permission requests a Stop
+    /// cancelled. A request of that generation the bridge has not shown yet
+    /// is answered `cancelled` instead of becoming a card.
+    cancelled_through: u64,
     turn_text: String,
     /// Whether the running turn's prompt asks for a reply. A slash command
     /// can legitimately finish without one.
@@ -1591,6 +1646,8 @@ impl AcpShared {
             tool_started: HashMap::new(),
             tool_labels: HashMap::new(),
             pending: HashMap::new(),
+            withdrawn: HashSet::new(),
+            cancelled_through: 0,
             turn_text: String::new(),
             reply_expected: true,
             log_answered: false,
@@ -1601,6 +1658,7 @@ impl AcpShared {
 }
 
 fn spawn_event_bridge(
+    client: AcpClient,
     mut events: mpsc::Receiver<AcpEvent>,
     events_tx: mpsc::Sender<HarnessEvent>,
     shared: Arc<Mutex<AcpShared>>,
@@ -1651,9 +1709,33 @@ fn spawn_event_bridge(
                 AcpEvent::PermissionRequest {
                     request_id,
                     request,
+                    generation,
                 } => {
                     replied = true;
-                    vec![register_approval(&request_id, &request, &shared, &policy)]
+                    match register_approval(
+                        &request_id,
+                        &request,
+                        generation,
+                        &shared,
+                        &policy,
+                        &shutting_down,
+                    ) {
+                        Some(asked) => vec![asked],
+                        None => {
+                            // A Stop or a shutdown already cancelled this
+                            // prompt's requests: this one was still queued, or
+                            // the agent asked while it stopped. It gets the
+                            // same answer and is never shown.
+                            if let Err(error) = client.respond_permission(&request_id, None).await {
+                                tracing::debug!(
+                                    target: "rein_harness::acp",
+                                    %error,
+                                    "could not answer a cancelled turn's permission request"
+                                );
+                            }
+                            Vec::new()
+                        }
+                    }
                 }
                 AcpEvent::Notification { params, .. } => policy
                     .limit(&params.to_string())
@@ -2035,12 +2117,19 @@ fn merged_detail(detail: String, extra: &str) -> String {
     most_specific_detail(detail.clone(), format!("{detail}\n{extra}"))
 }
 
+/// Registers a permission request as an answerable card, or returns `None`
+/// when a Stop already cancelled its prompt generation (or the session is
+/// closing): the caller then answers it `cancelled`. Checked under the same
+/// lock the Stop drains the pending map under, so every request is either
+/// drained by the Stop or refused here, exactly once.
 fn register_approval(
     request_id: &Value,
     request: &AcpPermissionRequest,
+    generation: u64,
     shared: &Arc<Mutex<AcpShared>>,
     policy: &AcpSessionPolicy,
-) -> HarnessEvent {
+    shutting_down: &AtomicBool,
+) -> Option<HarnessEvent> {
     let approval_id = approval_id(request_id);
     let kind = approval_kind(request);
     let prompt = approval_prompt(request, policy);
@@ -2059,6 +2148,10 @@ fn register_approval(
         .collect();
     {
         let mut shared = lock(shared);
+        let cancelled = generation != 0 && generation <= shared.cancelled_through;
+        if cancelled || shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
         shared.pending.insert(
             approval_id.clone(),
             PendingApproval {
@@ -2068,13 +2161,92 @@ fn register_approval(
         );
         shared.state = AgentState::AwaitingApproval;
     }
-    HarnessEvent::ApprovalRequested {
+    Some(HarnessEvent::ApprovalRequested {
         approval_id,
         kind,
         prompt,
         options,
         native_subagent: None,
         questions: Vec::new(),
+    })
+}
+
+/// Withdraws every permission request the agent still waits on, for a Stop
+/// or a shutdown, and answers each with ACP's `cancelled` outcome before the
+/// `session/cancel` or the close that follows.
+///
+/// The requests leave the pending map, and their prompt generation is marked
+/// cancelled, under one lock: a request still queued for the bridge, or one
+/// the agent sends while it stops, is answered `cancelled` there and never
+/// shown (see [`register_approval`]). Each card is withdrawn
+/// ([`HarnessEvent::ApprovalWithdrawn`]) before the answers are queued, so it
+/// reaches the daemon ahead of the turn's settlement, which can only follow
+/// the cancel; a late answer from the person gets [`HarnessError::Withdrawn`].
+/// With `flush` (a shutdown) the answers, and every frame queued before them,
+/// are written before this returns, within one short deadline. A failed write
+/// is only logged: the transport is going away, and the cancel or shutdown
+/// that follows reports that.
+async fn cancel_pending_permissions(
+    client: &AcpClient,
+    shared: &Mutex<AcpShared>,
+    events: &mpsc::WeakSender<HarnessEvent>,
+    flush: bool,
+) {
+    let generation = client.prompt_generation();
+    let mut drained: Vec<(String, Value)> = {
+        let mut shared = lock(shared);
+        shared.cancelled_through = shared.cancelled_through.max(generation);
+        if !shared.pending.is_empty() && shared.state == AgentState::AwaitingApproval {
+            shared.state = AgentState::Thinking;
+        }
+        let drained: Vec<(String, Value)> = shared
+            .pending
+            .drain()
+            .map(|(approval_id, pending)| (approval_id, pending.request_id))
+            .collect();
+        if shared.withdrawn.len() + drained.len() > WITHDRAWN_LIMIT {
+            shared.withdrawn.clear();
+        }
+        shared
+            .withdrawn
+            .extend(drained.iter().map(|(approval_id, _)| approval_id.clone()));
+        drained
+    };
+    if drained.is_empty() && !flush {
+        return;
+    }
+    // The order the agent asked in, as far as its ids tell.
+    drained.sort_by(|left, right| left.0.cmp(&right.0));
+    if !drained.is_empty()
+        && let Some(events) = events.upgrade()
+    {
+        let deadline = tokio::time::Instant::now() + WITHDRAW_SEND_TIMEOUT;
+        for (approval_id, _) in &drained {
+            let withdrawn = HarnessEvent::ApprovalWithdrawn {
+                approval_id: approval_id.clone(),
+            };
+            if !matches!(
+                tokio::time::timeout_at(deadline, events.send(withdrawn)).await,
+                Ok(Ok(()))
+            ) {
+                tracing::debug!(
+                    target: "rein_harness::acp",
+                    "could not withdraw a cancelled permission card; the turn's end takes it down"
+                );
+                break;
+            }
+        }
+    }
+    let request_ids: Vec<Value> = drained
+        .into_iter()
+        .map(|(_, request_id)| request_id)
+        .collect();
+    if let Err(error) = client.cancel_permissions(&request_ids, flush).await {
+        tracing::debug!(
+            target: "rein_harness::acp",
+            %error,
+            "could not answer an open permission request `cancelled`"
+        );
     }
 }
 
@@ -2544,6 +2716,11 @@ mod tests {
         (client, BufReader::new(agent_read), agent_write)
     }
 
+    /// A client nobody talks to, for bridge tests that never write.
+    fn idle_client() -> AcpClient {
+        acp_pair(&std::env::temp_dir()).0
+    }
+
     pub(crate) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
@@ -2871,6 +3048,369 @@ mod tests {
         );
         agent.await.expect("agent");
         session.shutdown().await.expect("shutdown");
+    }
+
+    fn permission_request(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+        "params": {"sessionId": "s-1",
+            "toolCall": {"toolCallId": "t-1", "title": "Edit main.rs", "kind": "edit"},
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]}})
+    }
+
+    async fn next_approval(events: &mut BoxStream<'static, HarnessEvent>) -> String {
+        while let Some(event) = events.next().await {
+            if let HarnessEvent::ApprovalRequested { approval_id, .. } = event {
+                return approval_id;
+            }
+        }
+        panic!("the event stream ended before the agent asked for permission");
+    }
+
+    fn is_cancelled_answer(frame: &Value, id: u64) -> bool {
+        frame["id"] == id && frame["result"]["outcome"]["outcome"] == "cancelled"
+    }
+
+    /// Starts a session over `client` and sends one prompt.
+    async fn prompted_session(
+        client: &AcpClient,
+        workspace: &Path,
+    ) -> (Box<dyn HarnessSession>, BoxStream<'static, HarnessEvent>) {
+        let mut session = AcpSession::start(client, &acp_spec(workspace), policy(), workspace)
+            .await
+            .expect("start session")
+            .into_session();
+        let events = session.events();
+        session
+            .send(UserInput {
+                text: "edit main.rs".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        (session, events)
+    }
+
+    /// An agent blocked on a permission answer may never reach its cancel
+    /// point: Stop answers the open request `cancelled` before
+    /// `session/cancel`, and withdraws its card before the turn ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_answers_open_permission_requests_cancelled_before_cancelling() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(&mut writer, permission_request(900)).await;
+            let answer = next_frame(&mut reader).await;
+            assert!(is_cancelled_answer(&answer, 900), "{answer}");
+            let cancel = next_frame(&mut reader).await;
+            assert_eq!(cancel["method"], "session/cancel", "{cancel}");
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}),
+            )
+            .await;
+            (reader, writer)
+        });
+
+        let (mut session, mut events) = prompted_session(&client, workspace.path()).await;
+        let approval_id = next_approval(&mut events).await;
+        session.interrupt().await.expect("stop");
+
+        // The card comes down before the turn's end, in the stream's order.
+        let mut withdrawn = false;
+        loop {
+            match events.next().await.expect("an event") {
+                HarnessEvent::ApprovalWithdrawn { approval_id: id } => {
+                    assert_eq!(id, approval_id);
+                    withdrawn = true;
+                }
+                HarnessEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnStatus::Interrupted);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            withdrawn,
+            "the cancelled card was withdrawn before the turn ended"
+        );
+        let _pipes = agent.await.expect("agent");
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// The card is withdrawn as soon as Stop answers it, even while the agent
+    /// takes its time to end the turn, and an Approve click that races the
+    /// Stop is told the card was withdrawn: nothing reaches the agent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_racing_approve_after_stop_is_withdrawn_while_the_turn_is_still_ending() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            send_frame(&mut writer, permission_request(902)).await;
+            let answer = next_frame(&mut reader).await;
+            assert!(is_cancelled_answer(&answer, 902), "{answer}");
+            let cancel = next_frame(&mut reader).await;
+            assert_eq!(cancel["method"], "session/cancel", "{cancel}");
+            // Completion is withheld until the test has clicked Approve.
+            finish_rx.await.expect("finish");
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}),
+            )
+            .await;
+            // Nothing else was written for the request: no `selected` answer.
+            let mut line = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line)).await;
+            assert!(
+                !matches!(read, Ok(Ok(n)) if n > 0),
+                "a withdrawn request got a second answer: {line}"
+            );
+            (reader, writer)
+        });
+
+        let (mut session, mut events) = prompted_session(&client, workspace.path()).await;
+        let approval_id = next_approval(&mut events).await;
+        session.interrupt().await.expect("stop");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("the withdrawal arrives while the turn is still running")
+            {
+                Some(HarnessEvent::ApprovalWithdrawn { approval_id: id }) => {
+                    assert_eq!(id, approval_id);
+                    break;
+                }
+                Some(HarnessEvent::TurnCompleted { .. }) | None => {
+                    panic!("the turn ended before the card was withdrawn")
+                }
+                Some(_) => {}
+            }
+        }
+        let late = session
+            .respond_approval(&approval_id, ApprovalDecision::Approve, Some("allow"))
+            .await;
+        assert!(
+            matches!(late, Err(HarnessError::Withdrawn { .. })),
+            "{late:?}"
+        );
+
+        finish_tx.send(()).expect("finish the turn");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let _pipes = agent.await.expect("agent");
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A request the agent sends while the Stop is under way belongs to the
+    /// stopped prompt: it is answered `cancelled` once and never becomes a
+    /// card someone could approve.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_permission_asked_during_stop_is_cancelled_and_never_shown() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            send_frame(&mut writer, permission_request(903)).await;
+            let answer = next_frame(&mut reader).await;
+            assert!(is_cancelled_answer(&answer, 903), "{answer}");
+            // Asked again before it gets to its cancel point.
+            send_frame(&mut writer, permission_request(904)).await;
+            let mut cancels = 0;
+            let mut answers = 0;
+            while cancels == 0 || answers == 0 {
+                let frame = next_frame(&mut reader).await;
+                if frame["method"] == "session/cancel" {
+                    cancels += 1;
+                } else if is_cancelled_answer(&frame, 904) {
+                    answers += 1;
+                } else {
+                    panic!("unexpected frame {frame}");
+                }
+            }
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}),
+            )
+            .await;
+            // Exactly once: nothing else arrives for it.
+            let mut line = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line)).await;
+            assert!(
+                !matches!(read, Ok(Ok(n)) if n > 0),
+                "a request was answered twice: {line}"
+            );
+            (reader, writer)
+        });
+
+        let (mut session, mut events) = prompted_session(&client, workspace.path()).await;
+        let first = next_approval(&mut events).await;
+        session.interrupt().await.expect("stop");
+        let mut asked = vec![first];
+        loop {
+            match events.next().await.expect("an event") {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => asked.push(approval_id),
+                HarnessEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnStatus::Interrupted);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            asked,
+            vec!["903".to_owned()],
+            "the late request never became a card"
+        );
+        let _pipes = agent.await.expect("agent");
+        assert!(
+            session
+                .respond_approval("904", ApprovalDecision::Approve, Some("allow"))
+                .await
+                .is_err(),
+            "the late request was never answerable"
+        );
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A request still queued for the bridge when Stop cancelled its prompt
+    /// is answered `cancelled` there instead of becoming a card.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_permission_of_a_stopped_prompt_is_cancelled_by_the_bridge() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, _writer) = acp_pair(workspace.path());
+        let shared = Arc::new(Mutex::new(AcpShared::new()));
+        lock(&shared).cancelled_through = 3;
+        let (tx, rx) = mpsc::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let bridge = spawn_event_bridge(
+            client,
+            rx,
+            out_tx,
+            shared.clone(),
+            Arc::new(AtomicBool::new(false)),
+            policy(),
+        );
+        let request = |id: u64, generation: u64| AcpEvent::PermissionRequest {
+            request_id: json!(id),
+            request: AcpPermissionRequest::from_value(&permission_request(id)["params"]),
+            generation,
+        };
+        tx.send(request(905, 3)).await.expect("queued request");
+        tx.send(request(906, 4))
+            .await
+            .expect("next prompt's request");
+
+        let answer = next_frame(&mut reader).await;
+        assert!(is_cancelled_answer(&answer, 905), "{answer}");
+        match out_rx.recv().await.expect("an event") {
+            HarnessEvent::ApprovalRequested { approval_id, .. } => {
+                assert_eq!(
+                    approval_id, "906",
+                    "only the next prompt's request is shown"
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        let pending = lock(&shared).pending.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(pending, vec!["906".to_owned()]);
+        bridge.abort();
+    }
+
+    /// A session shut down while the agent waits on a permission answer
+    /// tells the agent `cancelled` and withdraws the card.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_answers_open_permission_requests_cancelled() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(&mut writer, permission_request(901)).await;
+            let answer = next_frame(&mut reader).await;
+            assert!(is_cancelled_answer(&answer, 901), "{answer}");
+        });
+
+        let (mut session, mut events) = prompted_session(&client, workspace.path()).await;
+        let approval_id = next_approval(&mut events).await;
+        session.shutdown().await.expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(10), agent)
+            .await
+            .expect("the agent heard the answer")
+            .expect("agent");
+        let mut withdrawn = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), events.next()).await
+        {
+            if let HarnessEvent::ApprovalWithdrawn { approval_id } = event {
+                withdrawn.push(approval_id);
+            }
+        }
+        assert_eq!(withdrawn, vec![approval_id]);
+    }
+
+    /// The daemon refuses a settled turn's request itself (ADR-196) and then
+    /// shuts the session down. The refusal only queued its `cancelled`
+    /// answer, so the shutdown must let the writer finish it before closing
+    /// the agent's stdin, even when the agent is slow to read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_writes_an_answer_queued_before_it_even_through_a_slow_pipe() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        // A pipe smaller than one answer: the writer blocks until the agent
+        // reads.
+        let (client_write, agent_read) = tokio::io::duplex(64);
+        let (mut writer, client_read) = tokio::io::duplex(64 * 1024);
+        let client = AcpClient::start_for_test(
+            AcpClientConfig::new("/usr/local/bin/fake-acp", workspace.path()),
+            client_read,
+            client_write,
+        );
+        let mut reader = BufReader::new(agent_read);
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(&mut writer, permission_request(907)).await;
+            asked_tx.send(()).expect("asked");
+            // Stall while the refusal and the shutdown run.
+            shut_rx.await.expect("shutdown started");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let answer = next_frame(&mut reader).await;
+            assert!(is_cancelled_answer(&answer, 907), "{answer}");
+        });
+
+        let (mut session, mut events) = prompted_session(&client, workspace.path()).await;
+        asked_rx.await.expect("the agent asked");
+        let approval_id = next_approval(&mut events).await;
+        // The daemon's refusal of a settled turn's request.
+        session
+            .respond_approval(&approval_id, ApprovalDecision::Cancel, None)
+            .await
+            .expect("the refusal is queued");
+        shut_tx.send(()).expect("shutting down");
+        session.shutdown().await.expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(10), agent)
+            .await
+            .expect("the agent heard the answer before stdin closed")
+            .expect("agent");
     }
 
     #[test]
@@ -4716,6 +5256,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let bridge = spawn_event_bridge(
+            idle_client(),
             rx,
             out_tx,
             Arc::new(Mutex::new(AcpShared::new())),
@@ -4780,6 +5321,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let bridge = spawn_event_bridge(
+            idle_client(),
             rx,
             out_tx,
             Arc::new(Mutex::new(AcpShared::new())),
@@ -5179,6 +5721,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let bridge = spawn_event_bridge(
+            idle_client(),
             rx,
             out_tx,
             Arc::new(Mutex::new(AcpShared::new())),
@@ -5548,6 +6091,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let bridge = spawn_event_bridge(
+            idle_client(),
             rx,
             out_tx,
             Arc::new(Mutex::new(AcpShared::new())),
