@@ -953,10 +953,23 @@ impl Registry {
 }
 
 async fn load_registry(conn: &mut SqliteConnection) -> Result<Registry, MemoryError> {
+    load_registry_of(conn, None).await
+}
+
+/// The registry rows of one vault account (`Some`: its rows and the rows
+/// never synced with any account), or every row (`None`). A pulled record's
+/// winner and alias heads are decided among its own account's projects
+/// only (final council round 2, C6).
+async fn load_registry_of(
+    conn: &mut SqliteConnection,
+    account: Option<&str>,
+) -> Result<Registry, MemoryError> {
     let rows = sqlx::query(
         "SELECT project_id, display_name, remotes_json, merged_into, split_by_remote, \
-         created_at, updated_at, revision FROM memory_project_registry",
+         created_at, updated_at, revision FROM memory_project_registry \
+         WHERE ?1 IS NULL OR vault_account IS NULL OR vault_account = ?1",
     )
+    .bind(account)
     .fetch_all(&mut *conn)
     .await
     .map_err(store_error)?;
@@ -1002,6 +1015,40 @@ async fn root_owners(
         }
     }
     Ok(owners)
+}
+
+/// The roots among `roots` that a project of another vault account than
+/// `account` owns (the project rows never synced with any account count as
+/// `account`'s).
+pub(crate) async fn roots_owned_elsewhere(
+    conn: &mut SqliteConnection,
+    roots: &[String],
+    account: &str,
+) -> Result<Vec<String>, MemoryError> {
+    let mut found = Vec::new();
+    for chunk in roots.chunks(500) {
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT r.root FROM memory_project_roots r JOIN memory_project_registry p \
+             ON p.project_id = r.project_id WHERE p.vault_account IS NOT NULL \
+             AND p.vault_account <> ",
+        );
+        builder.push_bind(account.to_owned());
+        builder.push(" AND r.root IN (");
+        let mut separated = builder.separated(", ");
+        for root in chunk {
+            separated.push_bind(root.clone());
+        }
+        separated.push_unseparated(")");
+        for row in builder
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(store_error)?
+        {
+            found.push(row.get("root"));
+        }
+    }
+    Ok(found)
 }
 
 type HintKey = (MemoryProjectHintKind, String, String);
@@ -1888,7 +1935,7 @@ impl MemoryStore {
         record: &RegistryProject,
     ) -> Result<Vec<String>, MemoryError> {
         let mut tx = self.begin_write().await?;
-        let changed = apply_project_record_in(&mut tx, record).await?;
+        let changed = apply_project_record_in(&mut tx, record, None).await?;
         // A merge changes which notes a project reads.
         tx.commit().await?;
         Ok(changed)
@@ -1904,14 +1951,22 @@ impl MemoryStore {
 /// their alias heads the lowest `(created_at, project_id)` wins; every other
 /// head becomes its alias. A record that arrives without the alias a
 /// computer decided (`merged_into = NULL`) is decided again the same way.
+///
+/// With `account` (the vault's pull), the winner and the alias heads are
+/// decided among that account's projects only: another account's project is
+/// never a winner, a loser or a head here, so neither its id nor its roots
+/// reach this account's records (final council round 2, C6). The vault
+/// defers a record whose roots another account's project owns before it
+/// gets here.
 pub(crate) async fn apply_project_record_in(
     tx: &mut crate::store::WriteTx<'_>,
     record: &RegistryProject,
+    account: Option<&str>,
 ) -> Result<Vec<String>, MemoryError> {
     if key_root(&record.project_id).is_none() {
         return Err(refuse("a project record names a repository project"));
     }
-    let before = load_registry(tx).await?;
+    let before = load_registry_of(tx, account).await?;
     let existing = before.rows.get(&record.project_id);
     let remotes = {
         let mut remotes = existing.map(|row| row.remotes.clone()).unwrap_or_default();
@@ -1954,11 +2009,13 @@ pub(crate) async fn apply_project_record_in(
         .cloned()
         .collect();
     let owners = root_owners(tx, &roots).await?;
-    let registry = load_registry(tx).await?;
-    // The winner first, over every head that shares a root with the record.
+    let registry = load_registry_of(tx, account).await?;
+    // The winner first, over every head that shares a root with the record
+    // (of the same account, when one is named).
     let mut heads: BTreeSet<String> = owners
         .values()
         .filter(|owner| **owner != record.project_id)
+        .filter(|owner| account.is_none() || registry.rows.contains_key(*owner))
         .map(|owner| registry.head(owner))
         .collect();
     heads.insert(registry.head(&record.project_id));

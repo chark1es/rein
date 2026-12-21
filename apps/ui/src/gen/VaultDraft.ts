@@ -22,8 +22,9 @@ from_computer: string,
  */
 at: string, 
 /**
- * Which kept draft this is: a later pull that keeps another one gives
- * it another number. "Use mine" and "Keep theirs" name it. Older
- * daemons did not send it.
+ * Which kept draft this is: a local id never reused (not a relay
+ * revision, which a vault reset or another account repeats), so a
+ * later pull that keeps another draft gives it another number. "Use
+ * mine" and "Keep theirs" name it. Older daemons did not send it.
  */
 draft_rev?: number, };

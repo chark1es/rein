@@ -354,6 +354,9 @@ impl VaultService {
                 tracing::info!(
                     "another account is signed in: this computer's notes stay here until copied in"
                 );
+                // A layer parked for this account may be back in place
+                // (final council round 2, C12): the daemon reads them again.
+                self.layers_changed_now();
             }
             Ok(_) => {}
             Err(error) => return local(error),
@@ -361,18 +364,10 @@ impl VaultService {
         // Memory turned on since a round ran with it off (remembered in
         // memory.db, so a restart in between loses nothing; final council C
         // P1-11): its notes go out, and the ones skipped while it was off
-        // come in again.
-        match self.store.vault_memory_seen(&label, memory_on).await {
-            Ok(true) => {
-                if let Err(error) = self.store.vault_seed(&label, Seed::All).await {
-                    return local(error);
-                }
-                if let Err(error) = self.store.vault_reset_cursor(&label).await {
-                    return local(error);
-                }
-            }
-            Ok(false) => {}
-            Err(error) => return local(error),
+        // come in again. The store seeds, moves the cursor back and clears
+        // the marker in one transaction (round 2, C11).
+        if let Err(error) = self.store.vault_memory_seen(&label, memory_on).await {
+            return local(error);
         }
         let listed = match self.api.devices(&session).await {
             Ok(listed) => listed,
@@ -452,6 +447,18 @@ impl VaultService {
         Round::Pending
     }
 
+    /// Tells the daemon the stored layers or projects changed.
+    fn layers_changed_now(&self) {
+        let hook = self
+            .layers_changed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Remembers the account's computers by name.
     fn remember_devices(&self, listed: &[rein_mcp::sync::SyncDevice]) {
         let mut live = self.live();
@@ -461,22 +468,20 @@ impl VaultService {
         }
     }
 
-    /// Opens the wraps addressed here; a key gained means records that did
-    /// not open before may open now, so the pull starts over.
+    /// Opens the wraps addressed here. Whether a key was gained is not
+    /// decided here: [`Self::keys`] compares the whole ring with the keys
+    /// memory.db last replayed with, so a key kept just before a crash
+    /// still replays (final council round 2, C11).
     async fn take_keys(
         &self,
         client: &VaultClient<SessionTransport>,
         keystore: &dyn rein_vault::VaultKeyStore,
         me: &LocalMachine<'_>,
         peers: &ConfirmedPeers,
-        label: &str,
     ) -> Result<(), Round> {
-        let gained = keys::receive_keys(client, keystore, me, peers)
+        keys::receive_keys(client, keystore, me, peers)
             .await
             .map_err(key_failure)?;
-        if !gained.is_empty() {
-            self.store.vault_reset_cursor(label).await.map_err(local)?;
-        }
         Ok(())
     }
 
@@ -493,7 +498,7 @@ impl VaultService {
         // Also follows the epoch list: a reset retires the keys held, and a
         // claim stored whose answer was lost is held now (final council C
         // P0-2, P1-9), so neither leaves this computer waiting forever.
-        self.take_keys(client, keystore, me, peers, label).await?;
+        self.take_keys(client, keystore, me, peers).await?;
         let listed = client.wraps().await.map_err(classify)?;
         let stored = keystore
             .load()
@@ -524,7 +529,7 @@ impl VaultService {
                         Err(KeyError::Client(error)) => return Err(classify(error)),
                         Err(error) => tracing::warn!(%error, "could not move to a new vault key"),
                     }
-                    self.take_keys(client, keystore, me, peers, label).await?;
+                    self.take_keys(client, keystore, me, peers).await?;
                 }
             }
         }
@@ -556,6 +561,15 @@ impl VaultService {
         {
             tracing::info!("the vault was reset on rein-connect: syncing everything again");
         }
+        // A key held now that the pulls were not replayed with (opened from
+        // a wrap this round, or before a crash): records that did not open
+        // may open now, so the pull starts over. The keys are recorded in
+        // the transaction that moves the cursor back (round 2, C11).
+        let key_ids: Vec<String> = ring.keys().map(rein_vault::VaultKey::key_id_b64).collect();
+        self.store
+            .vault_keys_seen(label, &key_ids)
+            .await
+            .map_err(local)?;
         Ok(Some(ring))
     }
 
@@ -607,14 +621,7 @@ impl VaultService {
                 .await
                 .map_err(local)?;
             if applied.prompts || applied.projects {
-                let hook = self
-                    .layers_changed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
+                self.layers_changed_now();
             }
             if !page.has_more || page.records.is_empty() {
                 return Ok(());

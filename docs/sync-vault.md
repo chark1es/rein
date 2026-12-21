@@ -197,22 +197,36 @@ account", and after a vault reset. It is idempotent; a never-synced row goes as 
    Nothing waiting is dropped: a change of a row another account owns (made before the switch, or
    after it) is **parked** under that account in `vault_parked` and goes back into the outbox when
    that account is signed in again; its rows not synced yet are seeded and its records pulled
-   again from the start. A pulled project record never merges into another account's project row
-   (its remotes and roots stay that account's).
-   Whether a round ran with memory off is kept in `memory.db`, so turning memory on, even after a
-   restart, seeds its notes and pulls again what was skipped.
+   again from the start. **One ownership rule on pull:** a pulled record never merges with,
+   restamps or deletes another account's row. A note or project row of another account, or a
+   project of another account that owns one of the record's roots, defers the record until "Copy
+   my memory into this account" (which also pulls everything again); a project record's winner and
+   alias heads are chosen among the signed-in account's projects only, so another account's id or
+   roots never reach its records. A layer id is shared by every account (`global`), so another
+   account's layer row is replaced, but first its unsent text, base revision, base and state are
+   parked with it (`vault_parked.payload_json`, `0010_vault_owned_drafts.sql`) and put back when
+   that account signs in again; it is never kept as the other account's draft. A layer whose
+   unsent text holds a secret is parked by key only and never replaced (the record waits).
+   Whether a round ran with memory off is kept in `memory.db`, and the marker is cleared in the
+   transaction that seeds the notes and moves the cursor back, so turning memory on, even after a
+   crash or restart, seeds its notes and pulls again what was skipped.
 3. Keys, through `rein-vault`: follow the relay's epoch list (above); open wraps from computers the
    person confirmed (`TrustedPeers` reads MCP sync's trust decisions: a computer counts only while
    rein-connect lists it with the key the person compared); claim the account's first key when the
    relay lists none (a new account, or after a reset); rotate when the listing carries
    `rekey_from`; wrap every held epoch for confirmed computers that lack one from this computer.
-   A key gained, here or after an `old_epoch` refusal, pulls again from the start. A new epoch-1 key id means the vault was reset: every row of the account becomes
+   A key gained, here or after an `old_epoch` refusal, pulls again from the start: `memory.db`
+   remembers the key ids the pulls were replayed with and compares them with the ring every round,
+   recording the new set in the transaction that moves the cursor back, so a key kept just before
+   a crash still replays. A new epoch-1 key id means the vault was reset: every row of the account becomes
    never-synced again, the cursor starts over, and everything is seeded. Without epoch 1's key
    nothing syncs: the computer shows **Waiting for a trusted computer to share the key** and its
    changes wait.
 4. Pull pages of 500 after the cursor. Each page is applied in one `BEGIN IMMEDIATE` transaction
-   with the outbox triggers off: open (a record that does not open goes to `vault_bad`; the cursor
-   moves past it, and it is pulled again when a key arrives) → never apply `rev ≤ sync_rev` (of the
+   with the outbox triggers off, each record under its own savepoint: a record that cannot be
+   written here is undone alone and set aside in `vault_bad` like one that does not open, so the
+   rest of the page and the cursor still commit. Open (a record that does not open goes to
+   `vault_bad`; the cursor moves past it, and it is pulled again when a key arrives) → never apply `rev ≤ sync_rev` (of the
    row or its tombstone) → the secret check → merge with a pending local edit → write the row, its
    base (`sync_json` / `sync_base_json`, the canonical payload of that revision) and a revision row
    whose actor is another computer and names no thread → advance the cursor. A note's
@@ -245,10 +259,14 @@ backs off from 30 s to 10 minutes.
 - **Pull** (path 7): a record that matches (the same fields) is **quarantined** in
   `vault_quarantine` with its revision (so the revision is never applied again and a local edit,
   even with no row here before, pushes on top of it; the accepted edit ends the quarantine). A
-  delete that matches is set aside as unreadable. An edit held back for a secret still counts as
-  this computer's pending edit: a pull merges with it (a layer keeps it as the draft). It is
-  never written as a note or layer, so it is never injected or returned by a tool; Settings → Sync
-  lists it for review. A title that is itself the secret is not shown.
+  delete that matches is set aside as unreadable. It is never written as a note or layer, so it
+  is never injected or returned by a tool; Settings → Sync lists it for review. A title that is
+  itself the secret is not shown.
+- **A held edit stays in place** (a pending local edit the secret check flags, held already or
+  not yet pushed): a pull never merges it, copies it into a draft or a proposal, or rewrites it.
+  The row learns the clean peer revision as its base, so the edit goes out on it once the person
+  removes the secret; a note's peer text waits under Needs review as a proposed change. Anything a
+  pull copies (a draft, a proposal) passes `mask_all` first, and the draft read masks again.
 
 ### Merge (`vault_merge.rs`, pure)
 
@@ -262,7 +280,7 @@ backs off from 30 s to 10 minutes.
 | scope or project | theirs; a move of ours becomes the proposal |
 | delete vs edit (one record id) | an agent's edit stays deleted; a person's edit restores the note; when the person had deleted it, the deleting computer says "“…” came back because it was edited on <computer>" |
 | identical creates (different ids, one text, one scope) | the lower id survives; the other is superseded by it, on every computer |
-| instruction layer | prose is never merged: theirs is in use and ours is kept as a **conflicted draft** (`prompt_layer_drafts`), shown in the Instructions editor beside the text in use with **Use mine** (saved through the editor's checks; it syncs as the next revision) and **Keep theirs**. `inherit_global` merges per field |
+| instruction layer | prose is never merged: theirs is in use and ours is kept as a **conflicted draft** (`prompt_layer_drafts`, one per layer and account), shown in the Instructions editor beside the text in use with **Use mine** (saved through the editor's checks; it syncs as the next revision) and **Keep theirs**. A draft has its own id, never reused (not the relay revision, which a reset or another account repeats); both actions name that id and the revision in use the person compared, and the daemon checks both, saves and forgets the draft in one write transaction, so a pull, a discard or a newer draft in between changes nothing and the dialog compares again. `inherit_global` merges per field |
 | project record | roots and remotes are unions, the rest per field; two alias targets keep the lower id. On apply, WP08's winner function (`min(created_at, project_id)`) runs over every project sharing a root with the record **before** its roots are inserted (`memory_project_roots.root` is a primary key), for every incoming record; a project that becomes another's alias goes out as one edit |
 
 A merged head that only repeats theirs keeps their `updated_at`, so losing a race never makes a

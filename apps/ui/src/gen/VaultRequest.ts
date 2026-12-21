@@ -15,14 +15,14 @@ layer: InstructionLayerRef, } | { "type": "use_draft",
 layer: InstructionLayerRef, 
 /**
  * The revision in use the person compared the draft with: a layer
- * that moved on since answers stale and nothing is saved. Older
- * apps leave it out.
+ * that moved on since answers stale and nothing is saved. Required:
+ * a request without it answers stale.
  */
 base_revision?: number, 
 /**
  * The draft shown ([`VaultDraft::draft_rev`]): a draft that a later
- * pull replaced answers stale and nothing is saved. Older apps
- * leave it out.
+ * pull replaced, or that was discarded, answers stale and nothing
+ * is saved. Required: a request without it answers stale.
  */
 draft_rev?: number, } | { "type": "discard_draft", 
 /**
@@ -30,8 +30,14 @@ draft_rev?: number, } | { "type": "discard_draft",
  */
 layer: InstructionLayerRef, 
 /**
+ * The revision in use the person compared the draft with: a layer
+ * that moved on since forgets nothing (the dialog compares again).
+ * Required, like `draft_rev`: without both nothing is forgotten.
+ */
+base_revision?: number, 
+/**
  * The draft shown: only that one is forgotten; one a later pull
- * kept stays and comes back. Older apps leave it out.
+ * kept stays and comes back.
  */
 draft_rev?: number, } | { "type": "dismiss_notices", 
 /**

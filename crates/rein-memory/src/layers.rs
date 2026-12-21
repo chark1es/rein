@@ -224,6 +224,49 @@ impl LayerStore {
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<PutOutcome, MemoryError> {
+        self.put_guarded(id, body, inherit_global, base_revision, actor, now, None)
+            .await
+    }
+
+    /// [`Self::put`] for "Use mine" (final council round 2, A4): saves only
+    /// while the signed-in account's draft kept now is `draft_id` and the
+    /// layer is at `base_revision`, and forgets that draft, all in one write
+    /// transaction. A draft replaced or discarded since answers
+    /// [`PutOutcome::Stale`] and nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_draft(
+        &self,
+        id: &LayerId,
+        body: &str,
+        inherit_global: bool,
+        base_revision: u64,
+        actor: &str,
+        now: DateTime<Utc>,
+        draft_id: u64,
+    ) -> Result<PutOutcome, MemoryError> {
+        self.put_guarded(
+            id,
+            body,
+            inherit_global,
+            base_revision,
+            actor,
+            now,
+            Some(draft_id),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_guarded(
+        &self,
+        id: &LayerId,
+        body: &str,
+        inherit_global: bool,
+        base_revision: u64,
+        actor: &str,
+        now: DateTime<Utc>,
+        draft: Option<u64>,
+    ) -> Result<PutOutcome, MemoryError> {
         // The all-projects layer has no inherit switch.
         let inherit_global = inherit_global || matches!(id, LayerId::Global);
         let mut tx = self.store.begin_write().await?;
@@ -232,6 +275,13 @@ impl LayerStore {
         if stored_revision != base_revision {
             tx.commit_bookkeeping().await?;
             return Ok(PutOutcome::Stale(current));
+        }
+        if let Some(draft) = draft {
+            if !crate::vault::draft_is(&mut tx, &id.as_key(), draft).await? {
+                tx.commit_bookkeeping().await?;
+                return Ok(PutOutcome::Stale(current));
+            }
+            crate::vault::drop_draft_in(&mut tx, &id.as_key(), draft).await?;
         }
         let hash = content_hash(body, inherit_global);
         if let Some(row) = current.as_ref()

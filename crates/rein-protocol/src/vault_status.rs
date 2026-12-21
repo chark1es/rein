@@ -30,24 +30,30 @@ pub enum VaultRequest {
         /// The layer.
         layer: InstructionLayerRef,
         /// The revision in use the person compared the draft with: a layer
-        /// that moved on since answers stale and nothing is saved. Older
-        /// apps leave it out.
+        /// that moved on since answers stale and nothing is saved. Required:
+        /// a request without it answers stale.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         base_revision: Option<u64>,
         /// The draft shown ([`VaultDraft::draft_rev`]): a draft that a later
-        /// pull replaced answers stale and nothing is saved. Older apps
-        /// leave it out.
+        /// pull replaced, or that was discarded, answers stale and nothing
+        /// is saved. Required: a request without it answers stale.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         draft_rev: Option<u64>,
     },
-    /// "Keep theirs": forgets the draft.
+    /// "Keep theirs": forgets the draft shown.
     DiscardDraft {
         /// The layer.
         layer: InstructionLayerRef,
+        /// The revision in use the person compared the draft with: a layer
+        /// that moved on since forgets nothing (the dialog compares again).
+        /// Required, like `draft_rev`: without both nothing is forgotten.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        base_revision: Option<u64>,
         /// The draft shown: only that one is forgotten; one a later pull
-        /// kept stays and comes back. Older apps leave it out.
+        /// kept stays and comes back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         draft_rev: Option<u64>,
@@ -214,9 +220,10 @@ pub struct VaultDraft {
     pub from_computer: String,
     /// When it was kept.
     pub at: DateTime<Utc>,
-    /// Which kept draft this is: a later pull that keeps another one gives
-    /// it another number. "Use mine" and "Keep theirs" name it. Older
-    /// daemons did not send it.
+    /// Which kept draft this is: a local id never reused (not a relay
+    /// revision, which a vault reset or another account repeats), so a
+    /// later pull that keeps another draft gives it another number. "Use
+    /// mine" and "Keep theirs" name it. Older daemons did not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub draft_rev: Option<u64>,
@@ -245,6 +252,7 @@ mod tests {
         let named: VaultRequest = serde_json::from_value(serde_json::json!({
             "type": "discard_draft",
             "layer": { "kind": "global" },
+            "base_revision": 3,
             "draft_rev": 7,
         }))
         .unwrap();
@@ -252,6 +260,7 @@ mod tests {
             named,
             VaultRequest::DiscardDraft {
                 layer: InstructionLayerRef::Global,
+                base_revision: Some(3),
                 draft_rev: Some(7),
             }
         );

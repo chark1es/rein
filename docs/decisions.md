@@ -18873,3 +18873,22 @@ records skipped while memory was off are pulled again when it is turned on. `doc
 - A limit refusal is the `limited` state, never "Up to date"; rounds that end with changes still
   waiting run again soon; a newer epoch nobody shared yet waits for the key. Settings → Sync reads
   the status every 5 s while open, and a trust decision wakes vault sync.
+
+**Amended (final council round 2, 2026-12-21).**
+
+- **One ownership rule on pull**: a pulled record never merges with, restamps or deletes another
+  account's row. Another account's note or project row, or another account's project owning one of
+  a project record's roots, defers the record until "Copy my memory into this account" (which now
+  pulls again from the start); winners and alias heads are decided among the signed-in account's
+  projects only. Another account's layer row (`global` is every account's) is replaced only after
+  its unsent text, base revision, base and state are parked under that account
+  (`0010_vault_owned_drafts.sql`), and is put back when it signs in again; one holding a secret is
+  never replaced. Drafts belong to an account.
+- **A held edit stays in place**: a pending edit the secret check flags is never merged, copied
+  into a draft or proposal, or rewritten; the row learns the peer revision as its base. Anything a
+  pull copies passes `mask_all`. Each pulled record applies under its own savepoint, so one that
+  cannot be written is set aside and never stalls its page or the cursor.
+- **A draft has its own never-reused id**; "Use mine" and "Keep theirs" name it and the revision
+  in use the person compared, checked and acted on in one write transaction.
+- **Replay requests are transactional**: the memory-off marker and the set of key ids pulls were
+  replayed with are updated in the transaction that moves the cursor back.
