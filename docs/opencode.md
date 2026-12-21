@@ -51,6 +51,13 @@ server that takes the request and never answers no longer holds the session (its
 and sends) for two minutes; the action reports that it failed, and force stop still ends a turn
 that will not stop.
 
+An approval answer that OpenCode took but whose response never came back is not a failure. If
+OpenCode confirms it on its event stream (`permission.replied`) while the reply is still out, the
+answer counts. If not, the card is marked "may not have been sent" (ADR-210) and stays answerable,
+and it closes when OpenCode confirms the answer later. A `permission.replied` for a request rein did
+not answer (one answered in OpenCode itself) also closes the card. A reply that could not connect
+was certainly not sent.
+
 ## Sending
 
 A prompt that never reached OpenCode (no connection), or that OpenCode refused (4xx), is reported as

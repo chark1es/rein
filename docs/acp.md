@@ -70,8 +70,10 @@ protocol gets:
 - `session/request_permission` approvals, answered by the thread's approval card;
 - cancel, which asks the agent to stop the current turn without killing the process. Any
   permission request still open is answered `cancelled` first, as the ACP spec asks, so an agent
-  waiting on that answer can reach its cancel point; closing the session does the same. An answer
-  from the card after that runs nothing;
+  waiting on that answer can reach its cancel point, and its card closes when you press Stop. A
+  request the agent sends while it stops is answered `cancelled` too and never shown. Closing the
+  session does the same, and waits briefly (2 seconds at most) for those answers to be written
+  before it closes the agent's input. An Approve that races the Stop runs nothing;
 - `session/load` resume when the agent advertises `loadSession`/`sessionCapabilities.load`, and
   `session/resume` when it advertises only `sessionCapabilities.resume` (resume reattaches without
   replaying history); when it advertises neither, a restart starts a fresh session and replaces the

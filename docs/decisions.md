@@ -16248,6 +16248,55 @@ its inputs change. The language picker lives in Settings, where the thread view 
 the view is rebuilt in the new language when you come back. Widening the compiled set means adding
 `"use memo"`, fixing what the coverage test reports, and checking the file for mutable reads.
 
+## ADR-217: A permission a Stop cancels is withdrawn, and an unconfirmed answer is unclear
+
+**Status:** Accepted (2026-12-21). Completes report #7 of the t3code reliability port (WP29).
+
+### Context
+
+The ACP spec has the client answer every open `session/request_permission` `cancelled` when it
+cancels a turn. rein did that on Stop and on shutdown, but the card stayed up until the turn
+ended, which an agent that is slow to stop can delay for ten seconds or more. An Approve tapped
+then (the button sits next to Stop) found the request gone; the daemon put the card back and showed
+a raw internal error. A request the agent was still sending, or sent while it stopped, became a
+fresh card for a stopped turn. A shutdown right after a turn settled could close the agent's stdin
+before the `cancelled` answer the daemon had just queued for it was written. And an OpenCode
+approval reply whose response timed out reported a failure although OpenCode may have taken it.
+
+### Decision
+
+1. **Stop withdraws the cards it cancels.** For each permission it answers `cancelled`, the ACP
+   session sends `ApprovalWithdrawn` before it queues the answers, so the card comes down ahead of
+   the turn's `TurnCompleted`, which can only follow the cancel. The interrupt handle holds the
+   event channel weakly, as Codex's handle holds stdin.
+2. **A stopped prompt's requests are cancelled where they come in.** The reader tags each
+   permission request with the prompt generation it read it under. Stop marks its generation
+   cancelled under the same lock it drains the pending map with, so a request of that generation
+   still queued, or sent while the agent stops, is answered `cancelled` once and never shown.
+3. **A late answer is `HarnessError::Withdrawn`.** The daemon takes the card down (and its copies)
+   and answers `not_found`, never an internal error. A withdrawal that reaches the daemon while an
+   answer has the card out of its map is remembered briefly (by session generation and request id),
+   so the answer's failure cannot put the card back either.
+4. **One deadline, and shutdown owns the flush.** The `cancelled` answers share one 2 s deadline to
+   be queued; a queue still full then means the agent stopped reading, and the transport is torn
+   down. Stop does not wait for them to be written: `session/cancel` goes through the same writer.
+   A shutdown also waits, within the same deadline, for a write barrier, so every frame queued
+   before it (such as the daemon's refusal of a settled turn's request) reaches the agent before
+   stdin closes.
+5. **An answer that was sent and not confirmed is unclear.** A harness `Transport` failure of an
+   approval answer is returned as `delivery_unclear`; the client marks the card unclear without a
+   failure toast and it stays answerable (ADR-210 §6). A failure before anything was sent is
+   `NotSent`. OpenCode counts a `permission.replied` that arrives while its reply is out as that
+   reply landing, and one for a request rein did not see answered withdraws the card.
+
+### Consequences
+
+- The card closes when you press Stop, on every client; an Approve that races it runs nothing and
+  says nothing.
+- Codex and Claude Code approval answers that fail in transport are now shown as "may not have been
+  sent" too, where they used to toast an internal error.
+- An older client shows a `delivery_unclear` answer as a failure toast that names the cause.
+
 ## ADR-218: Relay sockets never wait on the database, and close when their sign-in ends
 
 **Status:** Accepted. Amends ADR-089 (relay liveness), ADR-127 (relay revocation and hot paths)
