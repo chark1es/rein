@@ -1347,7 +1347,10 @@ mod tests {
         refused.staged(&edited.fp);
         refused.reported(&edited.fp, InstructionsVia::Inband);
         assert_eq!(refused.staged_fp, None);
-        assert_eq!(refused.fallback_sent_fp.as_deref(), Some(edited.fp.as_str()));
+        assert_eq!(
+            refused.fallback_sent_fp.as_deref(),
+            Some(edited.fp.as_str())
+        );
         assert_eq!(decide(&refused, false, &edited, "k"), None);
     }
 

@@ -20450,7 +20450,11 @@ impl Inner {
                 // daemon's agents. This daemon never saw it start, so nothing
                 // else would close it: it is stopped with the turn, in the
                 // same append (ADR-245).
-                match self.journal.read_wire_since(&record.meta.thread_id, 0).await {
+                match self
+                    .journal
+                    .read_wire_since(&record.meta.thread_id, 0)
+                    .await
+                {
                     Ok(events) => wire.extend(checkpoints::stopped_by_restart(&events, now)),
                     Err(error) => {
                         tracing::warn!(%error, "could not close a compaction a restart cut short");

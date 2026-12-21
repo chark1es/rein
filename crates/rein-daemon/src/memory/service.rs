@@ -1734,9 +1734,8 @@ impl MemoryService {
         // A note holding a value rein holds now never reaches a model, not
         // even as a search hit (ADR-240, secret path 8), and neither does a
         // quarantined one: the search leaves it out (B13).
-        let hits = self.clean_hits_for_model(
-            agent_search(&self.store, access, query, filter, limit).await?,
-        );
+        let hits = self
+            .clean_hits_for_model(agent_search(&self.store, access, query, filter, limit).await?);
         let ids: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id.clone()).collect();
         let _ = self.store.touch(&ids).await;
         Ok(hits)
@@ -1813,7 +1812,9 @@ impl MemoryService {
         limit: u32,
     ) -> Result<(Vec<Memory>, Option<String>), MemoryError> {
         let (memories, next) = self.store.list(access, filter, cursor, limit).await?;
-        let memories = self.without_quarantined(self.clean_for_model(memories)).await?;
+        let memories = self
+            .without_quarantined(self.clean_for_model(memories))
+            .await?;
         Ok((self.decorate(memories).await, next))
     }
 
@@ -2434,9 +2435,7 @@ impl MemoryContextSource for MemoryService {
         // the copy waits for it, so an immediate fork never misses one.
         let deadline = tokio::time::Instant::now() + RECORDING_WAIT;
         if !self.recording.settled(from, deadline).await {
-            self.note_error(
-                "a fork copied its notes while one delivery was still being recorded",
-            );
+            self.note_error("a fork copied its notes while one delivery was still being recorded");
         }
         if let Err(error) = self
             .store
@@ -2725,7 +2724,10 @@ mod recording_tests {
         let source = ThreadId::new("th_source");
         let other = ThreadId::new("th_other");
         let soon = || tokio::time::Instant::now() + Duration::from_millis(30);
-        assert!(recording.settled(&source, soon()).await, "nothing in flight");
+        assert!(
+            recording.settled(&source, soon()).await,
+            "nothing in flight"
+        );
 
         let first = recording.start(&source);
         let second = recording.start(&source);
@@ -2739,7 +2741,10 @@ mod recording_tests {
             let source = source.clone();
             tokio::spawn(async move {
                 recording
-                    .settled(&source, tokio::time::Instant::now() + Duration::from_secs(5))
+                    .settled(
+                        &source,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
                     .await
             })
         };

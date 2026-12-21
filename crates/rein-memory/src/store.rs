@@ -1740,10 +1740,8 @@ impl MemoryStore {
         turns: &[TurnId],
         untagged_until: DateTime<Utc>,
     ) -> Result<u64, MemoryError> {
-        let turns = serde_json::to_string(
-            &turns.iter().map(TurnId::as_str).collect::<Vec<&str>>(),
-        )
-        .map_err(|error| MemoryError::Invalid(error.to_string()))?;
+        let turns = serde_json::to_string(&turns.iter().map(TurnId::as_str).collect::<Vec<&str>>())
+            .map_err(|error| MemoryError::Invalid(error.to_string()))?;
         let mut tx = self.begin_write().await?;
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
             "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \

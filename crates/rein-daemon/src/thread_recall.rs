@@ -574,6 +574,8 @@ impl ThreadRecall {
     /// [`Self::want_on`]): the comparison and the write are one
     /// compare-exchange, so a disable is either seen (and recall stays off)
     /// or comes after (and turns it off again).
+    // `fetch_update` is named `try_update` from Rust 1.95; the MSRV is 1.85.
+    #[allow(deprecated)]
     fn turn_on_if(&self, switch: u64) -> bool {
         self.switch
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
@@ -625,6 +627,8 @@ impl ThreadRecall {
 
     /// Turns indexing off now. The tables stay until the next start. An
     /// enable still making the tables stays off.
+    // `fetch_update` is named `try_update` from Rust 1.95; the MSRV is 1.85.
+    #[allow(deprecated)]
     pub fn disable(&self) {
         // One step: the change is counted and the on bit cleared together.
         let _ = self
@@ -1915,7 +1919,11 @@ mod tests {
         let again = recall.search(&threads, &query, None, 3).await.unwrap();
         assert_eq!(first.len(), 3);
         assert!(first.iter().all(|hit| hit.item_id != "m0"));
-        let ids = |hits: &[RawHit]| hits.iter().map(|hit| hit.item_id.clone()).collect::<Vec<_>>();
+        let ids = |hits: &[RawHit]| {
+            hits.iter()
+                .map(|hit| hit.item_id.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&first), ids(&again));
     }
 

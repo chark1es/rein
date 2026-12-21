@@ -533,9 +533,10 @@ async fn a_value_registered_before_the_write_keeps_the_set_out_of_the_frame() {
     .await;
     let flag = Arc::clone(&held);
     let probe = value.clone();
-    run.session.guard_instructions(InstructionGuard::new(move |text| {
-        flag.load(Ordering::SeqCst) && text.contains(&probe)
-    }));
+    run.session
+        .guard_instructions(InstructionGuard::new(move |text| {
+            flag.load(Ordering::SeqCst) && text.contains(&probe)
+        }));
     // Registered after composition, before the write.
     held.store(true, Ordering::SeqCst);
     let first = run.turn("one").await;
@@ -595,9 +596,10 @@ async fn a_value_registered_before_a_refusal_keeps_the_block_out_of_the_re_send(
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
     let probe = value.clone();
-    run.session.guard_instructions(InstructionGuard::new(move |text| {
-        counter.fetch_add(1, Ordering::SeqCst) >= 1 && text.contains(&probe)
-    }));
+    run.session
+        .guard_instructions(InstructionGuard::new(move |text| {
+            counter.fetch_add(1, Ordering::SeqCst) >= 1 && text.contains(&probe)
+        }));
     let first = run.turn("hello").await;
     assert!(delivered(&first).is_empty(), "nothing was delivered");
     assert!(!run.session.instruction_channel_applied());
@@ -651,7 +653,11 @@ async fn a_staged_set_is_reported_only_by_the_turn_that_carries_it() {
     }
     assert!(delivered(&events).is_empty(), "{events:?}");
     assert_eq!(run.frames("thread/compact/start").len(), 1);
-    assert_eq!(run.frames("turn/start").len(), 1, "the compaction is no turn/start");
+    assert_eq!(
+        run.frames("turn/start").len(),
+        1,
+        "the compaction is no turn/start"
+    );
 
     let second = run.turn("two").await;
     assert_eq!(

@@ -2123,10 +2123,19 @@ async fn a_quarantine_only_pull_invalidates_prepared_blocks() {
     let token = format!("{}{}", "ghp_", "x".repeat(36));
     let mut held = crate::vault_merge::tests_support::record(m.id.as_str(), "Deploy steps", "x");
     held.body = format!("Deploy with {token}.");
-    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&held));
+    relay.put(
+        VaultKind::Memory,
+        m.id.as_str(),
+        false,
+        codec::canonical(&held),
+    );
     pull(&a, relay).await;
     assert_eq!(
-        count(&a, "SELECT COUNT(*) FROM memories WHERE sync_state = 'quarantined'").await,
+        count(
+            &a,
+            "SELECT COUNT(*) FROM memories WHERE sync_state = 'quarantined'"
+        )
+        .await,
         1
     );
     assert_ne!(
@@ -2153,7 +2162,12 @@ async fn a_quarantine_only_pull_invalidates_prepared_blocks() {
         "Deploy steps",
         "Deploy with make release.",
     );
-    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&clean));
+    relay.put(
+        VaultKind::Memory,
+        m.id.as_str(),
+        false,
+        codec::canonical(&clean),
+    );
     pull(&a, relay).await;
     assert_ne!(a.generation(), quarantined_at);
     assert!(

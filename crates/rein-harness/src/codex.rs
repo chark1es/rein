@@ -1230,10 +1230,7 @@ impl HarnessSession for CodexSession {
             .as_ref()
             .filter(|_| due)
             .and_then(CodexChannel::entries);
-        if due
-            && entries.is_none()
-            && self.channel.as_ref().is_some_and(CodexChannel::applied)
-        {
+        if due && entries.is_none() && self.channel.as_ref().is_some_and(CodexChannel::applied) {
             lock(&self.shared).instructions_due = true;
         }
         if let Some(entries) = &entries {

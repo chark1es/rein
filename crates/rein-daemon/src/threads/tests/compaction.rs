@@ -755,7 +755,10 @@ async fn a_repeated_compaction_start_is_one_record_that_its_end_closes() {
     assert_eq!(started.len(), 1, "one record for one compaction");
     let records = checkpoints::visible_records(&journaled);
     assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].status, rein_protocol::CompactionStatus::Completed);
+    assert_eq!(
+        records[0].status,
+        rein_protocol::CompactionStatus::Completed
+    );
     assert!(records[0].ended_at.is_some());
     manager.shutdown().await;
 }
@@ -1016,7 +1019,8 @@ async fn a_rewind_hides_a_checkpoint_from_the_lookup_across_a_restart() {
     check(&first, &thread_id, &kept.id, &cut.id).await;
     first.shutdown().await;
 
-    let second = open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+    let second =
+        open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
     checkpoints_on(&second);
     check(&second, &thread_id, &kept.id, &cut.id).await;
     second.shutdown().await;

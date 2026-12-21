@@ -615,7 +615,11 @@ mod tests {
         let rows = [
             // An earlier conversation of the source: not the fork's.
             in_turn(&after, Some(&first), start - chrono::TimeDelta::seconds(5)),
-            in_turn(&before, Some(&first), fork_point - chrono::TimeDelta::seconds(5)),
+            in_turn(
+                &before,
+                Some(&first),
+                fork_point - chrono::TimeDelta::seconds(5),
+            ),
             // Recorded after the harness took the prompt: later than the
             // prompt item, but the copied turn's own delivery.
             in_turn(
@@ -624,7 +628,11 @@ mod tests {
                 fork_point + chrono::TimeDelta::milliseconds(200),
             ),
             // A turn the fork did not copy, however close in time.
-            in_turn(&after, Some(&later), fork_point - chrono::TimeDelta::seconds(1)),
+            in_turn(
+                &after,
+                Some(&later),
+                fork_point - chrono::TimeDelta::seconds(1),
+            ),
             // No turn recorded: the fork point decides.
             in_turn(&untagged, None, fork_point - chrono::TimeDelta::seconds(2)),
             in_turn(&after, None, fork_point + chrono::TimeDelta::seconds(5)),
