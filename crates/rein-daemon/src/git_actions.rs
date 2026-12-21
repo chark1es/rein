@@ -949,8 +949,8 @@ fn operation_in_progress(workspace: &Path, limit: Duration) -> Option<GitOperati
 /// Whether `path` names an in-progress git operation, resolved by git itself.
 fn git_path_exists(workspace: &Path, name: &str, limit: Duration) -> bool {
     git_opt(workspace, &["rev-parse", "--git-path", name], limit)
-    .map(|value| workspace.join(value.trim()).exists())
-    .unwrap_or(false)
+        .map(|value| workspace.join(value.trim()).exists())
+        .unwrap_or(false)
 }
 
 /// [`git_path_exists`] for several names in one git call, within `limit`.

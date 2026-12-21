@@ -3088,13 +3088,19 @@ mod lock_retry_unix {
         let took = started.elapsed();
         COMMIT_BUDGET.with(|budget| budget.set(None));
         let error = result.expect_err("the budget ran out in the recheck");
-        assert!(slowed.exists(), "the recheck ran after the lock was released");
+        assert!(
+            slowed.exists(),
+            "the recheck ran after the lock was released"
+        );
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(
             took < Duration::from_secs(7),
             "the recheck was capped by what was left of the budget: {took:?}"
         );
-        let writes = std::fs::read_to_string(&adds).expect("adds").lines().count();
+        let writes = std::fs::read_to_string(&adds)
+            .expect("adds")
+            .lines()
+            .count();
         assert_eq!(writes, 1, "no write started past the budget");
         assert_eq!(repo.head(), before, "nothing was committed");
     }

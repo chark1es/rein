@@ -585,8 +585,7 @@ fn unlock_if_ours(admin: &Path) {
 /// the record says so and the entry is kept.
 fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
     if let Some(checked_at) = record.checked_at()
-        && (changed_since(moved, checked_at, record.listing.as_deref())
-            || in_use_by_process(moved))
+        && (changed_since(moved, checked_at, record.listing.as_deref()) || in_use_by_process(moved))
     {
         record.phase = Phase::Kept;
         let _ = save_record(record_path, &record);
@@ -1439,7 +1438,10 @@ mod tests {
             let moved = aside.moved();
             let record = aside.record_path();
             std::fs::rename(&outside, moved.join(target)).expect("renamed in");
-            let kept_time = moved.join(target).metadata().and_then(|meta| meta.modified());
+            let kept_time = moved
+                .join(target)
+                .metadata()
+                .and_then(|meta| meta.modified());
             assert!(
                 kept_time.is_ok_and(|time| time < old + Duration::from_secs(1)),
                 "{case}: the rename kept its old time"
@@ -1485,8 +1487,8 @@ mod tests {
             let clock = Arc::clone(&clock);
             move || UNIX_EPOCH + Duration::from_nanos(clock.load(Ordering::SeqCst))
         };
-        let sweep = sweep_with(std::slice::from_ref(&l.root), now.clone())
-            .expect("a delete is scheduled");
+        let sweep =
+            sweep_with(std::slice::from_ref(&l.root), now.clone()).expect("a delete is scheduled");
         std::thread::sleep(Duration::from_millis(300));
         assert!(moved.join("README.md").is_file(), "kept until its deadline");
         assert_eq!(load_record(&record).expect("record").phase, Phase::Dropped);
