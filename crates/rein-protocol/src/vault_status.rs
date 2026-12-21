@@ -38,6 +38,7 @@ pub enum VaultRequest {
     /// Clears the notices up to `through`.
     DismissNotices {
         /// The last notice read.
+        #[ts(type = "number")]
         through: i64,
     },
 }
@@ -136,6 +137,7 @@ pub struct VaultTrustAsk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct VaultNotice {
     /// Its order.
+    #[ts(type = "number")]
     pub seq: i64,
     /// The note restored because it was edited on another computer.
     pub title: String,
