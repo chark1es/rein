@@ -151,6 +151,7 @@ export const PANE_NAMESPACES = {
     "pairing",
     "usage",
     "secrets",
+    "sync",
   ],
   threadExtras: ["dialogs"],
   pullRequests: ["pullRequests", "dialogs"],

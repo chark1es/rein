@@ -110,5 +110,17 @@
     "nothingSent": "Nothing has been sent in this conversation yet.",
     "notKept": "rein no longer keeps that text. It keeps what it sent for 30 days.",
     "edit": "Edit instructions"
-  }
+  },
+  "draft": {
+    "title": "Edited on two computers at once",
+    "body": "{{computer}}'s version is in use. Yours is kept here, so nothing was lost.",
+    "inUse": "In use",
+    "yours": "Yours",
+    "useMine": "Use mine",
+    "keepTheirs": "Keep theirs",
+    "used": "Your version is in use and syncing",
+    "stale": "These instructions changed again. Look at them and try once more.",
+    "failed": "That didn't work"
+  },
+  "syncedNote": "These instructions sync between your computers, so they are the same on each."
 }

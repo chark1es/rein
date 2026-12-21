@@ -459,7 +459,8 @@
       "voice": "音声",
       "secrets": "シークレット",
       "projects": "プロジェクト",
-      "capture": "ウィンドウのキャプチャ"
+      "capture": "ウィンドウのキャプチャ",
+      "sync": "同期"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

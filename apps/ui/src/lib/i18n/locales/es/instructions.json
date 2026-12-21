@@ -110,5 +110,17 @@
     "nothingSent": "Todavía no se ha enviado nada en esta conversación.",
     "notKept": "rein ya no guarda ese texto. Guarda lo enviado durante 30 días.",
     "edit": "Editar instrucciones"
-  }
+  },
+  "draft": {
+    "title": "Editadas en dos ordenadores a la vez",
+    "body": "Se usa la versión de {{computer}}. La tuya se guarda aquí, así que no se perdió nada.",
+    "inUse": "En uso",
+    "yours": "La tuya",
+    "useMine": "Usar la mía",
+    "keepTheirs": "Quedarme con la suya",
+    "used": "Tu versión está en uso y se está sincronizando",
+    "stale": "Estas instrucciones volvieron a cambiar. Revísalas e inténtalo de nuevo.",
+    "failed": "No funcionó"
+  },
+  "syncedNote": "Estas instrucciones se sincronizan entre tus ordenadores, así que son iguales en cada uno."
 }

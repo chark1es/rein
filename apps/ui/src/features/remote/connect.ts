@@ -740,6 +740,25 @@ export class ConnectClient {
     return this.authorizedJson<LibrarySyncResponse | undefined>("PUT", "/v1/me/library-sync", body);
   }
 
+  /**
+   * The account's "Sync memory and instructions" switch (ADR-249): only an
+   * app a person signed in to may turn it; every computer hears it.
+   */
+  async vaultSwitch(): Promise<{ vault_sync: boolean; revision: number }> {
+    return this.authorizedJson<{ vault_sync: boolean; revision: number }>(
+      "GET",
+      "/v1/vault/switch",
+    );
+  }
+
+  async setVaultSync(on: boolean): Promise<{ vault_sync: boolean; revision: number }> {
+    return this.authorizedJson<{ vault_sync: boolean; revision: number }>(
+      "PUT",
+      "/v1/vault/switch",
+      { vault_sync: on },
+    );
+  }
+
   async devices(): Promise<ConnectDevice[]> {
     return this.authorizedJson<ConnectDevice[]>("GET", "/v1/devices");
   }

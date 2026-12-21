@@ -1,13 +1,18 @@
 import "./instructions.css";
 
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { useProjects } from "@/features/projects/store";
-import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
+import {
+  EachComputer,
+  type SettingsComputer,
+  useSettingsComputer,
+} from "@/features/settingsScope/ScopedPage";
+import { loadVaultSwitch, useVaultSyncOn } from "@/features/sync/store";
 import type { EffectiveInstructions, HarnessKind, InstructionBlock, Project } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
@@ -29,6 +34,13 @@ const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravi
 export function InstructionsSettings() {
   const { t } = useTranslation("instructions");
   const [tab, setTab] = useState<Tab>("layers");
+  // With vault sync on, layers are the same on every computer (DL-40): one
+  // editor, the computer in front's, instead of one per computer.
+  const synced = useVaultSyncOn();
+  useEffect(() => {
+    void loadVaultSwitch();
+  }, []);
+  const Computers = synced && tab === "layers" ? FrontComputer : EachComputer;
   return (
     <div className="q-form">
       <h1>{t("title")}</h1>
@@ -46,7 +58,8 @@ export function InstructionsSettings() {
           {t("tabs.effective")}
         </SegmentedControlItem>
       </SegmentedControl>
-      <EachComputer>
+      {synced && tab === "layers" ? <p className="q-ins-note">{t("syncedNote")}</p> : null}
+      <Computers>
         {(part) =>
           !instructionsSupported(part.client) ? (
             <p className="q-ins-note">{t("unsupported", { computer: part.computer.name })}</p>
@@ -56,9 +69,15 @@ export function InstructionsSettings() {
             <EffectivePrompt part={part} />
           )
         }
-      </EachComputer>
+      </Computers>
     </div>
   );
+}
+
+/** Just the computer in front: synced layers are the same on every computer. */
+function FrontComputer({ children }: { children: (part: SettingsComputer) => ReactNode }) {
+  const part = useSettingsComputer();
+  return part ? <>{children(part)}</> : null;
 }
 
 function useComputerProjects(part: SettingsComputer): Project[] | null {

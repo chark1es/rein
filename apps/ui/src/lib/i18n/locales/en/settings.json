@@ -1561,7 +1561,15 @@
     "deviceAgents": "Agents can use devices",
     "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
     "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
-    "devicesNotAdmin": "Only a device with admin access can change these."
+    "devicesNotAdmin": "Only a device with admin access can change these.",
+    "vaultGroup": "Sync",
+    "vaultSync": "Sync memory and instructions (end-to-end encrypted)",
+    "vaultSyncHint": "Keep memory, projects and your instructions the same on every computer you trust. rein-connect stores only ciphertext. Notes sync on computers where memory is on; instructions sync either way.",
+    "vaultOpen": "Open",
+    "vaultOffNote": "Off by default. While it's off, everything stays on each computer.",
+    "vaultOnNote": "Turning it off stops syncing. Every computer keeps what it has.",
+    "vaultSignedOut": "Sign in to rein-connect to sync between computers.",
+    "vaultNeedsRelay": "The rein-connect you use needs an update to sync memory."
   },
   "access": {
     "title": "Sharing & access",

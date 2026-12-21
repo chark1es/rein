@@ -474,7 +474,8 @@
       "voice": "Voice",
       "secrets": "Secrets",
       "projects": "Projects",
-      "capture": "Window capture"
+      "capture": "Window capture",
+      "sync": "Sync"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",

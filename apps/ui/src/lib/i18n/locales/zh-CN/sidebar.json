@@ -459,7 +459,8 @@
       "voice": "语音",
       "secrets": "密钥",
       "projects": "项目",
-      "capture": "窗口截取"
+      "capture": "窗口截取",
+      "sync": "同步"
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",
