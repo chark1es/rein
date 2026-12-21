@@ -410,6 +410,8 @@ function ShellLayout() {
   );
 
   const panelBeside = Boolean(showPanel && thread && !maximizedPanel);
+  // The `.q-rp-max` branch of `main` above is the one drawn.
+  const panelMaxDrawn = !ownWait && !drafting && maximizedPanel !== null;
 
   return (
     // The sidebar and the right panel, as attributes the chrome rules in
@@ -418,7 +420,7 @@ function ShellLayout() {
     <div
       className="q-app"
       data-sidebar={layout.sidebarOpen ? "open" : undefined}
-      data-panel={panelBeside ? "beside" : undefined}
+      data-panel={panelBeside ? "beside" : panelMaxDrawn ? "maximized" : undefined}
     >
       <ShellSplit
         side="start"

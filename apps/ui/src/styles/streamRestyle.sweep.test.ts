@@ -86,8 +86,10 @@ sweepOrSkip("restyle cost of a streamed block", () => {
 
   /**
    * The chrome rules read `.q-app[data-sidebar]` and `[data-panel]` where they
-   * once asked `.q-app:has(.q-side)` and `:has(.q-rp:not(.q-rp-max > .q-rp))`:
-   * the attributes must say the same in every layout.
+   * once asked `.q-app:has(.q-side)` and `:has(.q-rp:not(.q-rp-max > .q-rp))`,
+   * and the new-device card reads `[data-panel="maximized"]` where it once
+   * asked `.q-pane-host:has(> .q-rp-max)`: the attributes must say the same
+   * in every layout.
    */
   it("marks the sidebar and the right panel exactly where they are drawn", async () => {
     const context = await app.browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -114,16 +116,22 @@ sweepOrSkip("restyle cost of a streamed block", () => {
             drawnSidebar: document.querySelector(".q-app .q-side") !== null,
             panel: app?.getAttribute("data-panel") === "beside",
             drawnPanel: document.querySelector(".q-app .q-rp:not(.q-rp-max > .q-rp)") !== null,
+            maximized: app?.getAttribute("data-panel") === "maximized",
+            drawnMaximized: document.querySelector(".q-pane-host > .q-rp-max") !== null,
           };
         });
         seen.push(`${path} ${step || "start"}: ${JSON.stringify(state)}`);
         expect(state.sidebar, `${path} after "${step}": data-sidebar`).toBe(state.drawnSidebar);
         expect(state.panel, `${path} after "${step}": data-panel`).toBe(state.drawnPanel);
+        expect(state.maximized, `${path} after "${step}": data-panel maximized`).toBe(
+          state.drawnMaximized,
+        );
       }
     }
     // The walk saw each state at least once.
     expect(seen.some((line) => line.includes('"drawnPanel":true'))).toBe(true);
     expect(seen.some((line) => line.includes('"drawnSidebar":false'))).toBe(true);
+    expect(seen.some((line) => line.includes('"drawnMaximized":true'))).toBe(true);
     await context.close();
   }, 120_000);
 
