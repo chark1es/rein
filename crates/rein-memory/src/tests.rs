@@ -2639,4 +2639,7 @@ async fn an_update_from_an_external_turn_proposes_instead_of_pairing() {
         .await
         .unwrap();
     assert!(matches!(outcome, AgentWrite::Updated(_)), "{outcome:?}");
+    // The new words came from a turn that read external content: the note
+    // says so, as a new one would (Opus P2-3).
+    assert!(read(&store, &old.id).await.external_ctx);
 }

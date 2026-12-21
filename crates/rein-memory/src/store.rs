@@ -226,6 +226,9 @@ pub struct Change {
     pub conflicts_with: Option<Option<MemoryId>>,
     /// Set or clear when it stopped being true.
     pub valid_to: Option<Option<DateTime<Utc>>>,
+    /// Mark that its text now comes from a turn that read external content
+    /// (the rank prior's penalty and the tools' `external` flag).
+    pub external_ctx: Option<bool>,
 }
 
 impl Change {
@@ -241,6 +244,7 @@ impl Change {
             && self.superseded_by.is_none()
             && self.conflicts_with.is_none()
             && self.valid_to.is_none()
+            && self.external_ctx.is_none()
     }
 }
 
@@ -1101,6 +1105,10 @@ impl MemoryStore {
         if let Some(accepted) = change.accepted {
             set.push("accepted = ")
                 .push_bind_unseparated(i64::from(u8::from(accepted)));
+        }
+        if let Some(external) = change.external_ctx {
+            set.push("external_ctx = ")
+                .push_bind_unseparated(i64::from(u8::from(external)));
         }
         if let Some(local_only) = change.local_only {
             set.push("local_only = ")

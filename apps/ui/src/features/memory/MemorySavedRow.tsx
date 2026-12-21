@@ -10,7 +10,7 @@ import { undoMemorySave, useMemoryCanWrite } from "./store";
 
 /** rein's own `memory_remember`, in every harness's spelling. */
 const REMEMBER = /(^|_)rein_+memory_remember$/i;
-const MEMORY_ID = /\bmem_[0-9a-z-]+/i;
+const MEMORY_ID = /\bmem_[0-9a-z-]+/gi;
 
 /** What an agent's save to memory did, read from the finished tool call. */
 export type MemorySave = { status: "active" | "suggested"; title: string; id: string };
@@ -22,7 +22,9 @@ export type MemorySave = { status: "active" | "suggested"; title: string; id: st
  */
 export function memorySave(call: ToolCall): MemorySave | null {
   if (!REMEMBER.test(call.name) || call.status !== "completed" || !call.output) return null;
-  const id = MEMORY_ID.exec(call.output)?.[0];
+  // The answer starts with the note's title, which may itself hold `mem_…`;
+  // the id rein wrote comes last.
+  const id = call.output.match(MEMORY_ID)?.at(-1);
   if (!id) return null;
   const input = call.input as { title?: unknown } | null;
   const title = typeof input?.title === "string" ? input.title : "";

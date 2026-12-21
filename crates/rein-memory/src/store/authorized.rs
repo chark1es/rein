@@ -182,6 +182,16 @@ impl AgentChange {
             ..Change::default()
         }
     }
+
+    /// [`Self::change`] written in place by `authority`: text from a turn
+    /// that read external content keeps that mark, so the rank prior and
+    /// the tools' `external` flag follow the new words.
+    fn change_from(&self, authority: &WriteAuthority) -> Change {
+        Change {
+            external_ctx: authority.external.then_some(true),
+            ..self.change()
+        }
+    }
 }
 
 /// Why an agent forgets a note.
@@ -729,7 +739,7 @@ impl MemoryStore {
                 let memory = Self::update_in(
                     &mut tx,
                     &newer.id,
-                    change.change(),
+                    change.change_from(authority),
                     &authority.actor,
                     reason,
                     Some(newer.revision),
@@ -795,7 +805,7 @@ impl MemoryStore {
         let memory = Self::update_in(
             &mut tx,
             id,
-            change.change(),
+            change.change_from(authority),
             &authority.actor,
             reason,
             Some(read_revision),
