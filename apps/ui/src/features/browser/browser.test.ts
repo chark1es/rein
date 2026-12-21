@@ -271,4 +271,17 @@ describe("proxiedUrl (ADR-216)", () => {
     expect(proxiedUrl("https://example.com/")).toBe("https://example.com/");
     expect(proxiedUrl("not a url")).toBe("not a url");
   });
+
+  it("sends a loopback name the shell did not prove to localhost (a Mac)", () => {
+    const names = ["localhost", "127.0.0.1"];
+    expect(proxiedUrl("http://app.localhost:5173/a", names)).toBe("http://localhost:5173/a");
+    expect(proxiedUrl("http://[::1]:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://127.0.0.2:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://0.0.0.0:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://localhost:5173/a", names)).toBe("http://localhost:5173/a");
+    expect(proxiedUrl("http://127.0.0.1:8000/", names)).toBe("http://127.0.0.1:8000/");
+    expect(proxiedUrl("https://example.com/", names)).toBe("https://example.com/");
+    // Without names (WebView2), every loopback name goes through.
+    expect(proxiedUrl("http://app.localhost:5173/a", null)).toBe("http://app.localhost:5173/a");
+  });
 });

@@ -58,6 +58,11 @@ export type BrowserCapabilities = {
   private_tabs?: boolean;
   /** Whether a tab can send its loopback names to a SOCKS listener (ADR-216). */
   socks?: boolean;
+  /**
+   * The only loopback names a proxied tab may load (a Mac: the two its probe
+   * proves); any other loads as `localhost`. Absent: every loopback name.
+   */
+  socks_hosts?: string[] | null;
 };
 
 /** How a tab opens: whose it is, where its pages may go, and its document-start script. */

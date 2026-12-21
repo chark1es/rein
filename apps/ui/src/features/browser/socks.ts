@@ -17,8 +17,11 @@
  * - `agent:<tab>` is an agent's tab's own, stopped when the tab closes: its
  *   pages reach only its own thread's servers.
  *
- * A tab holds its thread on its listener while it shows a page there
- * ([`holdSocks`]), which also keeps the thread's server list fresh.
+ * A tab holds its thread on its listener for as long as the tab is open
+ * ([`holdSocks`]), whatever page it shows: a page on a public address may
+ * fetch the thread's `localhost` too. The hold also keeps the thread's server
+ * list fresh. Holders belong to the key, not to one listener, so a listener
+ * the shell lost and made again still routes the tabs that held it.
  */
 
 import { holdServers, latestServers } from "@/features/servers/serversStore";
@@ -34,12 +37,11 @@ import type { SocksBridge } from "@/lib/platform/portForward";
 
 type Holder = { client: ReinClient; threadId: string };
 
-type Gate = {
-  started: Promise<ActiveForward>;
-  holders: Map<number, Holder>;
-};
+type Gate = { started: Promise<ActiveForward> };
 
 const gates = new Map<string, Gate>();
+/** Each listener key's holders, kept apart from its gate (see above). */
+const holdersByKey = new Map<string, Map<number, Holder>>();
 /** One link per client, so a listener hears each computer's tunnels once. */
 const links = new WeakMap<ReinClient, TunnelLink>();
 let holderCount = 0;
@@ -84,10 +86,17 @@ export function routeFor(holders: Iterable<Holder>, port: number): Route | null 
 export async function openSocks(bridge: SocksBridge, key: string): Promise<void> {
   let gate = gates.get(key);
   if (!gate) {
-    const holders = new Map<number, Holder>();
     const created: Gate = {
-      holders,
-      started: startSocks({ bridge, key, route: (port) => routeFor(holders.values(), port) }),
+      started: startSocks({
+        bridge,
+        key,
+        route: (port) => routeFor(holdersByKey.get(key)?.values() ?? [], port),
+        // The OS took the listener away: the next tab asks the shell for a
+        // new one rather than getting this stopped one back.
+        onLost: () => {
+          if (gates.get(key) === created) gates.delete(key);
+        },
+      }),
     };
     gate = created;
     gates.set(key, created);
@@ -100,37 +109,51 @@ export async function openSocks(bridge: SocksBridge, key: string): Promise<void>
 }
 
 /**
- * A tab of `threadId` on `client` shows a page through listener `key`: the
- * thread's servers are reachable through it, and its list kept fresh, until
- * the returned release.
+ * A tab of `threadId` on `client` goes through listener `key`: the thread's
+ * servers are reachable through it, and its list kept fresh, until the
+ * returned release (the tab closed).
  */
 export function holdSocks(key: string, client: ReinClient, threadId: string): () => void {
-  const gate = gates.get(key);
-  if (!gate) return () => undefined;
   holderCount += 1;
   const id = holderCount;
-  gate.holders.set(id, { client, threadId });
+  let holders = holdersByKey.get(key);
+  if (!holders) {
+    holders = new Map();
+    holdersByKey.set(key, holders);
+  }
+  holders.set(id, { client, threadId });
   const letGo = holdServers(client, threadId, () => undefined);
   let held = true;
   return () => {
     if (!held) return;
     held = false;
-    gate.holders.delete(id);
+    const current = holdersByKey.get(key);
+    current?.delete(id);
+    if (current?.size === 0) holdersByKey.delete(key);
     letGo();
   };
 }
 
 /** Stops listener `key` (an agent's tab closed); its connections end. */
 export function closeSocks(key: string): void {
+  holdersByKey.delete(key);
+  dropSocks(key);
+}
+
+/**
+ * Forgets listener `key`, which the shell says is gone, keeping its holders:
+ * the next tab asks the shell for a new one.
+ */
+export function dropSocks(key: string): void {
   const gate = gates.get(key);
   if (!gate) return;
   gates.delete(key);
-  gate.holders.clear();
   void gate.started.then((active) => active.stop()).catch(() => undefined);
 }
 
 /** Test seam: forgets every listener this page served. */
 export function resetSocksForTests(): void {
   gates.clear();
+  holdersByKey.clear();
   holderCount = 0;
 }

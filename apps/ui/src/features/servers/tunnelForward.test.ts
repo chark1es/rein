@@ -288,6 +288,56 @@ describe("startSocks (ADR-216)", () => {
     expect(log).toEqual(["answer 4 false"]);
     expect(daemon.sent).toEqual([]);
   });
+
+  it("closes a refused connection only once its refusal is written", async () => {
+    const log: string[] = [];
+    const shell = socksShell(log);
+    let written = (): void => undefined;
+    // The shell takes a while to write the reply.
+    shell.bridge.answer = async (_forward, conn, granted) => {
+      log.push(`answer ${conn} ${granted}`);
+      await new Promise<void>((resolve) => {
+        written = resolve;
+      });
+      log.push(`answered ${conn}`);
+    };
+    const close = shell.bridge.close;
+    shell.bridge.close = async (forward, conn) => {
+      log.push(`close ${conn}`);
+      await close(forward, conn);
+    };
+    const daemon = fakeLink();
+    daemon.link.open = vi.fn(async () => {
+      throw new ReinRequestError({ code: "forbidden", message: "not listed", hint: null });
+    });
+    await startSocks({
+      bridge: shell.bridge,
+      key: "computer:box",
+      route: (port) => ({ link: daemon.link, threadId: "t1", port }),
+    });
+    shell.push([{ kind: "connect", conn: 5, port: 5173 }]);
+    for (let i = 0; i < 4; i += 1) await flush();
+    // Nothing closes the socket while the reply is on its way.
+    expect(log).toEqual(["answer 5 false"]);
+    written();
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(log).toEqual(["answer 5 false", "answered 5", "close 5"]);
+  });
+
+  it("stops a lost listener and says so, so its key gets a new one", async () => {
+    const shell = socksShell([]);
+    const lost = vi.fn();
+    await startSocks({
+      bridge: shell.bridge,
+      key: "computer:box",
+      route: () => null,
+      onLost: lost,
+    });
+    shell.push([{ kind: "lost", message: "gone" }]);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(shell.calls).toContain("stop 9");
+  });
 });
 
 describe("openPlan", () => {

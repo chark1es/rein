@@ -20,7 +20,8 @@
  * names that goes to a SOCKS listener of the shell (ADR-216, `socks.ts`), so
  * its pages load at their own `localhost:<port>` address and every loopback
  * connection they make reaches the thread's listed servers. A Mac that
- * cannot prove the proxy works falls back to forwards for the session.
+ * cannot prove the proxy works falls back to forwards for the session; a
+ * listener that is merely gone is asked for again.
  */
 
 import { threadTrayKey } from "@/features/attachments/persistence";
@@ -66,7 +67,14 @@ import {
   pickedText,
   readPicked,
 } from "./pick";
-import { closeSocks, holdSocks, openSocks, resetSocksForTests, socksKey } from "./socks";
+import {
+  closeSocks,
+  dropSocks,
+  holdSocks,
+  openSocks,
+  resetSocksForTests,
+  socksKey,
+} from "./socks";
 import {
   addTab,
   type BrowserTab,
@@ -106,8 +114,13 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
   latestLoad.clear();
   requests.clear();
   proxies.clear();
+  for (const letGo of socksHolds.values()) letGo();
+  socksHolds.clear();
+  proxyGone.clear();
+  unproxied.clear();
   socksBroken = false;
   socksCapable = null;
+  socksHosts = null;
   resetSocksForTests();
   stage = null;
   lastStage = null;
@@ -165,10 +178,22 @@ let loadCount = 0;
  * listener's key, fixed when the shell made the tab's page.
  */
 const proxies = new Map<string, string>();
+/**
+ * Each proxied tab's hold of its thread on its listener, for the tab's whole
+ * life: a page it shows on a public address may fetch the thread's
+ * `localhost` as much as one it shows there.
+ */
+const socksHolds = new Map<string, () => void>();
+/** Tabs whose listener the shell said was gone once; a second time, they use forwards. */
+const proxyGone = new Set<string>();
+/** Tabs that use forwards because their listener kept going away. */
+const unproxied = new Set<string>();
 /** This shell could not prove a tab's proxy (a Mac's WebKit): forwards for the session. */
 let socksBroken = false;
 /** Whether the shell's tabs can take a proxy, asked once. */
 let socksCapable: Promise<boolean> | null = null;
+/** The only loopback names a proxied tab may load (a Mac), or null for every one. */
+let socksHosts: readonly string[] | null = null;
 
 /** The tab's latest request (`requests`), or undefined once the tab is gone. */
 export function requestOf(tabId: string): number | undefined {
@@ -194,12 +219,21 @@ function release(tabId: string): void {
   releases.delete(tabId);
 }
 
-function forgetTab(tabId: string): void {
-  release(tabId);
+/** Ends a tab's use of its SOCKS listener; an agent's own listener stops with it. */
+function unproxy(tabId: string): void {
+  socksHolds.get(tabId)?.();
+  socksHolds.delete(tabId);
   const proxy = proxies.get(tabId);
   proxies.delete(tabId);
   // An agent's tab's listener is its own; a person's is its computer's.
   if (proxy?.startsWith("agent:")) closeSocks(proxy);
+}
+
+function forgetTab(tabId: string): void {
+  release(tabId);
+  unproxy(tabId);
+  proxyGone.delete(tabId);
+  unproxied.delete(tabId);
   placements.delete(tabId);
   forwardHistory.delete(tabId);
   agentPorts.delete(tabId);
@@ -312,7 +346,10 @@ function proxiedPolicy(view: LocalServersView | null): NavPolicy {
 
 function socksSupported(bridge: BrowserBridge): Promise<boolean> {
   socksCapable ??= bridge.capabilities().then(
-    (capabilities) => capabilities.socks === true,
+    (capabilities) => {
+      socksHosts = capabilities.socks_hosts ?? null;
+      return capabilities.socks === true;
+    },
     () => false,
   );
   return socksCapable;
@@ -325,7 +362,7 @@ function socksSupported(bridge: BrowserBridge): Promise<boolean> {
  * mode, an older shell, or a Mac that could not prove the proxy.
  */
 function socksCandidate(bridge: BrowserBridge, tab: BrowserTab): SocksBridge | null {
-  if (socksBroken || bridge.kind !== "native") return null;
+  if (socksBroken || unproxied.has(tab.id) || bridge.kind !== "native") return null;
   const client = clientOf(tab);
   if (!client || client.isMock || client.sameComputer) return null;
   return shellSocksBridge();
@@ -373,6 +410,8 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   if (port === null) {
     if (remote && isPrivateUrl(shown))
       throw new Unreachable({ kind: "refused", reason: "private" });
+    // A proxied tab's hold of its thread outlives this page (`socksHolds`),
+    // so the page's own fetches of the thread's `localhost` still go through.
     const policy = remote
       ? proxy
         ? proxiedPolicy(null)
@@ -406,12 +445,13 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
       throw new Unreachable({ kind: "unreachable", reason: plan.reason, port });
     }
     requireListed(view, port);
+    // The tab holds its thread on the listener for its life (`socksHolds`).
     return {
-      load: proxiedUrl(shown),
+      load: proxiedUrl(shown, socksHosts),
       shown,
       forwarded: null,
       policy: proxiedPolicy(view),
-      lease: holdSocks(proxy, client, tab.threadId),
+      lease: null,
     };
   }
   // Forwards carry plain HTTP; an HTTPS page is refused, never rewritten.
@@ -519,7 +559,16 @@ async function load(
     const socks = !tab.live && !proxies.has(tabId) ? socksCandidate(bridge, tab) : null;
     if (socks) {
       const proxy = await proxyFor(bridge, socks, tab);
-      if (proxy) proxies.set(tabId, proxy);
+      if (proxy && !findTab(getTabs(), tabId)) {
+        // Closed while the shell made the listener: an agent's own goes too.
+        if (proxy.startsWith("agent:")) closeSocks(proxy);
+        return;
+      }
+      const client = clientOf(tab);
+      if (proxy && client && !proxies.has(tabId)) {
+        proxies.set(tabId, proxy);
+        socksHolds.set(tabId, holdSocks(proxy, client, tab.threadId));
+      }
     }
     const next = await target(tab, shown);
     // Closed or moved on while the forward opened: this load holds nothing.
@@ -562,13 +611,24 @@ async function load(
     // and an earlier one that failed late says nothing about the tab now.
     if (!latest()) return;
     const proxy = proxies.get(tabId);
-    if (refusalCode(caught) === "proxy" && proxy) {
+    const refusal = refusalCode(caught);
+    if (refusal === "proxy" && proxy) {
       // The shell could not prove this tab's proxy (a Mac's WebKit did not
       // send loopback through it): this tab and later ones use forwards.
       socksBroken = true;
-      proxies.delete(tabId);
-      if (proxy.startsWith("agent:")) closeSocks(proxy);
+      unproxy(tabId);
       release(tabId);
+      void load(tabId, shown, { follows: true });
+      return;
+    }
+    if (refusal === "proxy_gone" && proxy) {
+      // The listener is gone (the OS took it), which says nothing about the
+      // proxy: ask for a new one, once; after that this tab uses forwards.
+      dropSocks(proxy);
+      unproxy(tabId);
+      release(tabId);
+      if (proxyGone.has(tabId)) unproxied.add(tabId);
+      proxyGone.add(tabId);
       void load(tabId, shown, { follows: true });
       return;
     }
@@ -874,7 +934,7 @@ async function onBlocked(tab: BrowserTab, event: Extract<TabEvent, { kind: "bloc
     // A proxied tab keeps the page's own address (only `0.0.0.0` and `::`
     // become `localhost`); a forwarded one goes back to the thread's.
     const shown = proxies.has(tab.id)
-      ? proxiedUrl(event.url)
+      ? proxiedUrl(event.url, socksHosts)
       : logicalUrl(event.url, forwardHistory.get(tab.id));
     // A link, redirect or history entry to the thread's `localhost`: route
     // it through the thread's forward when its server is listed. Only a

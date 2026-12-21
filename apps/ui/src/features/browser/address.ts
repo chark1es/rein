@@ -174,15 +174,17 @@ export function logicalUrl(raw: string, forwards: ReadonlyMap<string, number> = 
 /**
  * What a tab whose loopback names go to the shell's SOCKS listener (ADR-216)
  * loads for `raw`: the same address, except that `0.0.0.0` and `::`, which
- * would bypass the proxy, become `localhost`.
+ * would bypass the proxy, become `localhost`. With `names` (a Mac's shell
+ * proves only these go through its proxy), so does any other loopback name.
  */
-export function proxiedUrl(raw: string): string {
+export function proxiedUrl(raw: string, names?: readonly string[] | null): string {
   const url = parse(raw);
   if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return raw;
   const host = bareHost(url.hostname);
-  if (host !== "0.0.0.0" && host !== "::" && host !== "::ffff:0.0.0.0" && host !== "::ffff:0:0") {
-    return raw;
-  }
+  const unspecified =
+    host === "0.0.0.0" || host === "::" || host === "::ffff:0.0.0.0" || host === "::ffff:0:0";
+  const unproved = !!names && isLoopbackHost(host) && !names.includes(host);
+  if (!unspecified && !unproved) return raw;
   url.hostname = "localhost";
   return url.href;
 }

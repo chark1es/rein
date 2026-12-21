@@ -159,13 +159,16 @@ export async function startSocks({
   bridge,
   key,
   route,
+  onLost,
 }: {
   bridge: SocksBridge;
   key: string;
   route: (port: number) => Route | null;
+  /** The shell's listener is gone; the listener has stopped itself. */
+  onLost?: () => void;
 }): Promise<ActiveForward> {
   const listening = await bridge.socks(key);
-  return serve({ bridge, listening, links: [], route, answer: bridge.answer });
+  return serve({ bridge, listening, links: [], route, answer: bridge.answer, onLost });
 }
 
 type LinkState = { byStream: Map<number, Connection>; off: () => void };
@@ -331,8 +334,9 @@ function serve({
     try {
       streamId = await to.link.open(to.threadId, to.port);
     } catch (error) {
-      // A SOCKS client hears the refusal; the shell then ends it.
-      if (answer) void answer(forward, connection.conn, false).catch(() => undefined);
+      // A SOCKS client hears the refusal before its socket closes: closed
+      // first, the browser would read an end instead of a reply.
+      if (answer) await answer(forward, connection.conn, false).catch(() => undefined);
       drop(connection, { tellDaemon: false });
       if (!stopped && toProtoError(error).code === "forbidden") onRefused?.();
       return;
