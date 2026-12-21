@@ -413,7 +413,8 @@ mod tests {
 
     #[test]
     fn a_record_serialises_with_the_designed_names_and_model_fields_null() {
-        let value = serde_json::to_value(record()).unwrap();
+        let original = record();
+        let value = serde_json::to_value(&original).unwrap();
         assert_eq!(value["owner"], "harness");
         assert_eq!(value["harness"], "claude_code");
         assert_eq!(value["trigger"], "manual");
@@ -429,7 +430,7 @@ mod tests {
         );
         assert!(value["native_summary"].is_null());
         let back: CompactionRecord = serde_json::from_value(value).unwrap();
-        assert_eq!(back, record());
+        assert_eq!(back, original);
     }
 
     #[test]
