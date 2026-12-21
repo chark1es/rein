@@ -191,6 +191,9 @@ pub struct MeterStore {
     /// Test-only: how many schedule rows the due check decoded, so a test can
     /// prove a finished schedule costs the per-second check nothing.
     due_rows_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: how many usage rows were read, so a test can prove opening
+    /// the ledger reads none.
+    usage_rows_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test-only: pauses the next merge save between its read and its writes
     /// (it says so on the first channel and waits on the second), so a test
     /// can record a turn on another connection in between.
@@ -209,6 +212,17 @@ macro_rules! usage_columns {
          tokens_cached_read, tokens_cached_creation, cost_micros, cost_source, price_table, \
          ttft_ms, tps, generation_ms, wall_ms, started_at, completed_at, ts, raw_json, deduped, \
          synced"
+    };
+}
+
+/// [`usage_columns`] without `raw_json`, the provider's whole answer. Reports
+/// and costs never show it, and it is most of a row's size.
+macro_rules! report_columns {
+    () => {
+        "row_id, thread_id, parent_thread_id, run_id, workspace, machine, account, harness, \
+         model, provider, credential, source, correlation_id, tokens_in, tokens_out, \
+         tokens_cached_read, tokens_cached_creation, cost_micros, cost_source, price_table, \
+         ttft_ms, tps, generation_ms, wall_ms, started_at, completed_at, ts, deduped, synced"
     };
 }
 
@@ -272,6 +286,7 @@ impl MeterStore {
             fail_schedule_queries: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             due_rows_read: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            usage_rows_read: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         store.ensure_schema().await?;
         Ok(store)
@@ -327,6 +342,16 @@ impl MeterStore {
     pub fn fail_next_limit_reads_for_tests(&self, count: usize) {
         self.fail_limit_reads
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many usage rows this ledger has read.
+    ///
+    /// Test hook: opening the hub must not read the whole ledger. Nothing in
+    /// production calls this.
+    #[doc(hidden)]
+    pub fn usage_rows_read_for_tests(&self) -> usize {
+        self.usage_rows_read
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many [`Self::limits`] reads were attempted.
@@ -446,6 +471,14 @@ impl MeterStore {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS meter_usage_synced_idx
              ON meter_usage (synced, completed_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        // A dated report across every thread (the dashboard's ranges) reads
+        // only its range instead of the whole ledger.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS meter_usage_started_idx
+             ON meter_usage (started_at)",
         )
         .execute(&self.pool)
         .await?;
@@ -929,39 +962,54 @@ impl MeterStore {
         Ok(count > 0)
     }
 
-    /// Reads rows matching a filter, oldest first.
+    /// Reads rows matching a filter, oldest first, without their raw
+    /// provider payload (`raw` is `None`): what reports and costs need.
     pub async fn rows(&self, filter: &UsageFilter) -> Result<Vec<UsageRow>, StoreError> {
+        let (sql, binds) = rows_sql(filter);
+        let mut query = sqlx::query(&sql);
+        for value in binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        self.count_usage_rows(rows.len());
+        rows.iter().map(report_row_from_sql).collect()
+    }
+
+    /// Every row with its raw payload, oldest first (tests and sync
+    /// bootstrap).
+    pub async fn all_rows(&self) -> Result<Vec<UsageRow>, StoreError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
             usage_columns!(),
-            " FROM meter_usage
-             WHERE (? IS NULL OR started_at >= ?)
-               AND (? IS NULL OR started_at < ?)
-               AND (? IS NULL OR thread_id = ? OR (? = 1 AND parent_thread_id = ?))
-               AND (? IS NULL OR workspace = ?)
-               AND (? IS NULL OR machine = ?)
-             ORDER BY started_at ASC",
+            " FROM meter_usage ORDER BY started_at ASC",
         ))
-        .bind(filter.since.map(|value| value.to_rfc3339()))
-        .bind(filter.since.map(|value| value.to_rfc3339()))
-        .bind(filter.until.map(|value| value.to_rfc3339()))
-        .bind(filter.until.map(|value| value.to_rfc3339()))
-        .bind(&filter.thread_id)
-        .bind(&filter.thread_id)
-        .bind(i64::from(filter.include_children))
-        .bind(&filter.thread_id)
-        .bind(&filter.workspace)
-        .bind(&filter.workspace)
-        .bind(&filter.machine)
-        .bind(&filter.machine)
         .fetch_all(&self.pool)
         .await?;
+        self.count_usage_rows(rows.len());
         rows.iter().map(row_from_sql).collect()
     }
 
-    /// Every row, oldest first (tests and sync bootstrap).
-    pub async fn all_rows(&self) -> Result<Vec<UsageRow>, StoreError> {
-        self.rows(&UsageFilter::default()).await
+    /// Input and output tokens of one thread's own counted turns: every
+    /// self-metered row, and proxy reports not already covered by one (the
+    /// rule [`crate::report::counted_rows`] applies). Summed in SQLite, so a
+    /// budget check reads two numbers, not the thread's rows.
+    pub async fn thread_tokens(&self, thread_id: &str) -> Result<u64, StoreError> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(MAX(tokens_in, 0) + MAX(tokens_out, 0)), 0)
+             FROM meter_usage
+             WHERE thread_id = ?
+               AND (source IN ('self_metered', 'self')
+                    OR (source IN ('proxy_reported', 'proxy') AND deduped = 0))",
+        )
+        .bind(thread_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total.max(0) as u64)
+    }
+
+    fn count_usage_rows(&self, count: usize) {
+        self.usage_rows_read
+            .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Rows rein-connect has not accepted yet.
@@ -975,6 +1023,7 @@ impl MeterStore {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
+        self.count_usage_rows(rows.len());
         rows.iter().map(row_from_sql).collect()
     }
 
@@ -1289,7 +1338,63 @@ impl MeterStore {
     }
 }
 
+/// The statement [`MeterStore::rows`] runs, and its values in order.
+///
+/// Only the filters that are set become conditions. SQLite plans a statement
+/// before its values are bound, so an optional condition written as
+/// `? IS NULL OR started_at >= ?` can never seek an index: a dated or scoped
+/// report would read the whole ledger. A plain `started_at >= ?` or
+/// `thread_id = ?` uses `meter_usage_started_idx` or the scoped
+/// `(…, started_at)` indexes.
+fn rows_sql(filter: &UsageFilter) -> (String, Vec<String>) {
+    let mut conditions: Vec<&str> = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(thread_id) = &filter.thread_id {
+        if filter.include_children {
+            conditions.push("(thread_id = ? OR parent_thread_id = ?)");
+            binds.push(thread_id.clone());
+        } else {
+            conditions.push("thread_id = ?");
+        }
+        binds.push(thread_id.clone());
+    }
+    if let Some(workspace) = &filter.workspace {
+        conditions.push("workspace = ?");
+        binds.push(workspace.clone());
+    }
+    if let Some(machine) = &filter.machine {
+        conditions.push("machine = ?");
+        binds.push(machine.clone());
+    }
+    if let Some(since) = filter.since {
+        conditions.push("started_at >= ?");
+        binds.push(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        conditions.push("started_at < ?");
+        binds.push(until.to_rfc3339());
+    }
+    let mut sql = String::from(concat!("SELECT ", report_columns!(), " FROM meter_usage"));
+    if !conditions.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+    }
+    sql.push_str(" ORDER BY started_at ASC");
+    (sql, binds)
+}
+
+/// A row read with [`usage_columns`], raw payload included.
 fn row_from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<UsageRow, StoreError> {
+    let mut usage = report_row_from_sql(row)?;
+    usage.raw = row
+        .try_get::<Option<String>, _>("raw_json")?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?;
+    Ok(usage)
+}
+
+/// A row read with [`report_columns`]: everything but the raw payload.
+fn report_row_from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<UsageRow, StoreError> {
     Ok(UsageRow {
         row_id: row.try_get("row_id")?,
         thread_id: row.try_get("thread_id")?,
@@ -1320,10 +1425,7 @@ fn row_from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<UsageRow, StoreError> {
         started_at: parse_time(&row.try_get::<String, _>("started_at")?)?,
         completed_at: parse_time(&row.try_get::<String, _>("completed_at")?)?,
         ts: parse_time(&row.try_get::<String, _>("ts")?)?,
-        raw: row
-            .try_get::<Option<String>, _>("raw_json")?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?,
+        raw: None,
         deduped: row.try_get::<i64, _>("deduped")? != 0,
         synced: row.try_get::<i64, _>("synced")? != 0,
     })
@@ -1762,6 +1864,113 @@ mod tests {
             deduped: false,
             synced: false,
         }
+    }
+
+    #[tokio::test]
+    async fn reports_read_no_raw_payload() {
+        let store = MeterStore::in_memory().await.unwrap();
+        let mut stored = row("row_1", UsageProvenance::SelfMetered);
+        stored.raw = Some(serde_json::json!({ "answer": "x".repeat(4096) }));
+        store.insert_row(&stored).await.unwrap();
+
+        let report = store.rows(&UsageFilter::default()).await.unwrap();
+        assert_eq!(report.len(), 1);
+        assert!(report[0].raw.is_none(), "a report row carries no payload");
+        assert_eq!(report[0].tokens_in, 10);
+        // Sync and the full read still carry it.
+        assert!(store.unsynced(10).await.unwrap()[0].raw.is_some());
+        assert!(store.all_rows().await.unwrap()[0].raw.is_some());
+    }
+
+    /// The plan SQLite picks for the statement [`MeterStore::rows`] runs.
+    async fn rows_plan(store: &MeterStore, filter: &UsageFilter) -> Vec<String> {
+        let (sql, binds) = rows_sql(filter);
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(&explain);
+        for value in binds {
+            query = query.bind(value);
+        }
+        query
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dated_and_scoped_reports_seek_their_index() {
+        let store = MeterStore::in_memory().await.unwrap();
+        let base = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for index in 0..200 {
+            let mut stored = row(&format!("row_{index}"), UsageProvenance::SelfMetered);
+            stored.thread_id = Some(format!("th_{}", index % 10));
+            stored.workspace = Some(format!("/work/{}", index % 7));
+            stored.started_at = base + chrono::Duration::minutes(index);
+            stored.completed_at = stored.started_at;
+            store.insert_row(&stored).await.unwrap();
+        }
+        let since = base + chrono::Duration::minutes(50);
+        let until = base + chrono::Duration::minutes(60);
+
+        let searches = |plan: &[String], index: &str| {
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH") && step.contains(index))
+        };
+        let dated = UsageFilter {
+            since: Some(since),
+            until: Some(until),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &dated).await;
+        assert!(searches(&plan, "meter_usage_started_idx"), "{plan:?}");
+        assert_eq!(store.rows(&dated).await.unwrap().len(), 10);
+
+        let since_only = UsageFilter {
+            since: Some(since),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &since_only).await;
+        assert!(searches(&plan, "meter_usage_started_idx"), "{plan:?}");
+
+        let thread = UsageFilter {
+            thread_id: Some("th_3".into()),
+            since: Some(base),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &thread).await;
+        assert!(searches(&plan, "meter_usage_thread_idx"), "{plan:?}");
+        assert_eq!(store.rows(&thread).await.unwrap().len(), 20);
+
+        let family = UsageFilter {
+            thread_id: Some("th_3".into()),
+            include_children: true,
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &family).await;
+        assert!(searches(&plan, "meter_usage_thread_idx"), "{plan:?}");
+        assert!(searches(&plan, "meter_usage_parent_idx"), "{plan:?}");
+
+        let workspace = UsageFilter {
+            workspace: Some("/work/2".into()),
+            ..UsageFilter::default()
+        };
+        let plan = rows_plan(&store, &workspace).await;
+        assert!(searches(&plan, "meter_usage_workspace_idx"), "{plan:?}");
+        assert_eq!(
+            store.rows(&workspace).await.unwrap().len(),
+            (0..200).filter(|index| index % 7 == 2).count()
+        );
+
+        // No filter at all still reads everything, oldest first.
+        let everything = store.rows(&UsageFilter::default()).await.unwrap();
+        assert_eq!(everything.len(), 200);
+        assert!(
+            everything
+                .windows(2)
+                .all(|pair| pair[0].started_at <= pair[1].started_at)
+        );
     }
 
     #[tokio::test]

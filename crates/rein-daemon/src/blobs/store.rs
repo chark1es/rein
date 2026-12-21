@@ -221,7 +221,17 @@ pub struct BlobStore {
     pool: SqlitePool,
     uploads: Mutex<UploadBook>,
     next_stream: AtomicU32,
+    /// Serialises the two halves that touch one blob's file and row: "put
+    /// the bytes in place and upsert the row" (an upload's commit, an adopted
+    /// image) and "delete the row and unlink the file" (the sweep, an
+    /// immediate discard). Without it a sweep could unlink a file a re-upload
+    /// had just found intact, leaving a fresh row with no bytes. Striped by
+    /// blob id, so memory stays fixed.
+    blob_locks: Box<[tokio::sync::Mutex<()>]>,
 }
+
+/// Stripes in [`BlobStore::blob_locks`].
+const BLOB_LOCK_STRIPES: usize = 64;
 
 #[derive(Default)]
 struct UploadBook {
@@ -280,6 +290,7 @@ impl BlobStore {
             pool,
             uploads: Mutex::new(UploadBook::default()),
             next_stream: AtomicU32::new(1),
+            blob_locks: new_blob_locks(),
         };
         store.ensure_schema().await?;
         rein_core::optimize_sqlite_on_open(&store.pool).await;
@@ -407,23 +418,30 @@ impl BlobStore {
         let id = AttachmentId::from_content(&bytes);
         let blob_path = self.blob_path(&id);
         let raster = mime.starts_with("image/") && mime != "image/svg+xml";
-        let has_thumbnail = tokio::task::spawn_blocking(move || -> Result<bool, BlobError> {
-            if !blob_path.exists() {
-                if let Some(parent) = blob_path.parent() {
+        // Held until the row is written: a sweep of this blob waits, so the
+        // file found or written here is still there when the row says so.
+        let _placing = self.blob_lock(&id).await;
+        let written = blob_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), BlobError> {
+            let intact = std::fs::metadata(&written).is_ok_and(|meta| meta.len() == size);
+            if !intact {
+                if let Some(parent) = written.parent() {
                     create_private_dir(parent)?;
                 }
-                std::fs::write(&blob_path, &bytes)?;
+                std::fs::write(&written, &bytes)?;
             }
-            Ok(raster && write_thumbnail(&blob_path, &bytes))
+            Ok(())
         })
         .await
         .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        let has_thumbnail = raster && make_thumbnail(blob_path).await;
 
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO blobs (id, name, mime, size, created_at, refcount, has_thumbnail)
              VALUES (?, ?, ?, ?, ?, 0, ?)
              ON CONFLICT(id) DO UPDATE SET
+                created_at = excluded.created_at,
                 has_thumbnail = MAX(blobs.has_thumbnail, excluded.has_thumbnail)",
         )
         .bind(id.as_str())
@@ -609,19 +627,29 @@ impl BlobStore {
         // Hashing, sniffing and copying read the file in pieces on the
         // blocking pool, so a large upload neither sits whole in memory nor
         // holds an async worker (t3code #52888).
-        let blob_root = self.root.clone();
         let declared = declared_blake3.to_owned();
-        let placing = snapshot.clone();
-        let (id, mime, has_thumbnail) =
-            tokio::task::spawn_blocking(move || place_upload(&blob_root, &placing, &declared))
+        let checking = snapshot.clone();
+        let (id, mime, length) =
+            tokio::task::spawn_blocking(move || verify_upload(&checking, &declared))
                 .await
                 .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        // From placing the bytes until the row is written, a sweep of this
+        // blob waits: it can't unlink a file this commit found intact.
+        let _placing = self.blob_lock(&id).await;
+        let blob_root = self.root.clone();
+        let placing = snapshot.path.clone();
+        let placed_id = id.clone();
+        tokio::task::spawn_blocking(move || place_upload(&blob_root, &placed_id, &placing, length))
+            .await
+            .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        let has_thumbnail = mime.starts_with("image/") && make_thumbnail(self.blob_path(&id)).await;
 
         let created_at = Utc::now();
         sqlx::query(
             "INSERT INTO blobs (id, name, mime, size, created_at, refcount, has_thumbnail)
              VALUES (?, ?, ?, ?, ?, 0, ?)
              ON CONFLICT(id) DO UPDATE SET
+                created_at = excluded.created_at,
                 has_thumbnail = MAX(blobs.has_thumbnail, excluded.has_thumbnail)",
         )
         .bind(id.as_str())
@@ -726,6 +754,7 @@ impl BlobStore {
     /// it and no send holds it. A dictation recording is gone once its text
     /// is back, instead of waiting for the sweep. Returns whether it went.
     pub async fn discard_if_unused(&self, id: &AttachmentId) -> Result<bool, BlobError> {
+        let _removing = self.blob_lock(id).await;
         let mut transaction = self.pool.begin().await?;
         let deleted = sqlx::query(
             "DELETE FROM blobs WHERE id = ? AND refcount <= 0 \
@@ -876,28 +905,11 @@ impl BlobStore {
             - chrono::Duration::from_std(self.grace).unwrap_or_else(|_| chrono::Duration::zero());
         let cutoff_text = cutoff.to_rfc3339();
 
-        let rows = sqlx::query(
-            "SELECT id FROM blobs WHERE refcount <= 0 AND created_at < ? ORDER BY created_at",
-        )
-        .bind(&cutoff_text)
-        .fetch_all(&self.pool)
-        .await?;
-
         let mut removed = 0;
-        for row in rows {
-            let id: String = row.try_get("id")?;
-            let id = AttachmentId::new(id);
-            let _ = std::fs::remove_file(self.blob_path(&id));
-            let _ = std::fs::remove_file(self.thumbnail_path(&id));
-            sqlx::query("DELETE FROM blobs WHERE id = ?")
-                .bind(id.as_str())
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
-                .bind(id.as_str())
-                .execute(&self.pool)
-                .await?;
-            removed += 1;
+        for id in self.gc_candidates(&cutoff_text).await? {
+            if self.sweep_blob(&id, &cutoff_text).await? {
+                removed += 1;
+            }
         }
 
         // In-memory uploads that lost their client before committing, and
@@ -937,6 +949,68 @@ impl BlobStore {
         }
 
         Ok(removed)
+    }
+
+    /// Blobs the sweep may delete: unreferenced and committed before
+    /// `cutoff`. Only a candidate list; [`Self::sweep_blob`] decides again.
+    async fn gc_candidates(&self, cutoff: &str) -> Result<Vec<AttachmentId>, BlobError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM blobs WHERE refcount <= 0 AND created_at < ? ORDER BY created_at",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().map(AttachmentId::new).collect())
+    }
+
+    /// Deletes one swept blob if it is still unused, and its file only when
+    /// the row went.
+    ///
+    /// The check and the delete are one statement in one transaction, so a
+    /// message that takes the blob after [`Self::gc_candidates`] listed it, or
+    /// a re-upload that refreshed its `created_at`, keeps it (t3code #7941).
+    ///
+    /// The row and the file go under the blob's lock, so a commit or an
+    /// adoption of the same bytes either finishes first (and its fresh
+    /// `created_at` keeps the blob) or starts after the file is gone (and
+    /// writes it again).
+    async fn sweep_blob(&self, id: &AttachmentId, cutoff: &str) -> Result<bool, BlobError> {
+        let _removing = self.blob_lock(id).await;
+        let mut transaction = self.pool.begin().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM blobs WHERE id = ? AND refcount <= 0 AND created_at < ? \
+             AND NOT EXISTS (SELECT 1 FROM blob_holds WHERE blob_id = ?) \
+             AND NOT EXISTS (SELECT 1 FROM blob_thread_refs WHERE blob_id = ? AND refs > 0)",
+        )
+        .bind(id.as_str())
+        .bind(cutoff)
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        if deleted {
+            let _ = std::fs::remove_file(self.blob_path(id));
+            let _ = std::fs::remove_file(self.thumbnail_path(id));
+        }
+        Ok(deleted)
+    }
+
+    /// The lock for one blob's file and row; see [`Self::blob_locks`].
+    async fn blob_lock(&self, id: &AttachmentId) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.as_str().hash(&mut hasher);
+        let stripe = (hasher.finish() % self.blob_locks.len() as u64) as usize;
+        self.blob_locks[stripe].lock().await
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, UploadBook> {
@@ -1394,8 +1468,26 @@ fn hash_with_head<R: Read>(reader: R, head: u64) -> std::io::Result<(String, Vec
     Ok((hasher.finalize().to_hex().to_string(), start))
 }
 
-/// Checks a finished upload against its declared hash and puts its bytes in
-/// the store, returning the blob's id, type and whether it has a thumbnail.
+/// Checks a finished upload against its declared hash, returning the blob's
+/// id, type and length. Runs on the blocking pool and reads the file in
+/// pieces.
+fn verify_upload(
+    snapshot: &Snapshot,
+    declared_blake3: &str,
+) -> Result<(AttachmentId, String, u64), BlobError> {
+    let source = std::fs::File::open(&snapshot.path)?;
+    let length = source.metadata()?.len();
+    let (digest, head) = hash_with_head(source, SNIFF_BYTES)?;
+    if digest != declared_blake3 {
+        return Err(BlobError::HashMismatch);
+    }
+    let id = AttachmentId::new(digest);
+    let mime = sniff_mime(&head, snapshot.mime_hint.as_deref(), &snapshot.name)?;
+    Ok((id, mime, length))
+}
+
+/// Puts a verified upload's bytes in the store, unless an intact copy is
+/// already there. The caller holds the blob's lock.
 ///
 /// Runs on the blocking pool. The pending file stays until the commit is
 /// recorded, so a commit that fails after this can be retried; the copy is
@@ -1406,19 +1498,11 @@ fn hash_with_head<R: Read>(reader: R, head: u64) -> std::io::Result<(String, Vec
 /// instead of reusing it.
 fn place_upload(
     root: &Path,
-    snapshot: &Snapshot,
-    declared_blake3: &str,
-) -> Result<(AttachmentId, String, bool), BlobError> {
-    let source = std::fs::File::open(&snapshot.path)?;
-    let length = source.metadata()?.len();
-    let (digest, head) = hash_with_head(source, SNIFF_BYTES)?;
-    if digest != declared_blake3 {
-        return Err(BlobError::HashMismatch);
-    }
-    let id = AttachmentId::new(digest);
-    let mime = sniff_mime(&head, snapshot.mime_hint.as_deref(), &snapshot.name)?;
-
-    let blob_path = blob_path_in(root, &id);
+    id: &AttachmentId,
+    source: &Path,
+    length: u64,
+) -> Result<(), BlobError> {
+    let blob_path = blob_path_in(root, id);
     let intact = std::fs::metadata(&blob_path).is_ok_and(|meta| meta.len() == length);
     if !intact {
         let parent = blob_path
@@ -1430,7 +1514,7 @@ fn place_upload(
         let staged = root
             .join("pending")
             .join(format!("{}.place.part", new_upload_id()));
-        let placed = std::fs::copy(&snapshot.path, &staged)
+        let placed = std::fs::copy(source, &staged)
             .and_then(|_| std::fs::File::open(&staged)?.sync_all())
             .and_then(|()| std::fs::rename(&staged, &blob_path));
         if let Err(error) = placed {
@@ -1439,13 +1523,13 @@ fn place_upload(
         }
         sync_dir(parent)?;
     }
+    Ok(())
+}
 
-    // An image is decoded whole for its thumbnail anyway.
-    let has_thumbnail = mime.starts_with("image/")
-        && std::fs::read(&blob_path)
-            .map(|bytes| write_thumbnail(&blob_path, &bytes))
-            .unwrap_or(false);
-    Ok((id, mime, has_thumbnail))
+fn new_blob_locks() -> Box<[tokio::sync::Mutex<()>]> {
+    (0..BLOB_LOCK_STRIPES)
+        .map(|_| tokio::sync::Mutex::new(()))
+        .collect()
 }
 
 /// Makes a folder's own entries durable (a rename into it).
@@ -1492,8 +1576,48 @@ fn image_mime_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
-fn write_thumbnail(blob_path: &Path, bytes: &[u8]) -> bool {
-    let Ok(image) = image::load_from_memory(bytes) else {
+/// The widest or tallest image a thumbnail is made from. Checked from the
+/// file's header before any pixel is decoded, so a small file that declares
+/// 30,000 x 30,000 pixels costs nothing.
+const THUMBNAIL_MAX_SIDE: u32 = 12_000;
+
+/// The largest decoded image a thumbnail is made from: an 8000 x 6000 RGB
+/// photo (a 48 MP phone camera, 144 MB) fits. Checked before decoding.
+const THUMBNAIL_MAX_ALLOC: u64 = 192 << 20;
+
+/// The most one thumbnail may need in all, checked before decoding: the
+/// decoded image, the compressed file where the decoder keeps it whole (JPEG
+/// and WebP), and the decoder's own working buffers (a progressive JPEG keeps
+/// every coefficient until its last scan). With [`THUMBNAIL_PERMITS`] that
+/// bounds thumbnail memory on a computer at twice this.
+const THUMBNAIL_MAX_TOTAL: u64 = 384 << 20;
+
+/// Thumbnails decoded at once on this machine, whichever connection or guest
+/// asked: a burst of large images takes turns instead of all decoding at once.
+static THUMBNAIL_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Writes the 256 px thumbnail beside a stored image, on the blocking pool,
+/// and returns whether it did. An image over the size limits, or one the
+/// decoder can't read, gets none; the blob itself is unaffected.
+async fn make_thumbnail(blob_path: PathBuf) -> bool {
+    let Ok(_permit) = THUMBNAIL_PERMITS.acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || write_thumbnail(&blob_path))
+        .await
+        .unwrap_or(false)
+}
+
+fn thumbnail_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMBNAIL_MAX_SIDE);
+    limits.max_image_height = Some(THUMBNAIL_MAX_SIDE);
+    limits.max_alloc = Some(THUMBNAIL_MAX_ALLOC);
+    limits
+}
+
+fn write_thumbnail(blob_path: &Path) -> bool {
+    let Some(image) = decode_for_thumbnail(blob_path) else {
         return false;
     };
     let thumbnail = image.thumbnail(256, 256);
@@ -1501,6 +1625,245 @@ fn write_thumbnail(blob_path: &Path, bytes: &[u8]) -> bool {
     thumbnail
         .save_with_format(&path, image::ImageFormat::Png)
         .is_ok()
+}
+
+/// Decodes a stored image for its thumbnail, or `None` when it is over the
+/// limits or unreadable. Everything the decode will need is added up from
+/// the header and the file's size before a pixel is decoded.
+fn decode_for_thumbnail(blob_path: &Path) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let input = std::fs::metadata(blob_path).ok()?.len();
+    let mut reader = image::ImageReader::open(blob_path)
+        .and_then(|reader| reader.with_guessed_format())
+        .ok()?;
+    let format = reader.format()?;
+    // The JPEG decoder reads the whole file before it parses the header, so
+    // its plan comes from the header read here first.
+    let jpeg = if format == image::ImageFormat::Jpeg {
+        let plan = read_jpeg_plan(blob_path)?;
+        if !decode_need(
+            format,
+            input,
+            plan.width,
+            plan.height,
+            plan.output_bytes(),
+            Some(&plan),
+        )
+        .fits()
+        {
+            return None;
+        }
+        Some(plan)
+    } else {
+        None
+    };
+    reader.limits(thumbnail_limits());
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if !decode_need(
+        format,
+        input,
+        width,
+        height,
+        decoder.total_bytes(),
+        jpeg.as_ref(),
+    )
+    .fits()
+    {
+        return None;
+    }
+    image::DynamicImage::from_decoder(decoder).ok()
+}
+
+/// What decoding one image will hold at its peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodeNeed {
+    /// The decoded image.
+    output: u64,
+    /// The decoded image, the input the decoder keeps and its workspace.
+    total: u64,
+}
+
+impl DecodeNeed {
+    fn fits(self) -> bool {
+        self.output <= THUMBNAIL_MAX_ALLOC && self.total <= THUMBNAIL_MAX_TOTAL
+    }
+}
+
+/// Adds up a decode's peak memory from its header, conservatively.
+fn decode_need(
+    format: image::ImageFormat,
+    input: u64,
+    width: u32,
+    height: u32,
+    output: u64,
+    jpeg: Option<&JpegPlan>,
+) -> DecodeNeed {
+    let pixels = u64::from(width) * u64::from(height);
+    // Huffman and quantisation tables, zlib's window, palettes.
+    const TABLES: u64 = 1 << 20;
+    let workspace = match format {
+        // The whole file, plus a full coefficient plane per component when
+        // the image is progressive (or its first scan lacks a component).
+        image::ImageFormat::Jpeg => match jpeg {
+            Some(plan) => input.saturating_add(plan.workspace_bytes()),
+            None => input.saturating_add(pixels.saturating_mul(8)),
+        },
+        // Read whole, then decoded through a 4-byte-per-pixel frame.
+        image::ImageFormat::WebP => input.saturating_add(pixels.saturating_mul(4)),
+        // A frame buffer beside the canvas.
+        image::ImageFormat::Gif => output,
+        // Streamed: a couple of rows at up to 8 bytes a pixel.
+        _ => u64::from(width).saturating_mul(16),
+    };
+    DecodeNeed {
+        output,
+        total: output.saturating_add(workspace).saturating_add(TABLES),
+    }
+}
+
+/// What a JPEG's header says about decoding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JpegPlan {
+    width: u32,
+    height: u32,
+    /// Each component's horizontal and vertical sampling factors.
+    sampling: Vec<(u8, u8)>,
+    /// Progressive (SOF2, SOF6, SOF10, SOF14).
+    progressive: bool,
+    /// Components in the first scan; fewer than all means the decoder keeps
+    /// every coefficient, as for a progressive image.
+    first_scan: u8,
+}
+
+impl JpegPlan {
+    /// The decoded image: grey stays one byte a pixel, anything else is RGB.
+    fn output_bytes(&self) -> u64 {
+        let channels = if self.sampling.len() == 1 { 1 } else { 3 };
+        u64::from(self.width) * u64::from(self.height) * channels
+    }
+
+    /// The decoder's buffers beyond the output, from how zune-jpeg sizes them.
+    fn workspace_bytes(&self) -> u64 {
+        let h_max = u64::from(
+            self.sampling
+                .iter()
+                .map(|(h, _)| *h)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        );
+        let v_max = u64::from(
+            self.sampling
+                .iter()
+                .map(|(_, v)| *v)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        );
+        let mcu_w = u64::from(self.width).div_ceil(8 * h_max);
+        let mcu_h = u64::from(self.height).div_ceil(8 * v_max);
+        let whole = self.progressive || usize::from(self.first_scan) < self.sampling.len();
+        self.sampling
+            .iter()
+            .map(|(h, v)| {
+                let (h, v) = (u64::from(*h), u64::from(*v));
+                // i16 coefficients: the whole plane, or one MCU row of it
+                // (with room for the upsampler's copy).
+                let rows = if whole { mcu_h * 8 * v } else { 8 * v * 2 };
+                (mcu_w * 8 * h) * rows * 2
+            })
+            .sum()
+    }
+}
+
+/// Reads a JPEG's frame header and its first scan's header, walking the
+/// segments without reading what is inside them. `None` when the file is
+/// not a JPEG this can plan for (then it gets no thumbnail).
+fn read_jpeg_plan(path: &Path) -> Option<JpegPlan> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut start = [0u8; 2];
+    file.read_exact(&mut start).ok()?;
+    if start != [0xFF, 0xD8] {
+        return None;
+    }
+    read_jpeg_segments(&mut file)
+}
+
+fn read_jpeg_segments<R: Read + Seek>(file: &mut R) -> Option<JpegPlan> {
+    fn read_u8<R: Read>(file: &mut R) -> Option<u8> {
+        let mut one = [0u8; 1];
+        file.read_exact(&mut one).ok().map(|()| one[0])
+    }
+    fn read_u16<R: Read>(file: &mut R) -> Option<u16> {
+        let mut two = [0u8; 2];
+        file.read_exact(&mut two)
+            .ok()
+            .map(|()| u16::from_be_bytes(two))
+    }
+    let mut frame: Option<JpegPlan> = None;
+    // Real files have a few dozen segments before their first scan.
+    for _ in 0..4096 {
+        if read_u8(file)? != 0xFF {
+            return None;
+        }
+        let mut marker = read_u8(file)?;
+        while marker == 0xFF {
+            marker = read_u8(file)?;
+        }
+        match marker {
+            // Markers with no length.
+            0x01 | 0xD0..=0xD8 => continue,
+            0xD9 => return None,
+            _ => {}
+        }
+        let length = read_u16(file)?;
+        if length < 2 {
+            return None;
+        }
+        let body = i64::from(length) - 2;
+        match marker {
+            // Start of frame (not DHT, JPG or DAC, which share the range).
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                let _precision = read_u8(file)?;
+                let height = u32::from(read_u16(file)?);
+                let width = u32::from(read_u16(file)?);
+                let components = read_u8(file)?;
+                if width == 0 || height == 0 || components == 0 || components > 4 {
+                    return None;
+                }
+                let mut sampling = Vec::with_capacity(usize::from(components));
+                for _ in 0..components {
+                    let _id = read_u8(file)?;
+                    let factors = read_u8(file)?;
+                    let _table = read_u8(file)?;
+                    sampling.push(((factors >> 4).max(1), (factors & 0x0F).max(1)));
+                }
+                let read = 6 + 3 * i64::from(components);
+                if body < read {
+                    return None;
+                }
+                file.seek(SeekFrom::Current(body - read)).ok()?;
+                frame = Some(JpegPlan {
+                    width,
+                    height,
+                    sampling,
+                    progressive: matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE),
+                    first_scan: 0,
+                });
+            }
+            // Start of scan: the header ends here.
+            0xDA => {
+                let mut plan = frame?;
+                plan.first_scan = read_u8(file)?;
+                return Some(plan);
+            }
+            _ => {
+                file.seek(SeekFrom::Current(body)).ok()?;
+            }
+        }
+    }
+    None
 }
 
 fn thumbnail_beside(blob_path: &Path) -> PathBuf {
@@ -1899,6 +2262,373 @@ mod tests {
         assert!(path.exists());
     }
 
+    /// Uploads `bytes` as `name` and commits it.
+    async fn upload(store: &BlobStore, name: &str, bytes: &[u8]) -> BlobInfo {
+        let upload = store
+            .begin_upload(UploadOwner::Local, name, bytes.len() as u64, None)
+            .unwrap();
+        for (seq, chunk) in bytes.chunks(UPLOAD_CHUNK_SIZE as usize).enumerate() {
+            store
+                .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                .unwrap();
+        }
+        store
+            .commit_upload(
+                UploadOwner::Local,
+                &upload.upload_id,
+                blake3::hash(bytes).to_hex().as_str(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn store_with_grace(dir: &Path, grace: Duration) -> BlobStore {
+        BlobStore::open(dir.join("blobs"), dir.join("attachments"), 8 << 20, grace)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn re_uploading_old_bytes_gives_the_blob_a_fresh_grace_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(24 * 3600)).await;
+        let bytes = b"a file attached two days ago, in a thread since deleted";
+        let first = upload(&store, "notes.txt", bytes).await;
+        // Two days old and unreferenced: what the sweep would take.
+        let old = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        sqlx::query("UPDATE blobs SET created_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(first.id.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        // The person attaches the same file again today.
+        let again = upload(&store, "notes.txt", bytes).await;
+        assert_eq!(again.id, first.id);
+        assert_eq!(store.gc().await.unwrap(), 0, "a fresh commit is not swept");
+        assert!(store.blob_path(&again.id).is_file());
+        store.info(&again.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sweep_keeps_a_blob_a_message_takes_after_it_was_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::ZERO).await;
+        let thread = ThreadId::new("th_race");
+        let id = AttachmentId::new("ab".to_owned() + &"4".repeat(62));
+        let path = committed(&store, &id).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let cutoff = Utc::now().to_rfc3339();
+
+        let candidates = store.gc_candidates(&cutoff).await.unwrap();
+        assert_eq!(candidates, vec![id.clone()]);
+        // A message attaches it between the listing and the delete.
+        store.retain(&thread, &id).await.unwrap();
+        assert!(!store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(path.is_file(), "the file stays with its row");
+        assert_eq!(store.refcount(&id).await.unwrap(), 1);
+
+        // A send's hold keeps it the same way.
+        store.release(&thread, &id).await.unwrap();
+        sqlx::query("INSERT INTO blob_holds (holder, blob_id, thread_id) VALUES ('send-1', ?, ?)")
+            .bind(id.as_str())
+            .bind(thread.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(path.is_file());
+
+        sqlx::query("DELETE FROM blob_holds")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(!path.exists());
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(width, height)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[tokio::test]
+    async fn an_image_over_the_size_limits_gets_no_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+
+        let small = upload(&store, "small.png", &png(300, 200)).await;
+        assert!(small.has_thumbnail);
+        assert!(store.thumbnail_path(&small.id).is_file());
+
+        // A few kilobytes on disk, but wider than any thumbnail is made from:
+        // refused from the header, before its pixels are decoded.
+        let wide = upload(&store, "wide.png", &png(THUMBNAIL_MAX_SIDE + 1, 1)).await;
+        assert_eq!(wide.mime, "image/png");
+        assert!(!wide.has_thumbnail);
+        assert!(!store.thumbnail_path(&wide.id).exists());
+        assert!(
+            store.blob_path(&wide.id).is_file(),
+            "the image itself is kept"
+        );
+    }
+
+    /// Makes a committed blob two days old, as the sweep would find it.
+    async fn age_two_days(store: &BlobStore, id: &AttachmentId) {
+        let old = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        sqlx::query("UPDATE blobs SET created_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(id.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Runs the sweep while `writer` waits for a thumbnail with every
+    /// thumbnail place taken, then lets the thumbnail go on. Returns what the
+    /// writer returned and how many blobs the sweep removed.
+    async fn sweep_while_waiting_for_a_thumbnail<T>(
+        store: &BlobStore,
+        writer: impl std::future::Future<Output = T>,
+    ) -> (T, usize) {
+        let held = THUMBNAIL_PERMITS.acquire_many(2).await.unwrap();
+        let sweep = async {
+            // The writer has placed its bytes and is waiting for a thumbnail.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let gc = store.gc();
+            tokio::pin!(gc);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut gc)
+                    .await
+                    .is_err(),
+                "the sweep waits for the blob's writer"
+            );
+            drop(held);
+            gc.await.unwrap()
+        };
+        tokio::join!(writer, sweep)
+    }
+
+    #[tokio::test]
+    async fn a_sweep_during_a_re_upload_leaves_a_blob_that_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(24 * 3600)).await;
+        let bytes = png(64, 48);
+        let first = upload(&store, "photo.png", &bytes).await;
+        age_two_days(&store, &first.id).await;
+
+        let (again, removed) =
+            sweep_while_waiting_for_a_thumbnail(&store, upload(&store, "photo.png", &bytes)).await;
+        assert_eq!(again.id, first.id);
+        assert_eq!(removed, 0, "the re-upload refreshed the blob first");
+        let (download, body) = store.download(&again.id, None, false).await.unwrap();
+        assert_eq!(download.size, bytes.len() as u64);
+        assert_eq!(body, bytes);
+        assert!(again.has_thumbnail);
+        store.download(&again.id, None, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sweep_during_an_image_adoption_leaves_a_blob_that_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(24 * 3600)).await;
+        let bytes = png(40, 30);
+        let first = upload(&store, "shown.png", &bytes).await;
+        age_two_days(&store, &first.id).await;
+
+        let thread = ThreadId::new("th_adopt_race");
+        let adopt = store.adopt_message_image(
+            &thread,
+            "/work/shown.png",
+            "shown.png",
+            "image/png",
+            bytes.clone(),
+            1,
+        );
+        let (adopted, removed) = sweep_while_waiting_for_a_thumbnail(&store, adopt).await;
+        let adopted = adopted.unwrap();
+        assert_eq!(adopted.id, first.id);
+        assert_eq!(removed, 0);
+        let (_, body) = store.download(&adopted.id, None, false).await.unwrap();
+        assert_eq!(body, bytes);
+        assert_eq!(store.refcount(&adopted.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_that_wins_the_race_is_followed_by_a_fresh_copy() {
+        // The sweep removes the old blob first; the re-upload that comes
+        // after it writes the bytes again rather than trusting the old file.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(24 * 3600)).await;
+        let bytes = b"an old file, swept just before it is attached again".to_vec();
+        let first = upload(&store, "old.txt", &bytes).await;
+        age_two_days(&store, &first.id).await;
+        assert_eq!(store.gc().await.unwrap(), 1);
+        assert!(!store.blob_path(&first.id).exists());
+        let again = upload(&store, "old.txt", &bytes).await;
+        let (_, body) = store.download(&again.id, None, false).await.unwrap();
+        assert_eq!(body, bytes);
+    }
+
+    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        })
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .unwrap();
+        out.into_inner()
+    }
+
+    /// A JPEG header with no image data: an APP0 segment to skip, the frame
+    /// header and the first scan's header.
+    fn jpeg_header(
+        marker: u8,
+        width: u16,
+        height: u16,
+        sampling: &[u8],
+        first_scan: u8,
+    ) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        out.extend(b"JFIF\0");
+        out.extend([1, 1, 0, 0, 1, 0, 1, 0, 0]);
+        let components = sampling.len() as u8;
+        out.extend([0xFF, marker]);
+        out.extend((8 + 3 * u16::from(components)).to_be_bytes());
+        out.push(8);
+        out.extend(height.to_be_bytes());
+        out.extend(width.to_be_bytes());
+        out.push(components);
+        for (index, factors) in sampling.iter().enumerate() {
+            out.extend([index as u8 + 1, *factors, 0]);
+        }
+        out.extend([0xFF, 0xDA, 0x00, 6 + 2 * first_scan, first_scan]);
+        for index in 0..first_scan {
+            out.extend([index + 1, 0]);
+        }
+        out.extend([0, 63, 0]);
+        out
+    }
+
+    #[test]
+    fn a_jpeg_plan_comes_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.jpg");
+        std::fs::write(&real, jpeg(300, 200)).unwrap();
+        let plan = read_jpeg_plan(&real).expect("a plan");
+        assert_eq!((plan.width, plan.height), (300, 200));
+        assert_eq!(plan.sampling.len(), 3);
+        assert!(!plan.progressive);
+        assert_eq!(usize::from(plan.first_scan), plan.sampling.len());
+
+        let progressive = dir.path().join("progressive.jpg");
+        std::fs::write(
+            &progressive,
+            jpeg_header(0xC2, 8000, 6000, &[0x22, 0x11, 0x11], 1),
+        )
+        .unwrap();
+        let plan = read_jpeg_plan(&progressive).expect("a plan");
+        assert_eq!((plan.width, plan.height), (8000, 6000));
+        assert_eq!(plan.sampling, vec![(2, 2), (1, 1), (1, 1)]);
+        assert!(plan.progressive);
+        assert_eq!(plan.first_scan, 1);
+
+        let not_jpeg = dir.path().join("x.png");
+        std::fs::write(&not_jpeg, png(4, 4)).unwrap();
+        assert!(read_jpeg_plan(&not_jpeg).is_none());
+    }
+
+    fn plan(width: u32, height: u32, sampling: &[(u8, u8)], progressive: bool) -> JpegPlan {
+        JpegPlan {
+            width,
+            height,
+            sampling: sampling.to_vec(),
+            progressive,
+            first_scan: if progressive { 1 } else { sampling.len() as u8 },
+        }
+    }
+
+    fn jpeg_need(plan: &JpegPlan, input: u64) -> DecodeNeed {
+        decode_need(
+            image::ImageFormat::Jpeg,
+            input,
+            plan.width,
+            plan.height,
+            plan.output_bytes(),
+            Some(plan),
+        )
+    }
+
+    #[test]
+    fn a_thumbnail_budgets_the_input_and_the_decoders_workspace() {
+        const MIB: u64 = 1 << 20;
+        let phone = [(2, 2), (1, 1), (1, 1)];
+        // A 48 MP phone photo (8000 x 6000, 4:2:0) gets a thumbnail, baseline
+        // or progressive.
+        let baseline = jpeg_need(&plan(8000, 6000, &phone, false), 12 * MIB);
+        assert_eq!(baseline.output, 144_000_000);
+        assert!(baseline.fits(), "{baseline:?}");
+        let progressive = jpeg_need(&plan(8000, 6000, &phone, true), 15 * MIB);
+        assert!(
+            progressive.total > baseline.total + 140_000_000,
+            "{progressive:?}"
+        );
+        assert!(progressive.fits(), "{progressive:?}");
+
+        // Under the output cap the old check had (128 MiB), but a progressive
+        // CMYK image keeps four full coefficient planes: refused before
+        // decoding.
+        let cmyk = plan(6600, 6600, &[(1, 1); 4], true);
+        let need = jpeg_need(&cmyk, 5 * MIB);
+        assert!(need.output < 128 * MIB);
+        assert!(need.total > THUMBNAIL_MAX_TOTAL, "{need:?}");
+        assert!(!need.fits());
+
+        // The compressed input counts: the decoder keeps all of it.
+        let rgb = plan(6600, 6600, &[(1, 1); 3], false);
+        assert!(jpeg_need(&rgb, 5 * MIB).fits());
+        assert!(!jpeg_need(&rgb, 300 * MIB).fits());
+
+        // A decoded image over the output cap is refused whatever else.
+        let wide = jpeg_need(&plan(9000, 9000, &[(1, 1); 3], false), MIB);
+        assert!(wide.output > THUMBNAIL_MAX_ALLOC);
+        assert!(!wide.fits());
+
+        // A streamed PNG needs little beside its output.
+        let png_need = decode_need(
+            image::ImageFormat::Png,
+            10 * MIB,
+            8000,
+            6000,
+            192_000_000,
+            None,
+        );
+        assert!(png_need.fits(), "{png_need:?}");
+    }
+
+    #[tokio::test]
+    async fn a_jpeg_gets_a_thumbnail_and_one_over_the_budget_is_refused_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        let photo = upload(&store, "photo.jpg", &jpeg(320, 240)).await;
+        assert_eq!(photo.mime, "image/jpeg");
+        assert!(photo.has_thumbnail);
+
+        // A few bytes declaring a progressive CMYK image whose coefficient
+        // planes alone are over the budget.
+        let path = dir.path().join("huge.jpg");
+        std::fs::write(&path, jpeg_header(0xC2, 6600, 6600, &[0x11; 4], 1)).unwrap();
+        let plan = read_jpeg_plan(&path).unwrap();
+        assert!(!jpeg_need(&plan, 1024).fits());
+        assert!(decode_for_thumbnail(&path).is_none());
+        assert!(!write_thumbnail(&path));
+        assert!(!thumbnail_beside(&path).exists());
+    }
+
     #[tokio::test]
     async fn blob_paths_are_sharded_by_the_first_two_hex_characters() {
         let store = BlobStore {
@@ -1911,6 +2641,7 @@ mod tests {
                 .unwrap(),
             uploads: Mutex::new(UploadBook::default()),
             next_stream: AtomicU32::new(1),
+            blob_locks: new_blob_locks(),
         };
         let id = AttachmentId::new("ab".to_owned() + &"c".repeat(62));
         assert_eq!(

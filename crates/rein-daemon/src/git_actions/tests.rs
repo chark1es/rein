@@ -425,6 +425,319 @@ fn a_path_limited_commit_ignores_a_change_staged_elsewhere() {
 }
 
 #[test]
+fn path_batches_keep_every_path_in_order_and_each_run_fits_a_command_line() {
+    let count = PATHS_PER_COMMAND_LINE / 50 * 3;
+    let paths: Vec<String> = (0..count)
+        .map(|index| format!("src/{index:06}/{}.rs", "n".repeat(40)))
+        .collect();
+    let batches = path_batches(Some(paths.as_slice()));
+    assert!(batches.len() > 1, "a big selection is split");
+    let mut joined = Vec::new();
+    for batch in batches {
+        let batch = batch.expect("a selection");
+        let cost: usize = batch.iter().map(|path| command_line_cost(path)).sum();
+        assert!(cost <= PATHS_PER_COMMAND_LINE, "{cost}");
+        joined.extend(batch.iter().cloned());
+    }
+    assert_eq!(joined, paths);
+
+    // One path longer than a whole run still goes, on its own.
+    let long = vec![
+        "a".to_owned(),
+        "x".repeat(PATHS_PER_COMMAND_LINE + 10),
+        "b".to_owned(),
+    ];
+    let batches = path_batches(Some(long.as_slice()));
+    assert_eq!(batches.len(), 3);
+    assert_eq!(path_batches(None), vec![None]);
+
+    let small = vec!["a.txt".to_owned()];
+    assert!(fits_command_line(&small, 0));
+    assert!(!fits_command_line(&paths, 0));
+    let input = nul_pathspecs(&paths);
+    assert_eq!(input.iter().filter(|byte| **byte == 0).count(), paths.len());
+}
+
+/// The commit's message shares the command line with its paths: paths that
+/// fit alone go on the input when a long message comes with them.
+#[test]
+fn a_long_message_counts_against_the_command_line() {
+    let path = "p".repeat(997);
+    let paths: Vec<String> = (0..(PATHS_PER_COMMAND_LINE / 1_000).saturating_sub(1))
+        .map(|_| path.clone())
+        .collect();
+    assert!(fits_command_line(&paths, 0));
+    let message = "m".repeat(MESSAGE_MAX_CHARS);
+    assert!(!fits_command_line(&paths, message_cost(&message)));
+    // Quotes and backslashes cost their escapes too.
+    // Five bytes, one quote and one backslash to escape, and the two quotes
+    // plus a separator.
+    assert_eq!(message_cost(r#"a"b\c"#), 5 + 2 + 3);
+}
+
+#[test]
+fn the_git_version_is_read_from_its_banner() {
+    assert_eq!(parse_git_version("git version 2.47.1"), Some((2, 47, 1)));
+    assert_eq!(
+        parse_git_version("git version 2.39.2.windows.1\n"),
+        Some((2, 39, 2))
+    );
+    assert_eq!(
+        parse_git_version("git version 2.45.0 (Apple Git-154)"),
+        Some((2, 45, 0))
+    );
+    assert_eq!(parse_git_version("git version 2.25"), Some((2, 25, 0)));
+    assert_eq!(
+        parse_git_version("git version 2.26.0-rc1"),
+        Some((2, 26, 0))
+    );
+    assert_eq!(parse_git_version("not git"), None);
+    let version = git_version(Path::new(".")).expect("the installed git has a version");
+    assert!(version.0 >= 2, "{version:?}");
+}
+
+/// Runs `body` as if git were `version`, on this thread.
+fn as_git<T>(version: (u32, u32, u32), body: impl FnOnce() -> T) -> T {
+    GIT_VERSION_FOR_TESTS.with(|cell| cell.set(Some(version)));
+    let result = body();
+    GIT_VERSION_FOR_TESTS.with(|cell| cell.set(None));
+    result
+}
+
+/// Paths that don't exist, enough to fill at least one whole command line.
+fn filler(tag: &str) -> Vec<String> {
+    let path = |index: usize| format!("missing/{tag}/{index:06}-{}.txt", "f".repeat(60));
+    let cost = command_line_cost(&path(0));
+    (0..PATHS_PER_COMMAND_LINE / cost + 10).map(path).collect()
+}
+
+fn changed_folder(repo: &Repo) {
+    for name in ["src/a", "src/b", "src/c", "other.txt"] {
+        repo.write(name, "one\n");
+    }
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "files"]);
+    for name in ["src/a", "src/b", "src/c", "other.txt"] {
+        repo.write(name, "one\ntwo\n");
+    }
+}
+
+/// A folder and a file under it in different batches, either way round:
+/// each file is described once, in git's order, as one command would.
+#[test]
+fn overlapping_selections_across_a_batch_boundary_count_each_file_once() {
+    let repo = Repo::new();
+    changed_folder(&repo);
+    let one = commit_changes_blocking(
+        repo.path(),
+        true,
+        Some(&["src".to_owned(), "src/a".to_owned()]),
+    )
+    .expect("changes");
+    let one: Vec<String> = one.into_iter().map(|(_, path)| path).collect();
+    assert_eq!(one, ["src/a", "src/b", "src/c"]);
+
+    for (first, last) in [("src", "src/a"), ("src/a", "src")] {
+        let mut selection = vec![first.to_owned()];
+        selection.extend(filler("x"));
+        selection.push(last.to_owned());
+        let batches = path_batches(Some(selection.as_slice()));
+        assert!(batches.len() > 1, "the two land in different batches");
+        assert!(batches[0].unwrap().contains(&first.to_owned()));
+        assert!(!batches[0].unwrap().contains(&last.to_owned()));
+
+        let changes =
+            commit_changes_blocking(repo.path(), true, Some(&selection)).expect("changes");
+        let changed: Vec<String> = changes.into_iter().map(|(_, path)| path).collect();
+        assert_eq!(changed, one, "{first} then {last}");
+
+        let input = commit_input_blocking(repo.path(), true, Some(&selection)).expect("input");
+        assert_eq!(
+            input.diff.matches("diff --git a/src/a b/src/a").count(),
+            1,
+            "{}",
+            input.diff
+        );
+        let order: Vec<usize> = ["src/a", "src/b", "src/c"]
+            .iter()
+            .map(|name| {
+                input
+                    .diff
+                    .find(&format!("diff --git a/{name} "))
+                    .expect(name)
+            })
+            .collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "git's order"
+        );
+        assert!(!input.diff.contains("other.txt"));
+    }
+}
+
+#[test]
+fn merged_batches_match_one_diff_over_the_whole_selection() {
+    let repo = Repo::new();
+    changed_folder(&repo);
+    let raw = |paths: &[&str]| {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff-index",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ];
+        args.extend(paths);
+        repo.try_git(&args).stdout
+    };
+    let numstat = |paths: &[&str]| {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff-index",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ];
+        args.extend(paths);
+        repo.try_git(&args).stdout
+    };
+    let whole_raw = raw(&["src", "src/a", "other.txt"]);
+    let whole_numstat = numstat(&["src", "src/a", "other.txt"]);
+    for order in [
+        vec![vec!["src"], vec!["src/a"], vec!["other.txt"]],
+        vec![vec!["other.txt"], vec!["src/a"], vec!["src"]],
+        vec![vec!["src/a", "other.txt"], vec!["src"]],
+    ] {
+        let merged = merge_batched_diffs(
+            order.iter().map(|batch| raw(batch)).collect(),
+            DiffRecords::HeaderThenPath,
+        );
+        assert_eq!(merged, whole_raw, "{order:?}");
+        let merged = merge_batched_diffs(
+            order.iter().map(|batch| numstat(batch)).collect(),
+            DiffRecords::Numstat,
+        );
+        assert_eq!(merged, whole_numstat, "{order:?}");
+    }
+}
+
+/// On a git older than 2.26 (no `--pathspec-from-file`), a selection too
+/// long for one command line is refused before anything is staged while
+/// other changes are staged, naming the version.
+#[test]
+fn an_older_git_refuses_an_oversized_selection_with_other_changes_staged() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged elsewhere\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("new.txt", "selected\n");
+    let mut selection = vec!["new.txt".to_owned()];
+    selection.extend(filler("y"));
+
+    let error = as_git((2, 24, 1), || {
+        commit_blocking(repo.path(), "Selected", true, Some(&selection))
+    })
+    .expect_err("refused");
+    let message = error.to_string();
+    assert!(message.contains("git 2.24.1"), "{message}");
+    assert!(message.contains("2.26"), "{message}");
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"]),
+        "a.txt",
+        "nothing new was staged"
+    );
+}
+
+/// On a git older than 2.26 with nothing else staged, an oversized selection
+/// is staged in batches and committed: exactly the named files.
+#[test]
+fn an_older_git_commits_an_oversized_selection_in_batches() {
+    let repo = Repo::new();
+    let mut paths = Vec::new();
+    let path = |index: usize| format!("many/{index:06}-{}.txt", "x".repeat(60));
+    let count = PATHS_PER_COMMAND_LINE / command_line_cost(&path(0)) + 20;
+    for index in 0..count {
+        repo.write(&path(index), "new\n");
+        paths.push(path(index));
+    }
+    repo.write("b.txt", "not named\n");
+    assert!(path_batches(Some(paths.as_slice())).len() > 1);
+
+    let result = as_git((2, 25, 0), || {
+        commit_blocking(repo.path(), "Many files", true, Some(&paths))
+    })
+    .expect("commit");
+    assert_eq!(repo.head(), result.commit);
+    let committed = repo.git(&["show", "--name-only", "--format=", "-z", "HEAD"]);
+    let mut committed: Vec<&str> = committed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
+    committed.sort_unstable();
+    let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert!(
+        committed == expected,
+        "exactly the named files were committed"
+    );
+    assert_eq!(result.status.unstaged.paths, vec!["b.txt".to_owned()]);
+}
+
+/// A selection too long for any command line (Windows caps one at 32,767
+/// characters; Linux at about 2 MB) stages, describes and commits exactly the
+/// files named, a glob-shaped name included (t3code #35128).
+#[test]
+fn a_huge_selection_commits_exactly_the_named_files() {
+    let repo = Repo::new();
+    // Long enough to pass the platform's limit, short enough for its paths.
+    #[cfg(windows)]
+    let (count, folder, pad) = (1_200, "src/feature".to_owned(), 40);
+    #[cfg(not(windows))]
+    let (count, folder, pad) = (
+        3_600,
+        format!("{}/{}", "d".repeat(200), "e".repeat(200)),
+        230,
+    );
+    let mut paths = Vec::with_capacity(count + 1);
+    for index in 0..count {
+        let path = format!("{folder}/{index:05}-{}.txt", "x".repeat(pad));
+        repo.write(&path, "new\n");
+        paths.push(path);
+    }
+    // `[id].tsx` is a glob for `i.tsx`; only the literal file is named.
+    repo.write("[id].tsx", "route\n");
+    repo.write("i.tsx", "not named\n");
+    paths.push("[id].tsx".to_owned());
+    repo.write("b.txt", "not named either\n");
+
+    let changes = commit_changes_blocking(repo.path(), true, Some(&paths)).expect("changes");
+    assert_eq!(changes.len(), paths.len());
+    let input = commit_input_blocking(repo.path(), true, Some(&paths)).expect("input");
+    assert!(!input.diff.contains("not named"), "{}", input.diff);
+
+    let result = commit_blocking(repo.path(), "Many files", true, Some(&paths)).expect("commit");
+    assert_eq!(repo.head(), result.commit);
+    let committed = repo.git(&["show", "--name-only", "--format=", "-z", "HEAD"]);
+    let mut committed: Vec<&str> = committed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
+    committed.sort_unstable();
+    let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert_eq!(committed.len(), expected.len());
+    assert!(
+        committed == expected,
+        "exactly the named files were committed"
+    );
+    assert_eq!(result.status.unstaged.paths, vec!["b.txt".to_owned()]);
+    assert_eq!(result.status.untracked.paths, vec!["i.tsx".to_owned()]);
+}
+
+#[test]
 fn commit_input_covers_exactly_the_requested_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "a changed\n");

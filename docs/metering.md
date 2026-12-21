@@ -527,3 +527,11 @@ aggregates use the same definitions as the local ledger.
 - Daemon `meter.db` (under the data directory) — ledger, limits and schedules;
   separate from `events.db`.
 - `Config::meter_db_path()` — override point for the ledger location.
+
+Opening the ledger reads no usage rows. Reports and thread costs read every
+column but `raw_json` (the provider's own answer, kept for sync), a subagent's
+token budget is a `SUM` in SQLite with the same counting rule as reports, and
+`started_at` is indexed for dated reports. A report's query names only the
+filters it uses, so a dated report seeks the `started_at` index and a report
+for one thread, its subagents or one workspace seeks that column's index,
+instead of reading the whole ledger.

@@ -553,11 +553,25 @@ fn commit_changes_blocking(
     if let Some(index) = &read_index {
         args.extend(index.worktree_args());
     }
-    if let Some(paths) = &paths {
-        args.push("--");
-        args.extend(paths.iter().map(String::as_str));
+    // `diff` has no pathspec file: a selection too long for one command line
+    // is read in batches, merged back into git's own order with each file
+    // once (a folder in one batch and a file under it in another both match
+    // that file).
+    let mut outputs = Vec::new();
+    for batch in path_batches(paths.as_deref()) {
+        let mut batch_args = args.clone();
+        if let Some(batch) = batch {
+            batch_args.push("--");
+            batch_args.extend(batch.iter().map(String::as_str));
+        }
+        outputs.push(worktree_bytes(
+            workspace,
+            read_index.as_ref(),
+            &batch_args,
+            INPUT_TIMEOUT,
+        )?);
     }
-    let output = worktree_bytes(workspace, read_index.as_ref(), &args, INPUT_TIMEOUT)?;
+    let output = merge_batched_diffs(outputs, DiffRecords::HeaderThenPath);
     let mut changes = Vec::new();
     if let Some(index) = &read_index {
         for record in git::content_changes(workspace, index, &output) {
@@ -798,9 +812,13 @@ fn worktree_bytes(
 /// A long write (ADR-208): only `budget` bounds it, shared with the rest of
 /// the request, and a hook's leftover process holding git's output does not
 /// turn a commit that landed into a failure.
-fn git_write(
+///
+/// `input`, when given, goes to git's stdin on each try (pathspecs read with
+/// `--pathspec-from-file=-`).
+fn git_write_input(
     workspace: &Path,
     args: &[&str],
+    input: Option<&[u8]>,
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
@@ -809,8 +827,9 @@ fn git_write(
     let output = loop {
         let mut command = git::command_in(workspace);
         command.args(args);
-        let output = git::run_long_write(
+        let output = git::run_long_write_with_input(
             &mut command,
+            input,
             &crate::process_tree::Cancel::new(),
             retry.remaining(),
         )
@@ -1505,6 +1524,13 @@ pub(crate) fn commit_blocking(
     // What a rerun after a held lock must still find (ADR-194).
     let target = commit_target(workspace);
 
+    // How the selection reaches `add` and `commit --only`, decided before
+    // anything is staged so an older git refuses with the index untouched.
+    let route = match &paths {
+        Some(paths) => Some(selection_route(workspace, paths, message, &budget)?),
+        None => None,
+    };
+
     if include_unstaged || paths.is_some() {
         let mut args = vec!["--literal-pathspecs", "add"];
         if include_unstaged {
@@ -1513,18 +1539,49 @@ pub(crate) fn commit_blocking(
             // Only tracked changes; untracked files need the checkbox.
             args.push("-u");
         }
-        args.push("--");
-        match &paths {
-            Some(paths) => args.extend(paths.iter().map(String::as_str)),
-            None => args.push("."),
+        // `add` only adds, so on a git that can't read paths from its input
+        // a long selection is staged in runs that each fit.
+        let runs: Vec<(Vec<&str>, Option<Vec<u8>>)> = match (&paths, &route) {
+            (Some(paths), Some(route)) if !route.add_on_command_line => {
+                if route.stdin {
+                    let mut run = args.clone();
+                    push_stdin_pathspecs(&mut run);
+                    vec![(run, Some(nul_pathspecs(paths)))]
+                } else {
+                    path_batches(Some(paths.as_slice()))
+                        .into_iter()
+                        .flatten()
+                        .map(|batch| {
+                            let mut run = args.clone();
+                            run.push("--");
+                            run.extend(batch.iter().map(String::as_str));
+                            (run, None)
+                        })
+                        .collect()
+                }
+            }
+            (Some(paths), _) => {
+                let mut run = args.clone();
+                run.push("--");
+                run.extend(paths.iter().map(String::as_str));
+                vec![(run, None)]
+            }
+            (None, _) => {
+                let mut run = args.clone();
+                run.extend(["--", "."]);
+                vec![(run, None)]
+            }
+        };
+        for (run, input) in &runs {
+            git_write_input(
+                workspace,
+                run,
+                input.as_deref(),
+                git::failed_on_lock,
+                || ensure_commit_target(workspace, &target),
+                &budget,
+            )?;
         }
-        git_write(
-            workspace,
-            &args,
-            git::failed_on_lock,
-            || ensure_commit_target(workspace, &target),
-            &budget,
-        )?;
     }
 
     let prefix = if paths.is_none() {
@@ -1537,20 +1594,32 @@ pub(crate) fn commit_blocking(
     // names, so a staged change elsewhere neither enables nor blocks it.
     let staged = match &paths {
         Some(paths) => {
-            let mut args = vec![
-                "--literal-pathspecs",
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--relative",
-                "--",
-            ];
-            args.extend(paths.iter().map(String::as_str));
-            git_bytes(workspace, &args, budget.read()?)?
+            let mut staged = Vec::new();
+            for batch in path_batches(Some(paths.as_slice())).into_iter().flatten() {
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "-z",
+                    "--relative",
+                    "--",
+                ];
+                args.extend(batch.iter().map(String::as_str));
+                staged.extend(git_bytes(workspace, &args, budget.read()?)?);
+            }
+            staged
         }
         None => staged_snapshot(workspace, &prefix)?,
     };
+    if let (Some(paths), Some(route)) = (&paths, &route)
+        && route.commit_whole_index
+        && staged_outside(workspace, paths, budget.read()?)?
+    {
+        return Err(GitActionError::Conflict(
+            "another git process staged changes outside the selected files while rein was staging them; review the staged changes, then commit again".into(),
+        ));
+    }
     if staged.iter().all(|byte| *byte == 0) {
         return Err(GitActionError::InvalidRequest(if paths.is_some() {
             "nothing under those paths is ready to commit; stage or include changes first".into()
@@ -1564,12 +1633,26 @@ pub(crate) fn commit_blocking(
     // The message is always the value of `-m`, and `--` ends the option list.
     // `--only` records these paths and leaves other staged work staged.
     let mut args = vec!["--literal-pathspecs", "commit"];
-    if paths.is_some() {
-        args.push("--only");
-    }
-    args.extend(["-m", message, "--"]);
-    if let Some(paths) = &paths {
-        args.extend(paths.iter().map(String::as_str));
+    let mut input = None;
+    // On a git too old to read paths from its input, a selection too long for
+    // one command line is committed as the whole index: the route was only
+    // allowed when nothing outside the selection is staged, and the recheck
+    // below keeps it that way.
+    let whole_index = route.as_ref().is_some_and(|route| route.commit_whole_index);
+    match (&paths, &route) {
+        (Some(_), Some(route)) if route.commit_whole_index => {
+            args.extend(["-m", message, "--"]);
+        }
+        (Some(paths), Some(route)) if route.stdin && !route.commit_on_command_line => {
+            args.extend(["--only", "-m", message]);
+            push_stdin_pathspecs(&mut args);
+            input = Some(nul_pathspecs(paths));
+        }
+        (Some(paths), _) => {
+            args.extend(["--only", "-m", message, "--"]);
+            args.extend(paths.iter().map(String::as_str));
+        }
+        (None, _) => args.extend(["-m", message, "--"]),
     }
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
@@ -1578,6 +1661,14 @@ pub(crate) fn commit_blocking(
         if paths.is_none() && staged_snapshot(workspace, &prefix)? != staged {
             return Err(GitActionError::Conflict(
                 "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
+            ));
+        }
+        if whole_index
+            && let Some(paths) = &paths
+            && staged_outside(workspace, paths, budget.read()?)?
+        {
+            return Err(GitActionError::Conflict(
+                "another git process staged changes outside the selected files while rein waited for it; review the staged changes, then commit again".into(),
             ));
         }
         Ok(())
@@ -1590,9 +1681,10 @@ pub(crate) fn commit_blocking(
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
-    if let Err(error) = git_write(
+    if let Err(error) = git_write_input(
         workspace,
         &args,
+        input.as_deref(),
         |output| git::died_on_index_lock(output, &index),
         recheck,
         &budget,
@@ -2286,6 +2378,310 @@ fn validate_remote(remote: &str) -> Result<(), GitActionError> {
     Ok(())
 }
 
+/// Bytes one command line may give the selected paths (and, for a commit,
+/// its message). Windows caps a whole command line at 32,767 UTF-16 units,
+/// which a selection of a few hundred files in a deep tree passes (t3code
+/// #35128); this leaves room for git's own arguments and the workspace path.
+#[cfg(windows)]
+const PATHS_PER_COMMAND_LINE: usize = 16 * 1024;
+
+/// Bytes one command line may give the selected paths (and, for a commit,
+/// its message). Linux allows about 2 MB of arguments and macOS 1 MB, so a
+/// selection stays on the command line, read by any git and in one diff,
+/// until it is far larger than a hand-picked one.
+#[cfg(not(windows))]
+const PATHS_PER_COMMAND_LINE: usize = 256 * 1024;
+
+/// The first git whose `add` and `commit` read pathspecs from their input
+/// (`--pathspec-from-file`).
+const PATHSPEC_FROM_FILE_GIT: (u32, u32) = (2, 26);
+
+/// What one path costs on a command line: its bytes (never fewer than its
+/// UTF-16 units) plus a separator and quotes.
+fn command_line_cost(path: &str) -> usize {
+    path.len() + 3
+}
+
+/// What a commit message costs on the same command line: its bytes, the
+/// escapes Windows quoting adds for quotes and backslashes, and its quotes.
+fn message_cost(message: &str) -> usize {
+    message.len()
+        + message
+            .bytes()
+            .filter(|byte| matches!(byte, b'"' | b'\\'))
+            .count()
+        + 3
+}
+
+/// Whether `paths`, with `extra` bytes of other arguments, fit one command
+/// line.
+fn fits_command_line(paths: &[String], extra: usize) -> bool {
+    paths
+        .iter()
+        .map(|path| command_line_cost(path))
+        .sum::<usize>()
+        .saturating_add(extra)
+        <= PATHS_PER_COMMAND_LINE
+}
+
+/// The selected paths in runs that each fit on one command line, in order.
+/// For a diff, merge the runs' answers with [`merge_batched_diffs`]. No
+/// selection is one run with `None`.
+fn path_batches(paths: Option<&[String]>) -> Vec<Option<&[String]>> {
+    let Some(paths) = paths else {
+        return vec![None];
+    };
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let cost = command_line_cost(path);
+        if index > start && used + cost > PATHS_PER_COMMAND_LINE {
+            batches.push(Some(&paths[start..index]));
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < paths.len() || batches.is_empty() {
+        batches.push(Some(&paths[start..]));
+    }
+    batches
+}
+
+/// How a `-z` diff's output splits into per-file records.
+#[derive(Clone, Copy, Debug)]
+enum DiffRecords {
+    /// A header field, then the path (`--raw`, `--name-status`).
+    HeaderThenPath,
+    /// One field that ends with the path (`--numstat`).
+    Numstat,
+}
+
+/// Splits a `-z` diff output into `(path, record)` pairs, each record with
+/// its NUL terminators. A trailing partial record is dropped.
+fn diff_records(output: &[u8], format: DiffRecords) -> Vec<(&[u8], &[u8])> {
+    let mut records = Vec::new();
+    let mut start = 0;
+    let next_field = |from: usize| -> Option<usize> {
+        output[from..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|offset| from + offset)
+    };
+    while start < output.len() {
+        match format {
+            DiffRecords::HeaderThenPath => {
+                let Some(header_end) = next_field(start) else {
+                    break;
+                };
+                let Some(path_end) = next_field(header_end + 1) else {
+                    break;
+                };
+                records.push((&output[header_end + 1..path_end], &output[start..=path_end]));
+                start = path_end + 1;
+            }
+            DiffRecords::Numstat => {
+                let Some(end) = next_field(start) else {
+                    break;
+                };
+                let field = &output[start..end];
+                let path = field
+                    .splitn(3, |byte| *byte == b'\t')
+                    .nth(2)
+                    .map(|path| {
+                        let skip = path.iter().take_while(|byte| **byte == b'\n').count();
+                        &path[skip..]
+                    })
+                    .unwrap_or(&[]);
+                records.push((path, &output[start..=end]));
+                start = end + 1;
+            }
+        }
+    }
+    records
+}
+
+/// Merges the outputs of one `-z` diff run over batches of a selection into
+/// what one run over the whole selection gives: each file once, in git's
+/// order (byte order of the path, as the index sorts). A file two batches
+/// both match (a folder in one, a file under it in another) keeps the
+/// records of the first batch that matched it. One batch is returned as is.
+fn merge_batched_diffs(outputs: Vec<Vec<u8>>, format: DiffRecords) -> Vec<u8> {
+    if outputs.len() <= 1 {
+        return outputs.into_iter().next().unwrap_or_default();
+    }
+    let mut by_path: std::collections::BTreeMap<&[u8], (usize, Vec<&[u8]>)> =
+        std::collections::BTreeMap::new();
+    for (batch, output) in outputs.iter().enumerate() {
+        for (path, record) in diff_records(output, format) {
+            let entry = by_path.entry(path).or_insert_with(|| (batch, Vec::new()));
+            if entry.0 == batch {
+                entry.1.push(record);
+            }
+        }
+    }
+    by_path
+        .into_values()
+        .flat_map(|(_, records)| records)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// Asks git for its pathspecs on its input, NUL-separated. `--literal-pathspecs`
+/// applies to these too.
+fn push_stdin_pathspecs(args: &mut Vec<&str>) {
+    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+}
+
+/// The selection as NUL-separated pathspecs; a validated path never holds a
+/// NUL.
+fn nul_pathspecs(paths: &[String]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(paths.iter().map(|path| path.len() + 1).sum());
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    input
+}
+
+/// How a commit's selection reaches `add` and `commit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionRoute {
+    /// `add` takes the paths as arguments.
+    add_on_command_line: bool,
+    /// `commit --only` takes the paths and the message as arguments.
+    commit_on_command_line: bool,
+    /// What doesn't fit goes on git's input (`--pathspec-from-file`).
+    stdin: bool,
+    /// git can't read paths from its input and the commit's don't fit: `add`
+    /// runs in batches and the commit records the whole index, allowed only
+    /// while nothing outside the selection is staged.
+    commit_whole_index: bool,
+}
+
+/// Decides how a selection reaches git, before anything is staged.
+fn selection_route(
+    workspace: &Path,
+    paths: &[String],
+    message: &str,
+    budget: &CommitBudget,
+) -> Result<SelectionRoute, GitActionError> {
+    let add_on_command_line = fits_command_line(paths, 0);
+    let commit_on_command_line = fits_command_line(paths, message_cost(message));
+    if commit_on_command_line {
+        return Ok(SelectionRoute {
+            add_on_command_line,
+            commit_on_command_line,
+            stdin: false,
+            commit_whole_index: false,
+        });
+    }
+    let version = git_version(workspace);
+    // A git whose version can't be read is assumed current: it says so
+    // itself if it isn't.
+    if version.is_none_or(|version| (version.0, version.1) >= PATHSPEC_FROM_FILE_GIT) {
+        return Ok(SelectionRoute {
+            add_on_command_line,
+            commit_on_command_line,
+            stdin: true,
+            commit_whole_index: false,
+        });
+    }
+    let (major, minor, patch) = version.unwrap_or_default();
+    if staged_outside(workspace, paths, budget.read()?)? {
+        return Err(GitActionError::Conflict(format!(
+            "this selection is too long for one git command line, and git {major}.{minor}.{patch} \
+             can't read the paths from its input (git {}.{} or later can), so rein can't commit \
+             only these files while other changes are staged; update git, unstage the other \
+             changes, or commit fewer files at a time",
+            PATHSPEC_FROM_FILE_GIT.0, PATHSPEC_FROM_FILE_GIT.1
+        )));
+    }
+    Ok(SelectionRoute {
+        add_on_command_line,
+        commit_on_command_line,
+        stdin: false,
+        commit_whole_index: true,
+    })
+}
+
+/// Whether anything is staged that the selection doesn't cover, judged by
+/// git's own pathspec matching (a selected folder covers what is under it).
+fn staged_outside(
+    workspace: &Path,
+    paths: &[String],
+    limit: Duration,
+) -> Result<bool, GitActionError> {
+    let names = |pathspecs: Option<&[String]>| -> Result<Vec<u8>, GitActionError> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-relative",
+            "-z",
+        ];
+        if let Some(pathspecs) = pathspecs {
+            args.push("--");
+            args.extend(pathspecs.iter().map(String::as_str));
+        }
+        git_bytes(workspace, &args, limit)
+    };
+    let mut covered = std::collections::HashSet::new();
+    for batch in path_batches(Some(paths)).into_iter().flatten() {
+        covered.extend(nul_paths(names(Some(batch))?));
+    }
+    Ok(nul_paths(names(None)?)
+        .iter()
+        .any(|path| !covered.contains(path)))
+}
+
+/// The version of the git rein runs, read once per daemon.
+fn git_version(workspace: &Path) -> Option<(u32, u32, u32)> {
+    #[cfg(test)]
+    {
+        if let Some(version) = GIT_VERSION_FOR_TESTS.with(std::cell::Cell::get) {
+            return Some(version);
+        }
+    }
+    static VERSION: std::sync::OnceLock<Option<(u32, u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        git_text(workspace, &["--version"], STATUS_TIMEOUT)
+            .ok()
+            .and_then(|text| parse_git_version(&text))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the git version this thread's commits act as if they run.
+    static GIT_VERSION_FOR_TESTS: std::cell::Cell<Option<(u32, u32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `git version 2.39.2.windows.1` or `git version 2.45.0 (Apple Git-154)`.
+fn parse_git_version(text: &str) -> Option<(u32, u32, u32)> {
+    let number = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = number.split('.').map(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
 /// Validates requested paths as literal, workspace-relative names.
 fn validate_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, GitActionError> {
     if paths.is_empty() {
@@ -2447,44 +2843,56 @@ fn commit_input_blocking(
     // Plan from the per-file line counts first: a staged lockfile rewrite,
     // SQL dump or minified bundle is named, never read into memory only to
     // be cut to the first 12k characters.
-    let mut numstat = args.clone();
-    numstat.extend(["--numstat", "-z"]);
-    if let Some(paths) = &paths {
-        numstat.push("--");
-        numstat.extend(paths.iter().map(String::as_str));
+    let could_not_read = |error: GitActionError| match error {
+        GitActionError::Git(message) => {
+            GitActionError::Git(format!("could not read the diff: {message}"))
+        }
+        other => other,
+    };
+    let mut numstat_outputs = Vec::new();
+    for batch in path_batches(paths.as_deref()) {
+        let mut numstat = args.clone();
+        numstat.extend(["--numstat", "-z"]);
+        if let Some(batch) = batch {
+            numstat.push("--");
+            numstat.extend(batch.iter().map(String::as_str));
+        }
+        numstat_outputs.push(
+            worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT)
+                .map_err(could_not_read)?,
+        );
     }
-    let plan = plan_diff(
-        &worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT).map_err(
-            |error| match error {
-                GitActionError::Git(message) => {
-                    GitActionError::Git(format!("could not read the diff: {message}"))
-                }
-                other => other,
-            },
-        )?,
-    );
+    // Each file once, in git's order, before anything is counted or planned.
+    let plan = plan_diff(&merge_batched_diffs(numstat_outputs, DiffRecords::Numstat));
     let diff = if plan.read.is_empty() {
         String::new()
     } else {
         // Plumbing prints raw records unless asked for the patch.
         args.extend(["-p", "--"]);
-        args.extend(plan.read.iter().map(String::as_str));
         // Line counts do not bound bytes: a one-line minified bundle or JSON
         // dump counts `+1`. The read keeps only what the message can use and
-        // drains the rest without holding it.
-        let (patch, _cut) = git_read_capped(
-            workspace,
-            read_index.as_ref(),
-            &args,
-            INPUT_TIMEOUT,
-            DIFF_READ_MAX_BYTES,
-        )
-        .map_err(|error| match error {
-            GitActionError::Git(message) => {
-                GitActionError::Git(format!("could not read the diff: {message}"))
+        // drains the rest without holding it; batches stop once it is full.
+        let mut patch = Vec::new();
+        for batch in path_batches(Some(plan.read.as_slice()))
+            .into_iter()
+            .flatten()
+        {
+            let room = DIFF_READ_MAX_BYTES.saturating_sub(patch.len());
+            if room == 0 {
+                break;
             }
-            other => other,
-        })?;
+            let mut batch_args = args.clone();
+            batch_args.extend(batch.iter().map(String::as_str));
+            let (part, _cut) = git_read_capped(
+                workspace,
+                read_index.as_ref(),
+                &batch_args,
+                INPUT_TIMEOUT,
+                room,
+            )
+            .map_err(could_not_read)?;
+            patch.extend(part);
+        }
         String::from_utf8_lossy(&patch).trim().to_owned()
     };
     // The names go last and are kept whole: the patch gives up its tail

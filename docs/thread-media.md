@@ -32,6 +32,10 @@ slash, or `<C:\path with spaces\a.png>`), `file://` URLs, or relative to the thr
 
 ## Downloads
 
+An uploaded or shown image gets a 256 px thumbnail only when it is at most 12,000 pixels a side, its decoded pixels take at most 192 MiB (an 8000 × 6000 photo from a 48–50 MP phone camera fits) and the whole decode needs at most 384 MiB. That total counts the decoded image, the compressed file where the decoder keeps it whole (JPEG and WebP) and the decoder's working buffers (a progressive JPEG keeps every coefficient until its last scan). All of it is worked out from the file's header and size before any pixel is decoded, and at most two thumbnails are made at once on a computer, so thumbnails never need more than 768 MiB together. An image over those limits is kept as it is; it just has no thumbnail.
+
+A file's bytes and its record are written and removed together: an upload or a shown image that brings back bytes the cleanup sweep was about to remove either keeps them (the sweep sees it is fresh again) or writes them again after the sweep, so an attachment never ends up with a record and no file.
+
 Images are downloaded once per session. Blob ids are content addresses, so the copy kept for an id can never go stale: an image that scrolls back into view, a thread opened again or the viewer paged back and forth uses it, up to 24 MiB on a phone and 96 MiB elsewhere (the least recently shown go first; memory pressure on the phone and signing out let go of all of them). Two views of the same image share one download, and a download nobody waits for any more (the image scrolled away, the viewer closed) stops. A download fails as stalled only when no bytes arrive for 30 seconds, so a large original on a slow link keeps going.
 
 ## Opening any image

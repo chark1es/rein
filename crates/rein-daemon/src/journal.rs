@@ -1658,6 +1658,49 @@ pub trait Journal: Send + Sync {
             }))
     }
 
+    /// When the newest completed item that carries its own source time was
+    /// written, for a thread that never ran (an import, a fork or a move).
+    ///
+    /// Every start asks this for each such thread, so the SQL journal reads
+    /// the thread's rows newest first and stops at the first match instead of
+    /// decoding the whole conversation; a journal without SQL falls back to
+    /// the full read.
+    async fn latest_item_completed_at(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<DateTime<Utc>>, JournalError> {
+        Ok(self
+            .read_wire_since(thread_id, 0)
+            .await?
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                Event::ItemCompleted { at: Some(at), .. } => Some(at),
+                _ => None,
+            }))
+    }
+
+    /// Whether the thread's journal holds the guest card for `request_id`.
+    ///
+    /// The SQL journal filters inside the stored events; a journal without
+    /// SQL falls back to the full read.
+    async fn guest_card_exists(
+        &self,
+        thread_id: &ThreadId,
+        request_id: &str,
+    ) -> Result<bool, JournalError> {
+        Ok(self
+            .read_wire_since(thread_id, 0)
+            .await?
+            .into_iter()
+            .any(|entry| {
+                matches!(
+                    entry.event,
+                    Event::GuestRequested { request, .. } if request.request_id == request_id
+                )
+            }))
+    }
+
     /// The domain log for one thread, used to rebuild lifecycle state.
     async fn read_domain(&self, thread_id: &ThreadId) -> Result<Vec<ThreadEvent>, JournalError>;
 
@@ -2196,6 +2239,10 @@ pub struct SqliteJournal {
     /// read.
     #[cfg(test)]
     instance: u64,
+    /// Reads of a thread's whole log (`read_wire_since(_, 0)`), for tests
+    /// that prove a path no longer needs one.
+    #[cfg(test)]
+    whole_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The id the journal at `path` was created with (ADR-094), read without
@@ -2267,6 +2314,8 @@ impl SqliteJournal {
             after_commit: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
+            #[cfg(test)]
+            whole_reads: Default::default(),
         };
         journal.ensure_schema().await?;
         Ok(journal)
@@ -4253,6 +4302,11 @@ impl Journal for SqliteJournal {
         thread_id: &ThreadId,
         after: u64,
     ) -> Result<Vec<WireEvent>, JournalError> {
+        #[cfg(test)]
+        if after == 0 {
+            self.whole_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let rows = sqlx::query(
             "SELECT seq, event_json FROM daemon_wire_events
              WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
@@ -4607,6 +4661,48 @@ impl Journal for SqliteJournal {
         let seq: i64 = row.try_get("seq")?;
         let turn_id: Option<String> = row.try_get("turn_id")?;
         Ok(turn_id.map(|turn_id| (seq as u64, TurnId::new(turn_id))))
+    }
+
+    async fn latest_item_completed_at(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<DateTime<Utc>>, JournalError> {
+        // Newest first along the thread's (thread_id, seq) index: SQLite reads
+        // only the event text, never decodes it into Rust, and stops at the
+        // first completed item with a source time (usually the last row).
+        let at: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(event_json, '$.at') FROM daemon_wire_events
+             WHERE thread_id = ?
+               AND json_extract(event_json, '$.type') = 'item_completed'
+               AND json_extract(event_json, '$.at') IS NOT NULL
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(at
+            .flatten()
+            .and_then(|at| serde_json::from_value(serde_json::Value::String(at)).ok()))
+    }
+
+    async fn guest_card_exists(
+        &self,
+        thread_id: &ThreadId,
+        request_id: &str,
+    ) -> Result<bool, JournalError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM daemon_wire_events
+             WHERE thread_id = ?
+               AND json_extract(event_json, '$.type') = 'guest_requested'
+               AND json_extract(event_json, '$.request.request_id') = ?
+             LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .bind(request_id)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(found.is_some())
     }
 
     async fn read_domain(&self, thread_id: &ThreadId) -> Result<Vec<ThreadEvent>, JournalError> {
@@ -6058,6 +6154,13 @@ impl SqliteJournal {
     pub fn write_counts(&self) -> WriteCountsSnapshot {
         self.counts.snapshot()
     }
+    /// How many times a thread's whole log was read since this journal (or
+    /// any clone of it) opened.
+    #[cfg(test)]
+    pub(crate) fn whole_thread_reads(&self) -> usize {
+        self.whole_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The identity a test hook matches against.
     #[cfg(test)]
     pub(crate) fn test_instance(&self) -> u64 {
@@ -8922,6 +9025,84 @@ mod tests {
                 .unwrap(),
             "another thread's answer was taken for this one"
         );
+    }
+
+    #[tokio::test]
+    async fn one_row_lookups_never_read_the_whole_thread() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let one = meta("th_one");
+        let turn = TurnId::new("tu_one");
+        let message = |id: &str, at: Option<DateTime<Utc>>| Event::ItemCompleted {
+            thread_id: one.thread_id.clone(),
+            turn_id: turn.clone(),
+            item: Item::Message {
+                item_id: id.to_owned(),
+                role: rein_protocol::MessageRole::Assistant,
+                text: "text".into(),
+                attachments: Vec::new(),
+            },
+            at,
+        };
+        let older = DateTime::parse_from_rfc3339("2026-08-24T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let newest = DateTime::parse_from_rfc3339("2026-08-24T11:59:00.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            journal
+                .latest_item_completed_at(&one.thread_id)
+                .await
+                .unwrap(),
+            None
+        );
+        let wire = vec![
+            message("it_1", Some(older)),
+            message("it_2", Some(newest)),
+            // Written by rein itself: no source time, so it does not count.
+            message("it_3", None),
+            Event::GuestRequested {
+                thread_id: one.thread_id.clone(),
+                request: rein_protocol::GuestRequest {
+                    request_id: "greq_one".into(),
+                    thread_id: one.thread_id.clone(),
+                    text: "hello".into(),
+                    attachments: Vec::new(),
+                    created_at: Utc::now(),
+                },
+            },
+            Event::ThreadUpserted(summary()),
+        ];
+        journal.append(&one, &[], &wire).await.unwrap();
+        let reads = journal.whole_thread_reads();
+
+        assert_eq!(
+            journal
+                .latest_item_completed_at(&one.thread_id)
+                .await
+                .unwrap(),
+            Some(newest)
+        );
+        assert!(
+            journal
+                .guest_card_exists(&one.thread_id, "greq_one")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !journal
+                .guest_card_exists(&one.thread_id, "greq_two")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !journal
+                .guest_card_exists(&meta("th_two").thread_id, "greq_one")
+                .await
+                .unwrap(),
+            "another thread's card was taken for this one"
+        );
+        assert_eq!(journal.whole_thread_reads(), reads);
     }
 
     #[tokio::test]

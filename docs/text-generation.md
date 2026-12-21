@@ -172,7 +172,9 @@ a reply that is not a title; anything shorter is cut to 60 characters. Wrapping 
   the create reply: the client keeps the newer summary. Both arrival orders show the same title.
 - Subagent threads keep the title their delegation task gave them; rein does not start a second
   generation for them.
-- Only one generation runs per thread.
+- Only one generation runs per thread, and at most three run at once on a computer: a burst of
+  new threads (a fan-out, many schedules due together) queues up to 16 more, and a thread past
+  that keeps its first-line title. A queued title's timeout starts when it really runs.
 
 ## Storage
 
