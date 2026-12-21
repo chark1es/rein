@@ -1157,7 +1157,8 @@
     },
     "otherConnection": {
       "list": "Esta lista pertenece a otra conexión. Actualízala primero."
-    }
+    },
+    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora."
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",

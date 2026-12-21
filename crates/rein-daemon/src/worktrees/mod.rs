@@ -25,6 +25,7 @@ pub mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trash;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -118,6 +119,9 @@ struct Inner {
     /// Scheduled tasks whose threads keep their worktrees through a clear.
     schedules: std::sync::Mutex<Option<Arc<crate::schedules::ScheduleService>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// This machine's worktree settings, for the location a clear's trash
+    /// folder may sit in (ADR-208).
+    settings: std::sync::Mutex<Option<Arc<settings::WorktreeSettingsStore>>>,
     closed: AtomicBool,
     /// The Settings listing, keyed by a fingerprint of everything it reads
     /// outside git (threads, their state, subagents, recorded observations):
@@ -400,6 +404,8 @@ impl WorktreeTracker {
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
         sweep_unfinished_creates(&threads, &data_dir).await;
+        // Checkouts a clear moved aside before this daemon stopped (ADR-208).
+        trash::sweep(std::slice::from_ref(&data_dir));
         Ok(Self::with_store(threads, subagents, data_dir, store))
     }
 
@@ -437,12 +443,24 @@ impl WorktreeTracker {
                 clear_lock: Mutex::new(()),
                 schedules: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
+                settings: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
                 // A listing that timed out or failed is never reused.
                 listing: Arc::new(Coalescer::with_reusable(LISTING_TTL, 4, |(_, complete)| {
                     *complete
                 })),
             }),
+        }
+    }
+
+    /// Installs this machine's worktree settings: a checkout inside the
+    /// configured location is moved into that location's trash folder when
+    /// cleared, and what an earlier daemon left there is finished now
+    /// (ADR-208).
+    pub fn set_settings(&self, store: Arc<settings::WorktreeSettingsStore>) {
+        *lock(&self.inner.settings) = Some(store);
+        if let Some(location) = self.inner.location() {
+            trash::sweep(&[location]);
         }
     }
 
@@ -703,6 +721,24 @@ impl WorktreeTracker {
             skipped,
             worktrees,
         }
+    }
+}
+
+impl Inner {
+    /// The configured worktree location, expanded, when there is one.
+    fn location(&self) -> Option<PathBuf> {
+        let store = lock(&self.settings).clone()?;
+        let location = store.get().location?;
+        settings::expand_location(&location, dirs::home_dir().as_deref()).ok()
+    }
+
+    /// The folders whose trash a cleared checkout may be moved into: the
+    /// data directory (default location, subagents) and the configured
+    /// location (see [`trash::trash_dir_for`]).
+    fn trash_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.data_dir.clone()];
+        roots.extend(self.location());
+        roots
     }
 }
 
@@ -2196,7 +2232,10 @@ fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<(), String> 
         args.push(OsStr::new("--force"));
     }
     args.push(path.as_os_str());
-    git::run_with_timeout(repo, args, CLEAR_GIT_TIMEOUT).map(|_| ())
+    // In place this deletes the whole tree (a big `node_modules`, `target`
+    // or `.venv`), which can take minutes: only the leak guard bounds it
+    // (ADR-208). After a move aside it only drops the registration.
+    git::run_with_timeout(repo, args, crate::process_tree::LONG_WRITE_CEILING).map(|_| ())
 }
 
 /// Whether two paths name the same directory entry (without following a final
@@ -2493,8 +2532,17 @@ where
         None => {}
     }
     let data_dir = inner.data_dir.clone();
+    let trash_roots = inner.trash_roots();
     match tokio::task::spawn_blocking(move || {
-        execute(&entry, force, &data_dir, &plan, &prepared, &commons)
+        execute(
+            &entry,
+            force,
+            &data_dir,
+            &trash_roots,
+            &plan,
+            &prepared,
+            &commons,
+        )
     })
     .await
     {
@@ -2635,10 +2683,15 @@ fn prepare(
 /// snapshot (see [`delete_owned_branch`]). Every git call is bounded by
 /// [`CLEAR_GIT_TIMEOUT`]; a timeout is a skip with that reason, or a branch
 /// failure once the checkout is already gone.
+///
+/// An existing checkout inside one of `trash_roots` is moved into that root's
+/// trash folder before its registration is dropped (see
+/// [`remove_by_moving`]), so a removal that fails partway loses nothing.
 fn execute(
     entry: &TrackedWorktree,
     force: bool,
     data_dir: &Path,
+    trash_roots: &[PathBuf],
     plan: &Preflight,
     prepared: &Prepared,
     commons: &git::CommonDirs,
@@ -2663,26 +2716,9 @@ fn execute(
     // is seen. Only a flip repeats the nested-checkout scan.
     verify_current(entry, &registrations, &common, exists, force, flipped)?;
     if exists {
-        // Git's own remove semantics: without `--force` it refuses a checkout
-        // with modifications, which is what we want. Ignored files go with the
-        // checkout either way; that is git's contract.
-        if let Err(error) = worktree_remove(&repo, &path, force) {
-            if locked_worktree(&error) {
-                return Err("is locked; unlock it first".into());
-            }
-            // Git can find work our own checks did not (a fresh write, a
-            // submodule). Report it as the forceable dirty reason so the UI
-            // offers the same retry as any other uncommitted work.
-            if !force && error.contains("contains modified or untracked files") {
-                return Err("has uncommitted changes".into());
-            }
-            // Submodules of this repository are not foreign checkouts (the
-            // nested scan lets them through); git itself refuses to remove a
-            // checkout holding one unless forced.
-            if !force && error.contains("containing submodules cannot be moved or removed") {
-                return Err("contains submodules".into());
-            }
-            return Err(error);
+        match trash::trash_dir_for(&path, trash_roots) {
+            Some(trash) => remove_by_moving(&repo, &path, &trash, force, &registrations)?,
+            None => remove_in_place(&repo, &path, force)?,
         }
     } else if let Some(registration) = exact_registration(&registrations, &path) {
         // The directory is already gone (the supervisor removed it, or the user
@@ -2691,22 +2727,9 @@ fn execute(
         // worktree whose directory is only temporarily away. A failure is a
         // reported skip rather than a removal: the row is still clearable.
         if registration.locked {
-            return Err("is locked; unlock it first".into());
+            return Err(LOCKED.into());
         }
-        // A forced clear may need `--force` for a prunable registration; the
-        // plain form is tried after in case git accepts only that.
-        let removed = if force {
-            worktree_remove(&repo, &path, true).or_else(|_| worktree_remove(&repo, &path, false))
-        } else {
-            worktree_remove(&repo, &path, false)
-        };
-        removed.map_err(|error| {
-            if locked_worktree(&error) {
-                "is locked; unlock it first".to_owned()
-            } else {
-                format!("registration left in place: {error}")
-            }
-        })?;
+        drop_registration(&repo, &path, force)?;
     }
     let mut branch_failure = None;
     if entry.owned
@@ -2735,6 +2758,297 @@ fn execute(
         Some(reason) => Ok(ClearOne::RemovedWithBranchFailure(reason)),
         None => Ok(ClearOne::Removed),
     }
+}
+
+/// The reason for a checkout git will not remove because it is locked.
+const LOCKED: &str = "is locked; unlock it first";
+
+/// The reason for a checkout something holds open (blocked: nothing moved).
+const IN_USE_BY_PROGRAM: &str =
+    "in use by another program; close what has its files open and try again";
+
+/// Removes an existing checkout in place with `git worktree remove`, for a
+/// checkout outside rein's folders or one whose trash folder is on another
+/// filesystem.
+///
+/// Git's own remove semantics: without `--force` it refuses a checkout with
+/// modifications, which is what we want. Ignored files go with the checkout
+/// either way; that is git's contract.
+fn remove_in_place(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let Err(error) = worktree_remove(repo, path, force) else {
+        return Ok(());
+    };
+    if locked_worktree(&error) {
+        return Err(LOCKED.into());
+    }
+    // Git can find work our own checks did not (a fresh write, a
+    // submodule). Report it as the forceable dirty reason so the UI
+    // offers the same retry as any other uncommitted work.
+    if !force && error.contains("contains modified or untracked files") {
+        return Err(UNCOMMITTED.into());
+    }
+    // Submodules of this repository are not foreign checkouts (the
+    // nested scan lets them through); git itself refuses to remove a
+    // checkout holding one unless forced.
+    if !force && error.contains("containing submodules cannot be moved or removed") {
+        return Err(SUBMODULES.into());
+    }
+    Err(error)
+}
+
+/// The forceable reason for work git would refuse to throw away.
+const UNCOMMITTED: &str = "has uncommitted changes";
+
+/// The forceable reason for a checkout holding a populated submodule.
+const SUBMODULES: &str = "contains submodules";
+
+/// The reason for a checkout whose folder could not be proven to be its
+/// registration's own (blocked: nothing moved).
+const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checkout";
+
+/// Removes an existing checkout by moving it into `trash` first (ADR-208,
+/// t3code #53508). Blocking.
+///
+/// 1. A locked checkout is refused, as git refuses it.
+/// 2. The folder must prove it is the registration's own ([`trash::prove`]):
+///    a plain `.git` file naming exactly the admin dir from `registrations`,
+///    whose `gitdir` names it back. Anything else (another repository put at
+///    the old path, a link, a junction) is refused before anything moves.
+/// 3. A record is written beside the trash entry and the registration is
+///    locked (`rein: clearing`), so `git worktree prune` and another clear
+///    leave it alone while the checkout is away.
+/// 4. The checkout is renamed into the trash folder: atomic on one
+///    filesystem, and it fails before anything is lost when something holds
+///    the folder open (Windows). A trash on another filesystem falls back to
+///    [`remove_in_place`].
+/// 5. The moved folder is checked to be the one proven. Without force,
+///    git's own refusal is repeated on it through the admin dir
+///    ([`still_clean`]): a populated submodule, or anything `git status`
+///    reports. Then a program working inside it (Linux, macOS) refuses the
+///    clear too, since it could still write there. A refusal puts the
+///    checkout back and lifts the lock.
+/// 6. The registration is dropped (`--force --force`: the lock is rein's).
+/// 7. The folder is deleted in the background: after a grace period when it
+///    was checked, and kept instead if anything wrote to it after the check.
+///    A daemon that stops first leaves it for the startup sweep
+///    ([`trash::sweep`]), which acts on the record only.
+fn remove_by_moving(
+    repo: &Path,
+    path: &Path,
+    trash: &Path,
+    force: bool,
+    registrations: &git::RegistrationSnapshot,
+) -> Result<(), String> {
+    let Some(registration) = exact_registration(registrations, path) else {
+        return Err(NOT_REGISTERED.into());
+    };
+    if registration.locked {
+        return Err(LOCKED.into());
+    }
+    let admin = match registrations.admin_dirs(path) {
+        Ok([admin]) => admin.clone(),
+        Err(git::AdminLookup::TimedOut(message)) => return Err(message),
+        // No admin dir, or two naming the same checkout: which one is its
+        // own is not known.
+        Ok(_) | Err(_) => return Err(NOT_PROVEN.into()),
+    };
+    let identity = trash::prove(path, &admin).map_err(|why| {
+        tracing::info!(path = %path.display(), "a worktree to clear did not prove its identity: {why}");
+        NOT_PROVEN.to_owned()
+    })?;
+    let mut aside = trash::Aside::begin(path, trash, &identity).map_err(|error| {
+        format!("could not move the checkout aside, so nothing was removed: {error}")
+    })?;
+    if let Err(error) = lock_registration(repo, path) {
+        aside.abandon();
+        // Someone locked it since the snapshot.
+        return Err(
+            if locked_worktree(&error) || error.contains("already locked") {
+                LOCKED.into()
+            } else {
+                format!("could not move the checkout aside, so nothing was removed: {error}")
+            },
+        );
+    }
+    match aside.move_from(path) {
+        trash::MoveAside::Moved => {}
+        trash::MoveAside::CrossDevice => {
+            aside.abandon();
+            return remove_in_place(repo, path, force);
+        }
+        trash::MoveAside::InUse(error) => {
+            aside.abandon();
+            tracing::info!(%error, path = %path.display(), "a worktree to clear is in use");
+            return Err(IN_USE_BY_PROGRAM.into());
+        }
+        trash::MoveAside::Failed(error) => {
+            aside.abandon();
+            return Err(format!(
+                "could not move the checkout aside, so nothing was removed: {error}"
+            ));
+        }
+    }
+    let moved = aside.moved();
+    if let Err(why) = trash::verify_moved(&moved, &identity) {
+        tracing::warn!(path = %path.display(), "a worktree moved for a clear changed: {why}");
+        return Err(put_back_or_say(aside, path, NOT_PROVEN.into()));
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_MOVE_ASIDE.with(|hook| hook.borrow_mut().take()) {
+        hook(moved.as_path());
+    }
+    // The moment the last check starts: anything written into the folder
+    // from here on keeps it in the trash instead of being deleted.
+    if let Err(error) = aside.stamp() {
+        return Err(put_back_or_say(
+            aside,
+            path,
+            format!("could not record the clear, so nothing was removed: {error}"),
+        ));
+    }
+    if !force && let Err(reason) = still_clean(&admin, &moved) {
+        return Err(put_back_or_say(aside, path, reason));
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take()) {
+        hook(moved.as_path());
+    }
+    if trash::in_use_by_process(&moved) {
+        return Err(put_back_or_say(aside, path, IN_USE_BY_PROGRAM.into()));
+    }
+    // Git only drops a registration whose folder is missing or proves to be
+    // its own, but nothing new at the old path is ever handed to it.
+    if !matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(put_back_or_say(aside, path, RECREATED.into()));
+    }
+    if let Err(reason) = drop_locked_registration(repo, path) {
+        return Err(put_back_or_say(aside, path, reason));
+    }
+    aside.finish(!force);
+    Ok(())
+}
+
+/// Locks the registration at `path` for a clear ([`trash::LOCK_REASON`]).
+fn lock_registration(repo: &Path, path: &Path) -> Result<(), String> {
+    git::run_with_timeout(
+        repo,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("lock"),
+            OsStr::new("--reason"),
+            OsStr::new(trash::LOCK_REASON),
+            path.as_os_str(),
+        ],
+        CLEAR_GIT_TIMEOUT,
+    )
+    .map(|_| ())
+}
+
+/// Drops the registration of a checkout this clear moved aside and locked:
+/// `--force --force` passes rein's own lock (a person's lock was refused
+/// before the move). The folder is gone, so git only deletes the admin dir.
+fn drop_locked_registration(repo: &Path, path: &Path) -> Result<(), String> {
+    git::run_with_timeout(
+        repo,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            OsStr::new("--force"),
+            path.as_os_str(),
+        ],
+        CLEAR_GIT_TIMEOUT,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("registration left in place: {error}"))
+}
+
+/// Git's checks before a removal without force, on the moved checkout,
+/// through its admin dir `admin` (never the moved folder's own `.git` file,
+/// whose relative link would now resolve from the wrong place): no populated
+/// submodule (a `modules` folder in the admin dir, or a gitlink in its index
+/// whose folder holds a `.git`), and nothing `git status` reports.
+fn still_clean(admin: &Path, moved: &Path) -> Result<(), String> {
+    let unknown = |error: String| {
+        if git::timed_out(&error) {
+            error
+        } else {
+            "could not check for uncommitted changes".to_owned()
+        }
+    };
+    if admin.join("modules").is_dir() {
+        return Err(SUBMODULES.into());
+    }
+    let links = git::gitlinks_through(admin, moved, CLEAR_GIT_TIMEOUT).map_err(unknown)?;
+    if links
+        .iter()
+        .any(|link| moved.join(link).join(".git").exists())
+    {
+        return Err(SUBMODULES.into());
+    }
+    match git::status_through(admin, moved, CLEAR_GIT_TIMEOUT) {
+        Ok(out) if !out.is_empty() => Err(UNCOMMITTED.into()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(unknown(error)),
+    }
+}
+
+/// Moves a checkout back from the trash after a refusal and lifts rein's
+/// lock; returns the reason to report, which says where the checkout is when
+/// it could not go back. Its registration then stays locked and recorded, so
+/// nothing drops it and the startup sweep puts it back later.
+fn put_back_or_say(aside: trash::Aside, path: &Path, reason: String) -> String {
+    let moved = aside.moved();
+    match aside.put_back(path) {
+        Ok(()) => reason,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "could not put back a worktree moved aside for a clear"
+            );
+            format!(
+                "{reason}; the checkout was moved to {} and could not be put back: {error}",
+                moved.display()
+            )
+        }
+    }
+}
+
+/// Drops the registration of a checkout whose folder is already gone. A
+/// registration rein locked for a clear whose put-back failed stays locked
+/// and is refused here. A forced clear may need `--force` for a prunable
+/// registration; the plain form is tried after in case git accepts only that.
+fn drop_registration(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let removed = if force {
+        worktree_remove(repo, path, true).or_else(|_| worktree_remove(repo, path, false))
+    } else {
+        worktree_remove(repo, path, false)
+    };
+    removed.map_err(|error| {
+        if locked_worktree(&error) {
+            LOCKED.to_owned()
+        } else {
+            format!("registration left in place: {error}")
+        }
+    })
+}
+
+/// Test-only: a hook given the folder a clear moved a checkout to.
+#[cfg(test)]
+type MoveAsideHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: runs once on this thread right after a clear moved a
+    /// checkout aside, with the folder it moved to.
+    pub(crate) static AFTER_MOVE_ASIDE: std::cell::RefCell<Option<MoveAsideHook>> =
+        std::cell::RefCell::new(None);
+    /// Test-only: runs once on this thread right after a clear's last clean
+    /// check of a moved checkout, with the folder it is in.
+    pub(crate) static AFTER_CLEAN_CHECK: std::cell::RefCell<Option<MoveAsideHook>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
