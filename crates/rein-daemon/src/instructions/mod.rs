@@ -154,6 +154,11 @@ impl InstructionDelivery {
                 self.last_sent_fp = Some(fp.to_owned());
                 if fresh {
                     self.effective_fp = Some(fp.to_owned());
+                    // The launch block supersedes any block an earlier
+                    // session put in a message, so an update sent for an
+                    // older block no longer says the conversation differs.
+                    self.update_sent = None;
+                    self.fallback_sent_fp = None;
                 }
             }
             None => self.launch_fp = None,
