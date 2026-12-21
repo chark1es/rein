@@ -808,8 +808,19 @@ pub(crate) fn run_long_write(
     cancel: &crate::process_tree::Cancel,
     ceiling: Duration,
 ) -> Result<RawOutput, String> {
+    run_long_write_with_input(command, None, cancel, ceiling)
+}
+
+/// [`run_long_write`] with bytes handed to the child's stdin (pathspecs a
+/// command reads with `--pathspec-from-file=-`).
+pub(crate) fn run_long_write_with_input(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    cancel: &crate::process_tree::Cancel,
+    ceiling: Duration,
+) -> Result<RawOutput, String> {
     use crate::process_tree::{RunError, run_cancellable};
-    match run_cancellable(command, None, ceiling, cancel, spawn) {
+    match run_cancellable(command, input, ceiling, cancel, spawn) {
         Ok(finished) => Ok((finished.status, finished.stdout, finished.stderr)),
         Err(RunError::Spawn(error) | RunError::Wait(error)) => {
             Err(format!("could not run git: {error}"))

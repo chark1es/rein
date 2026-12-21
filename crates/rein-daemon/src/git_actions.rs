@@ -553,11 +553,22 @@ fn commit_changes_blocking(
     if let Some(index) = &read_index {
         args.extend(index.worktree_args());
     }
-    if let Some(paths) = &paths {
-        args.push("--");
-        args.extend(paths.iter().map(String::as_str));
+    // Records are per file, so batches of paths read back to back give what
+    // one command over every path would (`diff` has no pathspec file).
+    let mut output = Vec::new();
+    for batch in path_batches(paths.as_deref()) {
+        let mut batch_args = args.clone();
+        if let Some(batch) = batch {
+            batch_args.push("--");
+            batch_args.extend(batch.iter().map(String::as_str));
+        }
+        output.extend(worktree_bytes(
+            workspace,
+            read_index.as_ref(),
+            &batch_args,
+            INPUT_TIMEOUT,
+        )?);
     }
-    let output = worktree_bytes(workspace, read_index.as_ref(), &args, INPUT_TIMEOUT)?;
     let mut changes = Vec::new();
     if let Some(index) = &read_index {
         for record in git::content_changes(workspace, index, &output) {
@@ -802,6 +813,18 @@ fn git_write(
     workspace: &Path,
     args: &[&str],
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
+    recheck: impl FnMut() -> Result<(), GitActionError>,
+    budget: &CommitBudget,
+) -> Result<String, GitActionError> {
+    git_write_input(workspace, args, None, retry_on, recheck, budget)
+}
+
+/// [`git_write`] with bytes on git's stdin (each try gets them again).
+fn git_write_input(
+    workspace: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
@@ -809,8 +832,9 @@ fn git_write(
     let output = loop {
         let mut command = git::command_in(workspace);
         command.args(args);
-        let output = git::run_long_write(
+        let output = git::run_long_write_with_input(
             &mut command,
+            input,
             &crate::process_tree::Cancel::new(),
             retry.remaining(),
         )
@@ -1513,14 +1537,11 @@ pub(crate) fn commit_blocking(
             // Only tracked changes; untracked files need the checkbox.
             args.push("-u");
         }
-        args.push("--");
-        match &paths {
-            Some(paths) => args.extend(paths.iter().map(String::as_str)),
-            None => args.push("."),
-        }
-        git_write(
+        let input = push_pathspecs(&mut args, paths.as_deref(), ".");
+        git_write_input(
             workspace,
             &args,
+            input.as_deref(),
             git::failed_on_lock,
             || ensure_commit_target(workspace, &target),
             &budget,
@@ -1537,17 +1558,21 @@ pub(crate) fn commit_blocking(
     // names, so a staged change elsewhere neither enables nor blocks it.
     let staged = match &paths {
         Some(paths) => {
-            let mut args = vec![
-                "--literal-pathspecs",
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--relative",
-                "--",
-            ];
-            args.extend(paths.iter().map(String::as_str));
-            git_bytes(workspace, &args, budget.read()?)?
+            let mut staged = Vec::new();
+            for batch in path_batches(Some(paths.as_slice())).into_iter().flatten() {
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "-z",
+                    "--relative",
+                    "--",
+                ];
+                args.extend(batch.iter().map(String::as_str));
+                staged.extend(git_bytes(workspace, &args, budget.read()?)?);
+            }
+            staged
         }
         None => staged_snapshot(workspace, &prefix)?,
     };
@@ -1567,10 +1592,14 @@ pub(crate) fn commit_blocking(
     if paths.is_some() {
         args.push("--only");
     }
-    args.extend(["-m", message, "--"]);
-    if let Some(paths) = &paths {
-        args.extend(paths.iter().map(String::as_str));
-    }
+    args.extend(["-m", message]);
+    let input = match &paths {
+        Some(paths) => push_pathspecs(&mut args, Some(paths.as_slice()), "."),
+        None => {
+            args.push("--");
+            None
+        }
+    };
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
@@ -1590,9 +1619,10 @@ pub(crate) fn commit_blocking(
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
-    if let Err(error) = git_write(
+    if let Err(error) = git_write_input(
         workspace,
         &args,
+        input.as_deref(),
         |output| git::died_on_index_lock(output, &index),
         recheck,
         &budget,
@@ -2287,6 +2317,73 @@ fn validate_remote(remote: &str) -> Result<(), GitActionError> {
 }
 
 /// Validates requested paths as literal, workspace-relative names.
+/// Bytes of selected paths one command line may carry. Windows caps a whole
+/// command line at 32,767 UTF-16 units, which a selection of a few hundred
+/// files in a deep tree passes (t3code #35128); this leaves room for git's
+/// own arguments and the workspace path.
+const PATHS_PER_COMMAND_LINE: usize = 16 * 1024;
+
+/// What one path costs on a command line: its bytes (never fewer than its
+/// UTF-16 units) plus a separator and quotes.
+fn command_line_cost(path: &str) -> usize {
+    path.len() + 3
+}
+
+/// The selected paths in runs that each fit on one command line, in order,
+/// for a read whose records are per file (a diff), so the runs' answers read
+/// back to back are the one answer. No selection is one run with `None`.
+fn path_batches(paths: Option<&[String]>) -> Vec<Option<&[String]>> {
+    let Some(paths) = paths else {
+        return vec![None];
+    };
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let cost = command_line_cost(path);
+        if index > start && used + cost > PATHS_PER_COMMAND_LINE {
+            batches.push(Some(&paths[start..index]));
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < paths.len() || batches.is_empty() {
+        batches.push(Some(&paths[start..]));
+    }
+    batches
+}
+
+/// Ends `args` with the selection for a write that must see it all at once
+/// (`add`, `commit --only`): on the command line when it fits, else on stdin
+/// as NUL-separated pathspecs (`--pathspec-from-file`, git 2.26+), which has
+/// no length limit. `whole` stands for no selection. Returns the stdin.
+fn push_pathspecs<'a>(
+    args: &mut Vec<&'a str>,
+    paths: Option<&'a [String]>,
+    whole: &'a str,
+) -> Option<Vec<u8>> {
+    let Some(paths) = paths else {
+        args.extend(["--", whole]);
+        return None;
+    };
+    let cost: usize = paths.iter().map(|path| command_line_cost(path)).sum();
+    if cost <= PATHS_PER_COMMAND_LINE {
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+        return None;
+    }
+    // `--literal-pathspecs` applies to these too, and a validated path never
+    // holds a NUL.
+    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    let mut input = Vec::with_capacity(cost);
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    Some(input)
+}
+
 fn validate_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, GitActionError> {
     if paths.is_empty() {
         return Err(GitActionError::InvalidRequest(
@@ -2447,44 +2544,52 @@ fn commit_input_blocking(
     // Plan from the per-file line counts first: a staged lockfile rewrite,
     // SQL dump or minified bundle is named, never read into memory only to
     // be cut to the first 12k characters.
-    let mut numstat = args.clone();
-    numstat.extend(["--numstat", "-z"]);
-    if let Some(paths) = &paths {
-        numstat.push("--");
-        numstat.extend(paths.iter().map(String::as_str));
+    let could_not_read = |error: GitActionError| match error {
+        GitActionError::Git(message) => {
+            GitActionError::Git(format!("could not read the diff: {message}"))
+        }
+        other => other,
+    };
+    let mut numstat_output = Vec::new();
+    for batch in path_batches(paths.as_deref()) {
+        let mut numstat = args.clone();
+        numstat.extend(["--numstat", "-z"]);
+        if let Some(batch) = batch {
+            numstat.push("--");
+            numstat.extend(batch.iter().map(String::as_str));
+        }
+        numstat_output.extend(
+            worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT)
+                .map_err(could_not_read)?,
+        );
     }
-    let plan = plan_diff(
-        &worktree_bytes(workspace, read_index.as_ref(), &numstat, INPUT_TIMEOUT).map_err(
-            |error| match error {
-                GitActionError::Git(message) => {
-                    GitActionError::Git(format!("could not read the diff: {message}"))
-                }
-                other => other,
-            },
-        )?,
-    );
+    let plan = plan_diff(&numstat_output);
     let diff = if plan.read.is_empty() {
         String::new()
     } else {
         // Plumbing prints raw records unless asked for the patch.
         args.extend(["-p", "--"]);
-        args.extend(plan.read.iter().map(String::as_str));
         // Line counts do not bound bytes: a one-line minified bundle or JSON
         // dump counts `+1`. The read keeps only what the message can use and
-        // drains the rest without holding it.
-        let (patch, _cut) = git_read_capped(
-            workspace,
-            read_index.as_ref(),
-            &args,
-            INPUT_TIMEOUT,
-            DIFF_READ_MAX_BYTES,
-        )
-        .map_err(|error| match error {
-            GitActionError::Git(message) => {
-                GitActionError::Git(format!("could not read the diff: {message}"))
+        // drains the rest without holding it; batches stop once it is full.
+        let mut patch = Vec::new();
+        for batch in path_batches(Some(plan.read.as_slice())).into_iter().flatten() {
+            let room = DIFF_READ_MAX_BYTES.saturating_sub(patch.len());
+            if room == 0 {
+                break;
             }
-            other => other,
-        })?;
+            let mut batch_args = args.clone();
+            batch_args.extend(batch.iter().map(String::as_str));
+            let (part, _cut) = git_read_capped(
+                workspace,
+                read_index.as_ref(),
+                &batch_args,
+                INPUT_TIMEOUT,
+                room,
+            )
+            .map_err(could_not_read)?;
+            patch.extend(part);
+        }
         String::from_utf8_lossy(&patch).trim().to_owned()
     };
     // The names go last and are kept whole: the patch gives up its tail

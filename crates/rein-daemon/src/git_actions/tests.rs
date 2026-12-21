@@ -425,6 +425,78 @@ fn a_path_limited_commit_ignores_a_change_staged_elsewhere() {
 }
 
 #[test]
+fn path_batches_keep_every_path_in_order_and_each_run_fits_a_command_line() {
+    let paths: Vec<String> = (0..2_000).map(|index| format!("src/{index:05}/{}.rs", "n".repeat(40))).collect();
+    let batches = path_batches(Some(paths.as_slice()));
+    assert!(batches.len() > 1, "a big selection is split");
+    let mut joined = Vec::new();
+    for batch in batches {
+        let batch = batch.expect("a selection");
+        let cost: usize = batch.iter().map(|path| command_line_cost(path)).sum();
+        assert!(cost <= PATHS_PER_COMMAND_LINE, "{cost}");
+        joined.extend(batch.iter().cloned());
+    }
+    assert_eq!(joined, paths);
+
+    // One path longer than a whole run still goes, on its own.
+    let long = vec!["a".to_owned(), "x".repeat(PATHS_PER_COMMAND_LINE + 10), "b".to_owned()];
+    let batches = path_batches(Some(long.as_slice()));
+    assert_eq!(batches.len(), 3);
+    assert_eq!(path_batches(None), vec![None]);
+
+    let small = vec!["a.txt".to_owned()];
+    let mut args = vec!["add"];
+    assert!(push_pathspecs(&mut args, Some(small.as_slice()), ".").is_none());
+    assert_eq!(args, ["add", "--", "a.txt"]);
+    let mut args = vec!["add"];
+    let input =
+        push_pathspecs(&mut args, Some(paths.as_slice()), ".").expect("stdin pathspecs");
+    assert_eq!(args, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+    assert_eq!(input.iter().filter(|byte| **byte == 0).count(), paths.len());
+}
+
+/// A selection too long for any command line (Windows caps one at 32,767
+/// characters; Linux at about 2 MB) stages, describes and commits exactly the
+/// files named, a glob-shaped name included (t3code #35128).
+#[test]
+fn a_huge_selection_commits_exactly_the_named_files() {
+    let repo = Repo::new();
+    // Long enough to pass the platform's limit, short enough for its paths.
+    #[cfg(windows)]
+    let (count, folder, pad) = (1_200, "src/feature".to_owned(), 40);
+    #[cfg(not(windows))]
+    let (count, folder, pad) = (3_600, format!("{}/{}", "d".repeat(200), "e".repeat(200)), 230);
+    let mut paths = Vec::with_capacity(count + 1);
+    for index in 0..count {
+        let path = format!("{folder}/{index:05}-{}.txt", "x".repeat(pad));
+        repo.write(&path, "new\n");
+        paths.push(path);
+    }
+    // `[id].tsx` is a glob for `i.tsx`; only the literal file is named.
+    repo.write("[id].tsx", "route\n");
+    repo.write("i.tsx", "not named\n");
+    paths.push("[id].tsx".to_owned());
+    repo.write("b.txt", "not named either\n");
+
+    let changes = commit_changes_blocking(repo.path(), true, Some(&paths)).expect("changes");
+    assert_eq!(changes.len(), paths.len());
+    let input = commit_input_blocking(repo.path(), true, Some(&paths)).expect("input");
+    assert!(!input.diff.contains("not named"), "{}", input.diff);
+
+    let result = commit_blocking(repo.path(), "Many files", true, Some(&paths)).expect("commit");
+    assert_eq!(repo.head(), result.commit);
+    let committed = repo.git(&["show", "--name-only", "--format=", "-z", "HEAD"]);
+    let mut committed: Vec<&str> = committed.split('\0').filter(|path| !path.is_empty()).collect();
+    committed.sort_unstable();
+    let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert_eq!(committed.len(), expected.len());
+    assert!(committed == expected, "exactly the named files were committed");
+    assert_eq!(result.status.unstaged.paths, vec!["b.txt".to_owned()]);
+    assert_eq!(result.status.untracked.paths, vec!["i.tsx".to_owned()]);
+}
+
+#[test]
 fn commit_input_covers_exactly_the_requested_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "a changed\n");
