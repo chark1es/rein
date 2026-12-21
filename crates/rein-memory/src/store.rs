@@ -388,6 +388,47 @@ impl WriteTx<'_> {
     pub(crate) async fn commit_bookkeeping(self) -> Result<(), MemoryError> {
         self.tx.commit().await.map_err(store_error)
     }
+
+    /// Opens a savepoint: what follows can be undone alone with
+    /// [`Self::rollback_to`] while the transaction goes on (the vault applies
+    /// each pulled record under one, so one record that cannot be written
+    /// never aborts its page; final council round 2, C15). Not nested.
+    pub(crate) async fn savepoint(&mut self) -> Result<Savepoint, MemoryError> {
+        sqlx::query("SAVEPOINT vault_record")
+            .execute(&mut *self.tx)
+            .await
+            .map_err(store_error)?;
+        Ok(Savepoint {
+            deltas: self.deltas.len(),
+        })
+    }
+
+    /// Keeps what was written since `savepoint`.
+    pub(crate) async fn release(&mut self, _savepoint: Savepoint) -> Result<(), MemoryError> {
+        sqlx::query("RELEASE vault_record")
+            .execute(&mut *self.tx)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Undoes what was written since `savepoint`, the document-frequency
+    /// changes it recorded included.
+    pub(crate) async fn rollback_to(&mut self, savepoint: Savepoint) -> Result<(), MemoryError> {
+        for statement in ["ROLLBACK TO vault_record", "RELEASE vault_record"] {
+            sqlx::query(statement)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(store_error)?;
+        }
+        self.deltas.truncate(savepoint.deltas);
+        Ok(())
+    }
+}
+
+/// An open savepoint of a [`WriteTx`].
+pub(crate) struct Savepoint {
+    deltas: usize,
 }
 
 impl std::ops::Deref for WriteTx<'_> {
