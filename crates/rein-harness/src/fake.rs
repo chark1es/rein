@@ -451,6 +451,11 @@ pub struct FakeHarness {
     /// A non-Claude kind whose sessions take a handed block through a
     /// native channel that replaces the conversation's (ADR-244).
     native_instruction_channel: bool,
+    /// The native channel carries the launch block only with the first
+    /// turn, as Codex's `additionalContext` does (council A5): sessions
+    /// answer `true` from `instruction_channel_staged` and report the
+    /// delivery when the first prompt that is not `/compact` is accepted.
+    staged_instruction_channel: bool,
     /// Act as a Claude Code new enough for `--system-prompt-snapshot off`
     /// (ADR-243): a start asked for it reports it applied. Off by default,
     /// like an older CLI.
@@ -1105,6 +1110,7 @@ impl Default for FakeHarness {
             suggestion_gates: None,
             drop_session_instructions: false,
             native_instruction_channel: false,
+            staged_instruction_channel: false,
             snapshot_off_supported: false,
             compacts_on_overflow: false,
             sent_prompts: None,
@@ -1667,6 +1673,16 @@ impl FakeHarness {
     /// `instruction_channel_replaces` whenever it was given one.
     pub fn with_native_instruction_channel(mut self) -> Self {
         self.native_instruction_channel = true;
+        self
+    }
+
+    /// [`Self::with_native_instruction_channel`] whose launch block goes
+    /// only with the first turn, as Codex's set does (council A5): each
+    /// session reports [`HarnessEvent::InstructionsDelivered`] for it when
+    /// its first prompt that is not `/compact` is accepted.
+    pub fn with_staged_instruction_channel(mut self) -> Self {
+        self.native_instruction_channel = true;
+        self.staged_instruction_channel = true;
         self
     }
 
@@ -2688,9 +2704,14 @@ impl Harness for FakeHarness {
             && spec
                 .env_overrides
                 .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+        let staged_set = (native_channel && self.staged_instruction_channel)
+            .then(|| spec.stable_instructions.as_ref().map(|block| block.fp.clone()))
+            .flatten();
         Ok(Box::new(FakeSession {
             instructions_applied,
             channel_replaces: native_channel,
+            channel_staged: staged_set.is_some(),
+            staged_set,
             snapshot_off,
             compacts_on_overflow: self.compacts_on_overflow,
             kind: self.kind,
@@ -2788,6 +2809,10 @@ pub struct FakeSession {
     instructions_applied: bool,
     /// Whether its channel replaced what the conversation held.
     channel_replaces: bool,
+    /// Whether its channel carries the launch block with the first turn.
+    channel_staged: bool,
+    /// The launch block's fingerprint until a turn carried it.
+    staged_set: Option<String>,
     snapshot_off: bool,
     compacts_on_overflow: bool,
     kind: HarnessKind,
@@ -2993,6 +3018,10 @@ impl HarnessSession for FakeSession {
 
     fn instruction_channel_replaces(&self) -> bool {
         self.channel_replaces
+    }
+
+    fn instruction_channel_staged(&self) -> bool {
+        self.channel_staged
     }
 
     fn system_prompt_snapshot_off(&self) -> bool {
@@ -3304,6 +3333,19 @@ impl HarnessSession for FakeSession {
                         limit,
                     }
                 }
+            });
+        }
+
+        // The turn was accepted: a staged launch set went with it, unless it
+        // is a `/compact`, which carries none (Codex's compaction turn). A
+        // write that kills the transport below was not accepted.
+        if crate::compact_command(&input.text).is_none()
+            && self.dead_sends_after.is_none_or(|limit| self.sends <= limit)
+            && let Some(fp) = self.staged_set.take()
+        {
+            self.emit(HarnessEvent::InstructionsDelivered {
+                fp,
+                via: crate::InstructionsVia::Channel,
             });
         }
 

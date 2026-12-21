@@ -177,6 +177,10 @@ impl HarnessSession for ScrubbedSession {
         self.inner.instruction_channel_replaces()
     }
 
+    fn instruction_channel_staged(&self) -> bool {
+        self.inner.instruction_channel_staged()
+    }
+
     fn system_prompt_snapshot_off(&self) -> bool {
         self.inner.system_prompt_snapshot_off()
     }

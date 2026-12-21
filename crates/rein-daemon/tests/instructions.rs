@@ -1233,6 +1233,63 @@ async fn a_refused_channel_reads_as_the_first_message_in_the_effective_view() {
     daemon.stop().await;
 }
 
+/// A Codex kind whose channel carries the launch set only with the first
+/// turn, as the real Codex adapter does (council A5).
+async fn boot_staged(data_dir: &Path) -> TestDaemon {
+    boot_harnesses(
+        data_dir,
+        |fake| fake,
+        FakeHarness::with_staged_instruction_channel,
+    )
+    .await
+}
+
+/// Council A5 round 3: a resumed Codex carries its launch set only with the
+/// first turn Codex accepts. Deliver X, clear the layer, resume and send
+/// `/compact` first (no set rides it), then restart on a Codex without the
+/// channel: the next plain message still withdraws X.
+#[tokio::test]
+async fn a_resumed_codex_whose_first_turn_compacts_still_withdraws_the_old_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot_staged(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    // The first turn carried the set: the message is the person's alone.
+    assert_eq!(daemon.codex_prompts.get(), ["first"]);
+    settle().await;
+    saved(client.put(InstructionLayerRef::Global, "", None).await);
+    daemon.stop().await;
+
+    // Resumed with the channel: the emptied block is staged, and the first
+    // turn is a compaction, which carries no set.
+    let daemon = boot_staged(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "/compact").await;
+    assert_eq!(last(&daemon.codex_prompts), "/compact");
+    settle().await;
+    daemon.stop().await;
+
+    // A Codex without the channel: X never left the conversation.
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "next").await;
+    let withdrawal = last(&daemon.codex_prompts);
+    assert!(withdrawal.starts_with(UPDATE), "{withdrawal}");
+    assert!(
+        withdrawal.contains("<rein_instructions scope=\"global\"/>"),
+        "{withdrawal}"
+    );
+    daemon.stop().await;
+}
+
 // ----- ADR-243: memory section, snapshot-off, compaction ---------------------
 
 async fn memory_on(client: &mut Client) {

@@ -21795,6 +21795,11 @@ impl Inner {
         let channel_replaces = started
             .as_ref()
             .is_ok_and(|started| started.instruction_channel_replaces());
+        // A channel that carries the launch block only with its first turn
+        // (Codex) is counted when that turn is accepted (council A5).
+        let channel_staged = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_staged());
         let snapshot_off = started
             .as_ref()
             .is_ok_and(|started| started.system_prompt_snapshot_off());
@@ -21947,6 +21952,7 @@ impl Inner {
                         applied: channel_applied,
                         fresh: fresh_conversation || opened_new,
                         replaces: channel_replaces,
+                        staged: channel_staged,
                         snapshot_off,
                     },
                 );

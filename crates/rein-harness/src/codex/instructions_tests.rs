@@ -283,6 +283,7 @@ async fn an_older_codex_keeps_the_in_message_path() {
     )
     .await;
     assert!(!run.session.instruction_channel_applied());
+    assert!(!run.session.instruction_channel_staged());
     let events = run.turn("hi").await;
     assert!(!experimental(&run));
     assert!(
@@ -308,6 +309,9 @@ async fn the_set_rides_the_first_turn_and_the_first_after_a_compaction() {
     let mut run = Run::start(fake, "0.179.0", Some(block(&text)), false).await;
     assert!(run.session.instruction_channel_applied());
     assert!(run.session.instruction_channel_replaces());
+    // The launch set rides the first turn, so the daemon counts it only on
+    // the report below (council A5 round 3).
+    assert!(run.session.instruction_channel_staged());
     assert!(experimental(&run));
 
     let first = run.turn("one").await;

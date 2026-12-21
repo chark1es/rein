@@ -1301,6 +1301,12 @@ impl HarnessSession for CodexSession {
         self.instruction_channel_applied()
     }
 
+    fn instruction_channel_staged(&self) -> bool {
+        // The launch set rides the first turn that is due one, and
+        // `start_turn` reports it once Codex accepts that turn.
+        self.instruction_channel_applied()
+    }
+
     async fn refresh_instructions(
         &mut self,
         block: &crate::StableInstructions,

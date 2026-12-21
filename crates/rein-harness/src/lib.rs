@@ -1182,6 +1182,18 @@ pub trait HarnessSession: Send {
         false
     }
 
+    /// Whether the launch block reaches the conversation only with the
+    /// session's first turn that carries a set, not at the launch itself
+    /// (Codex's `additionalContext`, council A5 round 3). The daemon then
+    /// records the launch as staged and counts it delivered only when the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] for the turn
+    /// Codex accepted: a `/compact` first, a turn that fails to start or a
+    /// restart leave the conversation on what it held before. Only
+    /// meaningful while [`Self::instruction_channel_applied`] is `true`.
+    fn instruction_channel_staged(&self) -> bool {
+        false
+    }
+
     /// Hands the live session the instruction block as it stands now, before
     /// a prompt (ADR-244). A channel that re-sends its block later (Codex's
     /// set after a compaction, or a refused set's re-send in the message)
