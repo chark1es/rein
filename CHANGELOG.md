@@ -57,6 +57,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Threads open with far fewer bytes over the relay and cellular.** A thread page, the thread
+  list and a catch-up after a reconnect are now compressed inside the encrypted channel, and the
+  relay carries data as compact binary instead of base64 text. Opening a long thread through
+  rein-connect now moves about a fifth of the data it used to. Older apps, computers and
+  relays keep working with newer ones; they just send the old way (ADR-211).
 - **Long threads open fast, on every device.** Opening a thread you have not read on this device
   now loads its newest 20 turns first; older turns load as you scroll up, behind a quiet **Show
   earlier messages** line. Before, a new phone, a cleared browser or the web app read every event
@@ -135,6 +140,14 @@ All notable changes to rein are recorded here. The format follows
   and retries share one 30-minute budget the app waits out, and a hook that leaves a process
   running no longer makes a commit that landed look failed. Settings keeps a long clear running
   until the daemon has finished instead of offering a retry too early (ADR-208).
+- **A Codex turn that hits "model at capacity" tries again by itself.** When Codex ends a turn
+  because the selected model is overloaded, rein keeps the turn going and asks Codex to continue
+  the same conversation after a short wait (2, 4, 8, 16, then 30 seconds, five tries at most),
+  showing **Retrying (1/5)** meanwhile. Your message is not sent again, a steer sent during the
+  wait reaches the retried turn (or goes back to the front of the queue if the turn ends first),
+  and Stop ends the wait at once. Only after the fifth try fails does the turn fail, with Codex's
+  own words (ADR-212).
+
 - **Looking at Changes no longer makes an agent's `git commit` fail.** Opening the Git status, the
   commit message or the review pane while an agent staged or committed could make the agent's git
   fail with "Another git process seems to be running": git's own `git diff` saves its file checks

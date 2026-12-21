@@ -18,9 +18,13 @@
 //! the transition to Connect's alert service.
 //!
 //! Payload bytes travel as base64 in JSON because control frames and data
-//! frames share one WebSocket. The relay is the fallback path, so the
-//! encoding overhead is paid only when the direct and tailnet paths are
-//! unavailable (ADR-009).
+//! frames share one WebSocket. A peer that adds `binary=1`
+//! ([`RELAY_BINARY_QUERY`]) to its `/relay` URL also reads `data` frames as
+//! binary WebSocket messages ([`RelayFrame::encode_binary`]), and sends its
+//! own that way once the relay has sent it one, so a current relay never
+//! pays the base64 and JSON on the bulk of the traffic. The relay keeps every
+//! other frame in JSON and writes each peer in the form that peer asked for,
+//! so an older peer on either end still gets JSON (ADR-211).
 //!
 //! # Liveness, errors and restarts (ADR-089)
 //!
@@ -226,6 +230,36 @@ pub struct GuestHttpChunk {
     pub body: Vec<u8>,
 }
 
+/// The `/relay` query parameter (`binary=1`) a peer adds when it reads
+/// binary data frames (ADR-211). An older relay ignores it.
+pub const RELAY_BINARY_QUERY: &str = "binary";
+
+/// First byte of a binary relay data frame: the frame kind, `data`. Other
+/// values are reserved; a relay refuses them.
+pub const RELAY_BINARY_DATA: u8 = 1;
+
+/// Why a binary relay message could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayBinaryError {
+    /// Shorter than its own header.
+    Truncated,
+    /// A kind other than `data`.
+    UnknownKind,
+    /// An empty or over-long `conn_id`, or one that is not UTF-8.
+    BadConnId,
+}
+
+impl RelayBinaryError {
+    /// A stable description for the relay's `invalid_frame` error.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Truncated => "binary relay frame is shorter than its header",
+            Self::UnknownKind => "binary relay frames carry only data",
+            Self::BadConnId => "binary relay frame has a bad conn_id",
+        }
+    }
+}
+
 /// A single relay frame.
 ///
 /// `conn_id` is chosen by the client, must be unique among the device's live
@@ -252,6 +286,56 @@ impl RelayFrame {
             kind: RelayFrameKind::Data,
             payload: payload.into(),
         }
+    }
+
+    /// Encodes a `data` frame as one binary WebSocket message (ADR-211):
+    ///
+    /// ```text
+    /// offset  size  field
+    /// 0       1     kind (1 = data)
+    /// 1       1     conn_id length n (1..=128)
+    /// 2       n     conn_id, UTF-8
+    /// 2+n     ..    payload (one opaque Noise packet)
+    /// ```
+    ///
+    /// `None` for any other kind, or a `conn_id` that cannot be written: those
+    /// go as JSON.
+    pub fn encode_binary(&self) -> Option<Vec<u8>> {
+        let id = self.conn_id.as_bytes();
+        if self.kind != RelayFrameKind::Data || id.is_empty() || id.len() > RELAY_MAX_CONN_ID_BYTES
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(2 + id.len() + self.payload.len());
+        out.push(RELAY_BINARY_DATA);
+        out.push(id.len() as u8);
+        out.extend_from_slice(id);
+        out.extend_from_slice(&self.payload);
+        Some(out)
+    }
+
+    /// Reads one binary relay message written by [`Self::encode_binary`].
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, RelayBinaryError> {
+        let [kind, len, rest @ ..] = bytes else {
+            return Err(RelayBinaryError::Truncated);
+        };
+        if *kind != RELAY_BINARY_DATA {
+            return Err(RelayBinaryError::UnknownKind);
+        }
+        let len = usize::from(*len);
+        if len == 0 || len > RELAY_MAX_CONN_ID_BYTES {
+            return Err(RelayBinaryError::BadConnId);
+        }
+        if rest.len() < len {
+            return Err(RelayBinaryError::Truncated);
+        }
+        let (id, payload) = rest.split_at(len);
+        let conn_id = std::str::from_utf8(id).map_err(|_| RelayBinaryError::BadConnId)?;
+        Ok(Self {
+            conn_id: conn_id.to_owned(),
+            kind: RelayFrameKind::Data,
+            payload: payload.to_vec(),
+        })
     }
 
     /// Builds a close frame with no payload.
@@ -1715,6 +1799,73 @@ mod tests {
             "U is not in the alphabet"
         );
         assert_eq!(normalize_short_code("ABCD-EFG\u{e9}"), None);
+    }
+
+    #[test]
+    fn a_binary_data_frame_round_trips_and_is_smaller_than_json() {
+        let payload: Vec<u8> = (0..1200u32).map(|index| (index * 7) as u8).collect();
+        let frame = RelayFrame::data("0123456789abcdef0123456789abcdef", payload.clone());
+        let bytes = frame.encode_binary().expect("data encodes");
+        assert_eq!(bytes[0], RELAY_BINARY_DATA);
+        assert_eq!(usize::from(bytes[1]), 32);
+        assert_eq!(bytes.len(), 2 + 32 + payload.len());
+        assert_eq!(RelayFrame::decode_binary(&bytes).unwrap(), frame);
+        let json = serde_json::to_string(&RelayServerEvent::Frame { frame }).unwrap();
+        assert!(
+            json.len() > bytes.len() * 4 / 3,
+            "{} vs {}",
+            json.len(),
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn only_data_frames_with_a_usable_conn_id_go_binary() {
+        assert_eq!(RelayFrame::close("c1").encode_binary(), None);
+        assert_eq!(RelayFrame::open("c1", "m1").encode_binary(), None);
+        assert_eq!(RelayFrame::data("", vec![1]).encode_binary(), None);
+        assert_eq!(
+            RelayFrame::data("x".repeat(RELAY_MAX_CONN_ID_BYTES + 1), vec![1]).encode_binary(),
+            None
+        );
+        // An empty payload is still a frame.
+        let empty = RelayFrame::data("c", Vec::new());
+        assert_eq!(
+            RelayFrame::decode_binary(&empty.encode_binary().unwrap()).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn a_malformed_binary_frame_is_refused() {
+        assert_eq!(
+            RelayFrame::decode_binary(&[]),
+            Err(RelayBinaryError::Truncated)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[RELAY_BINARY_DATA]),
+            Err(RelayBinaryError::Truncated)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[2, 1, b'c']),
+            Err(RelayBinaryError::UnknownKind)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[RELAY_BINARY_DATA, 0]),
+            Err(RelayBinaryError::BadConnId)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[RELAY_BINARY_DATA, 200, b'c']),
+            Err(RelayBinaryError::BadConnId)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[RELAY_BINARY_DATA, 4, b'c']),
+            Err(RelayBinaryError::Truncated)
+        );
+        assert_eq!(
+            RelayFrame::decode_binary(&[RELAY_BINARY_DATA, 1, 0xff]),
+            Err(RelayBinaryError::BadConnId)
+        );
     }
 
     #[test]

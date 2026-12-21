@@ -16054,6 +16054,166 @@ change.
 - Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
   not part of this.
 
+## ADR-211: Bulk frames are compressed inside the Noise channel, and relay data goes binary
+
+**Status:** Accepted (2026-12-20). Ports the technique of t3code #32288 (with #4705 and #32287)
+and #48440 (with #56437, #58409 and #4622).
+
+### Context
+
+Opening a long thread over the relay or a phone's cellular link sent everything at full size.
+WebSocket compression cannot help: what crosses the socket is Noise ciphertext. A `get_thread`
+page (up to 256 KiB of events), `list_threads` (up to 1,000 summaries) and a `subscribe` replay
+went as plain JSON, padded to 256-byte buckets, and on the relay each packet was then base64'd
+(a third larger) and wrapped in a JSON `RelayFrame` that the phone, the relay and the daemon each
+parsed and serialised again. t3code saw a snapshot reach iOS as 1.37 MB that gzip makes 88 KB,
+and moved its sockets to negotiated compression and leaner frames.
+
+### Decision
+
+1. **Compression lives in the session layer, before sealing.** Record flag bit 1 marks a frame
+   that was raw-deflated before it was fragmented; every fragment carries it, and the receiver
+   inflates the reassembled frame (refusing anything that would grow past the 512 KiB frame
+   limit) before delivery, so the application sees exactly the frame that was sent.
+2. **The client says it inflates on every record; the daemon takes it when a path attaches.**
+   Byte 3 of the record header was reserved and is ignored by older decoders; bit 0 now means
+   "this sender inflates compressed frames". Every record a current engine sends sets it. The
+   daemon reads it from the record that opens each path (the `Open` of a two-round-trip handshake,
+   or the proof record of a one-round-trip one) and sets the session's capability under the
+   session lock as the path attaches; later records do not change it. No new control message is
+   needed: an older daemon refuses unknown controls, and an `Open` cannot grow without breaking
+   current decoders.
+3. **An engine that does not inflate never receives a compressed record.** An older engine can
+   take over a session (a rolled-back app restoring a saved ticket, or a 2.7 resume over two
+   round trips) while compressed frames are on their way:
+   - A takeover by a different engine (`Fresh`) resets the window and drops queued output, as
+     before.
+   - A resume that keeps the window (a 2.7 `Legacy` resume, or `Continuing`) by an engine that
+     does not inflate is refused as `SessionExpired` when any unacknowledged record from its
+     receive position on is compressed, and the session ends. The client starts a fresh session
+     and asks again, as it does after any refused resume. A resume past every compressed record
+     is accepted.
+   - A frame compressed while an engine that inflates was attached, but still in the daemon's
+     command queue or overflow when one that does not takes over, is inflated again before it
+     enters the window. Compression is decided when the frame is queued; this check runs under
+     the same lock as the attach.
+   - The daemon never inflates anything a client sends: a compressed record from a client is a
+     protocol error.
+4. **Inflating is bounded per drain.** The receive window and reassembly budgets count bytes as
+   they arrived, so compressed frames held behind a sequence gap could inflate to many times the
+   window when it closes. One drain now hands the application at most 4 MiB of decoded frames
+   (plus one frame of at most 512 KiB); the rest stays queued, still counted against the receive
+   window, and the engine asks for a tick at once to deliver the next drain. A compressed frame
+   whose reassembly would grow past the 512 KiB frame limit is refused before its buffer grows.
+5. **Only server-generated bulk is compressed.** The daemon queues `get_thread` and
+   `list_threads` replies and each replayed event as `Outbound::Bulk`; on a paired session its
+   writer hands them to `SessionSender::send_bulk`, which deflates (level 1) a frame of at least
+   8 KiB that shrinks by at least an eighth. Live events, terminal output, file reads and every
+   reply that can carry a credential go through `send` as before and are never compressed. Each
+   frame is compressed on its own. The local `/ws` socket is never compressed.
+6. **Relay data frames go binary when both ends of a socket can.** A peer adds `binary=1` to its
+   `/relay` URL; the relay then writes that socket's `data` frames as one binary message,
+   `[kind = 1][conn_id length][conn_id][payload]`, and reads binary `data` frames from any socket.
+   A peer sends binary only after the relay has sent it a binary frame, since an older relay
+   refuses binary messages and never sends any. Every other frame stays JSON. The relay decodes
+   each frame into one queue item and each socket's writer encodes it in that socket's form, so a
+   current daemon and an older phone (or the reverse) keep working, transcoded at the relay. Only
+   a client that decodes binary messages asks: the daemon's own relay link uses
+   `ConnectClient::binary_relay_websocket_url`, while the shared `relay_websocket_url` stays
+   JSON-only for JSON clients (the relay CI client, the remote and timing test clients and the
+   Node wasm test client). A binary socket's queue budget charges each data frame its binary size
+   (`payload + conn_id + 2`), not its base64 JSON size.
+7. **Codec.** Raw deflate through `miniz_oxide`: pure Rust, so the same session layer builds for
+   the browser's wasm transport, which only links the inflate half.
+
+### Consequences
+
+- A long thread's first page (258 KiB of transcript JSON, split into two wire chunks) costs the
+  relay 73 KB instead of 373 KB and a direct socket 73 KB instead of 279 KB, in two Noise packets
+  instead of six (`cargo test -p rein-transport --test wire_size -- --ignored --nocapture`). The
+  page is a synthetic corpus (docs prose, source and test output cycled into transcript events),
+  not a recorded thread, so a real transcript may shrink somewhat less. On a 5 Mbit/s, 150 ms
+  cellular link the model puts the page on screen after about 270 ms instead of 750 ms. That
+  figure is modelled (transfer time on that link plus the measured deflate and inflate time), not
+  measured over a real relay; a device test should confirm it.
+- After a rollback that lands while a compressed reply is unacknowledged, the older app starts a
+  fresh session instead of resuming, and asks for the thread again.
+- Compress-then-encrypt lets a frame's length depend on its content (the CRIME/BREACH class).
+  Transcript text, including text a person pasted or a tool returned, can share a compressed page
+  with text an attacker got into the thread; only credential-bearing replies are kept out. What
+  keeps that from being a usable oracle is that each frame is compressed alone, deflate looks back
+  only 32 KiB, sizes are seen in 256-byte buckets, and an observer cannot change the chosen text
+  between fetches: the relay can force a re-fetch by dropping sockets, but every new guess needs a
+  new event in the transcript next to the secret. `docs/transport.md` has the threat-model note.
+- The daemon spends about 1 ms of CPU deflating a 256 KiB page (release build), and the client
+  under 1 ms inflating it natively; the wasm transport takes somewhat longer.
+- A subscribe replay is still one frame per event, so only large replayed events shrink. Batching
+  a replay into page-sized frames would let it compress like a thread page; that needs a client
+  capability and is left for later.
+- The wasm transport grows by the inflate code.
+
+## ADR-212: Codex turns that fail at capacity are retried in place with empty input
+
+**Status:** Accepted (2026-12-20). Ports t3code #25611. Builds on ADR-201 (the `ProviderRetry`
+event and the turn's request window), ADR-210 and Stop/Steer/Queue (ADR-182/183), which it leaves
+as they are. The late-websocket-interrupt recoveries (t3code #53834, #56289) are not ported.
+
+**Problem.** Codex can end a turn `failed` with `codexErrorInfo: "serverOverloaded"` ("Selected
+model is at capacity"), without retry advice of its own, although the conversation it saved is
+intact and the same request a few seconds later works. rein turned every such failure into an
+error row and a failed turn, so the person had to press Send again, and a scheduled task, workflow
+or parent thread waiting on the turn saw a failure.
+
+**Decision.**
+
+1. **The adapter retries, inside the person's turn.** The daemon still sees one turn. When the
+   root thread's `turn/completed` is `failed` with `serverOverloaded` (in `turn.error` or in the
+   `error` notice before it), the Codex parser reports neither the failure nor the completion. The
+   session shows a `ProviderRetry { attempt, max_attempts: 5, delay_ms }` and, after the backoff,
+   sends `turn/start` again on the same thread with **empty input** and the original turn's
+   settings (model, effort, policy, sandbox), so Codex continues from its own history and the
+   message is never sent twice. Backoff: 2 s doubling to a 30 s cap (2, 4, 8, 16, 30 s). After the
+   fifth retry fails, the turn fails as before, with Codex's message.
+2. **A capacity `error` notice waits for its turn's end.** Codex sends it just before
+   `turn/completed`; only the completion decides whether the turn is retried. Either signal alone
+   is enough. A notice whose turn then ends some other way is reported as before, and so is one
+   whose turn never ends because Codex exits first (shown before the close).
+3. **The replacement continues the turn.** Its usage and duration add to the failed attempt's, its
+   `NativeTurnId` replaces the failed one (a fork through the turn names the replacement, which
+   holds the whole exchange), and its id joins the session's provider turns. A rewind to the
+   person's message still names the first native turn, which holds the message (`provider_turn` is
+   the turn `send` started, not the newest), so a revert drops both. Its usage and duration add up
+   even when the turn's last end carries no timing (Stop during the backoff, a refused retry). Open
+   tools of the failed attempt are closed as failed, and its approvals are withdrawn; a subagent's
+   are kept, since its thread keeps working. Between attempts the session keeps only the turn's
+   settings with empty input, never the person's input, and drops them when the turn ends.
+4. **Stop and steer.** Between the attempts the turn is "starting", as while a `turn/start` is in
+   flight: Stop sets the interrupt flag and wakes the wait, the retry starts nothing, and the turn
+   ends interrupted at once. Stop pressed while the retry's `turn/start` is in flight reaches the
+   replacement when it starts. A steer sent during the backoff never waits for it: it is held in
+   order and `steer_tagged` returns `Pending` at once (ADR-183), so neither the daemon's session
+   lock nor a Stop sent after it on the same connection waits out a 30 s backoff. When the
+   replacement starts the held steers are written to it one at a time, naming it as
+   `expectedTurnId`, and each answer is a `SteerReceipt` ahead of the turn's end (an end read
+   while one is being written waits for its answer). A turn that ends without a replacement (Stop,
+   a refused retry, the fifth failure) or a transport that closes declines every steer still held,
+   so the daemon puts it back at the queue front. No retry is made after Stop or once the turn's
+   interrupt flag is set.
+5. **Only frames from Codex start a retry, once per failed native turn.** The reader drops a root
+   `turn/completed` that repeats a turn that already ended, or that names no new turn while a retry
+   waits, before the parser sees it (as t3code keys its continuation on the active turn), so a
+   repeated failure never schedules a second retry and a repeated completion never ends a turn
+   twice. A retry that cannot start (Codex refuses the `turn/start`) ends the turn with a
+   `turn/completed` the session raises itself, read like Codex's, carrying the original failure;
+   the log names only the method and JSON-RPC code of the refusal, never Codex's message. A
+   closed transport is the supervisor's to report.
+6. **The stdout reader stays cancel safe.** It now also waits for those frames, so
+   `Lines::next_line` keeps the bytes of a line a cancelled read had taken.
+
+**Consequences.** A capacity failure costs a few seconds instead of a resend. The hidden retries
+use provider quota like any request. Subagent threads and other failures (including a late
+websocket interrupt behind CLIProxyAPI) are not retried; the latter is a follow-up.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,

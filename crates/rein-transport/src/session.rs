@@ -35,11 +35,27 @@ pub const DEFAULT_RECV_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 /// Default byte budget for partially reassembled frames.
 pub const DEFAULT_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
 
+/// How many decoded bytes one drain of the receive queue hands the
+/// application before it stops (ADR-211).
+///
+/// The receive budgets count bytes as they arrived, so a run of compressed
+/// frames held behind a gap could inflate to many times the window when the
+/// gap closes. A drain stops once it has delivered this much and leaves the
+/// rest queued (still counted against the receive window) for the next drain;
+/// one drain therefore delivers at most this plus one frame
+/// ([`DEFAULT_MAX_FRAME_BYTES`]). The engine asks for a tick at once while
+/// anything is left ([`SessionLayer::has_ready`]).
+pub const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
+
 /// One application frame carried end to end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppFrame {
     /// True for a binary protocol frame, false for JSON text.
     pub binary: bool,
+    /// The payload is raw-deflate compressed (ADR-211). Only a sender sets
+    /// it ([`crate::compress::deflate_frame`]); the receiving session layer
+    /// inflates the frame, so a delivered frame never has it.
+    pub compressed: bool,
     /// Frame bytes.
     pub payload: Vec<u8>,
 }
@@ -49,6 +65,7 @@ impl AppFrame {
     pub fn text(payload: impl Into<String>) -> Self {
         Self {
             binary: false,
+            compressed: false,
             payload: payload.into().into_bytes(),
         }
     }
@@ -57,13 +74,14 @@ impl AppFrame {
     pub fn binary(payload: impl Into<Vec<u8>>) -> Self {
         Self {
             binary: true,
+            compressed: false,
             payload: payload.into(),
         }
     }
 
     /// Returns the payload as UTF-8 when it is a text frame.
     pub fn as_text(&self) -> Option<&str> {
-        if self.binary {
+        if self.binary || self.compressed {
             None
         } else {
             std::str::from_utf8(&self.payload).ok()
@@ -131,6 +149,8 @@ pub struct Outgoing {
     pub frag_last: bool,
     /// Whether the frame is binary.
     pub binary: bool,
+    /// Whether the frame is deflate-compressed (ADR-211).
+    pub compressed: bool,
     /// Fragment payload.
     pub payload: Arc<[u8]>,
 }
@@ -146,6 +166,7 @@ struct SendSlot {
 #[derive(Debug)]
 struct Reassembly {
     binary: bool,
+    compressed: bool,
     buffer: Vec<u8>,
     expected: u16,
     done: bool,
@@ -171,12 +192,16 @@ pub struct SessionLayer {
     last_ack_at_ms: u64,
     ack_due: bool,
     deliveries: Vec<AppFrame>,
+    /// Decoded bytes in `deliveries`, bounded by [`MAX_DRAIN_BYTES`] per
+    /// drain.
+    delivered_bytes: usize,
     retransmits: u64,
 }
 
 #[derive(Debug)]
 struct Pending {
     binary: bool,
+    compressed: bool,
     msg_id: u64,
     frag_index: u16,
     frag_last: bool,
@@ -210,6 +235,7 @@ impl SessionLayer {
             last_ack_at_ms: 0,
             ack_due: false,
             deliveries: Vec::new(),
+            delivered_bytes: 0,
             retransmits: 0,
         }
     }
@@ -349,6 +375,7 @@ impl SessionLayer {
                     frag_index: index as u16,
                     frag_last: index + 1 == fragments,
                     binary: frame.binary,
+                    compressed: frame.compressed,
                     payload: payload.into(),
                 },
                 last_sent_ms: 0,
@@ -464,7 +491,38 @@ impl SessionLayer {
 
     /// Drains frames that are ready for the application.
     pub fn take_deliveries(&mut self) -> Vec<AppFrame> {
+        self.delivered_bytes = 0;
         std::mem::take(&mut self.deliveries)
+    }
+
+    /// Whether in-order records are still queued because the last drain
+    /// reached [`MAX_DRAIN_BYTES`]. Call [`Self::drain_ready`] (after taking
+    /// the deliveries) to hand them on.
+    pub fn has_ready(&self) -> bool {
+        self.recv_out_of_order.contains_key(&self.recv_next)
+    }
+
+    /// Delivers queued in-order records until the drain budget is reached
+    /// (ADR-211). The frames land in [`Self::take_deliveries`].
+    pub fn drain_ready(&mut self) -> Result<(), SessionError> {
+        while self.delivered_bytes < MAX_DRAIN_BYTES {
+            let next = self.recv_next;
+            let Some(pending) = self.recv_out_of_order.remove(&next) else {
+                break;
+            };
+            self.recv_bytes = self.recv_bytes.saturating_sub(pending.payload.len());
+            self.deliver_pending(pending)?;
+            self.recv_next += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether an unacknowledged record from `seq` on carries a compressed
+    /// frame: what a resume from that position would send again (ADR-211).
+    pub fn has_compressed_from(&self, seq: u64) -> bool {
+        self.send
+            .iter()
+            .any(|slot| slot.record.compressed && slot.record.seq >= seq)
     }
 
     fn apply_peer_ack(&mut self, ack: u64) {
@@ -491,19 +549,18 @@ impl SessionLayer {
             return Ok(());
         }
         if seq == self.recv_next {
-            self.deliver(record)?;
-            self.recv_next += 1;
             self.ack_due = true;
-            loop {
-                let next = self.recv_next;
-                if let Some(pending) = self.recv_out_of_order.remove(&next) {
-                    self.recv_bytes = self.recv_bytes.saturating_sub(pending.payload.len());
-                    self.deliver_pending(pending)?;
-                    self.recv_next += 1;
-                } else {
-                    break;
-                }
+            // A record already queued at this position (a drain stopped at
+            // its budget) is a duplicate: the queued copy goes first.
+            if !self.recv_out_of_order.contains_key(&seq) {
+                self.deliver(record)?;
+                self.recv_next += 1;
             }
+            return self.drain_ready();
+        }
+        if self.recv_out_of_order.contains_key(&seq) {
+            // A duplicate of a record already queued: counted once.
+            self.ack_due = true;
             return Ok(());
         }
         // A gap: keep it until the missing sequence arrives.
@@ -516,6 +573,7 @@ impl SessionLayer {
             seq,
             Pending {
                 binary: record.binary,
+                compressed: record.compressed,
                 msg_id: record.msg_id,
                 frag_index: record.frag_index,
                 frag_last: record.frag_last,
@@ -529,6 +587,7 @@ impl SessionLayer {
     fn deliver(&mut self, record: Incoming) -> Result<(), SessionError> {
         self.deliver_pending(Pending {
             binary: record.binary,
+            compressed: record.compressed,
             msg_id: record.msg_id,
             frag_index: record.frag_index,
             frag_last: record.frag_last,
@@ -538,10 +597,8 @@ impl SessionLayer {
 
     fn deliver_pending(&mut self, pending: Pending) -> Result<(), SessionError> {
         if pending.frag_index == 0 && pending.frag_last {
-            self.deliveries.push(AppFrame {
-                binary: pending.binary,
-                payload: pending.payload,
-            });
+            let frame = complete_frame(pending.binary, pending.compressed, pending.payload)?;
+            self.push_delivery(frame);
             return Ok(());
         }
         if pending.frag_index == 0 {
@@ -550,6 +607,7 @@ impl SessionLayer {
                 pending.msg_id,
                 Reassembly {
                     binary: pending.binary,
+                    compressed: pending.compressed,
                     buffer: pending.payload,
                     expected: 1,
                     done: false,
@@ -564,6 +622,16 @@ impl SessionLayer {
         if pending.frag_index != part.expected {
             return Err(SessionError::Protocol("fragment arrived out of order"));
         }
+        // A compressed frame is never longer than the frame limit before it
+        // is inflated (the sender compresses only frames within it, and only
+        // when they shrink), so one that would grow past it is refused before
+        // its buffer is extended.
+        if part.compressed && part.buffer.len() + pending.payload.len() > DEFAULT_MAX_FRAME_BYTES {
+            let held = part.buffer.len();
+            self.reassembly.remove(&pending.msg_id);
+            self.reassembly_bytes = self.reassembly_bytes.saturating_sub(held);
+            return Err(SessionError::Protocol("a compressed frame is too long"));
+        }
         part.buffer.extend_from_slice(&pending.payload);
         part.expected += 1;
         self.reassembly_bytes += pending.payload.len();
@@ -576,13 +644,16 @@ impl SessionLayer {
                 .remove(&pending.msg_id)
                 .expect("part exists");
             self.reassembly_bytes = self.reassembly_bytes.saturating_sub(part.buffer.len());
-            self.deliveries.push(AppFrame {
-                binary: part.binary,
-                payload: part.buffer,
-            });
+            let frame = complete_frame(part.binary, part.compressed, part.buffer)?;
+            self.push_delivery(frame);
         }
         self.trim_reassembly()?;
         Ok(())
+    }
+
+    fn push_delivery(&mut self, frame: AppFrame) {
+        self.delivered_bytes += frame.payload.len();
+        self.deliveries.push(frame);
     }
 
     fn trim_reassembly(&mut self) -> Result<(), SessionError> {
@@ -601,6 +672,28 @@ impl SessionLayer {
     }
 }
 
+/// A whole received frame, inflated when its sender compressed it.
+///
+/// A frame that does not inflate, or would grow past the frame limit, is a
+/// protocol violation: only an authenticated peer can have sent it.
+fn complete_frame(
+    binary: bool,
+    compressed: bool,
+    payload: Vec<u8>,
+) -> Result<AppFrame, SessionError> {
+    let payload = if compressed {
+        crate::compress::inflate(&payload)
+            .ok_or(SessionError::Protocol("a compressed frame did not inflate"))?
+    } else {
+        payload
+    };
+    Ok(AppFrame {
+        binary,
+        compressed: false,
+        payload,
+    })
+}
+
 /// One received record, decoupled from the wire type.
 #[derive(Clone, Debug)]
 pub struct Incoming {
@@ -608,6 +701,8 @@ pub struct Incoming {
     pub kind: IncomingKind,
     /// Whether a data frame is binary.
     pub binary: bool,
+    /// Whether a data frame is deflate-compressed (ADR-211).
+    pub compressed: bool,
     /// Message id.
     pub msg_id: u64,
     /// Fragment index.
@@ -668,6 +763,7 @@ mod tests {
         Incoming {
             kind: IncomingKind::Data,
             binary,
+            compressed: false,
             msg_id: 1,
             frag_index: 0,
             frag_last: true,
@@ -695,6 +791,7 @@ mod tests {
                     Incoming {
                         kind: IncomingKind::Ack,
                         binary: false,
+                        compressed: false,
                         msg_id: 0,
                         frag_index: 0,
                         frag_last: true,
@@ -735,6 +832,7 @@ mod tests {
                 Incoming {
                     kind: IncomingKind::Ack,
                     binary: false,
+                    compressed: false,
                     msg_id: 0,
                     frag_index: 0,
                     frag_last: true,
@@ -871,5 +969,200 @@ mod tests {
             receiver.on_record(pkt, 0).unwrap();
         }
         assert_eq!(receiver.ack_state(), (1, (1 << 0) | (1 << 2) | (1 << 31)));
+    }
+    /// Feeds every sendable record of `sender` to `receiver`, in order.
+    fn pass_all(
+        sender: &mut SessionLayer,
+        receiver: &mut SessionLayer,
+    ) -> Result<(), SessionError> {
+        for record in sender.sendable(0, 100, false) {
+            let mut incoming = data(record.binary, record.payload.to_vec());
+            incoming.compressed = record.compressed;
+            incoming.seq = record.seq;
+            incoming.msg_id = record.msg_id;
+            incoming.frag_index = record.frag_index;
+            incoming.frag_last = record.frag_last;
+            receiver.on_record(incoming, 0)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_compressed_frame_spanning_fragments_arrives_inflated() {
+        // Large and only partly repetitive, so it still needs several
+        // fragments once compressed.
+        let mut text = String::new();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        while text.len() < DEFAULT_MAX_FRAME_BYTES - 64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            text.push_str(&format!("{{\"seq\":{},\"n\":\"{state:x}\"}},", text.len()));
+        }
+        let original = AppFrame::text(text);
+        let packed = crate::compress::deflate_frame(original.clone());
+        assert!(packed.compressed);
+        assert!(packed.payload.len() > MAX_FRAGMENT_BYTES, "spans fragments");
+
+        let mut sender = SessionLayer::new();
+        let mut receiver = SessionLayer::new();
+        sender.enqueue(packed.clone(), 0).unwrap();
+        let records = sender.sendable(0, 100, false);
+        assert!(records.len() > 1 && records.iter().all(|record| record.compressed));
+        let mut sender = SessionLayer::new();
+        sender.enqueue(packed, 0).unwrap();
+        pass_all(&mut sender, &mut receiver).unwrap();
+        assert_eq!(receiver.take_deliveries(), vec![original]);
+    }
+
+    #[test]
+    fn a_compressed_frame_that_does_not_inflate_is_a_protocol_error() {
+        let mut sender = SessionLayer::new();
+        let mut receiver = SessionLayer::new();
+        sender
+            .enqueue(
+                AppFrame {
+                    binary: false,
+                    compressed: true,
+                    payload: b"not deflate at all".to_vec(),
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            pass_all(&mut sender, &mut receiver),
+            Err(SessionError::Protocol("a compressed frame did not inflate"))
+        );
+        assert!(receiver.take_deliveries().is_empty());
+    }
+
+    /// A single-fragment compressed record at `seq`: `len` bytes of one
+    /// repeated letter after an index, so it inflates to `len` from a few
+    /// hundred bytes.
+    fn compressed_record(seq: u64, len: usize) -> Incoming {
+        let mut plain = format!("{seq:06}").into_bytes();
+        plain.resize(len, b'x');
+        let mut record = data(false, miniz_oxide::deflate::compress_to_vec(&plain, 1));
+        record.compressed = true;
+        record.seq = seq;
+        record.msg_id = seq;
+        record
+    }
+
+    #[test]
+    fn a_closed_gap_inflates_a_bounded_amount_per_drain() {
+        // Twenty frames that inflate to just under the frame limit each
+        // (about 10 MiB in all) arrive behind a gap, a few KiB on the wire.
+        const FRAMES: u64 = 20;
+        let len = DEFAULT_MAX_FRAME_BYTES - 64;
+        let mut receiver = SessionLayer::new();
+        for seq in 2..=FRAMES {
+            receiver.on_record(compressed_record(seq, len), 0).unwrap();
+        }
+        assert!(receiver.recv_bytes < 256 * 1024, "{}", receiver.recv_bytes);
+        assert!(receiver.take_deliveries().is_empty());
+
+        // The gap closes: one drain hands on at most its budget plus a frame.
+        receiver.on_record(compressed_record(1, len), 0).unwrap();
+        let mut delivered = Vec::new();
+        let mut drains = 0;
+        loop {
+            let frames = receiver.take_deliveries();
+            let bytes: usize = frames.iter().map(|frame| frame.payload.len()).sum();
+            assert!(
+                bytes <= MAX_DRAIN_BYTES + DEFAULT_MAX_FRAME_BYTES,
+                "one drain delivered {bytes} bytes"
+            );
+            drains += 1;
+            delivered.extend(frames);
+            if !receiver.has_ready() {
+                break;
+            }
+            // A retransmit of the record the drain stopped at is a duplicate:
+            // the queued copy goes on (once), and the next drain starts.
+            let held = receiver.recv_next();
+            receiver.on_record(compressed_record(held, len), 0).unwrap();
+        }
+        assert!(drains > 1, "the burst was handed on in several drains");
+        assert_eq!(delivered.len() as u64, FRAMES);
+        for (index, frame) in delivered.iter().enumerate() {
+            assert!(!frame.compressed);
+            assert_eq!(frame.payload.len(), len);
+            assert_eq!(&frame.payload[..6], format!("{:06}", index + 1).as_bytes());
+        }
+        assert_eq!(receiver.recv_next(), FRAMES + 1);
+        assert_eq!(receiver.recv_bytes, 0);
+    }
+
+    #[test]
+    fn a_duplicate_of_a_queued_record_is_counted_once() {
+        let mut receiver = SessionLayer::new();
+        let mut later = data(false, b"later".to_vec());
+        later.seq = 3;
+        later.msg_id = 3;
+        receiver.on_record(later.clone(), 0).unwrap();
+        receiver.on_record(later, 0).unwrap();
+        assert_eq!(receiver.recv_bytes, 5);
+    }
+
+    #[test]
+    fn a_compressed_frame_longer_than_the_frame_limit_is_refused_before_it_grows() {
+        let mut receiver = SessionLayer::new();
+        let fragments = DEFAULT_MAX_FRAME_BYTES / MAX_FRAGMENT_BYTES + 1;
+        let mut refused = None;
+        for index in 0..=fragments {
+            let mut record = data(false, vec![0x55; MAX_FRAGMENT_BYTES]);
+            record.compressed = true;
+            record.seq = index as u64 + 1;
+            record.msg_id = 9;
+            record.frag_index = index as u16;
+            record.frag_last = index == fragments;
+            if let Err(error) = receiver.on_record(record, 0) {
+                refused = Some((index, error));
+                break;
+            }
+        }
+        let (index, error) = refused.expect("refused");
+        assert_eq!(
+            error,
+            SessionError::Protocol("a compressed frame is too long")
+        );
+        // Refused at the first fragment that would take it past the limit.
+        assert!(index * MAX_FRAGMENT_BYTES <= DEFAULT_MAX_FRAME_BYTES);
+        assert!((index + 1) * MAX_FRAGMENT_BYTES > DEFAULT_MAX_FRAME_BYTES);
+        assert!(receiver.reassembly.is_empty());
+        assert_eq!(receiver.reassembly_bytes, 0);
+    }
+
+    #[test]
+    fn the_compressed_records_a_resume_would_send_again_are_found() {
+        let mut sender = SessionLayer::new();
+        sender.enqueue(AppFrame::text("plain"), 0).unwrap();
+        sender
+            .enqueue(
+                AppFrame {
+                    binary: false,
+                    compressed: true,
+                    payload: vec![1; 10],
+                },
+                0,
+            )
+            .unwrap();
+        sender.enqueue(AppFrame::text("plain"), 0).unwrap();
+        assert!(sender.has_compressed_from(1));
+        assert!(sender.has_compressed_from(2));
+        assert!(!sender.has_compressed_from(3));
+        sender.apply_peer_position(3);
+        assert!(!sender.has_compressed_from(1), "acknowledged");
+    }
+
+    #[test]
+    fn an_uncompressed_frame_is_delivered_as_sent() {
+        let mut sender = SessionLayer::new();
+        let mut receiver = SessionLayer::new();
+        sender.enqueue(AppFrame::text("plain"), 0).unwrap();
+        pass_all(&mut sender, &mut receiver).unwrap();
+        assert_eq!(receiver.take_deliveries(), vec![AppFrame::text("plain")]);
     }
 }

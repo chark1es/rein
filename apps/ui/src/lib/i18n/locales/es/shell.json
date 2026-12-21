@@ -279,7 +279,7 @@
       "hint": "Comprueba que el daemon está en ejecución y vuelve a conectar."
     },
     "relayBinary": {
-      "message": "El relay envió un frame binario; solo se espera JSON.",
+      "message": "El relay envió un frame binario que rein no pudo leer.",
       "hint": "Comprueba que el daemon está en ejecución y vuelve a conectar."
     },
     "plaintext": {

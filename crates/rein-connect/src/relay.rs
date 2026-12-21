@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::Query;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocketUpgrade};
 use axum::http::HeaderMap;
@@ -1912,6 +1913,9 @@ pub struct RelayAuthQuery {
     /// `1` when the daemon promises a relay hello on this socket.
     #[serde(default)]
     hello: Option<String>,
+    /// `1` when the peer reads binary data frames (ADR-211).
+    #[serde(default)]
+    binary: Option<String>,
 }
 
 /// The largest WebSocket message a relay socket accepts: one frame whose
@@ -2074,6 +2078,9 @@ async fn upgrade_inner(
     // the connection, so a build that predates hellos (no marker) keeps the
     // legacy upload path while a current one can never be mistaken for it.
     let announces_hello = query.hello.as_deref() == Some("1");
+    // A peer that reads binary data frames says so; anyone else keeps JSON
+    // (ADR-211).
+    let binary_data = query.binary.as_deref() == Some("1");
 
     let ws = limit_upgrade(ws, state.config.relay_max_frame_bytes);
     // The last check, made while counted: a shutdown that began during
@@ -2090,6 +2097,7 @@ async fn upgrade_inner(
             stream,
             authed,
             announces_hello,
+            binary_data,
             Liveness::RELAY,
         )
         .await;
@@ -2270,9 +2278,9 @@ where
                         .await;
                     return SocketEnd::Released;
                 };
-                match serde_json::to_string(&event) {
-                    Ok(text) => Message::Text(text.into()),
-                    Err(_) => continue,
+                match encode_event(&event, outbox.binary_data()) {
+                    Some(message) => message,
+                    None => continue,
                 }
             }
         };
@@ -2290,12 +2298,28 @@ where
     SocketEnd::Restarting
 }
 
+/// The message one queued event becomes on its socket: a `data` frame as a
+/// binary message when the socket asked for them, anything else as JSON
+/// (ADR-211). Whichever form the frame arrived in, each socket gets its own,
+/// so an older peer on either end of a session still reads JSON.
+fn encode_event(event: &RelayServerEvent, binary_data: bool) -> Option<Message> {
+    if binary_data
+        && let RelayServerEvent::Frame { frame } = event
+        && let Some(bytes) = frame.encode_binary()
+    {
+        return Some(Message::Binary(bytes.into()));
+    }
+    serde_json::to_string(event)
+        .ok()
+        .map(|text| Message::Text(text.into()))
+}
+
 /// What the read side of a socket produced.
 enum Inbound {
     /// A text frame.
     Text(Utf8Bytes),
-    /// A binary frame, which the relay does not accept.
-    Binary,
+    /// A binary frame: a `data` frame from a peer that reads them (ADR-211).
+    Binary(Bytes),
     /// Time to refresh a daemon's `last_seen_at`.
     Heartbeat,
     /// The socket is done.
@@ -2415,7 +2439,7 @@ where
                     self.last_inbound_at = stored_now();
                     match message {
                         Message::Text(text) => return Inbound::Text(text),
-                        Message::Binary(_) => return Inbound::Binary,
+                        Message::Binary(bytes) => return Inbound::Binary(bytes),
                         Message::Close(_) => return Inbound::End(SocketEnd::Closed),
                         Message::Ping(_) | Message::Pong(_) => {}
                     }
@@ -2454,6 +2478,7 @@ async fn serve_peer<Si, St, E>(
     stream: St,
     authed: Authed,
     announces_hello: bool,
+    binary_data: bool,
     liveness: Liveness,
 ) -> SocketEnd
 where
@@ -2471,6 +2496,7 @@ where
         state.config.relay_queue_bytes,
         state.config.relay_queue_depth,
     );
+    let queues = queues.with_binary_data(binary_data);
     let overloaded = tx.overloaded();
     let connected_at = stored_now();
     // Watched from before the socket registers, so a family revoked from
@@ -2594,11 +2620,8 @@ where
             Inbound::Text(text) => {
                 handle_text(&state, &authed, connection, &mut work, text.as_str()).await
             }
-            Inbound::Binary => {
-                state
-                    .relay
-                    .send_error_to(connection, None, "invalid_frame", "send text JSON frames")
-                    .await;
+            Inbound::Binary(bytes) => {
+                handle_binary(&state, &authed, connection, &mut work, &bytes).await
             }
             Inbound::Heartbeat => {
                 // Queued, never awaited: a slow database must not hold up
@@ -3233,6 +3256,37 @@ async fn handle_text(
             .await;
         return;
     };
+    handle_frame(state, authed, connection, work, frame).await;
+}
+
+/// A binary message: one `data` frame in its binary form (ADR-211). It goes
+/// through the same checks and routing as the JSON form; a peer that sends
+/// anything else in binary is told so, unechoed.
+async fn handle_binary(
+    state: &AppState,
+    authed: &Authed,
+    connection: Uuid,
+    work: &mut SocketWork,
+    bytes: &[u8],
+) {
+    match RelayFrame::decode_binary(bytes) {
+        Ok(frame) => handle_frame(state, authed, connection, work, frame).await,
+        Err(error) => {
+            state
+                .relay
+                .send_error_to(connection, None, "invalid_frame", error.as_str())
+                .await;
+        }
+    }
+}
+
+async fn handle_frame(
+    state: &AppState,
+    authed: &Authed,
+    connection: Uuid,
+    work: &mut SocketWork,
+    frame: RelayFrame,
+) {
     // Every queue that keeps a conn_id (pending closes, opens) is sized for
     // short ids; a long one is refused here, unechoed, for every frame kind.
     if frame.conn_id.len() > outbox::MAX_CONN_ID_BYTES {
@@ -5165,6 +5219,15 @@ mod tests {
         state: &AppState,
         authed: Authed,
     ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
+        spawn_peer_framed(state, authed, false)
+    }
+
+    /// [`spawn_peer`] for a socket that asked for binary data frames or not.
+    fn spawn_peer_framed(
+        state: &AppState,
+        authed: Authed,
+        binary_data: bool,
+    ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
         let (inbound, stream) = futures::channel::mpsc::unbounded();
         let (sink, outbound) = futures::channel::mpsc::unbounded();
         let task = tokio::spawn(serve_peer(
@@ -5173,6 +5236,7 @@ mod tests {
             stream,
             authed,
             false,
+            binary_data,
             Liveness::RELAY,
         ));
         (FakeSocket { inbound, outbound }, task)
@@ -5630,6 +5694,205 @@ mod tests {
             read_lock(&hub.sessions).is_empty(),
             "a failed open was kept"
         );
+    }
+
+    #[test]
+    fn each_socket_gets_data_frames_in_the_form_it_asked_for() {
+        let data = RelayFrame::data("c1", vec![1, 2, 3]);
+        let event = RelayServerEvent::Frame {
+            frame: data.clone(),
+        };
+        match encode_event(&event, true) {
+            Some(Message::Binary(bytes)) => {
+                assert_eq!(RelayFrame::decode_binary(&bytes).unwrap(), data);
+            }
+            other => panic!("expected a binary data frame, got {other:?}"),
+        }
+        match encode_event(&event, false) {
+            Some(Message::Text(text)) => {
+                assert_eq!(
+                    serde_json::from_str::<RelayServerEvent>(text.as_str()).unwrap(),
+                    event
+                );
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        // Everything but data stays JSON, binary socket or not.
+        for event in [
+            RelayServerEvent::Frame {
+                frame: RelayFrame::close("c1"),
+            },
+            RelayServerEvent::Frame {
+                frame: RelayFrame::open("c1", "m1"),
+            },
+        ] {
+            assert!(matches!(encode_event(&event, true), Some(Message::Text(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_data_frame_is_routed_like_its_json_form() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let user = client.user.id;
+        let (client_peer, mut client_rx) = peer(client.device.id, user, None, 8);
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (c, d) = (client_peer.connection_id, daemon_peer.connection_id);
+        state.relay.register(daemon_peer.clone()).await;
+        state.relay.register(client_peer.clone()).await;
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        state
+            .relay
+            .open(
+                session("cbin", &client_peer, &daemon_peer, c, d),
+                RelayFrame::open("cbin", machine),
+            )
+            .await
+            .unwrap();
+        daemon_rx.recv().await.expect("the open");
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        let mut work = SocketWork::new(&client, log_tx);
+
+        let frame = RelayFrame::data("cbin", b"noise packet".to_vec());
+        handle_binary(
+            &state,
+            &client,
+            c,
+            &mut work,
+            &frame.encode_binary().unwrap(),
+        )
+        .await;
+        match daemon_rx.recv().await.expect("the data") {
+            RelayServerEvent::Frame { frame: got } => assert_eq!(got, frame),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Anything else in binary is refused, unechoed, and routes nothing.
+        handle_binary(&state, &client, c, &mut work, &[9, 1, b'x']).await;
+        match client_rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { conn_id, error } => {
+                assert_eq!(conn_id, None);
+                assert_eq!(error.code, "invalid_frame");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // A session this socket is not part of stays refused in binary too.
+        let foreign = RelayFrame::data("nobody", b"x".to_vec());
+        handle_binary(
+            &state,
+            &client,
+            c,
+            &mut work,
+            &foreign.encode_binary().unwrap(),
+        )
+        .await;
+        match client_rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { error, .. } => assert_eq!(error.code, "session_not_found"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(daemon_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_binary_socket_speaks_binary_data_while_its_older_partner_keeps_json() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let user = daemon.user.id;
+        let daemon_device = daemon.device.id;
+        let machine = daemon.device.machine_id.unwrap();
+        // An older client: whatever reaches its queue its writer puts in JSON.
+        let (client_peer, mut client_rx) = peer(Uuid::now_v7(), user, None, 16);
+        let client_connection = client_peer.connection_id;
+        state.relay.register(client_peer.clone()).await;
+        let (mut socket, task) = spawn_peer_framed(&state, daemon, true);
+        let daemon_connection = connection_of(&state.relay, daemon_device).await;
+        let daemon_peer = read_lock(&state.relay.peers)
+            .newest(daemon_device)
+            .cloned()
+            .expect("the daemon registered");
+        state
+            .relay
+            .open(
+                session(
+                    "cmix",
+                    &client_peer,
+                    &daemon_peer,
+                    client_connection,
+                    daemon_connection,
+                ),
+                RelayFrame::open("cmix", machine.to_string()),
+            )
+            .await
+            .unwrap();
+
+        // The client's data reaches the daemon's socket as a binary message.
+        state
+            .relay
+            .route(
+                client_connection,
+                RelayFrame::data("cmix", b"to daemon".to_vec()),
+            )
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Message::Binary(bytes) = socket.outbound.next().await.expect("socket open") {
+                    break RelayFrame::decode_binary(&bytes).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("a binary frame in time");
+        assert_eq!(received, RelayFrame::data("cmix", b"to daemon".to_vec()));
+
+        // The daemon's binary data reaches the client as an ordinary frame.
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Binary(
+                RelayFrame::data("cmix", b"to client".to_vec())
+                    .encode_binary()
+                    .unwrap()
+                    .into(),
+            )))
+            .unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let RelayServerEvent::Frame { frame } =
+                    client_rx.recv().await.expect("queue open")
+                    && frame.kind == RelayFrameKind::Data
+                {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the client's frame in time");
+        assert_eq!(back, RelayFrame::data("cmix", b"to client".to_vec()));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_puts_data_in_binary_only_for_a_socket_that_asked() {
+        for binary in [true, false] {
+            let (tx, queues) = outbox(1 << 20, 8);
+            assert_eq!(tx.try_send(data_event(1)), Enqueued::Queued);
+            let (sink, mut written) = futures::channel::mpsc::unbounded();
+            let (_stop, shutdown) = watch::channel(false);
+            let writer = tokio::spawn(write_loop(
+                sink,
+                queues.with_binary_data(binary),
+                Duration::from_secs(15),
+                shutdown,
+                no_end(),
+            ));
+            let message = written.next().await.expect("the writer wrote");
+            if binary {
+                assert!(matches!(message, Message::Binary(_)), "{message:?}");
+            } else {
+                assert!(matches!(message, Message::Text(_)), "{message:?}");
+            }
+            writer.abort();
+        }
     }
 
     #[tokio::test]
@@ -7153,6 +7416,7 @@ mod tests {
                     stream,
                     authed("desktop"),
                     false,
+                    false,
                     Liveness::RELAY,
                 )
                 .await
@@ -7234,6 +7498,7 @@ mod tests {
             sink,
             stream,
             client,
+            false,
             false,
             Liveness::RELAY,
         ));
