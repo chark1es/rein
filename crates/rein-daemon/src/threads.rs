@@ -4320,6 +4320,20 @@ impl Inner {
         }
     }
 
+    /// The updates that stop every harness compaction `thread_id` still shows
+    /// running, for a restart (ADR-245). Only threads the journal's index
+    /// named are read in full: whether a record still shows depends on the
+    /// thread's rewinds.
+    async fn stopped_compactions(&self, thread_id: &ThreadId, now: DateTime<Utc>) -> Vec<Event> {
+        match self.journal.read_wire_since(thread_id, 0).await {
+            Ok(events) => checkpoints::stopped_by_restart(&events, now),
+            Err(error) => {
+                tracing::warn!(%error, "could not close a compaction a restart cut short");
+                Vec::new()
+            }
+        }
+    }
+
     /// Runs [`Self::inherit_memory`] for every restored fork that still
     /// owes its copy.
     async fn inherit_pending_forks(&self) {
@@ -20213,6 +20227,21 @@ impl Inner {
         // and off the async workers (ADR-125).
         let workspace_facts =
             probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
+        // Every harness compaction the old daemon left running, found for
+        // all threads in one indexed read (ADR-245): a record is open only
+        // in the daemon that saw it start, so each one is closed below,
+        // whatever phase its thread is in.
+        // Without the read every thread's own log is checked, as before.
+        let running = match self.journal.threads_with_running_compaction().await {
+            Ok(threads) => Some(threads),
+            Err(error) => {
+                tracing::warn!(%error, "could not find compactions a restart cut short");
+                None
+            }
+        };
+        let compacting =
+            |thread_id: &ThreadId| running.as_ref().is_none_or(|threads| threads.contains(thread_id));
+
         for mut meta in metas {
             if let Some(reading) = &meta.context
                 && let Some(window) = reading.window
@@ -20477,6 +20506,20 @@ impl Inner {
                 }
             }
 
+            if !record.state.phase.is_active() && compacting(&record.meta.thread_id) {
+                // A compaction the harness reported between turns ran in a
+                // session that died with the old daemon: only its record is
+                // closed, and no turn is interrupted (there was none).
+                let stopped = self
+                    .stopped_compactions(&record.meta.thread_id, self.now())
+                    .await;
+                if !stopped.is_empty()
+                    && let Err(error) = self.emit(&mut record, Vec::new(), stopped).await
+                {
+                    tracing::warn!(%error, "could not close a compaction a restart cut short");
+                }
+            }
+
             if record.state.phase.is_active() {
                 // A daemon restart cannot resume an in-flight harness turn.
                 // Surface that instead of leaving a phantom Working row. The
@@ -20561,15 +20604,8 @@ impl Inner {
                 // daemon's agents. This daemon never saw it start, so nothing
                 // else would close it: it is stopped with the turn, in the
                 // same append (ADR-245).
-                match self
-                    .journal
-                    .read_wire_since(&record.meta.thread_id, 0)
-                    .await
-                {
-                    Ok(events) => wire.extend(checkpoints::stopped_by_restart(&events, now)),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not close a compaction a restart cut short");
-                    }
+                if compacting(&record.meta.thread_id) {
+                    wire.extend(self.stopped_compactions(&record.meta.thread_id, now).await);
                 }
                 domain.push(ThreadEvent::HostLost { at: now });
                 self.emit(&mut record, domain, wire).await?;

@@ -859,6 +859,91 @@ async fn a_daemon_restart_stops_a_compaction_left_running() {
     }
 }
 
+/// Council D P1-1 round 3: a compaction the agent reported between turns,
+/// then a crash before its session ended. The thread is idle, so no turn is
+/// interrupted at the next start, but the record is still closed: the
+/// journal's index names the thread, and only the stopped update is written.
+#[tokio::test]
+async fn a_restart_after_an_idle_crash_stops_a_compaction_without_inventing_a_turn() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let first = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = first.subscribe();
+    let created = first
+        .create_thread(new_thread(host.clone(), workspace.path(), "go"))
+        .await
+        .expect("create");
+    assert_eq!(
+        settled_turn(&mut events, &created.turn_id).await,
+        TurnStatus::Completed
+    );
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    let running = wait_for_record(&journal, &created.thread_id, |record| {
+        record.status == rein_protocol::CompactionStatus::Running
+    })
+    .await;
+    assert!(running.turn_id.is_none(), "{running:?}");
+    assert!(
+        journal
+            .threads_with_running_compaction()
+            .await
+            .expect("index")
+            .contains(&created.thread_id),
+        "the indexed read finds the idle thread's open record"
+    );
+    // A crash: nothing closes the session, so the record stays open.
+    drop(first);
+
+    let second = open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+    let ended = wait_for_record(&journal, &created.thread_id, |record| {
+        record.status != rein_protocol::CompactionStatus::Running
+    })
+    .await;
+    assert_eq!(ended.id, running.id);
+    assert_eq!(ended.status, rein_protocol::CompactionStatus::Stopped);
+    assert_eq!(ended.error.as_deref(), Some(checkpoints::DAEMON_RESTARTED));
+    assert!(ended.ended_at.is_some(), "{ended:?}");
+    let journaled = journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .expect("journal");
+    assert!(
+        checkpoints::visible_records(&journaled)
+            .iter()
+            .all(|record| record.status != rein_protocol::CompactionStatus::Running),
+        "{journaled:?}"
+    );
+    // Only the record's end was written: no turn interrupted and no
+    // restart error, since no turn was running.
+    assert!(
+        journaled.iter().all(|wire| !matches!(
+            &wire.event,
+            Event::Error { message, .. } if message.contains("restarted while this turn")
+        )),
+        "{journaled:?}"
+    );
+    assert!(
+        journaled.iter().all(|wire| !matches!(
+            &wire.event,
+            Event::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            }
+        )),
+        "{journaled:?}"
+    );
+    assert!(
+        journal
+            .threads_with_running_compaction()
+            .await
+            .expect("index")
+            .is_empty()
+    );
+    second.shutdown().await;
+}
+
 /// A fork of a fork that copied less than its own source sees of the first
 /// source only what it copied: parent P compacts after A and after B, F forks
 /// P through B, G forks F's copied A. G's lookup ends at A on P too (not at

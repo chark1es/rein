@@ -261,8 +261,11 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
   compaction keep it, and one still open for another turn is closed (failed) before a new one opens.
   Whatever ends it ends every start: the harness's end, its turn's settlement, the session's death or
   stream end (a start reported between turns has no settlement), a daemon shutdown, and after a crash
-  the next start's recovery of an interrupted turn, which stops every record the journal still shows
-  running in the same append.
+  the next start, which stops every record the journal still shows running. It finds them for all
+  threads in one read of a partial index over the compaction records
+  (`idx_daemon_wire_events_compactions`), reads only those threads' logs, and stops each record:
+  in the same append as the interrupted turn when one was running, and on its own (no turn
+  interrupted) for an idle thread whose compaction was reported between turns.
 
 ## Timeline
 
