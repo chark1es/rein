@@ -10362,6 +10362,13 @@ impl ThreadManager {
             .iter()
             .filter(|turn| turn.forkable())
             .collect();
+        // Every source turn up to and including the chosen one: what a
+        // native fork's provider conversation holds, and so which memory
+        // deliveries it inherits (B7).
+        let conversation_turns: Vec<TurnId> = turns[..=position]
+            .iter()
+            .map(|turn| turn.turn_id.clone())
+            .collect();
 
         // The transcript is copied exactly: every visible record of every turn
         // up to and including the chosen one, in order, with its own time.
@@ -10843,15 +10850,20 @@ impl ThreadManager {
             );
         }
         // A native fork continues the source's provider conversation, notes
-        // it was shown included: it inherits those deliveries through the
-        // fork point, so a later withdrawal reaches it and Start them fresh
-        // lists it (ADR-243). A handoff fork starts a new conversation.
+        // it was shown included: it inherits the deliveries of the turns
+        // through the fork point, so a later withdrawal reaches it and Start
+        // them fresh lists it (ADR-243). A handoff fork starts a new
+        // conversation. Membership is each delivery's turn, never the last
+        // copied item's time: a turn interrupted right after the harness
+        // took its prompt ends on that prompt, and its delivery is recorded
+        // later (final council B7).
         if native_fork && let Some(memory) = self.inner.memory.get() {
             memory
                 .inherit_deliveries(
                     &meta.thread_id,
                     &thread_id,
                     meta.instructions.conversation_since,
+                    &conversation_turns,
                     last_active,
                 )
                 .await;
@@ -23550,6 +23562,16 @@ impl Inner {
         drop(guard);
         match sent {
             Ok(()) => {
+                // Only a prompt the harness took counts as an injection: the
+                // audit rows and the session's dedupe set are written now,
+                // never for a write that failed. First, with nothing awaited
+                // since the write: a fork made right after an interrupt
+                // waits for these rows (B7).
+                if let (Some(prepared), Some(source)) =
+                    (memory.filter(|_| !memory_went_stale), self.memory.get())
+                {
+                    source.delivered(prepared, Some(turn_id.clone()));
+                }
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
                 handle.lock().await.attachment_prompt =
@@ -23557,14 +23579,6 @@ impl Inner {
                         &dispatch.original_text(),
                         attachments,
                     );
-                // Only a prompt the harness took counts as an injection: the
-                // audit rows and the session's dedupe set are written now,
-                // never for a write that failed.
-                if let (Some(prepared), Some(source)) =
-                    (memory.filter(|_| !memory_went_stale), self.memory.get())
-                {
-                    source.delivered(prepared, Some(turn_id.clone()));
-                }
                 // The checkpoint went with it (ADR-245): a rein compaction is
                 // journaled now, a native one's is no longer owed.
                 if let Some(mark) = checkpoint_mark {

@@ -356,6 +356,11 @@ pub(crate) struct WriteTx<'s> {
     stats: &'s TermStats,
     deltas: Vec<Delta>,
     notes_touched: bool,
+    /// A bookkeeping write changed which notes a block may hold (a note
+    /// entered quarantine): [`Self::commit_bookkeeping`] then moves the
+    /// generation on too, so a block prepared with the note is not sent
+    /// (final council B13).
+    eligibility_changed: bool,
     _writer: tokio::sync::MutexGuard<'s, ()>,
 }
 
@@ -384,9 +389,24 @@ impl WriteTx<'_> {
         }
     }
 
-    /// Commits bookkeeping that no prepared block depends on.
+    /// Marks a write that leaves every note's text, status and scope alone
+    /// but changes whether one may reach a model (it entered quarantine).
+    /// Retrieval's counts stay; prepared blocks are invalidated on commit.
+    pub(crate) fn eligibility_changed(&mut self) {
+        self.eligibility_changed = true;
+    }
+
+    /// Commits bookkeeping that no prepared block depends on, or, after
+    /// [`Self::eligibility_changed`], one that only changes who may be sent
+    /// a note: the generation moves on with it.
     pub(crate) async fn commit_bookkeeping(self) -> Result<(), MemoryError> {
-        self.tx.commit().await.map_err(store_error)
+        let eligibility_changed = self.eligibility_changed;
+        let generation = self.generation;
+        self.tx.commit().await.map_err(store_error)?;
+        if eligibility_changed {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     }
 }
 
@@ -855,6 +875,7 @@ impl MemoryStore {
             stats: &self.stats,
             deltas: Vec::new(),
             notes_touched: false,
+            eligibility_changed: false,
             _writer: writer,
         })
     }
@@ -1658,17 +1679,30 @@ impl MemoryStore {
     /// A native fork continues its source's provider conversation, so it
     /// inherits what that conversation was shown (ADR-243): every injection
     /// row of `from` recorded since its conversation started (`since`,
-    /// `None`: all) and up to the fork point (`until`), copied to `to` in
+    /// `None`: all) for a turn the fork copied (`turns`), copied to `to` in
     /// order with its own time. Withdrawals and Start them fresh then reach
     /// the fork; a fork that falls back to a fresh conversation counts from
     /// then and leaves the copies behind. Bookkeeping only.
+    ///
+    /// Membership is the row's own turn, never its time: a prompt's
+    /// delivery is recorded after the harness took it, later than the
+    /// prompt item the fork's last copied turn may end on (an interrupt
+    /// right after acceptance), and a later turn's delivery is not the
+    /// fork's however close in time (final council B7). A row with no turn
+    /// (written before turns were recorded) falls back to its time: it
+    /// counts when it is no later than `untagged_until`, the fork point.
     pub async fn inherit_injections(
         &self,
         from: &ThreadId,
         to: &ThreadId,
         since: Option<DateTime<Utc>>,
-        until: DateTime<Utc>,
+        turns: &[TurnId],
+        untagged_until: DateTime<Utc>,
     ) -> Result<u64, MemoryError> {
+        let turns = serde_json::to_string(
+            &turns.iter().map(TurnId::as_str).collect::<Vec<&str>>(),
+        )
+        .map_err(|error| MemoryError::Invalid(error.to_string()))?;
         let mut tx = self.begin_write().await?;
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
             "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \
@@ -1680,8 +1714,11 @@ impl MemoryStore {
              FROM memory_injections WHERE thread_id = ",
         );
         builder.push_bind(from.as_str().to_owned());
-        builder.push(" AND at <= ");
-        builder.push_bind(ts(until));
+        builder.push(" AND (turn_id IN (SELECT value FROM json_each(");
+        builder.push_bind(turns);
+        builder.push(")) OR (turn_id IS NULL AND at <= ");
+        builder.push_bind(ts(untagged_until));
+        builder.push("))");
         if let Some(since) = since {
             builder.push(" AND at >= ");
             builder.push_bind(ts(since));
@@ -1820,6 +1857,36 @@ impl MemoryStore {
         let mut builder: QueryBuilder<'_, Sqlite> =
             QueryBuilder::new("SELECT m.id AS id FROM memories m WHERE 1");
         push_access(&mut builder, access);
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| MemoryId::new(row.get::<String, _>("id")))
+            .collect())
+    }
+
+    /// Which of `ids` are quarantined: their newer version from another
+    /// computer was held for a secret, so the row holds a revision that is
+    /// no longer current. No model reads one (final council B13); the
+    /// person still sees it.
+    pub async fn quarantined_among(
+        &self,
+        ids: &[MemoryId],
+    ) -> Result<std::collections::HashSet<MemoryId>, MemoryError> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let ids = serde_json::to_string(&ids.iter().map(MemoryId::as_str).collect::<Vec<&str>>())
+            .map_err(|error| MemoryError::Invalid(error.to_string()))?;
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT m.id AS id FROM memories m WHERE m.id IN (SELECT value FROM json_each(",
+        );
+        builder.push_bind(ids);
+        builder.push(")) AND ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         let rows = builder
             .build()
             .fetch_all(&self.pool)

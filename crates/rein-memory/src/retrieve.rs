@@ -70,7 +70,8 @@ pub const OLDER_SIDE_SQL: &str = "(m.conflicts_with IS NOT NULL AND EXISTS (SELE
 /// SQL (over `m.`) for a note whose newer version from another computer
 /// was quarantined: the local row keeps an old revision that is no longer
 /// current, so no injection tier sends it and earlier deliveries are
-/// withdrawn (B13). Tools still find it.
+/// withdrawn (B13). A model's tools do not find it either
+/// ([`Mode::Agent`]); the person's Memory page does.
 pub const QUARANTINED_SQL: &str = "(m.sync_state = 'quarantined')";
 
 /// Which question retrieval answers.
@@ -80,6 +81,11 @@ pub enum Mode {
     Inject,
     /// A search: everything the filter allows, ranked.
     Tool,
+    /// A model's search (`memory_search`, an outside client): as
+    /// [`Mode::Tool`], without notes whose newer version was quarantined.
+    /// Their row holds a revision that is no longer current, so no model
+    /// reads it, the same rule as every injection tier (final council B13).
+    Agent,
 }
 
 /// What a retrieval is about.
@@ -109,6 +115,14 @@ impl<'a> QueryContext<'a> {
             workspace_root: None,
             mode: Mode::Tool,
             already: None,
+        }
+    }
+
+    /// A model's search for `text` ([`Mode::Agent`]).
+    pub fn agent(text: &'a str) -> Self {
+        Self {
+            mode: Mode::Agent,
+            ..Self::tool(text)
         }
     }
 
@@ -559,7 +573,7 @@ async fn plan(
     // ranks them low, and a search for a common word should still answer.
     let terms: Vec<PlanTerm> = match mode {
         Mode::Inject => all.into_iter().filter(|term| !high(&term.key)).collect(),
-        Mode::Tool => all,
+        Mode::Tool | Mode::Agent => all,
     };
     let rare_anchors = query_anchors
         .iter()
@@ -598,6 +612,11 @@ impl Lists<'_> {
         push_access(builder, self.access);
         match self.mode {
             Mode::Tool => push_filter(builder, self.filter),
+            Mode::Agent => {
+                push_filter(builder, self.filter);
+                builder.push(" AND NOT ");
+                builder.push(QUARANTINED_SQL);
+            }
             Mode::Inject => {
                 builder.push(
                     " AND m.status = 'active' AND m.valid_to IS NULL AND m.superseded_by IS NULL \
@@ -1037,7 +1056,7 @@ pub async fn retrieve(
         !replaced && hashes.insert(candidate.hash.clone())
     });
     match query.mode {
-        Mode::Tool => Ok(ranked
+        Mode::Tool | Mode::Agent => Ok(ranked
             .into_iter()
             .take(limit)
             .map(|candidate| {
@@ -1145,6 +1164,18 @@ pub async fn search(
     limit: u32,
 ) -> Result<Vec<Ranked>, MemoryError> {
     retrieve(store, access, &QueryContext::tool(text), filter, limit).await
+}
+
+/// A model's search for `text` inside `access` ([`Mode::Agent`]): no
+/// quarantined note is a hit.
+pub async fn agent_search(
+    store: &MemoryStore,
+    access: &Access,
+    text: &str,
+    filter: &MemoryFilter,
+    limit: u32,
+) -> Result<Vec<Ranked>, MemoryError> {
+    retrieve(store, access, &QueryContext::agent(text), filter, limit).await
 }
 
 // ----- the title index ---------------------------------------------------------

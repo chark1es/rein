@@ -55,14 +55,34 @@ fn is_rein_namespace(server: &str) -> bool {
 /// Where a lowercased tool name says it lives: `Some((server, tool))` for an
 /// MCP spelling, `None` for a harness's built-in tool.
 ///
-/// `mcp__server__tool` (Claude, Codex, OpenCode), `server__tool` (the hub's
-/// own names) and OpenCode's `rein_tool` for rein. The tool part keeps any
-/// further `__`: the hub publishes an upstream server's tool as
-/// `upstream__tool` inside its own namespace, so Codex reports
-/// `mcp__rein__github__list` for a GitHub tool behind rein.
+/// `mcp__server__tool` (Claude, Codex), `server__tool` (the hub's own
+/// names), OpenCode's `<server>_<tool>` for rein's server and a bare
+/// `rein_tool`. The tool part keeps any further `__`: the hub publishes its
+/// own tools and an upstream server's as `<namespace>__tool`, so Claude and
+/// Codex report `mcp__rein__rein__memory_remember` and
+/// `mcp__rein__github__list`, and OpenCode (which joins its server name and
+/// the tool with one `_`) reports `rein_rein__memory_remember` and
+/// `rein_github__list`.
 fn mcp_parts(lower: &str) -> Option<(&str, &str)> {
     if let Some(rest) = lower.strip_prefix("mcp__") {
         return Some(rest.split_once("__").unwrap_or((rest, "")));
+    }
+    // OpenCode's spelling of a hub name, before the generic split: that
+    // would read `rein_rein__memory_remember` as server `rein_rein`, which is
+    // not rein, and mark every clean OpenCode save external (council
+    // re-check N1). `rein__tool` (one `_` then another) is the hub's own
+    // name and takes the generic split.
+    for namespace in [
+        rein_mcp::HUB_SERVER_NAME,
+        rein_protocol::legacy::LEGACY_MCP_SERVER_NAME,
+    ] {
+        if let Some(rest) = lower
+            .strip_prefix(namespace)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .filter(|rest| !rest.starts_with('_') && rest.contains("__"))
+        {
+            return Some((namespace, rest));
+        }
     }
     if let Some(parts) = lower.split_once("__") {
         return Some(parts);
@@ -502,7 +522,10 @@ mod tests {
             // An upstream server the hub forwards under rein's namespace.
             "mcp__rein__github__list",
             "rein__github__list",
+            // OpenCode's `<server>_<tool>` for an upstream tool behind rein.
             "rein_github__list",
+            "rein_rein__github__list",
+            "h4rn_github__list",
         ] {
             assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
         }
@@ -520,10 +543,99 @@ mod tests {
             "mcp__rein__rein__memory_search",
             "rein__thread_list",
             "rein_memory_get",
+            // OpenCode: server `rein`, the hub's qualified name.
+            "rein_rein__memory_search",
+            "rein_rein__thread_list",
+            "h4rn_rein__memory_search",
         ] {
             assert_eq!(classify(&tool("t", name)), ToolOrigin::Local, "{name}");
         }
         assert_eq!(classify(&tool("t", "Frobnicate")), ToolOrigin::Unknown);
+    }
+
+    /// rein's own memory writes in every harness's spelling move the
+    /// catch-up; another server's and an upstream tool's do not (N1).
+    #[test]
+    fn gated_calls_are_recognised_in_every_harness_spelling() {
+        for (name, gated) in [
+            // Claude Code and Codex: `mcp__<server>__<hub name>`.
+            ("mcp__rein__rein__memory_remember", GatedTool::Remember),
+            ("mcp__rein__rein__memory_update", GatedTool::Update),
+            ("mcp__rein__memory_remember", GatedTool::Remember),
+            ("mcp__h4rn__rein__memory_remember", GatedTool::Remember),
+            // OpenCode: `<server>_<hub name>`.
+            ("rein_rein__memory_remember", GatedTool::Remember),
+            ("rein_rein__memory_update", GatedTool::Update),
+            ("h4rn_rein__memory_update", GatedTool::Update),
+            ("Rein_Rein__Memory_Remember", GatedTool::Remember),
+            // The hub's own name, OpenCode's bare spelling and an ACP title.
+            ("rein__memory_remember", GatedTool::Remember),
+            ("rein_memory_update", GatedTool::Update),
+            ("memory_remember", GatedTool::Remember),
+        ] {
+            assert_eq!(gated_call(&tool("x", name)), Some(gated), "{name}");
+        }
+        for name in [
+            "rein_rein__memory_search",
+            "rein_other__memory_remember",
+            "rein_rein__other__memory_remember",
+            "other_rein__memory_remember",
+            "mcp__other__memory_remember",
+            "mcp__rein__other__memory_remember",
+        ] {
+            assert_eq!(gated_call(&tool("x", name)), None, "{name}");
+        }
+    }
+
+    /// OpenCode names rein's tools `rein_rein__…`: a clean turn's remember
+    /// is not external, and one after an upstream tool behind rein is (N1).
+    #[tokio::test]
+    async fn an_opencode_remember_in_a_clean_turn_is_not_external() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_oc");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(&thread, &call(&thread, &turn, tool("t1", "read")));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "rein_rein__memory_search")),
+        );
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t3", "rein_rein__memory_remember")),
+        );
+        assert!(
+            !reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                .await,
+            "a clean OpenCode turn saves active"
+        );
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t4", "rein_rein__memory_update")),
+        );
+        assert!(
+            !reader
+                .external(&thread, Some(&turn), GatedTool::Update, EXTERNAL_WAIT)
+                .await
+        );
+
+        let turn = TurnId::new("tu_2");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t5", "rein_github__list")),
+        );
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t6", "rein_rein__memory_remember")),
+        );
+        assert!(
+            reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                .await,
+            "an upstream tool behind rein is external content"
+        );
     }
 
     #[tokio::test]

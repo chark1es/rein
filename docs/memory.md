@@ -244,6 +244,11 @@ title index, withdrawals and every tool answer: a held note is left out of `memo
 leaves out each older version (or reason) that holds a live value. Every tool answer then takes a
 last `rein_core::secrets::mask_all` pass (the redactor, the live values and `detect`), the one
 masking helper for text that leaves rein. A hit is held back and noted in Settings → Memory.
+A note whose newer version from another computer was quarantined is held back from models the
+same way (its row holds a revision that is no longer current): no tier sends it, an earlier
+delivery is withdrawn, `memory_search` and `memory_list` leave it out and `memory_get` refuses it,
+while the Memory page still lists it. Entering quarantine invalidates any block already prepared
+with it.
 
 ## What a turn receives
 
@@ -281,7 +286,10 @@ own token budget (a note that does not fit is skipped, never cut):
   check a note", and the rest follow on the next message. Each line goes once per conversation:
   a restart or compaction of the same conversation does not repeat it. Rows P1 put in Claude's
   appended prompt before this change count too. A native fork inherits what its source's
-  conversation was shown up to the fork point, so withdrawals and Start them fresh reach it; a
+  conversation was shown in the turns up to the fork point, so withdrawals and Start them fresh
+  reach it; each delivery belongs to the turn it went with (not to a time, so a turn interrupted
+  right after its prompt was taken keeps its delivery), the fork waits for rows still being
+  written, and rows from before turns were recorded count up to the fork's last copied item. A
   fork that falls back to a fresh conversation starts counting again.
 
 Budgets are capped at 5 % of the model's context window when the harness reports one. A session

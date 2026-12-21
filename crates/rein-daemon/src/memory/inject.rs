@@ -187,17 +187,22 @@ pub trait MemoryContextSource: Send + Sync {
     }
 
     /// A native fork of `from` was made as `to`, continuing `from`'s
-    /// provider conversation through `until`: `to` inherits what that
-    /// conversation was shown since `since`, so withdrawals and Start them
-    /// fresh reach it (ADR-243).
+    /// provider conversation through `turns` (the source's turns up to and
+    /// including the fork point): `to` inherits what that conversation was
+    /// shown in those turns since `since`, so withdrawals and Start them
+    /// fresh reach it (ADR-243). Membership is each delivery's own turn;
+    /// a delivery recorded without one counts when it is no later than
+    /// `untagged_until`. Deliveries of `from` still being recorded are
+    /// waited for first (final council B7).
     async fn inherit_deliveries(
         &self,
         from: &ThreadId,
         to: &ThreadId,
         since: Option<DateTime<Utc>>,
-        until: DateTime<Utc>,
+        turns: &[TurnId],
+        untagged_until: DateTime<Utc>,
     ) {
-        let _ = (from, to, since, until);
+        let _ = (from, to, since, turns, untagged_until);
     }
 
     /// Whether Claude Code sessions rein starts run without Claude's own
