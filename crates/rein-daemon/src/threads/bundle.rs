@@ -88,14 +88,30 @@ pub(super) fn is_plain(text: &str) -> bool {
 }
 
 /// The instruction slot of the next plain prompt (DESIGN §6.4 rules a–c),
-/// from the live session's own answer and the conversation's record.
+/// from the live session's own answer and the conversation's record, for a
+/// harness whose display guidance reaches it through MCP.
+#[cfg(test)]
 pub(super) fn instruction_slot(
     delivery: &InstructionDelivery,
     applied: bool,
     current: &Composed,
     session_key: &str,
 ) -> Option<String> {
-    crate::instructions::decide(delivery, applied, current, session_key)
+    instruction_slot_for(delivery, applied, current, session_key, false)
+}
+
+/// [`instruction_slot`] for a session of a known harness: a Claude Code
+/// session whose instructions file failed has no other route for rein core
+/// (its MCP hub sends the intro alone), so the block goes even when it
+/// carries rein core alone ([`crate::instructions::decide_for`]).
+pub(super) fn instruction_slot_for(
+    delivery: &InstructionDelivery,
+    applied: bool,
+    current: &Composed,
+    session_key: &str,
+    claude: bool,
+) -> Option<String> {
+    crate::instructions::decide_for(delivery, applied, current, session_key, claude && !applied)
         .map(|prefix| crate::instructions::prefix_text(prefix, current))
 }
 
@@ -228,7 +244,10 @@ pub(super) struct Launch<'a> {
 ///
 /// - Every harness but Claude Code: a channel that replaces what the
 ///   conversation held (ADR-244) leaves a resumed conversation on the launch
-///   block, as a fresh one is.
+///   block, as a fresh one is. A block a message gave it that is not the
+///   launch block is still in its history, later than the launch marker
+///   (or with no marker at all), so the next plain message says which block
+///   is current ([`InstructionDelivery::launched`]).
 /// - Claude Code: its resumed conversation replays the prompt its first
 ///   request recorded unless the spawn used snapshot-off (ADR-243, DL-62),
 ///   which [`snapshot_launched`] decides from the record as it was before
@@ -260,8 +279,11 @@ pub(super) fn snapshot_launched(
         delivery.snapshot_fp = delivery.effective_fp.clone();
         return;
     }
-    if delivery.snapshot_fp.is_none() {
-        // A conversation from before ADR-243 held its record here.
+    if delivery.snapshot_fp.is_none() && !delivery.snapshot_off {
+        // A conversation from before ADR-243 held its record here. Once a
+        // spawn used snapshot-off, `effective_fp` is that launch's block, not
+        // the record: an unknown record stays unknown until a real one is
+        // established (a compaction).
         delivery.snapshot_fp = delivery.effective_fp.clone();
     }
     if snapshot_off {
@@ -534,6 +556,156 @@ mod tests {
         record_launch(&mut claude, true, launch(&x.fp, true, false));
         record_launch(&mut claude, true, launch(&y.fp, false, true));
         assert_eq!(claude.effective_fp.as_deref(), Some(x.fp.as_str()));
+    }
+
+    fn replacing(fp: &str, fresh: bool) -> Launch<'_> {
+        Launch {
+            fp: Some(fp),
+            applied: true,
+            fresh,
+            replaces: true,
+            snapshot_off: false,
+        }
+    }
+
+    /// Council A P1-1 / A8: an update sent in a message is later in the
+    /// conversation than a resumed channel's launch block (Codex dedupes an
+    /// identical set, OpenCode's unchanged entry adds nothing, Antigravity's
+    /// resume value leaves no marker), so a resume on another block keeps it
+    /// and the next plain message says which block is current.
+    #[test]
+    fn a_resumed_replacing_channel_keeps_an_in_band_update_of_another_block() {
+        let x = composed(Some("X"));
+        let y = composed(Some("Y"));
+        let z = composed(Some("Z"));
+        // Codex/OpenCode revert: X at launch, Y in a message, back to X, restart.
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, replacing(&x.fp, true));
+        delivery.delivered(&y.fp, "k1", true);
+        record_launch(&mut delivery, false, replacing(&x.fp, false));
+        let update = instruction_slot(&delivery, true, &x, "k2").expect("an update");
+        assert!(update.starts_with("<rein_instructions_update"), "{update}");
+        assert!(update.contains('X'));
+        delivery.delivered(&x.fp, "k2", true);
+        assert_eq!(instruction_slot(&delivery, true, &x, "k2"), None);
+        // Settled: the next resume on X needs nothing.
+        record_launch(&mut delivery, false, replacing(&x.fp, false));
+        assert_eq!(instruction_slot(&delivery, true, &x, "k3"), None);
+
+        // Antigravity: X at launch, Y in a message, Z current at restart.
+        let mut acp = InstructionDelivery::default();
+        record_launch(&mut acp, false, replacing(&x.fp, true));
+        acp.delivered(&y.fp, "k1", true);
+        record_launch(&mut acp, false, replacing(&z.fp, false));
+        let update = instruction_slot(&acp, true, &z, "k2").expect("an update");
+        assert!(update.contains('Z'), "{update}");
+
+        // A message that gave the launch block itself is settled by it.
+        let mut same = InstructionDelivery::default();
+        record_launch(&mut same, false, replacing(&x.fp, true));
+        same.delivered(&y.fp, "k1", true);
+        record_launch(&mut same, false, replacing(&y.fp, false));
+        assert_eq!(instruction_slot(&same, true, &y, "k2"), None);
+        assert_eq!(same.update_sent, None);
+    }
+
+    /// Council A A5: a session whose channel is gone (an entry whose
+    /// replacement failed, a downgraded CLI) withdraws a deleted layer the
+    /// channel had delivered, once, and a restart keeps it settled.
+    #[test]
+    fn losing_the_channel_still_withdraws_a_block_it_delivered() {
+        let x = composed(Some("X"));
+        let empty = composed(None);
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, replacing(&x.fp, true));
+        // The layer is cleared and the resumed session's PUT fails.
+        record_launch(
+            &mut delivery,
+            false,
+            Launch {
+                fp: Some(&empty.fp),
+                applied: false,
+                fresh: false,
+                replaces: false,
+                snapshot_off: false,
+            },
+        );
+        let update = instruction_slot(&delivery, false, &empty, "k1").expect("a withdrawal");
+        assert!(
+            update.contains("<rein_instructions scope=\"global\"/>"),
+            "{update}"
+        );
+        delivery.delivered(&empty.fp, "k1", false);
+        assert_eq!(instruction_slot(&delivery, false, &empty, "k1"), None);
+        assert_eq!(instruction_slot(&delivery, false, &empty, "k2"), None);
+        // A restart whose channel works again needs nothing either.
+        record_launch(&mut delivery, false, replacing(&empty.fp, false));
+        assert_eq!(instruction_slot(&delivery, true, &empty, "k3"), None);
+        // The channel delivered the current block: nothing to say without it.
+        let mut current = InstructionDelivery::default();
+        record_launch(&mut current, false, replacing(&x.fp, true));
+        assert_eq!(instruction_slot(&current, false, &x, "k"), None);
+    }
+
+    /// Council A P2-1: a Claude session whose append failed gets rein core
+    /// in its first message (no other route carries it), and a resumed one
+    /// replaying another snapshot gets the update form.
+    #[test]
+    fn a_claude_session_without_its_append_gets_core_and_a_resumed_one_an_update() {
+        let empty = composed(None);
+        let fresh = InstructionDelivery::default();
+        let first = instruction_slot_for(&fresh, false, &empty, "k", true).expect("core");
+        assert!(first.starts_with("<rein_instructions>\n"), "{first}");
+        // Any other harness keeps its display guidance in MCP.
+        assert_eq!(instruction_slot_for(&fresh, false, &empty, "k", false), None);
+        // Resumed on snapshot X, the append failed, the layers were emptied.
+        let x = composed(Some("X"));
+        let mut resumed = InstructionDelivery::default();
+        resumed.launched(Some(&x.fp), true, true);
+        snapshot_launched(&mut resumed, true, false);
+        resumed.launched(Some(&empty.fp), false, false);
+        snapshot_launched(&mut resumed, false, false);
+        let update = instruction_slot_for(&resumed, false, &empty, "k2", true).expect("update");
+        assert!(update.starts_with("<rein_instructions_update"), "{update}");
+    }
+
+    /// Council A A7: a legacy thread (no record) resumed with snapshot-off,
+    /// then on a CLI without it, replays its unknown first record: the
+    /// update fires once instead of the launch block counting as the record.
+    #[test]
+    fn a_legacy_record_stays_unknown_after_a_snapshot_off_spawn() {
+        let y = composed(Some("Y"));
+        let mut delivery = InstructionDelivery::default();
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, true);
+        assert_eq!(delivery.snapshot_fp, None);
+        assert_eq!(instruction_slot(&delivery, true, &y, "k1"), None);
+        // Downgraded: no flag, so the CLI replays the unknown record.
+        delivery.launched(Some(&y.fp), true, false);
+        snapshot_launched(&mut delivery, false, false);
+        assert_eq!(delivery.snapshot_fp, None);
+        assert_eq!(delivery.effective_fp, None);
+        assert!(instruction_slot(&delivery, true, &y, "k2").is_some());
+        delivery.delivered(&y.fp, "k2", true);
+        assert_eq!(instruction_slot(&delivery, true, &y, "k2"), None);
+    }
+
+    /// Council A A2/A8: a channel that took a changed block mid-session
+    /// (Codex's set, OpenCode's entry) puts the conversation on it.
+    #[test]
+    fn a_mid_session_refresh_puts_the_conversation_on_the_new_block() {
+        let x = composed(Some("X"));
+        let y = composed(Some("Y"));
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, replacing(&x.fp, true));
+        delivery.delivered(&y.fp, "k1", true);
+        let z = composed(Some("Z"));
+        delivery.refreshed(&z.fp);
+        assert_eq!(instruction_slot(&delivery, true, &z, "k1"), None);
+        // A compaction keeps the running process's (refreshed) block.
+        delivery.compacted();
+        assert_eq!(delivery.effective_fp.as_deref(), Some(z.fp.as_str()));
+        assert_eq!(instruction_slot(&delivery, true, &z, "k2"), None);
     }
 
     #[test]

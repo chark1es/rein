@@ -90,6 +90,7 @@
       "not_inherited": "Desactivado en este proyecto",
       "dropped_for_budget": "Omitido: más del 5 % del contexto del modelo",
       "dropped_secret": "Omitido: parece una credencial",
+      "dropped_invalid": "Omitido: demasiado largo o con caracteres ocultos",
       "not_sent": "No se envía"
     },
     "channel": {

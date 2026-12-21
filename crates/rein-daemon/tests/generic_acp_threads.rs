@@ -1026,3 +1026,84 @@ async fn a_failed_probe_for_a_configuration_that_changed_is_a_conflict() {
         "a superseded failure names the same conflict as a superseded success: {error:?}"
     );
 }
+
+/// Council A A6 / WP05 acceptance: a generic agent without `systemPrompt`
+/// gets the person's instructions with its first plain prompt, once, and
+/// again in the first prompt of the new conversation it opens after a
+/// restart (it can neither load nor resume, so it starts over).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_generic_agent_gets_instructions_first_and_again_after_a_restart_that_starts_over() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("REIN_FIXTURE_NO_RESUME".into(), "1".into());
+    let Some((manager, _agents, data)) = manager_with_agent_env(env).await else {
+        return skip_without_fixture();
+    };
+    let store = rein_memory::MemoryStore::open(data.path().join("memory.db"))
+        .await
+        .expect("memory store");
+    let service = Arc::new(
+        rein_daemon::instructions::InstructionService::open(
+            rein_memory::layers::LayerStore::new(store),
+            "host_test".into(),
+        )
+        .await,
+    );
+    service
+        .put(
+            &rein_protocol::InstructionLayerRef::Global,
+            "Always answer in haiku.",
+            None,
+            0,
+            "person",
+        )
+        .await
+        .expect("save the layer");
+    manager.set_instructions(service);
+    let mut events = manager.subscribe();
+    let thread = create(&manager, workspace.path()).await;
+    let (status, text, _) = next_turn(&mut events, |_| {}).await;
+    assert_eq!(status, TurnStatus::Completed);
+    assert!(
+        text.contains("<rein_instructions>") && text.contains("Always answer in haiku."),
+        "the first plain prompt carries the block: {text:?}"
+    );
+    assert!(text.contains("hello"), "got {text:?}");
+
+    manager
+        .send_message(&thread, "second".into(), Vec::new())
+        .await
+        .expect("send");
+    let (_, text, _) = next_turn(&mut events, |_| {}).await;
+    assert!(text.contains("echo: second"), "got {text:?}");
+    assert!(
+        !text.contains("<rein_instructions"),
+        "the same conversation is not told twice: {text:?}"
+    );
+
+    // The restart reopens the stored id; the agent cannot continue it and
+    // starts a new conversation, which has never seen the block.
+    manager.restart_sessions(&[HarnessKind::Acp]).await;
+    manager
+        .send_message(&thread, "after the restart".into(), Vec::new())
+        .await
+        .expect("send");
+    let (status, text, _) = next_turn(&mut events, |_| {}).await;
+    assert_eq!(status, TurnStatus::Completed);
+    assert!(
+        text.contains("<rein_instructions>") && text.contains("Always answer in haiku."),
+        "the new conversation gets the block again: {text:?}"
+    );
+
+    let starts = std::fs::read_to_string(workspace.path().join(".agy-fixture-sessions"))
+        .expect("the fixture recorded its sessions");
+    assert_eq!(
+        starts.lines().filter(|line| line.starts_with("new")).count(),
+        2,
+        "{starts:?}"
+    );
+    assert!(!starts.contains("load") && !starts.contains("resume"), "{starts:?}");
+
+    manager.shutdown().await;
+}

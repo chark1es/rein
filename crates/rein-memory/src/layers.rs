@@ -129,19 +129,23 @@ pub fn content_hash(body: &str, inherit_global: bool) -> String {
     hasher.finalize().to_hex()[..32].to_owned()
 }
 
+/// One stored row, or `None` for a row this build cannot read: an unknown
+/// scope a newer rein added, or a column of the wrong type (a synced or
+/// hand-edited row). Decoding never panics; a bad row is skipped and the
+/// healthy ones still apply (F25).
 fn row_to_layer(row: &sqlx::sqlite::SqliteRow) -> Option<LayerRow> {
-    let key: String = row.get("layer_id");
-    let revision: i64 = row.get("revision");
-    let updated_at: String = row.get("updated_at");
+    let key: String = row.try_get("layer_id").ok()?;
+    let revision: i64 = row.try_get("revision").ok()?;
+    let updated_at: String = row.try_get("updated_at").ok()?;
     Some(LayerRow {
         id: LayerId::parse(&key)?,
-        body: row.get("body"),
-        inherit_global: row.get::<i64, _>("inherit_global") != 0,
-        local_only: row.get::<i64, _>("local_only") != 0,
+        body: row.try_get("body").ok()?,
+        inherit_global: row.try_get::<i64, _>("inherit_global").ok()? != 0,
+        local_only: row.try_get::<i64, _>("local_only").ok()? != 0,
         revision: u64::try_from(revision).unwrap_or(0),
-        content_hash: row.get("content_hash"),
+        content_hash: row.try_get("content_hash").ok()?,
         updated_at: parse_time(&updated_at),
-        updated_by: row.get("updated_by"),
+        updated_by: row.try_get("updated_by").ok()?,
     })
 }
 
@@ -303,14 +307,17 @@ impl LayerStore {
         .await
         .map_err(store_error)?;
         tx.commit_bookkeeping().await?;
+        // A version this build cannot read is left out of the history.
         Ok(rows
             .iter()
-            .map(|row| LayerRevision {
-                revision: u64::try_from(row.get::<i64, _>("revision")).unwrap_or(0),
-                body: row.get("body"),
-                inherit_global: row.get::<i64, _>("inherit_global") != 0,
-                actor: row.get("actor"),
-                at: parse_time(&row.get::<String, _>("at")),
+            .filter_map(|row| {
+                Some(LayerRevision {
+                    revision: u64::try_from(row.try_get::<i64, _>("revision").ok()?).unwrap_or(0),
+                    body: row.try_get("body").ok()?,
+                    inherit_global: row.try_get::<i64, _>("inherit_global").ok()? != 0,
+                    actor: row.try_get("actor").ok()?,
+                    at: parse_time(&row.try_get::<String, _>("at").ok()?),
+                })
             })
             .collect())
     }
@@ -452,6 +459,36 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .inherit_global
+        );
+    }
+
+    /// F25: a row with a column of the wrong type (a synced or hand-edited
+    /// row) is skipped, never a panic, and the healthy rows still read.
+    #[tokio::test]
+    async fn an_unreadable_row_is_skipped_and_the_others_still_read() {
+        let layers = store().await;
+        layers
+            .put(&LayerId::Global, "Use pnpm.", true, 0, "p", Utc::now())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO prompt_layers (layer_id, scope, project_id, body, inherit_global, \
+             local_only, revision, content_hash, updated_at, updated_by) \
+             VALUES ('project:git:bad', 'project', 'git:bad', 'x', 1, 0, 'not a number', 'h', \
+             '2026-12-21T00:00:00Z', 'p')",
+        )
+        .execute(layers.store.pool())
+        .await
+        .unwrap();
+        let rows = layers.all().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, LayerId::Global);
+        assert_eq!(
+            layers
+                .get(&LayerId::Project("git:bad".into()))
+                .await
+                .unwrap(),
+            None
         );
     }
 
