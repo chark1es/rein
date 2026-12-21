@@ -33,8 +33,11 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
   own address (`http://localhost:5173/`), and an API on another port, a WebSocket, an OAuth
   callback and a CORS allowlist all mean that computer, even when the same port is busy here.
   `https://localhost` works too. A port the thread does not list is refused, never sent to this
-  computer's own server. `0.0.0.0` and `[::]` open as `localhost`. Each computer's pages keep their
-  own cookies and storage, apart from this computer's and other computers'.
+  computer's own server. `0.0.0.0` and `[::]` open as `localhost`, and on a Mac so does any
+  loopback name but `localhost` and `127.0.0.1` (`app.localhost`, `[::1]`), the only two rein can
+  prove go to the thread's computer there. A page opened on a public address (a hosted frontend)
+  reaches the thread's listed `localhost` servers too. Each computer's pages keep their own cookies
+  and storage, apart from this computer's and other computers'.
 - On an older Mac, and for a thread in a WSL distro, a page loads through a local forward of its
   one port instead (ADR-158, ADR-205); the address bar keeps showing `localhost:<port>`, and
   another computer's `https://localhost` does not open (the forward carries plain `http`).
@@ -127,7 +130,8 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   its word (ADR-148). A tab of another computer's thread on Windows or macOS 14+ is the exception for
   `localhost`: all of its page's loopback connections go to that computer (ADR-216), except a
   request a page aims at `0.0.0.0` or `[::]` itself, which on Windows still goes to this computer
-  (the browser blocks most of those).
+  (the browser blocks most of those). On a Mac, an image or script a page loads from
+  `app.localhost` or `[::1]` is not proved to go to that computer.
 - Through another computer's tab, the pages of a person's tabs can reach the servers of any of
   that computer's threads that one of your tabs is showing; an agent's tab reaches only its own
   thread's.

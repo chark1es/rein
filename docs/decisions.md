@@ -16276,8 +16276,19 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   person's listener is kept, with its port, for the app's life. `forward_stop_all` on a page load
   only ends its connections and starts a new event channel (so a stale long poll returns at once),
   because a webview's proxy is fixed when it is made and WebView2 starts one browser per data
-  folder with one set of arguments. An agent's listener stops when its tab closes. The forward
-  commands serve these listeners; `forward_socks` makes one and `forward_answer` answers a request.
+  folder with one set of arguments. An agent's listener stops when its tab closes, and on a page
+  load, which closes every tab: `forward_stop_all` stops it like a forward, so none outlives its
+  tab or holds one of the 32 forward slots. The forward commands serve these listeners;
+  `forward_socks` makes one and `forward_answer` answers a request.
+- **A lost listener is made again.** When the OS takes a listener away (forward event `lost`), the
+  view forgets it and the next tab asks for a new one, on the old port when it is free. WebView2
+  keeps the proxy its browser started with, so on Windows only that port will do: if it is taken,
+  `forward_socks` fails and that computer's tabs use per-page forwards. A Mac sets the proxy per
+  tab, so any free port will do. `browser_open` refuses a tab whose listener is gone with
+  `refused:proxy_gone`, apart from a failed proof (`refused:proxy`), so one lost listener never
+  turns SOCKS off for every computer: the view asks for a new listener once, then uses forwards
+  for that tab. A tab's holders belong to the listener's key, so a listener made again still
+  routes the tabs that held the old one.
 - **Only loopback, only listed ports.** The listener accepts the no-authentication method and the
   CONNECT command only. A request is heard (forward event kind 6, `connect`, with the port) only
   when it names a loopback name or address: `localhost`, `*.localhost`, 127/8, `::1`, and `0.0.0.0`
@@ -16288,14 +16299,21 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   (ADR-158). Otherwise the client hears "not allowed" and the connection ends. The page's bytes flow
   only after the shell writes the success reply, and the daemon's only after the first ack, which
   follows it. An agent's listener is held by its own tab only, so its pages reach only its own
-  thread's servers.
+  thread's servers. The listener's own port is the shell's probe (below) only while a probe runs;
+  at any other time a request for that port number is routed like any other, since a listed server
+  on the thread's computer may use it.
 - **An owner check stands in for authentication.** No SOCKS client of a webview can authenticate,
   so a connection from another OS user's process is refused before its greeting is read. Linux
-  reads `/proc/net/tcp` as before (ADR-205). macOS asks `lsof -nP -iTCP@<peer> -F un`, which without
-  root lists this user's processes only (t3code #41988), within 5 s. Windows reads the peer's
-  owning process from `GetExtendedTcpTable` and compares its token's user SID with this process's.
-  On macOS and Windows a connection whose owner cannot be named is refused. The check runs on the
-  connection's own thread, never the accept loop, and covers plain forwards too.
+  reads `/proc/net/tcp` and `/proc/net/tcp6` (ADR-205). macOS asks `lsof -b -w -nP -iTCP:<peer
+  port> -F un`, which without root lists this user's processes only (t3code #41988), within 5 s.
+  Windows reads the peer's owning process from `GetExtendedTcpTable`, IPv4 and IPv6, and compares
+  its token's user SID with this process's. A dual-stack client (an IPv6 socket dialling
+  `::ffff:127.0.0.1`, as .NET and Java do) reaches the IPv4 listener as `127.0.0.1` but is listed
+  among IPv6 sockets as `::ffff:127.0.0.1`, so both families are searched and an IPv4-mapped
+  address is compared as the IPv4 address it carries. On every platform a connection whose owner
+  cannot be found is refused: Linux used to accept a peer missing from the one table it read, which
+  let another user's dual-stack client in. The check runs on the connection's own thread, never the
+  accept loop, and covers plain forwards too.
 - **WebView2.** A proxied tab gets wry's default arguments plus
   `--proxy-server=socks5://127.0.0.1:<port> --proxy-bypass-list=*,<-loopback>,169.254.0.0/16,fe80::/10`.
   These are t3code's rules: Chromium bypasses loopback by itself and the last matching rule wins, so
@@ -16307,10 +16325,15 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   view hears nothing of it) and gets a SOCKS proxy on its data store, with match domains
   `localhost`, `127.0.0.1`, `::1` and `0.0.0.0` and failover off. Then the shell proves it: the tab
   loads `http://localhost:<listener>/` and `http://127.0.0.1:<listener>/`, and each must reach the
-  listener as a SOCKS request naming that host. A request for the listener's own port is the probe,
-  refused after it is noted; a connection that does not speak SOCKS is a direct hit. A store that
-  passes is not probed again while the app runs. Otherwise the tab is refused with `refused:proxy`
-  and the view uses per-page forwards for the rest of the session. Before macOS 14 the shell says
+  listener as a SOCKS request naming that host. During the probe, a request for the listener's own
+  port is the probe, refused after it is noted, and a connection that does not speak SOCKS is a
+  direct hit. A store that passes is not probed again while the app runs. Otherwise the tab is
+  refused with `refused:proxy` and the view uses per-page forwards for the rest of the session.
+  Only those two names are proved: whether Network.framework's match domains also cover
+  `*.localhost`, other 127/8 addresses or `[::1]` is not, and a miss there would load this Mac's
+  own server. So on a Mac a proxied tab's policy refuses any other loopback host as not forwarded,
+  like `0.0.0.0`, and `browser_capabilities` says `socks_hosts: ["localhost", "127.0.0.1"]`, so
+  the view loads such an address on `localhost` instead. Before macOS 14 the shell says
   `socks: false`.
 - **Profiles per computer.** A person's proxied tab keeps its cookies and storage in its computer's
   own profile (a Windows data folder `browser/remote-<id>`, a macOS data store id), from a stable
@@ -16322,8 +16345,12 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   (the tunnel carries any TCP). Its navigation policy is `proxied`, with the thread's listed ports
   allowed. `0.0.0.0` and `::` are refused as not forwarded, because WebView2's bypass list cannot
   route them, and the view loads the same address on `localhost` instead. An unlisted port is
-  refused as before ("not listed"). While a tab shows a page through its listener it holds its
-  thread there (`holdSocks`), which also keeps the thread's server list fresh.
+  refused as before ("not listed"). A proxied tab holds its thread on its listener (`holdSocks`)
+  for the tab's whole life, whatever page it shows: a hosted frontend opened on a public address
+  may fetch the thread's `localhost` API as much as a page on `localhost` may. The hold also keeps
+  the thread's server list fresh. A tab closed while its listener was being made stops an agent's
+  listener rather than leaving it to nobody. A SOCKS refusal is written before its socket closes,
+  so the browser reads the reply rather than an end.
 - **Not for the Preview frame or the phone.** The Preview tab's frame lives in the app's own
   webview. That webview's own requests must keep reaching rein's local services, and a proxy applies
   to a whole webview (or data store), never one frame, so the frame keeps the per-page forward. An
@@ -16337,19 +16364,26 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   port, an OAuth callback to `localhost:<port>` and a CORS allowlist all mean the thread's
   computer. The page keeps its origin (and its storage) whatever ports are taken here.
 - Every loopback connection of such a tab costs a view round trip to open its tunnel, as a forward's
-  did. On macOS each connection also runs `lsof` (tens of milliseconds); a libproc lookup is a
-  follow-up.
+  did. On macOS each accepted connection, plain forwards included, also runs `lsof`, which walks
+  every process: about 0.1 to 1 s on a busy Mac, with a browser's six or so connections running it
+  at once (`-b -w` keeps it off blocking file-system calls). Past 5 s the connection is refused,
+  and a slow lookup can make the 3 s probe fail and turn SOCKS off for the session. A libproc
+  lookup (`proc_listpids` and `proc_pidfdinfo` over this user's processes) is a follow-up.
 - A page in a person's tab reaches the listed servers of every thread of that computer that a
   person's tab is showing, since they share the listener (all of them run on that computer's
   loopback).
 - Subresources aimed at `0.0.0.0` or `::` still go direct on Windows (Chromium blocks most of them).
-  On macOS a `[::1]` page is not probed. A name that resolves to loopback is refused, never looked
-  up.
+  On macOS a page's subresource on `*.localhost` or `[::1]` goes wherever Network.framework's
+  match domains send it, which the probe does not prove; only top-level loads are rewritten to
+  `localhost`. A name that resolves to loopback is refused, never looked up.
 - WSL threads keep their forwards (ADR-205): their person tabs may still reach an unlisted port
   through this computer's localhost relay, which a SOCKS listener would refuse.
 - Needs device tests: WebView2's bypass list and a two-port page; WKWebView's proxy on macOS 14 and
-  15 (match domains for `localhost` and IP literals, the probe, failover off); the owner checks on a
-  Mac and on Windows; a page reload while a proxied tab is open.
+  15 (match domains for `localhost` and IP literals, the probe, failover off); whether a Mac's match
+  domains cover `app.localhost` and `[::1]` (top-level loads of them should come back as
+  `localhost`); the owner checks on a Mac and on Windows, including a dual-stack client (PowerShell
+  7 `Invoke-WebRequest`); `lsof` timing on a busy Mac; a page reload while a person's and an
+  agent's proxied tab are open. The owner checks' unit tests now run on Windows and macOS in CI.
 
 ## ADR-218: Relay sockets never wait on the database, and close when their sign-in ends
 

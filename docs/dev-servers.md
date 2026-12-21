@@ -107,8 +107,10 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   outlives a dropped connection: the page's next request opens a new tunnel on the new
   connection, and a connection that is only degraded (same encrypted session, path coming back)
   keeps its open sockets. Any program of yours on your device can connect to a forward's port while
-  it is open, the same as with `ssh -L`. A connection from another user's process is refused on
-  Linux, macOS and Windows (ADR-216); the phone does not check. The same-port check runs only when the
+  it is open, the same as with `ssh -L`, including programs whose sockets speak IPv6 and IPv4 at
+  once (PowerShell 7, Java). A connection from another user's process, or one whose owner rein
+  cannot find, is refused on Linux, macOS and Windows (ADR-216); the phone does not check. On macOS
+  that check runs `lsof` for each connection, which can take up to a second on a busy Mac. The same-port check runs only when the
   forward starts: on macOS a server on this device that starts later on that port (one that sets
   `SO_REUSEADDR`, or listens only on `::1`) can still take `localhost:<port>` from the forward.
 - If the operating system takes a forward's listener away (a phone app in the background) or the
