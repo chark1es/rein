@@ -669,35 +669,66 @@ impl HarnessSession for OpenCodeSession {
         decision: ApprovalDecision,
         option_id: Option<&str>,
     ) -> Result<(), HarnessError> {
-        self.ensure_open()?;
+        // Nothing is sent on these: the answer certainly did not arrive.
+        self.ensure_open().map_err(|_| HarnessError::NotSent {
+            harness: self.kind,
+            message: "session is shut down".into(),
+        })?;
         let session_id = self
             .current_session_id()
-            .ok_or_else(|| HarnessError::Transport {
+            .ok_or_else(|| HarnessError::NotSent {
                 harness: self.kind,
                 message: "opencode session has no id".into(),
             })?;
         // A subagent's permission is answered on its own session.
-        let session_id = lock(&self.subagents)
+        let child = lock(&self.subagents)
             .approval_session(approval_id)
-            .map(str::to_owned)
-            .unwrap_or(session_id);
+            .map(str::to_owned);
+        let asker = child.clone().unwrap_or(session_id);
         let reply = permission_decision(decision, option_id);
-        let response = self
+        // OpenCode confirms a reply on its event stream, which can come before
+        // the reply's own response, or instead of one that timed out. While
+        // the reply is out, such a confirmation is this reply's.
+        if child.is_some() {
+            lock(&self.subagents).note_answering(approval_id);
+        } else {
+            lock(&self.parser).note_answering(approval_id);
+        }
+        let sent = self
             .http
             .post(format!(
-                "{}/api/session/{session_id}/permission/{approval_id}/reply",
+                "{}/api/session/{asker}/permission/{approval_id}/reply",
                 self.base_url
             ))
             .basic_auth("opencode", Some(&self.password))
             .timeout(CONTROL_TIMEOUT)
             .json(&json!({ "decision": reply }))
             .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: self.kind,
-                message: format!("opencode permission reply failed: {error}"),
-            })?;
-        ensure_success(response, "permission reply", self.kind).await?;
+            .await;
+        let (outcome, in_transit) = match sent {
+            Ok(response) => (
+                ensure_success(response, "permission reply", self.kind)
+                    .await
+                    .map(|_| ()),
+                false,
+            ),
+            Err(error) => (
+                Err(control_send_error(self.kind, "permission reply", &error)),
+                true,
+            ),
+        };
+        let confirmed = if child.is_some() {
+            lock(&self.subagents).finish_answering(approval_id)
+        } else {
+            lock(&self.parser).finish_answering(approval_id)
+        };
+        match outcome {
+            Ok(()) => {}
+            // The reply's response was lost (a timeout, a reset), but OpenCode
+            // said on its stream that it took the answer.
+            Err(_) if in_transit && confirmed => {}
+            Err(error) => return Err(error),
+        }
         // OpenCode confirms with `permission.replied`; until then, remember
         // which request this was, so only it is retired.
         lock(&self.subagents).note_replied(approval_id);
@@ -1481,6 +1512,25 @@ async fn wait_ready(
     }
 }
 
+/// A control POST (an approval reply) that failed in transit. A connection
+/// that never opened cannot have delivered it ([`HarnessError::NotSent`]);
+/// any later failure, such as a response that never came, leaves it unclear
+/// whether OpenCode took it ([`HarnessError::Transport`], which the daemon
+/// reports as "may not have reached", ADR-210).
+fn control_send_error(kind: HarnessKind, operation: &str, error: &reqwest::Error) -> HarnessError {
+    if error.is_connect() {
+        HarnessError::NotSent {
+            harness: kind,
+            message: format!("opencode {operation} was not sent: {error}"),
+        }
+    } else {
+        HarnessError::Transport {
+            harness: kind,
+            message: format!("opencode {operation} may not have reached opencode: {error}"),
+        }
+    }
+}
+
 /// A prompt POST that failed in transit. A connection that never opened
 /// cannot have delivered the prompt, so the daemon may put it back; any
 /// later failure (a timeout, a reset after the body was written) leaves the
@@ -2255,6 +2305,117 @@ mod tests {
             started.elapsed() <= CONTROL_TIMEOUT + Duration::from_secs(1),
             "waited {:?}",
             started.elapsed()
+        );
+    }
+
+    fn withdrawn(events: &[HarnessEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Raises `id` as one of the session's own approvals.
+    fn ask(session: &OpenCodeSession, id: &str) {
+        let asked = route_value(
+            &session.parser,
+            &session.subagents,
+            &json!({"type":"permission.asked","data":{"sessionID":"ses_test","id":id,
+                "action":"shell","resources":["ls"]}}),
+        );
+        assert!(
+            asked
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ApprovalRequested { .. })),
+            "{asked:?}"
+        );
+    }
+
+    fn replied(session_parser: &Arc<Mutex<OpenCodeParser>>, subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>, id: &str) -> Vec<HarnessEvent> {
+        route_value(
+            session_parser,
+            subagents,
+            &json!({"type":"permission.replied","data":{"sessionID":"ses_test","requestID":id,"reply":"once"}}),
+        )
+    }
+
+    /// OpenCode takes the reply and confirms it on its event stream, but the
+    /// reply's response headers never come back before the deadline. The
+    /// confirmation makes it an answer that landed: no failure, no
+    /// withdrawal.
+    #[tokio::test]
+    async fn a_reply_confirmed_live_while_its_headers_are_late_is_taken() {
+        let (url, listener) = silent_server().await;
+        let mut session = test_session(url);
+        ask(&session, "per_1");
+        let (parser, subagents) = (session.parser.clone(), session.subagents.clone());
+        let answering = tokio::spawn(async move {
+            let answered = session
+                .respond_approval("per_1", ApprovalDecision::Approve, None)
+                .await;
+            (session, answered)
+        });
+        // The reply reached the server, which holds its headers back.
+        let (mut socket, _) = listener.accept().await.expect("the reply arrives");
+        let mut request = [0_u8; 1_024];
+        let read = tokio::io::AsyncReadExt::read(&mut socket, &mut request)
+            .await
+            .expect("read the reply");
+        assert!(read > 0);
+        let confirmed = replied(&parser, &subagents, "per_1");
+        assert!(withdrawn(&confirmed).is_empty(), "rein's own reply landed: {confirmed:?}");
+
+        let (_session, answered) = answering.await.expect("answer task");
+        assert!(answered.is_ok(), "{answered:?}");
+        drop(socket);
+    }
+
+    /// The reply's response is lost with no confirmation: it may or may not
+    /// have reached OpenCode, which the daemon reports as unclear (ADR-210),
+    /// not as a failure. When OpenCode confirms it later, the card comes down.
+    #[tokio::test]
+    async fn a_lost_reply_is_unclear_and_a_late_confirmation_withdraws_the_card() {
+        let (url, listener) = silent_server().await;
+        let mut session = test_session(url);
+        ask(&session, "per_2");
+        let (parser, subagents) = (session.parser.clone(), session.subagents.clone());
+        let answering = tokio::spawn(async move {
+            let answered = session
+                .respond_approval("per_2", ApprovalDecision::Approve, None)
+                .await;
+            (session, answered)
+        });
+        let (mut socket, _) = listener.accept().await.expect("the reply arrives");
+        let mut request = [0_u8; 1_024];
+        let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+        // The server goes away without answering.
+        drop(socket);
+        let (_session, answered) = answering.await.expect("answer task");
+        assert!(
+            matches!(answered, Err(HarnessError::Transport { .. })),
+            "{answered:?}"
+        );
+
+        let late = replied(&parser, &subagents, "per_2");
+        assert_eq!(withdrawn(&late), ["per_2"]);
+    }
+
+    /// A reply that never left (nothing listens) is definitely not sent.
+    #[tokio::test]
+    async fn a_reply_that_cannot_connect_is_not_sent() {
+        let (url, listener) = silent_server().await;
+        drop(listener);
+        let mut session = test_session(url);
+        ask(&session, "per_3");
+        let answered = session
+            .respond_approval("per_3", ApprovalDecision::Approve, None)
+            .await;
+        assert!(
+            matches!(answered, Err(HarnessError::NotSent { .. })),
+            "{answered:?}"
         );
     }
 

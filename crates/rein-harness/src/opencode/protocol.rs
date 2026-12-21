@@ -107,6 +107,12 @@ pub struct OpenCodeParser {
     wants_reconcile: bool,
     /// The session's own approvals shown and not yet answered.
     open_approvals: HashSet<String>,
+    /// Own approvals whose reply rein is sending right now.
+    answering: HashSet<String>,
+    /// Of those, the ones OpenCode confirmed (`permission.replied`) while the
+    /// reply was still on its way: it took the answer, whatever the reply's
+    /// response says.
+    confirmed: HashSet<String>,
     /// Every approval id raised so far, so a reconcile never asks twice.
     seen_approvals: HashSet<String>,
     limit_seen: bool,
@@ -156,6 +162,8 @@ impl OpenCodeParser {
             execution_seen: false,
             wants_reconcile: false,
             open_approvals: HashSet::new(),
+            answering: HashSet::new(),
+            confirmed: HashSet::new(),
             seen_approvals: HashSet::new(),
             admission: Default::default(),
             limit_seen: false,
@@ -364,6 +372,20 @@ impl OpenCodeParser {
         self.open_approvals.remove(approval_id);
     }
 
+    /// rein is sending its reply to an approval: a `permission.replied` that
+    /// arrives meanwhile confirms that reply instead of withdrawing the card.
+    pub(super) fn note_answering(&mut self, approval_id: &str) {
+        self.confirmed.remove(approval_id);
+        self.answering.insert(approval_id.to_owned());
+    }
+
+    /// The reply came back (or gave up). Returns whether OpenCode confirmed
+    /// it on its event stream in the meantime.
+    pub(super) fn finish_answering(&mut self, approval_id: &str) -> bool {
+        self.answering.remove(approval_id);
+        self.confirmed.remove(approval_id)
+    }
+
     /// Withdraws the approvals that were open before a reconcile read
     /// OpenCode's list (`before`), are still open, and OpenCode no longer
     /// lists. One raised after the read started is kept.
@@ -512,13 +534,25 @@ impl OpenCodeParser {
             "session.tool.failed" => self.on_tool_finished(data, true),
             "permission.asked" => self.on_permission_asked(data),
             "permission.replied" => {
+                let mut events = Vec::new();
                 for key in ["requestID", "permissionID", "id"] {
                     if let Some(id) = data[key].as_str() {
-                        self.open_approvals.remove(id);
+                        let open = self.open_approvals.remove(id);
+                        if self.answering.contains(id) {
+                            // The reply rein is sending landed.
+                            self.confirmed.insert(id.to_owned());
+                        } else if open {
+                            // Settled without a reply rein saw go through: one
+                            // that timed out but landed, or an answer from
+                            // OpenCode's own UI. The card comes down.
+                            events.push(HarnessEvent::ApprovalWithdrawn {
+                                approval_id: id.to_owned(),
+                            });
+                        }
                     }
                 }
                 self.state = AgentState::Thinking;
-                Vec::new()
+                events
             }
             "session.usage.updated" => {
                 self.note_usage(data);
