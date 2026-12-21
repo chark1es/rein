@@ -583,11 +583,16 @@ impl ServerSession {
         self.active_path = Some(path);
         self.layer.on_record(record, now_ms)?;
         // Uncompressed frames are bounded by the receive window already, so
-        // the daemon hands on everything in order at once.
+        // the daemon hands on everything in order at once. A drain stops at
+        // its byte budget, and only taking the deliveries resets it, so take
+        // them between drains: otherwise a gap that closes over more than
+        // one budget would never stop draining.
+        let mut out = self.layer.take_deliveries();
         while self.layer.has_ready() {
             self.layer.drain_ready()?;
+            out.append(&mut self.layer.take_deliveries());
         }
-        Ok(self.layer.take_deliveries())
+        Ok(out)
     }
 
     /// Queues one outgoing frame.
@@ -766,6 +771,54 @@ mod tests {
         session.attach(1, 1, 1, 0).unwrap();
         let frames = session.on_record(1, record, 0).unwrap();
         assert_eq!(frames, vec![AppFrame::text("hello")]);
+    }
+
+    #[test]
+    fn a_gap_closing_over_more_than_one_drain_budget_delivers_everything_in_order() {
+        use crate::session::MAX_DRAIN_BYTES;
+        // Plain frames well past one drain budget wait behind a missing
+        // first record; the daemon must hand them all on when it arrives
+        // rather than spin on a drain that stopped at its budget.
+        let len = 48 * 1024;
+        let frames = (MAX_DRAIN_BYTES / len + 20) as u64;
+        assert!(frames as usize * len > MAX_DRAIN_BYTES + crate::DEFAULT_MAX_FRAME_BYTES);
+        let record = |seq: u64| {
+            let mut payload = format!("{seq:06}").into_bytes();
+            payload.resize(len, b'x');
+            Incoming {
+                kind: IncomingKind::Data,
+                binary: true,
+                compressed: false,
+                msg_id: seq,
+                frag_index: 0,
+                frag_last: true,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+                payload,
+            }
+        };
+        let mut session = ServerSession::with_token([3u8; SESSION_ID_LEN], [1u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        for seq in 2..=frames {
+            assert!(session.on_record(1, record(seq), 0).unwrap().is_empty());
+        }
+        // On a thread with a deadline, so a spin fails the test instead of
+        // hanging the run.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(session.on_record(1, record(1), 0));
+        });
+        let delivered = result
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("on_record returned")
+            .unwrap();
+        assert_eq!(delivered.len() as u64, frames);
+        for (index, frame) in delivered.iter().enumerate() {
+            assert!(frame.binary);
+            assert_eq!(frame.payload.len(), len);
+            assert_eq!(&frame.payload[..6], format!("{:06}", index + 1).as_bytes());
+        }
     }
 
     #[test]
