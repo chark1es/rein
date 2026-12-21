@@ -49,6 +49,12 @@ pub(super) struct CheckpointMark {
     pub fresh: bool,
 }
 
+/// Why a harness compaction the agent's session left open ended.
+pub(super) const SESSION_ENDED: &str = "the agent's session ended before the compaction finished";
+
+/// Why a harness compaction a daemon restart cut short ended.
+pub(super) const DAEMON_RESTARTED: &str = "the daemon restarted while the compaction was running";
+
 /// How long the next plain message waits for a checkpoint still being built
 /// in the background before it builds one itself (git has its own bound
 /// inside the build).
@@ -218,6 +224,23 @@ fn rewind_cuts(events: &[WireEvent], bound: Option<&TurnId>) -> Vec<String> {
         .collect()
 }
 
+/// The events that end every harness compaction `events` still show
+/// running, for a daemon restart: each is stopped now, with the reason. A
+/// record is open only in the daemon that saw it start, so after a restart
+/// nothing else would ever close it.
+pub(super) fn stopped_by_restart(events: &[WireEvent], now: DateTime<Utc>) -> Vec<Event> {
+    visible_records(events)
+        .into_iter()
+        .filter(|record| record.status == CompactionStatus::Running)
+        .map(|mut record| {
+            record.status = CompactionStatus::Stopped;
+            record.error = Some(DAEMON_RESTARTED.to_owned());
+            record.ended_at = Some(now);
+            updated(&record)
+        })
+        .collect()
+}
+
 /// The latest record that cut the conversation (completed), of `records`.
 fn latest_cut(records: Vec<CompactionRecord>) -> Option<CompactionRecord> {
     records
@@ -345,6 +368,39 @@ impl Inner {
         if let Some((turn_id, _)) = &turn {
             record.compaction.reported_turn = Some(turn_id.clone());
         }
+        if report.phase == CompactionStatus::Running {
+            // One record is open at a time, so whatever ends it ends every
+            // start. A repeat start of the same turn's compaction (Claude
+            // reports Running for each compacting status) is the same
+            // operation: it keeps the open record. One open for another turn
+            // (or between turns, now inside one) never got its end: it is
+            // closed before the new one opens.
+            let this_turn = turn.as_ref().map(|(turn_id, _)| turn_id.clone());
+            let open_turn = record
+                .compaction
+                .running
+                .as_ref()
+                .map(|running| running.turn_id.clone());
+            match open_turn {
+                Some(open_turn) if open_turn == this_turn => {
+                    if let Some(running) = record.compaction.running.as_mut()
+                        && report.pre_tokens.is_some()
+                        && running.pre_tokens != report.pre_tokens
+                    {
+                        running.pre_tokens = report.pre_tokens;
+                        wire.push(updated(running));
+                    }
+                    return None;
+                }
+                Some(_) => wire.extend(self.close_running_compaction(
+                    record,
+                    CompactionStatus::Failed,
+                    Some("another compaction started before this one ended"),
+                    now,
+                )),
+                None => {}
+            }
+        }
         // A `/compact` rein sent because a prompt did not fit is an
         // overflow, whatever the harness calls it.
         let trigger = if record.compaction.overflow.is_some() {
@@ -374,8 +430,6 @@ impl Inner {
             ended_at: None,
         };
         if report.phase == CompactionStatus::Running {
-            // A second start without an end replaces the first: the harness
-            // never reports two at once.
             let started = fresh_record(CompactionStatus::Running);
             record.compaction.running = Some(started.clone());
             record.compaction.cut = false;

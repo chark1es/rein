@@ -17646,6 +17646,15 @@ impl ThreadManager {
                         record.meta.restart.interrupted = before;
                     }
                 }
+                // A compaction its session reported between turns has no
+                // turn to settle it: it ends with the session, here.
+                self.inner
+                    .close_running_compaction_now(
+                        &mut record,
+                        rein_protocol::CompactionStatus::Stopped,
+                        Some(checkpoints::SESSION_ENDED),
+                    )
+                    .await;
                 let thread_id = record.meta.thread_id.clone();
                 // `detach_session` is the one place that stops the pump.
                 let mut sessions = Vec::new();
@@ -20424,6 +20433,16 @@ impl Inner {
                         goal_continues: false,
                     });
                     record.last_turn_id = Some(turn_id);
+                }
+                // Every harness compaction still running ended with the old
+                // daemon's agents. This daemon never saw it start, so nothing
+                // else would close it: it is stopped with the turn, in the
+                // same append (ADR-245).
+                match self.journal.read_wire_since(&record.meta.thread_id, 0).await {
+                    Ok(events) => wire.extend(checkpoints::stopped_by_restart(&events, now)),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not close a compaction a restart cut short");
+                    }
                 }
                 domain.push(ThreadEvent::HostLost { at: now });
                 self.emit(&mut record, domain, wire).await?;
@@ -26218,6 +26237,14 @@ impl Inner {
                         // reading this session's stream for the exit report.
                         record.mark_session_dying(generation);
                         record.hold_idle_transport_report(generation, &turn_id, message, retryable);
+                        // A compaction it reported between turns ends with it:
+                        // no turn settles to close it.
+                        wire.extend(self.close_running_compaction(
+                            &mut record,
+                            rein_protocol::CompactionStatus::Failed,
+                            Some(checkpoints::SESSION_ENDED),
+                            now,
+                        ));
                         dying = true;
                         match kind {
                             // The process-exit report is the specific account
@@ -26479,6 +26506,15 @@ impl Inner {
                 false
             }
         };
+        // A compaction the session left open ends with it: one it reported
+        // between turns, which no settlement closes, or any the settlement
+        // above did not own.
+        self.close_running_compaction_now(
+            record,
+            rein_protocol::CompactionStatus::Failed,
+            Some(checkpoints::SESSION_ENDED),
+        )
+        .await;
         if !has_turn && let Some(report) = idle {
             // The session's stream ended with no turn to blame, so this is
             // the row for the idle transport death: the generic close
