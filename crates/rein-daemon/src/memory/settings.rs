@@ -119,6 +119,9 @@ impl MemorySettingsStore {
         if let Some(review) = update.review_agent_project_memories {
             next.review_agent_project_memories = review;
         }
+        if let Some(replace) = update.replace_claude_auto_memory {
+            next.replace_claude_auto_memory = Some(replace);
+        }
         let bytes = serde_json::to_vec_pretty(&next)
             .map_err(|error| format!("could not encode memory settings: {error}"))?;
         write_atomic(&self.path, &bytes)?;
@@ -200,6 +203,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), b"{not json").unwrap();
         assert!(!MemorySettingsStore::open(dir.path()).enabled());
+    }
+
+    #[test]
+    fn the_claude_auto_memory_answer_is_unset_until_given_and_then_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySettingsStore::open(dir.path());
+        assert_eq!(store.get().replace_claude_auto_memory, None);
+        store
+            .update(&MemorySettingsUpdate {
+                replace_claude_auto_memory: Some(true),
+                ..MemorySettingsUpdate::default()
+            })
+            .unwrap();
+        // Another change keeps the answer.
+        store
+            .update(&MemorySettingsUpdate {
+                automatic_retrieval: Some(false),
+                ..MemorySettingsUpdate::default()
+            })
+            .unwrap();
+        let reopened = MemorySettingsStore::open(dir.path());
+        assert_eq!(reopened.get().replace_claude_auto_memory, Some(true));
+        // A file from before the setting existed reads as "not asked yet".
+        std::fs::write(
+            dir.path().join(FILE),
+            br#"{"enabled":true,"automatic_retrieval":true,"core_budget_tokens":800,
+                "relevant_budget_tokens":1500,"working_retention_days":7,
+                "archive_unused_after_days":null,"review_agent_project_memories":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            MemorySettingsStore::open(dir.path()).get().replace_claude_auto_memory,
+            None
+        );
     }
 
     #[test]

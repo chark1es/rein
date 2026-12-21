@@ -36,4 +36,12 @@ archive_unused_after_days: number | null,
  * Agent-proposed project memories wait for review instead of becoming
  * active.
  */
-review_agent_project_memories: boolean, };
+review_agent_project_memories: boolean, 
+/**
+ * Use rein memory instead of Claude Code's own auto-memory in the
+ * threads rein runs on this computer (DESIGN DL-20): rein-launched
+ * Claude sessions get `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` while memory
+ * is on. `None` until the person answered the question the desktop app
+ * asks once; dismissing it keeps both (`false`).
+ */
+replace_claude_auto_memory?: boolean | null, };

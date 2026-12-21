@@ -7,6 +7,7 @@ import type { MemoryPatch } from "./MemoryPatch";
 import type { MemoryProjectAction } from "./MemoryProjectAction";
 import type { MemoryReviewDecision } from "./MemoryReviewDecision";
 import type { MemorySettingsUpdate } from "./MemorySettingsUpdate";
+import type { MemoryTextAction } from "./MemoryTextAction";
 import type { ThreadId } from "./ThreadId";
 
 /**
@@ -145,4 +146,8 @@ thread_id: ThreadId, } | { "type": "project",
 /**
  * The action.
  */
-action: MemoryProjectAction, };
+action: MemoryProjectAction, } | { "type": "text", 
+/**
+ * The action.
+ */
+action: MemoryTextAction, };

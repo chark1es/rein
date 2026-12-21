@@ -1,7 +1,7 @@
 //! Memory requests and the transient change stream (ADR-085).
 //!
-//! While Settings → Labs → Memory is off, only the settings, stats, export and
-//! delete-all requests are answered; everything else is the "memory is off"
+//! While Settings → Labs → Memory is off, only the settings, stats, the
+//! exports and delete-all requests are answered; everything else is the "memory is off"
 //! error. Changes travel as transient `MemoryChanged` frames on
 //! [`Topic::Memory`]; a client that reconnects re-reads what it shows.
 
@@ -190,6 +190,12 @@ pub(super) async fn handle(
             conn.state.instructions.forget_projects();
             outcome.map(|outcome| ResponseBody::MemoryProject { outcome })
         }
+        // Memory as text (ADR-240): Markdown, export and import, Try a
+        // prompt. Export answers while memory is off, like the JSON one.
+        MemoryRequest::Text { action } => memory
+            .text(action)
+            .await
+            .map(|outcome| ResponseBody::MemoryText { outcome }),
     }
 }
 

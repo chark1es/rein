@@ -21411,6 +21411,19 @@ impl Inner {
             if let Some(session) = injection {
                 env_overrides.insert(rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(), session.token);
             }
+            // rein memory instead of Claude Code's own auto-memory (DESIGN
+            // DL-20, VT-11), while memory is on and the person chose it.
+            if harness_kind == HarnessKind::ClaudeCode
+                && self
+                    .memory
+                    .get()
+                    .is_some_and(|source| source.replaces_claude_auto_memory())
+            {
+                env_overrides.insert(
+                    rein_harness::ENV_DISABLE_AUTO_MEMORY.to_owned(),
+                    "1".to_owned(),
+                );
+            }
             // A configured ACP command is editable. Its fingerprint is stored
             // beside the resume id, so a thread that outlives a command-line
             // change starts fresh instead of replaying an id the new command

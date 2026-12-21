@@ -97,6 +97,7 @@ import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
 import type { MemoryStartedFresh } from "./MemoryStartedFresh";
 import type { MemoryStats } from "./MemoryStats";
+import type { MemoryTextOutcome } from "./MemoryTextOutcome";
 import type { MemoryThreadView } from "./MemoryThreadView";
 import type { MessageImage } from "./MessageImage";
 import type { ModelMergeChange } from "./ModelMergeChange";
@@ -1345,7 +1346,11 @@ settings: MemorySettingsView, } | { "type": "memory_project",
 /**
  * What it did, and the settings after it.
  */
-outcome: MemoryProjectOutcome, } | { "type": "memory_stats", 
+outcome: MemoryProjectOutcome, } | { "type": "memory_text", 
+/**
+ * What it answered.
+ */
+outcome: MemoryTextOutcome, } | { "type": "memory_stats", 
 /**
  * The stats.
  */

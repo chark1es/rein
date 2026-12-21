@@ -130,6 +130,12 @@ pub const ENV_PERMISSION_PROMPT_TOOL: &str = "REIN_CLAUDE_PERMISSION_PROMPT_TOOL
 /// request (VT-1). A CLI older than [`MIN_SNAPSHOT_OFF_VERSION`] starts
 /// without it, and [`HarnessSession::system_prompt_snapshot_off`] says so.
 pub const ENV_SYSTEM_PROMPT_SNAPSHOT_OFF: &str = "REIN_CLAUDE_SYSTEM_PROMPT_SNAPSHOT_OFF";
+/// Claude Code's switch for its own auto-memory (`~/.claude/projects/*/memory`).
+/// The daemon sets it to `1` on the sessions it starts when the person chose
+/// rein memory instead (DESIGN DL-20): checked live on 2.1.353 (VT-11), the
+/// CLI then neither reads nor writes those files. It passes to the CLI like
+/// any other override.
+pub const ENV_DISABLE_AUTO_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 /// The first Claude Code release with `--system-prompt-snapshot off`.
 pub const MIN_SNAPSHOT_OFF_VERSION: &str = "2.1.267";
 

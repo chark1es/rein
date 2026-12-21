@@ -827,6 +827,14 @@ pub struct MemorySettings {
     /// Agent-proposed project memories wait for review instead of becoming
     /// active.
     pub review_agent_project_memories: bool,
+    /// Use rein memory instead of Claude Code's own auto-memory in the
+    /// threads rein runs on this computer (DESIGN DL-20): rein-launched
+    /// Claude sessions get `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` while memory
+    /// is on. `None` until the person answered the question the desktop app
+    /// asks once; dismissing it keeps both (`false`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub replace_claude_auto_memory: Option<bool>,
 }
 
 impl Default for MemorySettings {
@@ -839,6 +847,7 @@ impl Default for MemorySettings {
             working_retention_days: 7,
             archive_unused_after_days: None,
             review_agent_project_memories: false,
+            replace_claude_auto_memory: None,
         }
     }
 }
@@ -995,6 +1004,11 @@ pub struct MemorySettingsUpdate {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub review_agent_project_memories: Option<bool>,
+    /// Answers the Claude auto-memory question (DL-20): `true` uses rein
+    /// memory instead in rein's Claude threads, `false` keeps both.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub replace_claude_auto_memory: Option<bool>,
 }
 
 mod double_option {
@@ -1198,6 +1212,12 @@ pub enum MemoryRequest {
         /// The action.
         action: crate::memory_identity::MemoryProjectAction,
     },
+    /// Memory as text: Edit as Markdown, export and import, and Try a
+    /// prompt (ADR-240, text form).
+    Text {
+        /// The action.
+        action: crate::memory_text::MemoryTextAction,
+    },
 }
 
 /// One live thread that holds a memory in its conversation (ADR-243).
@@ -1247,7 +1267,7 @@ impl MemoryRequest {
                 // take notes out of live threads (ADR-243).
                 | Self::Deliveries { .. }
                 | Self::StartFresh { .. }
-        )
+        ) || matches!(self, Self::Text { action } if action.allowed_while_off())
     }
 
     /// The scope a paired device needs.
@@ -1284,6 +1304,7 @@ impl MemoryRequest {
             | Self::Export
             | Self::DeleteAll { .. } => Admin,
             Self::Project { action } => action.required_scope(),
+            Self::Text { action } => action.required_scope(),
         }
     }
 }

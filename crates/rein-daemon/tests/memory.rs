@@ -2722,3 +2722,443 @@ async fn accepting_a_delivered_agent_note_sends_no_update() {
     assert!(!next.contains("replaced:"), "{next}");
     daemon.stop().await;
 }
+
+// ----- memory as text (ADR-240, text form) ---------------------------------------
+
+/// Answers the Claude auto-memory question, or turns memory on or off.
+async fn answer(client: &mut Client, replace: Option<bool>, enabled: Option<bool>) {
+    client
+        .memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                replace_claude_auto_memory: replace,
+                enabled,
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .expect("settings");
+}
+
+async fn text(client: &mut Client, action: rein_protocol::MemoryTextAction) -> rein_protocol::MemoryTextOutcome {
+    match client.memory(MemoryRequest::Text { action }).await {
+        Ok(ResponseBody::MemoryText { outcome }) => outcome,
+        other => panic!("unexpected text answer: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once() {
+    use rein_protocol::{MemoryMarkdownApply, MemoryTextAction, MemoryTextOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let kept = client.create_memory(global_draft("Prefers terse answers")).await;
+    let gone = client.create_memory(global_draft("Uses tabs")).await;
+    let MemoryTextOutcome::Markdown { doc } = text(
+        &mut client,
+        MemoryTextAction::MarkdownGet {
+            scope: MemoryScopeInput::Global,
+        },
+    )
+    .await
+    else {
+        panic!("not markdown");
+    };
+    assert_eq!(doc.notes, 2);
+    assert!(doc.text.contains(&format!("id={} rev=1", kept.id)));
+    let edited = doc
+        .text
+        .replace(
+            &format!("## Uses tabs\n<!-- id={} rev=1 kind=preference -->\n", gone.id),
+            "",
+        )
+        .replace("## Prefers terse answers", "## Prefers terse answers, command first")
+        + "\n## Reply in English\n<!-- kind=preference -->\n";
+    let apply = |confirm| MemoryTextAction::MarkdownApply {
+        scope: MemoryScopeInput::Global,
+        text: edited.clone(),
+        confirm_archive: confirm,
+        read_ids: Some(doc.ids.clone()),
+    };
+    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(None)).await else {
+        panic!("not an apply");
+    };
+    assert!(
+        matches!(&result, MemoryMarkdownApply::Confirm { archive: 1, titles } if titles == &["Uses tabs".to_owned()]),
+        "{result:?}"
+    );
+    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+        panic!("not an apply");
+    };
+    assert!(
+        matches!(result, MemoryMarkdownApply::Applied { updated: 1, created: 1, archived: 1, .. }),
+        "{result:?}"
+    );
+    match client.memory(MemoryRequest::Get { id: kept.id.clone() }).await.unwrap() {
+        ResponseBody::MemoryItem { memory } => {
+            assert_eq!(memory.title, "Prefers terse answers, command first");
+            assert_eq!(memory.revision, 2);
+        }
+        other => panic!("{other:?}"),
+    }
+    match client.memory(MemoryRequest::Get { id: gone.id.clone() }).await.unwrap() {
+        ResponseBody::MemoryItem { memory } => assert_eq!(memory.status, MemoryStatus::Archived),
+        other => panic!("{other:?}"),
+    }
+    // Applied twice, the same text changes nothing more.
+    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+        panic!("not an apply");
+    };
+    assert!(
+        matches!(result, MemoryMarkdownApply::Applied { updated: 0, created: 0, archived: 0, .. }),
+        "{result:?}"
+    );
+    // An edit made on the old text of a note that changed since applies
+    // nothing and names the note's comment line.
+    let stale = doc
+        .text
+        .replace("## Prefers terse answers", "## Prefers short answers");
+    let MemoryTextOutcome::Applied { result } = text(
+        &mut client,
+        MemoryTextAction::MarkdownApply {
+            scope: MemoryScopeInput::Global,
+            text: stale.clone(),
+            confirm_archive: None,
+            read_ids: Some(doc.ids.clone()),
+        },
+    )
+    .await
+    else {
+        panic!("not an apply");
+    };
+    let MemoryMarkdownApply::Rejected { errors } = result else {
+        panic!("a stale text applied: {result:?}");
+    };
+    let line = stale
+        .lines()
+        .position(|line| line.contains(&format!("id={}", kept.id)))
+        .unwrap();
+    assert_eq!(errors[0].line as usize, line + 1);
+    assert_eq!(errors[0].code, rein_protocol::MemoryMarkdownErrorCode::Stale);
+    daemon.stop().await;
+}
+
+/// Try a prompt runs the same selection a new session's first message gets,
+/// and records nothing; the real turn then gets exactly those notes.
+#[tokio::test]
+async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
+    use rein_protocol::{MemoryTextAction, MemoryTextOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let core = client.create_memory(global_draft("Prefers terse answers")).await;
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
+    agent_written(&daemon, "Llamas graze in the north field").await;
+    let work = tempfile::tempdir().unwrap();
+    let prompt = "When do zebra deploys run";
+    let MemoryTextOutcome::Preview { preview } = text(
+        &mut client,
+        MemoryTextAction::Preview {
+            workspace_path: Some(work.path().display().to_string()),
+            project_id: None,
+            prompt: prompt.into(),
+        },
+    )
+    .await
+    else {
+        panic!("not a preview");
+    };
+    assert_eq!(preview.skipped, None);
+    assert!(!preview.slash_command);
+    assert_eq!(
+        preview.core.iter().map(|item| &item.id).collect::<Vec<_>>(),
+        [&core.id]
+    );
+    assert_eq!(
+        preview
+            .relevant
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Zebra deploys run on Fridays"]
+    );
+    assert!(preview.relevant[0].score.is_some());
+    assert!(
+        preview.relevant[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("keyword:")),
+        "{:?}",
+        preview.relevant[0].reasons
+    );
+    assert!(preview.text.contains("<rein_memory tier=\"core\">"));
+    assert!(!preview.text.contains("Llamas"), "the gate keeps the off-topic note out");
+    // Nothing recorded: no injection row anywhere, no count.
+    assert_eq!(memory_stats(&mut client).await.injected_since_start, 0);
+    assert!(
+        daemon
+            .memory
+            .store()
+            .thread_injections(&ThreadId::new("preview:try-a-prompt"), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The same prompt in a real thread gets the same notes in the same tiers.
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, prompt)
+        .await;
+    let started = Instant::now();
+    let recorded = loop {
+        let rows = daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 50)
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break rows;
+        }
+        assert!(started.elapsed() < WAIT, "the delivery was never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut real: Vec<(String, MemoryTier)> = recorded
+        .iter()
+        .map(|(row, _)| (row.memory_id.to_string(), row.tier))
+        .collect();
+    let mut tried: Vec<(String, MemoryTier)> = preview
+        .core
+        .iter()
+        .chain(&preview.index)
+        .chain(&preview.relevant)
+        .map(|item| (item.id.to_string(), item.tier))
+        .collect();
+    real.sort_by(|a, b| a.0.cmp(&b.0));
+    tried.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(real, tried);
+    let sent = last_stripped(&daemon.fakes.codex_prompts);
+    for block in preview.text.split("</rein_memory>").map(str::trim) {
+        if !block.is_empty() {
+            assert!(sent.contains(block), "{block}\nnot in\n{sent}");
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn the_claude_auto_memory_answer_switches_new_claude_sessions_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let switch = rein_harness::ENV_DISABLE_AUTO_MEMORY;
+    let last_env = |daemon: &TestDaemon| {
+        daemon
+            .fakes
+            .claude_mcp
+            .get()
+            .last()
+            .expect("a Claude session")
+            .env
+            .clone()
+    };
+    match client.memory(MemoryRequest::GetSettings).await.unwrap() {
+        ResponseBody::MemorySettings { settings } => {
+            assert_eq!(settings.settings.replace_claude_auto_memory, None, "not asked yet");
+        }
+        other => panic!("{other:?}"),
+    }
+    let work = tempfile::tempdir().unwrap();
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "one")
+        .await;
+    assert!(!last_env(&daemon).contains_key(switch), "unanswered keeps both");
+
+    answer(&mut client, Some(false), None).await;
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "two")
+        .await;
+    assert!(!last_env(&daemon).contains_key(switch), "keep both");
+
+    answer(&mut client, Some(true), None).await;
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "three")
+        .await;
+    assert_eq!(last_env(&daemon).get(switch).map(String::as_str), Some("1"));
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "four")
+        .await;
+    let codex = daemon.fakes.codex_mcp.get().last().expect("codex").env.clone();
+    assert!(!codex.contains_key(switch), "only Claude sessions get it");
+
+    // Memory off: Claude's own memory comes back.
+    answer(&mut client, None, Some(false)).await;
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "five")
+        .await;
+    assert!(!last_env(&daemon).contains_key(switch));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn claude_auto_memory_imports_as_suggestions_per_type_and_refuses_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let work = tempfile::tempdir().unwrap();
+    // Memory learns the folder from a thread in it.
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    let claude = tempfile::tempdir().unwrap();
+    let folder = claude
+        .path()
+        .join("projects")
+        .join(rein_memory::import::claude_folder_name(&work.path().display().to_string()))
+        .join("memory");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str, kind: &str, description: &str, body: &str| {
+        std::fs::write(
+            folder.join(name),
+            format!("---\nname: {name}\ndescription: {description}\nmetadata:\n  type: {kind}\n---\n{body}\n"),
+        )
+        .unwrap();
+    };
+    file("user.md", "user", "Prefers pnpm", "Never npm.");
+    file("feedback.md", "feedback", "Build once at the end", "No per-change builds.");
+    file("project.md", "project", "Relay deploys on push", "Coolify watches main.");
+    file("reference.md", "reference", "Latency board", "Grafana, board 12.");
+    file("key.md", "project", "Deploy key", &format!("Use ghp_{}", "aB3dE5fG7hJ9kL2mN4pQ6r"));
+    std::fs::write(folder.join("MEMORY.md"), "- [user](user.md)\n").unwrap();
+    // A folder rein never saw: its project notes have nowhere to go.
+    let stranger = claude.path().join("projects").join("-somewhere-else").join("memory");
+    std::fs::create_dir_all(&stranger).unwrap();
+    std::fs::write(
+        stranger.join("p.md"),
+        "---\nname: p\ndescription: Elsewhere\ntype: project\n---\nx\n",
+    )
+    .unwrap();
+
+    let report = daemon
+        .memory
+        .import_claude_memory_from(claude.path(), false)
+        .await
+        .expect("import");
+    assert_eq!(report.imported, 4);
+    assert_eq!(report.secrets, 1);
+    assert_eq!(report.skipped, 1);
+    assert!(!report.as_mine);
+    let mut kinds = Vec::new();
+    for id in &report.ids {
+        let memory = match client.memory(MemoryRequest::Get { id: id.clone() }).await.unwrap() {
+            ResponseBody::MemoryItem { memory } => memory,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(memory.status, MemoryStatus::Suggested);
+        assert_eq!(memory.source_harness, Some(HarnessKind::ClaudeCode));
+        kinds.push((memory.title.clone(), memory.kind, memory.scope.kind));
+    }
+    kinds.sort_by(|a, b| a.0.cmp(&b.0));
+    use rein_protocol::MemoryScopeKind::{Global, Project};
+    assert_eq!(
+        kinds,
+        [
+            ("Build once at the end".to_owned(), Some(MemoryKind::Convention), Project),
+            ("Latency board".to_owned(), Some(MemoryKind::Fact), Project),
+            ("Prefers pnpm".to_owned(), Some(MemoryKind::Preference), Global),
+            ("Relay deploys on push".to_owned(), Some(MemoryKind::Fact), Project),
+        ]
+    );
+    // Importing again brings nothing twice.
+    let again = daemon
+        .memory
+        .import_claude_memory_from(claude.path(), false)
+        .await
+        .unwrap();
+    assert_eq!((again.imported, again.duplicates), (0, 4));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_export_zip_imported_into_another_computer_reproduces_the_notes() {
+    use base64::Engine as _;
+    use rein_protocol::{MemoryImportSource, MemoryTextAction, MemoryTextOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let mut pinned = global_draft("Prefers terse answers");
+    pinned.pinned = true;
+    pinned.body = "Command first.".into();
+    client.create_memory(pinned).await;
+    client.create_memory(global_draft("Uses pnpm")).await;
+    // Export answers while memory is off, like the JSON export.
+    client
+        .memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .unwrap();
+    let MemoryTextOutcome::Export { file } = text(&mut client, MemoryTextAction::Export).await else {
+        panic!("not an export");
+    };
+    assert!(file.name.starts_with("rein-memory-") && file.name.ends_with(".zip"));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&file.data_base64)
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let names: Vec<String> = (0..zip.len())
+        .map(|index| zip.by_index(index).unwrap().name().to_owned())
+        .collect();
+    assert!(names.contains(&"memory.json".to_owned()), "{names:?}");
+    assert!(names.contains(&"global.md".to_owned()), "{names:?}");
+    daemon.stop().await;
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = boot(other_dir.path()).await;
+    let mut client = Client::connect(&other).await;
+    client.enable().await;
+    let MemoryTextOutcome::Imported { report } = text(
+        &mut client,
+        MemoryTextAction::Import {
+            source: MemoryImportSource::File {
+                name: file.name.clone(),
+                data_base64: file.data_base64.clone(),
+            },
+            as_mine: true,
+        },
+    )
+    .await
+    else {
+        panic!("not an import");
+    };
+    assert_eq!(report.imported, 2);
+    let page = match client
+        .memory(MemoryRequest::List {
+            filter: MemoryFilter::default(),
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryPage { page } => page,
+        other => panic!("{other:?}"),
+    };
+    let terse = page
+        .memories
+        .iter()
+        .find(|memory| memory.title == "Prefers terse answers")
+        .expect("the pinned note");
+    assert!(terse.pinned);
+    assert_eq!(terse.body, "Command first.");
+    assert!(page.memories.iter().any(|memory| memory.title == "Uses pnpm"));
+    other.stop().await;
+}
