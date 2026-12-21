@@ -115,6 +115,12 @@ pub const MINIMUM_OPENCODE_VERSION: &str = "2.2.6";
 const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a Stop, an approval answer or a subagent stop waits for OpenCode.
+/// The daemon holds the session while it waits, so a wedged server must not
+/// block that session's Stop, approvals and sends for the full
+/// [`REQUEST_TIMEOUT`]; force stop stays the way out of a server that never
+/// answers.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 // A cold start (first run, migrations, a slow disk) can take a while; t3code
 // waits 30 s too (#4132).
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -644,7 +650,7 @@ impl HarnessSession for OpenCodeSession {
                 let response = http
                     .post(format!("{base_url}/api/session/{id}/interrupt"))
                     .basic_auth("opencode", Some(password))
-                    .timeout(Duration::from_secs(10))
+                    .timeout(CONTROL_TIMEOUT)
                     .send()
                     .await
                     .map_err(|error| HarnessError::Transport {
@@ -683,7 +689,7 @@ impl HarnessSession for OpenCodeSession {
                 self.base_url
             ))
             .basic_auth("opencode", Some(&self.password))
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(CONTROL_TIMEOUT)
             .json(&json!({ "decision": reply }))
             .send()
             .await
@@ -712,7 +718,7 @@ impl HarnessSession for OpenCodeSession {
             .http
             .post(format!("{}/api/session/{task_id}/interrupt", self.base_url))
             .basic_auth("opencode", Some(&self.password))
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await
             .map_err(|error| HarnessError::Transport {
@@ -2197,6 +2203,59 @@ mod tests {
             rx.recv().await,
             Some(HarnessEvent::TurnCompleted { .. })
         ));
+    }
+
+    /// A server that takes the connection and never answers.
+    async fn silent_server() -> (String, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        (url, listener)
+    }
+
+    /// The daemon holds the session while an approval answer is out: a
+    /// wedged server gives up on it after the control deadline, not 120 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_holds_an_approval_answer_only_briefly() {
+        let (url, _listener) = silent_server().await;
+        let mut session = test_session(url);
+        let started = tokio::time::Instant::now();
+        let answered = session
+            .respond_approval("per_1", ApprovalDecision::Approve, None)
+            .await;
+        assert!(
+            matches!(answered, Err(HarnessError::Transport { .. })),
+            "{answered:?}"
+        );
+        assert!(
+            started.elapsed() <= CONTROL_TIMEOUT + Duration::from_secs(1),
+            "waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Stopping a subagent is bounded the same way.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_holds_a_subagent_stop_only_briefly() {
+        let (url, _listener) = silent_server().await;
+        let mut session = test_session(url);
+        lock(&session.subagents).route(
+            Some("ses_test"),
+            &json!({"type":"session.created","data":{"sessionID":"ses_child","parentID":"ses_test"}}),
+            chrono::Utc::now(),
+        );
+        let started = tokio::time::Instant::now();
+        let stopped = session.stop_native_subagent("ses_child").await;
+        assert!(
+            matches!(stopped, Err(HarnessError::Transport { .. })),
+            "{stopped:?}"
+        );
+        assert!(
+            started.elapsed() <= CONTROL_TIMEOUT + Duration::from_secs(1),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     fn prompt() -> UserInput {
