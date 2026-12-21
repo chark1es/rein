@@ -99,7 +99,13 @@ export function LayerEditor({
     setSaving(true);
     setRefusal(null);
     try {
-      const outcome = await saveLayer(client, target, draft, project ? inherit : null, baseRevision);
+      const outcome = await saveLayer(
+        client,
+        target,
+        draft,
+        project ? inherit : null,
+        baseRevision,
+      );
       if (outcome.outcome === "saved") {
         adopt(outcome.layer);
         setEditingPath(null);

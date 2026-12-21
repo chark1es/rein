@@ -182,7 +182,9 @@ describe("the layer editor", () => {
         editable
       />,
     );
-    const box = (await screen.findByRole("textbox", { name: "This project" })) as HTMLTextAreaElement;
+    const box = (await screen.findByRole("textbox", {
+      name: "This project",
+    })) as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toBe("Use pnpm."));
     fireEvent.change(box, { target: { value: "Use pnpm. Run the tests." } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));

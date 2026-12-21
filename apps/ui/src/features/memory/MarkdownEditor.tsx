@@ -17,12 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { externalEditor } from "@/features/instructions/store";
-import type {
-  MemoryMarkdownApply,
-  MemoryMarkdownError,
-  MemoryScopeInput,
-  ProtoError,
-} from "@/gen";
+import type { MemoryMarkdownApply, MemoryMarkdownError, MemoryScopeInput, ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
