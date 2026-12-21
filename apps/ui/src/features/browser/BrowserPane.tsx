@@ -166,6 +166,9 @@ function useStage(threadId: string, box: HTMLElement | null, enabled: boolean): 
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(box);
+    // A notice card showing, growing or going away resizes its float; the
+    // page is placed again around it (`noticeOverPage`).
+    for (const float of document.querySelectorAll(".q-notice-float")) resize.observe(float);
     const stopOverlays = watchOverlays(document.body, measure);
     window.addEventListener("resize", measure);
     return () => {

@@ -9041,6 +9041,9 @@ neither moved the window nor lined up with the sidebar's top row.
   keeps its 32 px pill, drawn behind it, inside a row that runs to the window controls, so the
   strip around the pill drags too. With the sidebar closed, its content starts after the
   lights, as the header does.
+  *Later:* the new-device and WSL notices no longer sit in the main column. They float as a
+  card over the pane, under its header row, so they push nothing down, and their rows left
+  `DRAG_REGION_LIST` (see the window frame in `docs/ux.md`).
 
 ### Consequences
 

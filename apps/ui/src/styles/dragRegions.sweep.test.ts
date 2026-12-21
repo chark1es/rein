@@ -236,7 +236,7 @@ sweepOrSkip("the Windows and Linux title bar", () => {
     expect(found).toEqual([]);
   }, 600_000);
 
-  it("drags or reaches a control from every point of a notice in the top row", async () => {
+  it("drags or reaches a control from every point of the top row while a notice floats under it", async () => {
     const found: string[] = [];
     const context = await app.browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
