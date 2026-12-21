@@ -141,6 +141,13 @@ All notable changes to rein are recorded here. The format follows
   makes it again at once on the same port, for a person's tab and an agent's tab alike, so a
   reload or a link in the tab that is already open reaches the thread's servers again. Where the
   port is taken, the tab's page is opened again with a working route (ADR-216).
+- **Phone alerts no longer go missing or out of order between relays.** A relay without Apple's
+  credentials now leaves an iPhone's alert for one that has them, instead of dropping it; a
+  database hiccup while saving an alert is retried rather than losing it; a finished agent's
+  alert reaches Android before the next turn's Live Update even when that turn reached another
+  relay first; a finish and the next turn's start that arrive together are both kept; a relay
+  with push off still deletes expired alerts; and a late "token gone" answer no longer removes
+  a phone that just registered again (ADR-218, ADR-219).
 - **A file you attach again is never swept before you send it.** Re-attaching a file rein had
   already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
   day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that
