@@ -1096,7 +1096,11 @@ mod tests {
         if let Some(sweep) = sweep {
             sweep.join().expect("sweep");
         }
-        assert!(git(&l.wt, &["status", "--porcelain"]).is_empty());
+        // git works in it again, and sees only the untracked file it kept.
+        assert_eq!(
+            git(&l.wt, &["status", "--porcelain"]).trim(),
+            "?? .env.local"
+        );
     }
 
     /// Relative links (git 2.48) resolve from the checkout's original folder

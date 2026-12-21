@@ -4455,9 +4455,12 @@ exec git "$@"
         let repo_path = repo.path().to_path_buf();
         tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            // The rollback removes the registration and folder, then the
+            // branch it made.
             while alive(hook)
                 || !git::list_worktrees(&repo_path).expect("list").is_empty()
                 || dest.exists()
+                || branch_exists(&repo_path, "dropped/hook")
             {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -4465,10 +4468,6 @@ exec git "$@"
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
-            assert!(
-                !branch_exists(&repo_path, "dropped/hook"),
-                "the branch the create made is removed"
-            );
         })
         .await
         .expect("rolled back");
