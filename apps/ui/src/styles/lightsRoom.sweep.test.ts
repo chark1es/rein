@@ -221,7 +221,7 @@ sweepOrSkip("the macOS traffic lights' room", () => {
     expect(found).toEqual([]);
   }, 600_000);
 
-  it("never has a control under it while a notice is the first row", async () => {
+  it("never has a control under it while a notice floats under the header", async () => {
     const found: string[] = [];
     const context = await macWindow(WINDOWS[0] ?? { width: 1280, height: 800 });
     const page = await context.newPage();

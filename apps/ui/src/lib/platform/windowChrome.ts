@@ -212,9 +212,10 @@ export function windowBridge(): WindowBridge | null {
  * empty strips the Windows and Linux frame adds: above the right panel when
  * it is open beside a thread, and above a pane with no header (Settings,
  * Welcome, the start screen). A banner across the top of the main column
- * (a new-device notice, the demo or connection banner) pushes those headers
- * down, so its empty parts drag too; its buttons and the connection
- * details it can open keep their presses. The one list of drag regions: components carry
+ * (the demo or connection banner) pushes those headers down, so its empty
+ * parts drag too; its buttons and the connection details it can open keep
+ * their presses. The new-device notice floats over the pane instead
+ * (`.q-notice-float`) and is not a drag region. The one list of drag regions: components carry
  * no attribute for it, and neither Tauri's `data-tauri-drag-region` nor CSS
  * `app-region` is used (a test keeps `app-region` out of the stylesheets).
  */
@@ -229,7 +230,6 @@ export const DRAG_REGION_LIST = [
   ".q-pane-strip",
   ".q-pv-full-bar",
   ".q-ph-nav",
-  ".q-device-notice-row",
   // Kept at one class's specificity, so these rules never outrank the
   // no-drag ones in quiet.css.
   ".q-banner:where([data-slot='resizable-panel'] > *)",

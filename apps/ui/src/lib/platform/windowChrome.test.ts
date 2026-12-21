@@ -177,16 +177,18 @@ function renderShell() {
   document.body.innerHTML = `
     <div class="q-app">
       <div data-slot="resizable-panel" id="column">
-        <section class="q-device-notice" id="notice">
-          <div class="q-device-notice-row" id="notice-row">
-            <span class="q-device-notice-text" id="notice-text">local signed in to your account.</span>
-            <span class="q-device-notice-actions"><button type="button" id="notice-ok">It's me</button></span>
-          </div>
-        </section>
         <div class="q-banner q-conn" id="banner">
           <span class="grow" id="banner-text">Can't reach local</span>
           <button type="button" id="banner-more">Details</button>
           <section class="q-conn-details" data-no-drag id="banner-details"><p id="banner-step">Open rein</p></section>
+        </div>
+        <div class="q-notice-float">
+          <section class="q-device-notice" id="notice">
+            <div class="q-device-notice-row" id="notice-row">
+              <span class="q-device-notice-text" id="notice-text">local signed in to your account.</span>
+              <span class="q-device-notice-actions"><button type="button" id="notice-ok">It's me</button></span>
+            </div>
+          </section>
         </div>
       </div>
       <div class="q-pane-strip" id="strip"></div>
@@ -264,10 +266,17 @@ describe("drag regions", () => {
 
   it("include a banner across the top of the main column, but not its buttons or details", () => {
     const el = renderShell();
-    for (const id of ["notice-row", "notice-text", "banner", "banner-text"]) {
+    for (const id of ["banner", "banner-text"]) {
       expect(inDragRegion(el(id)), id).toBe(true);
     }
-    for (const id of ["notice-ok", "banner-more", "banner-details", "banner-step", "column"]) {
+    for (const id of ["banner-more", "banner-details", "banner-step", "column"]) {
+      expect(inDragRegion(el(id)), id).toBe(false);
+    }
+  });
+
+  it("leave out the new-device notice, which floats over the pane", () => {
+    const el = renderShell();
+    for (const id of ["notice", "notice-row", "notice-text", "notice-ok"]) {
       expect(inDragRegion(el(id)), id).toBe(false);
     }
   });
@@ -395,7 +404,7 @@ describe("installWindowDrag", () => {
     expect(event.defaultPrevented).toBe(true);
     expect(bridge.startDrag.mock.calls).toEqual([[1_000_000 - 4]]);
     // A banner's empty strip drags too.
-    macPress(el("notice-row"), 0);
+    macPress(el("banner"), 0);
     expect(bridge.startDrag.mock.calls).toEqual([[999_996], [1_000_000]]);
     // No second request while the press moves: the shell retries itself.
     press(el("title"), { buttons: 1 }, "mousemove");
@@ -1326,9 +1335,18 @@ describe("installSystemMenu", () => {
     const bridge = fakeBridge();
     const stop = installSystemMenu(bridge);
     expect(rightClick(el("title")).defaultPrevented).toBe(true);
-    expect(rightClick(el("notice-row")).defaultPrevented).toBe(true);
+    expect(rightClick(el("banner")).defaultPrevented).toBe(true);
     expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
-    for (const id of ["action", "field", "tab", "popup-text", "banner-more", "stream", "pane"]) {
+    for (const id of [
+      "action",
+      "field",
+      "tab",
+      "popup-text",
+      "banner-more",
+      "notice-row",
+      "stream",
+      "pane",
+    ]) {
       expect(rightClick(el(id)).defaultPrevented, id).toBe(false);
     }
     expect(bridge.systemMenu).toHaveBeenCalledTimes(2);

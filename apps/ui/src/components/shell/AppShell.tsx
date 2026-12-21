@@ -331,8 +331,6 @@ function ShellLayout() {
           routeKey,
           <>
             <DemoBanner />
-            <NewDeviceNotice />
-            <WslFallbackNotice />
             {surface ? <OfflineBanner needsPersonOnly /> : null}
             {noComputer ? null : <PhoneReconnectToast />}
           </>,
@@ -341,7 +339,8 @@ function ShellLayout() {
           setRestartConfirming(false),
         )}
         {guard("mcp-approval", routeKey, <McpApprovalCard />)}
-        <div className="q-ph-content flex min-h-0 flex-1 flex-col">
+        <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
+          {guard("notices", routeKey, <NoticeFloat />)}
           <RegionBoundary region="main" resetKey={routeKey} className="q-main">
             {ownWait ? (
               <WaitingForApproval wait={ownWait} />
@@ -441,8 +440,6 @@ function ShellLayout() {
           routeKey,
           <>
             <DemoBanner />
-            <NewDeviceNotice />
-            <WslFallbackNotice />
             <OfflineBanner beside={surface ? "surface" : "threads"} />
           </>,
         )}
@@ -468,6 +465,7 @@ function ShellLayout() {
           <div className="flex min-h-0 min-w-0 flex-1">
             {guard("sidebar-rail", "", <SidebarRail />)}
             <div className="q-pane-host">
+              {guard("notices", routeKey, <NoticeFloat />)}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">
                 {main}
               </RegionBoundary>
@@ -481,6 +479,21 @@ function ShellLayout() {
       {dialogs}
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       {guard("window-controls", "", <WindowControls />)}
+    </div>
+  );
+}
+
+/**
+ * The new-device and WSL notices: a card floating over the top of the
+ * screen, under its header row, so a device signing in never pushes the
+ * screen down. First in the pane so its buttons come before the content in
+ * the tab order.
+ */
+function NoticeFloat() {
+  return (
+    <div className="q-notice-float">
+      <NewDeviceNotice />
+      <WslFallbackNotice />
     </div>
   );
 }

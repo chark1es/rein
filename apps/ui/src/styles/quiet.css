@@ -9181,8 +9181,7 @@ html.q-scanning #root {
   min-height: var(--header-height);
   padding-block: calc((var(--header-height) - 32px) / 2);
 }
-/* A banner across the top of the main column ends before the controls (a
-   new-device notice does too, after its own rules below). */
+/* A banner across the top of the main column ends before the controls. */
 [data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner {
   margin-right: var(--chrome-controls-w);
 }
@@ -9190,16 +9189,9 @@ html.q-scanning #root {
    there: it is as tall as the header row, its line shares the centre of
    "rein", the sidebar's buttons and the window's own buttons, and its whole
    row drags the window (DRAG_REGION_LIST) except its buttons and details.
-   The new-device notice's first row grows to the header's height; a plain
-   banner keeps its 32px pill, drawn behind it, inside a row that runs from
+   It keeps its 32px pill, drawn behind it, inside a row that runs from
    the column's edge to the window controls (or, with the sidebar closed on
    macOS, from the traffic lights), so the strip around the pill drags too. */
-[data-chrome]
-  [data-slot="resizable-panel"]
-  > .q-device-notice:first-child
-  > .q-device-notice-row:first-child {
-  min-height: var(--header-height);
-}
 [data-chrome] [data-slot="resizable-panel"] > .q-banner:first-child {
   --q-top-banner-l: 12px;
   --q-top-banner-r: 12px;
@@ -9239,13 +9231,6 @@ html.q-scanning #root {
 /* With the sidebar closed, that banner starts at the window's left edge
    (the collapsed rail sits below the banners), under the macOS traffic
    lights: its content starts after them. */
-[data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not([data-sidebar="open"])
-  [data-slot="resizable-panel"]
-  > .q-device-notice:first-child
-  > .q-device-notice-row:first-child {
-  padding-left: var(--chrome-inset-w);
-}
 [data-chrome="inset"]:not([data-fullscreen])
   .q-app:not([data-sidebar="open"])
   [data-slot="resizable-panel"]
@@ -12696,28 +12681,107 @@ button.q-upd-notes {
   flex: none;
 }
 
-/* New-device alerts and approvals (ADR-121). The notice sits above the app
-   like the offline banner; the waiting screen replaces it. */
+/* New-device alerts and approvals (ADR-121), and the WSL fallback notice:
+   a card floating over the top of the pane (the thread column, not the
+   right panel), just under its header row, so it never pushes the content
+   down. Above the pane's content; dialogs in the browser's top layer stay
+   above it, and the Browser tab hides its native page while a card meets it
+   (`noticeOverPage`). The padding keeps the cards' shadow (about 6px a side, 18px
+   below) inside the scroller; presses on that padding reach what is under
+   it. */
+.q-notice-float {
+  position: absolute;
+  z-index: 15;
+  top: var(--header-height);
+  right: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(496px, calc(100% - 8px));
+  max-height: calc(100% - var(--header-height));
+  padding: 8px 8px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Presses pass through the float to what is under its padding, so its own
+     scrollbar could not be dragged: none is drawn, and a wheel or a finger on
+     a card, or Tab, scrolls the list. */
+  scrollbar-width: none;
+  pointer-events: none;
+}
+.q-notice-float:empty {
+  display: none;
+}
+/* On the phone it sits where the phone's toasts do: under the nav row,
+   full width less 16 px a side. */
+.q-ph .q-notice-float {
+  top: calc(3.25rem - 8px);
+  right: calc(1rem - 8px);
+  width: calc(100% - 2rem + 16px);
+  max-height: calc(100% - 3.25rem + 8px);
+}
+/* Find in thread takes that spot: the notices sit under it. */
+:is(.q-pane-host, .q-ph-content):has(.q-find) > .q-notice-float {
+  top: calc(var(--header-height) + 42px);
+  max-height: calc(100% - var(--header-height) - 42px);
+}
+/* So do the IDE's 40px editor bar (under its 44px file tabs when a file is
+   open) and the maximized right panel's 44px tool bar. */
+.q-pane-host:has(.q-ebar) > .q-notice-float {
+  top: calc(var(--header-height) + 40px);
+  max-height: calc(100% - var(--header-height) - 40px);
+}
+.q-pane-host:has(.q-etabs) > .q-notice-float {
+  top: calc(var(--header-height) + 84px);
+  max-height: calc(100% - var(--header-height) - 84px);
+}
+.q-pane-host:has(> .q-rp-max) > .q-notice-float {
+  top: calc(var(--header-height) + 44px);
+  max-height: calc(100% - var(--header-height) - 44px);
+}
+/* The Browser tab's 36px tab strip sits over that bar. */
+.q-pane-host:has(> :where(.q-rp-max) .q-bw-tabs) > .q-notice-float {
+  top: calc(var(--header-height) + 80px);
+  max-height: calc(100% - var(--header-height) - 80px);
+}
+/* And its 36px line under the bar (an agent's tab, picking, a problem). */
+.q-pane-host:has(> :where(.q-rp-max) .q-bw-line) > .q-notice-float {
+  top: calc(var(--header-height) + 116px);
+  max-height: calc(100% - var(--header-height) - 116px);
+}
+/* Two of them (an address error over an agent's tab line, say). */
+.q-pane-host:has(> :where(.q-rp-max) :where(.q-bw-line) ~ .q-bw-line) > .q-notice-float {
+  top: calc(var(--header-height) + 152px);
+  max-height: calc(100% - var(--header-height) - 152px);
+}
+/* The harness switch and the phone's sheets opened inside the pane sit in
+   its stacking context, under this card whatever their z-index: it steps
+   aside while one is open. (Opened from the command palette they draw
+   outside the pane, above it.) Scoped to the pane, never the app's root
+   (hasScope.test.ts). */
+:is(.q-pane-host, .q-ph-content):has(:is(.q-switch-scrim, .q-ph-scrim, .q-ph-sheet))
+  > .q-notice-float {
+  display: none;
+}
 .q-device-notice {
   display: grid;
+  flex: none;
   gap: 1px;
-  border-bottom: 1px solid var(--line);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
   background: var(--line);
+  box-shadow: var(--shadow-popup);
+  pointer-events: auto;
 }
 .q-device-notice-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
-  padding: 8px 16px;
+  padding: 10px 12px 10px 14px;
   background: var(--bg-raised);
   font-size: 13px;
   line-height: 18px;
-}
-/* Across the top of the main column, under the Windows window controls
-   (ADR-131): its actions end before them. */
-[data-chrome="controls"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
-  padding-right: var(--chrome-controls-w);
 }
 .q-device-notice .q-device-notice-row > .q-icon {
   flex: none;
