@@ -1,0 +1,96 @@
+/* A compaction of the conversation, in the work log (ADR-245). Loaded
+   with the row, not at startup. */
+.q-compaction {
+  margin: 6px 0 10px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-compaction-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.q-compaction-head:not(:disabled):hover {
+  color: var(--fg-2);
+}
+.q-compaction-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-compaction[data-status="failed"] .q-compaction-title {
+  color: var(--danger, var(--fg-2));
+}
+.q-compaction[data-status="running"] .q-compaction-title {
+  color: var(--fg-2);
+}
+.q-compaction-chev {
+  margin-left: auto;
+  transition: transform var(--duration-micro, 120ms) var(--ease-enter, ease);
+}
+.q-compaction-chev.open {
+  transform: rotate(90deg);
+}
+.q-compaction-body {
+  margin: 6px 0 0 22px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--fill-1, var(--fill-2));
+  color: var(--fg-2);
+}
+.q-compaction-tabs {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.q-compaction-tabs button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-3);
+  font: inherit;
+  font-weight: 500;
+}
+.q-compaction-tabs button[aria-selected="true"] {
+  color: var(--fg-1, var(--fg-2));
+}
+.q-compaction-summary {
+  max-height: 320px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.q-compaction-checkpoint h4 {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-3);
+}
+.q-compaction-checkpoint ul {
+  margin: 0;
+  padding-left: 16px;
+}
+.q-compaction-checkpoint li,
+.q-compaction-workflow,
+.q-compaction-empty {
+  overflow-wrap: anywhere;
+}
+.q-compaction-workflow,
+.q-compaction-empty {
+  margin: 6px 0 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-compaction-chev {
+    transition: none;
+  }
+}

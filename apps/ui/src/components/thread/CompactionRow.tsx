@@ -15,6 +15,8 @@ import type { Checkpoint, CompactionRecord, CompactionTrigger } from "@/gen";
 import { formatTokens } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
+import "@/styles/compaction.css";
+
 const TRIGGER_KEYS = {
   auto: "compaction.trigger.auto",
   manual: "compaction.trigger.manual",
