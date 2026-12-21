@@ -67,14 +67,7 @@ import {
   pickedText,
   readPicked,
 } from "./pick";
-import {
-  closeSocks,
-  dropSocks,
-  holdSocks,
-  openSocks,
-  resetSocksForTests,
-  socksKey,
-} from "./socks";
+import { closeSocks, dropSocks, holdSocks, openSocks, resetSocksForTests, socksKey } from "./socks";
 import {
   addTab,
   type BrowserTab,

@@ -654,9 +654,11 @@ describe("a remote thread's tab through the shell's SOCKS listener (ADR-216)", (
     await settle();
     const key = `agent:${opened.tabId}`;
     expect(calls.open[0]).toMatchObject({ proxy: key, ephemeral: true });
+    const id = socks.ids.get(key);
     closeTab(opened.tabId);
     await settle();
-    expect(socks.stopped).toEqual([socks.ids.get(key)]);
+    expect(socks.stopped).toEqual([id]);
+    expect(socks.ids.has(key)).toBe(false);
   });
 
   it("falls back to a forward when the shell cannot prove the proxy", async () => {
