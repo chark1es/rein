@@ -117,6 +117,30 @@ describe("CompactionRow", () => {
     expect(screen.getByRole("tabpanel").textContent).toContain("the user wanted a parser");
   });
 
+  it("names a plan step's status in every language, and keeps an unknown one as it came", async () => {
+    for (const [locale, words] of [
+      ["en", "Fix clippy (in progress)"],
+      ["zh-CN", "Fix clippy (进行中)"],
+      ["es", "Fix clippy (en curso)"],
+      ["ja", "Fix clippy (進行中)"],
+    ] as const) {
+      await setLocalePreference(locale);
+      const view = render(<CompactionRow record={record()} />);
+      fireEvent.click(screen.getByRole("button", { expanded: false }));
+      const panel = screen.getByRole("tabpanel");
+      expect(panel.textContent).toContain(words);
+      expect(panel.textContent).not.toContain("in_progress");
+      view.unmount();
+    }
+    const odd: Checkpoint = {
+      ...checkpoint,
+      plan: { steps: [{ text: "Wait", status: "blocked" }], src: 7 },
+    };
+    render(<CompactionRow record={record({ checkpoint: odd })} />);
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByRole("tabpanel").textContent).toContain("Wait (blocked)");
+  });
+
   it("reads in every language", async () => {
     for (const [locale, words] of [
       ["zh-CN", "上下文已压缩"],

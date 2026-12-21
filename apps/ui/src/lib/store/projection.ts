@@ -926,8 +926,10 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           return;
         }
       }
-      const turnId = event.turn_id;
-      if (turnId !== undefined) {
+      // A journal written before the daemon left the field out holds `null`
+      // for a compaction between turns: both mean "no turn".
+      const turnId: string | null | undefined = event.turn_id;
+      if (turnId !== undefined && turnId !== null) {
         const index = turnIndex(draft.log, turnId);
         if (index >= 0) {
           ownTurnAt(draft, index).items.push(item);

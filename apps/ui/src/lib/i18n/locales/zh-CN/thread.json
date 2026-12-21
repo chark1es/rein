@@ -719,6 +719,11 @@
       "edited": "已编辑",
       "created": "已创建",
       "read": "已读取"
+    },
+    "stepStatus": {
+      "pending": "待办",
+      "in_progress": "进行中",
+      "completed": "已完成"
     }
   }
 }
