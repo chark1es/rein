@@ -910,6 +910,14 @@ impl CodexSession {
                 if let Some(channel) = self.channel.as_mut() {
                     channel.refuse(&mut params);
                 }
+                // A capacity retry (ADR-212) repeats these settings: never
+                // with the field this Codex just refused.
+                {
+                    let mut shared = lock(&self.shared);
+                    if shared.retry_params.is_some() {
+                        shared.retry_params = Some(capacity::retry_params(&params));
+                    }
+                }
                 let result = self.request("turn/start", params).await?;
                 (result, Some(InstructionsVia::Inband))
             }
