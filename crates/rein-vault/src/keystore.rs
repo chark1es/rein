@@ -9,10 +9,14 @@
 //! and connect session use ([`rein_transport::keys::write_secret_file`]).
 //!
 //! Every epoch held is kept (old records still open) until the relay shows
-//! it was replaced ([`StoredKeys::reconcile`]). A key made for a genesis or
+//! it was replaced ([`StoredKeys::reconcile`]); even then it is only
+//! *retired*, never deleted, so a wrong listing cannot destroy the only copy
+//! of a key, and a key listed again comes back. A key made for a genesis or
 //! epoch claim is kept as *pending*, one per epoch, before the claim is
 //! sent, so a crash between claim and answer never loses a key the account
 //! now depends on, and a later claim of another epoch never overwrites it.
+//! A pending candidate the relay lists as its epoch's key won: it is held
+//! (final council C P0-2: a claim committed whose answer was lost).
 //!
 //! Every change is a locked read-modify-write ([`VaultKeyStore::update`]).
 
@@ -58,7 +62,14 @@ pub struct StoredKeys {
     /// Candidates sent in claims whose answer has not come back, at most one
     /// per epoch.
     pub pending: Vec<VaultKey>,
+    /// Keys the relay showed were replaced (a vault reset, a lost claim),
+    /// newest last, at most [`RETIRED_KEPT`]. Never used to seal or open;
+    /// kept so a wrong listing destroys nothing (final council C P2-2).
+    pub retired: Vec<VaultKey>,
 }
+
+/// How many retired keys a daemon keeps.
+pub const RETIRED_KEPT: usize = 32;
 
 impl StoredKeys {
     /// The held key of `epoch`.
@@ -90,30 +101,95 @@ impl StoredKeys {
         self.keys.sort_by_key(VaultKey::epoch);
     }
 
-    /// Drops keys the relay's epoch list shows are no longer the account's.
-    /// Only positive evidence counts: an epoch listed with another key id.
-    /// When epoch 1 itself was replaced (the vault was reset), every held or
-    /// pending key not on the list goes. An empty list changes nothing.
-    /// Returns whether anything was dropped.
+    /// Follows the relay's epoch list. Returns whether anything changed.
+    ///
+    /// - A held key whose epoch is listed with another key id is retired.
+    /// - The vault was reset when epoch 1 is listed with another key id, or
+    ///   when nothing is listed at all while keys are held (a reset deletes
+    ///   every epoch, and nothing else does; final council C P1-9): every
+    ///   held key is retired and every pending candidate dropped, so this
+    ///   computer claims the new genesis or waits for its wrap.
+    /// - A pending candidate listed as its epoch's key won its claim (the
+    ///   answer was lost, then a crash or a retry): it is held.
+    /// - A retired key listed again as its epoch's key is held again.
+    ///
+    /// The reset is decided from the keys held before anything is promoted,
+    /// so a new genesis this computer claimed never keeps an old epoch 2.
     pub fn reconcile(&mut self, listed: &[VaultKeyInfo]) -> bool {
         let listed_id = |epoch: u32| {
             listed
                 .iter()
                 .find(|info| info.epoch == epoch)
-                .map(|info| info.key_id.as_str())
+                .map(|info| info.key_id.clone())
         };
+        let listed_as = |key: &VaultKey| listed_id(key.epoch()) == Some(key.key_id_b64());
         let reset = matches!(
             (listed_id(1), self.held(1)),
             (Some(id), Some(key)) if id != key.key_id_b64()
-        );
+        ) || (listed.is_empty() && !self.keys.is_empty());
         let keep = |key: &VaultKey| match listed_id(key.epoch()) {
             Some(id) => id == key.key_id_b64(),
             None => !reset,
         };
-        let before = (self.keys.len(), self.pending.len());
-        self.keys.retain(keep);
-        self.pending.retain(keep);
-        before != (self.keys.len(), self.pending.len())
+        let mut changed = false;
+        let (kept, gone): (Vec<VaultKey>, Vec<VaultKey>) =
+            std::mem::take(&mut self.keys)
+                .into_iter()
+                .partition(|key| keep(key));
+        self.keys = kept;
+        if !gone.is_empty() {
+            changed = true;
+            for key in gone {
+                self.retire(key);
+            }
+        }
+        let before = self.pending.len();
+        self.pending.retain(|key| keep(key));
+        changed |= before != self.pending.len();
+        // Won claims and keys listed again.
+        let won: Vec<VaultKey> = self
+            .pending
+            .iter()
+            .filter(|key| listed_as(key))
+            .cloned()
+            .collect();
+        for key in won {
+            self.take_pending(key.epoch());
+            if self.held(key.epoch()).is_none() {
+                self.hold(key);
+            }
+            changed = true;
+        }
+        let back: Vec<VaultKey> = self
+            .retired
+            .iter()
+            .filter(|key| listed_as(key))
+            .cloned()
+            .collect();
+        for key in back {
+            self.retired
+                .retain(|old| !(old.epoch() == key.epoch() && old.key_id() == key.key_id()));
+            if self.held(key.epoch()).is_none() {
+                self.hold(key);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keeps `key` among the retired keys (once), dropping the oldest past
+    /// [`RETIRED_KEPT`].
+    fn retire(&mut self, key: VaultKey) {
+        if self
+            .retired
+            .iter()
+            .any(|old| old.epoch() == key.epoch() && old.key_id() == key.key_id())
+        {
+            return;
+        }
+        self.retired.push(key);
+        let extra = self.retired.len().saturating_sub(RETIRED_KEPT);
+        self.retired.drain(..extra);
     }
 
     /// The serialized form. Sensitive: only a [`VaultKeyStore`] keeps it.
@@ -122,6 +198,7 @@ impl StoredKeys {
             v: 1,
             keys: self.keys.iter().map(encode_key).collect(),
             pending: self.pending.iter().map(encode_key).collect(),
+            retired: self.retired.iter().map(encode_key).collect(),
         };
         Zeroizing::new(serde_json::to_string(&encoded).expect("vault keys serialize"))
     }
@@ -143,6 +220,11 @@ impl StoredKeys {
                 .iter()
                 .map(decode_key)
                 .collect::<Result<_, _>>()?,
+            retired: encoded
+                .retired
+                .iter()
+                .map(decode_key)
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -160,6 +242,8 @@ struct Encoded {
     keys: Vec<EncodedKey>,
     #[serde(default)]
     pending: Vec<EncodedKey>,
+    #[serde(default)]
+    retired: Vec<EncodedKey>,
 }
 
 fn encode_key(key: &VaultKey) -> EncodedKey {
@@ -535,6 +619,7 @@ mod tests {
                 .map(|epoch| VaultKey::generate(epoch).unwrap())
                 .collect(),
             pending: vec![VaultKey::generate(epochs + 1).unwrap()],
+            retired: vec![VaultKey::generate(1).unwrap()],
         }
     }
 
@@ -609,21 +694,68 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_drops_only_replaced_epochs() {
+    fn reconcile_retires_only_replaced_epochs() {
         let mut held = keys(2);
+        held.retired.clear();
         let (one, two) = (held.keys[0].clone(), held.keys[1].clone());
-        // An empty or matching list changes nothing.
-        assert!(!held.reconcile(&[]));
+        // A matching list changes nothing.
         assert!(!held.reconcile(&[info(&one), info(&two)]));
         // The pending epoch-3 candidate lost to another key: it goes.
         let other3 = VaultKey::generate(3).unwrap();
         assert!(held.reconcile(&[info(&one), info(&two), info(&other3)]));
         assert!(held.pending.is_empty());
         assert_eq!(held.keys.len(), 2);
-        // The vault was reset: a new epoch 1, so every old key goes.
+        // The vault was reset: a new epoch 1, so every old key is retired,
+        // never deleted (final council C P2-2).
         let new1 = VaultKey::generate(1).unwrap();
         assert!(held.reconcile(&[info(&new1)]));
         assert!(held.keys.is_empty());
+        assert_eq!(held.retired, vec![one.clone(), two.clone()]);
+        // A listing that names the old keys again brings them back.
+        assert!(held.reconcile(&[info(&one), info(&two)]));
+        assert_eq!(held.keys, vec![one, two]);
+        assert!(held.retired.is_empty());
+        // Retired keys survive the encoding.
+        held.retire(new1);
+        assert_eq!(StoredKeys::decode(&held.encode()).unwrap(), held);
+    }
+
+    /// Final council C P1-9: a reset deletes every epoch, so an empty list
+    /// while keys are held is a reset: the keys are retired and this
+    /// computer claims the new genesis instead of pushing on a dead key.
+    #[test]
+    fn an_empty_list_while_keys_are_held_is_a_reset() {
+        let mut held = keys(2);
+        held.retired.clear();
+        assert!(held.reconcile(&[]));
+        assert!(held.keys.is_empty() && held.pending.is_empty());
+        assert_eq!(held.retired.len(), 2);
+        // With nothing held, an empty list is a new account: no change.
+        let mut fresh = StoredKeys::default();
+        fresh.set_pending(VaultKey::generate(1).unwrap());
+        assert!(!fresh.reconcile(&[]));
+        assert!(fresh.pending(1).is_some());
+    }
+
+    /// Final council C P0-2: a claim the relay stored whose answer was lost
+    /// leaves the candidate pending; once the relay lists it as its epoch's
+    /// key, it is held, for a genesis and for a rotation alike.
+    #[test]
+    fn a_pending_candidate_the_relay_lists_is_held() {
+        let mut held = StoredKeys::default();
+        let one = VaultKey::generate(1).unwrap();
+        held.set_pending(one.clone());
+        assert!(held.reconcile(&[info(&one)]));
+        assert_eq!(held.held(1), Some(&one));
+        assert!(held.pending.is_empty());
+        let two = VaultKey::generate(2).unwrap();
+        held.set_pending(two.clone());
+        // Not listed yet: still pending.
+        assert!(!held.reconcile(&[info(&one)]));
+        assert_eq!(held.pending(2), Some(&two));
+        assert!(held.reconcile(&[info(&one), info(&two)]));
+        assert_eq!(held.held(2), Some(&two));
+        assert!(held.pending.is_empty());
     }
 
     #[test]
