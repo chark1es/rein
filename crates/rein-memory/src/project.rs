@@ -1233,9 +1233,7 @@ fn plan(snap: &Snapshot, sighting: &Sighting<'_>) -> (String, Vec<Write>) {
     let unowned: Vec<String> = sighting
         .roots
         .iter()
-        .filter(|root| {
-            !snap.owners.contains_key(*root) && !snap.foreign_owners.contains_key(*root)
-        })
+        .filter(|root| !snap.owners.contains_key(*root) && !snap.foreign_owners.contains_key(*root))
         .cloned()
         .collect();
     // Only another account's projects know this checkout (or its first

@@ -896,7 +896,8 @@ async fn a_restart_after_an_idle_crash_stops_a_compaction_without_inventing_a_tu
     // A crash: nothing closes the session, so the record stays open.
     drop(first);
 
-    let second = open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+    let second =
+        open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
     let ended = wait_for_record(&journal, &created.thread_id, |record| {
         record.status != rein_protocol::CompactionStatus::Running
     })

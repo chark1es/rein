@@ -4307,7 +4307,13 @@ impl Inner {
             let Some(source) = self.threads.lock().await.get(source.as_str()).cloned() else {
                 break;
             };
-            let owes = source.lock().await.meta.instructions.memory_inherit.is_some();
+            let owes = source
+                .lock()
+                .await
+                .meta
+                .instructions
+                .memory_inherit
+                .is_some();
             if !owes {
                 break;
             }
@@ -4339,7 +4345,13 @@ impl Inner {
     async fn inherit_pending_forks(&self) {
         let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
         for handle in handles {
-            let owes = handle.lock().await.meta.instructions.memory_inherit.is_some();
+            let owes = handle
+                .lock()
+                .await
+                .meta
+                .instructions
+                .memory_inherit
+                .is_some();
             if owes {
                 self.inherit_memory(&handle).await;
             }
@@ -20239,8 +20251,11 @@ impl Inner {
                 None
             }
         };
-        let compacting =
-            |thread_id: &ThreadId| running.as_ref().is_none_or(|threads| threads.contains(thread_id));
+        let compacting = |thread_id: &ThreadId| {
+            running
+                .as_ref()
+                .is_none_or(|threads| threads.contains(thread_id))
+        };
 
         for mut meta in metas {
             if let Some(reading) = &meta.context

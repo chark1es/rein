@@ -2934,20 +2934,31 @@ async fn a_checkout_seen_on_another_account_never_writes_the_first_accounts_proj
         .await
         .unwrap();
     assert_eq!(seen, git('a'), "the same repository");
-    assert_eq!(project_row(&a, &git('a')).await, before, "A's row untouched");
+    assert_eq!(
+        project_row(&a, &git('a')).await,
+        before,
+        "A's row untouched"
+    );
     assert_eq!(
         count(&a, "SELECT COUNT(*) FROM memory_project_roots").await,
         1
     );
     assert_eq!(
-        count(&a, "SELECT COUNT(*) FROM vault_outbox WHERE kind = 'project'").await,
+        count(
+            &a,
+            "SELECT COUNT(*) FROM vault_outbox WHERE kind = 'project'"
+        )
+        .await,
         0
     );
     sync_as(&a, relay_b, "dev_a", OTHER).await;
     assert!(relay_b.slots.is_empty(), "nothing of A's reached B");
     a.vault_attach(ACCOUNT, Seed::All).await.unwrap();
     sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
-    assert_eq!(relay_a.slots[&project].rev, pushed, "nothing of B's reached A");
+    assert_eq!(
+        relay_a.slots[&project].rev, pushed,
+        "nothing of B's reached A"
+    );
     let record = codec::decode_project(&relay_a.slots[&project].plaintext).unwrap();
     assert!(!record.remotes.iter().any(|remote| remote.contains("bee")));
     assert_eq!(project_row(&a, &git('a')).await, before);

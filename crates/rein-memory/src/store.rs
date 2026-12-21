@@ -1764,9 +1764,7 @@ impl MemoryStore {
         }
         // Idempotent: a retry after an interrupted or incomplete copy
         // (council B7) adds only the rows the fork does not hold yet.
-        builder.push(
-            " AND NOT EXISTS (SELECT 1 FROM memory_injections c WHERE c.thread_id = ",
-        );
+        builder.push(" AND NOT EXISTS (SELECT 1 FROM memory_injections c WHERE c.thread_id = ");
         builder.push_bind(to.as_str().to_owned());
         builder.push(
             " AND c.session_key = s.session_key \

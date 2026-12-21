@@ -108,7 +108,14 @@ async fn marker_cleared(journal: &Arc<dyn Journal>, fork: &ThreadId) {
 async fn forked_source(
     journal: &Arc<dyn Journal>,
     memory: Arc<Copies>,
-) -> (ThreadManager, SentPrompts, ThreadId, TurnId, ThreadId, tempfile::TempDir) {
+) -> (
+    ThreadManager,
+    SentPrompts,
+    ThreadId,
+    TurnId,
+    ThreadId,
+    tempfile::TempDir,
+) {
     let workspace = tempfile::tempdir().expect("tempdir");
     let host = HostId::new("host_fork_memory");
     let (harness, prompts) = FakeHarness::new().with_sent_prompts();
@@ -158,7 +165,11 @@ async fn an_unfinished_fork_copy_completes_before_the_forks_first_prompt() {
         .send_message(&fork, "carry on".into(), Vec::new())
         .await
         .expect("send");
-    assert!(wait_until(|| prompts.get().len() >= 2).await, "{:?}", prompts.get());
+    assert!(
+        wait_until(|| prompts.get().len() >= 2).await,
+        "{:?}",
+        prompts.get()
+    );
     assert_eq!(
         memory.calls().len(),
         2,

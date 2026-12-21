@@ -2705,7 +2705,11 @@ impl Harness for FakeHarness {
                 .env_overrides
                 .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
         let staged_set = (native_channel && self.staged_instruction_channel)
-            .then(|| spec.stable_instructions.as_ref().map(|block| block.fp.clone()))
+            .then(|| {
+                spec.stable_instructions
+                    .as_ref()
+                    .map(|block| block.fp.clone())
+            })
             .flatten();
         Ok(Box::new(FakeSession {
             instructions_applied,
@@ -3340,7 +3344,9 @@ impl HarnessSession for FakeSession {
         // is a `/compact`, which carries none (Codex's compaction turn). A
         // write that kills the transport below was not accepted.
         if crate::compact_command(&input.text).is_none()
-            && self.dead_sends_after.is_none_or(|limit| self.sends <= limit)
+            && self
+                .dead_sends_after
+                .is_none_or(|limit| self.sends <= limit)
             && let Some(fp) = self.staged_set.take()
         {
             self.emit(HarnessEvent::InstructionsDelivered {
