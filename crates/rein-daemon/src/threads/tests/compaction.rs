@@ -855,3 +855,169 @@ async fn a_daemon_restart_stops_a_compaction_left_running() {
         second.shutdown().await;
     }
 }
+
+/// A fork of a fork that copied less than its own source sees of the first
+/// source only what it copied: parent P compacts after A and after B, F forks
+/// P through B, G forks F's copied A. G's lookup ends at A on P too (not at
+/// F's wider fork point B), by default and by id, and G's own first record
+/// supersedes the one it inherited through A.
+#[tokio::test]
+async fn a_nested_fork_keeps_its_narrowest_boundary_on_every_ancestor() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    checkpoints_on(&manager);
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "never push to main"))
+        .await
+        .expect("create");
+    let a = created.turn_id.clone();
+    settled_turn(&mut events, &a).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let after_a = wait_for_checkpoint(&journal, &created.thread_id, None).await;
+    let b = manager
+        .send_message(&created.thread_id, "rename the parser".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &b.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let after_b = wait_for_checkpoint(&journal, &created.thread_id, Some(&after_a.id)).await;
+
+    let f = manager
+        .fork_thread(&created.thread_id, &b.turn_id)
+        .await
+        .expect("fork through B");
+    let g = manager
+        .fork_thread(&f.thread_id, &a)
+        .await
+        .expect("fork F's copied A");
+
+    // F copied through B: it sees the record after B.
+    let view = manager
+        .checkpoint_get(&f.thread_id, None)
+        .await
+        .expect("get")
+        .expect("F's inherited checkpoint");
+    assert_eq!(view.record.id, after_b.id);
+    // G copied only A: the record after B is not its, by default or by id.
+    let view = manager
+        .checkpoint_get(&g.thread_id, None)
+        .await
+        .expect("get")
+        .expect("G's inherited checkpoint");
+    assert_eq!(view.record.id, after_a.id);
+    assert!(
+        manager
+            .checkpoint_get(&g.thread_id, Some(&after_b.id))
+            .await
+            .expect("get")
+            .is_none(),
+        "the work after A is not G's"
+    );
+    assert!(
+        manager
+            .checkpoint_get(&g.thread_id, Some(&after_a.id))
+            .await
+            .expect("get")
+            .is_some()
+    );
+
+    // G's first message starts a fresh session: its record supersedes the
+    // one it inherited through A, not the one after B.
+    let count = prompts.get().len();
+    let first = manager
+        .send_message(&g.thread_id, "go on".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &first.turn_id).await;
+    wait_for_prompts(&prompts, count + 1).await;
+    let own = latest_record(&journal, &g.thread_id)
+        .await
+        .expect("G's own record");
+    assert_eq!(own.owner, rein_protocol::CompactionOwner::Rein);
+    assert_eq!(own.supersedes.as_deref(), Some(after_a.id.as_str()));
+    manager.shutdown().await;
+}
+
+/// A real rewind (the manager's, not a bumped counter) hides the record it
+/// cut away from `checkpoint_get`, by default and by id, before and after a
+/// daemon restart; the record before the rewound message stays.
+#[tokio::test]
+async fn a_rewind_hides_a_checkpoint_from_the_lookup_across_a_restart() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let first = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    checkpoints_on(&first);
+    let mut events = first.subscribe();
+    let created = first
+        .create_thread(new_thread(
+            host.clone(),
+            workspace.path(),
+            "never push to main",
+        ))
+        .await
+        .expect("create");
+    let thread_id = created.thread_id.clone();
+    settled_turn(&mut events, &created.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let kept = wait_for_checkpoint(&journal, &thread_id, None).await;
+    let b = first
+        .send_message(&thread_id, "rename the parser".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &b.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let cut = wait_for_checkpoint(&journal, &thread_id, Some(&kept.id)).await;
+    assert_eq!(
+        first
+            .checkpoint_get(&thread_id, None)
+            .await
+            .expect("get")
+            .expect("the latest")
+            .record
+            .id,
+        cut.id
+    );
+
+    first
+        .rewind_thread(&thread_id, &user_item_id(&b.turn_id), false)
+        .await
+        .expect("rewind");
+
+    async fn check(manager: &ThreadManager, thread_id: &ThreadId, kept: &str, cut: &str) {
+        let latest = manager
+            .checkpoint_get(thread_id, None)
+            .await
+            .expect("get")
+            .expect("the record before the rewound message");
+        assert_eq!(latest.record.id, kept);
+        assert!(
+            manager
+                .checkpoint_get(thread_id, Some(cut))
+                .await
+                .expect("get")
+                .is_none(),
+            "a rewound record is not found by id"
+        );
+        assert!(
+            manager
+                .checkpoint_get(thread_id, Some(kept))
+                .await
+                .expect("get")
+                .is_some()
+        );
+    }
+    check(&first, &thread_id, &kept.id, &cut.id).await;
+    first.shutdown().await;
+
+    let second = open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+    checkpoints_on(&second);
+    check(&second, &thread_id, &kept.id, &cut.id).await;
+    second.shutdown().await;
+}
