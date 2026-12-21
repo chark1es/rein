@@ -18892,3 +18892,21 @@ records skipped while memory was off are pulled again when it is turned on. `doc
   in use the person compared, checked and acted on in one write transaction.
 - **Replay requests are transactional**: the memory-off marker and the set of key ids pulls were
   replayed with are updated in the transaction that moves the cursor back.
+
+**Amended (final council round 3, 2026-12-21).** Every record that enters or leaves this machine
+is bound to the signed-in account at the moment of the operation and passes the one secret check:
+
+- **Local sightings follow the ownership rule**: the project resolver plans over the signed-in
+  account's projects only; a checkout only another account's project knows resolves to its key and
+  writes nothing (no remote, root, alias or revision) until the memory is copied in.
+- **Drafts are decided on under the signed-in account only**: a draft is shown, applied ("Use
+  mine") or forgotten ("Keep theirs") only while the layer row in use is that account's too.
+  "Use mine" re-checks the *stored* draft in its write transaction and refuses (draft kept) when
+  it now holds a live secret, so a masked display text is never saved in its place.
+- **A parked layer is restored only clean**: the parked text passes the secret check before any
+  write; a held one stays parked (listed as held, retried every round), and a late restore merges
+  with the row its account's pull wrote meanwhile.
+- **A hold is what the next push would answer**: an obsolete hold (the text was saved clean since)
+  is cleared before a pull merges, and a held layer edit keeps the base it was made on
+  (`0011_vault_unmerged.sql`), so once clean it is merged with the peer edit that arrived while it
+  was held (conflict → draft) instead of going out over it.

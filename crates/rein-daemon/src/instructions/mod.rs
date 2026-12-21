@@ -980,6 +980,14 @@ impl InstructionService {
                     current: view(current.as_ref(), project),
                 }
             }
+            // "Use mine" on a draft whose stored text holds a value that is
+            // secret now (final council round 3, N2): refused by kind, the
+            // draft kept; the dialog shows the masked text and nothing saves.
+            PutOutcome::Held(kind) => InstructionPutOutcome::Refused {
+                refusal: InstructionRefusal::Secret {
+                    kind: validate::secret_kind(kind),
+                },
+            },
         })
     }
 

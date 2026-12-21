@@ -207,6 +207,15 @@ account", and after a vault reset. It is idempotent; a never-synced row goes as 
    parked with it (`vault_parked.payload_json`, `0010_vault_owned_drafts.sql`) and put back when
    that account signs in again; it is never kept as the other account's draft. A layer whose
    unsent text holds a secret is parked by key only and never replaced (the record waits).
+   **The same rule holds for local writes** (final council round 3): the project resolver plans
+   over the signed-in account's projects only, so opening a checkout whose roots another
+   account's project owns resolves to that project's key and writes nothing to its row (no
+   remote, root or revision; nothing queued) until the memory is copied in. A parked layer is put
+   back only after its text passes the secret check: one holding a value that became secret
+   meanwhile stays parked (listed as held in Settings → Sync, tried again every round) and is
+   never written into the layer, its history or a draft; when it comes back after its account's
+   own pull already rewrote the row, it is merged with that row on its parked base like any
+   pending edit (a conflict keeps the row and offers the parked text as the draft).
    Whether a round ran with memory off is kept in `memory.db`, and the marker is cleared in the
    transaction that seeds the notes and moves the cursor back, so turning memory on, even after a
    crash or restart, seeds its notes and pulls again what was skipped.
@@ -264,9 +273,14 @@ backs off from 30 s to 10 minutes.
   itself the secret is not shown.
 - **A held edit stays in place** (a pending local edit the secret check flags, held already or
   not yet pushed): a pull never merges it, copies it into a draft or a proposal, or rewrites it.
-  The row learns the clean peer revision as its base, so the edit goes out on it once the person
-  removes the secret; a note's peer text waits under Needs review as a proposed change. Anything a
-  pull copies (a draft, a proposal) passes `mask_all` first, and the draft read masks again.
+  The row learns the clean peer revision as its base and the base the edit was made on is kept
+  (`vault_unmerged`, `0011_vault_unmerged.sql`), so once the person removes the secret the edit is
+  merged with the peer's on that base like any pending edit (a conflict keeps theirs in use and
+  ours as the draft) instead of going out over it; a note's peer text waits under Needs review as
+  a proposed change. Whether an edit is held is decided by what the next push would answer, never
+  by a hold recorded for an older text: an edit saved clean after a hold merges with a peer edit
+  pulled before its push (final council round 3). Anything a pull copies (a draft, a proposal)
+  passes `mask_all` first, and the draft read masks again.
 
 ### Merge (`vault_merge.rs`, pure)
 
@@ -280,7 +294,7 @@ backs off from 30 s to 10 minutes.
 | scope or project | theirs; a move of ours becomes the proposal |
 | delete vs edit (one record id) | an agent's edit stays deleted; a person's edit restores the note; when the person had deleted it, the deleting computer says "“…” came back because it was edited on <computer>" |
 | identical creates (different ids, one text, one scope) | the lower id survives; the other is superseded by it, on every computer |
-| instruction layer | prose is never merged: theirs is in use and ours is kept as a **conflicted draft** (`prompt_layer_drafts`, one per layer and account), shown in the Instructions editor beside the text in use with **Use mine** (saved through the editor's checks; it syncs as the next revision) and **Keep theirs**. A draft has its own id, never reused (not the relay revision, which a reset or another account repeats); both actions name that id and the revision in use the person compared, and the daemon checks both, saves and forgets the draft in one write transaction, so a pull, a discard or a newer draft in between changes nothing and the dialog compares again. `inherit_global` merges per field |
+| instruction layer | prose is never merged: theirs is in use and ours is kept as a **conflicted draft** (`prompt_layer_drafts`, one per layer and account), shown in the Instructions editor beside the text in use with **Use mine** (saved through the editor's checks; it syncs as the next revision) and **Keep theirs**. A draft has its own id, never reused (not the relay revision, which a reset or another account repeats); both actions name that id and the revision in use the person compared, and the daemon checks both, saves and forgets the draft in one write transaction, so a pull, a discard or a newer draft in between changes nothing and the dialog compares again. A draft is shown and decided on only while the layer in use is the signed-in account's (never over another account's row that occupies the shared slot), and "Use mine" checks the stored draft, not its masked display, against the secret check in that transaction: a value registered after it was shown refuses the save and keeps the draft. `inherit_global` merges per field |
 | project record | roots and remotes are unions, the rest per field; two alias targets keep the lower id. On apply, WP08's winner function (`min(created_at, project_id)`) runs over every project sharing a root with the record **before** its roots are inserted (`memory_project_roots.root` is a primary key), for every incoming record; a project that becomes another's alias goes out as one edit |
 
 A merged head that only repeats theirs keeps their `updated_at`, so losing a race never makes a

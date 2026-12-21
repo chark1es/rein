@@ -437,6 +437,217 @@ async fn held_here(
     Ok(held.is_some())
 }
 
+/// Whether this computer's pending change of a record is held back now:
+/// exactly what the next push would answer for it (final council round 3,
+/// N4). A hold recorded for a text the person has since replaced with a
+/// clean one is obsolete: it is cleared here (the change stays in the
+/// outbox), so a pull merges with the clean edit like any pending edit (a
+/// conflicting layer keeps its draft, a note its proposed change) instead
+/// of adopting the other computer's revision and sending the edit over it.
+async fn held_now(
+    conn: &mut SqliteConnection,
+    account: &str,
+    kind: VaultKind,
+    id: &str,
+    live: &dyn LiveSecrets,
+) -> Result<bool, MemoryError> {
+    let prepared = match kind {
+        VaultKind::Memory => prepare_memory(conn, account, id, live).await?,
+        VaultKind::Prompt => prepare_prompt(conn, account, id, live).await?,
+        VaultKind::Project => prepare_project(conn, account, id, live).await?,
+    };
+    if matches!(prepared, Prepared::Held(_)) {
+        return Ok(true);
+    }
+    if held_here(conn, kind, id).await? {
+        sqlx::query("DELETE FROM vault_held WHERE kind = ? AND logical_id = ?")
+            .bind(kind_name(kind))
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(store_error)?;
+        enqueue(conn, kind, id).await?;
+    }
+    Ok(false)
+}
+
+/// Keeps the base a held layer edit was made on, before its row learns the
+/// other computer's revision (round 3, N4; `vault_unmerged`). The earliest
+/// base wins: the edit was made on it, whatever arrived since.
+async fn remember_unmerged(
+    conn: &mut SqliteConnection,
+    account: &str,
+    layer_id: &str,
+    base: Option<&str>,
+    peer_device: &str,
+) -> Result<(), MemoryError> {
+    sqlx::query(
+        "INSERT INTO vault_unmerged (account, layer_id, base_json, peer_device) \
+         VALUES (?, ?, ?, ?) ON CONFLICT (account, layer_id) \
+         DO UPDATE SET peer_device = excluded.peer_device",
+    )
+    .bind(account)
+    .bind(layer_id)
+    .bind(base)
+    .bind(peer_device)
+    .execute(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    Ok(())
+}
+
+/// What a held layer edit was made on: its base (`None` inside when it was
+/// never synced) and the computer whose edit arrived meanwhile.
+struct Unmerged {
+    base: Option<String>,
+    peer_device: String,
+}
+
+/// Takes `account`'s kept base of a layer edit (round 3, N4), if one is
+/// kept: the edit is merged now, so it is forgotten in the same write.
+async fn take_unmerged(
+    conn: &mut SqliteConnection,
+    account: &str,
+    layer_id: &str,
+) -> Result<Option<Unmerged>, MemoryError> {
+    let row = sqlx::query(
+        "SELECT base_json, peer_device FROM vault_unmerged WHERE account = ? AND layer_id = ?",
+    )
+    .bind(account)
+    .bind(layer_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    if row.is_some() {
+        sqlx::query("DELETE FROM vault_unmerged WHERE account = ? AND layer_id = ?")
+            .bind(account)
+            .bind(layer_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(store_error)?;
+    }
+    Ok(row.map(|row| Unmerged {
+        base: row.get("base_json"),
+        peer_device: row.get("peer_device"),
+    }))
+}
+
+async fn has_unmerged(
+    conn: &mut SqliteConnection,
+    account: &str,
+    layer_id: &str,
+) -> Result<bool, MemoryError> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM vault_unmerged WHERE account = ? AND layer_id = ?")
+            .bind(account)
+            .bind(layer_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(store_error)?;
+    Ok(found.is_some())
+}
+
+/// A layer edit held for a secret while another computer's edit arrived,
+/// once it is clean (round 3, N4 / opus P2-3): merged with that edit on the
+/// base it was made on ([`remember_unmerged`]), the same merge a pull runs
+/// for a pending edit. A conflict keeps the other computer's text in use and
+/// this one's as the draft, and nothing goes out; an edit only this computer
+/// made goes out on the other computer's revision. Answers whether the
+/// layer still has something to push.
+async fn release_unmerged(
+    tx: &mut WriteTx<'_>,
+    account: &str,
+    layer_id: &str,
+    live: &dyn LiveSecrets,
+) -> Result<bool, MemoryError> {
+    if !has_unmerged(tx, account, layer_id).await? {
+        return Ok(true);
+    }
+    let Some(row) = local_layer(tx, layer_id).await? else {
+        take_unmerged(tx, account, layer_id).await?;
+        return Ok(true);
+    };
+    if !mine(&row.sync.account, account) {
+        // Parked for its own account by the push; merged when it is back.
+        return Ok(true);
+    }
+    // Still held (the push below holds it again), or never sent. Read only:
+    // the outbox row this round read keeps its generation.
+    if row.local_only
+        || matches!(
+            prepare_prompt(tx, account, layer_id, live).await?,
+            Prepared::Held(_)
+        )
+    {
+        return Ok(true);
+    }
+    let Some(theirs) = row
+        .sync
+        .base
+        .as_deref()
+        .and_then(|json| codec::decode_prompt(json.as_bytes()).ok())
+    else {
+        take_unmerged(tx, account, layer_id).await?;
+        return Ok(true);
+    };
+    let Some(unmerged) = take_unmerged(tx, account, layer_id).await? else {
+        return Ok(true);
+    };
+    let base = unmerged
+        .base
+        .as_deref()
+        .and_then(|json| codec::decode_prompt(json.as_bytes()).ok());
+    let ours = PromptRecord {
+        v: theirs.v,
+        layer: layer_id.to_owned(),
+        body: row.body.clone(),
+        inherit_global: row.inherit_global,
+        updated_at: row.updated_at.clone(),
+    };
+    let merged = merge::merge_prompt(base.as_ref(), &ours, &theirs);
+    if let Some(draft) = &merged.draft {
+        let from = Incoming {
+            kind: VaultKind::Prompt,
+            rid: codec::prompt_logical_id(layer_id),
+            rev: row.sync.rev,
+            deleted: false,
+            author_device: unmerged.peer_device.clone(),
+            opened: Ok(Vec::new()),
+        };
+        keep_draft(
+            tx,
+            account,
+            layer_id,
+            DraftText {
+                body: &draft.body,
+                inherit_global: draft.inherit_global,
+            },
+            &from,
+        )
+        .await?;
+    }
+    let head = merged.head;
+    if row.body != head.body || row.inherit_global != head.inherit_global {
+        // Written as a pull writes (the outbox row this round read keeps
+        // its generation).
+        sqlx::query("INSERT OR IGNORE INTO vault_applying (one) VALUES (1)")
+            .execute(&mut ***tx)
+            .await
+            .map_err(store_error)?;
+        write_layer_text(tx, layer_id, row.revision, &head).await?;
+        sqlx::query("DELETE FROM vault_applying")
+            .execute(&mut ***tx)
+            .await
+            .map_err(store_error)?;
+    }
+    if head == theirs {
+        set_state(tx, VaultKind::Prompt, layer_id, "synced").await?;
+        dequeue(tx, VaultKind::Prompt, layer_id).await?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// The other account that owns the local row of a pulled record (for a
 /// note, its row or else its newest tombstone), if one does.
 ///
@@ -587,11 +798,19 @@ async fn park_before_overwrite(
 /// Puts `account`'s parked layers back where another account's pull
 /// replaced (or removed) them, with their base revision, base and state,
 /// and sends their changes again (final council round 2, C12). A row still
-/// `account`'s holds the newest text already and is left as it is. Whatever
-/// another account had waiting in that row is parked first; a row it holds
-/// a secret in is never replaced, and the parked layer keeps waiting.
+/// `account`'s with the parked text holds the newest text already and is
+/// left as it is. Whatever another account had waiting in that row is parked
+/// first; a row it holds a secret in is never replaced, and the parked layer
+/// keeps waiting.
+///
+/// A parked text the secret check flags now stays parked, untouched (round
+/// 3, N3); once it is clean again (this runs every push round) and the row
+/// is `account`'s again with another text meanwhile (its pull came back
+/// first), the parked edit is merged with the row on the base it was made
+/// on, as a pull merges a pending edit: a conflict keeps the row and offers
+/// the parked text as the draft.
 async fn restore_parked(
-    conn: &mut SqliteConnection,
+    tx: &mut WriteTx<'_>,
     account: &str,
     live: &dyn LiveSecrets,
 ) -> Result<(), MemoryError> {
@@ -600,11 +819,12 @@ async fn restore_parked(
          FROM vault_parked WHERE account = ? AND kind = 'prompt' AND payload_json IS NOT NULL",
     )
     .bind(account)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut ***tx)
     .await
     .map_err(store_error)?;
     for parked in rows {
         let id: String = parked.get("logical_id");
+        let parked_base: Option<String> = parked.get("sync_base_json");
         let payload: Option<(String, bool, String)> =
             serde_json::from_str::<serde_json::Value>(&parked.get::<String, _>("payload_json"))
                 .ok()
@@ -615,13 +835,39 @@ async fn restore_parked(
                         payload.get("updated_at")?.as_str()?.to_owned(),
                     ))
                 });
-        let current = local_layer(conn, &id).await?;
+        // The parked text passes the secret check before anything is
+        // written (final council round 3, N3): a value registered while it
+        // was parked keeps it parked, the only copy, never written into the
+        // layer, its history, a draft or anything else. Settings → Sync
+        // lists it as held ([`MemoryStore::vault_counts`]), and every push
+        // round tries again ([`MemoryStore::vault_prepare`]).
+        if let Some((body, _, _)) = &payload
+            && secret_in([body.as_str()], live).is_some()
+        {
+            continue;
+        }
+        let current = local_layer(tx, &id).await?;
         let restore = match (&payload, &current) {
             (None, _) => false,
-            (Some(_), Some(row)) if mine(&row.sync.account, account) => false,
+            (Some((body, inherit_global, updated_at)), Some(row))
+                if mine(&row.sync.account, account) =>
+            {
+                if row.body != *body || row.inherit_global != *inherit_global {
+                    merge_parked(
+                        tx,
+                        account,
+                        &id,
+                        row,
+                        parked_base.as_deref(),
+                        (body.as_str(), *inherit_global, updated_at.as_str()),
+                    )
+                    .await?;
+                }
+                false
+            }
             (Some(_), Some(row)) => match row.sync.account.clone() {
                 Some(owner) => {
-                    if !park_before_overwrite(conn, &owner, &id, live).await? {
+                    if !park_before_overwrite(tx, &owner, &id, live).await? {
                         // Kept parked, tried again the next time this
                         // account signs in; never copied over the other
                         // account's only copy.
@@ -635,7 +881,7 @@ async fn restore_parked(
         };
         if let (true, Some((body, inherit_global, updated_at))) = (restore, &payload) {
             put_layer_back(
-                conn,
+                tx,
                 account,
                 &id,
                 current.as_ref(),
@@ -649,23 +895,81 @@ async fn restore_parked(
                  vault_account = ? WHERE layer_id = ?",
             )
             .bind(parked.get::<i64, _>("sync_rev"))
-            .bind(parked.get::<Option<String>, _>("sync_base_json"))
+            .bind(parked_base.as_deref())
             .bind(parked.get::<String, _>("sync_state"))
             .bind(account)
             .bind(&id)
-            .execute(&mut *conn)
+            .execute(&mut ***tx)
             .await
             .map_err(store_error)?;
         }
-        enqueue(conn, VaultKind::Prompt, &id).await?;
+        enqueue(tx, VaultKind::Prompt, &id).await?;
         sqlx::query(
             "DELETE FROM vault_parked WHERE account = ? AND kind = 'prompt' AND logical_id = ?",
         )
         .bind(account)
         .bind(&id)
-        .execute(&mut *conn)
+        .execute(&mut ***tx)
         .await
         .map_err(store_error)?;
+    }
+    Ok(())
+}
+
+/// A parked edit that comes back after its account's pull wrote the row
+/// (round 3, N3): merged with the row's text on the parked base, as a pull
+/// merges a pending edit. A conflict keeps the row's text and offers the
+/// parked one as the draft; a change only the parked edit made is written
+/// as the row's next revision and goes out on the row's revision.
+async fn merge_parked(
+    tx: &mut WriteTx<'_>,
+    account: &str,
+    id: &str,
+    row: &LayerRowSync,
+    parked_base: Option<&str>,
+    (body, inherit_global, updated_at): (&str, bool, &str),
+) -> Result<(), MemoryError> {
+    let (Ok(ours), Ok(theirs)) = (
+        codec::prompt_record(id, body, inherit_global, false, updated_at),
+        codec::prompt_record(id, &row.body, row.inherit_global, false, &row.updated_at),
+    ) else {
+        return Ok(());
+    };
+    let base = parked_base.and_then(|json| codec::decode_prompt(json.as_bytes()).ok());
+    let merged = merge::merge_prompt(base.as_ref(), &ours, &theirs);
+    if let Some(draft) = &merged.draft {
+        let from = Incoming {
+            kind: VaultKind::Prompt,
+            rid: codec::prompt_logical_id(id),
+            rev: row.sync.rev,
+            deleted: false,
+            author_device: String::new(),
+            opened: Ok(Vec::new()),
+        };
+        keep_draft(
+            tx,
+            account,
+            id,
+            DraftText {
+                body: &draft.body,
+                inherit_global: draft.inherit_global,
+            },
+            &from,
+        )
+        .await?;
+    }
+    let head = merged.head;
+    if head.body != row.body || head.inherit_global != row.inherit_global {
+        put_layer_back(
+            tx,
+            account,
+            id,
+            Some(row),
+            &head.body,
+            head.inherit_global,
+            &head.updated_at,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1265,6 +1569,9 @@ impl MemoryStore {
              WHERE vault_account IS NOT NULL AND vault_account <> ?",
             "UPDATE memory_tombstones SET vault_account = NULL, sync_rev = 0, rid = NULL, \
              sync_base_json = NULL WHERE vault_account IS NOT NULL AND vault_account <> ?",
+            // Those rows are never synced now: no base of theirs is kept
+            // (round 3, N4).
+            "DELETE FROM vault_unmerged WHERE account <> ?",
         ] {
             sqlx::query(statement)
                 .bind(account)
@@ -1311,6 +1618,8 @@ impl MemoryStore {
                 "UPDATE memory_tombstones SET sync_rev = 0, rid = NULL, sync_base_json = NULL \
                  WHERE vault_account = ?1",
                 "UPDATE vault_cursor SET last_seq = 0, max_seen_seq = 0 WHERE account = ?1",
+                // Every base is gone with the vault (round 3, N4).
+                "DELETE FROM vault_unmerged WHERE account = ?1",
             ] {
                 sqlx::query(statement)
                     .bind(account)
@@ -1358,6 +1667,10 @@ impl MemoryStore {
             .execute(&mut **tx)
             .await
             .map_err(store_error)?;
+        // A layer of this account still parked (its text held a value that
+        // became secret, or another account's held edit occupied the row
+        // when it signed in) is tried again every round (round 3, N3).
+        restore_parked(&mut tx, account, live.as_ref()).await?;
         sqlx::query(
             "INSERT OR IGNORE INTO vault_outbox (kind, logical_id) \
              SELECT kind, logical_id FROM vault_held WHERE (?1 OR kind <> 'memory')",
@@ -1381,6 +1694,11 @@ impl MemoryStore {
                 continue;
             };
             let id: String = row.get("logical_id");
+            if kind == VaultKind::Prompt
+                && !release_unmerged(&mut tx, account, &id, live.as_ref()).await?
+            {
+                continue;
+            }
             let prepared = match kind {
                 VaultKind::Memory => prepare_memory(&mut tx, account, &id, live.as_ref()).await?,
                 VaultKind::Prompt => prepare_prompt(&mut tx, account, &id, live.as_ref()).await?,
@@ -1809,7 +2127,7 @@ impl MemoryStore {
         // credential in a title is masked and the rest still names the note.
         let shown_title =
             |title: &str| rein_core::secrets::mask_all(title, live.as_ref()).into_owned();
-        let held = held_rows
+        let mut held: Vec<HeldItem> = held_rows
             .iter()
             .filter_map(|row| {
                 let kind = VaultKind::parse(&row.get::<String, _>("kind"))?;
@@ -1825,6 +2143,39 @@ impl MemoryStore {
                 })
             })
             .collect();
+        // This account's layers still parked because their text holds a
+        // value that is secret now (round 3, N3): held, by layer id only.
+        if let Some(account) = account {
+            let parked = sqlx::query(
+                "SELECT logical_id, payload_json FROM vault_parked \
+                 WHERE account = ? AND kind = 'prompt' AND payload_json IS NOT NULL",
+            )
+            .bind(account)
+            .fetch_all(pool)
+            .await
+            .map_err(store_error)?;
+            for row in parked {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&row.get::<String, _>("payload_json")).unwrap_or_default();
+                let Some(body) = payload.get("body").and_then(|body| body.as_str()) else {
+                    continue;
+                };
+                let Some(kind) = secret_in([body], live.as_ref()) else {
+                    continue;
+                };
+                let id: String = row.get("logical_id");
+                held.push(HeldItem {
+                    kind: VaultKind::Prompt,
+                    title: shown_title(&id),
+                    logical_id: shown_id(id),
+                    reason: HoldReason::Secret(kind).code(),
+                    at: payload
+                        .get("updated_at")
+                        .and_then(|at| at.as_str())
+                        .map_or_else(|| ts(Utc::now()), str::to_owned),
+                });
+            }
+        }
         let quarantine_rows = sqlx::query(
             "SELECT kind, logical_id, reason, at, payload_json FROM vault_quarantine \
              ORDER BY at DESC LIMIT 200",
@@ -1881,30 +2232,20 @@ impl MemoryStore {
         })
     }
 
-    /// The signed-in account's conflicted draft of a layer, if one is kept.
-    /// Another account's draft is never shown. The text passes the secret
-    /// check again on the way out (a value registered since it was kept is
-    /// masked; final council round 2, C15).
+    /// The signed-in account's conflicted draft of a layer, if one is kept
+    /// and the layer it competes with is that account's too
+    /// ([`attached_draft`]). Another account's draft is never shown, and no
+    /// draft is compared with another account's layer. The text passes the
+    /// secret check again on the way out (a value registered since it was
+    /// kept is masked; final council round 2, C15); "Use mine" never saves
+    /// this display text, it checks the stored draft again (round 3, N2).
     pub async fn vault_draft(&self, layer_id: &str) -> Result<Option<LayerDraft>, MemoryError> {
-        let row = sqlx::query(
-            "SELECT draft_id, layer_id, body, inherit_global, peer_rev, from_device, at \
-             FROM prompt_layer_drafts WHERE layer_id = ? AND account = \
-             COALESCE((SELECT value FROM memory_meta WHERE key = ?), '')",
-        )
-        .bind(layer_id)
-        .bind(ACCOUNT_KEY)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(store_error)?;
+        let mut conn = self.pool().acquire().await.map_err(store_error)?;
+        let draft = attached_draft(&mut conn, layer_id, None).await?;
         let live = self.live_secrets();
-        Ok(row.map(|row| LayerDraft {
-            draft_id: rev_of(row.get("draft_id")),
-            layer_id: row.get("layer_id"),
-            body: safe_copy(&row.get::<String, _>("body"), live.as_ref()),
-            inherit_global: row.get::<i64, _>("inherit_global") != 0,
-            peer_rev: rev_of(row.get("peer_rev")),
-            from_device: row.get("from_device"),
-            at: row.get("at"),
+        Ok(draft.map(|draft| LayerDraft {
+            body: safe_copy(&draft.body, live.as_ref()),
+            ..draft
         }))
     }
 
@@ -2004,44 +2345,74 @@ async fn apply_one(
     })
 }
 
+/// A kept draft, as stored, under the one ownership rule of drafts (final
+/// council round 3, N1): the signed-in account's draft of a layer (`draft_id`
+/// when named), and only while the layer's row is that account's too (or
+/// never synced with any account). While another account's row occupies the
+/// slot (that account's pull replaced it and this account's first pull has
+/// not come back yet), the draft is neither shown nor applied nor forgotten:
+/// "Use mine" over that row would hand this account's text to the other
+/// account's vault, and "Keep theirs" would keep a text that is not theirs.
+pub(crate) async fn attached_draft(
+    conn: &mut SqliteConnection,
+    layer_id: &str,
+    draft_id: Option<u64>,
+) -> Result<Option<LayerDraft>, MemoryError> {
+    let row = sqlx::query(
+        "SELECT d.draft_id, d.layer_id, d.body, d.inherit_global, d.peer_rev, d.from_device, \
+         d.at FROM prompt_layer_drafts d WHERE d.layer_id = ?1 \
+         AND (?2 IS NULL OR d.draft_id = ?2) \
+         AND d.account = COALESCE((SELECT value FROM memory_meta WHERE key = ?3), '') \
+         AND NOT EXISTS (SELECT 1 FROM prompt_layers l WHERE l.layer_id = d.layer_id \
+           AND l.vault_account IS NOT NULL AND l.vault_account <> d.account)",
+    )
+    .bind(layer_id)
+    .bind(draft_id.map(rev_sql))
+    .bind(ACCOUNT_KEY)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    Ok(row.map(|row| LayerDraft {
+        draft_id: rev_of(row.get("draft_id")),
+        layer_id: row.get("layer_id"),
+        body: row.get("body"),
+        inherit_global: row.get::<i64, _>("inherit_global") != 0,
+        peer_rev: rev_of(row.get("peer_rev")),
+        from_device: row.get("from_device"),
+        at: row.get("at"),
+    }))
+}
+
 /// Removes the signed-in account's draft `draft_id` of a layer, if it is
-/// the one kept now. Answers whether it did.
+/// the one kept now and may be decided on ([`attached_draft`]). Answers
+/// whether it did.
 pub(crate) async fn drop_draft_in(
     conn: &mut SqliteConnection,
     layer_id: &str,
     draft_id: u64,
 ) -> Result<bool, MemoryError> {
-    let done = sqlx::query(
-        "DELETE FROM prompt_layer_drafts WHERE layer_id = ? AND draft_id = ? AND account = \
-         COALESCE((SELECT value FROM memory_meta WHERE key = ?), '')",
-    )
-    .bind(layer_id)
-    .bind(rev_sql(draft_id))
-    .bind(ACCOUNT_KEY)
-    .execute(&mut *conn)
-    .await
-    .map_err(store_error)?;
+    if !draft_is(conn, layer_id, draft_id).await? {
+        return Ok(false);
+    }
+    let done = sqlx::query("DELETE FROM prompt_layer_drafts WHERE layer_id = ? AND draft_id = ?")
+        .bind(layer_id)
+        .bind(rev_sql(draft_id))
+        .execute(&mut *conn)
+        .await
+        .map_err(store_error)?;
     Ok(done.rows_affected() > 0)
 }
 
-/// Whether the signed-in account's draft kept now for a layer is
-/// `draft_id`.
+/// Whether the draft kept now for a layer, that the signed-in account may
+/// decide on ([`attached_draft`]), is `draft_id`.
 pub(crate) async fn draft_is(
     conn: &mut SqliteConnection,
     layer_id: &str,
     draft_id: u64,
 ) -> Result<bool, MemoryError> {
-    let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM prompt_layer_drafts WHERE layer_id = ? AND draft_id = ? AND account = \
-         COALESCE((SELECT value FROM memory_meta WHERE key = ?), '')",
-    )
-    .bind(layer_id)
-    .bind(rev_sql(draft_id))
-    .bind(ACCOUNT_KEY)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(store_error)?;
-    Ok(found.is_some())
+    Ok(attached_draft(conn, layer_id, Some(draft_id))
+        .await?
+        .is_some())
 }
 
 /// Pulls everything again from the start for `account`: the cursor goes back
@@ -2513,11 +2884,11 @@ async fn apply_memory(
                 .flatten();
             // Held, or would be held by the next push (the secret check
             // runs on every pending edit here, not only on ones a push saw).
+            // What the next push would answer, so an obsolete hold (the
+            // person removed the secret since) merges like any pending edit
+            // (round 3, N4).
             let ours_held = match &ours {
-                Some(ours) => {
-                    secret_in(codec::memory_texts(ours), live.as_ref()).is_some()
-                        || held_here(tx, VaultKind::Memory, &id).await?
-                }
+                Some(_) => held_now(tx, account, VaultKind::Memory, &id, live.as_ref()).await?,
                 None => false,
             };
             if let Some(ours) = ours.as_ref().filter(|_| ours_held) {
@@ -2912,8 +3283,43 @@ async fn apply_prompt(
     let pending = pending_here(tx, VaultKind::Prompt, &layer_id).await?;
     report.applied += 1;
     report.prompts = true;
+    let ours_pending = row.is_some() && pending && foreign.is_none();
+    // Held, or would be held by the next push (an obsolete hold is cleared
+    // and merges below; round 3, N4).
+    if ours_pending && held_now(tx, account, VaultKind::Prompt, &layer_id, live.as_ref()).await? {
+        // Our edit is held for a secret (final council round 2, C15): it
+        // stays in place, never merged or copied into a draft. The row
+        // learns the clean peer revision as its base (kept here, and in that
+        // computer's history), and the base the edit was made on is kept
+        // (round 3, N4), so once the secret is gone the edit is merged with
+        // the peer's on it instead of going out over it.
+        let base = row.as_ref().and_then(|row| row.sync.base.clone());
+        remember_unmerged(
+            tx,
+            account,
+            &layer_id,
+            base.as_deref(),
+            &incoming.author_device,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE prompt_layers SET sync_rev = ?, sync_base_json = ?, \
+             vault_account = ? WHERE layer_id = ?",
+        )
+        .bind(rev_sql(incoming.rev))
+        .bind(&payload_text)
+        .bind(account)
+        .bind(&layer_id)
+        .execute(&mut ***tx)
+        .await
+        .map_err(store_error)?;
+        return Ok(Ok(()));
+    }
+    // The base a held edit was made on, when one was kept: the merge runs
+    // on it, not on a peer revision the row learned while it was held.
+    let unmerged = take_unmerged(tx, account, &layer_id).await?;
     let head = match &row {
-        Some(row) if pending && foreign.is_none() => {
+        Some(row) if ours_pending => {
             let ours = PromptRecord {
                 v: record.v,
                 layer: layer_id.clone(),
@@ -2921,33 +3327,11 @@ async fn apply_prompt(
                 inherit_global: row.inherit_global,
                 updated_at: row.updated_at.clone(),
             };
-            let base = row
-                .sync
-                .base
-                .as_deref()
-                .and_then(|json| codec::decode_prompt(json.as_bytes()).ok());
-            // Held, or would be held by the next push.
-            if secret_in(codec::prompt_texts(&ours), live.as_ref()).is_some()
-                || held_here(tx, VaultKind::Prompt, &layer_id).await?
-            {
-                // Our edit is held for a secret (final council round 2,
-                // C15): it stays in place, never merged or copied into a
-                // draft. The row learns the clean peer revision as its base
-                // (kept here, and in that computer's history), so the edit
-                // goes out on it once the person removes the secret.
-                sqlx::query(
-                    "UPDATE prompt_layers SET sync_rev = ?, sync_base_json = ?, \
-                     vault_account = ? WHERE layer_id = ?",
-                )
-                .bind(rev_sql(incoming.rev))
-                .bind(&payload_text)
-                .bind(account)
-                .bind(&layer_id)
-                .execute(&mut ***tx)
-                .await
-                .map_err(store_error)?;
-                return Ok(Ok(()));
-            }
+            let base_json = match &unmerged {
+                Some(unmerged) => unmerged.base.as_deref(),
+                None => row.sync.base.as_deref(),
+            };
+            let base = base_json.and_then(|json| codec::decode_prompt(json.as_bytes()).ok());
             let merged = merge::merge_prompt(base.as_ref(), &ours, &record);
             if let Some(draft) = &merged.draft {
                 keep_draft(
@@ -2970,24 +3354,7 @@ async fn apply_prompt(
     let at = head.updated_at.clone();
     match &row {
         Some(row) if row.body == head.body && row.inherit_global == head.inherit_global => {}
-        Some(row) => {
-            let revision = row.revision + 1;
-            sqlx::query(
-                "UPDATE prompt_layers SET body = ?, inherit_global = ?, revision = ?, \
-                 content_hash = ?, updated_at = ?, updated_by = 'another computer' \
-                 WHERE layer_id = ?",
-            )
-            .bind(&head.body)
-            .bind(i64::from(head.inherit_global))
-            .bind(revision)
-            .bind(&hash)
-            .bind(&at)
-            .bind(&layer_id)
-            .execute(&mut ***tx)
-            .await
-            .map_err(store_error)?;
-            layer_revision(tx, &layer_id, revision, &head).await?;
-        }
+        Some(row) => write_layer_text(tx, &layer_id, row.revision, &head).await?,
         None => {
             let (scope, project) = match layer_id.strip_prefix("project:") {
                 Some(project) => ("project", Some(project)),
@@ -3026,6 +3393,31 @@ async fn apply_prompt(
         dequeue(tx, VaultKind::Prompt, &layer_id).await?;
     }
     Ok(Ok(()))
+}
+
+/// Writes a merged or pulled layer text as the row's next revision.
+async fn write_layer_text(
+    conn: &mut SqliteConnection,
+    layer_id: &str,
+    current_revision: i64,
+    head: &PromptRecord,
+) -> Result<(), MemoryError> {
+    let revision = current_revision + 1;
+    sqlx::query(
+        "UPDATE prompt_layers SET body = ?, inherit_global = ?, revision = ?, \
+         content_hash = ?, updated_at = ?, updated_by = 'another computer' \
+         WHERE layer_id = ?",
+    )
+    .bind(&head.body)
+    .bind(i64::from(head.inherit_global))
+    .bind(revision)
+    .bind(crate::layers::content_hash(&head.body, head.inherit_global))
+    .bind(&head.updated_at)
+    .bind(layer_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    layer_revision(conn, layer_id, revision, head).await
 }
 
 async fn layer_revision(
@@ -3093,6 +3485,10 @@ async fn apply_prompt_deleted(
     report.applied += 1;
     report.prompts = true;
     if foreign.is_none() {
+        // The peer edit a held edit was to be merged with is deleted: our
+        // edit goes out on the delete (or the row goes), so the kept base
+        // is done with (round 3, N4).
+        take_unmerged(tx, account, &layer_id).await?;
         if pending_here(tx, VaultKind::Prompt, &layer_id).await? || row.local_only {
             // Our edit (held for a secret too, which is never copied), or
             // this computer's own layer, stays; it goes out on the delete's
