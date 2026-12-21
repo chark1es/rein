@@ -18653,6 +18653,22 @@ that epoch. The daemon crate gets one no-op match arm for the new kind (the mini
 wire types live in `rein_protocol::vault_sync`. Migration `0022_vault.sql`;
 `docs/sync-vault.md`, `docs/self-hosting.md`. No daemon code uses the vault yet (WP10).
 
+**Amended (final council, 2026-12-21).**
+
+- The relay accepts an `edit_id` and an `author_device` only in Postgres' spelling (lowercase,
+  hyphenated): both are bound into the associated data and served back that way, so any other
+  spelling would be stored and never open elsewhere.
+- `vault_records.author_device` is a plain `UUID NOT NULL` (AAD material, not a relation): the
+  30-day sweep of a revoked device's row no longer makes the records it wrote unreadable.
+- A revoke records `vault_clock.rekey_from` (the epoch current then) in its transaction; writes
+  under an epoch up to it are refused as `old_epoch`, the wraps listing carries it, and the next
+  epoch claim clears it. The rotation no longer depends on a daemon having seen the computer go.
+- Wrap needs are per sender: a daemon is listed as lacking an epoch until the caller itself
+  wrapped it, since a wrap from a computer the recipient does not trust gives it nothing.
+- Keys the relay shows were replaced are retired, not deleted, and come back if listed again; a
+  pending candidate the relay lists as its epoch's key is held (the claim's answer was lost); no
+  epoch listed while keys are held is a reset.
+
 ## ADR-249: Vault sync in the daemon: transactional outbox, 3-way merge, quarantine, account binding, and what never syncs
 
 **Status:** Accepted (2026-12-21). Builds on ADR-248 (the vault key and relay), ADR-240 (memory
@@ -18721,3 +18737,25 @@ or delete never changes or removes it). Syncing it again is an undelete on that 
 record of the same repository under two accounts converges as one record per account. Memory
 records skipped while memory was off are pulled again when it is turned on. `docs/sync-vault.md`,
 `docs/memory.md`, `docs/instructions.md`, `PRIVACY.md`.
+
+**Amended (final council, 2026-12-21).**
+
+- Nothing waiting is dropped on an account switch: a change of a row another account owns is
+  parked under it (`vault_parked`, `0009_vault_parked.sql`) and goes out when that account signs in
+  again (its unsynced rows are seeded, its records pulled again). A pulled project record never
+  merges into another account's project row.
+- Whether a round ran with memory off is stored in `memory.db`, so turning memory on after a
+  restart still pulls what was skipped; every key gained (also after an `old_epoch` refusal)
+  restarts the pull.
+- The secret check (push and pull) reads every field text can reach, ids, sources and deletes
+  included; an id holding a secret is never shown in Settings → Sync.
+- Bookkeeping is not an edit: a change of only `last_used_at` never restores a deleted note, and a
+  pulled one writes no revision row (it would make the note's author another lineage).
+- An ack never erases a delete made while the push was out (the delete goes out on the accepted
+  revision), and a note made local only meanwhile is withdrawn next. A note that stopped syncing by
+  any rule (local only, a `path:` project) keeps its text through pulls. A pulled delete stores the
+  content it names on every computer. A held edit counts as pending in a merge. A clean local
+  record supersedes a quarantined revision on its revision.
+- A limit refusal is the `limited` state, never "Up to date"; rounds that end with changes still
+  waiting run again soon; a newer epoch nobody shared yet waits for the key. Settings → Sync reads
+  the status every 5 s while open, and a trust decision wakes vault sync.
