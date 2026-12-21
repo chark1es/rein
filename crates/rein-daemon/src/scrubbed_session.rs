@@ -181,6 +181,14 @@ impl HarnessSession for ScrubbedSession {
         self.inner.system_prompt_snapshot_off()
     }
 
+    async fn refresh_instructions(&mut self, block: &rein_harness::StableInstructions) -> bool {
+        self.inner.refresh_instructions(block).await
+    }
+
+    fn opened_new_conversation(&self) -> bool {
+        self.inner.opened_new_conversation()
+    }
+
     fn compacts_on_overflow(&self) -> bool {
         self.inner.compacts_on_overflow()
     }

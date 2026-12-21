@@ -236,6 +236,9 @@ pub(crate) struct AcpSession {
     /// Whether `session/new` or `session/resume` carried the instruction
     /// block in a field the agent advertised (ADR-244).
     instruction_channel: bool,
+    /// A stored id the agent could neither load nor resume: this session is
+    /// a new conversation, though the daemon asked for the old one.
+    opened_new: bool,
 }
 
 /// A started shared ACP session.
@@ -610,6 +613,11 @@ impl AcpSession {
                 policy,
                 outcome_log: None,
                 instruction_channel: channel_used,
+                opened_new: !resumed
+                    && spec
+                        .resume_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()),
             },
         })
     }
@@ -760,6 +768,10 @@ impl HarnessSession for AcpSession {
     fn instruction_channel_replaces(&self) -> bool {
         // Taken on new and resume alike; a resume value replaces the old one.
         self.instruction_channel
+    }
+
+    fn opened_new_conversation(&self) -> bool {
+        self.opened_new
     }
 
     fn steer_mode(&self) -> rein_protocol::SteerMode {

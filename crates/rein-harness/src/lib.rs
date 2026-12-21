@@ -1136,6 +1136,33 @@ pub trait HarnessSession: Send {
         false
     }
 
+    /// Hands the live session the instruction block as it stands now, before
+    /// a prompt (ADR-244). A channel that re-sends its block later (Codex's
+    /// set after a compaction, or a refused set's re-send in the message)
+    /// sends this one, never a block that was since edited, deleted or found
+    /// to hold a secret. A channel that can change mid-session puts a
+    /// changed block there itself: Codex sends a new set with the next turn,
+    /// OpenCode puts the entry again.
+    ///
+    /// Answers `true` only when the channel took a **changed** block that
+    /// lands in the conversation later than anything rein sent before, saying
+    /// it supersedes the earlier block; the daemon then records the
+    /// conversation as holding it. Adapters whose channel is fixed for the
+    /// process (Claude Code's append, an ACP agent's session field) keep the
+    /// default, and the daemon's in-message update carries the change.
+    async fn refresh_instructions(&mut self, block: &StableInstructions) -> bool {
+        let _ = block;
+        false
+    }
+
+    /// Whether this session was asked to resume a provider conversation and
+    /// opened a new one instead (a generic ACP agent that can neither load
+    /// nor resume starts over). The daemon then treats the conversation as
+    /// fresh: nothing the old one was given reaches the new one.
+    fn opened_new_conversation(&self) -> bool {
+        false
+    }
+
     /// Whether this session was started with Claude Code's
     /// `--system-prompt-snapshot off` (ADR-243), so its conversation runs on
     /// this launch's instructions instead of the ones it first recorded.

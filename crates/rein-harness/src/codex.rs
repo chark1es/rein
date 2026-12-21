@@ -1285,6 +1285,19 @@ impl HarnessSession for CodexSession {
         self.instruction_channel_applied()
     }
 
+    async fn refresh_instructions(&mut self, block: &crate::StableInstructions) -> bool {
+        let Some(channel) = self.channel.as_mut() else {
+            return false;
+        };
+        if !channel.refresh(block) {
+            return false;
+        }
+        // A changed set goes with the next turn (WP05), and is restored as
+        // due when that turn does not start.
+        lock(&self.shared).instructions_due = true;
+        true
+    }
+
     /// The native turn holding the last message rein sent: the one a rewind
     /// to that message drops from. A capacity retry's replacement comes
     /// later and is dropped with it (ADR-212). A resumed session that sent
