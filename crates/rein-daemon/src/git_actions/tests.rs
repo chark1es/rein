@@ -3049,6 +3049,62 @@ mod lock_retry_unix {
         assert_eq!(repo.git(&["rev-parse", "refs/heads/main"]), before);
     }
 
+    /// A recheck after a held lock that uses up the commit's budget ends the
+    /// commit at the budget: each probe gets only what is left, and no write
+    /// starts once nothing is (ADR-208).
+    #[test]
+    fn a_slow_recheck_after_a_held_lock_ends_at_the_budget() {
+        let repo = Repo::new();
+        repo.write("a.txt", "changed\n");
+        let before = repo.head();
+        let lock = repo.path().join(".git/index.lock");
+        std::fs::write(&lock, "").expect("hold the lock");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let released = scratch.path().join("released");
+        let slowed = scratch.path().join("slowed");
+        let adds = scratch.path().join("adds");
+        let fake = scratch.path().join("git-wrapper");
+        // The holder releases the lock when the first `add` fails; the
+        // first probe after that (the recheck) hangs far past the budget.
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in *' --git-path '*|*' symbolic-ref '*)\n\
+                 if [ -e '{released}' ] && [ ! -e '{slowed}' ]; then : > '{slowed}'; sleep 10; fi;;\n\
+                 esac\ngit \"$@\"\nrc=$?\ncase \" $* \" in *' add '*) echo add >> '{adds}'\n\
+                 if [ $rc -ne 0 ] && [ ! -e '{released}' ]; then : > '{released}'; rm -f '{lock}'; fi;;\n\
+                 esac\nexit $rc\n",
+                released = released.display(),
+                slowed = slowed.display(),
+                adds = adds.display(),
+                lock = lock.display(),
+            ),
+        );
+        COMMIT_BUDGET.with(|budget| budget.set(Some(Duration::from_secs(3))));
+        let started = Instant::now();
+        let result = with_git(fake, || {
+            commit_blocking(repo.path(), "Slow recheck", true, None)
+        });
+        let took = started.elapsed();
+        COMMIT_BUDGET.with(|budget| budget.set(None));
+        let error = result.expect_err("the budget ran out in the recheck");
+        assert!(
+            slowed.exists(),
+            "the recheck ran after the lock was released"
+        );
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            took < Duration::from_secs(7),
+            "the recheck was capped by what was left of the budget: {took:?}"
+        );
+        let writes = std::fs::read_to_string(&adds)
+            .expect("adds")
+            .lines()
+            .count();
+        assert_eq!(writes, 1, "no write started past the budget");
+        assert_eq!(repo.head(), before, "nothing was committed");
+    }
+
     fn push(dir: &Path) -> Result<(), GitActionError> {
         run_push_with(
             dir,

@@ -299,10 +299,13 @@ refusal puts it back.
 
 The moved folder is deleted in the background five minutes later, with no
 time limit. If anything was written into it after its last check, rein keeps it
-in `.rein-trash` instead; look there before you delete it yourself. What a
-stopped daemon left in `.rein-trash` is finished at the next start, from rein's
-records only: put back when it still matches its worktree, deleted only when
-its registration was already dropped, and kept in every other case (an offline
+in `.rein-trash` instead; look there before you delete it yourself. That
+includes a file renamed or moved into any of its folders, the top one too, even
+when the file keeps an older modification time. What a stopped daemon left in
+`.rein-trash` is finished at the next start, from rein's records only: put back
+when it still matches its worktree, deleted only when its registration was
+already dropped and not before the five minutes its record counts down (a
+restart inside them waits for the rest), and kept in every other case (an offline
 drive, a worktree name git has since reused). Only the data folder and the
 worktree location set now are swept; trash under a location you used before
 stays where it is. File watching and search skip `.rein-trash`.

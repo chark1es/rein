@@ -2215,6 +2215,67 @@ fn a_write_after_the_last_check_keeps_the_checkout_in_the_trash() {
     assert!(entries[0].join("README.md").is_file());
 }
 
+/// A program that renames an older file into the moved checkout's own
+/// folder after its last check (the file keeps its old modification time)
+/// and exits before the in-use look still keeps the checkout in the trash:
+/// the folder's entries changed, though only its own times moved (ADR-208).
+#[test]
+fn a_rename_into_the_top_folder_after_the_last_check_keeps_the_checkout() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-renamed", "renamed-branch");
+    let older = fixture.root.path().join("older-notes.txt");
+    std::fs::write(&older, "older work").expect("older file");
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&older)
+        .expect("open")
+        .set_modified(old)
+        .expect("an old time");
+    let target = entry(&linked, &fixture.repo, Some("renamed-branch"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, false, &commons).expect("preflight");
+    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let from = older.clone();
+    AFTER_CLEAN_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |moved: &Path| {
+            std::fs::rename(&from, moved.join("older-notes.txt")).expect("renamed in");
+        }));
+    });
+    let outcome = execute(
+        &target,
+        false,
+        &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
+        &plan,
+        &prepared,
+        &commons,
+    );
+    AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    let entries = trash_entries(fixture.root.path());
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let moved_in = entries[0].join("older-notes.txt");
+    assert!(
+        moved_in
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time < old + Duration::from_secs(1)),
+        "the rename kept the file's old time"
+    );
+    let record = entries[0].with_extension("json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&record).is_ok_and(|text| text.contains("\"kept\"")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the entry was never recorded as kept"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(moved_in.is_file(), "the renamed file is kept");
+    assert!(entries[0].join("README.md").is_file());
+}
+
 /// The registration is locked while the checkout is in the trash, so a
 /// `git worktree prune` (a subagent's) in that window cannot drop it and
 /// leave the moved checkout unchecked (ADR-208).
