@@ -569,7 +569,8 @@ subagent: NativeSubagent, } | { "type": "compaction_recorded",
  */
 thread_id: ThreadId, 
 /**
- * Turn it ran in, when it ran in one (the row's place).
+ * Turn it ran in, when it ran in one (the row's place). Left out,
+ * never `null`, when it ran in none, as the binding says.
  */
 turn_id?: TurnId, 
 /**
@@ -581,7 +582,8 @@ record: CompactionRecord, } | { "type": "compaction_updated",
  */
 thread_id: ThreadId, 
 /**
- * Turn it ran in, when it ran in one.
+ * Turn it ran in, when it ran in one. Left out, never `null`, when
+ * it ran in none.
  */
 turn_id?: TurnId, 
 /**
