@@ -3618,7 +3618,9 @@ dependencies = [
 name = "rein-port-forward"
 version = "2.7.0"
 dependencies = [
+ "libc",
  "rein-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

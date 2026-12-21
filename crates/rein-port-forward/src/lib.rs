@@ -930,7 +930,9 @@ mod socks {
         }
         let destination = match request[3] {
             1 => match read_bytes(stream, 4) {
-                Some(bytes) => Destination::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])),
+                Some(bytes) => {
+                    Destination::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+                }
                 None => return Handshake::Refused,
             },
             4 => match read_bytes(stream, 16).and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()) {
@@ -1231,8 +1233,7 @@ mod owner {
                 unsafe {
                     let header = buffer.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
                     let count = (*header).dwNumEntries as usize;
-                    let first =
-                        std::ptr::addr_of!((*header).table).cast::<MIB_TCP6ROW_OWNER_PID>();
+                    let first = std::ptr::addr_of!((*header).table).cast::<MIB_TCP6ROW_OWNER_PID>();
                     for index in 0..count {
                         let row = &*first.add(index);
                         rows.push((
@@ -2076,7 +2077,10 @@ mod tests {
             .write_all(&request(1, &name("localhost"), 8000))
             .unwrap();
         let events = events_until(&forward, |events| !events.is_empty());
-        assert!(matches!(events[..], [Event::Connect(_, 8000)]), "{events:?}");
+        assert!(
+            matches!(events[..], [Event::Connect(_, 8000)]),
+            "{events:?}"
+        );
     }
 
     #[test]

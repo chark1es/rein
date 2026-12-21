@@ -94,7 +94,11 @@ impl Forwards {
     /// The listener kept under `key`, if there is one.
     #[allow(dead_code)] // As above.
     pub(crate) fn kept(&self, key: &str) -> Option<Arc<Forward>> {
-        let id = *self.kept.lock().unwrap_or_else(|p| p.into_inner()).get(key)?;
+        let id = *self
+            .kept
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)?;
         self.get(id).ok()
     }
 }
@@ -279,11 +283,11 @@ pub async fn forward_stop_all(state: tauri::State<'_, Forwards>) -> Result<(), S
         .values()
         .copied()
         .collect();
-    let (reset, stopped): (Vec<(u32, Arc<Forward>)>, Vec<(u32, Arc<Forward>)>) = {
+    type Listeners = Vec<(u32, Arc<Forward>)>;
+    let (reset, stopped): (Listeners, Listeners) = {
         let mut open = state.open.lock().unwrap_or_else(|p| p.into_inner());
-        let all: Vec<(u32, Arc<Forward>)> = open.drain().collect();
-        let (reset, stopped): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|(id, _)| kept.contains(id));
+        let (reset, stopped): (Listeners, Listeners) =
+            open.drain().partition(|(id, _)| kept.contains(id));
         open.extend(reset.iter().map(|(id, forward)| (*id, Arc::clone(forward))));
         (reset, stopped)
     };

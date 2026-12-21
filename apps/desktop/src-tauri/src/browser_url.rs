@@ -290,6 +290,7 @@ fn unspecified(url: &Url) -> bool {
 /// which the last two hand back to the direct route). A fixed proxy has no
 /// direct retry: a refused connection is an error page, never this
 /// desktop's own server. The rules match names, not resolved addresses.
+#[cfg_attr(not(windows), allow(dead_code))] // WebView2 only.
 pub fn socks_browser_args(port: u16) -> String {
     format!(
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -322,6 +323,7 @@ pub fn profile_id(key: &str) -> [u8; 16] {
 }
 
 /// The Windows data folder name for `key`'s profile.
+#[cfg_attr(not(windows), allow(dead_code))] // WebView2 only.
 pub fn profile_folder(key: &str) -> String {
     let id = profile_id(key);
     let hex: String = id[..8].iter().map(|byte| format!("{byte:02x}")).collect();
@@ -605,7 +607,9 @@ mod tests {
         assert!(args.contains("--proxy-server=socks5://127.0.0.1:40123"));
         assert!(args.contains("--proxy-bypass-list=*,<-loopback>,169.254.0.0/16,fe80::/10"));
         // wry's defaults stay, since these replace them.
-        assert!(args.starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection "));
+        assert!(
+            args.starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection ")
+        );
         assert!(!args.contains("  "));
     }
 
@@ -618,19 +622,20 @@ mod tests {
         let folder = profile_folder("computer:machine:abc");
         assert_eq!(folder.len(), "remote-".len() + 16);
         assert!(folder.starts_with("remote-"));
-        assert!(folder["remote-".len()..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            folder["remote-".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
         // Fixed across releases: a profile keeps its data after an update.
         assert_eq!(profile_folder(""), profile_folder(""));
-        assert_eq!(
-            profile_id("x"),
-            {
-                let input = b"rein-browser-proxy:x";
-                let mut id = [0u8; 16];
-                id[..8].copy_from_slice(&fnv1a(0xcbf2_9ce4_8422_2325, input).to_be_bytes());
-                id[8..].copy_from_slice(&fnv1a(0x6c62_272e_07bb_0142, input).to_be_bytes());
-                id
-            }
-        );
+        assert_eq!(profile_id("x"), {
+            let input = b"rein-browser-proxy:x";
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&fnv1a(0xcbf2_9ce4_8422_2325, input).to_be_bytes());
+            id[8..].copy_from_slice(&fnv1a(0x6c62_272e_07bb_0142, input).to_be_bytes());
+            id
+        });
         // FNV-1a's published value for "a".
         assert_eq!(fnv1a(0xcbf2_9ce4_8422_2325, b"a"), 0xaf63_dc4c_8601_ec8c);
     }

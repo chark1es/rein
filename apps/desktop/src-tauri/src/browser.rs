@@ -553,9 +553,8 @@ pub async fn browser_open<R: Runtime>(
         // folder: a proxied tab's folder is its computer's (or its own).
         #[cfg(windows)]
         if let Some((_, forward)) = &socks {
-            builder = builder.additional_browser_args(&browser_url::socks_browser_args(
-                forward.port(),
-            ));
+            builder =
+                builder.additional_browser_args(&browser_url::socks_browser_args(forward.port()));
         }
 
         let (position, size) = placement(&layout);
