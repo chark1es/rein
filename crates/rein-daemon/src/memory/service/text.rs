@@ -22,9 +22,8 @@ use rein_protocol::memory_text::{
     MemoryTextAction, MemoryTextOutcome,
 };
 use rein_protocol::{
-    HarnessKind, Memory, MemoryChangeReason, MemoryFilter, MemoryId, MemoryScope,
-    MemoryScopeInput, MemoryScopeKind, MemoryStatus, MemoryTier, ProtoError, ProtoErrorCode,
-    ThreadId,
+    HarnessKind, Memory, MemoryChangeReason, MemoryFilter, MemoryId, MemoryScope, MemoryScopeInput,
+    MemoryScopeKind, MemoryStatus, MemoryTier, ProtoError, ProtoErrorCode, ThreadId,
 };
 
 use super::{MemoryService, proto, workspace_scope};
@@ -147,14 +146,13 @@ impl MemoryService {
     }
 
     /// One scope's notes in use, as Markdown.
-    pub async fn markdown_get(&self, scope: &MemoryScopeInput) -> Result<MemoryMarkdown, ProtoError> {
+    pub async fn markdown_get(
+        &self,
+        scope: &MemoryScopeInput,
+    ) -> Result<MemoryMarkdown, ProtoError> {
         self.require_on()?;
         let (header, access) = self.markdown_scope(scope).await.map_err(proto)?;
-        let (text, ids) = self
-            .store
-            .markdown(&header, &access)
-            .await
-            .map_err(proto)?;
+        let (text, ids) = self.store.markdown(&header, &access).await.map_err(proto)?;
         Ok(MemoryMarkdown {
             scope: MemoryScope {
                 kind: header.scope_kind,
@@ -239,7 +237,8 @@ impl MemoryService {
             .memories
             .iter()
             .filter(|memory| {
-                memory.scope.kind == MemoryScopeKind::Project && memory.status == MemoryStatus::Active
+                memory.scope.kind == MemoryScopeKind::Project
+                    && memory.status == MemoryStatus::Active
             })
             .map(|memory| memory.scope.id.clone())
             .collect();
@@ -307,10 +306,13 @@ impl MemoryService {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(data_base64.as_bytes())
                     .map_err(|_| invalid("that file did not arrive whole; pick it again"))?;
-                let (items, skipped) = tokio::task::spawn_blocking(move || read_file(&name, &bytes))
-                    .await
-                    .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?
-                    .map_err(refused)?;
+                let (items, skipped) =
+                    tokio::task::spawn_blocking(move || read_file(&name, &bytes))
+                        .await
+                        .map_err(|error| {
+                            ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
+                        })?
+                        .map_err(refused)?;
                 let (items, unknown) = self.known_projects(items).await;
                 self.store
                     .import_notes(items, as_mine, ImportFrom::File, skipped + unknown)
@@ -319,7 +321,9 @@ impl MemoryService {
             }
             MemoryImportSource::ClaudeCode => {
                 let Some(home) = claude_home() else {
-                    return Err(invalid("rein could not find Claude Code's folder on this computer"));
+                    return Err(invalid(
+                        "rein could not find Claude Code's folder on this computer",
+                    ));
                 };
                 return self.import_claude_memory_from(&home, as_mine).await;
             }
@@ -380,7 +384,13 @@ impl MemoryService {
         // The folders rein knows, by the name Claude gives their memory.
         let mut paths: Vec<String> = self.manager.workspace_paths().await;
         if let Some(projects) = &self.projects {
-            paths.extend(projects.list().await.into_iter().map(|project| project.path));
+            paths.extend(
+                projects
+                    .list()
+                    .await
+                    .into_iter()
+                    .map(|project| project.path),
+            );
         }
         if let Ok(rows) = self.store.projects().await {
             paths.extend(rows.into_iter().map(|(row, _)| row.last_path));
@@ -477,7 +487,10 @@ impl MemoryService {
         if !settings.enabled {
             return Ok(skipped(MemoryPreviewSkip::MemoryOff, None));
         }
-        let path = match (workspace_path.filter(|path| !path.trim().is_empty()), project_id) {
+        let path = match (
+            workspace_path.filter(|path| !path.trim().is_empty()),
+            project_id,
+        ) {
             (Some(path), _) => Some(path),
             (None, Some(id)) => match &self.projects {
                 Some(projects) => projects
@@ -497,9 +510,13 @@ impl MemoryService {
             return Ok(skipped(MemoryPreviewSkip::NoProject, None));
         };
         let name = Some(project.display_name.clone());
-        if super::super::scope::checkout_excluded(&self.store, &project.key, Some(&project.anchor_key))
-            .await
-            .map_err(proto)?
+        if super::super::scope::checkout_excluded(
+            &self.store,
+            &project.key,
+            Some(&project.anchor_key),
+        )
+        .await
+        .map_err(proto)?
         {
             return Ok(skipped(MemoryPreviewSkip::ProjectExcluded, name));
         }
@@ -666,7 +683,9 @@ fn zip_files(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
         writer
             .start_file(name, options)
             .map_err(|error| error.to_string())?;
-        writer.write_all(&bytes).map_err(|error| error.to_string())?;
+        writer
+            .write_all(&bytes)
+            .map_err(|error| error.to_string())?;
     }
     writer
         .finish()
@@ -810,8 +829,8 @@ fn read_claude_files(root: &Path) -> ClaudeFiles {
         files.sort_by_key(std::fs::DirEntry::file_name);
         for file in files {
             let path = file.path();
-            let is_note = path.extension().is_some_and(|ext| ext == "md")
-                && file.file_name() != "MEMORY.md";
+            let is_note =
+                path.extension().is_some_and(|ext| ext == "md") && file.file_name() != "MEMORY.md";
             if !is_note {
                 continue;
             }
@@ -857,7 +876,8 @@ mod tests {
     #[test]
     fn a_zip_prefers_its_json_and_otherwise_reads_its_markdown() {
         let markdown = "# rein — memory about you\n<!-- rein memory · about you · Each \"##\" block is one note. Delete a block to archive it. -->\n\n## Use pnpm\n<!-- kind=preference -->\nNever npm.\n";
-        let only_markdown = zip_files(vec![("global.md".into(), markdown.as_bytes().to_vec())]).unwrap();
+        let only_markdown =
+            zip_files(vec![("global.md".into(), markdown.as_bytes().to_vec())]).unwrap();
         let (items, unreadable) = read_file("rein-memory.zip", &only_markdown).unwrap();
         assert_eq!(unreadable, 0);
         assert_eq!(items.len(), 1);

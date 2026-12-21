@@ -251,7 +251,11 @@ impl Items {
         if !self.constraints.is_empty() {
             out.push_str("## The user's rules\n");
             for item in &self.constraints {
-                out.push_str(&format!("- \"{}\" [#{}]\n", quote(&item.text, redactor), item.src));
+                out.push_str(&format!(
+                    "- \"{}\" [#{}]\n",
+                    quote(&item.text, redactor),
+                    item.src
+                ));
             }
         }
         if !self.errors.is_empty() {
@@ -276,7 +280,11 @@ impl Items {
                     "pending" => "to do",
                     other => other,
                 };
-                out.push_str(&format!("- ({}) {}\n", quote(mark, None), quote(text, redactor)));
+                out.push_str(&format!(
+                    "- ({}) {}\n",
+                    quote(mark, None),
+                    quote(text, redactor)
+                ));
             }
         }
         if !self.approvals.is_empty() || !self.questions.is_empty() {
@@ -295,7 +303,11 @@ impl Items {
         if !self.requests.is_empty() {
             out.push_str("## The user's last requests\n");
             for item in &self.requests {
-                out.push_str(&format!("- \"{}\" [#{}]\n", quote(&item.text, redactor), item.src));
+                out.push_str(&format!(
+                    "- \"{}\" [#{}]\n",
+                    quote(&item.text, redactor),
+                    item.src
+                ));
             }
         }
         if !self.files.is_empty() {
@@ -351,7 +363,10 @@ pub fn render(
 ) -> Option<String> {
     let checkpoint = record.checkpoint.as_ref()?;
     let summary = match kind {
-        Kind::Delta => record.native_summary.as_ref().map(|summary| summary.text.as_str()),
+        Kind::Delta => record
+            .native_summary
+            .as_ref()
+            .map(|summary| summary.text.as_str()),
         Kind::Full => None,
     };
     let mut items = Items::pick(checkpoint, kind, summary);
@@ -420,10 +435,19 @@ mod tests {
             )),
             "{block}"
         );
-        assert!(block.ends_with(&format!("{RECALL_HINT}\n</rein_checkpoint>")), "{block}");
+        assert!(
+            block.ends_with(&format!("{RECALL_HINT}\n</rein_checkpoint>")),
+            "{block}"
+        );
         assert!(block.contains("- \"Never push to main.\" [#1]"), "{block}");
-        assert!(block.contains("`cargo clippy --all-targets`: error: could not compile [#6]"), "{block}");
-        assert!(block.contains("- src/parse.rs (edited, +12 -3) [#7]"), "{block}");
+        assert!(
+            block.contains("`cargo clippy --all-targets`: error: could not compile [#6]"),
+            "{block}"
+        );
+        assert!(
+            block.contains("- src/parse.rs (edited, +12 -3) [#7]"),
+            "{block}"
+        );
         assert!(block.contains("- (in progress) Fix clippy"), "{block}");
     }
 

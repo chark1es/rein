@@ -614,15 +614,12 @@ impl ThreadRecall {
     /// start cannot land between the two.
     async fn ensure_schema(&self, turn_on: bool) -> Result<(), sqlx::Error> {
         let _write = self.write.lock().await;
+        // An error means no table yet.
         let version: Option<String> =
-            match sqlx::query_scalar("SELECT value FROM daemon_recall_meta WHERE key = 'schema'")
+            sqlx::query_scalar("SELECT value FROM daemon_recall_meta WHERE key = 'schema'")
                 .fetch_optional(&self.pool)
                 .await
-            {
-                Ok(version) => version,
-                // No table yet.
-                Err(_) => None,
-            };
+                .unwrap_or_default();
         if version
             .as_deref()
             .is_some_and(|version| version != SCHEMA_VERSION)

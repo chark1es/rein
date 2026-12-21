@@ -441,7 +441,8 @@ mod tests {
         let record: CompactionRecord = serde_json::from_value(value).unwrap();
         assert_eq!(record.owner, CompactionOwner::Rein);
         assert!(record.checkpoint.is_none() && record.native_summary.is_none());
-        let checkpoint: Checkpoint = serde_json::from_value(serde_json::json!({"schema": 1})).unwrap();
+        let checkpoint: Checkpoint =
+            serde_json::from_value(serde_json::json!({"schema": 1})).unwrap();
         assert!(checkpoint.is_empty());
     }
 

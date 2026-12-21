@@ -412,7 +412,10 @@ async fn a_harness_compaction_is_recorded_with_its_counts_summary_and_checkpoint
         .await;
     assert_eq!(done.owner, CompactionOwner::Harness);
     assert_eq!(done.trigger, CompactionTrigger::Manual);
-    assert_eq!((done.pre_tokens, done.post_tokens), (Some(5_142), Some(1_445)));
+    assert_eq!(
+        (done.pre_tokens, done.post_tokens),
+        (Some(5_142), Some(1_445))
+    );
     assert!(
         done.native_summary
             .as_ref()
@@ -457,7 +460,10 @@ async fn a_codex_compaction_sends_the_block_again_and_the_full_checkpoint_once()
         .await;
     let first = last(&daemon.codex_prompts);
     assert!(first.starts_with(FALLBACK), "{first}");
-    assert!(first.contains("## Earlier context"), "core carries the recall section: {first}");
+    assert!(
+        first.contains("## Earlier context"),
+        "core carries the recall section: {first}"
+    );
     client.send(&thread, "second").await;
     assert_eq!(last(&daemon.codex_prompts), "second");
     daemon.codex_injector.emit(completed(None));
@@ -468,7 +474,10 @@ async fn a_codex_compaction_sends_the_block_again_and_the_full_checkpoint_once()
     let third = last(&daemon.codex_prompts);
     assert!(third.starts_with(UPDATE), "{third}");
     let at = third.find(CHECKPOINT).expect("the checkpoint");
-    assert!(third.find("</rein_instructions_update>").unwrap() < at, "{third}");
+    assert!(
+        third.find("</rein_instructions_update>").unwrap() < at,
+        "{third}"
+    );
     assert!(third.contains("kind=\"full\""), "{third}");
     assert!(third.contains("Always run the linter."), "{third}");
     assert!(third.contains("rein__thread_read"), "{third}");
@@ -596,7 +605,10 @@ async fn compact_now_compacts_in_place_or_starts_fresh_with_the_checkpoint() {
     // the recall section), then the checkpoint, then the recent history.
     assert!(next.starts_with(FALLBACK), "{next}");
     let checkpoint = next.find(CHECKPOINT).expect("the checkpoint");
-    assert!(next.find("</rein_instructions>").unwrap() < checkpoint, "{next}");
+    assert!(
+        next.find("</rein_instructions>").unwrap() < checkpoint,
+        "{next}"
+    );
     assert!(next.contains("Never touch the changelog."), "{next}");
     let history = next.find("My next message:").expect("the handoff");
     assert!(next.find("</rein_checkpoint>").unwrap() < history, "{next}");
@@ -701,7 +713,9 @@ async fn the_memory_nudge_goes_once_per_epoch_and_only_with_memory_on() {
     // A compaction starts the next epoch: the next crossing nudges again.
     daemon.codex_injector.emit(completed(None));
     client
-        .record(&thread, |record| record.status == CompactionStatus::Completed)
+        .record(&thread, |record| {
+            record.status == CompactionStatus::Completed
+        })
         .await;
     daemon.codex_injector.emit(past());
     settle().await;

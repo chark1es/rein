@@ -26,10 +26,12 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::MemoryError;
 use crate::project::RegistryProject;
-use crate::store::{Actor, Change, MemoryStore, NewMemory, WriteTx, live_duplicate, store_error, ts};
+use crate::store::{
+    Actor, Change, MemoryStore, NewMemory, WriteTx, live_duplicate, store_error, ts,
+};
 use crate::vault_codec::{
-    self as codec, DeletedBy, LocalNote, MemoryDeleted, MemoryRecord, ProjectRecord,
-    PromptDeleted, PromptRecord,
+    self as codec, DeletedBy, LocalNote, MemoryDeleted, MemoryRecord, ProjectRecord, PromptDeleted,
+    PromptRecord,
 };
 use crate::vault_merge::{self as merge, DeleteMerge};
 
@@ -87,7 +89,7 @@ pub struct Outgoing {
     /// What the record id hashes ([`codec::prompt_logical_id`] for layers).
     pub rid_logical: String,
     /// The outbox generation it was read at.
-    pub gen: i64,
+    pub generation: i64,
     /// The revision it is based on (0 creates it).
     pub base_rev: u64,
     /// A delete.
@@ -380,7 +382,11 @@ async fn outbox_has(
 }
 
 /// Enqueues a record a pull changed locally (the triggers are off then).
-async fn enqueue(conn: &mut SqliteConnection, kind: VaultKind, id: &str) -> Result<(), MemoryError> {
+async fn enqueue(
+    conn: &mut SqliteConnection,
+    kind: VaultKind,
+    id: &str,
+) -> Result<(), MemoryError> {
     sqlx::query(
         "INSERT INTO vault_outbox (kind, logical_id) VALUES (?, ?) \
          ON CONFLICT (kind, logical_id) DO UPDATE SET gen = gen + 1",
@@ -393,7 +399,11 @@ async fn enqueue(conn: &mut SqliteConnection, kind: VaultKind, id: &str) -> Resu
     Ok(())
 }
 
-async fn dequeue(conn: &mut SqliteConnection, kind: VaultKind, id: &str) -> Result<(), MemoryError> {
+async fn dequeue(
+    conn: &mut SqliteConnection,
+    kind: VaultKind,
+    id: &str,
+) -> Result<(), MemoryError> {
     for statement in [
         "DELETE FROM vault_outbox WHERE kind = ? AND logical_id = ?",
         "DELETE FROM vault_held WHERE kind = ? AND logical_id = ?",
@@ -408,7 +418,11 @@ async fn dequeue(conn: &mut SqliteConnection, kind: VaultKind, id: &str) -> Resu
     Ok(())
 }
 
-async fn seed_in(conn: &mut SqliteConnection, account: &str, seed: Seed) -> Result<u64, MemoryError> {
+async fn seed_in(
+    conn: &mut SqliteConnection,
+    account: &str,
+    seed: Seed,
+) -> Result<u64, MemoryError> {
     const UPSERT: &str = " ON CONFLICT (kind, logical_id) DO UPDATE SET gen = gen + 1";
     let mut statements: Vec<String> = Vec::new();
     if seed == Seed::All {
@@ -470,7 +484,7 @@ fn ready(kind: VaultKind, id: &str, base_rev: u64, deleted: bool, plaintext: Vec
             VaultKind::Prompt => codec::prompt_logical_id(id),
             _ => id.to_owned(),
         },
-        gen: 0,
+        generation: 0,
         base_rev,
         deleted,
         plaintext,
@@ -873,13 +887,11 @@ impl MemoryStore {
             let prepared = match kind {
                 VaultKind::Memory => prepare_memory(&mut tx, account, &id, live.as_ref()).await?,
                 VaultKind::Prompt => prepare_prompt(&mut tx, account, &id, live.as_ref()).await?,
-                VaultKind::Project => {
-                    prepare_project(&mut tx, account, &id, live.as_ref()).await?
-                }
+                VaultKind::Project => prepare_project(&mut tx, account, &id, live.as_ref()).await?,
             };
             match prepared {
                 Prepared::Ready(mut outgoing) => {
-                    outgoing.gen = row.get("gen");
+                    outgoing.generation = row.get("gen");
                     out.push(outgoing);
                 }
                 Prepared::Held(reason) => {
@@ -981,7 +993,7 @@ impl MemoryStore {
             sqlx::query("DELETE FROM vault_outbox WHERE kind = ? AND logical_id = ? AND gen = ?")
                 .bind(kind_name(out.kind))
                 .bind(&out.logical_id)
-                .bind(out.gen)
+                .bind(out.generation)
                 .execute(&mut **tx)
                 .await
                 .map_err(store_error)?;
@@ -1068,15 +1080,13 @@ impl MemoryStore {
             let outcome: Result<(), String> = match (record.kind, record.deleted) {
                 (VaultKind::Memory, false) => match codec::decode_memory(plaintext) {
                     Ok(note) => {
-                        apply_memory(&mut tx, account, note, plaintext, record, &mut report)
-                            .await?
+                        apply_memory(&mut tx, account, note, plaintext, record, &mut report).await?
                     }
                     Err(error) => Err(error.to_string()),
                 },
                 (VaultKind::Memory, true) => match codec::decode_memory_deleted(plaintext) {
                     Ok(deleted) => {
-                        apply_memory_deleted(&mut tx, account, deleted, record, &mut report)
-                            .await?
+                        apply_memory_deleted(&mut tx, account, deleted, record, &mut report).await?
                     }
                     Err(error) => Err(error.to_string()),
                 },
@@ -1089,8 +1099,7 @@ impl MemoryStore {
                 },
                 (VaultKind::Prompt, true) => match codec::decode_prompt_deleted(plaintext) {
                     Ok(deleted) => {
-                        apply_prompt_deleted(&mut tx, account, deleted, record, &mut report)
-                            .await?
+                        apply_prompt_deleted(&mut tx, account, deleted, record, &mut report).await?
                     }
                     Err(error) => Err(error.to_string()),
                 },
@@ -1138,13 +1147,12 @@ impl MemoryStore {
         include_memory: bool,
     ) -> Result<VaultCounts, MemoryError> {
         let pool = self.pool();
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM vault_outbox WHERE (?1 OR kind <> 'memory')",
-        )
-        .bind(include_memory)
-        .fetch_one(pool)
-        .await
-        .map_err(store_error)?;
+        let waiting: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vault_outbox WHERE (?1 OR kind <> 'memory')")
+                .bind(include_memory)
+                .fetch_one(pool)
+                .await
+                .map_err(store_error)?;
         let held_rows = sqlx::query(
             "SELECT h.kind, h.logical_id, h.reason, h.at, \
              COALESCE(m.title, r.display_name, h.logical_id) AS title FROM vault_held h \
@@ -1363,13 +1371,15 @@ async fn notice(
     title: &str,
     computer: &str,
 ) -> Result<(), MemoryError> {
-    sqlx::query("INSERT INTO vault_notices (kind, title, computer, at) VALUES ('restored', ?, ?, ?)")
-        .bind(title)
-        .bind(computer)
-        .bind(ts(Utc::now()))
-        .execute(&mut *conn)
-        .await
-        .map_err(store_error)?;
+    sqlx::query(
+        "INSERT INTO vault_notices (kind, title, computer, at) VALUES ('restored', ?, ?, ?)",
+    )
+    .bind(title)
+    .bind(computer)
+    .bind(ts(Utc::now()))
+    .execute(&mut *conn)
+    .await
+    .map_err(store_error)?;
     sqlx::query(
         "DELETE FROM vault_notices WHERE seq NOT IN \
          (SELECT seq FROM vault_notices ORDER BY seq DESC LIMIT 50)",
@@ -1399,8 +1409,11 @@ async fn write_note(
     crate::backfill::write_anchors(tx, &id, &derived.anchors).await?;
     let origin = match existing {
         Some(note)
-            if codec::record_origin(&note.origin, note.source_harness.as_deref(), note.has_thread)
-                == record.origin =>
+            if codec::record_origin(
+                &note.origin,
+                note.source_harness.as_deref(),
+                note.has_thread,
+            ) == record.origin =>
         {
             note.origin.clone()
         }
@@ -1592,10 +1605,7 @@ async fn keep_sibling(
 
 /// Two notes created apart with one text in one scope (E5): the lower id
 /// survives and the other is superseded by it, on every computer.
-async fn settle_identical(
-    tx: &mut WriteTx<'_>,
-    id: &str,
-) -> Result<(), MemoryError> {
+async fn settle_identical(tx: &mut WriteTx<'_>, id: &str) -> Result<(), MemoryError> {
     let id = MemoryId::new(id.to_owned());
     let Some(note) = MemoryStore::read_in(tx, &id).await? else {
         return Ok(());
@@ -1715,8 +1725,7 @@ async fn apply_memory(
                     .base
                     .as_deref()
                     .and_then(|json| codec::decode_memory(json.as_bytes()).ok());
-                if merge::delete_vs_edit(base.as_ref(), &record, deleted_by)
-                    == DeleteMerge::Deleted
+                if merge::delete_vs_edit(base.as_ref(), &record, deleted_by) == DeleteMerge::Deleted
                 {
                     // Our delete goes out on their revision.
                     sqlx::query(
@@ -2188,7 +2197,15 @@ async fn apply_project(
     }
     let live = tx.live.clone();
     if let Some(secret) = secret_in(codec::project_texts(&record), live.as_ref()) {
-        quarantine(tx, VaultKind::Project, &project_id, incoming, secret, payload).await?;
+        quarantine(
+            tx,
+            VaultKind::Project,
+            &project_id,
+            incoming,
+            secret,
+            payload,
+        )
+        .await?;
         report.quarantined += 1;
         return Ok(Ok(()));
     }
@@ -2202,7 +2219,10 @@ async fn apply_project(
                 .base
                 .as_deref()
                 .and_then(|json| codec::decode_project(json.as_bytes()).ok());
-            (merge::merge_project(base.as_ref(), ours, &record), *revision)
+            (
+                merge::merge_project(base.as_ref(), ours, &record),
+                *revision,
+            )
         }
         Some((_, _, revision)) => (record.clone(), *revision),
         None => (record.clone(), 1),

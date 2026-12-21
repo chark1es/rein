@@ -351,7 +351,11 @@ async fn two_trusted_computers_sync_end_to_end() {
     trusts(&a, &b, 2).await;
     trusts(&b, &a, 1).await;
     a.store
-        .insert(note("Editor", "Prefers Helix with the default keymap."), &Actor::User, "t")
+        .insert(
+            note("Editor", "Prefers Helix with the default keymap."),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     assert_eq!(a.vault.sync_once().await, Round::Done);
@@ -362,7 +366,11 @@ async fn two_trusted_computers_sync_end_to_end() {
     for record in held.records.values() {
         let bytes = URL_SAFE_NO_PAD.decode(&record.ciphertext).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("Helix"));
-        assert_eq!(bytes.len() % 256, 16, "padded to 256-byte classes plus the tag");
+        assert_eq!(
+            bytes.len() % 256,
+            16,
+            "padded to 256-byte classes plus the tag"
+        );
     }
 }
 
@@ -393,12 +401,19 @@ async fn a_computer_without_the_key_waits_until_trusted() {
     assert_eq!(relay.lock().unwrap().records.len(), 1);
     trusts(&a, &b, 2).await;
     trusts(&b, &a, 1).await;
-    assert_eq!(a.vault.sync_once().await, Round::Done, "A wraps the key for B");
+    assert_eq!(
+        a.vault.sync_once().await,
+        Round::Done,
+        "A wraps the key for B"
+    );
     assert_eq!(b.vault.sync_once().await, Round::Done);
     assert_eq!(a.vault.sync_once().await, Round::Done);
     assert_eq!(relay.lock().unwrap().records.len(), 2);
     for daemon in [&a, &b] {
-        assert_eq!(notes(&daemon.store).await, vec!["A".to_owned(), "B".to_owned()]);
+        assert_eq!(
+            notes(&daemon.store).await,
+            vec!["A".to_owned(), "B".to_owned()]
+        );
     }
 }
 
@@ -429,7 +444,7 @@ fn pushes_split_under_the_relay_limits() {
                 kind: VaultKind::Memory,
                 logical_id: "m".into(),
                 rid_logical: "m".into(),
-                gen: 1,
+                generation: 1,
                 base_rev: 0,
                 deleted: false,
                 plaintext: Vec::new(),
@@ -450,10 +465,18 @@ fn pushes_split_under_the_relay_limits() {
     let many: Vec<_> = (0..600).map(|_| record(100)).collect();
     let split = chunks(&many);
     assert_eq!(split.len(), 3);
-    assert!(split.iter().all(|chunk| chunk.len() <= VAULT_MAX_PUSH_RECORDS));
+    assert!(
+        split
+            .iter()
+            .all(|chunk| chunk.len() <= VAULT_MAX_PUSH_RECORDS)
+    );
     let big: Vec<_> = (0..300).map(|_| record(20 * 1024)).collect();
     assert!(chunks(&big).iter().all(|chunk| {
-        chunk.iter().map(|(_, r)| r.ciphertext.len() * 3 / 4).sum::<usize>() <= PUSH_BYTES
+        chunk
+            .iter()
+            .map(|(_, r)| r.ciphertext.len() * 3 / 4)
+            .sum::<usize>()
+            <= PUSH_BYTES
     }));
 }
 

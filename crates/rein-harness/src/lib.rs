@@ -79,8 +79,7 @@ pub use claude_code::{
     CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser,
     ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
     ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_DISABLE_AUTO_MEMORY, ENV_GATEWAY_MODEL_DISCOVERY,
-    ENV_MCP_AUTH_TOKEN,
-    ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL,
+    ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL,
     ENV_SYSTEM_PROMPT_SNAPSHOT_OFF, LimitSignal, MIN_SNAPSHOT_OFF_VERSION, TurnReport,
     build_user_frame, detect_claude, detect_limit, parse_reset_time, state_for_tool, tool_paths,
     tool_summary,
@@ -94,8 +93,8 @@ pub use fake::{
     ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
     FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
     RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
-    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StableInstructionsLog,
-    StartSpec, SteerCount, SuggestionGates, test_spec,
+    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
+    StableInstructionsLog, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
@@ -1583,7 +1582,10 @@ mod capability_tests {
     #[test]
     fn a_compact_command_is_read_with_its_focus_and_nothing_else_is() {
         assert_eq!(compact_command("/compact"), Some(""));
-        assert_eq!(compact_command("  /compact  keep the plan "), Some("keep the plan"));
+        assert_eq!(
+            compact_command("  /compact  keep the plan "),
+            Some("keep the plan")
+        );
         assert_eq!(compact_command("/compacted"), None);
         assert_eq!(compact_command("please /compact"), None);
     }

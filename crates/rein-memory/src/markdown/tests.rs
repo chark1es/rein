@@ -55,7 +55,12 @@ fn note(kind: MemoryScopeKind, scope: &str, title: &str, body: &str) -> NewMemor
 async fn seed(store: &MemoryStore, notes: Vec<NewMemory>) -> Vec<Memory> {
     let mut out = Vec::new();
     for new in notes {
-        out.push(store.insert(new, &Actor::User, "written in rein").await.unwrap());
+        out.push(
+            store
+                .insert(new, &Actor::User, "written in rein")
+                .await
+                .unwrap(),
+        );
     }
     out
 }
@@ -89,7 +94,12 @@ async fn a_rendered_scope_parses_back_to_no_changes_even_with_awkward_bodies() {
         vec![
             pinned,
             note(MemoryScopeKind::Project, "git:abc", "Run make check", ""),
-            note(MemoryScopeKind::Project, "git:abc", "Comments stay <!-- x --> in text", "<!-- not meta -->\nline"),
+            note(
+                MemoryScopeKind::Project,
+                "git:abc",
+                "Comments stay <!-- x --> in text",
+                "<!-- not meta -->\nline",
+            ),
         ],
     )
     .await;
@@ -100,12 +110,23 @@ async fn a_rendered_scope_parses_back_to_no_changes_even_with_awkward_bodies() {
         .unwrap();
     assert_eq!(count.len(), 3);
     assert_eq!(count[0], notes[0].id);
-    assert!(text.starts_with("# rein — project memory\n<!-- rein memory · project rein (git:abc) ·"));
-    assert!(text.contains(&format!("<!-- id={} rev=1 kind=fact pinned -->", notes[0].id)));
+    assert!(
+        text.starts_with("# rein — project memory\n<!-- rein memory · project rein (git:abc) ·")
+    );
+    assert!(text.contains(&format!(
+        "<!-- id={} rev=1 kind=fact pinned -->",
+        notes[0].id
+    )));
     let parsed = parse(&text).expect("a rendered text parses");
-    assert_eq!(parsed.scope, Some((MemoryScopeKind::Project, "git:abc".into())));
+    assert_eq!(
+        parsed.scope,
+        Some((MemoryScopeKind::Project, "git:abc".into()))
+    );
     assert_eq!(parsed.blocks.len(), 3);
-    assert_eq!(parsed.blocks[0].body, notes[0].body, "the body survives as written");
+    assert_eq!(
+        parsed.blocks[0].body, notes[0].body,
+        "the body survives as written"
+    );
     let current = store.markdown_notes(&access).await.unwrap();
     let set = plan(&parsed, &current, None).unwrap();
     assert!(set.is_empty(), "{set:?}");
@@ -123,7 +144,12 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
     let notes = seed(
         &store,
         vec![
-            note(MemoryScopeKind::Global, "global", "Short answers", "Command first."),
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Short answers",
+                "Command first.",
+            ),
             note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm."),
             note(MemoryScopeKind::Global, "global", "Tabs", "Two spaces."),
         ],
@@ -137,7 +163,10 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
             &format!("<!-- id={} rev=1 kind=convention pinned -->", notes[1].id),
         )
         .replace(
-            &format!("## Tabs\n<!-- id={} rev=1 kind=preference -->\nTwo spaces.\n", notes[2].id),
+            &format!(
+                "## Tabs\n<!-- id={} rev=1 kind=preference -->\nTwo spaces.\n",
+                notes[2].id
+            ),
             "",
         )
         + "\n## Reply in English\n<!-- kind=preference -->\nEven when asked in another language.\n";
@@ -146,7 +175,10 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
     assert_eq!(set.updates.len(), 2);
     let first = &set.updates[0];
     assert_eq!(first.id, notes[0].id);
-    assert_eq!(first.revision, 1, "an update carries the revision it was read at");
+    assert_eq!(
+        first.revision, 1,
+        "an update carries the revision it was read at"
+    );
     assert_eq!(first.body.as_deref(), Some("Command first, then why."));
     assert_eq!(first.title, None);
     let second = &set.updates[1];
@@ -160,7 +192,13 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
     // Deleting a block asks first; nothing changes until the count is echoed.
     let access = global();
     let first_try = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &edited, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &edited,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -172,7 +210,13 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
     );
     assert_eq!(store.markdown_notes(&access).await.unwrap().len(), 3);
     let applied = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &edited, Some(1), None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &edited,
+            Some(1),
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     let MemoryMarkdownApply::Applied {
@@ -186,9 +230,17 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
         panic!("not applied: {applied:?}");
     };
     assert_eq!((updated, created, archived, duplicates), (2, 1, 1, 0));
-    let tabs = store.get(&notes[2].id, &Access::Everything).await.unwrap().unwrap();
+    let tabs = store
+        .get(&notes[2].id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(tabs.status, MemoryStatus::Archived);
-    let pnpm = store.get(&notes[1].id, &Access::Everything).await.unwrap().unwrap();
+    let pnpm = store
+        .get(&notes[1].id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(pnpm.pinned);
     assert_eq!(pnpm.kind, Some(MemoryKind::Convention));
     assert_eq!(pnpm.revision, 2);
@@ -209,8 +261,10 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
 fn the_parser_is_strict_and_names_each_line() {
     let text = "# rein — memory about you\nstray words\n\n## One\nno meta here\n\n## Two\n<!-- kind=opinion -->\n\n## Three\n<!-- id=mem_1 kind=fact -->\n\n## Four\n<!-- kind=fact colour=blue -->\n\n## Five\n<!-- kind=fact\n\n## Six\n<!-- id=mem_6 rev=2 kind=fact -->\n\n## Seven\n<!-- id=mem_6 rev=2 kind=fact -->\n";
     let errors = parse(text).unwrap_err();
-    let found: Vec<(u32, MemoryMarkdownErrorCode)> =
-        errors.iter().map(|error| (error.line, error.code)).collect();
+    let found: Vec<(u32, MemoryMarkdownErrorCode)> = errors
+        .iter()
+        .map(|error| (error.line, error.code))
+        .collect();
     assert_eq!(
         found,
         vec![
@@ -236,8 +290,10 @@ fn the_parser_is_strict_and_names_each_line() {
     );
     let parsed = parse(&text).unwrap();
     let errors = plan(&parsed, &[], None).unwrap_err();
-    let found: Vec<(u32, MemoryMarkdownErrorCode)> =
-        errors.iter().map(|error| (error.line, error.code)).collect();
+    let found: Vec<(u32, MemoryMarkdownErrorCode)> = errors
+        .iter()
+        .map(|error| (error.line, error.code))
+        .collect();
     assert_eq!(
         found,
         vec![
@@ -247,7 +303,10 @@ fn the_parser_is_strict_and_names_each_line() {
         ]
     );
     for error in &errors {
-        assert!(!error.message.contains(&token()), "an error echoed the secret");
+        assert!(
+            !error.message.contains(&token()),
+            "an error echoed the secret"
+        );
     }
 }
 
@@ -258,7 +317,14 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
     let notes = seed(
         &store,
         (0..10)
-            .map(|n| note(MemoryScopeKind::Project, "git:abc", &format!("Note {n}"), &format!("Body {n}")))
+            .map(|n| {
+                note(
+                    MemoryScopeKind::Project,
+                    "git:abc",
+                    &format!("Note {n}"),
+                    &format!("Body {n}"),
+                )
+            })
             .collect(),
     )
     .await;
@@ -297,7 +363,13 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .await
         .unwrap();
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Project, "git:abc"), &all_edited, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Project, "git:abc"),
+            &all_edited,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     let MemoryMarkdownApply::Rejected { errors } = answer else {
@@ -310,9 +382,17 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .lines()
         .position(|line| line.contains(&format!("id={}", notes[7].id)))
         .unwrap();
-    assert_eq!(errors[0].line as usize, line + 1, "the stale note's comment line");
+    assert_eq!(
+        errors[0].line as usize,
+        line + 1,
+        "the stale note's comment line"
+    );
     for memory in store.markdown_notes(&access).await.unwrap() {
-        assert!(!memory.body.contains("edited"), "{} was written", memory.title);
+        assert!(
+            !memory.body.contains("edited"),
+            "{} was written",
+            memory.title
+        );
     }
 
     // A fresh text with a credential in note 4.
@@ -320,7 +400,14 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
     seed(
         &store,
         (0..10)
-            .map(|n| note(MemoryScopeKind::Project, "git:abc", &format!("Note {n}"), &format!("Body {n}")))
+            .map(|n| {
+                note(
+                    MemoryScopeKind::Project,
+                    "git:abc",
+                    &format!("Note {n}"),
+                    &format!("Body {n}"),
+                )
+            })
             .collect(),
     )
     .await;
@@ -333,7 +420,13 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
     });
     let with_secret = all_edited.replace("Body 4, edited", &format!("Body 4 uses {}", token()));
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Project, "git:abc"), &with_secret, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Project, "git:abc"),
+            &with_secret,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(
@@ -345,7 +438,13 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
     // A parse error after note 9.
     let broken = format!("{all_edited}\n## Eleven\n");
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Project, "git:abc"), &broken, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Project, "git:abc"),
+            &broken,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     let MemoryMarkdownApply::Rejected { errors } = answer else {
@@ -357,7 +456,13 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
 
     // The same text, clean, applies all ten.
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Project, "git:abc"), &all_edited, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Project, "git:abc"),
+            &all_edited,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(
@@ -378,14 +483,29 @@ impl rein_core::secrets::LiveSecrets for Held {
 #[tokio::test]
 async fn live_values_are_refused_by_line_and_duplicates_are_not_saved_twice() {
     let store = MemoryStore::in_memory().await.unwrap();
-    seed(&store, vec![note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm.")]).await;
+    seed(
+        &store,
+        vec![note(
+            MemoryScopeKind::Global,
+            "global",
+            "Use pnpm",
+            "Never npm.",
+        )],
+    )
+    .await;
     let value = format!("{}-{}", "card", "value-held-now");
     store.set_live_secrets(Arc::new(Held(value.clone())));
     let access = global();
     let (text, _) = store.markdown(&Header::global(), &access).await.unwrap();
     let with_live = format!("{text}\n## Staging\n<!-- kind=fact -->\nStaging uses {value}.\n");
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &with_live, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &with_live,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     let MemoryMarkdownApply::Rejected { errors } = answer else {
@@ -395,38 +515,84 @@ async fn live_values_are_refused_by_line_and_duplicates_are_not_saved_twice() {
     assert_eq!(errors[0].detail.as_deref(), Some("live_value"));
     assert_eq!(
         errors[0].line as usize,
-        with_live.lines().position(|line| line == "## Staging").unwrap() + 1
+        with_live
+            .lines()
+            .position(|line| line == "## Staging")
+            .unwrap()
+            + 1
     );
 
     // A new block that says what a note already says is skipped and counted.
     let again = format!("{text}\n## Use pnpm\n<!-- kind=preference -->\nNever npm.\n");
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &again, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &again,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(
-        matches!(answer, MemoryMarkdownApply::Applied { created: 0, duplicates: 1, .. }),
+        matches!(
+            answer,
+            MemoryMarkdownApply::Applied {
+                created: 0,
+                duplicates: 1,
+                ..
+            }
+        ),
         "{answer:?}"
     );
     assert_eq!(store.markdown_notes(&access).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn a_block_retyped_without_its_id_is_the_same_note_and_a_text_applied_twice_changes_nothing() {
+async fn a_block_retyped_without_its_id_is_the_same_note_and_a_text_applied_twice_changes_nothing()
+{
     let store = MemoryStore::in_memory().await.unwrap();
-    let notes = seed(&store, vec![note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm.")]).await;
+    let notes = seed(
+        &store,
+        vec![note(
+            MemoryScopeKind::Global,
+            "global",
+            "Use pnpm",
+            "Never npm.",
+        )],
+    )
+    .await;
     let access = global();
     // The block lost its id but says the same: the same note, pinned now.
     let text = "## Use pnpm\n<!-- kind=preference pinned -->\nNever npm.\n";
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), text, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            text,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(
-        matches!(answer, MemoryMarkdownApply::Applied { updated: 1, created: 0, archived: 0, duplicates: 0, .. }),
+        matches!(
+            answer,
+            MemoryMarkdownApply::Applied {
+                updated: 1,
+                created: 0,
+                archived: 0,
+                duplicates: 0,
+                ..
+            }
+        ),
         "{answer:?}"
     );
-    let kept = store.get(&notes[0].id, &Access::Everything).await.unwrap().unwrap();
+    let kept = store
+        .get(&notes[0].id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.status, MemoryStatus::Active);
     assert!(kept.pinned);
 
@@ -457,24 +623,58 @@ async fn a_block_retyped_without_its_id_is_the_same_note_and_a_text_applied_twic
 #[tokio::test]
 async fn a_note_saved_after_the_text_was_read_is_never_archived_by_it() {
     let store = MemoryStore::in_memory().await.unwrap();
-    seed(&store, vec![note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm.")]).await;
+    seed(
+        &store,
+        vec![note(
+            MemoryScopeKind::Global,
+            "global",
+            "Use pnpm",
+            "Never npm.",
+        )],
+    )
+    .await;
     let access = global();
     let (read, ids) = store.markdown(&Header::global(), &access).await.unwrap();
     // Saved by someone else while the text was open.
-    let later = seed(&store, vec![note(MemoryScopeKind::Global, "global", "Tabs", "Two spaces.")]).await;
+    let later = seed(
+        &store,
+        vec![note(
+            MemoryScopeKind::Global,
+            "global",
+            "Tabs",
+            "Two spaces.",
+        )],
+    )
+    .await;
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &read, None, Some(&ids), &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &read,
+            None,
+            Some(&ids),
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(
         matches!(answer, MemoryMarkdownApply::Applied { archived: 0, .. }),
         "{answer:?}"
     );
-    let later = store.get(&later[0].id, &Access::Everything).await.unwrap().unwrap();
+    let later = store
+        .get(&later[0].id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(later.status, MemoryStatus::Active);
     // Without the ids the text was read with, it would be archived (asked first).
     let answer = store
-        .apply_markdown(target(&access, MemoryScopeKind::Global, "global"), &read, None, None, &Actor::User)
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &read,
+            None,
+            None,
+            &Actor::User,
+        )
         .await
         .unwrap();
     assert!(

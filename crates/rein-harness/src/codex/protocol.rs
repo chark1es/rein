@@ -2134,7 +2134,15 @@ mod session_tests {
         );
     }
 
-    fn compactions(events: &[HarnessEvent]) -> Vec<(rein_protocol::CompactionStatus, Option<u64>, Option<u64>, Option<String>)> {
+    #[allow(clippy::type_complexity)]
+    fn compactions(
+        events: &[HarnessEvent],
+    ) -> Vec<(
+        rein_protocol::CompactionStatus,
+        Option<u64>,
+        Option<u64>,
+        Option<String>,
+    )> {
         events
             .iter()
             .filter_map(|event| match event {
@@ -2166,8 +2174,18 @@ mod session_tests {
         assert_eq!(
             compactions(&events),
             vec![
-                (rein_protocol::CompactionStatus::Running, Some(69_000), None, None),
-                (rein_protocol::CompactionStatus::Completed, Some(69_000), Some(2_388), None),
+                (
+                    rein_protocol::CompactionStatus::Running,
+                    Some(69_000),
+                    None,
+                    None
+                ),
+                (
+                    rein_protocol::CompactionStatus::Completed,
+                    Some(69_000),
+                    Some(2_388),
+                    None
+                ),
             ]
         );
         // The compaction's turn ends like any other.
@@ -2186,7 +2204,9 @@ mod session_tests {
     fn a_turn_that_ends_without_completing_its_compaction_fails_it() {
         let mut parser = CodexParser::new();
         let started = json!({"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"contextCompaction","id":"cc"}}});
-        parser.push_value(&json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"u"}}}));
+        parser.push_value(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"u"}}}),
+        );
         parser.push_value(&started);
         parser.push_value(&json!({"method":"error","params":{"threadId":"t","turnId":"u","willRetry":false,"error":{"message":"Error running remote compact task: stream closed"}}}));
         let events = parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"failed","error":null}}}));
@@ -2194,7 +2214,10 @@ mod session_tests {
         assert_eq!(found.len(), 1, "{events:?}");
         assert_eq!(found[0].0, rein_protocol::CompactionStatus::Failed);
         assert!(
-            found[0].3.as_deref().is_some_and(|error| error.contains("remote compact task")),
+            found[0]
+                .3
+                .as_deref()
+                .is_some_and(|error| error.contains("remote compact task")),
             "{found:?}"
         );
         // An interrupted one is stopped, with no error.

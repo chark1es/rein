@@ -145,9 +145,9 @@ pub(super) fn compacts_natively(
     match harness {
         HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Opencode => true,
         HarnessKind::Acp | HarnessKind::Antigravity => advertised.is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command.kind == HarnessCommandKind::Command && command.name == "compact")
+            commands.iter().any(|command| {
+                command.kind == HarnessCommandKind::Command && command.name == "compact"
+            })
         }),
     }
 }
@@ -275,7 +275,8 @@ impl Inner {
 
     /// Builds a completed harness compaction's checkpoint and journals it.
     async fn finish_checkpoint(self: Arc<Self>, handle: ThreadHandle, mut built: CompactionRecord) {
-        let Some((checkpoint, covers, supersedes)) = self.build_checkpoint(&handle, &built.id).await
+        let Some((checkpoint, covers, supersedes)) =
+            self.build_checkpoint(&handle, &built.id).await
         else {
             return;
         };
@@ -293,7 +294,10 @@ impl Inner {
         {
             *owed = built.clone();
         }
-        if let Err(error) = self.emit(&mut record, Vec::new(), vec![updated(&built)]).await {
+        if let Err(error) = self
+            .emit(&mut record, Vec::new(), vec![updated(&built)])
+            .await
+        {
             tracing::warn!(%error, thread = %record.meta.thread_id, "could not record a compaction's checkpoint");
         }
     }
@@ -343,11 +347,9 @@ impl Inner {
             })
             .collect();
         let (mut checkpoint, covers) = checkpoint::build(&events, &refs, &workspace);
-        checkpoint.workflow = crate::compaction::workflow(
-            &workspace,
-            crate::compaction::checkpoint_pr(pr.as_ref()),
-        )
-        .await;
+        checkpoint.workflow =
+            crate::compaction::workflow(&workspace, crate::compaction::checkpoint_pr(pr.as_ref()))
+                .await;
         let mut supersedes = visible_records(&events)
             .into_iter()
             .rev()
@@ -357,7 +359,9 @@ impl Inner {
             && let Some(parent) = parent
             && let Ok(parent_events) = self.journal.read_wire_since(&parent, 0).await
         {
-            supersedes = visible_records(&parent_events).pop().map(|record| record.id);
+            supersedes = visible_records(&parent_events)
+                .pop()
+                .map(|record| record.id);
         }
         Some((checkpoint, covers, supersedes))
     }
@@ -421,7 +425,10 @@ impl Inner {
         record.compaction.last_id = Some(fresh.id.clone());
         let mut announced = false;
         if announce {
-            match self.emit(&mut record, Vec::new(), vec![recorded(&fresh)]).await {
+            match self
+                .emit(&mut record, Vec::new(), vec![recorded(&fresh)])
+                .await
+            {
                 Ok(_) => announced = true,
                 Err(error) => {
                     tracing::warn!(%error, "could not record a compaction; it is recorded with the next message")
@@ -566,7 +573,9 @@ impl ThreadManager {
             record.compaction.fresh = None;
             record.compaction.conversation_replaced();
         }
-        self.inner.prepare_fresh_compaction(&handle, None, true).await;
+        self.inner
+            .prepare_fresh_compaction(&handle, None, true)
+            .await;
         Ok(CompactionOwner::Rein)
     }
 
@@ -600,7 +609,9 @@ impl ThreadManager {
                 .journal
                 .read_wire_since(&thread, 0)
                 .await
-                .map_err(|error| ManagerError::Internal(format!("could not read the journal: {error}")))?;
+                .map_err(|error| {
+                    ManagerError::Internal(format!("could not read the journal: {error}"))
+                })?;
             let records = visible_records(&events);
             let found = match id {
                 Some(id) => records.into_iter().find(|record| record.id == id),
@@ -738,7 +749,10 @@ mod tests {
             HarnessKind::Antigravity,
             Some(std::slice::from_ref(&skill))
         ));
-        assert_eq!(compact_prompt(Some("  keep the plan ")), "/compact keep the plan");
+        assert_eq!(
+            compact_prompt(Some("  keep the plan ")),
+            "/compact keep the plan"
+        );
         assert_eq!(compact_prompt(Some("  ")), "/compact");
         assert_eq!(compact_prompt(None), "/compact");
     }

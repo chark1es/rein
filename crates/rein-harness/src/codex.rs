@@ -3661,7 +3661,10 @@ done
         };
         let (result, ()) = tokio::join!(session.send(input), reply);
         result.unwrap();
-        assert!(lock(&session.shared).starting, "the compaction's turn is starting");
+        assert!(
+            lock(&session.shared).starting,
+            "the compaction's turn is starting"
+        );
     }
 
     #[tokio::test]

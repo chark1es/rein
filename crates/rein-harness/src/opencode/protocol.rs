@@ -1812,14 +1812,17 @@ mod tests {
                 serde_json::json!({ "sessionID": "ses_1", "error": { "message": "too long" } }),
             ),
         ]);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            HarnessEvent::Compaction {
-                phase: rein_protocol::CompactionStatus::Failed,
-                error: Some(error),
-                ..
-            } if error == "too long"
-        )), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                HarnessEvent::Compaction {
+                    phase: rein_protocol::CompactionStatus::Failed,
+                    error: Some(error),
+                    ..
+                } if error == "too long"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]

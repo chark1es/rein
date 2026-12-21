@@ -45,7 +45,15 @@ pub const PENDING_BYTES: usize = 300;
 pub const STEP_BYTES: usize = 300;
 
 /// The words that make a sentence of the person's a rule (DESIGN §5.2).
-const CUES: &[&str] = &["never", "always", "don't", "do not", "must", "only", "make sure"];
+const CUES: &[&str] = &[
+    "never",
+    "always",
+    "don't",
+    "do not",
+    "must",
+    "only",
+    "make sure",
+];
 
 /// One entry of the thread's history as `rein__thread_read` numbers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +184,11 @@ pub fn build(
     let errors = errors(&tools);
     // Only the newest turn's open asks still wait: an older one was dropped
     // by a restart or a session that ended.
-    let last_src = history.iter().map(|entry| entry.position).max().unwrap_or(0);
+    let last_src = history
+        .iter()
+        .map(|entry| entry.position)
+        .max()
+        .unwrap_or(0);
     let mut pending = CheckpointPending::default();
     for (_, turn_id, kind, prompt, questions) in approvals {
         if last_turn.is_some_and(|last| *last != turn_id) {
@@ -285,7 +297,9 @@ pub fn is_constraint(sentence: &str) -> bool {
         .collect();
     CUES.iter().any(|cue| {
         let cue: Vec<&str> = cue.split(' ').collect();
-        words.windows(cue.len()).any(|window| window == cue.as_slice())
+        words
+            .windows(cue.len())
+            .any(|window| window == cue.as_slice())
     })
 }
 
@@ -343,7 +357,10 @@ fn tool_paths(call: &ToolCall) -> Vec<(String, CheckpointFileRole)> {
                 | "edit_file"
                 | "write_file"
         );
-    let reads = matches!(name.as_str(), "read" | "view" | "read_file" | "notebookread");
+    let reads = matches!(
+        name.as_str(),
+        "read" | "view" | "read_file" | "notebookread"
+    );
     let Some(input) = call.input.as_ref() else {
         return Vec::new();
     };
@@ -493,7 +510,10 @@ pub fn command_head(command: &str) -> String {
 /// Whether a word is a leading `NAME=value` environment assignment.
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
     })
 }
 
@@ -557,8 +577,9 @@ fn errors(tools: &[(u32, ToolCall)]) -> Vec<CheckpointError> {
             ToolCallStatus::Denied | ToolCallStatus::Running => {}
         }
     }
-    let mut errors: Vec<CheckpointError> = heads.into_values().filter_map(|run| run.failing).collect();
-    errors.sort_by(|a, b| b.last_src.cmp(&a.last_src));
+    let mut errors: Vec<CheckpointError> =
+        heads.into_values().filter_map(|run| run.failing).collect();
+    errors.sort_by_key(|error| std::cmp::Reverse(error.last_src));
     errors.truncate(MAX_ERRORS);
     errors
 }
@@ -741,7 +762,12 @@ pub(crate) mod tests {
             "running 3 tests\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `parser`",
         );
         script.user("Try again, and make sure clippy is clean.");
-        script.bash("t_test2", "cargo test -p parser 2>&1 | tail -n 20", true, "test result: ok");
+        script.bash(
+            "t_test2",
+            "cargo test -p parser 2>&1 | tail -n 20",
+            true,
+            "test result: ok",
+        );
         script.bash(
             "t_lint",
             "cargo clippy --all-targets",
@@ -755,7 +781,10 @@ pub(crate) mod tests {
             ToolCallStatus::Completed,
             None,
         );
-        script.plan(&[("Write the parser", "completed"), ("Fix clippy", "in_progress")]);
+        script.plan(&[
+            ("Write the parser", "completed"),
+            ("Fix clippy", "in_progress"),
+        ]);
         script.changes(&[("src/parse.rs", 12, 3)]);
         script
     }
@@ -796,13 +825,21 @@ pub(crate) mod tests {
     fn the_error_line_is_the_exact_line_and_a_streak_keeps_its_first_entry() {
         let mut script = Script::default();
         script.user("go");
-        script.bash("a", "make check", false, "ok one\nFAILED: tests/x.rs line 3\nok two");
+        script.bash(
+            "a",
+            "make check",
+            false,
+            "ok one\nFAILED: tests/x.rs line 3\nok two",
+        );
         script.bash("b", "make check", false, "build ok\nboom");
         let (checkpoint, _) = script.build();
         let error = &checkpoint.errors[0];
         assert_eq!(error.line, "boom");
         assert_eq!((error.first_src, error.last_src), (2, 3));
-        assert_eq!(error_line("ok one\nFAILED: tests/x.rs line 3\nok two"), "FAILED: tests/x.rs line 3");
+        assert_eq!(
+            error_line("ok one\nFAILED: tests/x.rs line 3\nok two"),
+            "FAILED: tests/x.rs line 3"
+        );
     }
 
     #[test]
@@ -859,13 +896,22 @@ pub(crate) mod tests {
         assert!(is_constraint("You MUST keep it"));
         assert!(!is_constraint("The mustard is yellow"));
         assert!(!is_constraint("Nevertheless, go on"));
-        assert_eq!(sentences("One. Two!\nThree? v1.2 stays"), ["One.", "Two!", "Three?", "v1.2 stays"]);
+        assert_eq!(
+            sentences("One. Two!\nThree? v1.2 stays"),
+            ["One.", "Two!", "Three?", "v1.2 stays"]
+        );
     }
 
     #[test]
     fn command_heads_ignore_pipes_env_and_cd() {
-        assert_eq!(command_head("cargo test -p x 2>&1 | tail"), "cargo test -p x");
-        assert_eq!(command_head("RUST_LOG=debug cargo test -p x --lib"), "cargo test -p x");
+        assert_eq!(
+            command_head("cargo test -p x 2>&1 | tail"),
+            "cargo test -p x"
+        );
+        assert_eq!(
+            command_head("RUST_LOG=debug cargo test -p x --lib"),
+            "cargo test -p x"
+        );
         assert_eq!(command_head("cd crates/a && cargo test"), "cargo test");
     }
 
@@ -881,7 +927,11 @@ pub(crate) mod tests {
             None,
         );
         let (checkpoint, _) = script.build();
-        let mut files: Vec<_> = checkpoint.files.iter().map(|f| (f.path.clone(), f.roles.clone())).collect();
+        let mut files: Vec<_> = checkpoint
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), f.roles.clone()))
+            .collect();
         files.sort();
         assert_eq!(
             files,

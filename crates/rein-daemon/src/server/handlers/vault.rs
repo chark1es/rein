@@ -106,14 +106,22 @@ pub(super) async fn handle(
                 )
                 .await?;
             if matches!(outcome, InstructionPutOutcome::Saved { .. }) {
-                vault.store().vault_drop_draft(&id).await.map_err(internal)?;
+                vault
+                    .store()
+                    .vault_drop_draft(&id)
+                    .await
+                    .map_err(internal)?;
                 vault.sync_soon();
             }
             Ok(ResponseBody::InstructionPut { outcome })
         }
         VaultRequest::DiscardDraft { layer } => {
             let id = layer_id(conn, &layer).await?;
-            vault.store().vault_drop_draft(&id).await.map_err(internal)?;
+            vault
+                .store()
+                .vault_drop_draft(&id)
+                .await
+                .map_err(internal)?;
             Ok(ResponseBody::VaultDraft { draft: None })
         }
         VaultRequest::DismissNotices { through } => {

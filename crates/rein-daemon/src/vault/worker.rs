@@ -145,7 +145,9 @@ pub struct VaultService {
 
 impl std::fmt::Debug for VaultService {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("VaultService").finish_non_exhaustive()
+        formatter
+            .debug_struct("VaultService")
+            .finish_non_exhaustive()
     }
 }
 
@@ -212,10 +214,7 @@ impl VaultService {
     pub fn notice(&self, switch: Option<bool>, revision: Option<i64>) {
         if let (Some(on), Some(revision)) = (switch, revision) {
             let mut live = self.live();
-            if live
-                .switch_revision
-                .is_none_or(|known| revision > known)
-            {
+            if live.switch_revision.is_none_or(|known| revision > known) {
                 live.switch_revision = Some(revision);
                 live.account_on = Some(on);
                 if !on {
@@ -339,7 +338,9 @@ impl VaultService {
         let seed = if memory_on { Seed::All } else { Seed::Layers };
         match self.store.vault_attach(&label, seed).await {
             Ok(Attach::Switched { .. }) => {
-                tracing::info!("another account is signed in: this computer's notes stay here until copied in");
+                tracing::info!(
+                    "another account is signed in: this computer's notes stay here until copied in"
+                );
             }
             Ok(_) => {}
             Err(error) => return local(error),
@@ -385,7 +386,14 @@ impl VaultService {
         let mut ring = ring;
         for _ in 0..PASSES {
             if let Err(round) = self
-                .pull(&client, &account.user_id, &label, &ring, switch.revision, memory_on)
+                .pull(
+                    &client,
+                    &account.user_id,
+                    &label,
+                    &ring,
+                    switch.revision,
+                    memory_on,
+                )
                 .await
             {
                 return round;
@@ -552,7 +560,11 @@ impl VaultService {
             // A cursor never goes back, whatever rein-connect says (F4).
             let next = page.next_seq.max(after);
             if page.next_seq < after {
-                tracing::warn!(after, next = page.next_seq, "rein-connect's vault went back");
+                tracing::warn!(
+                    after,
+                    next = page.next_seq,
+                    "rein-connect's vault went back"
+                );
             }
             let applied = self
                 .store
@@ -617,7 +629,8 @@ impl VaultService {
         let mut stale = false;
         let mut new_epoch = false;
         for chunk in chunks(&sealed) {
-            let records: Vec<VaultRecord> = chunk.iter().map(|(_, record)| record.clone()).collect();
+            let records: Vec<VaultRecord> =
+                chunk.iter().map(|(_, record)| record.clone()).collect();
             let response = client.push(revision, records).await.map_err(classify)?;
             let mut acked = Vec::new();
             for (ack, (outgoing, record)) in response.acks.iter().zip(chunk) {
@@ -637,10 +650,7 @@ impl VaultService {
                     }
                 }
             }
-            self.store
-                .vault_acked(label, &acked)
-                .await
-                .map_err(local)?;
+            self.store.vault_acked(label, &acked).await.map_err(local)?;
         }
         Ok(if new_epoch {
             Pushed::NewEpoch

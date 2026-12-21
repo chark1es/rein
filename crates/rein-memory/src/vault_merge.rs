@@ -170,7 +170,11 @@ pub fn merge_memory(
     if scope(ours) != scope(theirs) && ours_moved && sibling.is_none() {
         sibling = Some(ours.clone());
     }
-    let tags = merge_set(base.map(|base| base.tags.as_slice()), &ours.tags, &theirs.tags);
+    let tags = merge_set(
+        base.map(|base| base.tags.as_slice()),
+        &ours.tags,
+        &theirs.tags,
+    );
     let head = MemoryRecord {
         v: theirs.v,
         id: theirs.id.clone(),
@@ -180,14 +184,32 @@ pub fn merge_memory(
         title: prose_side.title.clone(),
         body: prose_side.body.clone(),
         tags,
-        status: pick(base.map(|b| &b.status), &ours.status, &theirs.status, oa, ta),
-        pinned: pick(base.map(|b| &b.pinned), &ours.pinned, &theirs.pinned, oa, ta),
+        status: pick(
+            base.map(|b| &b.status),
+            &ours.status,
+            &theirs.status,
+            oa,
+            ta,
+        ),
+        pinned: pick(
+            base.map(|b| &b.pinned),
+            &ours.pinned,
+            &theirs.pinned,
+            oa,
+            ta,
+        ),
         origin: if ours.origin == RecordOrigin::Person {
             RecordOrigin::Person
         } else {
             theirs.origin
         },
-        accepted: pick(base.map(|b| &b.accepted), &ours.accepted, &theirs.accepted, oa, ta),
+        accepted: pick(
+            base.map(|b| &b.accepted),
+            &ours.accepted,
+            &theirs.accepted,
+            oa,
+            ta,
+        ),
         superseded_by: pick(
             base.map(|b| &b.superseded_by),
             &ours.superseded_by,
@@ -492,8 +514,14 @@ mod tests {
         let merged = merge_memory(Some(&base), &ours, &theirs).head;
         assert!(merged.pinned);
         assert_eq!(merged.status, "archived");
-        assert_eq!(merged.last_used_at.as_deref(), Some("2026-12-05T00:00:00.000000Z"));
-        assert_eq!(merged.valid_to.as_deref(), Some("2026-12-08T00:00:00.000000Z"));
+        assert_eq!(
+            merged.last_used_at.as_deref(),
+            Some("2026-12-05T00:00:00.000000Z")
+        );
+        assert_eq!(
+            merged.valid_to.as_deref(),
+            Some("2026-12-08T00:00:00.000000Z")
+        );
     }
 
     /// E3: an agent's edit never brings back a deleted note; a person's
@@ -602,6 +630,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq)]
+    #[allow(clippy::large_enum_variant)]
     enum Slot {
         Live(MemoryRecord),
         Deleted(DeletedBy),

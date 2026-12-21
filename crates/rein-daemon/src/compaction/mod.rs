@@ -252,7 +252,10 @@ mod tests {
             harness_trigger(CompactionTrigger::Auto, Some("compact this")),
             CompactionTrigger::Auto
         );
-        assert_eq!(harness_trigger(CompactionTrigger::Manual, None), CompactionTrigger::Manual);
+        assert_eq!(
+            harness_trigger(CompactionTrigger::Manual, None),
+            CompactionTrigger::Manual
+        );
     }
 
     #[test]

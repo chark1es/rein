@@ -5076,8 +5076,8 @@ impl ThreadRecord {
         .ok()?;
         // The checkpoint of a rein compaction goes ahead of the history
         // (ADR-245): the verbatim tail gets what is left.
-        let budget = crate::handoff::budget_from_env()
-            .saturating_sub(self.compaction.handoff_reserve());
+        let budget =
+            crate::handoff::budget_from_env().saturating_sub(self.compaction.handoff_reserve());
         // Recovery's allowance is for history alone. room already charged
         // the intact request and its attachments against the model window.
         let budget = if recovery {
@@ -23114,10 +23114,7 @@ impl Inner {
                 // leaves room for it.
                 self.prepare_fresh_compaction(
                     &handle,
-                    Some((
-                        &dispatch.turn_id,
-                        dispatch.recovered.load(Ordering::SeqCst),
-                    )),
+                    Some((&dispatch.turn_id, dispatch.recovered.load(Ordering::SeqCst))),
                     false,
                 )
                 .await;
@@ -26419,8 +26416,7 @@ impl Inner {
             // says so, unless a native origin or rewind explains it
             // (ADR-245).
             if !rewinding && !matches!(reason, HandoffReason::NativeOrigin) {
-                record.compaction.pending_trigger =
-                    Some(rein_protocol::CompactionTrigger::Lost);
+                record.compaction.pending_trigger = Some(rein_protocol::CompactionTrigger::Lost);
             }
             if let Some(imported) = record.meta.imported.as_mut() {
                 imported.native_resume = false;

@@ -61,8 +61,11 @@ pub trait VaultApi: Send + Sync {
     /// The account's daemons that are approved and not revoked.
     async fn devices(&self, session: &str) -> Result<Vec<SyncDevice>, String>;
     /// Sends one `/v1/vault/*` request as `session`.
-    async fn send(&self, session: &str, request: VaultRequest)
-    -> Result<VaultResponse, ClientError>;
+    async fn send(
+        &self,
+        session: &str,
+        request: VaultRequest,
+    ) -> Result<VaultResponse, ClientError>;
 }
 
 #[async_trait::async_trait]

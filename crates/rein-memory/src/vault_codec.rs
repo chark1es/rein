@@ -641,7 +641,11 @@ pub(crate) mod tests {
             prompt_record("global", "b", true, true, "t"),
             Err(Refusal::LocalOnly)
         );
-        assert!(prompt_record("global", "b", false, false, "t").unwrap().inherit_global);
+        assert!(
+            prompt_record("global", "b", false, false, "t")
+                .unwrap()
+                .inherit_global
+        );
     }
 
     #[test]
@@ -663,8 +667,14 @@ pub(crate) mod tests {
 
     #[test]
     fn origins_round_trip_through_the_record() {
-        assert_eq!(record_origin("user_authored", None, false), RecordOrigin::Person);
-        assert_eq!(record_origin("agent_proposed", None, false), RecordOrigin::Outside);
+        assert_eq!(
+            record_origin("user_authored", None, false),
+            RecordOrigin::Person
+        );
+        assert_eq!(
+            record_origin("agent_proposed", None, false),
+            RecordOrigin::Outside
+        );
         assert_eq!(
             record_origin("agent_proposed", Some("codex"), true),
             RecordOrigin::Agent

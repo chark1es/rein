@@ -389,14 +389,15 @@ impl PendingCompaction {
             _ => return None,
         };
         let text = text.trim();
-        text.starts_with(CONTINUATION_PREFIX).then(|| rein_protocol::NativeSummary {
-            source: rein_protocol::NativeSummarySource::ClaudeSynthetic,
-            text: rein_protocol::compaction::cut_to_bytes(
-                text,
-                rein_protocol::NATIVE_SUMMARY_MAX_BYTES,
-            )
-            .to_owned(),
-        })
+        text.starts_with(CONTINUATION_PREFIX)
+            .then(|| rein_protocol::NativeSummary {
+                source: rein_protocol::NativeSummarySource::ClaudeSynthetic,
+                text: rein_protocol::compaction::cut_to_bytes(
+                    text,
+                    rein_protocol::NATIVE_SUMMARY_MAX_BYTES,
+                )
+                .to_owned(),
+            })
     }
 }
 
@@ -757,7 +758,7 @@ impl ClaudeStreamParser {
             events.push(pending.completed(summary));
         }
         events.extend(match frame {
-            Frame::System(frame) => self.on_system(frame),
+            Frame::System(frame) => self.on_system(*frame),
             Frame::StreamEvent(frame) => self.on_stream_event(frame),
             Frame::Assistant(frame) => self.on_assistant(frame),
             Frame::User(frame) => self.on_user(frame),
@@ -990,7 +991,9 @@ impl ClaudeStreamParser {
                                         .map(str::to_owned),
                                 })
                                 .filter(|text| !text.trim().is_empty())
-                                .unwrap_or_else(|| "Claude Code could not compact the conversation".into()),
+                                .unwrap_or_else(|| {
+                                    "Claude Code could not compact the conversation".into()
+                                }),
                         ),
                     });
                 }
@@ -2071,7 +2074,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[serde(tag = "type")]
 enum Frame {
     #[serde(rename = "system")]
-    System(SystemFrame),
+    System(Box<SystemFrame>),
     #[serde(rename = "stream_event")]
     StreamEvent(StreamEventFrame),
     #[serde(rename = "assistant")]
@@ -2866,6 +2869,7 @@ mod tests {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn compactions(
         events: &[HarnessEvent],
     ) -> Vec<(
@@ -2953,11 +2957,17 @@ mod tests {
         let mut events = parser.push_line(
             r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":9000}}"#,
         );
-        assert!(compactions(&events).is_empty(), "it waits for the next line");
+        assert!(
+            compactions(&events).is_empty(),
+            "it waits for the next line"
+        );
         events.extend(parser.push_line(RESULT_WITH_WINDOW));
         let found = compactions(&events);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].2, found[0].3, found[0].4.clone()), (Some(9_000), None, None));
+        assert_eq!(
+            (found[0].2, found[0].3, found[0].4.clone()),
+            (Some(9_000), None, None)
+        );
     }
 
     #[test]
@@ -2972,7 +2982,10 @@ mod tests {
         let found = compactions(&events);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[1].1, rein_protocol::CompactionStatus::Failed);
-        assert_eq!(found[1].5.as_deref(), Some("Not enough messages to compact."));
+        assert_eq!(
+            found[1].5.as_deref(),
+            Some("Not enough messages to compact.")
+        );
     }
 
     fn contexts(events: &[HarnessEvent]) -> Vec<(u64, Option<u64>, crate::ContextSource)> {

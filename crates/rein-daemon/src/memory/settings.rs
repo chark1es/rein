@@ -234,7 +234,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            MemorySettingsStore::open(dir.path()).get().replace_claude_auto_memory,
+            MemorySettingsStore::open(dir.path())
+                .get()
+                .replace_claude_auto_memory,
             None
         );
     }

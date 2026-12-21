@@ -28,7 +28,13 @@ fn git(c: char) -> String {
     format!("git:{}", root(c))
 }
 
-fn note(scope: MemoryScopeKind, scope_id: &str, title: &str, body: &str, person: bool) -> NewMemory {
+fn note(
+    scope: MemoryScopeKind,
+    scope_id: &str,
+    title: &str,
+    body: &str,
+    person: bool,
+) -> NewMemory {
     NewMemory {
         kind: Some(MemoryKind::Fact),
         scope_kind: scope,
@@ -85,7 +91,10 @@ impl Relay {
     fn push(&mut self, device: &str, out: Vec<Outgoing>) -> Vec<Acked> {
         let mut acked = Vec::new();
         for outgoing in out {
-            let key = (outgoing.kind.as_str().to_owned(), outgoing.rid_logical.clone());
+            let key = (
+                outgoing.kind.as_str().to_owned(),
+                outgoing.rid_logical.clone(),
+            );
             let stored = self.slots.get(&key).map_or(0, |slot| slot.rev);
             if stored != outgoing.base_rev {
                 self.stale += 1;
@@ -128,8 +137,11 @@ impl Relay {
     }
 
     fn pull(&self, after: u64, limit: usize) -> (Vec<Incoming>, u64, bool) {
-        let mut found: Vec<(&(String, String), &Slot)> =
-            self.slots.iter().filter(|(_, slot)| slot.seq > after).collect();
+        let mut found: Vec<(&(String, String), &Slot)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.seq > after)
+            .collect();
         found.sort_by_key(|(_, slot)| slot.seq);
         let more = found.len() > limit;
         found.truncate(limit);
@@ -187,31 +199,44 @@ async fn sync(store: &MemoryStore, relay: &mut Relay, device: &str) {
 }
 
 async fn live_ids(store: &MemoryStore) -> Vec<(String, String, String)> {
-    sqlx::query_as(
-        "SELECT id, status, body FROM memories WHERE proposal_json IS NULL ORDER BY id",
-    )
-    .fetch_all(store.pool())
-    .await
-    .unwrap()
+    sqlx::query_as("SELECT id, status, body FROM memories WHERE proposal_json IS NULL ORDER BY id")
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
 }
 
 async fn count(store: &MemoryStore, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(store.pool()).await.unwrap()
+    sqlx::query_scalar(sql)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
 }
 
 async fn waiting(store: &MemoryStore) -> u32 {
-    store.vault_counts(Some(ACCOUNT), true).await.unwrap().waiting
+    store
+        .vault_counts(Some(ACCOUNT), true)
+        .await
+        .unwrap()
+        .waiting
 }
 
 #[tokio::test]
 async fn every_write_and_delete_enqueues_in_its_own_transaction() {
     let store = machine().await;
     let a = store
-        .insert(note(MemoryScopeKind::Global, "global", "A", "one", true), &Actor::User, "t")
+        .insert(
+            note(MemoryScopeKind::Global, "global", "A", "one", true),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     let b = store
-        .insert(note(MemoryScopeKind::Global, "global", "B", "two", true), &Actor::User, "t")
+        .insert(
+            note(MemoryScopeKind::Global, "global", "B", "two", true),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     assert_eq!(waiting(&store).await, 2);
@@ -255,7 +280,11 @@ async fn every_write_and_delete_enqueues_in_its_own_transaction() {
         .await
         .unwrap();
     assert_eq!(
-        count(&store, "SELECT COUNT(*) FROM vault_outbox WHERE kind = 'project'").await,
+        count(
+            &store,
+            "SELECT COUNT(*) FROM vault_outbox WHERE kind = 'project'"
+        )
+        .await,
         1
     );
 }
@@ -267,7 +296,11 @@ async fn every_write_and_delete_enqueues_in_its_own_transaction() {
 async fn a_crash_mid_push_loses_nothing() {
     let store = machine().await;
     store
-        .insert(note(MemoryScopeKind::Global, "global", "A", "one", true), &Actor::User, "t")
+        .insert(
+            note(MemoryScopeKind::Global, "global", "A", "one", true),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     let relay = &mut Relay::default();
@@ -286,22 +319,54 @@ async fn e1_offline_tag_and_body_edits_both_survive() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     let m = a
-        .insert(note(MemoryScopeKind::Global, "global", "Build", "Use make.", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Build",
+                "Use make.",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    a.update(&m.id, Change { tags: Some(vec!["build".into()]), ..Change::default() }, &Actor::User, "t", None)
-        .await
-        .unwrap();
-    b.update(&m.id, Change { body: Some("Use just.".into()), ..Change::default() }, &Actor::User, "t", None)
-        .await
-        .unwrap();
+    a.update(
+        &m.id,
+        Change {
+            tags: Some(vec!["build".into()]),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
+    b.update(
+        &m.id,
+        Change {
+            body: Some("Use just.".into()),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
     sync(&a, relay, "dev_a").await;
     for store in [&a, &b] {
-        let note = store.get(&m.id, &crate::Access::Everything).await.unwrap().unwrap();
+        let note = store
+            .get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(note.body, "Use just.");
         assert_eq!(note.tags, vec!["build".to_owned()]);
     }
@@ -314,36 +379,68 @@ async fn e2_two_prose_edits_keep_one_and_suggest_the_other() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     let m = a
-        .insert(note(MemoryScopeKind::Global, "global", "Deploy", "Run the deploy script.", false), &agent(), "t")
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Deploy",
+                "Run the deploy script.",
+                false,
+            ),
+            &agent(),
+            "t",
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    let edit = |body: &'static str| Change { body: Some(body.into()), ..Change::default() };
-    a.update(&m.id, edit("Deploys go through the release workflow only."), &agent(), "t", None)
-        .await
-        .unwrap();
-    b.update(&m.id, edit("Run scripts/deploy.sh with the prod profile."), &agent(), "t", None)
-        .await
-        .unwrap();
+    let edit = |body: &'static str| Change {
+        body: Some(body.into()),
+        ..Change::default()
+    };
+    a.update(
+        &m.id,
+        edit("Deploys go through the release workflow only."),
+        &agent(),
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
+    b.update(
+        &m.id,
+        edit("Run scripts/deploy.sh with the prod profile."),
+        &agent(),
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
     sync(&a, relay, "dev_a").await;
     for store in [&a, &b] {
-        let note = store.get(&m.id, &crate::Access::Everything).await.unwrap().unwrap();
+        let note = store
+            .get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(note.body, "Deploys go through the release workflow only.");
     }
     assert_eq!(
-        count(&b, "SELECT COUNT(*) FROM memories WHERE proposal_json IS NOT NULL").await,
+        count(
+            &b,
+            "SELECT COUNT(*) FROM memories WHERE proposal_json IS NOT NULL"
+        )
+        .await,
         1,
         "B keeps its text as a proposed change"
     );
-    let proposal: String = sqlx::query_scalar(
-        "SELECT body FROM memories WHERE proposal_json IS NOT NULL",
-    )
-    .fetch_one(b.pool())
-    .await
-    .unwrap();
+    let proposal: String =
+        sqlx::query_scalar("SELECT body FROM memories WHERE proposal_json IS NOT NULL")
+            .fetch_one(b.pool())
+            .await
+            .unwrap();
     assert_eq!(proposal, "Run scripts/deploy.sh with the prod profile.");
 }
 
@@ -357,16 +454,35 @@ async fn e3_delete_against_an_agent_edit_stays_deleted_in_both_orders() {
         let (a, b, c) = (machine().await, machine().await, machine().await);
         let relay = &mut Relay::default();
         let m = a
-            .insert(note(MemoryScopeKind::Global, "global", "Ports", "The API listens on 8080.", false), &agent(), "t")
+            .insert(
+                note(
+                    MemoryScopeKind::Global,
+                    "global",
+                    "Ports",
+                    "The API listens on 8080.",
+                    false,
+                ),
+                &agent(),
+                "t",
+            )
             .await
             .unwrap();
         for (store, device) in [(&a, "dev_a"), (&b, "dev_b"), (&c, "dev_c")] {
             sync(store, relay, device).await;
         }
         a.delete(&m.id, &Actor::User).await.unwrap();
-        b.update(&m.id, Change { body: Some("The API listens on 9090.".into()), ..Change::default() }, &agent(), "t", None)
-            .await
-            .unwrap();
+        b.update(
+            &m.id,
+            Change {
+                body: Some("The API listens on 9090.".into()),
+                ..Change::default()
+            },
+            &agent(),
+            "t",
+            None,
+        )
+        .await
+        .unwrap();
         if delete_first {
             push(&a, relay, "dev_a").await;
             push(&b, relay, "dev_b").await;
@@ -382,12 +498,20 @@ async fn e3_delete_against_an_agent_edit_stays_deleted_in_both_orders() {
         }
         for store in [&a, &b, &c] {
             assert!(
-                store.get(&m.id, &crate::Access::Everything).await.unwrap().is_none(),
+                store
+                    .get(&m.id, &crate::Access::Everything)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "delete_first={delete_first}"
             );
         }
         let hash = crate::model::content_hash("Ports", "The API listens on 8080.");
-        assert!(c.is_tombstoned(&hash, MemoryScopeKind::Global, "global").await.unwrap());
+        assert!(
+            c.is_tombstoned(&hash, MemoryScopeKind::Global, "global")
+                .await
+                .unwrap()
+        );
         assert!(relay.slots.values().all(|slot| slot.deleted));
     }
 }
@@ -398,20 +522,35 @@ async fn e4_a_concurrent_archive_is_a_no_op() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     let m = a
-        .insert(note(MemoryScopeKind::Global, "global", "X", "y", true), &Actor::User, "t")
+        .insert(
+            note(MemoryScopeKind::Global, "global", "X", "y", true),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    let archive = || Change { status: Some(MemoryStatus::Archived), ..Change::default() };
-    a.update(&m.id, archive(), &Actor::User, "t", None).await.unwrap();
-    b.update(&m.id, archive(), &Actor::User, "t", None).await.unwrap();
+    let archive = || Change {
+        status: Some(MemoryStatus::Archived),
+        ..Change::default()
+    };
+    a.update(&m.id, archive(), &Actor::User, "t", None)
+        .await
+        .unwrap();
+    b.update(&m.id, archive(), &Actor::User, "t", None)
+        .await
+        .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
     for store in [&a, &b] {
         assert_eq!(live_ids(store).await[0].1, "archived");
         assert_eq!(
-            count(store, "SELECT COUNT(*) FROM memories WHERE proposal_json IS NOT NULL").await,
+            count(
+                store,
+                "SELECT COUNT(*) FROM memories WHERE proposal_json IS NOT NULL"
+            )
+            .await,
             0
         );
     }
@@ -424,22 +563,54 @@ async fn e5_identical_creates_keep_the_lower_id() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     let one = a
-        .insert(note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Editor",
+                "Prefers Helix.",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     let two = b
-        .insert(note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Editor",
+                "Prefers Helix.",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     for _ in 0..3 {
         sync(&a, relay, "dev_a").await;
         sync(&b, relay, "dev_b").await;
     }
-    let (low, high) = if one.id.as_str() < two.id.as_str() { (one.id, two.id) } else { (two.id, one.id) };
+    let (low, high) = if one.id.as_str() < two.id.as_str() {
+        (one.id, two.id)
+    } else {
+        (two.id, one.id)
+    };
     for store in [&a, &b] {
-        let survivor = store.get(&low, &crate::Access::Everything).await.unwrap().unwrap();
+        let survivor = store
+            .get(&low, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(survivor.status, MemoryStatus::Active);
-        let loser = store.get(&high, &crate::Access::Everything).await.unwrap().unwrap();
+        let loser = store
+            .get(&high, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(loser.status, MemoryStatus::Superseded);
         assert_eq!(loser.superseded_by.as_ref(), Some(&low));
     }
@@ -453,21 +624,35 @@ async fn e6_a_layer_race_keeps_a_draft() {
     let relay = &mut Relay::default();
     let (la, lb) = (LayerStore::new(a.clone()), LayerStore::new(b.clone()));
     let now = Utc::now();
-    la.put(&LayerId::Global, "Use pnpm.", true, 0, "person", now).await.unwrap();
+    la.put(&LayerId::Global, "Use pnpm.", true, 0, "person", now)
+        .await
+        .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
     let revision = lb.get(&LayerId::Global).await.unwrap().unwrap().revision;
     let a_rev = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
-    la.put(&LayerId::Global, "Use bun.", true, a_rev, "person", now).await.unwrap();
+    la.put(&LayerId::Global, "Use bun.", true, a_rev, "person", now)
+        .await
+        .unwrap();
     let saved = lb
-        .put(&LayerId::Global, "Use pnpm. Prefer small commits.", true, revision, "person", now)
+        .put(
+            &LayerId::Global,
+            "Use pnpm. Prefer small commits.",
+            true,
+            revision,
+            "person",
+            now,
+        )
         .await
         .unwrap();
     assert!(matches!(saved, PutOutcome::Saved(_)));
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
     for layers in [&la, &lb] {
-        assert_eq!(layers.get(&LayerId::Global).await.unwrap().unwrap().body, "Use bun.");
+        assert_eq!(
+            layers.get(&LayerId::Global).await.unwrap().unwrap().body,
+            "Use bun."
+        );
     }
     let draft = b.vault_draft("global").await.unwrap().unwrap();
     assert_eq!(draft.body, "Use pnpm. Prefer small commits.");
@@ -484,7 +669,12 @@ async fn e7_a_duplicate_project_becomes_an_alias() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     for (store, id, created, roots) in [
-        (&a, git('a'), "2026-01-01T00:00:00.000000Z", vec![root('a'), root('b')]),
+        (
+            &a,
+            git('a'),
+            "2026-01-01T00:00:00.000000Z",
+            vec![root('a'), root('b')],
+        ),
         (&b, git('b'), "2026-02-01T00:00:00.000000Z", vec![root('b')]),
     ] {
         sqlx::query(
@@ -507,7 +697,17 @@ async fn e7_a_duplicate_project_becomes_an_alias() {
         }
     }
     let m = b
-        .insert(note(MemoryScopeKind::Project, &git('b'), "Lint", "Run biome from apps/ui.", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Project,
+                &git('b'),
+                "Lint",
+                "Run biome from apps/ui.",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     for _ in 0..2 {
@@ -519,7 +719,12 @@ async fn e7_a_duplicate_project_becomes_an_alias() {
         assert_eq!(head, git('a'));
         assert_eq!(aliases, vec![git('b')]);
     }
-    assert!(a.get(&m.id, &crate::Access::Everything).await.unwrap().is_some());
+    assert!(
+        a.get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// DL-59: after a delete at revision 5, a replayed revision-4 page does not
@@ -529,15 +734,28 @@ async fn a_replayed_older_revision_never_recreates_a_deleted_note() {
     let (a, b) = (machine().await, machine().await);
     let relay = &mut Relay::default();
     let m = a
-        .insert(note(MemoryScopeKind::Global, "global", "T", "v1", true), &Actor::User, "t")
+        .insert(
+            note(MemoryScopeKind::Global, "global", "T", "v1", true),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     let mut rev4 = Vec::new();
     for body in ["v2", "v3", "v4"] {
-        a.update(&m.id, Change { body: Some(body.into()), ..Change::default() }, &Actor::User, "t", None)
-            .await
-            .unwrap();
+        a.update(
+            &m.id,
+            Change {
+                body: Some(body.into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "t",
+            None,
+        )
+        .await
+        .unwrap();
         sync(&a, relay, "dev_a").await;
         rev4 = relay.slots.values().next().unwrap().plaintext.clone();
     }
@@ -554,9 +772,18 @@ async fn a_replayed_older_revision_never_recreates_a_deleted_note() {
         opened: Ok(rev4),
     };
     for store in [&a, &b] {
-        let applied = store.vault_apply(ACCOUNT, &[replay.clone()], 99, true).await.unwrap();
+        let applied = store
+            .vault_apply(ACCOUNT, std::slice::from_ref(&replay), 99, true)
+            .await
+            .unwrap();
         assert_eq!(applied.skipped, 1);
-        assert!(store.get(&m.id, &crate::Access::Everything).await.unwrap().is_none());
+        assert!(
+            store
+                .get(&m.id, &crate::Access::Everything)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     // The person brings it back here (the same id): it goes on revision 5.
     sqlx::query(
@@ -608,7 +835,12 @@ async fn a_pulled_note_keeps_its_updated_at() {
         last_used_at: None,
         content_hash: crate::model::content_hash("Old", "A note last edited a month ago."),
     };
-    relay.put(VaultKind::Memory, &record.id, false, codec::canonical(&record));
+    relay.put(
+        VaultKind::Memory,
+        &record.id,
+        false,
+        codec::canonical(&record),
+    );
     sync(&b, &mut relay, "dev_b").await;
     let id = MemoryId::new(record.id.clone());
     let stored: String = sqlx::query_scalar("SELECT updated_at FROM memories WHERE id = ?")
@@ -627,19 +859,42 @@ async fn a_pulled_note_keeps_its_updated_at() {
 async fn seeding_uploads_what_already_exists() {
     let a = MemoryStore::in_memory().await.unwrap();
     for i in 0..3 {
-        a.insert(note(MemoryScopeKind::Global, "global", &format!("N{i}"), "body", true), &Actor::User, "t")
-            .await
-            .unwrap();
+        a.insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                &format!("N{i}"),
+                "body",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
     }
     let layers = LayerStore::new(a.clone());
     let now = Utc::now();
-    layers.put(&LayerId::Global, "Be brief.", true, 0, "person", now).await.unwrap();
     layers
-        .put(&LayerId::Project(git('a')), "Use pnpm.", true, 0, "person", now)
+        .put(&LayerId::Global, "Be brief.", true, 0, "person", now)
+        .await
+        .unwrap();
+    layers
+        .put(
+            &LayerId::Project(git('a')),
+            "Use pnpm.",
+            true,
+            0,
+            "person",
+            now,
+        )
         .await
         .unwrap();
     // A phase-1 database: nothing was ever queued.
-    sqlx::query("DELETE FROM vault_outbox").execute(a.pool()).await.unwrap();
+    sqlx::query("DELETE FROM vault_outbox")
+        .execute(a.pool())
+        .await
+        .unwrap();
     let attached = a.vault_attach(ACCOUNT, Seed::All).await.unwrap();
     assert_eq!(attached, Attach::First { seeded: 5 });
     assert_eq!(waiting(&a).await, 5);
@@ -666,26 +921,67 @@ async fn seeding_uploads_what_already_exists() {
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&local.id, &crate::Access::Everything).await.unwrap().is_none());
-    a.update(&local.id, Change { local_only: Some(false), ..Change::default() }, &Actor::User, "t", None)
-        .await
-        .unwrap();
+    assert!(
+        b.get(&local.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    a.update(
+        &local.id,
+        Change {
+            local_only: Some(false),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&local.id, &crate::Access::Everything).await.unwrap().is_some());
+    assert!(
+        b.get(&local.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // A folder's notes moved onto a repository project arrive.
     let folder = a
-        .insert(note(MemoryScopeKind::Project, "path:abc", "Folder", "a folder note", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Project,
+                "path:abc",
+                "Folder",
+                "a folder note",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&folder.id, &crate::Access::Everything).await.unwrap().is_none());
-    a.move_notes("path:abc", &git('a'), None, &Actor::User).await.unwrap();
+    assert!(
+        b.get(&folder.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    a.move_notes("path:abc", &git('a'), None, &Actor::User)
+        .await
+        .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&folder.id, &crate::Access::Everything).await.unwrap().is_some());
+    assert!(
+        b.get(&folder.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 struct Values(Vec<String>);
@@ -703,7 +999,14 @@ async fn a_layer_with_a_live_secret_is_held() {
     let value = ["correct", "horse", "battery", "41"].join("-");
     a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
     LayerStore::new(a.clone())
-        .put(&LayerId::Global, &format!("Staging sign-in uses {value} today."), true, 0, "person", Utc::now())
+        .put(
+            &LayerId::Global,
+            &format!("Staging sign-in uses {value} today."),
+            true,
+            0,
+            "person",
+            Utc::now(),
+        )
         .await
         .unwrap();
     let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
@@ -713,9 +1016,21 @@ async fn a_layer_with_a_live_secret_is_held() {
     assert_eq!(counts.held[0].reason, "secret:live_value");
     // Once the value is gone from the layer it goes out.
     let layers = LayerStore::new(a.clone());
-    let revision = layers.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    let revision = layers
+        .get(&LayerId::Global)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
     layers
-        .put(&LayerId::Global, "Ask the team for staging access.", true, revision, "person", Utc::now())
+        .put(
+            &LayerId::Global,
+            "Ask the team for staging access.",
+            true,
+            revision,
+            "person",
+            Utc::now(),
+        )
         .await
         .unwrap();
     assert_eq!(a.vault_prepare(ACCOUNT, true).await.unwrap().len(), 1);
@@ -750,18 +1065,39 @@ async fn a_pulled_secret_is_quarantined() {
 async fn another_account_gets_nothing_until_copied_in() {
     let a = machine().await;
     let m = a
-        .insert(note(MemoryScopeKind::Global, "global", "Mine", "account one", true), &Actor::User, "t")
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Mine",
+                "account one",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
         .await
         .unwrap();
     let relay = &mut Relay::default();
     sync(&a, relay, "dev_a").await;
     assert_eq!(
         a.vault_attach(OTHER, Seed::All).await.unwrap(),
-        Attach::Switched { from: ACCOUNT.into() }
+        Attach::Switched {
+            from: ACCOUNT.into()
+        }
     );
-    a.update(&m.id, Change { body: Some("edited".into()), ..Change::default() }, &Actor::User, "t", None)
-        .await
-        .unwrap();
+    a.update(
+        &m.id,
+        Change {
+            body: Some("edited".into()),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
     assert!(a.vault_prepare(OTHER, true).await.unwrap().is_empty());
     assert_eq!(a.vault_counts(Some(OTHER), true).await.unwrap().detached, 1);
     assert_eq!(a.vault_copy_into(OTHER, Seed::All).await.unwrap(), 1);
@@ -797,7 +1133,11 @@ async fn a_large_pull_pages_and_replays_idempotently() {
     let mut relay = Relay::default();
     for i in 0..1200 {
         let id = format!("mem_{i:05}");
-        let record = crate::vault_merge::tests_support::record(&id, &format!("Note {i}"), &format!("body {i}"));
+        let record = crate::vault_merge::tests_support::record(
+            &id,
+            &format!("Note {i}"),
+            &format!("body {i}"),
+        );
         relay.put(VaultKind::Memory, &id, false, codec::canonical(&record));
     }
     let mut pages = 0;
@@ -815,7 +1155,10 @@ async fn a_large_pull_pages_and_replays_idempotently() {
     b.vault_reset_cursor(ACCOUNT).await.unwrap();
     pull(&b, &relay).await;
     assert_eq!(count(&b, "SELECT COUNT(*) FROM memories").await, 1200);
-    assert_eq!(count(&b, "SELECT COUNT(*) FROM memory_revisions").await, 1200);
+    assert_eq!(
+        count(&b, "SELECT COUNT(*) FROM memory_revisions").await,
+        1200
+    );
     assert_eq!(waiting(&b).await, 0);
 }
 
@@ -825,9 +1168,13 @@ async fn a_large_pull_pages_and_replays_idempotently() {
 async fn a_vault_reset_seeds_everything_again() {
     let a = machine().await;
     let relay = &mut Relay::default();
-    a.insert(note(MemoryScopeKind::Global, "global", "A", "one", true), &Actor::User, "t")
-        .await
-        .unwrap();
+    a.insert(
+        note(MemoryScopeKind::Global, "global", "A", "one", true),
+        &Actor::User,
+        "t",
+    )
+    .await
+    .unwrap();
     assert!(!a.vault_key_seen(ACCOUNT, "key-1", Seed::All).await.unwrap());
     sync(&a, relay, "dev_a").await;
     assert_eq!(waiting(&a).await, 0);

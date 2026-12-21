@@ -2739,7 +2739,10 @@ async fn answer(client: &mut Client, replace: Option<bool>, enabled: Option<bool
         .expect("settings");
 }
 
-async fn text(client: &mut Client, action: rein_protocol::MemoryTextAction) -> rein_protocol::MemoryTextOutcome {
+async fn text(
+    client: &mut Client,
+    action: rein_protocol::MemoryTextAction,
+) -> rein_protocol::MemoryTextOutcome {
     match client.memory(MemoryRequest::Text { action }).await {
         Ok(ResponseBody::MemoryText { outcome }) => outcome,
         other => panic!("unexpected text answer: {other:?}"),
@@ -2753,7 +2756,9 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     client.enable().await;
-    let kept = client.create_memory(global_draft("Prefers terse answers")).await;
+    let kept = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
     let gone = client.create_memory(global_draft("Uses tabs")).await;
     let MemoryTextOutcome::Markdown { doc } = text(
         &mut client,
@@ -2770,10 +2775,16 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
     let edited = doc
         .text
         .replace(
-            &format!("## Uses tabs\n<!-- id={} rev=1 kind=preference -->\n", gone.id),
+            &format!(
+                "## Uses tabs\n<!-- id={} rev=1 kind=preference -->\n",
+                gone.id
+            ),
             "",
         )
-        .replace("## Prefers terse answers", "## Prefers terse answers, command first")
+        .replace(
+            "## Prefers terse answers",
+            "## Prefers terse answers, command first",
+        )
         + "\n## Reply in English\n<!-- kind=preference -->\n";
     let apply = |confirm| MemoryTextAction::MarkdownApply {
         scope: MemoryScopeInput::Global,
@@ -2792,17 +2803,37 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
         panic!("not an apply");
     };
     assert!(
-        matches!(result, MemoryMarkdownApply::Applied { updated: 1, created: 1, archived: 1, .. }),
+        matches!(
+            result,
+            MemoryMarkdownApply::Applied {
+                updated: 1,
+                created: 1,
+                archived: 1,
+                ..
+            }
+        ),
         "{result:?}"
     );
-    match client.memory(MemoryRequest::Get { id: kept.id.clone() }).await.unwrap() {
+    match client
+        .memory(MemoryRequest::Get {
+            id: kept.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
         ResponseBody::MemoryItem { memory } => {
             assert_eq!(memory.title, "Prefers terse answers, command first");
             assert_eq!(memory.revision, 2);
         }
         other => panic!("{other:?}"),
     }
-    match client.memory(MemoryRequest::Get { id: gone.id.clone() }).await.unwrap() {
+    match client
+        .memory(MemoryRequest::Get {
+            id: gone.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
         ResponseBody::MemoryItem { memory } => assert_eq!(memory.status, MemoryStatus::Archived),
         other => panic!("{other:?}"),
     }
@@ -2811,7 +2842,15 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
         panic!("not an apply");
     };
     assert!(
-        matches!(result, MemoryMarkdownApply::Applied { updated: 0, created: 0, archived: 0, .. }),
+        matches!(
+            result,
+            MemoryMarkdownApply::Applied {
+                updated: 0,
+                created: 0,
+                archived: 0,
+                ..
+            }
+        ),
         "{result:?}"
     );
     // An edit made on the old text of a note that changed since applies
@@ -2840,7 +2879,10 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
         .position(|line| line.contains(&format!("id={}", kept.id)))
         .unwrap();
     assert_eq!(errors[0].line as usize, line + 1);
-    assert_eq!(errors[0].code, rein_protocol::MemoryMarkdownErrorCode::Stale);
+    assert_eq!(
+        errors[0].code,
+        rein_protocol::MemoryMarkdownErrorCode::Stale
+    );
     daemon.stop().await;
 }
 
@@ -2853,7 +2895,9 @@ async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     client.enable().await;
-    let core = client.create_memory(global_draft("Prefers terse answers")).await;
+    let core = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
     agent_written(&daemon, "Zebra deploys run on Fridays").await;
     agent_written(&daemon, "Llamas graze in the north field").await;
     let work = tempfile::tempdir().unwrap();
@@ -2894,7 +2938,10 @@ async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
         preview.relevant[0].reasons
     );
     assert!(preview.text.contains("<rein_memory tier=\"core\">"));
-    assert!(!preview.text.contains("Llamas"), "the gate keeps the off-topic note out");
+    assert!(
+        !preview.text.contains("Llamas"),
+        "the gate keeps the off-topic note out"
+    );
     // Nothing recorded: no injection row anywhere, no count.
     assert_eq!(memory_stats(&mut client).await.injected_since_start, 0);
     assert!(
@@ -2967,7 +3014,10 @@ async fn the_claude_auto_memory_answer_switches_new_claude_sessions_only() {
     };
     match client.memory(MemoryRequest::GetSettings).await.unwrap() {
         ResponseBody::MemorySettings { settings } => {
-            assert_eq!(settings.settings.replace_claude_auto_memory, None, "not asked yet");
+            assert_eq!(
+                settings.settings.replace_claude_auto_memory, None,
+                "not asked yet"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2975,7 +3025,10 @@ async fn the_claude_auto_memory_answer_switches_new_claude_sessions_only() {
     client
         .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "one")
         .await;
-    assert!(!last_env(&daemon).contains_key(switch), "unanswered keeps both");
+    assert!(
+        !last_env(&daemon).contains_key(switch),
+        "unanswered keeps both"
+    );
 
     answer(&mut client, Some(false), None).await;
     client
@@ -2991,7 +3044,14 @@ async fn the_claude_auto_memory_answer_switches_new_claude_sessions_only() {
     client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "four")
         .await;
-    let codex = daemon.fakes.codex_mcp.get().last().expect("codex").env.clone();
+    let codex = daemon
+        .fakes
+        .codex_mcp
+        .get()
+        .last()
+        .expect("codex")
+        .env
+        .clone();
     assert!(!codex.contains_key(switch), "only Claude sessions get it");
 
     // Memory off: Claude's own memory comes back.
@@ -3018,7 +3078,9 @@ async fn claude_auto_memory_imports_as_suggestions_per_type_and_refuses_secrets(
     let folder = claude
         .path()
         .join("projects")
-        .join(rein_memory::import::claude_folder_name(&work.path().display().to_string()))
+        .join(rein_memory::import::claude_folder_name(
+            &work.path().display().to_string(),
+        ))
         .join("memory");
     std::fs::create_dir_all(&folder).unwrap();
     let file = |name: &str, kind: &str, description: &str, body: &str| {
@@ -3029,13 +3091,37 @@ async fn claude_auto_memory_imports_as_suggestions_per_type_and_refuses_secrets(
         .unwrap();
     };
     file("user.md", "user", "Prefers pnpm", "Never npm.");
-    file("feedback.md", "feedback", "Build once at the end", "No per-change builds.");
-    file("project.md", "project", "Relay deploys on push", "Coolify watches main.");
-    file("reference.md", "reference", "Latency board", "Grafana, board 12.");
-    file("key.md", "project", "Deploy key", &format!("Use ghp_{}", "aB3dE5fG7hJ9kL2mN4pQ6r"));
+    file(
+        "feedback.md",
+        "feedback",
+        "Build once at the end",
+        "No per-change builds.",
+    );
+    file(
+        "project.md",
+        "project",
+        "Relay deploys on push",
+        "Coolify watches main.",
+    );
+    file(
+        "reference.md",
+        "reference",
+        "Latency board",
+        "Grafana, board 12.",
+    );
+    file(
+        "key.md",
+        "project",
+        "Deploy key",
+        &format!("Use ghp_{}", "aB3dE5fG7hJ9kL2mN4pQ6r"),
+    );
     std::fs::write(folder.join("MEMORY.md"), "- [user](user.md)\n").unwrap();
     // A folder rein never saw: its project notes have nowhere to go.
-    let stranger = claude.path().join("projects").join("-somewhere-else").join("memory");
+    let stranger = claude
+        .path()
+        .join("projects")
+        .join("-somewhere-else")
+        .join("memory");
     std::fs::create_dir_all(&stranger).unwrap();
     std::fs::write(
         stranger.join("p.md"),
@@ -3054,7 +3140,11 @@ async fn claude_auto_memory_imports_as_suggestions_per_type_and_refuses_secrets(
     assert!(!report.as_mine);
     let mut kinds = Vec::new();
     for id in &report.ids {
-        let memory = match client.memory(MemoryRequest::Get { id: id.clone() }).await.unwrap() {
+        let memory = match client
+            .memory(MemoryRequest::Get { id: id.clone() })
+            .await
+            .unwrap()
+        {
             ResponseBody::MemoryItem { memory } => memory,
             other => panic!("{other:?}"),
         };
@@ -3067,10 +3157,22 @@ async fn claude_auto_memory_imports_as_suggestions_per_type_and_refuses_secrets(
     assert_eq!(
         kinds,
         [
-            ("Build once at the end".to_owned(), Some(MemoryKind::Convention), Project),
+            (
+                "Build once at the end".to_owned(),
+                Some(MemoryKind::Convention),
+                Project
+            ),
             ("Latency board".to_owned(), Some(MemoryKind::Fact), Project),
-            ("Prefers pnpm".to_owned(), Some(MemoryKind::Preference), Global),
-            ("Relay deploys on push".to_owned(), Some(MemoryKind::Fact), Project),
+            (
+                "Prefers pnpm".to_owned(),
+                Some(MemoryKind::Preference),
+                Global
+            ),
+            (
+                "Relay deploys on push".to_owned(),
+                Some(MemoryKind::Fact),
+                Project
+            ),
         ]
     );
     // Importing again brings nothing twice.
@@ -3106,7 +3208,8 @@ async fn an_export_zip_imported_into_another_computer_reproduces_the_notes() {
         })
         .await
         .unwrap();
-    let MemoryTextOutcome::Export { file } = text(&mut client, MemoryTextAction::Export).await else {
+    let MemoryTextOutcome::Export { file } = text(&mut client, MemoryTextAction::Export).await
+    else {
         panic!("not an export");
     };
     assert!(file.name.starts_with("rein-memory-") && file.name.ends_with(".zip"));
@@ -3159,6 +3262,10 @@ async fn an_export_zip_imported_into_another_computer_reproduces_the_notes() {
         .expect("the pinned note");
     assert!(terse.pinned);
     assert_eq!(terse.body, "Command first.");
-    assert!(page.memories.iter().any(|memory| memory.title == "Uses pnpm"));
+    assert!(
+        page.memories
+            .iter()
+            .any(|memory| memory.title == "Uses pnpm")
+    );
     other.stop().await;
 }

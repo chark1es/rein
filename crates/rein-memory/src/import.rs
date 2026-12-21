@@ -101,8 +101,16 @@ fn from_memory(memory: &Memory) -> Option<ImportItem> {
     let kind = memory.kind?;
     // The machine scope became global + this computer only (ADR-240).
     let (scope_kind, scope_id, local_only) = match memory.scope.kind {
-        MemoryScopeKind::Global => (MemoryScopeKind::Global, "global".to_owned(), memory.local_only),
-        MemoryScopeKind::Project => (MemoryScopeKind::Project, memory.scope.id.clone(), memory.local_only),
+        MemoryScopeKind::Global => (
+            MemoryScopeKind::Global,
+            "global".to_owned(),
+            memory.local_only,
+        ),
+        MemoryScopeKind::Project => (
+            MemoryScopeKind::Project,
+            memory.scope.id.clone(),
+            memory.local_only,
+        ),
         MemoryScopeKind::Machine => (MemoryScopeKind::Global, "global".to_owned(), true),
         MemoryScopeKind::Thread => return None,
     };
@@ -128,7 +136,9 @@ fn from_memory(memory: &Memory) -> Option<ImportItem> {
 /// The notes of one Markdown file in the text form. The file's header names
 /// its scope; a file that names none gives no notes. Ids and revisions in it
 /// are ignored: every block is a new note here.
-pub fn from_markdown(text: &str) -> Result<Vec<ImportItem>, Vec<rein_protocol::MemoryMarkdownError>> {
+pub fn from_markdown(
+    text: &str,
+) -> Result<Vec<ImportItem>, Vec<rein_protocol::MemoryMarkdownError>> {
     let parsed = crate::markdown::parse(text)?;
     let Some((scope_kind, scope_id)) = parsed.scope else {
         return Ok(Vec::new());
@@ -210,7 +220,9 @@ fn unquote(value: &str) -> String {
         && ((value.starts_with('"') && value.ends_with('"'))
             || (value.starts_with('\'') && value.ends_with('\'')));
     if quoted {
-        value[1..value.len() - 1].replace("\\\"", "\"").replace("''", "'")
+        value[1..value.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("''", "'")
     } else {
         value.to_owned()
     }
@@ -267,7 +279,9 @@ pub fn parse_claude(text: &str) -> Option<ClaudeNote> {
     })?;
     let (title, shortened) = shorten(&source);
     let body = match (shortened, description) {
-        (true, Some(description)) if !body.is_empty() => format!("{}\n\n{body}", description.trim()),
+        (true, Some(description)) if !body.is_empty() => {
+            format!("{}\n\n{body}", description.trim())
+        }
         (true, Some(description)) => description.trim().to_owned(),
         _ => body.to_owned(),
     };

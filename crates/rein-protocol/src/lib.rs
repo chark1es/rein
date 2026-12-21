@@ -217,9 +217,9 @@ pub use memory_identity::{
     MemoryProjectOutcome,
 };
 pub use memory_text::{
-    MemoryExportFile, MemoryImportReport, MemoryImportSource, MemoryMarkdown,
-    MemoryMarkdownApply, MemoryMarkdownError, MemoryMarkdownErrorCode, MemoryPreview,
-    MemoryPreviewItem, MemoryPreviewSkip, MemoryTextAction, MemoryTextOutcome,
+    MemoryExportFile, MemoryImportReport, MemoryImportSource, MemoryMarkdown, MemoryMarkdownApply,
+    MemoryMarkdownError, MemoryMarkdownErrorCode, MemoryPreview, MemoryPreviewItem,
+    MemoryPreviewSkip, MemoryTextAction, MemoryTextOutcome,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{

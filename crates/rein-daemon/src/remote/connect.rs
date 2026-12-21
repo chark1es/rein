@@ -2132,7 +2132,13 @@ impl ConnectClient {
             rein_vault::client::Method::Put => Method::PUT,
         };
         let response = self
-            .authorized_as(session, method, request.path, request.body, &request.headers)
+            .authorized_as(
+                session,
+                method,
+                request.path,
+                request.body,
+                &request.headers,
+            )
             .await
             .map_err(|error| rein_vault::client::ClientError::Unreachable(error.to_string()))?;
         let status = response.status().as_u16();

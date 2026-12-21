@@ -859,11 +859,14 @@ impl ToolProvider for AgentToolsProvider {
                 let Some(view) = view else {
                     let text = match args.id {
                         Some(id) => format!("No checkpoint {id} in this conversation."),
-                        None => "No checkpoint yet: this conversation has not been compacted.".into(),
+                        None => {
+                            "No checkpoint yet: this conversation has not been compacted.".into()
+                        }
                     };
                     return Ok(structured(text, json!({ "checkpoint": null })));
                 };
-                let mut checkpoint = serde_json::to_value(&view.record.checkpoint).unwrap_or(Value::Null);
+                let mut checkpoint =
+                    serde_json::to_value(&view.record.checkpoint).unwrap_or(Value::Null);
                 redact_strings(&mut checkpoint, &self.redactor);
                 let text = view.rendered.clone().unwrap_or_else(|| {
                     format!("Checkpoint {} has nothing to list.", view.record.id)
@@ -1983,7 +1986,11 @@ mod tests {
         assert_eq!(checkpoint_get_tool().name, "checkpoint_get");
         assert_eq!(thread_search_tool().name, "thread_search");
         assert!(thread_read_schema(true)["properties"]["entries"].is_object());
-        assert!(thread_read_schema(false)["properties"].get("entries").is_none());
+        assert!(
+            thread_read_schema(false)["properties"]
+                .get("entries")
+                .is_none()
+        );
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"

@@ -437,7 +437,10 @@ impl OpenCodeSession {
     async fn post_compact(&self, session_id: &str) -> Result<(), HarnessError> {
         let response = self
             .http
-            .post(format!("{}/api/session/{session_id}/compact", self.base_url))
+            .post(format!(
+                "{}/api/session/{session_id}/compact",
+                self.base_url
+            ))
             .basic_auth("opencode", Some(&self.password))
             .timeout(REQUEST_TIMEOUT)
             .json(&json!({}))
@@ -2643,7 +2646,10 @@ mod tests {
         assert_eq!(request.body, serde_json::json!({}));
         assert_eq!(request.method, "POST");
         assert!(lock(&session.parser).turn_probe().is_some());
-        assert!(session.first_send, "the start attachments wait for a prompt");
+        assert!(
+            session.first_send,
+            "the start attachments wait for a prompt"
+        );
     }
 
     #[tokio::test]

@@ -614,7 +614,7 @@ impl InstructionService {
                 ))
             })
             .collect();
-        layers.sort_by(|a, b| b.0.cmp(&a.0));
+        layers.sort_by_key(|(updated_at, _)| std::cmp::Reverse(*updated_at));
         (None, layers.into_iter().map(|(_, layer)| layer).collect())
     }
 

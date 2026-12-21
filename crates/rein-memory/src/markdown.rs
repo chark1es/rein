@@ -190,7 +190,11 @@ pub struct Parsed {
     pub blocks: Vec<Block>,
 }
 
-fn error(line: usize, code: MemoryMarkdownErrorCode, detail: Option<String>) -> MemoryMarkdownError {
+fn error(
+    line: usize,
+    code: MemoryMarkdownErrorCode,
+    detail: Option<String>,
+) -> MemoryMarkdownError {
     let message = match code {
         MemoryMarkdownErrorCode::TextBeforeFirstNote => {
             "only the title and comments may come before the first \"##\" note".to_owned()
@@ -228,10 +232,9 @@ fn error(line: usize, code: MemoryMarkdownErrorCode, detail: Option<String>) -> 
         MemoryMarkdownErrorCode::TitleTooLong => {
             format!("a title is at most {MEMORY_TITLE_MAX_CHARS} characters")
         }
-        MemoryMarkdownErrorCode::BodyTooLong => format!(
-            "a note is at most {} KiB",
-            MEMORY_BODY_MAX_BYTES / 1024
-        ),
+        MemoryMarkdownErrorCode::BodyTooLong => {
+            format!("a note is at most {} KiB", MEMORY_BODY_MAX_BYTES / 1024)
+        }
         MemoryMarkdownErrorCode::Invalid => detail.clone().unwrap_or_default(),
     };
     MemoryMarkdownError {
@@ -293,12 +296,20 @@ pub fn parse(text: &str) -> Result<Parsed, Vec<MemoryMarkdownError>> {
                         parsed.scope = header_scope(inner);
                     }
                 }
-                Err(()) => errors.push(error(number, MemoryMarkdownErrorCode::UnclosedComment, None)),
+                Err(()) => errors.push(error(
+                    number,
+                    MemoryMarkdownErrorCode::UnclosedComment,
+                    None,
+                )),
             }
         } else if line.starts_with("# ") && !seen_title {
             seen_title = true;
         } else {
-            errors.push(error(number, MemoryMarkdownErrorCode::TextBeforeFirstNote, None));
+            errors.push(error(
+                number,
+                MemoryMarkdownErrorCode::TextBeforeFirstNote,
+                None,
+            ));
         }
     }
     while index < lines.len() {
@@ -325,7 +336,11 @@ pub fn parse(text: &str) -> Result<Parsed, Vec<MemoryMarkdownError>> {
                 None
             }
             Some((number, Err(()))) => {
-                errors.push(error(number, MemoryMarkdownErrorCode::UnclosedComment, None));
+                errors.push(error(
+                    number,
+                    MemoryMarkdownErrorCode::UnclosedComment,
+                    None,
+                ));
                 index += 1;
                 None
             }
@@ -395,7 +410,13 @@ fn parse_meta(inner: &str, line: usize) -> Result<Meta, Vec<MemoryMarkdownError>
     for token in inner.split_whitespace() {
         let (key, value) = token.split_once('=').unwrap_or((token, ""));
         let fresh = seen.insert(key);
-        let bad = || error(line, MemoryMarkdownErrorCode::BadMeta, Some(token.to_owned()));
+        let bad = || {
+            error(
+                line,
+                MemoryMarkdownErrorCode::BadMeta,
+                Some(token.to_owned()),
+            )
+        };
         match key {
             "id" if fresh && !value.is_empty() => id = Some(MemoryId::new(value)),
             "rev" if fresh => revision = Some(value.parse::<u32>().map_err(|_| ())),
@@ -732,7 +753,12 @@ impl MemoryStore {
         for (line, texts) in set
             .updates
             .iter()
-            .map(|update| (update.line, [update.title.as_deref(), update.body.as_deref()]))
+            .map(|update| {
+                (
+                    update.line,
+                    [update.title.as_deref(), update.body.as_deref()],
+                )
+            })
             .chain(set.creates.iter().map(|create| {
                 (
                     create.line,
@@ -881,11 +907,7 @@ async fn markdown_notes_in(
     ));
     push_access(&mut builder, access);
     builder.push(" ORDER BY m.pinned DESC, m.created_at ASC, m.id ASC");
-    let rows = builder
-        .build()
-        .fetch_all(conn)
-        .await
-        .map_err(store_error)?;
+    let rows = builder.build().fetch_all(conn).await.map_err(store_error)?;
     rows.iter()
         .map(|row| row_to_memory(row).map(|(memory, _)| memory))
         .collect()
