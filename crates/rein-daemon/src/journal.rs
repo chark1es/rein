@@ -1340,6 +1340,25 @@ pub enum JournalError {
     Migration(String),
 }
 
+/// The ids of the compaction records `events` (oldest first) last show
+/// running: each record's latest version decides.
+pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, rein_protocol::CompactionStatus> = HashMap::new();
+    for event in events {
+        if let Event::CompactionRecorded { record, .. } | Event::CompactionUpdated { record, .. } =
+            event
+            && latest.insert(record.id.clone(), record.status).is_none()
+        {
+            order.push(record.id.clone());
+        }
+    }
+    order
+        .into_iter()
+        .filter(|id| latest.get(id) == Some(&rein_protocol::CompactionStatus::Running))
+        .collect()
+}
+
 /// Durable log of domain and projected events.
 #[async_trait]
 pub trait Journal: Send + Sync {
@@ -1470,6 +1489,22 @@ pub trait Journal: Send + Sync {
             .into_iter()
             .filter(|wire| matches!(wire.event, Event::NativeSubagentUpdated { .. }))
             .collect())
+    }
+
+    /// Every thread that journaled a harness compaction whose latest record
+    /// still says running (ADR-245): a record is open only in the daemon that
+    /// saw it start, so a restart closes each of them, an idle thread's
+    /// included. The SQLite journal answers from one indexed read of the
+    /// compaction records, never by reading each thread's log.
+    async fn threads_with_running_compaction(&self) -> Result<HashSet<ThreadId>, JournalError> {
+        let mut out = HashSet::new();
+        for meta in self.list_threads().await? {
+            let events = self.read_wire_since(&meta.thread_id, 0).await?;
+            if !running_compactions(events.iter().map(|wire| &wire.event)).is_empty() {
+                out.insert(meta.thread_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Projected events across every thread with `seq > after`, in order.
@@ -2516,6 +2551,18 @@ impl SqliteJournal {
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_native_subagents
              ON daemon_wire_events (thread_id, seq)
              WHERE json_extract(event_json, '$.type') = 'native_subagent_updated'",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A restart closes every harness compaction a lost daemon left
+        // running (ADR-245), an idle thread's too, so the compaction records
+        // of every thread are read from this index, not from each log.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_compactions
+             ON daemon_wire_events (seq)
+             WHERE json_extract(event_json, '$.type')
+               IN ('compaction_recorded', 'compaction_updated')",
         )
         .execute(&self.pool)
         .await?;
@@ -4347,6 +4394,33 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn threads_with_running_compaction(&self) -> Result<HashSet<ThreadId>, JournalError> {
+        // The same expression as the partial index, so it is the one read:
+        // only compaction records are decoded, across every thread at once.
+        let rows = sqlx::query(
+            "SELECT thread_id, event_json FROM daemon_wire_events
+             WHERE json_extract(event_json, '$.type')
+               IN ('compaction_recorded', 'compaction_updated')
+             ORDER BY seq ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        let mut by_thread: HashMap<String, Vec<Event>> = HashMap::new();
+        for row in rows {
+            let thread_id: String = row.try_get("thread_id")?;
+            let event_json: String = row.try_get("event_json")?;
+            by_thread
+                .entry(thread_id)
+                .or_default()
+                .push(serde_json::from_str(&event_json)?);
+        }
+        Ok(by_thread
+            .into_iter()
+            .filter(|(_, events)| !running_compactions(events).is_empty())
+            .map(|(thread_id, _)| ThreadId::new(thread_id))
+            .collect())
     }
 
     async fn read_native_subagent_updates(

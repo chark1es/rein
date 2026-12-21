@@ -194,6 +194,11 @@ pub trait MemoryContextSource: Send + Sync {
     /// a delivery recorded without one counts when it is no later than
     /// `untagged_until`. Deliveries of `from` still being recorded are
     /// waited for first (final council B7).
+    ///
+    /// Answers whether the copy is complete: `false` when a delivery of
+    /// `from` was still being recorded at the deadline or the copy failed.
+    /// The copy is idempotent, so the caller keeps its durable marker and
+    /// runs it again (council B7 round 3).
     async fn inherit_deliveries(
         &self,
         from: &ThreadId,
@@ -201,8 +206,9 @@ pub trait MemoryContextSource: Send + Sync {
         since: Option<DateTime<Utc>>,
         turns: &[TurnId],
         untagged_until: DateTime<Utc>,
-    ) {
+    ) -> bool {
         let _ = (from, to, since, turns, untagged_until);
+        true
     }
 
     /// Whether Claude Code sessions rein starts run without Claude's own

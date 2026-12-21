@@ -132,7 +132,10 @@ hands the live session the current block (`refresh_instructions`), so a set re-s
 compaction or in a refusal's re-send is never one that was since edited, deleted or found to hold a
 secret. OpenCode's entry puts the conversation on a changed block at once; Codex only stages it, and
 the conversation is recorded on it when the turn that carried it is accepted (a `/compact`, a failed
-start or a restart in between changes nothing). Every write of a block is checked against the values
+start or a restart in between changes nothing). The same holds for Codex's launch set
+(`instruction_channel_staged()`): a spawn records nothing until its first turn that carries the set
+is accepted, so a resumed session whose first turn compacts or fails to start leaves the
+conversation on the block it held, and a later session without the channel still withdraws it. Every write of a block is checked against the values
 rein holds at that moment: the daemon checks again under the session lock and at the message write,
 and Codex asks the same check (`guard_instructions`) when it builds a due set, before a refusal's
 re-send and before a capacity retry; a flagged block is withheld and the next prompt carries a clean

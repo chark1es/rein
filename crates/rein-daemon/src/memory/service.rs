@@ -2430,19 +2430,30 @@ impl MemoryContextSource for MemoryService {
         since: Option<DateTime<Utc>>,
         turns: &[TurnId],
         untagged_until: DateTime<Utc>,
-    ) {
+    ) -> bool {
         // A delivery the harness took is counted before its row is written:
         // the copy waits for it, so an immediate fork never misses one.
         let deadline = tokio::time::Instant::now() + RECORDING_WAIT;
-        if !self.recording.settled(from, deadline).await {
-            self.note_error("a fork copied its notes while one delivery was still being recorded");
-        }
-        if let Err(error) = self
+        let settled = self.recording.settled(from, deadline).await;
+        // What is written is copied now (the copy skips rows the fork already
+        // holds); a delivery still being recorded is copied by the retry.
+        match self
             .store
             .inherit_injections(from, to, since, turns, untagged_until)
             .await
         {
-            self.note_error(format!("a fork could not inherit its notes: {error}"));
+            Ok(_) if settled => true,
+            Ok(_) => {
+                self.note_error(
+                    "a fork copied its notes while one delivery was still being recorded; \
+                     it copies again",
+                );
+                false
+            }
+            Err(error) => {
+                self.note_error(format!("a fork could not inherit its notes: {error}"));
+                false
+            }
         }
     }
 

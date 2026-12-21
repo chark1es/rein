@@ -289,8 +289,14 @@ own token budget (a note that does not fit is skipped, never cut):
   conversation was shown in the turns up to the fork point, so withdrawals and Start them fresh
   reach it; each delivery belongs to the turn it went with (not to a time, so a turn interrupted
   right after its prompt was taken keeps its delivery), the fork waits for rows still being
-  written, and rows from before turns were recorded count up to the fork's last copied item. A
-  fork that falls back to a fresh conversation starts counting again.
+  written, and rows from before turns were recorded count up to the fork's last copied item. The
+  copy carries the withdrawal lines of those turns too. The fork's row is written with a marker
+  (`InstructionDelivery::memory_inherit`: source, conversation start, copied turns) that clears
+  only once a copy completed; a crash, a row still being written after the wait, or a failed copy
+  leaves it, and the copy (which skips rows the fork already holds) runs again when memory is
+  attached at the next start and before each of the fork's prompts that read memory. A fork of a
+  fork completes its source's copy first. A fork that falls back to a fresh conversation starts
+  counting again.
 
 Budgets are capped at 5 % of the model's context window when the harness reports one. A session
 key is the thread, the daemon boot, the session generation and the compaction epoch, so a new

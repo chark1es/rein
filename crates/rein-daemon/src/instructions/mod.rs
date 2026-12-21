@@ -112,6 +112,39 @@ pub struct InstructionDelivery {
     /// Bound to the running process, so never stored.
     #[serde(skip)]
     pub staged_fp: Option<String>,
+    /// The running process has not delivered its first set yet
+    /// ([`Self::launched_staged`], council A5 round 3): Codex carries the
+    /// launch block with the first turn that takes a set, so the launch is
+    /// staged like a refresh, and lands as a launch (`Some(fresh)`) when the
+    /// adapter reports that turn accepted. `None` once it landed, or for a
+    /// channel that delivers at launch. Bound to the process, never stored.
+    #[serde(skip)]
+    pub staged_launch: Option<bool>,
+    /// A native fork's copy of what its source's conversation was shown
+    /// that has not completed yet (council B7). Written with the fork's own
+    /// row, so a restart, a stalled recording or a failed copy leaves it
+    /// here; the copy is retried at startup and before every prompt that
+    /// reads memory, and the marker clears only when a copy succeeded.
+    /// Cleared with the conversation: a fresh one owes nothing inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_inherit: Option<MemoryInheritance>,
+}
+
+/// What a native fork inherits of its source's memory deliveries (ADR-243,
+/// council B7): the rows of the source's conversation (since `since`) that
+/// belong to the copied turns, the withdrawal lines among them, and an
+/// untagged row only when it is no later than `untagged_until`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryInheritance {
+    /// The thread forked from.
+    pub source: rein_protocol::ThreadId,
+    /// When the source's provider conversation started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<Utc>>,
+    /// The source's turns through the fork point.
+    pub turns: Vec<rein_protocol::TurnId>,
+    /// The last copied record's time.
+    pub untagged_until: chrono::DateTime<Utc>,
 }
 
 /// An update sent within one session.
@@ -158,30 +191,54 @@ impl InstructionDelivery {
     pub fn launched(&mut self, fp: Option<&str>, applied: bool, fresh: bool) {
         // What an earlier process held unsent went with it.
         self.staged_fp = None;
+        self.staged_launch = None;
         match fp.filter(|_| applied) {
-            Some(fp) => {
-                self.launch_fp = Some(fp.to_owned());
-                self.channel_sent_fp = Some(fp.to_owned());
-                self.last_sent_fp = Some(fp.to_owned());
-                if fresh {
-                    self.effective_fp = Some(fp.to_owned());
-                    // A block an earlier session put in a message stays in
-                    // the conversation's history after the channel replaced
-                    // the launch block: a resumed channel leaves no marker
-                    // later than it (Antigravity's resume value, Codex's
-                    // deduplicated identical set, OpenCode's unchanged
-                    // entry). Only a record of this very block is settled;
-                    // one of another block keeps rule (a) firing, so the
-                    // next plain message says which block is current.
-                    if self.update_sent.as_ref().is_some_and(|sent| sent.fp == fp) {
-                        self.update_sent = None;
-                    }
-                    if self.fallback_sent_fp.as_deref() == Some(fp) {
-                        self.fallback_sent_fp = None;
-                    }
-                }
-            }
+            Some(fp) => self.land_launch(fp, fresh),
             None => self.launch_fp = None,
+        }
+    }
+
+    /// A session started whose channel carries the launch block only with
+    /// its first turn that takes a set (Codex's `additionalContext`,
+    /// [`rein_harness::HarnessSession::instruction_channel_staged`]). Until
+    /// the adapter reports that turn accepted, the conversation holds what
+    /// it held before: a `/compact` first, a turn that failed to start, a
+    /// cancelled write or a restart leave the earlier delivery standing, so
+    /// a block it was given is still withdrawn later (council A5 round 3).
+    /// The running process carries nothing yet either, so a compaction
+    /// reported meanwhile records no launch block.
+    pub fn launched_staged(&mut self, fp: Option<&str>, applied: bool, fresh: bool) {
+        self.staged_fp = None;
+        self.staged_launch = None;
+        self.launch_fp = None;
+        if let Some(fp) = fp.filter(|_| applied) {
+            self.staged_fp = Some(fp.to_owned());
+            self.staged_launch = Some(fresh);
+        }
+    }
+
+    /// The launch block reached the conversation through the channel: at
+    /// the launch itself, or with the first turn that carried a staged one.
+    fn land_launch(&mut self, fp: &str, fresh: bool) {
+        self.staged_launch = None;
+        self.launch_fp = Some(fp.to_owned());
+        self.channel_sent_fp = Some(fp.to_owned());
+        self.last_sent_fp = Some(fp.to_owned());
+        if fresh {
+            self.effective_fp = Some(fp.to_owned());
+            // A block an earlier session put in a message stays in the
+            // conversation's history after the channel replaced the launch
+            // block: a resumed channel leaves no marker later than it
+            // (Antigravity's resume value, Codex's deduplicated identical
+            // set, OpenCode's unchanged entry). Only a record of this very
+            // block is settled; one of another block keeps rule (a) firing,
+            // so the next plain message says which block is current.
+            if self.update_sent.as_ref().is_some_and(|sent| sent.fp == fp) {
+                self.update_sent = None;
+            }
+            if self.fallback_sent_fp.as_deref() == Some(fp) {
+                self.fallback_sent_fp = None;
+            }
         }
     }
 
@@ -241,12 +298,17 @@ impl InstructionDelivery {
 
     /// An adapter reported a delivery of its own. A channel delivery of the
     /// staged block is the refresh landing (council A5): the conversation
-    /// holds it now, as [`Self::refreshed`] records.
+    /// holds it now, as [`Self::refreshed`] records. A staged launch block
+    /// ([`Self::launched_staged`]) lands as the launch would have.
     pub fn reported(&mut self, fp: &str, via: InstructionsVia) {
         if self.staged_fp.as_deref() == Some(fp) {
             self.staged_fp = None;
+            let launch = self.staged_launch.take();
             if via == InstructionsVia::Channel {
-                self.refreshed(fp);
+                match launch {
+                    Some(fresh) => self.land_launch(fp, fresh),
+                    None => self.refreshed(fp),
+                }
                 return;
             }
         }
@@ -268,6 +330,7 @@ impl InstructionDelivery {
     /// the running process carries it from here on (a compaction keeps it).
     pub fn refreshed(&mut self, fp: &str) {
         self.staged_fp = None;
+        self.staged_launch = None;
         self.launch_fp = Some(fp.to_owned());
         self.channel_sent_fp = Some(fp.to_owned());
         self.effective_fp = Some(fp.to_owned());
@@ -279,9 +342,12 @@ impl InstructionDelivery {
     /// The live session's channel took a changed block it sends only with a
     /// later turn ([`rein_harness::InstructionRefresh::Staged`], council
     /// A5). Nothing the conversation holds changes until the adapter reports
-    /// it delivered ([`Self::reported`]).
+    /// it delivered ([`Self::reported`]). A refresh staged over a staged
+    /// launch block replaces it: the set that carries it supersedes what
+    /// the conversation held, as any refresh does.
     pub fn staged(&mut self, fp: &str) {
         self.staged_fp = Some(fp.to_owned());
+        self.staged_launch = None;
     }
 
     /// Whether a non-Claude session should be handed the block for its

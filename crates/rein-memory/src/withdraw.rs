@@ -694,6 +694,88 @@ mod tests {
         );
     }
 
+    /// Council B7 round 3: a fork's copy is retried until it is complete,
+    /// so it must be idempotent, and it carries the withdrawal lines of the
+    /// copied turns as well as their deliveries. A withdrawal the source
+    /// recorded in a copied turn after the first copy is picked up by the
+    /// retry and settles the note for the fork; one in a later turn is not
+    /// the fork's, which still owes it.
+    #[tokio::test]
+    async fn a_retried_fork_copy_adds_only_missing_rows_withdrawals_included() {
+        let (_dir, store) = store().await;
+        let settled = note(&store, "Withdrawn inside the copied turns").await;
+        let owed_note = note(&store, "Withdrawn after the fork point").await;
+        let start = Utc::now() - chrono::TimeDelta::seconds(60);
+        let fork_point = Utc::now() - chrono::TimeDelta::seconds(10);
+        let (shown, withdrew, later) = (
+            TurnId::new("tu_shown"),
+            TurnId::new("tu_withdrew"),
+            TurnId::new("tu_later"),
+        );
+        let at = |seconds: i64| start + chrono::TimeDelta::seconds(seconds);
+        let delivered = |memory: &Memory, seconds: i64| InjectionRecord {
+            turn_id: Some(shown.clone()),
+            at: at(seconds),
+            ..record(memory, MemoryTier::Core, MemoryDelivery::Prompt)
+        };
+        let withdrawal = |memory: &Memory, turn: &TurnId, seconds: i64| InjectionRecord {
+            revision: 0,
+            reasons: vec![WITHDRAWN.to_owned()],
+            turn_id: Some(turn.clone()),
+            at: at(seconds),
+            ..record(memory, MemoryTier::Update, MemoryDelivery::Prompt)
+        };
+        store
+            .record_injections(&[delivered(&settled, 1), delivered(&owed_note, 2)])
+            .await
+            .unwrap();
+        let (source, child) = (ThreadId::new("t1"), ThreadId::new("t_fork"));
+        let turns = [shown.clone(), withdrew.clone()];
+        let copy = async || {
+            store
+                .inherit_injections(&source, &child, Some(start), &turns, fork_point)
+                .await
+                .unwrap()
+        };
+        assert_eq!(copy().await, 2, "both deliveries");
+        // The copied turn's withdrawal line is written late, and a later
+        // turn's line belongs to the source alone.
+        store
+            .record_injections(&[
+                withdrawal(&settled, &withdrew, 20),
+                withdrawal(&owed_note, &later, 40),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(copy().await, 1, "only the missing withdrawal line");
+        assert_eq!(copy().await, 0, "nothing twice");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_injections WHERE thread_id = ?")
+                .bind(child.as_str())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows, 3);
+
+        store.delete(&settled.id, &Actor::User).await.unwrap();
+        store.delete(&owed_note.id, &Actor::User).await.unwrap();
+        let lines = pending(
+            &store,
+            &child,
+            Some(start),
+            &Access::Everything,
+            &NoLiveSecrets,
+        )
+        .await
+        .unwrap();
+        let withdrawn: Vec<&MemoryId> = lines.iter().map(|line| &line.memory_id).collect();
+        assert_eq!(
+            withdrawn,
+            [&owed_note.id],
+            "the inherited line settles one note; the later turn's is still owed: {lines:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_note_p1_put_in_a_claude_snapshot_is_withdrawn_after_a_delete() {
         let (_dir, store) = store().await;

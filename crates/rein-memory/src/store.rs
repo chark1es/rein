@@ -1750,19 +1750,33 @@ impl MemoryStore {
         builder.push_bind(to.as_str().to_owned());
         builder.push(
             ", session_key, memory_id, revision, tier, delivery, tokens, reason_json, turn_id, at \
-             FROM memory_injections WHERE thread_id = ",
+             FROM memory_injections s WHERE s.thread_id = ",
         );
         builder.push_bind(from.as_str().to_owned());
-        builder.push(" AND (turn_id IN (SELECT value FROM json_each(");
+        builder.push(" AND (s.turn_id IN (SELECT value FROM json_each(");
         builder.push_bind(turns);
-        builder.push(")) OR (turn_id IS NULL AND at <= ");
+        builder.push(")) OR (s.turn_id IS NULL AND s.at <= ");
         builder.push_bind(ts(untagged_until));
         builder.push("))");
         if let Some(since) = since {
-            builder.push(" AND at >= ");
+            builder.push(" AND s.at >= ");
             builder.push_bind(ts(since));
         }
-        builder.push(" ORDER BY id");
+        // Idempotent: a retry after an interrupted or incomplete copy
+        // (council B7) adds only the rows the fork does not hold yet.
+        builder.push(
+            " AND NOT EXISTS (SELECT 1 FROM memory_injections c WHERE c.thread_id = ",
+        );
+        builder.push_bind(to.as_str().to_owned());
+        builder.push(
+            " AND c.session_key = s.session_key \
+             AND c.memory_id = s.memory_id \
+             AND c.revision = s.revision \
+             AND c.tier = s.tier \
+             AND c.turn_id IS s.turn_id \
+             AND c.at = s.at)",
+        );
+        builder.push(" ORDER BY s.id");
         let copied = builder
             .build()
             .execute(&mut **tx)

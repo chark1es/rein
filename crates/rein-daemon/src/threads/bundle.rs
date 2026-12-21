@@ -216,6 +216,9 @@ pub(super) fn forked_delivery(source: &InstructionDelivery) -> InstructionDelive
         update_sent: None,
         // A block the source's process holds unsent is its own.
         staged_fp: None,
+        staged_launch: None,
+        // The fork sets its own copy of the source's deliveries.
+        memory_inherit: None,
         // The source's own journal holds the record, and the fork's first
         // compaction supersedes it (ADR-245); a nudge is the source's.
         checkpoint_owed: None,
@@ -255,6 +258,11 @@ pub(super) struct Launch<'a> {
     /// The session's channel replaced what its conversation held
     /// (`HarnessSession::instruction_channel_replaces`, ADR-244).
     pub replaces: bool,
+    /// The channel carries the launch block only with the first turn that
+    /// takes a set (`HarnessSession::instruction_channel_staged`, Codex):
+    /// nothing counts as delivered until the adapter reports that turn
+    /// accepted (council A5).
+    pub staged: bool,
     /// Claude Code ran with `--system-prompt-snapshot off` (ADR-243).
     pub snapshot_off: bool,
 }
@@ -276,6 +284,10 @@ pub(super) fn record_launch(delivery: &mut InstructionDelivery, claude: bool, la
     if claude {
         delivery.launched(launch.fp, launch.applied, launch.fresh);
         snapshot_launched(delivery, launch.fresh, launch.snapshot_off);
+    } else if launch.staged {
+        // Codex: the launch block lands with the first turn Codex accepts
+        // (`InstructionDelivery::reported`), as it would have here.
+        delivery.launched_staged(launch.fp, launch.applied, launch.fresh || launch.replaces);
     } else {
         delivery.launched(launch.fp, launch.applied, launch.fresh || launch.replaces);
     }
@@ -411,7 +423,7 @@ impl ThreadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instructions::{ComposeInput, compose};
+    use crate::instructions::{ComposeInput, InstructionsVia, compose};
     use rein_memory::layers::{LayerId, LayerRow};
 
     fn composed(global: Option<&str>) -> Composed {
@@ -555,6 +567,7 @@ mod tests {
                 applied: true,
                 fresh,
                 replaces,
+                staged: false,
                 snapshot_off: false,
             }
         }
@@ -584,6 +597,7 @@ mod tests {
             applied: true,
             fresh,
             replaces: true,
+            staged: false,
             snapshot_off: false,
         }
     }
@@ -647,6 +661,7 @@ mod tests {
                 applied: false,
                 fresh: false,
                 replaces: false,
+                staged: false,
                 snapshot_off: false,
             },
         );
@@ -777,5 +792,89 @@ mod tests {
         delivery.launched(Some(&y.fp), true, false);
         snapshot_launched(&mut delivery, false, false);
         assert_eq!(instruction_slot(&delivery, true, &y, "k2"), None);
+    }
+
+    fn codex(fp: &str, applied: bool, fresh: bool) -> Launch<'_> {
+        Launch {
+            fp: Some(fp),
+            applied,
+            fresh,
+            replaces: applied,
+            staged: applied,
+            snapshot_off: false,
+        }
+    }
+
+    /// Council A5 round 3: a resumed Codex carries its launch set only with
+    /// the first turn Codex accepts. Deliver X, clear the layer, resume with
+    /// a capable Codex whose first turn is a `/compact` (or fails to start),
+    /// then restart on a Codex without the channel: X is still withdrawn.
+    #[test]
+    fn a_resumed_codex_launch_counts_only_once_a_turn_carried_it() {
+        let x = composed(Some("X"));
+        let empty = composed(None);
+        for first_turn in ["compact", "failed start"] {
+            let mut delivery = InstructionDelivery::default();
+            record_launch(&mut delivery, false, codex(&x.fp, true, true));
+            // Staged until the first turn: nothing is delivered yet.
+            assert_eq!(delivery.effective_fp, None, "{first_turn}");
+            assert_eq!(delivery.launch_fp, None, "{first_turn}");
+            delivery.reported(&x.fp, InstructionsVia::Channel);
+            assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
+            assert_eq!(delivery.launch_fp.as_deref(), Some(x.fp.as_str()));
+            assert_eq!(delivery.staged_fp, None);
+
+            // Stop, clear the layer, resume on the empty block.
+            record_launch(&mut delivery, false, codex(&empty.fp, true, false));
+            // The live channel carries it with its first set: no message.
+            assert_eq!(instruction_slot(&delivery, true, &empty, "k1"), None);
+            // The record still says X: nothing reached the conversation.
+            assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
+            assert_eq!(delivery.channel_sent_fp.as_deref(), Some(x.fp.as_str()));
+            assert_eq!(delivery.last_sent_fp.as_deref(), Some(x.fp.as_str()));
+            if first_turn == "compact" {
+                // Codex's compaction carries no set and reports nothing;
+                // the running process holds no launch block to record.
+                delivery.compacted();
+                delivery.history_cut();
+                assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
+            }
+            // A restart: the staged launch went with the process.
+            let stored = serde_json::to_value(&delivery).unwrap();
+            assert!(stored.get("staged_launch").is_none(), "{stored}");
+            let mut restarted: InstructionDelivery = serde_json::from_value(stored).unwrap();
+            assert_eq!(restarted.staged_launch, None);
+            // A Codex without the channel.
+            record_launch(&mut restarted, false, codex(&empty.fp, false, false));
+            let update = instruction_slot(&restarted, false, &empty, "k2")
+                .unwrap_or_else(|| panic!("{first_turn}: X is withdrawn"));
+            assert!(
+                update.contains("<rein_instructions scope=\"global\"/>"),
+                "{first_turn}: {update}"
+            );
+        }
+
+        // The first turn Codex accepts carries the set: the conversation is
+        // on the empty block and a later channel-less restart says nothing.
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, codex(&x.fp, true, true));
+        delivery.reported(&x.fp, InstructionsVia::Channel);
+        record_launch(&mut delivery, false, codex(&empty.fp, true, false));
+        delivery.reported(&empty.fp, InstructionsVia::Channel);
+        assert_eq!(delivery.effective_fp.as_deref(), Some(empty.fp.as_str()));
+        assert_eq!(delivery.launch_fp.as_deref(), Some(empty.fp.as_str()));
+        assert_eq!(delivery.staged_launch, None);
+        record_launch(&mut delivery, false, codex(&empty.fp, false, false));
+        assert_eq!(instruction_slot(&delivery, false, &empty, "k3"), None);
+
+        // An edit staged over the staged launch lands as a refresh.
+        let y = composed(Some("Y"));
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, codex(&x.fp, true, true));
+        delivery.staged(&y.fp);
+        assert_eq!(delivery.staged_launch, None);
+        delivery.reported(&y.fp, InstructionsVia::Channel);
+        assert_eq!(delivery.effective_fp.as_deref(), Some(y.fp.as_str()));
+        assert_eq!(instruction_slot(&delivery, true, &y, "k4"), None);
     }
 }
