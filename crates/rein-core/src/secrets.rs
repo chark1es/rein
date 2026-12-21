@@ -14,6 +14,16 @@
 //! harness probe redactor, forge token prefixes, rein's own token prefixes)
 //! plus a few common ones. They err towards refusing: a person can always
 //! rephrase a note, but a leaked key cannot be taken back.
+//!
+//! Two entry points, one rule: [`check`] for stores that refuse (memory,
+//! instruction layers), [`mask_all`] for text that leaves anyway (a tool
+//! result, an index line, a checkpoint, a synced record). Both run the
+//! live values ([`LiveSecrets::contains_live_secret`], implemented by the
+//! daemon's redactor) and [`detect`]; `mask_all` also masks whatever the
+//! redactor would ([`LiveSecrets::mask`]).
+
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// The kind of credential a text looked like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +89,19 @@ impl SecretKind {
 pub trait LiveSecrets: Send + Sync {
     /// Whether `text` contains one of the values.
     fn contains_live_secret(&self, text: &str) -> bool;
+
+    /// `text` with everything this source removes replaced by
+    /// `[redacted]`. The daemon's redactor also removes shapes [`detect`]
+    /// does not know (guest links, forge token shapes). The default, for a
+    /// source that can only answer yes or no, withholds the whole text when
+    /// it holds a value.
+    fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.contains_live_secret(text) {
+            Cow::Owned(REDACTED.to_owned())
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
 }
 
 /// No live values (tests, tools that run without a daemon).
@@ -92,11 +115,156 @@ impl LiveSecrets for NoLiveSecrets {
 }
 
 /// [`detect`], then `live`: the full check every write and injection runs.
+///
+/// Not [`LiveSecrets::mask`]: the redactor also masks a bare vendor prefix
+/// (`ghp_` with nothing after it), which a note may name; `detect` already
+/// knows those prefixes with a real tail.
 pub fn check(text: &str, live: &dyn LiveSecrets) -> Option<SecretKind> {
     detect(text).or_else(|| {
         live.contains_live_secret(text)
             .then_some(SecretKind::LiveValue)
     })
+}
+
+/// What a masked value reads as.
+pub const REDACTED: &str = "[redacted]";
+
+/// The one masking rule (ADR-240) for text that reaches storage, sync, an
+/// index, a tool result or a model without a store that could refuse it.
+///
+/// Three layers in order: the daemon's redactor ([`LiveSecrets::mask`]:
+/// secret-card and 1Password values, the owner token, rein's own tokens,
+/// guest links, forge token shapes), every [`detect`] shape, and a last
+/// [`check`] (detect + live values): if anything is still recognised, the
+/// whole text is withheld.
+/// So `check(&mask_all(text, live), live)` is always `None`.
+///
+/// Borrowed when nothing matched.
+pub fn mask_all<'a>(text: &'a str, live: &dyn LiveSecrets) -> Cow<'a, str> {
+    let redacted = live.mask(text);
+    let masked = match mask_detected(&redacted) {
+        Cow::Borrowed(_) => redacted,
+        Cow::Owned(masked) => Cow::Owned(masked),
+    };
+    if check(&masked, live).is_some() {
+        return Cow::Owned(REDACTED.to_owned());
+    }
+    masked
+}
+
+/// `text` with every span [`detect`] recognises replaced by [`REDACTED`].
+fn mask_detected(text: &str) -> Cow<'_, str> {
+    if detect(text).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut spans = detected_spans(text);
+    if spans.is_empty() {
+        return Cow::Owned(REDACTED.to_owned());
+    }
+    spans.sort_by_key(|span| span.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for span in spans {
+        if span.start < at {
+            // Overlaps the span just masked: widen it.
+            at = at.max(span.end);
+            continue;
+        }
+        out.push_str(&text[at..span.start]);
+        out.push_str(REDACTED);
+        at = span.end;
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// Byte ranges of every credential [`detect`] would report.
+fn detected_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    // PEM blocks, from `-----BEGIN` to the end of the matching `-----END …-----`
+    // line (or the end of the text when the block is cut).
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("-----BEGIN") {
+        let start = from + offset;
+        let line_end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        if !text[start..line_end].contains("PRIVATE KEY") {
+            from = start + "-----BEGIN".len();
+            continue;
+        }
+        let end = match text[start..].find("-----END") {
+            Some(n) => {
+                let end_at = start + n + "-----END".len();
+                match text[end_at..].find("-----") {
+                    Some(close) => end_at + close + "-----".len(),
+                    None => text.len(),
+                }
+            }
+            None => text.len(),
+        };
+        spans.push(start..end);
+        from = end;
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in ["bearer ", "basic ", "token "] {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(marker) {
+            let start = from + offset + marker.len();
+            let len: usize = text[start..]
+                .chars()
+                .take_while(|c| is_token_char(*c))
+                .map(char::len_utf8)
+                .sum();
+            let value = &text[start..start + len];
+            let header_context = marker != "token " || lower[..from + offset].ends_with(": ");
+            if header_context
+                && value.len() >= 16
+                && value.chars().any(|c| c.is_ascii_digit())
+                && !is_placeholder(value)
+            {
+                spans.push(start..start + len);
+            }
+            from = start;
+        }
+    }
+    for (start, word) in word_spans(text) {
+        if word_kind(word).is_some() {
+            spans.push(start..start + word.len());
+        }
+    }
+    for name in SECRET_NAMES {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(name) {
+            let mut index = from + offset + name.len();
+            from = index;
+            while let Some(c) = text[index..].chars().next() {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '"' || c == '\'' {
+                    index += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let rest = text[index..].trim_start_matches([' ', '\t']);
+            let Some(after) = rest.strip_prefix(['=', ':']) else {
+                continue;
+            };
+            let trimmed = after.trim_start_matches([' ', '\t', '"', '\'']);
+            let start = text.len() - trimmed.len();
+            let len: usize = trimmed
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | '`'))
+                .map(char::len_utf8)
+                .sum();
+            if looks_like_secret_value(&trimmed[..len]) {
+                spans.push(start..start + len);
+            }
+        }
+    }
+    spans
+}
+
+/// [`words`] with each word's byte offset.
+fn word_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    words(text).map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
 }
 
 /// Known credential prefixes. Each needs at least [`PREFIX_MIN_TAIL`] token
@@ -486,6 +654,69 @@ mod tests {
             detect("crates/rein-daemon/src/memory/service.rs holds it"),
             None
         );
+    }
+
+    #[test]
+    fn mask_all_removes_every_shape_and_keeps_the_prose() {
+        let key = fake("ghp_", 30);
+        let url = format!("postgres://app:{}@db.internal/app", fake("p4", 10));
+        let pw = fake("Pw", 10);
+        let pem = format!(
+            "-----BEGIN {} PRIVATE KEY-----\nMIIE\n-----END {} PRIVATE KEY-----",
+            "RSA", "RSA"
+        );
+        let text = format!(
+            "Deploy with {key} against {url}; export DB_PASSWORD={pw}\n{pem}\nthen run tests"
+        );
+        let masked = mask_all(&text, &NoLiveSecrets);
+        assert!(!masked.contains(&key), "{masked}");
+        assert!(!masked.contains(&pw), "{masked}");
+        assert!(!masked.contains("MIIE"), "{masked}");
+        assert!(!masked.contains("@db.internal"), "{masked}");
+        assert!(masked.starts_with("Deploy with "), "{masked}");
+        assert!(masked.ends_with("then run tests"), "{masked}");
+        assert_eq!(detect(&masked), None, "{masked}");
+    }
+
+    #[test]
+    fn mask_all_leaves_clean_text_borrowed() {
+        let text = "Use `cargo test -p rein-memory` before pushing";
+        assert!(matches!(mask_all(text, &NoLiveSecrets), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn mask_all_and_check_use_the_live_values() {
+        struct Card(String);
+        impl LiveSecrets for Card {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+        }
+        // A low-entropy value no pattern sees; the default mask withholds
+        // the whole text.
+        let value = format!("{}-{}", "purple", "otter");
+        let live = Card(value.clone());
+        let text = format!("the staging login is {value}");
+        assert_eq!(check(&text, &live), Some(SecretKind::LiveValue));
+        assert_eq!(mask_all(&text, &live), REDACTED);
+
+        // A source that masks in place keeps the rest of the sentence.
+        struct Masker(String);
+        impl LiveSecrets for Masker {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+            fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
+                if text.contains(&self.0) {
+                    Cow::Owned(text.replace(&self.0, REDACTED))
+                } else {
+                    Cow::Borrowed(text)
+                }
+            }
+        }
+        let live = Masker(value.clone());
+        assert_eq!(check(&text, &live), Some(SecretKind::LiveValue));
+        assert_eq!(mask_all(&text, &live), "the staging login is [redacted]");
     }
 
     #[test]
