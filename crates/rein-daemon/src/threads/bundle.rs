@@ -99,14 +99,55 @@ pub(super) fn instruction_slot(
         .map(|prefix| crate::instructions::prefix_text(prefix, current))
 }
 
-/// The checkpoint slot (compaction checkpoints fill it).
-pub(super) fn checkpoint_slot(_record: &ThreadRecord) -> Option<String> {
-    None
+/// The checkpoint slot (ADR-245), with the mark its acceptance records.
+///
+/// - A fresh session that owes the thread's history is a rein compaction:
+///   its full checkpoint goes ahead of the history (with the switch `on`),
+///   and its record is journaled once the message is accepted, plain or not.
+/// - After a native compaction, the next plain message carries the
+///   checkpoint it owes: a delta of what the harness's summary left out, or
+///   the full checkpoint when none was visible.
+pub(super) fn checkpoint_slot(
+    record: &ThreadRecord,
+    plain: bool,
+    on: bool,
+    redactor: Option<&crate::mcp_server::Redactor>,
+) -> (Option<String>, Option<checkpoints::CheckpointMark>) {
+    if let Some(fresh) = record
+        .compaction
+        .fresh
+        .as_ref()
+        .filter(|_| record.needs_history_handoff())
+    {
+        let mark = checkpoints::CheckpointMark {
+            id: fresh.record.id.clone(),
+            fresh: true,
+        };
+        return (fresh.block.clone().filter(|_| plain && on), Some(mark));
+    }
+    if !plain || !on {
+        return (None, None);
+    }
+    let Some(owed) = record.compaction.owed.as_ref() else {
+        return (None, None);
+    };
+    let kind = crate::compaction::render::kind_for(owed);
+    match crate::compaction::render::render(owed, kind, redactor) {
+        Some(block) => (
+            Some(block),
+            Some(checkpoints::CheckpointMark {
+                id: owed.id.clone(),
+                fresh: false,
+            }),
+        ),
+        None => (None, None),
+    }
 }
 
-/// The note slot (the memory nudge fills it).
-pub(super) fn note_slot(_record: &ThreadRecord) -> Option<String> {
-    None
+/// The note slot: the memory nudge (ADR-246), with the compaction epoch its
+/// delivery marks. Only plain prompts ask.
+pub(super) fn note_slot(record: &ThreadRecord, memory_on: bool) -> Option<(String, u64)> {
+    super::nudge::note_slot(record, memory_on)
 }
 
 /// The harness compacted the conversation (any harness, auto or manual):

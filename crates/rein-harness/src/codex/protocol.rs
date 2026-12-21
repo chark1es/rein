@@ -77,6 +77,22 @@ pub struct CodexParser {
     continuing: bool,
     /// The duration of the native turns a capacity retry replaced.
     carried_duration_ms: u64,
+    /// The `contextCompaction` item running now (ADR-245).
+    compaction: Option<OpenCompaction>,
+    /// The conversation's size at the last token report.
+    last_context: Option<u64>,
+    /// The last terminal error Codex reported in this turn, for a
+    /// compaction the turn's end leaves unfinished.
+    last_error: Option<String>,
+}
+
+/// A compaction Codex started and has not finished.
+#[derive(Clone, Debug)]
+struct OpenCompaction {
+    /// The context before it, when a report came first.
+    pre_tokens: Option<u64>,
+    /// The last size reported while it ran: what it left (VT-7).
+    post_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +211,9 @@ impl CodexParser {
             capacity_failure: None,
             continuing: false,
             carried_duration_ms: 0,
+            compaction: None,
+            last_context: None,
+            last_error: None,
         }
     }
 
@@ -463,6 +482,11 @@ impl CodexParser {
             .as_u64()
             .filter(|window| *window > 0);
         if last.total_tokens() > 0 {
+            self.last_context = Some(last.total_tokens());
+            // The last report inside a compaction is what it left (VT-7).
+            if let Some(open) = self.compaction.as_mut() {
+                open.post_tokens = Some(last.total_tokens());
+            }
             events.push(HarnessEvent::ContextUsage {
                 used_tokens: last.total_tokens(),
                 window,
@@ -508,6 +532,7 @@ impl CodexParser {
             return Vec::new();
         }
         let message = crate::context::provider_error(error, "codex reported an error");
+        self.last_error = Some(message.clone());
         self.terminal_error(error, &message, false)
     }
 
@@ -605,10 +630,16 @@ impl CodexParser {
                 } else {
                     self.reasoning.open(key)
                 };
-                match edge {
+                let mut events: Vec<HarnessEvent> = match edge {
                     Some(event) => vec![event],
                     None => self.progress.tick().into_iter().collect(),
+                };
+                // Codex shows no summary and no counts on the item (VT-7):
+                // the counts come from the token reports around it.
+                if kind == "contextCompaction" {
+                    events.extend(self.on_compaction_item(completed));
                 }
+                events
             }
             "plan" | "userMessage" | "hookPrompt" | "functionCallOutput" => Vec::new(),
             "commandExecution" => self.on_command(item, completed),
@@ -619,6 +650,36 @@ impl CodexParser {
             "imageView" => self.on_image_view(item, completed),
             _ => Vec::new(),
         }
+    }
+
+    /// A `contextCompaction` item started or completed (ADR-245).
+    fn on_compaction_item(&mut self, completed: bool) -> Option<HarnessEvent> {
+        if !completed {
+            self.compaction = Some(OpenCompaction {
+                pre_tokens: self.last_context,
+                post_tokens: None,
+            });
+            return Some(HarnessEvent::Compaction {
+                trigger: rein_protocol::CompactionTrigger::Auto,
+                phase: rein_protocol::CompactionStatus::Running,
+                pre_tokens: self.last_context,
+                post_tokens: None,
+                native_summary: None,
+                error: None,
+            });
+        }
+        let open = self.compaction.take().unwrap_or(OpenCompaction {
+            pre_tokens: None,
+            post_tokens: None,
+        });
+        Some(HarnessEvent::Compaction {
+            trigger: rein_protocol::CompactionTrigger::Auto,
+            phase: rein_protocol::CompactionStatus::Completed,
+            pre_tokens: open.pre_tokens,
+            post_tokens: open.post_tokens,
+            native_summary: None,
+            error: None,
+        })
     }
 
     fn on_command(&mut self, item: &Value, completed: bool) -> Vec<HarnessEvent> {
@@ -893,6 +954,28 @@ impl CodexParser {
             });
         }
         events.extend(self.close_open_tools(status));
+        // A compaction the turn ended without completing failed: the remote
+        // compaction's error path has no `item/completed` (VT-7).
+        if let Some(open) = self.compaction.take() {
+            let error = error_message
+                .clone()
+                .filter(|message| !message.trim().is_empty())
+                .or_else(|| self.last_error.clone())
+                .unwrap_or_else(|| "Codex ended the turn before the compaction finished".into());
+            events.push(HarnessEvent::Compaction {
+                trigger: rein_protocol::CompactionTrigger::Auto,
+                phase: if status == TurnStatus::Interrupted {
+                    rein_protocol::CompactionStatus::Stopped
+                } else {
+                    rein_protocol::CompactionStatus::Failed
+                },
+                pre_tokens: open.pre_tokens,
+                post_tokens: None,
+                native_summary: None,
+                error: (status != TurnStatus::Interrupted).then_some(error),
+            });
+        }
+        self.last_error = None;
         events.push(HarnessEvent::TurnCompleted { status, usage });
 
         self.limit_seen = false;
@@ -2007,7 +2090,17 @@ mod session_tests {
         );
         assert_eq!(
             parser.push_value(&item("item/started", compaction.clone())),
-            vec![HarnessEvent::Reasoning { open: true }]
+            vec![
+                HarnessEvent::Reasoning { open: true },
+                HarnessEvent::Compaction {
+                    trigger: rein_protocol::CompactionTrigger::Auto,
+                    phase: rein_protocol::CompactionStatus::Running,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    native_summary: None,
+                    error: None,
+                }
+            ]
         );
         // Another item starting while one is open is proof of life only.
         assert_eq!(
@@ -2038,6 +2131,78 @@ mod session_tests {
         assert_eq!(
             parser.push_value(&item("item/started", reasoning("rs_4"))),
             vec![HarnessEvent::Reasoning { open: true }]
+        );
+    }
+
+    fn compactions(events: &[HarnessEvent]) -> Vec<(rein_protocol::CompactionStatus, Option<u64>, Option<u64>, Option<String>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Compaction {
+                    phase,
+                    pre_tokens,
+                    post_tokens,
+                    error,
+                    ..
+                } => Some((*phase, *pre_tokens, *post_tokens, error.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// VT-7: `thread/compact/start` runs as a turn with a `contextCompaction`
+    /// item; what it left is the last token report inside it (ADR-245).
+    #[test]
+    fn a_compaction_item_is_reported_with_the_size_it_left() {
+        let mut parser = CodexParser::new();
+        parser.push_value(&json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","tokenUsage":{
+            "total":{"totalTokens":70000,"inputTokens":69000,"outputTokens":1000},
+            "last":{"totalTokens":69000,"inputTokens":68000,"outputTokens":1000},"modelContextWindow":258400}}}));
+        let events: Vec<HarnessEvent> =
+            include_str!("../../tests/fixtures/codex/compact_start.ndjson")
+                .lines()
+                .flat_map(|line| parser.push_line(line))
+                .collect();
+        assert_eq!(
+            compactions(&events),
+            vec![
+                (rein_protocol::CompactionStatus::Running, Some(69_000), None, None),
+                (rein_protocol::CompactionStatus::Completed, Some(69_000), Some(2_388), None),
+            ]
+        );
+        // The compaction's turn ends like any other.
+        assert!(matches!(
+            events.last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        ));
+    }
+
+    /// VT-7's failure path: a remote compaction that errors never sends
+    /// `item/completed`; the turn's end fails the record.
+    #[test]
+    fn a_turn_that_ends_without_completing_its_compaction_fails_it() {
+        let mut parser = CodexParser::new();
+        let started = json!({"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"contextCompaction","id":"cc"}}});
+        parser.push_value(&json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"u"}}}));
+        parser.push_value(&started);
+        parser.push_value(&json!({"method":"error","params":{"threadId":"t","turnId":"u","willRetry":false,"error":{"message":"Error running remote compact task: stream closed"}}}));
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"failed","error":null}}}));
+        let found = compactions(&events);
+        assert_eq!(found.len(), 1, "{events:?}");
+        assert_eq!(found[0].0, rein_protocol::CompactionStatus::Failed);
+        assert!(
+            found[0].3.as_deref().is_some_and(|error| error.contains("remote compact task")),
+            "{found:?}"
+        );
+        // An interrupted one is stopped, with no error.
+        parser.push_value(&started);
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"interrupted"}}}));
+        assert_eq!(
+            compactions(&events),
+            vec![(rein_protocol::CompactionStatus::Stopped, None, None, None)]
         );
     }
 

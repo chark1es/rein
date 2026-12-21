@@ -65,16 +65,43 @@ export function formatPercent(value: number): string {
  * How full a thread's context is: the tokens it holds, the window when known,
  * and the share of it used (0–100, rounded down, so 100 % means full).
  */
-export type ContextFill = { used: number; window: number | null; percent: number | null };
+export type ContextFill = {
+  used: number;
+  window: number | null;
+  percent: number | null;
+  /**
+   * Where the harness compacts by itself, when that is known (ADR-245):
+   * Claude Code at its window less 33k tokens. The meter marks it.
+   */
+  compactAt?: number | null;
+};
+
+/** What Claude Code keeps free below its window before it compacts. */
+export const CLAUDE_COMPACT_RESERVE = 33_000;
+
+/** The token count a harness compacts at by itself, when known (ADR-245). */
+export function compactThreshold(
+  harness: string | null | undefined,
+  window: number | null,
+): number | null {
+  if (harness !== "claude_code" || window === null || window <= CLAUDE_COMPACT_RESERVE) {
+    return null;
+  }
+  return window - CLAUDE_COMPACT_RESERVE;
+}
 
 export function contextFill(
   used: number | null | undefined,
   window: number | null | undefined,
+  harness?: string | null,
 ): ContextFill | null {
   if (used === null || used === undefined || !Number.isFinite(used) || used <= 0) return null;
   const max = window !== null && window !== undefined && window > 0 ? window : null;
   const percent = max === null ? null : Math.min(100, Math.floor((used / max) * 100));
-  return { used, window: max, percent };
+  const compactAt = compactThreshold(harness, max);
+  return compactAt === null
+    ? { used, window: max, percent }
+    : { used, window: max, percent, compactAt };
 }
 
 /** Amber from 80 % of the window, red from 90 %, as T3 Code marks it. */

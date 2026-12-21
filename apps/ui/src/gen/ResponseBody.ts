@@ -9,6 +9,8 @@ import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
 import type { BrowserAgentSettings } from "./BrowserAgentSettings";
+import type { CompactionOwner } from "./CompactionOwner";
+import type { CompactionSettings } from "./CompactionSettings";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
 import type { DevicesSettingsView } from "./DevicesSettingsView";
@@ -703,7 +705,21 @@ settings: GitSettings, } | { "type": "rewind_settings",
 /**
  * Current settings.
  */
-settings: RewindSettings, } | { "type": "terminal_opened", 
+settings: RewindSettings, } | { "type": "compaction_settings", 
+/**
+ * Current settings.
+ */
+settings: CompactionSettings, } | { "type": "compact_started", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * `harness`: the harness compacts in place (queued like a message);
+ * `rein`: the next message starts a fresh session with the
+ * checkpoint.
+ */
+owner: CompactionOwner, } | { "type": "terminal_opened", 
 /**
  * The new terminal, including its effective size.
  */

@@ -18332,6 +18332,138 @@ experimental API surface; a Codex that drops or renames the field falls back on 
 Antigravity resumes with `session/resume` while a block is due. Claude's MCP initialize is about
 1 KB shorter.
 
+## ADR-245: Compaction records, a deterministic checkpoint, its re-insertion, and Compact now
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-177 (the fresh-session handoff), ADR-242 and ADR-243 (the instruction block and the
+turn-channel bundle) and ADR-244 (Codex's own re-send after a compaction).
+
+rein let harnesses compact on their own and saw it only through the context meter. Claude Code's
+summary arrived on the stream and was dropped, Codex's `contextCompaction` item and OpenCode's
+`session.compaction.*` events were ignored, and nothing recorded what a compaction lost: rules the
+person stated mid-thread, the open plan, the files in play, the command still failing. A
+channel-less session could also lose the `<rein_instructions>` it got in a user message.
+
+**Decision.**
+
+- **One record per compaction**, journaled (`compaction_recorded`, then `compaction_updated`, each
+  carrying the whole `CompactionRecord`), local and never synced. Owner `harness` (in place) or
+  `rein` (a fresh session); trigger `auto`, `manual`, `overflow`, `switch`, `fork`, `rewind`, `move`,
+  `import` or `lost` (the conversation could not be resumed, ADR-200); status `running`,
+  `completed`, `failed` or `stopped`; tokens before and after; what it covers; the harness's summary
+  when it showed one (redacted, at most 32 KB); rein's checkpoint; `supersedes` the previous record,
+  or for a fork's first, its source's latest. Records are always on.
+- **Capture per harness** (`HarnessEvent::Compaction`, live checks VT-7..10):
+  - Claude Code: `status: compacting` opens it, `compact_result: failed` fails it, and
+    `compact_boundary` (with `pre_tokens`, `post_tokens`) completes it with the next line, which is
+    its summary when it is a synthetic user line whose uuid is the boundary's anchor and that opens
+    "This session is being continued from a previous conversation". Anything else completes it
+    without a summary: a changed format never fails a record.
+  - Codex: `item/started` / `item/completed` of `contextCompaction`. Tokens after are the last
+    `thread/tokenUsage/updated` inside it; a turn that ends without `item/completed` fails it, an
+    interrupted one stops it. No summary (it is only in the rollout file).
+  - OpenCode: `session.compaction.started`, its deltas, `ended` (whose `text` is the summary, else the
+    deltas), `failed`.
+  The context meter keeps its `ContextSource::Compaction` reading.
+- **A deterministic checkpoint**, built from the journal and git with no model: the last five
+  requests, the person's sentences with *never/always/don't/do not/must/only/make sure* (verbatim,
+  ten), the latest plan, files from tool arguments and turn change lists (thirty, newest first),
+  commands whose last run failed with no later success of the same command head (exact line, a
+  400-byte tail), branch/head/dirty/pull request, and the last turn's unanswered approvals and
+  questions. Every item cites its history entry. `model_fields` is reserved and always `null`.
+- **Re-insertion behind Settings → Labs → Compaction checkpoints** (off by default, per computer):
+  the bundle's checkpoint slot (ADR-243) carries `<rein_checkpoint id covers kind>` on the next plain
+  message after a harness compaction (`delta` of what the summary does not mention when a summary was
+  shown, else `full`, at most 1,500 estimated tokens, lower-priority items cut whole), and a rein fresh
+  session carries the full checkpoint ahead of its history, whose budget it reduces. The block opens
+  with its framing sentence (DL-47), ends with the recall hint, masks credentials at render time and
+  escapes `<rein_` tags. rein core gains its recall section, and `rein__checkpoint_get {id?}` reads a
+  record from the thread's lineage. With the switch off nothing is added.
+- **Every completed compaction marks the in-band instruction copy stale** through
+  `InstructionDelivery::history_cut` (DL-61), so a channel-less session gets the full block on its
+  next plain message. A rein fresh session is a new conversation and gets the block as one.
+- **Compact now** (`compact_thread {thread_id, focus?}`, the composer's `/compact [focus]` and its
+  `/` menu): Claude Code gets the prompt `/compact <focus>`; Codex's adapter turns a `/compact` prompt
+  into `thread/compact/start`, OpenCode's into `POST /api/session/{id}/compact`; an ACP agent that
+  advertises `/compact` gets it as a prompt. Each is queued like a message and runs as a turn. Any
+  other harness gets a rein compaction: Start them fresh's path, with the record journaled at once,
+  refused while the thread works.
+- Rewind hides records whose checkpoint reaches past the rewound message and drops a checkpoint still
+  owed. A switch already clears the resume id (DL-45); a regression test covers A→B→A.
+
+**Consequences.** The timeline shows every compaction with its counts and, on demand, the summary
+and the checkpoint. A Codex conversation, whose summary is opaque, gets back the rules and failing
+commands its summary may have lost. A typed `/compact` on Codex and OpenCode now compacts instead of
+reaching the model as text. A checkpoint owed after a harness compaction is held in memory and is not
+sent after a daemon restart; rein fresh sessions rebuild theirs from the journal. Every fresh-session
+handoff now reads the journal once more and asks git three short questions (bounded at 2 s each).
+Not built: the native `/compact` tried first on Claude Code's `prompt_too_long` with a 120-second
+deadline (a full context goes straight to the fresh session, now with the checkpoint), and the journal
+search behind `rein__thread_search` and `rein__thread_read {entries}` that the recall hint names
+(WP07). `docs/compaction.md`.
+
+## ADR-246: In-thread recall: a per-thread journal index behind thread_search and thread_read entries, and a one-time memory nudge
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-245 (checkpoints that cite history entries and the Labs switch), ADR-243 (the bundle's
+note slot), ADR-241 (the identifier-aware tokens) and ADR-110 (the sidebar's thread search, unchanged).
+
+ADR-245's checkpoints end with "Recover detail with rein__thread_search … or rein__thread_read
+{entries}", but neither existed. `thread_read` only paged the history from a start entry, with a
+240-character output tail per tool call; the ADR-110 search is a linear scan of message text across
+all threads, capped at 5,000 messages, that sees no tool output. After a compaction an agent had no
+way to get back the exact error line or the output a summary dropped. Nothing asked it to save what it
+learned before the compaction either.
+
+**Decision.**
+
+- **A per-thread full-text index in the journal database**, local and never synced: a contentless
+  FTS5 table (`contentless_delete = 1`) over redacted entries, tokenized `porter unicode61` plus a
+  column of the identifier forms from `rein_memory::tokens::search_text`, so "memory store" finds
+  `MemoryStore` and `snooze_test` finds "snooze test". An entry is a person's or agent's message (at
+  most 16 KB) or a finished tool call (name, summary, the path its arguments name, the last 4 KB of its
+  output), redacted with the daemon's redactor before it is indexed; its row keeps the turn and item
+  id, the journal sequence that last changed it, the role and the kind (`message`, `tool`, `error` for
+  a failed or denied call, `file` for an edit). Text is not stored twice: a hit's snippet is read back
+  from its journal row and redacted again.
+- **Rowids are `slot << 32 | n`**, one slot per thread, so a thread's search is a rowid range FTS5
+  seeks inside, not a filter over every thread's matches. The slot row keeps how far the thread is
+  indexed.
+- **Filled after each turn completes** (the committed `turn_completed` queues the thread for a
+  background worker; one `BEGIN IMMEDIATE` transaction per 500 journal rows; an error is logged and
+  skipped, so the journal never waits on the index), and caught up (bounded) before a thread is
+  searched, which also covers a fork's copied history. Turning the switch on backfills every thread,
+  resumably (a cursor plus each thread's indexed sequence). Turning it off stops indexing at once; the
+  next start drops the tables; turning it on again rebuilds them. A changed table shape rebuilds them.
+- **`rein__thread_search {query, kind?, limit?}`** (Labs on, DESIGN §5.4 schema): the calling thread
+  and its fork sources (up to 8; a fork's copy keeps its source's turn and item ids). The query never
+  reaches FTS5 as syntax (`rein_memory::search`); every word is asked first, then any word; stop
+  words are dropped unless nothing else is left. Every hit is placed in the calling thread's readable
+  history, the numbering `thread_read`, the ADR-177 handoff and checkpoint items share, and dropped
+  when it is not there (past a rewind, after a fork point, an undelivered message). Answers
+  `{hits: [{entry, role, kind, snippet (240 chars), why}]}`.
+- **`rein__thread_read` gains `entries`** (Labs on; at most 20; not combined with paging): exactly
+  those entries, a tool call with its output tail, unknown numbers under `missing`, 6,000 characters
+  per entry and 12,000 per call. The token scope check is `thread_read`'s.
+- **The memory nudge**: with memory on, the first context reading in a compaction epoch at or past
+  65% of where the harness compacts by itself (Claude Code: window − 33K) or else of the window, whose
+  previous reading was below it, arms the DESIGN §5.5 note ("A note from rein, not from the user…
+  save it now with rein__memory_remember…"). The next plain message carries it in the bundle's note
+  slot, once; it counts as sent when the harness takes the message. The epoch is the thread's memory
+  epoch, which every compaction moves on. Never on a steer or a `/` command. In-memory state read
+  under the record lock: it never blocks a turn.
+
+**Consequences.** A checkpoint's `[#N]` expands with one call, and an agent can find an error string
+that only a tool's output held, after its context lost it. The journal database grows by the index
+(roughly the redacted text of messages and output tails) while the switch is on; turning it off and
+restarting reclaims it. Search is local to the computer that ran the thread: a moved thread's earlier
+computer is not searched. A restart forgets a nudge owed but not yet sent, and a thread already past
+the threshold when memory is turned on waits for the next epoch. Removing a thread's rows exists
+(`ThreadRecall::forget_thread`) for when threads can be deleted; the journal keeps every thread today.
+The Labs switch's hint now names `rein__thread_search` and that the index is removed at the next
+start (four locales). Not built: the model-run memory flush (deferred), moving the ADR-110 sidebar
+search onto this index. `docs/compaction.md`, `docs/mcp.md`.
+
 ## ADR-247: Project identity v2: a root-set registry, so a key never moves
 
 **Status:** Accepted (memory behind Settings → Labs → Memory; the resolver also names project

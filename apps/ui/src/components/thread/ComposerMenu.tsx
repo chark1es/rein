@@ -7,6 +7,7 @@ import {
   FileIcon,
   FolderIcon,
   GitPullRequestIcon,
+  LayersIcon,
   MessageCircleQuestionIcon,
   MessageSquareIcon,
   PlusIcon,
@@ -68,6 +69,7 @@ const ENTITY_ICONS = {
 
 const COMMAND_ICONS = {
   changes: FileDiffIcon,
+  compact: LayersIcon,
   ide: Code2Icon,
   "new-thread": PlusIcon,
   "side-chat": MessageCircleQuestionIcon,

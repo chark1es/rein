@@ -239,6 +239,18 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         entries: item.entries.map((entry) => ({ ...entry, content: redactSecrets(entry.content) })),
       };
+    case "compaction":
+      // The saved copy keeps the row (status, counts, trigger) and drops the
+      // summary and checkpoint, which quote the conversation (ADR-245).
+      return {
+        ...item,
+        record: {
+          ...item.record,
+          native_summary: null,
+          checkpoint: null,
+          error: item.record.error == null ? null : redactSecrets(item.record.error),
+        },
+      };
     case "secret_request":
       // A secret card (ADR-151) is saved as its label and state only: no
       // reason, link or fields, so the offline copy can never become a form.

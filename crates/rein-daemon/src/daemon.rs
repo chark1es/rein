@@ -549,6 +549,12 @@ impl DaemonBuilder {
                 .map_err(|error| anyhow::anyhow!("open rewind settings: {error}"))?,
         );
         manager.set_file_rewind_enabled(rewind_settings.files_enabled());
+        // Compaction checkpoints are a Labs feature, off by default
+        // (ADR-245); records, the timeline row and Compact now are not.
+        let compaction_settings = Arc::new(crate::compaction::CompactionSettingsStore::open(
+            &self.config.data_dir,
+        ));
+        manager.set_compaction_settings(Arc::clone(&compaction_settings));
         // Fork pull requests in the main project are a Labs feature, off by
         // default; git status and the pinned open read it per request.
         let git_settings = Arc::new(crate::git_settings::GitSettingsStore::open(
@@ -1071,6 +1077,12 @@ impl DaemonBuilder {
         {
             let memory = Arc::clone(&memory);
             instructions.set_memory_switch(Arc::new(move || memory.enabled()));
+        }
+        // While compaction checkpoints are on, rein core says how to recover
+        // what a compaction dropped (ADR-245).
+        {
+            let compaction = Arc::clone(&compaction_settings);
+            instructions.set_recall_switch(Arc::new(move || compaction.get().checkpoints));
         }
         manager.set_instructions(Arc::clone(&instructions));
 

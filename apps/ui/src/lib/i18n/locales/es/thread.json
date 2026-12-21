@@ -735,5 +735,39 @@
     "title_other": "{{count, number}} archivos no se adjuntaron",
     "title_many": "{{count, number}} archivos no se adjuntaron",
     "description": "Un mensaje puede llevar {{max}} archivos adjuntos. Quita uno para añadir más."
+  },
+  "compaction": {
+    "running": "Compactando la conversación…",
+    "completed": "Contexto compactado · {{trigger}}",
+    "completedTokens": "Contexto compactado · {{before}} → {{after}} · {{trigger}}",
+    "fresh": "Sesión nueva iniciada con un punto de control · {{trigger}}",
+    "failed": "La compactación falló",
+    "failedWith": "La compactación falló: {{reason}}",
+    "stopped": "Compactación detenida",
+    "tabs": "Lo que se conservó",
+    "checkpointTab": "Punto de control de rein",
+    "summaryTab": "Resumen del harness",
+    "emptyCheckpoint": "Nada que conservar: ni reglas, ni plan abierto, ni archivos, ni comandos que fallen.",
+    "workflow": "En {{branch}} en {{head}}",
+    "dirty": "cambios sin confirmar",
+    "sections": {
+      "rules": "Tus reglas",
+      "errors": "Sigue fallando",
+      "plan": "Plan",
+      "pending": "Esperando tu respuesta",
+      "requests": "Tus últimas peticiones",
+      "files": "Archivos"
+    },
+    "trigger": {
+      "auto": "automática",
+      "manual": "pedida",
+      "overflow": "contexto lleno",
+      "switch": "cambio de harness",
+      "fork": "bifurcación",
+      "rewind": "edición",
+      "move": "cambio de equipo",
+      "import": "importación",
+      "lost": "sesión perdida"
+    }
   }
 }

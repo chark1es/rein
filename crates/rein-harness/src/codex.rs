@@ -1156,6 +1156,38 @@ impl HarnessSession for CodexSession {
             });
         }
 
+        // Compact now (ADR-245): Codex compacts with `thread/compact/start`,
+        // which runs as a turn of its own and reports like one (VT-7). It
+        // takes no focus, and carries no attachments or instruction set.
+        if crate::compact_command(&input.text).is_some() {
+            let thread_id = self.session_id().ok_or_else(|| HarnessError::NotSent {
+                harness: self.kind,
+                message: "codex session has no thread id".into(),
+            })?;
+            let before = {
+                let mut shared = lock(&self.shared);
+                self.interrupt_requested.store(false, Ordering::SeqCst);
+                shared.starting = true;
+                shared.exit_limit = ExitLimit::Detect;
+                std::mem::replace(&mut shared.state, AgentState::Thinking)
+            };
+            return match self
+                .request("thread/compact/start", json!({ "threadId": thread_id }))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let mut shared = lock(&self.shared);
+                    shared.starting = false;
+                    shared.exit_limit = ExitLimit::Ignore;
+                    if shared.state == AgentState::Thinking {
+                        shared.state = before;
+                    }
+                    Err(error)
+                }
+            };
+        }
+
         let mut attachments = input.attachments;
         if self.first_send {
             self.first_send = false;
@@ -3606,6 +3638,30 @@ done
             }
         });
         (session, turns_rx)
+    }
+
+    /// Compact now (ADR-245, VT-7): a `/compact` prompt becomes
+    /// `thread/compact/start {threadId}`, never a turn carrying the text.
+    #[tokio::test]
+    async fn a_compact_prompt_asks_codex_to_compact_the_thread() {
+        let mut session = closed_session();
+        let (tx, mut rx) = mpsc::channel(1);
+        session.stdin_tx = Some(tx);
+        lock(&session.shared).session_id = Some("thread_compact".into());
+        let pending = session.transport.pending.clone();
+        let reply = async move {
+            let frame: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["method"], "thread/compact/start");
+            assert_eq!(frame["params"], json!({"threadId":"thread_compact"}));
+            resolve_response(&pending, &json!({"id":frame["id"],"result":{}}));
+        };
+        let input = UserInput {
+            text: "/compact keep the parser decision".into(),
+            attachments: Vec::new(),
+        };
+        let (result, ()) = tokio::join!(session.send(input), reply);
+        result.unwrap();
+        assert!(lock(&session.shared).starting, "the compaction's turn is starting");
     }
 
     #[tokio::test]

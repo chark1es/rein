@@ -360,6 +360,35 @@ pub enum ClientRequest {
         /// New value.
         enabled: bool,
     },
+    /// This machine's Labs switch for compaction checkpoints (ADR-245).
+    ///
+    /// Answered with [`crate::ResponseBody::CompactionSettings`].
+    GetCompactionSettings,
+    /// Turn compaction checkpoints on or off for this machine (ADR-245).
+    ///
+    /// Answered with the saved [`crate::ResponseBody::CompactionSettings`].
+    SetCompactionCheckpoints {
+        /// New value.
+        enabled: bool,
+    },
+    /// Compact a thread's conversation now (ADR-245).
+    ///
+    /// A harness that compacts in place gets its own compaction, queued
+    /// behind a running turn like a message: Claude Code a `/compact
+    /// <focus>` prompt, Codex `thread/compact/start`, OpenCode its compact
+    /// endpoint, an ACP agent `/compact` when it advertises one. Any other
+    /// harness gets a rein compaction: the next message starts a fresh
+    /// session with the checkpoint and recent history, which is refused with
+    /// [`crate::ProtoErrorCode::Conflict`] while a turn runs. Answered with
+    /// [`crate::ResponseBody::CompactStarted`].
+    CompactThread {
+        /// Thread to compact.
+        thread_id: ThreadId,
+        /// What the summary should keep, when the harness takes a focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        focus: Option<String>,
+    },
     /// Interrupt the running turn.
     Interrupt {
         /// Thread whose turn should stop.
@@ -3067,6 +3096,7 @@ impl ClientRequest {
             | Self::GetWorktreeSettings
             | Self::RewindPlan { .. }
             | Self::GetRewindSettings
+            | Self::GetCompactionSettings
             | Self::GetGitSettings
             | Self::ForgeListAccounts
             | Self::ForgeDetectRepo { .. }
@@ -3116,6 +3146,7 @@ impl ClientRequest {
             Self::CreateThread { .. }
             | Self::ForkThread { .. }
             | Self::SendMessage { .. }
+            | Self::CompactThread { .. }
             | Self::RewindThread { .. }
             | Self::QueueMessage { .. }
             | Self::Interrupt { .. }
@@ -3275,6 +3306,7 @@ impl ClientRequest {
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
+            | Self::SetCompactionCheckpoints { .. }
             | Self::SetGitForkPrsEnabled { .. }
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }

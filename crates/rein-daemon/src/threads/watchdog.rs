@@ -109,6 +109,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::Notice { .. }
         | HarnessEvent::ResumeGone { .. }
         | HarnessEvent::NativeHistoryRejected { .. }
+        | HarnessEvent::Compaction { .. }
         | HarnessEvent::Error { .. }
         | HarnessEvent::TransportClosed { .. }
         | HarnessEvent::Progress => Touch::Life,

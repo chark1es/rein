@@ -431,6 +431,34 @@ impl OpenCodeSession {
         Ok(())
     }
 
+    /// Asks OpenCode to compact the session (`POST /api/session/{id}/compact`
+    /// with `{}`, VT-8). A refusal (4xx) or a request that never reached the
+    /// server is `NotSent`.
+    async fn post_compact(&self, session_id: &str) -> Result<(), HarnessError> {
+        let response = self
+            .http
+            .post(format!("{}/api/session/{session_id}/compact", self.base_url))
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(REQUEST_TIMEOUT)
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|error| prompt_send_error(self.kind, &error))?;
+        if response.status().is_client_error() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: format!(
+                    "opencode refused to compact ({status}): {}",
+                    truncate(body.trim(), DIAGNOSTIC_CHARS)
+                ),
+            });
+        }
+        ensure_success(response, "compact", self.kind).await?;
+        Ok(())
+    }
+
     fn ensure_open(&self) -> Result<(), HarnessError> {
         if self.closed || self.shutting_down.load(Ordering::SeqCst) {
             return Err(HarnessError::Transport {
@@ -608,6 +636,20 @@ impl HarnessSession for OpenCodeSession {
                 harness: self.kind,
                 message: "opencode session has no id".into(),
             })?;
+
+        // Compact now (ADR-245): OpenCode queues its summary through its own
+        // endpoint (VT-8; there is no `session.summarize`). It runs as an
+        // execution of its own and reports like one.
+        if crate::compact_command(&input.text).is_some() {
+            let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
+            let result = self.post_compact(&session_id).await;
+            if result.is_err() {
+                lock(&self.parser).abandon_send(generation);
+            }
+            result?;
+            lock(&self.parser).note_thinking();
+            return Ok(());
+        }
 
         let mut attachments = input.attachments;
         if self.first_send {
@@ -2580,6 +2622,28 @@ mod tests {
         server.await.unwrap();
         assert!(lock(&session.parser).turn_probe().is_none());
         assert!(!session.first_send);
+    }
+
+    /// Compact now (ADR-245, VT-8): a `/compact` prompt goes to OpenCode's
+    /// compact endpoint with `{}`, never to the prompt endpoint, and opens
+    /// the turn its execution reports on.
+    #[tokio::test]
+    async fn a_compact_prompt_posts_to_the_compact_endpoint() {
+        let (url, server) = one_request_server().await;
+        let mut session = test_session(url);
+        session
+            .send(UserInput {
+                text: "/compact keep the decisions".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert_eq!(request.path, "/api/session/ses_test/compact");
+        assert_eq!(request.body, serde_json::json!({}));
+        assert_eq!(request.method, "POST");
+        assert!(lock(&session.parser).turn_probe().is_some());
+        assert!(session.first_send, "the start attachments wait for a prompt");
     }
 
     #[tokio::test]

@@ -110,6 +110,10 @@
     "sideChat": {
       "label": "提一个旁支问题",
       "hint": "也可以发送 /btw 加上你的问题"
+    },
+    "compact": {
+      "label": "立即压缩",
+      "hint": "缩小上下文；发送 /compact 加重点可保留内容"
     }
   },
   "controls": {
@@ -320,5 +324,10 @@
       "stopsTurn": "{{action}}：会停止正在运行的回合（Enter）",
       "noQueue": "目标命令不能排队或引导。按 Enter 立即发送；这会停止正在运行的回合。"
     }
+  },
+  "compact": {
+    "started": "正在压缩对话",
+    "startedFresh": "下一条消息将带着检查点开始新会话",
+    "failed": "无法压缩对话"
   }
 }

@@ -307,7 +307,8 @@
     "estimatedHint": "実行中のターンのストリーミング返答から推定した約 {{tokens}} トークンを含みます。エージェントが正確な数を報告すると置き換わります",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "コンテキスト使用率 {{percent}} · {{window}} トークン中 {{used}}",
-    "contextTokensHint": "コンテキスト：{{used}} トークン使用"
+    "contextTokensHint": "コンテキスト：{{used}} トークン使用",
+    "compactsAt": "約 {{tokens}} トークンで圧縮"
   },
   "resume": {
     "limitReached": "使用上限に達しました",

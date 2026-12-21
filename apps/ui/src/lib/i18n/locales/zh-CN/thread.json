@@ -681,5 +681,39 @@
   "attachmentsLeftOut": {
     "title_other": "有 {{count, number}} 个文件未附加",
     "description": "一条消息最多可附带 {{max}} 个附件。移除一个后才能再添加。"
+  },
+  "compaction": {
+    "running": "正在压缩对话…",
+    "completed": "上下文已压缩 · {{trigger}}",
+    "completedTokens": "上下文已压缩 · {{before}} → {{after}} · {{trigger}}",
+    "fresh": "已带着检查点开始新会话 · {{trigger}}",
+    "failed": "压缩失败",
+    "failedWith": "压缩失败：{{reason}}",
+    "stopped": "压缩已停止",
+    "tabs": "保留的内容",
+    "checkpointTab": "rein 检查点",
+    "summaryTab": "harness 摘要",
+    "emptyCheckpoint": "没有需要带过去的内容：没有规则、未完成的计划、文件或失败的命令。",
+    "workflow": "位于 {{branch}}，提交 {{head}}",
+    "dirty": "有未提交的更改",
+    "sections": {
+      "rules": "你的规则",
+      "errors": "仍在失败",
+      "plan": "计划",
+      "pending": "等你处理",
+      "requests": "你最近的请求",
+      "files": "文件"
+    },
+    "trigger": {
+      "auto": "自动",
+      "manual": "手动请求",
+      "overflow": "上下文已满",
+      "switch": "切换 harness",
+      "fork": "分叉",
+      "rewind": "编辑",
+      "move": "换了电脑",
+      "import": "导入",
+      "lost": "会话丢失"
+    }
   }
 }
