@@ -16422,7 +16422,11 @@ environment while the page keeps its `localhost` origin, with an owner check on 
   tab or holds one of the 32 forward slots. The forward commands serve these listeners;
   `forward_socks` makes one and `forward_answer` answers a request.
 - **A lost listener is made again.** When the OS takes a listener away (forward event `lost`), the
-  view forgets it and the next tab asks for a new one, on the old port when it is free. WebView2
+  view forgets it and asks for a new one at once while tabs hold it (the next tab asks otherwise),
+  on the old port when it is free: an agent's tab's listener keeps its port too until its tab
+  closes or the page loads. Tabs already open were made with that port, so they keep working; a
+  tab whose listener came back on another port, or not at all, has its page made again (with
+  forwards when there is no listener), and a reload or a link waits for the listener first. WebView2
   keeps the proxy its browser started with, so on Windows only that port will do: if it is taken,
   `forward_socks` fails and that computer's tabs use per-page forwards. A Mac sets the proxy per
   tab, so any free port will do. `browser_open` refuses a tab whose listener is gone with

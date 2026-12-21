@@ -136,6 +136,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **An open Browser tab of another computer keeps working after the system takes its connection
+  away.** When Windows or macOS closes the local listener a tab's `localhost` goes through, rein
+  makes it again at once on the same port, for a person's tab and an agent's tab alike, so a
+  reload or a link in the tab that is already open reaches the thread's servers again. Where the
+  port is taken, the tab's page is opened again with a working route (ADR-216).
 - **A file you attach again is never swept before you send it.** Re-attaching a file rein had
   already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
   day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that
