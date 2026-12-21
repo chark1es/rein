@@ -404,11 +404,121 @@ The text of the memory section of rein core (what agents are told about memory) 
 `rein_memory::prompt::MEMORY_SECTION`; while memory is on it ends rein core in every harness's
 instruction block (ADR-243).
 
+## Memory as text
+
+Everything memory feeds an agent can be read, edited, exported, imported and checked as plain
+text, on the desktop, the phone and the web. The format is fixed in
+[ADR-240](decisions.md#adr-240-memory-model-v2-two-scopes-four-kinds-derived-handles-one-secret-pipeline-and-the-7-day-lineage-rule)
+(its follow-up note records the details below); the codec is `rein_memory::markdown`.
+
+```markdown
+# rein — project memory
+<!-- rein memory · project rein (git:9f3c…) · Each "##" block is one note. Delete a block to archive it. -->
+
+## SQLite writes use BEGIN IMMEDIATE
+<!-- id=mem_0193ab4f… rev=4 kind=lesson pinned -->
+A deferred BEGIN that upgrades to a write after sqlx queued a rollback fails with
+"database is locked" despite busy_timeout. See #324.
+
+## A new note written by hand
+<!-- kind=fact -->
+Body…
+```
+
+**Edit as Markdown** (the Memory page's header, or the phone's document button) shows one scope
+at a time, notes about you or one project, with every note in use (a project's text includes the
+projects merged into it). Each `##` block is one note; its comment line holds `id=`, `rev=`,
+`kind=` and `pinned`. A body line that would read as a heading (`## …`) is written with one more
+leading backslash and read back without it, so any note survives the round trip. Tags, `local_only`
+and provenance are not in the text and are kept as they are.
+
+**Apply** is all or nothing, in one write transaction through the store's write path:
+
+- The text is parsed strictly first. Text before the first note other than the `#` title and
+  comments, a note without its comment line, an unclosed comment, an unknown word or one given
+  twice, a missing or unknown `kind`, `id` without `rev` (or the reverse), a repeated id, an id that
+  is not a note in use here, an empty or too long title (120 characters) and a note over 4 KiB are
+  each reported with their line.
+- A block with an id and a changed title, note, kind or pin is an update with a revision
+  precondition: a note that changed since the text was read is **stale** (the error names its
+  revision now) and nothing is applied. An unchanged block changes nothing, whatever its `rev`.
+- A block without an id is a new note of yours (active, accepted). One whose text a note in the
+  scope already holds is skipped and counted, never saved twice; one that says exactly what an
+  unnamed note in use says is that note (a block retyped without its id, or a text applied twice),
+  so it is neither created again nor is the note archived.
+- A note whose block is gone is archived, only after you confirm the count ("Archive 2 notes?"
+  with their titles; the apply is sent again with `confirm_archive`). Only notes the text held when
+  it was read (`read_ids`) can be archived this way: a note an agent or another device saved while
+  the text was open is left alone.
+- Every title and note is checked for credentials (patterns and the values rein holds now) before
+  anything is written. Any stale note, credential or parse error applies nothing; the editor keeps
+  the text, marks the bad lines in its gutter and lists the problems, each a link to its line.
+
+The person's edit accepts the note, as editing it on its page does. History names the change
+*Edited as Markdown*, *Written as Markdown* or *Removed in the Markdown text*. On the desktop,
+**Open in my editor** writes the text to a private temporary file (the same bridge Settings →
+Instructions uses) and **Apply** reads it back first; there is no file watcher.
+
+**Export** (Settings → Memory → Storage) downloads a zip: `memory.json`, every memory and revision
+as the lossless JSON export; `global.md`; and `projects/<name>.md` for each project with notes in
+use, each project with its own notes only. It answers while memory is off, like the JSON export.
+
+**Import** (Settings → Memory → Storage → Import…) takes a rein export (the zip, preferring its
+`memory.json`; a `memory.json`; or one Markdown file, whose header names its scope) or **Claude
+Code's auto-memory** on that computer. Notes land under **Suggested** unless **Import as mine** is
+on; as yours, a note in use is active and accepted and an archived one archived. Every note goes
+through the write path in one transaction: a note that looks like a credential is refused and
+counted, one the scope already holds (in any state) is counted as already there, one you deleted
+from that scope is not brought back, and one that cannot be used (no title, too long, a folder key
+from another computer, a pending change to another note, a thread note) is counted as skipped. A
+`git:` project key names the same repository everywhere, so its notes are kept even if this
+computer has not opened it yet. The answer says how many were imported and why the rest were not.
+
+**Try a prompt** (Settings → Instructions → Effective prompt, under the blocks) shows what memory
+would add to the first message of a new session in the picked project, and why: the core notes,
+the title index, the notes that matched the prompt and passed the gate (with their reasons and
+scores), and those that matched but were not sent (over the budget, or already in core), plus the
+blocks exactly as the harness would receive them and their estimated tokens. The daemon runs the
+same steps a turn does (core candidates, Inject-mode retrieval with the gate, the budgets, the
+title index, the secret check before a note reaches a model, the slot rendering) for a session that
+has received nothing yet, and records nothing: no injection row and no session dedupe set. It says
+why nothing would be added when memory is off, automatic sending is off, the project is excluded
+or the folder's project is unknown, and that a `/` command gets no matched notes.
+
+## Claude's auto-memory
+
+Claude Code keeps its own auto-memory (`~/.claude/projects/*/memory/*.md`, or under
+`CLAUDE_CONFIG_DIR`). When memory is on, the **desktop app asks once about its own daemon**,
+the computer where that memory lives: *Use rein memory instead of Claude's? [Import and switch]
+[Keep both]*. A phone or a browser has no local Claude and never asks. **Import and switch**
+imports Claude's notes as suggestions and turns the switch on; **Keep both**, or closing the
+question, turns it off. Either answer is stored per computer (`replace_claude_auto_memory` in
+`memory-settings.json`; unset until answered), and the switch stays in Settings → Memory → Claude
+Code for each computer.
+
+While the switch is on and memory is on, every Claude Code session rein starts on that computer
+gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (checked live on Claude Code 2.1.353: with it the CLI
+neither reads nor writes its memory files). Turning memory off brings Claude's own memory back.
+The switch only removes Claude's memory feature: an agent allowed to write files can still save to
+another file, such as `CLAUDE.md`, when asked to remember something; rein memory is what it is
+told to use.
+
+The Claude import maps the four types: `user` → a preference about you (global); `feedback` → a
+convention, `project` and `reference` → facts, all three in the project of the folder Claude keeps
+them for. That folder is matched by Claude's own naming (every character that is not an ASCII
+letter or digit becomes `-`) against the folders rein knows: threads, the sidebar's projects and
+memory's projects. A folder rein does not know has no project here, so its project notes are
+skipped (notes about you still come in). The title is the note's `description` (cut at a word to
+120 characters, the full description then opening the note), else its `name`; `MEMORY.md` (Claude's
+index) and files over 64 KiB are not notes. History names the source (*Imported from Claude Code*,
+*Imported from a file*).
+
 ## Settings → Memory
 
 Send relevant memories with each turn (off leaves the tools as the only way in), the core and
-matched budgets, whether agents' project notes wait for review, per-project on/off, retention,
-storage used, **Export** (every memory and revision as JSON) and **Delete all**.
+matched budgets, whether agents' project notes wait for review, per-project on/off, rein memory
+instead of Claude's auto-memory (per computer), retention, storage used, **Export** (a zip of
+Markdown and `memory.json`), **Import…** and **Delete all**.
 
 ## Protocol
 
@@ -420,7 +530,14 @@ storage used, **Export** (every memory and revision as JSON) and **Delete all**.
 and dismissing need `approve`, the others `admin`), and for delivery (ADR-243)
 `deliveries {id}` (the live threads holding a note, answered by `MemoryDeliveries`),
 `start_fresh {thread_ids}` (`MemoryStartedFresh {started, skipped}`) and
-`not_relevant {id, thread_id}` (`MemoryFeedback`). A `MemoryProject` carries its `identity`
+`not_relevant {id, thread_id}` (`MemoryFeedback`), and `text {action}` for memory as text
+(`markdown_get {scope}`, `markdown_apply {scope, text, confirm_archive?, read_ids?}`, `export`,
+`import {source: file {name, data_base64} | claude_code, as_mine}`, `preview {workspace_path |
+project_id, prompt}`), answered with `MemoryText { outcome }` (`markdown`, `applied` with
+`applied | confirm | rejected {errors: [{line, code, detail, message}]}`, `export {name,
+data_base64}`, `imported` with counts, `preview`); reading and previewing need `view`, applying
+`approve`, export and import `admin`, and only the export answers while memory is off. A
+`MemoryProject` carries its `identity`
 (remotes, `merged_into`, aliases, `split_by_remote`, `linked_to`) and the settings view carries
 `hints`. An injection names its `handle` and its
 `tier`: `core`, `relevant`, `index` or `update` (a withdrawal line). A `Memory` carries `handle`, `kind`,
@@ -462,6 +579,20 @@ memory at all.
   local until linked, a rewritten history's link suggestion, Move notes through the write path,
   P1 keys and layer keys unchanged by `0006_identity.sql`, alias cycles, an orphan branch that never
   moves a checkout reaching two projects.
+- `cargo test -p rein-memory markdown:: import::`: memory as text. A rendered scope parses back
+  to no changes (headings in bodies, comments, `#` titles); edits, new and deleted blocks become
+  updates with preconditions, creates and archives; the strict parser's errors by line; one stale
+  revision, credential or parse error among ten blocks applies nothing; live values refused by
+  line; archive confirmation; a retyped block and a text applied twice; a note saved after the
+  text was read never archived; JSON export → import into an empty store reproducing the notes,
+  Markdown keeping title, body, kind and pin; Claude's four types, its folder naming, suggestions,
+  per-note secret refusal and duplicates; a deleted note not imported again.
+- `cargo test -p rein-daemon --test memory text`: Edit as Markdown over the protocol (confirm,
+  apply, applied twice, stale), Try a prompt matching the real first message of a thread with the
+  same prompt and writing no injection row, the Claude auto-memory answer setting
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on new Claude sessions only (unanswered and Keep both leave
+  it unset, memory off removes it), the Claude import from a fixture folder, and an export zip
+  imported into a second daemon.
 - `cargo test -p rein-daemon --lib memory::`: the external-context reader (a WebFetch journaled
   after the request still counts, a reader that never catches up fails closed, tool
   classification), citations counting only searched handles, the five tools and their byte budget,

@@ -110,5 +110,36 @@
     "nothingSent": "Nothing has been sent in this conversation yet.",
     "notKept": "rein no longer keeps that text. It keeps what it sent for 30 days.",
     "edit": "Edit instructions"
+  },
+  "tryPrompt": {
+    "title": "Try a prompt",
+    "hint": "See what memory adds to the first message of a new session in this project, and why.",
+    "label": "Prompt to try",
+    "placeholder": "For example: fix the flaky auth test",
+    "run": "Try",
+    "pickProject": "Pick a project above to try a prompt in it.",
+    "nothing": "Nothing would be added for this prompt.",
+    "summary_one": "{{count, number}} note would be added, about {{tokens}} tokens.",
+    "summary_other": "{{count, number}} notes would be added, about {{tokens}} tokens.",
+    "slash": "A / command gets no matched notes.",
+    "tokens_one": "{{count, number}} token",
+    "tokens_other": "{{count, number}} tokens",
+    "score": "score {{score}}",
+    "budget": "Over the budget",
+    "inCore": "Already in core",
+    "showText": "Show what is sent",
+    "hideText": "Hide what is sent",
+    "tier": {
+      "core": "Core: pinned, written or accepted by you",
+      "index": "Title index",
+      "relevant": "Matched this prompt",
+      "left_out": "Matched, not sent"
+    },
+    "skipped": {
+      "memory_off": "Memory is off on {{computer}}, so nothing is added.",
+      "automatic_off": "Sending memories with each turn is off, so nothing is added. Agents can still search memory.",
+      "project_excluded": "Memory is off for {{project}}, so nothing is added.",
+      "no_project": "rein couldn't tell which project this folder belongs to, so nothing is added."
+    }
   }
 }

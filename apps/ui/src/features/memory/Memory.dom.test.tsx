@@ -37,6 +37,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 const screenSize = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }));
+// Not this desktop's own daemon: the Claude auto-memory question stays away.
+vi.mock("@/features/remote/ownDaemon", () => ({ useOwnDaemon: () => null }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { MemoryPage } from "./MemoryPage";

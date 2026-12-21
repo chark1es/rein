@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 
 import { LayerEditor } from "./LayerEditor";
 import { instructionsSupported, readEffective } from "./store";
+import { TryPrompt } from "./TryPrompt";
 
 type Tab = "layers" | "effective";
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity", "acp"];
@@ -174,56 +175,60 @@ export function EffectivePrompt({ part }: { part: SettingsComputer }) {
 
   const name = harnessLabel(harness);
   return (
-    <div className="q-group">
-      <p className="desc">{t("effective.lead")}</p>
-      <div className="q-ins-picks">
-        <ChipSelect<HarnessKind>
-          label={t("effective.harness")}
-          value={harness}
-          options={HARNESSES.map((kind) => ({ value: kind, label: harnessLabel(kind) }))}
-          onChange={setHarness}
-        />
-        {projects && projects.length > 0 ? (
-          <ProjectPicker projects={projects} value={projectId} onChange={setProjectId} allowNone />
-        ) : null}
-      </div>
-      {error ? (
-        <p className="q-ins-note err">{error}</p>
-      ) : !view ? (
-        <LoadingState label={t("common:loading")}>
-          <SkeletonFields rows={3} />
-        </LoadingState>
-      ) : (
-        <div>
-          <div className="q-ins-block ro">
-            <div className="hd">
-              <span className="t">{t("effective.base", { harness: name })}</span>
-            </div>
-            <div className="s">{t("effective.baseHint", { harness: name })}</div>
-          </div>
-          <div className="q-ins-block ro">
-            <div className="hd">
-              <span className="t">{t("effective.files", { harness: name })}</span>
-            </div>
-            <div className="s">
-              {view.harness_files.length === 0 ? (
-                t("effective.filesNone")
-              ) : (
-                <span className="q-mono">{view.harness_files.join("\n")}</span>
-              )}
-            </div>
-          </div>
-          {view.blocks.map((block) => (
-            <BlockRow
-              key={block.source}
-              block={block}
-              projectName={view.project?.name ?? ""}
-              channel={t(`effective.channel.${view.channel}`, { harness: name })}
-            />
-          ))}
+    <>
+      <div className="q-group">
+        <p className="desc">{t("effective.lead")}</p>
+        <div className="q-ins-picks">
+          <ChipSelect<HarnessKind>
+            label={t("effective.harness")}
+            value={harness}
+            options={HARNESSES.map((kind) => ({ value: kind, label: harnessLabel(kind) }))}
+            onChange={setHarness}
+          />
+          {projects && projects.length > 0 ? (
+            <ProjectPicker projects={projects} value={projectId} onChange={setProjectId} allowNone />
+          ) : null}
         </div>
-      )}
-    </div>
+        {error ? (
+          <p className="q-ins-note err">{error}</p>
+        ) : !view ? (
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={3} />
+          </LoadingState>
+        ) : (
+          <div>
+            <div className="q-ins-block ro">
+              <div className="hd">
+                <span className="t">{t("effective.base", { harness: name })}</span>
+              </div>
+              <div className="s">{t("effective.baseHint", { harness: name })}</div>
+            </div>
+            <div className="q-ins-block ro">
+              <div className="hd">
+                <span className="t">{t("effective.files", { harness: name })}</span>
+              </div>
+              <div className="s">
+                {view.harness_files.length === 0 ? (
+                  t("effective.filesNone")
+                ) : (
+                  <span className="q-mono">{view.harness_files.join("\n")}</span>
+                )}
+              </div>
+            </div>
+            {view.blocks.map((block) => (
+              <BlockRow
+                key={block.source}
+                block={block}
+                projectName={view.project?.name ?? ""}
+                channel={t(`effective.channel.${view.channel}`, { harness: name })}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+      {/* What memory adds to a first message here (WP11, ADR-240). */}
+      <TryPrompt client={part.client} workspacePath={workspace} computer={part.computer.name} />
+    </>
   );
 }
 

@@ -110,5 +110,38 @@
     "nothingSent": "Todavía no se ha enviado nada en esta conversación.",
     "notKept": "rein ya no guarda ese texto. Guarda lo enviado durante 30 días.",
     "edit": "Editar instrucciones"
+  },
+  "tryPrompt": {
+    "title": "Probar un prompt",
+    "hint": "Mira qué añade la memoria al primer mensaje de una sesión nueva en este proyecto, y por qué.",
+    "label": "Prompt para probar",
+    "placeholder": "Por ejemplo: arregla el test de auth que falla a veces",
+    "run": "Probar",
+    "pickProject": "Elige un proyecto arriba para probar un prompt en él.",
+    "nothing": "No se añadiría nada para este prompt.",
+    "summary_one": "Se añadiría {{count, number}} nota, unos {{tokens}} tokens.",
+    "summary_other": "Se añadirían {{count, number}} notas, unos {{tokens}} tokens.",
+    "summary_many": "Se añadirían {{count, number}} notas, unos {{tokens}} tokens.",
+    "slash": "Un comando / no recibe notas coincidentes.",
+    "tokens_one": "{{count, number}} token",
+    "tokens_other": "{{count, number}} tokens",
+    "tokens_many": "{{count, number}} tokens",
+    "score": "puntuación {{score}}",
+    "budget": "Supera el presupuesto",
+    "inCore": "Ya está en las principales",
+    "showText": "Mostrar lo que se envía",
+    "hideText": "Ocultar lo que se envía",
+    "tier": {
+      "core": "Principales: fijadas, escritas o aceptadas por ti",
+      "index": "Índice de títulos",
+      "relevant": "Coinciden con este prompt",
+      "left_out": "Coinciden, no se envían"
+    },
+    "skipped": {
+      "memory_off": "La memoria está desactivada en {{computer}}, así que no se añade nada.",
+      "automatic_off": "Enviar memorias con cada turno está desactivado, así que no se añade nada. Los agentes aún pueden buscar en la memoria.",
+      "project_excluded": "La memoria está desactivada para {{project}}, así que no se añade nada.",
+      "no_project": "rein no pudo saber a qué proyecto pertenece esta carpeta, así que no se añade nada."
+    }
   }
 }

@@ -119,7 +119,9 @@
       "project": "此项目",
       "thread": "此对话",
       "machine": "此机器"
-    }
+    },
+    "accepted": "你已接受",
+    "anchor": "提到 {{value}}"
   },
   "editor": {
     "newTitle": "新建记忆",
@@ -219,7 +221,12 @@
       "outside": "由外部智能体建议",
       "unused": "因长期未用而归档",
       "kept": "保留了此版本而非另一个",
-      "replacedInConflict": "被你保留的版本取代"
+      "replacedInConflict": "被你保留的版本取代",
+      "editedMarkdown": "以 Markdown 编辑",
+      "writtenMarkdown": "以 Markdown 写入",
+      "removedMarkdown": "在 Markdown 文本中删除",
+      "importedFile": "从文件导入",
+      "importedClaude": "从 Claude Code 导入"
     }
   },
   "thread": {
@@ -288,7 +295,7 @@
     "openHint": "查看、编辑和核实所有记忆",
     "openAction": "打开记忆",
     "export": "导出",
-    "exportHint": "所有记忆及其历史，JSON 格式",
+    "exportHint": "所有记忆及其历史：每个范围一个 Markdown 文件，加上无损的 memory.json，打包为 zip",
     "exportAction": "导出…",
     "deleteAll": "删除全部记忆",
     "deleteAllHint": "此机器上所有范围内的全部记忆",
@@ -377,5 +384,90 @@
       "done_other": "已移动 {{count, number}} 条笔记。",
       "doneWithKept": "已移动{{moved}}。另一个项目已有或已删除的 {{kept}} 条保持不动。"
     }
+  },
+  "text": {
+    "open": "以 Markdown 编辑",
+    "title": "以 Markdown 编辑",
+    "lead": "每个“##”块是一条笔记。可以修改标题或内容、添加块，或删除块以将其归档。应用时要么全部生效，要么全不生效。",
+    "scope": "笔记",
+    "editor": "Markdown 形式的记忆",
+    "reload": "放弃更改",
+    "openEditor": "在我的编辑器中打开",
+    "editorOpen": "已在你的编辑器中打开。在那里保存文件，然后点“应用”：rein 会读回文件。",
+    "apply": "应用",
+    "notes_other": "{{count, number}} 条笔记",
+    "line": "第 {{line, number}} 行",
+    "errorsTitle_other": "有 {{count, number}} 个问题。没有做任何更改。",
+    "confirmTitle_other": "归档 {{count, number}} 条笔记？",
+    "confirmBody": "它们的块已从文本中删除。归档的笔记会保留，但不再发送给代理。",
+    "confirmApply_other": "归档并应用",
+    "keepEditing": "继续编辑",
+    "applied": "记忆已更新：{{summary}}。",
+    "nothing": "没有要更改的内容。",
+    "count": {
+      "updated_other": "{{count, number}} 条已更改",
+      "created_other": "{{count, number}} 条新增",
+      "archived_other": "{{count, number}} 条已归档",
+      "duplicates_other": "{{count, number}} 条已存在"
+    },
+    "errors": {
+      "text_before_first_note": "第一条“##”笔记之前只能有标题和注释。",
+      "missing_meta": "在笔记的“##”标题正下方加一行 <!-- kind=… -->。",
+      "unclosed_comment": "请在同一行用 --> 结束这条注释。",
+      "bad_meta": "rein 不理解这里的“{{detail}}”。请使用 id=、rev=、kind= 和 pinned。",
+      "bad_kind": "kind= 必须是 preference、convention、fact 或 lesson。",
+      "bad_revision": "id= 和 rev= 要一起出现，且 rev= 是数字。",
+      "duplicate_id": "上面的笔记已经用了这个 id。",
+      "unknown_note": "这里没有使用中的笔记是这个 id。删除 id= 和 rev= 即可保存为新笔记。",
+      "stale": "你打开文本后这条笔记已更改（当前为第 {{detail}} 版）。请复制你的更改，放弃后重新编辑。",
+      "secret": "这条笔记似乎包含{{kind}}。rein 不保存凭据，请删除它。",
+      "empty_title": "请在“## ”后写标题。",
+      "title_too_long": "标题最多 120 个字符。",
+      "body_too_long": "笔记最多 4 KB。"
+    },
+    "secretKind": {
+      "api_key": "API 密钥或访问令牌",
+      "authorization_header": "Authorization 头",
+      "private_key": "私钥",
+      "jwt": "JSON Web Token",
+      "secret_assignment": "密码或密钥",
+      "url_credentials": "带密码的 URL",
+      "random_token": "看似随机的令牌",
+      "live_value": "rein 正持有的秘密值"
+    }
+  },
+  "import": {
+    "row": "导入",
+    "rowHint": "从 rein 导出文件或 Claude Code 的自动记忆导入",
+    "open": "导入…",
+    "title": "导入记忆",
+    "lead": "导入的笔记会在“建议”中等你接受，除非你将其作为自己的笔记导入。看起来像凭据的笔记会被拒绝，你删除过的笔记仍保持删除。",
+    "asMine": "作为我的笔记导入",
+    "asMineHint": "立即启用，就像你自己写的一样",
+    "file": "rein 导出文件",
+    "fileHint": "“导出”生成的 zip、其中的 memory.json，或其中一个 Markdown 文件",
+    "pick": "选择文件…",
+    "claude": "Claude Code 的自动记忆",
+    "claudeHint": "Claude Code 在 {{computer}} 上为各项目保存的笔记",
+    "claudeAction": "导入",
+    "tooLarge": "文件太大，无法导入。上限为 4 MB。",
+    "none": "没有可导入的新内容。",
+    "importedMine_other": "已导入 {{count, number}} 条笔记。",
+    "importedSuggested_other": "已导入 {{count, number}} 条笔记，在“建议”中等待。",
+    "rest": "未导入：{{list}}。",
+    "duplicates_other": "{{count, number}} 条已存在",
+    "deleted_other": "{{count, number}} 条你之前删除过",
+    "secrets_other": "{{count, number}} 条看似凭据",
+    "skipped_other": "{{count, number}} 条在此无法使用"
+  },
+  "autoMemory": {
+    "title": "用 rein 记忆代替 Claude 的记忆？",
+    "body": "Claude Code 在这台电脑上有自己的自动记忆。在 rein 运行的线程中，可以用 rein 记忆代替它，让每个工具都使用同一套笔记。",
+    "switchHint": "“导入并切换”会把 Claude 的笔记作为建议导入供你审核，并且在 rein 线程中 Claude 不再读写自己的记忆。你可以在 设置 → 记忆 中更改。",
+    "switch": "导入并切换",
+    "keep": "两者都保留",
+    "group": "Claude Code",
+    "setting": "用 rein 记忆代替 Claude 的自动记忆",
+    "settingHint": "在 rein 于这台电脑上运行的线程中，Claude Code 不读写自己的记忆文件；会告诉代理使用 rein 记忆。允许写文件的代理在你让它记住某事时，仍可能保存到其他文件，例如 CLAUDE.md。"
   }
 }

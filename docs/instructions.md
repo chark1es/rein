@@ -150,6 +150,11 @@ while there is nothing to add), its size in bytes and estimated tokens, and the 
 the OpenCode session as its instructions", or "Sent with the first message of each session"; a live
 thread whose session took no channel shows the last).
 
+Under the blocks, **Try a prompt** shows what memory would add to the first message of a new
+session in the picked project for a prompt you type, and why: core notes, the title index, the
+notes that matched and passed the gate (with reasons and scores), those left out, and the text as
+sent. It records nothing. See [memory.md](memory.md#memory-as-text).
+
 Under the composer, a thread whose instructions are in force shows **Instructions** (current) or
 **Update goes with your next message**; its popover shows **View instructions sent** (the text
 rein kept for that fingerprint, 30 days after its last use) and **Edit instructions**.

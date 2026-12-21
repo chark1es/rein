@@ -1,6 +1,7 @@
 import {
   BookMarkedIcon,
   ChevronDownIcon,
+  FileTextIcon,
   FolderInputIcon,
   PinIcon,
   PlusIcon,
@@ -48,6 +49,7 @@ import {
   scopeKindLabel,
   scopeLabel,
 } from "./labels";
+import { MarkdownEditor } from "./MarkdownEditor";
 import { MemoryDetail } from "./MemoryDetail";
 import { MemoryEditor } from "./MemoryEditor";
 import { MoveNotesDialog, ProjectSuggestions } from "./ProjectIdentity";
@@ -162,6 +164,7 @@ function MemoryList() {
   const projects = useMemoryProjects();
   const [editorOpen, setEditorOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
+  const [textOpen, setTextOpen] = useState(false);
   const onCreate = canWrite ? () => setEditorOpen(true) : undefined;
   // Notes move between projects (ADR-247): two projects and one with notes.
   const canMove =
@@ -175,6 +178,7 @@ function MemoryList() {
     <>
       <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />
       {canMove ? <MoveNotesDialog open={moveOpen} onClose={() => setMoveOpen(false)} /> : null}
+      {canWrite ? <MarkdownEditor open={textOpen} onClose={() => setTextOpen(false)} /> : null}
     </>
   );
 
@@ -187,6 +191,9 @@ function MemoryList() {
           actions={
             canWrite ? (
               <>
+                <PhoneNavButton label={t("text.open")} onClick={() => setTextOpen(true)}>
+                  <FileTextIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                </PhoneNavButton>
                 {canMove ? (
                   <PhoneNavButton label={t("projects.move.open")} onClick={() => setMoveOpen(true)}>
                     <FolderInputIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
@@ -230,6 +237,11 @@ function MemoryList() {
         {canMove ? (
           <Button variant="ghost" onClick={() => setMoveOpen(true)}>
             {t("projects.move.open")}
+          </Button>
+        ) : null}
+        {canWrite ? (
+          <Button variant="ghost" onClick={() => setTextOpen(true)}>
+            {t("text.open")}
           </Button>
         ) : null}
         {canWrite ? (

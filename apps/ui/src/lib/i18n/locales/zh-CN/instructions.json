@@ -110,5 +110,34 @@
     "nothingSent": "这个对话还没有发送过任何内容。",
     "notKept": "rein 已不再保留该文本。已发送的内容会保留 30 天。",
     "edit": "编辑指令"
+  },
+  "tryPrompt": {
+    "title": "试一个提示词",
+    "hint": "查看记忆会在此项目新会话的第一条消息中加入什么，以及原因。",
+    "label": "要试的提示词",
+    "placeholder": "例如：修复不稳定的认证测试",
+    "run": "试试",
+    "pickProject": "在上方选择一个项目，即可在其中试提示词。",
+    "nothing": "这个提示词不会加入任何内容。",
+    "summary_other": "会加入 {{count, number}} 条笔记，约 {{tokens}} 个 token。",
+    "slash": "/ 命令不会得到匹配的笔记。",
+    "tokens_other": "{{count, number}} 个 token",
+    "score": "得分 {{score}}",
+    "budget": "超出预算",
+    "inCore": "已在核心中",
+    "showText": "显示发送内容",
+    "hideText": "隐藏发送内容",
+    "tier": {
+      "core": "核心：已置顶、你写的或你接受的",
+      "index": "标题索引",
+      "relevant": "与此提示词匹配",
+      "left_out": "匹配但未发送"
+    },
+    "skipped": {
+      "memory_off": "{{computer}} 上的记忆已关闭，因此不会加入任何内容。",
+      "automatic_off": "“每轮发送记忆”已关闭，因此不会加入任何内容。代理仍可搜索记忆。",
+      "project_excluded": "{{project}} 的记忆已关闭，因此不会加入任何内容。",
+      "no_project": "rein 无法判断此文件夹属于哪个项目，因此不会加入任何内容。"
+    }
   }
 }

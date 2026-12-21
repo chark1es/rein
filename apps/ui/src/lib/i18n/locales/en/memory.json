@@ -123,7 +123,9 @@
       "project": "This project",
       "thread": "This thread",
       "machine": "This machine"
-    }
+    },
+    "accepted": "Accepted by you",
+    "anchor": "Names {{value}}"
   },
   "editor": {
     "newTitle": "New memory",
@@ -224,7 +226,12 @@
       "outside": "Suggested by an outside agent",
       "unused": "Archived after going unused",
       "kept": "Kept over another version",
-      "replacedInConflict": "Replaced by the version you kept"
+      "replacedInConflict": "Replaced by the version you kept",
+      "editedMarkdown": "Edited as Markdown",
+      "writtenMarkdown": "Written as Markdown",
+      "removedMarkdown": "Removed in the Markdown text",
+      "importedFile": "Imported from a file",
+      "importedClaude": "Imported from Claude Code"
     }
   },
   "thread": {
@@ -300,7 +307,7 @@
     "openHint": "Read, edit and review every memory",
     "openAction": "Open Memory",
     "export": "Export",
-    "exportHint": "Every memory and its history, as JSON",
+    "exportHint": "Every memory and its history: a Markdown file per scope and a lossless memory.json, in a zip",
     "exportAction": "Export…",
     "deleteAll": "Delete all memory",
     "deleteAllHint": "Every memory in every scope on this machine",
@@ -399,5 +406,104 @@
       "done_other": "Moved {{count, number}} notes.",
       "doneWithKept": "Moved {{moved}}. {{kept}} the other project already had, or had deleted, stayed."
     }
+  },
+  "text": {
+    "open": "Edit as Markdown",
+    "title": "Edit as Markdown",
+    "lead": "Each “##” block is one note. Change a title or a note, add a block, or delete one to archive it. Apply changes everything together, or nothing.",
+    "scope": "Notes",
+    "editor": "Memory as Markdown",
+    "reload": "Discard changes",
+    "openEditor": "Open in my editor",
+    "editorOpen": "Open in your editor. Save the file there, then press Apply: rein reads it back.",
+    "apply": "Apply",
+    "notes_one": "{{count, number}} note",
+    "notes_other": "{{count, number}} notes",
+    "line": "Line {{line, number}}",
+    "errorsTitle_one": "{{count, number}} problem. Nothing was changed.",
+    "errorsTitle_other": "{{count, number}} problems. Nothing was changed.",
+    "confirmTitle_one": "Archive {{count, number}} note?",
+    "confirmTitle_other": "Archive {{count, number}} notes?",
+    "confirmBody": "Their blocks are gone from the text. Archived notes are kept, but agents no longer get them.",
+    "confirmApply_one": "Archive it and apply",
+    "confirmApply_other": "Archive them and apply",
+    "keepEditing": "Keep editing",
+    "applied": "Memory updated: {{summary}}.",
+    "nothing": "Nothing to change.",
+    "count": {
+      "updated_one": "{{count, number}} changed",
+      "updated_other": "{{count, number}} changed",
+      "created_one": "{{count, number}} new",
+      "created_other": "{{count, number}} new",
+      "archived_one": "{{count, number}} archived",
+      "archived_other": "{{count, number}} archived",
+      "duplicates_one": "{{count, number}} already saved",
+      "duplicates_other": "{{count, number}} already saved"
+    },
+    "errors": {
+      "text_before_first_note": "Only the title and comments can come before the first “##” note.",
+      "missing_meta": "Put a <!-- kind=… --> line right under the note's “##” title.",
+      "unclosed_comment": "Close this comment with --> on the same line.",
+      "bad_meta": "rein doesn't understand “{{detail}}” here. Use id=, rev=, kind= and pinned.",
+      "bad_kind": "kind= must be preference, convention, fact or lesson.",
+      "bad_revision": "id= and rev= go together, and rev= is a number.",
+      "duplicate_id": "This id is already used by a note above.",
+      "unknown_note": "No note in use here has this id. Remove id= and rev= to save it as a new note.",
+      "stale": "This note changed after you opened the text (it is at revision {{detail}}). Copy your change, discard, and edit again.",
+      "secret": "This note looks like it contains {{kind}}. rein doesn't keep credentials, so remove it.",
+      "empty_title": "Write a title after “## ”.",
+      "title_too_long": "A title can be at most 120 characters.",
+      "body_too_long": "A note can be at most 4 KB."
+    },
+    "secretKind": {
+      "api_key": "an API key or access token",
+      "authorization_header": "an Authorization header",
+      "private_key": "a private key",
+      "jwt": "a JSON Web Token",
+      "secret_assignment": "a password or secret",
+      "url_credentials": "a URL with a password",
+      "random_token": "a random-looking token",
+      "live_value": "a secret value rein is holding"
+    }
+  },
+  "import": {
+    "row": "Import",
+    "rowHint": "From a rein export or Claude Code's auto-memory",
+    "open": "Import…",
+    "title": "Import memory",
+    "lead": "Imported notes wait under Suggested for you to accept, unless you import them as yours. Notes that look like credentials are refused, and notes you deleted stay deleted.",
+    "asMine": "Import as mine",
+    "asMineHint": "In use at once, as if you wrote them",
+    "file": "A rein export",
+    "fileHint": "The zip from Export, its memory.json, or one of its Markdown files",
+    "pick": "Choose a file…",
+    "claude": "Claude Code's auto-memory",
+    "claudeHint": "The notes Claude Code keeps for its projects on {{computer}}",
+    "claudeAction": "Import",
+    "tooLarge": "That file is too large to import. The limit is 4 MB.",
+    "none": "Nothing new to import.",
+    "importedMine_one": "Imported {{count, number}} note.",
+    "importedMine_other": "Imported {{count, number}} notes.",
+    "importedSuggested_one": "Imported {{count, number}} note. It waits under Suggested.",
+    "importedSuggested_other": "Imported {{count, number}} notes. They wait under Suggested.",
+    "rest": "Left out: {{list}}.",
+    "duplicates_one": "{{count, number}} already here",
+    "duplicates_other": "{{count, number}} already here",
+    "deleted_one": "{{count, number}} you deleted before",
+    "deleted_other": "{{count, number}} you deleted before",
+    "secrets_one": "{{count, number}} that looks like a credential",
+    "secrets_other": "{{count, number}} that look like credentials",
+    "skipped_one": "{{count, number}} that can't be used here",
+    "skipped_other": "{{count, number}} that can't be used here"
+  },
+  "autoMemory": {
+    "title": "Use rein memory instead of Claude's?",
+    "body": "Claude Code keeps its own auto-memory on this computer. In the threads rein runs, rein memory can take its place, so every harness works from the same notes.",
+    "switchHint": "Import and switch brings Claude's notes in as suggestions for you to review, and Claude stops reading and writing its own memory in rein threads. You can change this in Settings → Memory.",
+    "switch": "Import and switch",
+    "keep": "Keep both",
+    "group": "Claude Code",
+    "setting": "Use rein memory instead of Claude's auto-memory",
+    "settingHint": "In threads rein runs on this computer, Claude Code doesn't read or write its own memory files; rein memory is what the agent is told to use. An agent allowed to write files can still save to another file, such as CLAUDE.md, if you ask it to remember something."
   }
 }
