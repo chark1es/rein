@@ -214,12 +214,12 @@ async fn an_older_opencode_is_not_asked() {
 /// change; a failed PUT leaves the entry's record alone.
 #[tokio::test]
 async fn an_edit_mid_session_puts_the_entry_again_once() {
-    let server = server(204).await;
+    let accepting = server(204).await;
     let http = reqwest::Client::new();
     let mut entry = Some("fp-oc".to_owned());
     let same = refresh_entry(
         &http,
-        &server.uri(),
+        &accepting.uri(),
         "test-password",
         "ses_new",
         &mut entry,
@@ -231,14 +231,21 @@ async fn an_edit_mid_session_puts_the_entry_again_once() {
         text: "<rein_core>edited</rein_core>".into(),
         fp: "fp-edited".into(),
     };
-    let taken = refresh_entry(&http, &server.uri(), "test-password", "ses_new", &mut entry, &edited)
-        .await;
+    let taken = refresh_entry(
+        &http,
+        &accepting.uri(),
+        "test-password",
+        "ses_new",
+        &mut entry,
+        &edited,
+    )
+    .await;
     assert_eq!(taken, Some(true));
     assert_eq!(entry.as_deref(), Some("fp-edited"));
-    let requests = server.received_requests().await.unwrap_or_default();
+    let requests = accepting.received_requests().await.unwrap_or_default();
     let puts: Vec<_> = requests
         .iter()
-        .filter(|request| request.method.to_string() == "PUT")
+        .filter(|request| request.method == "PUT")
         .collect();
     assert_eq!(puts.len(), 1);
     assert_eq!(puts[0].url.path(), ENTRY);
@@ -247,8 +254,15 @@ async fn an_edit_mid_session_puts_the_entry_again_once() {
 
     let refusing = server(404).await;
     let mut kept = Some("fp-oc".to_owned());
-    let failed = refresh_entry(&http, &refusing.uri(), "test-password", "ses_new", &mut kept, &edited)
-        .await;
+    let failed = refresh_entry(
+        &http,
+        &refusing.uri(),
+        "test-password",
+        "ses_new",
+        &mut kept,
+        &edited,
+    )
+    .await;
     assert_eq!(failed, None);
     assert_eq!(kept.as_deref(), Some("fp-oc"));
 }

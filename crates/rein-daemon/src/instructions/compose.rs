@@ -523,8 +523,14 @@ mod tests {
             composed.dropped,
             [Dropped::GlobalInvalid, Dropped::ProjectInvalid]
         );
-        assert_eq!(composed.blocks[0].state, InstructionBlockState::DroppedInvalid);
-        assert_eq!(composed.blocks[1].state, InstructionBlockState::DroppedInvalid);
+        assert_eq!(
+            composed.blocks[0].state,
+            InstructionBlockState::DroppedInvalid
+        );
+        assert_eq!(
+            composed.blocks[1].state,
+            InstructionBlockState::DroppedInvalid
+        );
         assert!(!composed.block.contains("word word"));
         assert!(!composed.block.contains("Use pnpm."));
         assert!(!composed.meaningful);

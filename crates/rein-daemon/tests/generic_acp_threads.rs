@@ -1099,11 +1099,17 @@ async fn a_generic_agent_gets_instructions_first_and_again_after_a_restart_that_
     let starts = std::fs::read_to_string(workspace.path().join(".agy-fixture-sessions"))
         .expect("the fixture recorded its sessions");
     assert_eq!(
-        starts.lines().filter(|line| line.starts_with("new")).count(),
+        starts
+            .lines()
+            .filter(|line| line.starts_with("new"))
+            .count(),
         2,
         "{starts:?}"
     );
-    assert!(!starts.contains("load") && !starts.contains("resume"), "{starts:?}");
+    assert!(
+        !starts.contains("load") && !starts.contains("resume"),
+        "{starts:?}"
+    );
 
     manager.shutdown().await;
 }

@@ -132,10 +132,9 @@ impl StoredKeys {
             None => !reset,
         };
         let mut changed = false;
-        let (kept, gone): (Vec<VaultKey>, Vec<VaultKey>) =
-            std::mem::take(&mut self.keys)
-                .into_iter()
-                .partition(|key| keep(key));
+        let (kept, gone): (Vec<VaultKey>, Vec<VaultKey>) = std::mem::take(&mut self.keys)
+            .into_iter()
+            .partition(|key| keep(key));
         self.keys = kept;
         if !gone.is_empty() {
             changed = true;

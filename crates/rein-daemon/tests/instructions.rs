@@ -1148,7 +1148,10 @@ async fn a_revert_before_a_restart_is_still_said_in_the_message() {
     );
     client.send(&thread, "second").await;
     let update = last(&daemon.codex_prompts);
-    assert!(update.starts_with(UPDATE) && update.contains("Be thorough."), "{update}");
+    assert!(
+        update.starts_with(UPDATE) && update.contains("Be thorough."),
+        "{update}"
+    );
     // Back to the launch text, then a restart before any other turn.
     saved(
         client

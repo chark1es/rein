@@ -798,6 +798,13 @@ impl MemoryStore {
         &self.pool
     }
 
+    /// The pool, for other crates' tests that seed rows no public API
+    /// writes (the daemon's real-relay vault test). Not for production use.
+    #[doc(hidden)]
+    pub fn pool_for_tests(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Forgets the cached document frequencies (the next query recounts).
     pub(crate) fn forget_term_stats(&self) {
         self.stats.clear();

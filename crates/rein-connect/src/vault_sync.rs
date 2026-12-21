@@ -980,6 +980,7 @@ struct Counters<'a> {
 /// grow, and its merged record may reuse the edit id on the new base; a
 /// refusal (limit, old epoch) may come again once its reason is gone. So
 /// only accepted edits, which the edit limit bounds, take a row.
+#[allow(clippy::too_many_arguments)]
 async fn push_record(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,

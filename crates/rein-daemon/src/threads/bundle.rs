@@ -675,7 +675,10 @@ mod tests {
         let first = instruction_slot_for(&fresh, false, &empty, "k", true).expect("core");
         assert!(first.starts_with("<rein_instructions>\n"), "{first}");
         // Any other harness keeps its display guidance in MCP.
-        assert_eq!(instruction_slot_for(&fresh, false, &empty, "k", false), None);
+        assert_eq!(
+            instruction_slot_for(&fresh, false, &empty, "k", false),
+            None
+        );
         // Resumed on snapshot X, the append failed, the layers were emptied.
         let x = composed(Some("X"));
         let mut resumed = InstructionDelivery::default();

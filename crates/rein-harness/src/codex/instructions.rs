@@ -218,7 +218,10 @@ mod tests {
         assert_eq!(channel.fp(), "fp2");
         let entries = channel.entries().unwrap();
         let sent = entries["rein_instructions_1"]["value"].as_str().unwrap();
-        assert!(sent.contains("edited") && !sent.contains("<rein_core>x<"), "{sent}");
+        assert!(
+            sent.contains("edited") && !sent.contains("<rein_core>x<"),
+            "{sent}"
+        );
         // A refusal after the edit re-sends the edited block, as an update.
         let mut params = json!({"input": [{"type": "text", "text": "hi"}]});
         channel.refuse(&mut params);

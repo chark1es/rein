@@ -1665,13 +1665,22 @@ mod tests {
     async fn a_blank_project_layer_that_turns_the_global_one_off_is_honoured() {
         let (_dir, service) = service().await;
         service
-            .put(&InstructionLayerRef::Global, "Answer briefly.", None, 0, "p")
+            .put(
+                &InstructionLayerRef::Global,
+                "Answer briefly.",
+                None,
+                0,
+                "p",
+            )
             .await
             .unwrap();
         let project = InstructionLayerRef::Project {
             project_id: "git:abc".into(),
         };
-        let saved = service.put(&project, "", Some(false), 0, "p").await.unwrap();
+        let saved = service
+            .put(&project, "", Some(false), 0, "p")
+            .await
+            .unwrap();
         assert!(
             matches!(&saved, InstructionPutOutcome::Saved { layer } if !layer.inherit_global),
             "{saved:?}"
@@ -1761,7 +1770,10 @@ mod tests {
             .set_live_secrets(Arc::new(Card(value.clone())));
         service.remember_sent(&before.composed);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(service.layers.snapshot(&before.composed.fp).await.unwrap(), None);
+        assert_eq!(
+            service.layers.snapshot(&before.composed.fp).await.unwrap(),
+            None
+        );
         let after = service.compose_for(None, &[], None);
         assert!(!after.composed.block.contains(&value));
         assert_eq!(after.composed.dropped, [Dropped::GlobalSecret]);
@@ -1804,7 +1816,10 @@ mod tests {
             .effective(HarnessKind::Codex, None, None, None, Some(&facts))
             .await
             .unwrap();
-        assert_eq!(idle.thread.unwrap().status, ThreadInstructionStatus::Current);
+        assert_eq!(
+            idle.thread.unwrap().status,
+            ThreadInstructionStatus::Current
+        );
         delivery.delivered("another-block", "k1", true);
         let owed = service
             .effective(

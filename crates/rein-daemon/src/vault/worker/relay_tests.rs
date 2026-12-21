@@ -313,10 +313,7 @@ async fn two_daemons_sync_every_kind_through_the_real_relay() {
         "{}",
         String::from_utf8_lossy(&switched.body)
     );
-    let devices = vec![
-        a_signed.sync_device("desk"),
-        b_signed.sync_device("laptop"),
-    ];
+    let devices = vec![a_signed.sync_device("desk"), b_signed.sync_device("laptop")];
     let a = computer(&a_signed, devices.clone()).await;
     let b = computer(&b_signed, devices).await;
     confirm(&a, &b).await;
@@ -352,15 +349,21 @@ async fn two_daemons_sync_every_kind_through_the_real_relay() {
     .bind(&project)
     .bind("2026-12-01T00:00:00.000000Z")
     .bind("2026-12-01T00:00:00.000000Z")
-    .execute(a.store.pool())
+    .execute(a.store.pool_for_tests())
     .await
     .unwrap();
 
     // A makes the key, wraps it for B and pushes; B opens all of it.
     assert_eq!(a.vault.sync_once().await, Round::Done);
     assert_eq!(b.vault.sync_once().await, Round::Done);
-    assert_eq!(body_of(&b.store, &kept.id).await.as_deref(), Some("Prefers Helix."));
-    assert_eq!(body_of(&b.store, &doomed.id).await.as_deref(), Some("Uses fish."));
+    assert_eq!(
+        body_of(&b.store, &kept.id).await.as_deref(),
+        Some("Prefers Helix.")
+    );
+    assert_eq!(
+        body_of(&b.store, &doomed.id).await.as_deref(),
+        Some("Uses fish.")
+    );
     let layer = LayerStore::new(b.store.clone())
         .get(&LayerId::Global)
         .await
@@ -370,7 +373,7 @@ async fn two_daemons_sync_every_kind_through_the_real_relay() {
     let remotes: String =
         sqlx::query_scalar("SELECT remotes_json FROM memory_project_registry WHERE project_id = ?")
             .bind(&project)
-            .fetch_one(b.store.pool())
+            .fetch_one(b.store.pool_for_tests())
             .await
             .expect("the project record arrived");
     assert_eq!(remotes, "[\"github.com/acme/rein\"]");
@@ -417,13 +420,12 @@ async fn two_daemons_sync_every_kind_through_the_real_relay() {
         assert!(status.quarantined.is_empty());
     }
     // rein-connect holds only ciphertext.
-    let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
-        "SELECT ciphertext FROM vault_records WHERE user_id = $1::uuid",
-    )
-    .bind(&a_signed.user_id)
-    .fetch_all(&sqlx::PgPool::connect(&database_url()).await.unwrap())
-    .await
-    .unwrap();
+    let rows: Vec<(Vec<u8>,)> =
+        sqlx::query_as("SELECT ciphertext FROM vault_records WHERE user_id = $1::uuid")
+            .bind(&a_signed.user_id)
+            .fetch_all(&sqlx::PgPool::connect(&database_url()).await.unwrap())
+            .await
+            .unwrap();
     assert_eq!(rows.len(), 4, "two notes, a layer and a project record");
     for (ciphertext,) in rows {
         assert!(!ciphertext.windows(5).any(|window| window == b"Helix"));

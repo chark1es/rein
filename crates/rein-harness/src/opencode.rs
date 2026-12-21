@@ -2314,6 +2314,8 @@ mod tests {
             first_send: true,
             closed: false,
             channel_applied: false,
+            entry_fp: None,
+            entry_refresh_off: false,
         }
     }
 

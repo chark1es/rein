@@ -631,7 +631,10 @@ async fn a_genesis_whose_answer_was_lost_is_held_next_round() {
         .unwrap();
     assert!(matches!(a.vault.sync_once().await, Round::Failed(_)));
     assert_eq!(relay.lock().unwrap().keys.len(), 1, "the claim was stored");
-    assert_eq!(a.vault.restarted(Arc::new(|| true)).sync_once().await, Round::Done);
+    assert_eq!(
+        a.restarted(Arc::new(|| true)).sync_once().await,
+        Round::Done
+    );
     assert_eq!(relay.lock().unwrap().records.len(), 1);
 }
 
@@ -709,7 +712,11 @@ async fn a_key_reaches_a_computer_through_the_one_it_trusts() {
     trusts(&b, &c, 3).await;
     trusts(&c, &b, 2).await;
     assert_eq!(a.vault.sync_once().await, Round::Done);
-    assert_eq!(c.vault.sync_once().await, Round::NoKey, "A's wrap is not opened");
+    assert_eq!(
+        c.vault.sync_once().await,
+        Round::NoKey,
+        "A's wrap is not opened"
+    );
     assert_eq!(b.vault.sync_once().await, Round::Done);
     assert_eq!(c.vault.sync_once().await, Round::Done);
 }

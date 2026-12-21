@@ -1084,7 +1084,9 @@ async fn ids_are_taken_only_in_their_canonical_spelling() {
     ] {
         assert!(
             matches!(
-                client(&a).push(revision, vec![seal(edit.clone(), author.clone())]).await,
+                client(&a)
+                    .push(revision, vec![seal(edit.clone(), author.clone())])
+                    .await,
                 Err(ClientError::Refused { status: 400, .. })
             ),
             "{edit} {author}"
@@ -1166,9 +1168,15 @@ async fn a_revoke_forces_a_rotation_and_needs_are_per_sender() {
         .await
         .unwrap();
     let needs = client(&b).wraps().await.unwrap().needs;
-    assert!(needs.iter().any(|need| need.device_id == c.id()), "{needs:?}");
+    assert!(
+        needs.iter().any(|need| need.device_id == c.id()),
+        "{needs:?}"
+    );
     let needs = client(&a).wraps().await.unwrap().needs;
-    assert!(!needs.iter().any(|need| need.device_id == c.id()), "{needs:?}");
+    assert!(
+        !needs.iter().any(|need| need.device_id == c.id()),
+        "{needs:?}"
+    );
 
     // Nothing to rotate before a revoke.
     assert_eq!(client(&a).wraps().await.unwrap().rekey_from, None);
