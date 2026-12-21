@@ -2482,6 +2482,7 @@ async fn a_revoke_waits_for_a_real_prompt_write() {
 #[tokio::test]
 async fn a_revoke_drops_the_running_sessions_tool_token() {
     let (fake, completion) = FakeHarness::new().with_completion_gate();
+    let (fake, sends) = fake.with_send_count();
     let daemon = boot_with(fake, None, None).await;
     let client = http();
     let redirect = "http://localhost:1455/callback";
@@ -2522,6 +2523,12 @@ async fn a_revoke_drops_the_running_sessions_tool_token() {
     );
     let injections = wait_for_injection(&daemon.mcp, 1).await;
     let harness_token = injections[0].token.clone().expect("harness token");
+    // The revoke must find the turn running under A's grant: once the
+    // harness took the prompt. One between the session start (its MCP
+    // injection) and the write fails the turn before it runs instead.
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt was never written");
 
     daemon
         .outside
@@ -2831,6 +2838,7 @@ async fn an_idle_revoke_keeps_the_tools_of_a_session_whose_next_turn_is_another_
 #[tokio::test]
 async fn the_next_turn_has_tools_again_after_a_revoke_dropped_its_session_token() {
     let (fake, completion) = FakeHarness::new().with_completion_gate();
+    let (fake, sends) = fake.with_send_count();
     let daemon = boot_with(fake, None, None).await;
     let client = http();
     let (client_a, token_a) = approved_agent(&daemon, &client, "supervised").await;
@@ -2857,6 +2865,12 @@ async fn the_next_turn_has_tools_again_after_a_revoke_dropped_its_session_token(
     );
     let first = wait_for_injection(&daemon.mcp, 1).await;
     let first_token = first[0].token.clone().expect("harness token");
+    // The revoke must find the turn running under A's grant: once the
+    // harness took the prompt. One between the session start (its MCP
+    // injection) and the write fails the turn before it runs instead.
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt was never written");
 
     // A's turn is in flight, so this revoke drops the session's token.
     daemon
