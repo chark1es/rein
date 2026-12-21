@@ -1,3 +1,4 @@
+import "@/styles/memory.css";
 import {
   BookMarkedIcon,
   ChevronDownIcon,

@@ -39,7 +39,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { resetAccessStore } from "../access/store";
-import { resetCompactionSettingsForTests } from "../compaction/compaction";
+import { resetCompactionSettingsForTests } from "../compaction/settingsStore";
 import { resetGitLabsForTests } from "../git-actions/labs";
 import { resetRewindSettingsForTests } from "../rewind/settings";
 import { resetSkillsStore } from "../skills/store";

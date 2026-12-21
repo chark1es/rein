@@ -1,3 +1,4 @@
+import "@/styles/memory.css";
 import "./memoryText.css";
 
 import type { TFunction } from "i18next";

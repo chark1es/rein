@@ -1,3 +1,4 @@
+import "@/styles/memory.css";
 import { XIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";

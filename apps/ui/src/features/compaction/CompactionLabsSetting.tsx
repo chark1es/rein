@@ -16,7 +16,7 @@ import {
   loadCompactionSettings,
   setCompactionCheckpoints,
   useCompactionSettings,
-} from "./compaction";
+} from "./settingsStore";
 
 export function CompactionLabsSetting() {
   const { t } = useTranslation("settings");
