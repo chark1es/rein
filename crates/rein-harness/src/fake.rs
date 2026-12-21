@@ -2643,13 +2643,21 @@ impl Harness for FakeHarness {
 
         let session_scripts = self.session_scripts.clone();
         let primed = session_scripts.is_some();
-        let initial = match &session_scripts {
-            Some(scripts) => scripts.next_script(),
-            None => self.script.clone().unwrap_or_default(),
+        // A per-session script answers the turn the daemon's first `send`
+        // starts, so it plays from that send, never before it: a real
+        // harness does not finish a turn it was not yet given (a turn that
+        // ended before its prompt was written is not written at all, and the
+        // next send would then take this script's place). A fixed script is
+        // a complete fixture and plays at once.
+        let primed_script = match &session_scripts {
+            Some(scripts) if dies_on_start.is_none() => scripts.next_script(),
+            _ => Vec::new(),
         };
-        let script = session_scripts.is_some() || self.script.is_some();
-        if script && dies_on_start.is_none() {
-            for event in &initial {
+        if session_scripts.is_none()
+            && dies_on_start.is_none()
+            && let Some(script) = &self.script
+        {
+            for event in script {
                 sender.send(event.clone()).await;
             }
         }
@@ -2708,6 +2716,7 @@ impl Harness for FakeHarness {
             switchable: self.switchable,
             resumable: self.resumable,
             primed,
+            primed_script,
             delay,
             send_gate: self
                 .send_gate
@@ -2816,8 +2825,10 @@ pub struct FakeSession {
     switchable: bool,
     /// Whether this session reports that a later start resumes it.
     resumable: bool,
-    /// The daemon's first `send` is the input that started the scripted turn.
+    /// The daemon's first `send` is the input that starts the scripted turn.
     primed: bool,
+    /// The first per-session script, played by that first `send`.
+    primed_script: Vec<HarnessEvent>,
     /// Env-gated pause before an echo turn, for cancel-flow e2e tests.
     delay: Duration,
     /// A test-controlled latch on a turn's input, from this send on.
@@ -3355,8 +3366,8 @@ impl HarnessSession for FakeSession {
             });
         }
 
-        // The priming send only announces the first script; it is not a turn
-        // whose latency a test is modelling.
+        // The priming send plays the first script; it is not a turn whose
+        // latency a test is modelling.
         if !self.primed && !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -3364,6 +3375,9 @@ impl HarnessSession for FakeSession {
         if let Some(scripts) = &self.session_scripts {
             if self.primed {
                 self.primed = false;
+                for event in std::mem::take(&mut self.primed_script) {
+                    self.emit(event);
+                }
                 return Ok(());
             }
             for event in scripts.next_script() {
