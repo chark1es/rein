@@ -485,7 +485,10 @@ fn the_git_version_is_read_from_its_banner() {
         Some((2, 45, 0))
     );
     assert_eq!(parse_git_version("git version 2.25"), Some((2, 25, 0)));
-    assert_eq!(parse_git_version("git version 2.26.0-rc1"), Some((2, 26, 0)));
+    assert_eq!(
+        parse_git_version("git version 2.26.0-rc1"),
+        Some((2, 26, 0))
+    );
     assert_eq!(parse_git_version("not git"), None);
     let version = git_version(Path::new(".")).expect("the installed git has a version");
     assert!(version.0 >= 2, "{version:?}");
@@ -523,8 +526,12 @@ fn changed_folder(repo: &Repo) {
 fn overlapping_selections_across_a_batch_boundary_count_each_file_once() {
     let repo = Repo::new();
     changed_folder(&repo);
-    let one = commit_changes_blocking(repo.path(), true, Some(&["src".to_owned(), "src/a".to_owned()]))
-        .expect("changes");
+    let one = commit_changes_blocking(
+        repo.path(),
+        true,
+        Some(&["src".to_owned(), "src/a".to_owned()]),
+    )
+    .expect("changes");
     let one: Vec<String> = one.into_iter().map(|(_, path)| path).collect();
     assert_eq!(one, ["src/a", "src/b", "src/c"]);
 
@@ -537,7 +544,8 @@ fn overlapping_selections_across_a_batch_boundary_count_each_file_once() {
         assert!(batches[0].unwrap().contains(&first.to_owned()));
         assert!(!batches[0].unwrap().contains(&last.to_owned()));
 
-        let changes = commit_changes_blocking(repo.path(), true, Some(&selection)).expect("changes");
+        let changes =
+            commit_changes_blocking(repo.path(), true, Some(&selection)).expect("changes");
         let changed: Vec<String> = changes.into_iter().map(|(_, path)| path).collect();
         assert_eq!(changed, one, "{first} then {last}");
 
@@ -550,9 +558,17 @@ fn overlapping_selections_across_a_batch_boundary_count_each_file_once() {
         );
         let order: Vec<usize> = ["src/a", "src/b", "src/c"]
             .iter()
-            .map(|name| input.diff.find(&format!("diff --git a/{name} ")).expect(name))
+            .map(|name| {
+                input
+                    .diff
+                    .find(&format!("diff --git a/{name} "))
+                    .expect(name)
+            })
             .collect();
-        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "git's order");
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "git's order"
+        );
         assert!(!input.diff.contains("other.txt"));
     }
 }
@@ -562,12 +578,28 @@ fn merged_batches_match_one_diff_over_the_whole_selection() {
     let repo = Repo::new();
     changed_folder(&repo);
     let raw = |paths: &[&str]| {
-        let mut args = vec!["--literal-pathspecs", "diff-index", "--raw", "-z", "--no-renames", "HEAD", "--"];
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff-index",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ];
         args.extend(paths);
         repo.try_git(&args).stdout
     };
     let numstat = |paths: &[&str]| {
-        let mut args = vec!["--literal-pathspecs", "diff-index", "--numstat", "-z", "--no-renames", "HEAD", "--"];
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff-index",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ];
         args.extend(paths);
         repo.try_git(&args).stdout
     };
@@ -638,11 +670,17 @@ fn an_older_git_commits_an_oversized_selection_in_batches() {
     .expect("commit");
     assert_eq!(repo.head(), result.commit);
     let committed = repo.git(&["show", "--name-only", "--format=", "-z", "HEAD"]);
-    let mut committed: Vec<&str> = committed.split('\0').filter(|path| !path.is_empty()).collect();
+    let mut committed: Vec<&str> = committed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
     committed.sort_unstable();
     let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
     expected.sort_unstable();
-    assert!(committed == expected, "exactly the named files were committed");
+    assert!(
+        committed == expected,
+        "exactly the named files were committed"
+    );
     assert_eq!(result.status.unstaged.paths, vec!["b.txt".to_owned()]);
 }
 

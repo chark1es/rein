@@ -783,10 +783,7 @@ impl ScheduleService {
             // every place is taken this waits for one, at most until a stuck
             // start's place deadline; shutdown closes the places and ends the
             // wait with nothing spent.
-            let Ok(place) = Arc::clone(&self.inner.start_places)
-                .acquire_owned()
-                .await
-            else {
+            let Ok(place) = Arc::clone(&self.inner.start_places).acquire_owned().await else {
                 break;
             };
             // Admission stays one at a time: it reserves the slot under the
@@ -796,9 +793,7 @@ impl ScheduleService {
                     lock(&self.inner.starting).insert(task_id.clone(), slot);
                     let service = self.clone();
                     lock(&self.inner.runs).spawn(async move {
-                        service
-                            .run_admitted(reservation, task, slot, place)
-                            .await;
+                        service.run_admitted(reservation, task, slot, place).await;
                         {
                             let mut starting = lock(&service.inner.starting);
                             if starting.get(&task_id) == Some(&slot) {
@@ -917,10 +912,8 @@ impl ScheduleService {
             }
         }
         let mut runs = std::mem::take(&mut *lock(&self.inner.runs));
-        let drained = tokio::time::timeout(grace, async {
-            while runs.join_next().await.is_some() {}
-        })
-        .await;
+        let drained =
+            tokio::time::timeout(grace, async { while runs.join_next().await.is_some() {} }).await;
         if drained.is_err() {
             runs.shutdown().await;
         }

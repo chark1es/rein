@@ -2664,7 +2664,11 @@ thread_local! {
 
 /// `git version 2.39.2.windows.1` or `git version 2.45.0 (Apple Git-154)`.
 fn parse_git_version(text: &str) -> Option<(u32, u32, u32)> {
-    let number = text.trim().strip_prefix("git version ")?.split_whitespace().next()?;
+    let number = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
     let mut parts = number.split('.').map(|part| {
         part.chars()
             .take_while(char::is_ascii_digit)

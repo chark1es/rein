@@ -3750,7 +3750,10 @@ async fn every_place_taken_and_a_fifth_waiting(fifth: ScheduleSpec) -> PlacesFul
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!runner.is_finished(), "the runner waits for a start place");
     let waiting = fixture.service.task(&fifth).await.expect("task");
-    assert!(!waiting.once_consumed, "a run waiting for a place spends nothing");
+    assert!(
+        !waiting.once_consumed,
+        "a run waiting for a place spends nothing"
+    );
     assert_eq!(waiting.next_run_at, Some(fifth_slot));
     PlacesFull {
         fixture,
@@ -3898,7 +3901,14 @@ async fn an_admitted_run_paused_before_it_starts_gives_its_once_slot_back() {
             .is_empty(),
         "a paused task starts nothing"
     );
-    assert!(fixture.service.runs(&task.task_id).await.unwrap().is_empty());
+    assert!(
+        fixture
+            .service
+            .runs(&task.task_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let given_back = fixture.service.task(&task.task_id).await.unwrap();
     assert!(!given_back.once_consumed);
     assert!(given_back.once_consumed_slot.is_none());
@@ -3922,9 +3932,7 @@ async fn shutdown_lets_a_run_that_is_starting_record_itself() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
     let fixture = fixture(FakeHarness::new(), clock).await;
     let gate = fixture.service.stall_starts(HarnessKind::ClaudeCode);
-    fixture
-        .service
-        .set_shutdown_grace(Duration::from_secs(5));
+    fixture.service.set_shutdown_grace(Duration::from_secs(5));
     let task = fixture
         .service
         .create(draft(

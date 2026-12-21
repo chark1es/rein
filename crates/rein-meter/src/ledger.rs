@@ -1880,7 +1880,6 @@ mod tests {
         // Sync and the full read still carry it.
         assert!(store.unsynced(10).await.unwrap()[0].raw.is_some());
         assert!(store.all_rows().await.unwrap()[0].raw.is_some());
-
     }
 
     /// The plan SQLite picks for the statement [`MeterStore::rows`] runs.
@@ -1967,7 +1966,11 @@ mod tests {
         // No filter at all still reads everything, oldest first.
         let everything = store.rows(&UsageFilter::default()).await.unwrap();
         assert_eq!(everything.len(), 200);
-        assert!(everything.windows(2).all(|pair| pair[0].started_at <= pair[1].started_at));
+        assert!(
+            everything
+                .windows(2)
+                .all(|pair| pair[0].started_at <= pair[1].started_at)
+        );
     }
 
     #[tokio::test]

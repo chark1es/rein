@@ -1496,7 +1496,12 @@ fn verify_upload(
 /// file of the wrong length (left by a crash before that rule) counts as
 /// missing and is replaced, so later uploads of the same bytes repair it
 /// instead of reusing it.
-fn place_upload(root: &Path, id: &AttachmentId, source: &Path, length: u64) -> Result<(), BlobError> {
+fn place_upload(
+    root: &Path,
+    id: &AttachmentId,
+    source: &Path,
+    length: u64,
+) -> Result<(), BlobError> {
     let blob_path = blob_path_in(root, id);
     let intact = std::fs::metadata(&blob_path).is_ok_and(|meta| meta.len() == length);
     if !intact {
@@ -1636,8 +1641,15 @@ fn decode_for_thumbnail(blob_path: &Path) -> Option<image::DynamicImage> {
     // its plan comes from the header read here first.
     let jpeg = if format == image::ImageFormat::Jpeg {
         let plan = read_jpeg_plan(blob_path)?;
-        if !decode_need(format, input, plan.width, plan.height, plan.output_bytes(), Some(&plan))
-            .fits()
+        if !decode_need(
+            format,
+            input,
+            plan.width,
+            plan.height,
+            plan.output_bytes(),
+            Some(&plan),
+        )
+        .fits()
         {
             return None;
         }
@@ -1648,7 +1660,16 @@ fn decode_for_thumbnail(blob_path: &Path) -> Option<image::DynamicImage> {
     reader.limits(thumbnail_limits());
     let decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
-    if !decode_need(format, input, width, height, decoder.total_bytes(), jpeg.as_ref()).fits() {
+    if !decode_need(
+        format,
+        input,
+        width,
+        height,
+        decoder.total_bytes(),
+        jpeg.as_ref(),
+    )
+    .fits()
+    {
         return None;
     }
     image::DynamicImage::from_decoder(decoder).ok()
@@ -1724,8 +1745,22 @@ impl JpegPlan {
 
     /// The decoder's buffers beyond the output, from how zune-jpeg sizes them.
     fn workspace_bytes(&self) -> u64 {
-        let h_max = u64::from(self.sampling.iter().map(|(h, _)| *h).max().unwrap_or(1).max(1));
-        let v_max = u64::from(self.sampling.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1));
+        let h_max = u64::from(
+            self.sampling
+                .iter()
+                .map(|(h, _)| *h)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        );
+        let v_max = u64::from(
+            self.sampling
+                .iter()
+                .map(|(_, v)| *v)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        );
         let mcu_w = u64::from(self.width).div_ceil(8 * h_max);
         let mcu_h = u64::from(self.height).div_ceil(8 * v_max);
         let whole = self.progressive || usize::from(self.first_scan) < self.sampling.len();
@@ -1762,7 +1797,9 @@ fn read_jpeg_segments<R: Read + Seek>(file: &mut R) -> Option<JpegPlan> {
     }
     fn read_u16<R: Read>(file: &mut R) -> Option<u16> {
         let mut two = [0u8; 2];
-        file.read_exact(&mut two).ok().map(|()| u16::from_be_bytes(two))
+        file.read_exact(&mut two)
+            .ok()
+            .map(|()| u16::from_be_bytes(two))
     }
     let mut frame: Option<JpegPlan> = None;
     // Real files have a few dozen segments before their first scan.
@@ -2449,7 +2486,13 @@ mod tests {
 
     /// A JPEG header with no image data: an APP0 segment to skip, the frame
     /// header and the first scan's header.
-    fn jpeg_header(marker: u8, width: u16, height: u16, sampling: &[u8], first_scan: u8) -> Vec<u8> {
+    fn jpeg_header(
+        marker: u8,
+        width: u16,
+        height: u16,
+        sampling: &[u8],
+        first_scan: u8,
+    ) -> Vec<u8> {
         let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         out.extend(b"JFIF\0");
         out.extend([1, 1, 0, 0, 1, 0, 1, 0, 0]);
@@ -2483,8 +2526,11 @@ mod tests {
         assert_eq!(usize::from(plan.first_scan), plan.sampling.len());
 
         let progressive = dir.path().join("progressive.jpg");
-        std::fs::write(&progressive, jpeg_header(0xC2, 8000, 6000, &[0x22, 0x11, 0x11], 1))
-            .unwrap();
+        std::fs::write(
+            &progressive,
+            jpeg_header(0xC2, 8000, 6000, &[0x22, 0x11, 0x11], 1),
+        )
+        .unwrap();
         let plan = read_jpeg_plan(&progressive).expect("a plan");
         assert_eq!((plan.width, plan.height), (8000, 6000));
         assert_eq!(plan.sampling, vec![(2, 2), (1, 1), (1, 1)]);
@@ -2527,7 +2573,10 @@ mod tests {
         assert_eq!(baseline.output, 144_000_000);
         assert!(baseline.fits(), "{baseline:?}");
         let progressive = jpeg_need(&plan(8000, 6000, &phone, true), 15 * MIB);
-        assert!(progressive.total > baseline.total + 140_000_000, "{progressive:?}");
+        assert!(
+            progressive.total > baseline.total + 140_000_000,
+            "{progressive:?}"
+        );
         assert!(progressive.fits(), "{progressive:?}");
 
         // Under the output cap the old check had (128 MiB), but a progressive
@@ -2550,7 +2599,14 @@ mod tests {
         assert!(!wide.fits());
 
         // A streamed PNG needs little beside its output.
-        let png_need = decode_need(image::ImageFormat::Png, 10 * MIB, 8000, 6000, 192_000_000, None);
+        let png_need = decode_need(
+            image::ImageFormat::Png,
+            10 * MIB,
+            8000,
+            6000,
+            192_000_000,
+            None,
+        );
         assert!(png_need.fits(), "{png_need:?}");
     }
 
