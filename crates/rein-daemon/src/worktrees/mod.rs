@@ -2862,11 +2862,13 @@ fn remove_by_moving(
     if let Err(error) = lock_registration(repo, path) {
         aside.abandon();
         // Someone locked it since the snapshot.
-        return Err(if locked_worktree(&error) || error.contains("already locked") {
-            LOCKED.into()
-        } else {
-            format!("could not move the checkout aside, so nothing was removed: {error}")
-        });
+        return Err(
+            if locked_worktree(&error) || error.contains("already locked") {
+                LOCKED.into()
+            } else {
+                format!("could not move the checkout aside, so nothing was removed: {error}")
+            },
+        );
     }
     match aside.move_from(path) {
         trash::MoveAside::Moved => {}

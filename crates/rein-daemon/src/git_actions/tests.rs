@@ -2875,6 +2875,8 @@ fn a_commit_whose_hook_leaves_a_process_holding_the_output_still_succeeds() {
         took < Duration::from_secs(10),
         "the output wait, not the budget: {took:?}"
     );
+}
+
 /// Gives `name` an old mtime without changing its content, as a formatter
 /// no-op, a stash and pop, or a branch switch and back would.
 fn touch(repo: &Repo, name: &str) {

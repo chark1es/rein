@@ -177,7 +177,11 @@ pub(crate) fn prove(path: &Path, admin: &Path) -> Result<Identity, String> {
         return Err("the checkout is not a real folder".into());
     };
     let gitfile = plain_gitfile(path).ok_or("its .git is not a plain gitfile")?;
-    let target = link_target(gitfile.strip_prefix(b"gitdir: ").ok_or("its .git is not a gitfile")?);
+    let target = link_target(
+        gitfile
+            .strip_prefix(b"gitdir: ")
+            .ok_or("its .git is not a gitfile")?,
+    );
     if target.is_empty() {
         return Err("its .git names nothing".into());
     }
@@ -301,7 +305,8 @@ impl Aside {
     /// [`Phase::Moving`]) before anything moves.
     pub(crate) fn begin(path: &Path, trash: &Path, identity: &Identity) -> Result<Self, String> {
         let text = |bytes: &[u8]| {
-            String::from_utf8(bytes.to_vec()).map_err(|_| "its links are not valid UTF-8".to_owned())
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| "its links are not valid UTF-8".to_owned())
         };
         if path.to_str().is_none() || identity.admin.to_str().is_none() {
             return Err("its path is not valid UTF-8".into());
@@ -511,7 +516,8 @@ pub(crate) fn in_use_by_process(dir: &Path) -> bool {
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return false;
     };
-    let inside = |link: &Path| std::fs::read_link(link).is_ok_and(|target| target.starts_with(&dir));
+    let inside =
+        |link: &Path| std::fs::read_link(link).is_ok_and(|target| target.starts_with(&dir));
     for process in processes.flatten() {
         let Some(pid) = process
             .file_name()
@@ -639,7 +645,9 @@ pub(crate) fn sweep(roots: &[PathBuf]) -> Option<std::thread::JoinHandle<()>> {
                 .and_then(|name| name.strip_suffix(".json"))
                 .filter(|id| is_trash_id(id))
             else {
-                if name.to_str().is_some_and(is_trash_id) && !record_path(&trash, &name.to_string_lossy()).exists() {
+                if name.to_str().is_some_and(is_trash_id)
+                    && !record_path(&trash, &name.to_string_lossy()).exists()
+                {
                     tracing::warn!(path = %entry.path().display(), "kept a worktree trash entry rein has no record of");
                 }
                 continue;
@@ -992,7 +1000,14 @@ mod tests {
         std::fs::create_dir_all(wt.parent().expect("parent")).expect("location");
         git(
             &repo,
-            &["worktree", "add", "-q", "-b", name, wt.to_str().expect("utf-8")],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                wt.to_str().expect("utf-8"),
+            ],
         );
         let admin = git::gitfile_target(&wt.join(".git")).expect("admin");
         Linked {
@@ -1211,7 +1226,10 @@ mod tests {
         std::fs::create_dir_all(&root).expect("root");
         std::os::unix::fs::symlink(&external, root.join(TRASH_DIR)).expect("linked trash");
         let _ = sweep(std::slice::from_ref(&root)).map(|sweep| sweep.join());
-        assert!(external.join(id).join("src").is_dir(), "a linked trash folder is left alone");
+        assert!(
+            external.join(id).join("src").is_dir(),
+            "a linked trash folder is left alone"
+        );
 
         // A real, private trash folder whose entry is a link.
         let other = base.path().join("other");
@@ -1221,7 +1239,10 @@ mod tests {
             .expect("linked entry");
         save_record(&record_path(&other.join(TRASH_DIR), id), &record).expect("record");
         let _ = sweep(std::slice::from_ref(&other)).map(|sweep| sweep.join());
-        assert!(external.join(id).join("src").is_dir(), "a linked entry is left alone");
+        assert!(
+            external.join(id).join("src").is_dir(),
+            "a linked entry is left alone"
+        );
 
         // A trash folder others can read or write is not trusted either.
         use std::os::unix::fs::PermissionsExt;
@@ -1231,7 +1252,10 @@ mod tests {
             .expect("chmod");
         save_record(&record_path(&open.join(TRASH_DIR), id), &record).expect("record");
         let _ = sweep(std::slice::from_ref(&open)).map(|sweep| sweep.join());
-        assert!(open.join(TRASH_DIR).join(id).is_dir(), "a shared trash folder is left alone");
+        assert!(
+            open.join(TRASH_DIR).join(id).is_dir(),
+            "a shared trash folder is left alone"
+        );
     }
 
     /// A folder with a trash name but no record rein wrote is kept.
@@ -1258,9 +1282,15 @@ mod tests {
         git(&l.wt, &["init", "-q", "-b", "replaced"]);
         assert!(prove(&l.wt, &l.admin).is_err(), "another repository");
         std::fs::remove_dir_all(l.wt.join(".git")).expect("drop the replacement's git");
-        std::fs::write(l.wt.join(".git"), format!("gitdir: {}\n", l.repo.join(".git").display()))
-            .expect("gitfile to another admin");
-        assert!(prove(&l.wt, &l.admin).is_err(), "a gitfile naming another admin dir");
+        std::fs::write(
+            l.wt.join(".git"),
+            format!("gitdir: {}\n", l.repo.join(".git").display()),
+        )
+        .expect("gitfile to another admin");
+        assert!(
+            prove(&l.wt, &l.admin).is_err(),
+            "a gitfile naming another admin dir"
+        );
         #[cfg(unix)]
         {
             std::fs::remove_dir_all(&l.wt).expect("clear");

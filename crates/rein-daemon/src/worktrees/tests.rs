@@ -16,10 +16,10 @@ use serde_json::json;
 
 use super::store::{StoredAccess, StoredWorktree};
 use super::{
-    AFTER_CLEAN_CHECK, AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT,
-    NESTED_SCAN_UNKNOWN, RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace, WorktreeTracker,
-    branch_tip, compute, compute_listing, delete_owned_branch, execute, git, is_busy,
-    nested_checkout, open_snapshot, preflight, prepare, run_clear_entry, select_entries,
+    AFTER_CLEAN_CHECK, AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse,
+    NESTED_SCAN_LIMIT, NESTED_SCAN_UNKNOWN, RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace,
+    WorktreeTracker, branch_tip, compute, compute_listing, delete_owned_branch, execute, git,
+    is_busy, nested_checkout, open_snapshot, preflight, prepare, run_clear_entry, select_entries,
 };
 use crate::harnesses::StaticHarnessCatalog;
 use crate::journal::{Journal, SqliteJournal};
@@ -2023,7 +2023,10 @@ fn a_refused_removal_puts_the_checkout_back_with_every_file() {
         registered(&fixture.repo, &linked),
         "the registration is kept"
     );
-    assert!(!locked(&fixture.repo, &linked), "rein's clearing lock is lifted");
+    assert!(
+        !locked(&fixture.repo, &linked),
+        "rein's clearing lock is lifted"
+    );
     assert!(
         git::status(&linked, Duration::from_secs(30)).is_ok(),
         "the checkout still works"
@@ -2081,11 +2084,17 @@ fn a_replacement_repository_at_the_old_path_is_never_removed() {
         let target = entry(&linked, &fixture.repo, Some("replaced-branch"), false);
         let outcome = clear_one(&target, force, &fixture.data_dir());
         assert!(outcome.is_err(), "force {force}: {outcome:?}");
-        assert!(linked.join(".git").is_dir(), "force {force}: its history is kept");
+        assert!(
+            linked.join(".git").is_dir(),
+            "force {force}: its history is kept"
+        );
         assert!(linked.join("history.txt").is_file());
         assert!(registered(&fixture.repo, &linked));
         assert!(!locked(&fixture.repo, &linked));
-        assert!(trash_entries(fixture.root.path()).is_empty(), "nothing moved");
+        assert!(
+            trash_entries(fixture.root.path()).is_empty(),
+            "nothing moved"
+        );
     }
 }
 
@@ -2199,7 +2208,10 @@ fn a_write_after_the_last_check_keeps_the_checkout_in_the_trash() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(entries[0].join("late.txt").is_file(), "the late write is kept");
+    assert!(
+        entries[0].join("late.txt").is_file(),
+        "the late write is kept"
+    );
     assert!(entries[0].join("README.md").is_file());
 }
 
@@ -2219,7 +2231,10 @@ fn a_prune_during_the_move_window_leaves_the_registration() {
     AFTER_MOVE_ASIDE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |_moved: &Path| {
             run(&repo, &["worktree", "prune"]);
-            assert!(registered(&repo, &path), "prune left the locked registration");
+            assert!(
+                registered(&repo, &path),
+                "prune left the locked registration"
+            );
             assert!(locked(&repo, &path));
         }));
     });

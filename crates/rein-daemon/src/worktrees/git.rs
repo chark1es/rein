@@ -826,7 +826,9 @@ pub(crate) fn run_long_write(
             );
             Ok((status, Vec::new(), Vec::new()))
         }
-        Err(RunError::OutputHeld(status)) => Err(format!("{OUTPUT_HELD} (git exited with {status})")),
+        Err(RunError::OutputHeld(status)) => {
+            Err(format!("{OUTPUT_HELD} (git exited with {status})"))
+        }
     }
 }
 
