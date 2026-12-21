@@ -36,6 +36,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
 import type { FsDiffCommit, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agent";
 import { toProtoError } from "@/lib/client/errors";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
@@ -342,6 +343,9 @@ export function IdePane() {
     },
     [],
   );
+  // The new-device card sits under the editor bar (`.q-ebar`): an attribute,
+  // not a :has() over the pane that holds the stream (streamRestyle.sweep.test.ts).
+  useRootFlag("ide-bar", !!workspace);
 
   if (!workspace) {
     return (

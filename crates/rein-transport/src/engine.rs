@@ -2485,7 +2485,33 @@ mod tests {
         );
         let msg2 = responder.write_reply(&welcome).unwrap().unwrap();
         let mut channel = responder.into_channel(RekeyLimits::default()).unwrap();
-        engine
+        // The frames the engine hands on, and the highest cumulative ACK it
+        // sends the daemon (every record it seals carries one).
+        fn frames_of(
+            effects: Vec<Effect>,
+            channel: &mut crate::noise::SecureChannel,
+            acked: &mut u64,
+        ) -> Vec<AppFrame> {
+            let mut frames = Vec::new();
+            for effect in effects {
+                match effect {
+                    Effect::Frame(frame) => frames.push(frame),
+                    Effect::Send { packet, .. } => {
+                        let packet = Packet::decode(&packet).unwrap();
+                        if packet.kind != PacketKind::Record {
+                            continue;
+                        }
+                        let plain = channel.open(&packet.body).unwrap();
+                        let record = Record::decode_plaintext(&plain).unwrap();
+                        *acked = (*acked).max(record.ack);
+                    }
+                    _ => {}
+                }
+            }
+            frames
+        }
+        let mut acked = 0u64;
+        let effects = engine
             .on_packet(
                 path,
                 &Packet {
@@ -2497,20 +2523,12 @@ mod tests {
                 10,
             )
             .unwrap();
+        assert!(frames_of(effects, &mut channel, &mut acked).is_empty());
 
         // Twenty frames that each inflate to just under the frame limit,
         // sealed so that seq 1 arrives last: the rest wait behind the gap.
         const FRAMES: u64 = 20;
         let len = crate::DEFAULT_MAX_FRAME_BYTES - 64;
-        let frames_of = |effects: Vec<Effect>| -> Vec<AppFrame> {
-            effects
-                .into_iter()
-                .filter_map(|effect| match effect {
-                    Effect::Frame(frame) => Some(frame),
-                    _ => None,
-                })
-                .collect()
-        };
         let mut delivered = Vec::new();
         for seq in (2..=FRAMES).chain([1]) {
             let mut plain = format!("{seq:06}").into_bytes();
@@ -2534,34 +2552,46 @@ mod tests {
                 body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
             }
             .encode();
-            delivered.extend(frames_of(engine.on_packet(path, &packet, 20).unwrap()));
+            let effects = engine.on_packet(path, &packet, 20).unwrap();
+            delivered.extend(frames_of(effects, &mut channel, &mut acked));
         }
         let bound = MAX_DRAIN_BYTES + crate::DEFAULT_MAX_FRAME_BYTES;
         let bytes = |frames: &[AppFrame]| frames.iter().map(|f| f.payload.len()).sum::<usize>();
         assert!(bytes(&delivered) <= bound, "{}", bytes(&delivered));
         assert!((delivered.len() as u64) < FRAMES);
 
-        // The rest go on at the next ticks, which are due at once.
-        let mut now = 30;
+        // The rest go on at the next ticks, which are due at once. The ticks
+        // are an ACK delay apart, so each one may acknowledge: an early tick
+        // acknowledges part of the burst, and a later drain must ask for
+        // another ACK rather than leave the rest for unrelated traffic.
+        let ack_delay = engine.config.ack_delay_ms;
+        let mut now = 20 + ack_delay;
         let mut ticks = 0;
         while (delivered.len() as u64) < FRAMES {
             assert!(
                 engine.next_deadline(now).is_some_and(|at| at <= now),
                 "a tick is due now"
             );
-            let frames = frames_of(engine.tick(now));
+            let frames = frames_of(engine.tick(now), &mut channel, &mut acked);
             assert!(!frames.is_empty());
             assert!(bytes(&frames) <= bound, "{}", bytes(&frames));
             delivered.extend(frames);
             ticks += 1;
-            now += 1;
+            if (delivered.len() as u64) < FRAMES {
+                assert!(acked < FRAMES, "acknowledged before delivery");
+            }
+            now += ack_delay;
         }
-        assert!(ticks >= 1);
+        assert!(ticks > 1, "the burst took several ticks");
         assert!(!engine.session.has_ready());
         for (index, frame) in delivered.iter().enumerate() {
             assert_eq!(frame.payload.len(), len);
             assert_eq!(&frame.payload[..6], format!("{:06}", index + 1).as_bytes());
         }
+        // The last drain's ACK is due within one more ACK delay at most.
+        let effects = engine.tick(now);
+        assert!(frames_of(effects, &mut channel, &mut acked).is_empty());
+        assert_eq!(acked, FRAMES, "the whole burst is acknowledged");
     }
 
     #[test]

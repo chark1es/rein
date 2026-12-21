@@ -562,6 +562,20 @@ describe("the terminal panel", () => {
   });
 });
 
+describe("the new-device card's room", () => {
+  it("marks the editor bar and its tabs on the root, and clears them on unmount", async () => {
+    // The card floats under them: quiet.css reads these attributes instead
+    // of a :has() over the pane that holds the stream (hasScope.test.ts).
+    await mount();
+    const root = document.documentElement;
+    expect(root.hasAttribute("data-ide-bar")).toBe(true);
+    expect(root.hasAttribute("data-ide-tabs")).toBe(true);
+    cleanup();
+    expect(root.hasAttribute("data-ide-bar")).toBe(false);
+    expect(root.hasAttribute("data-ide-tabs")).toBe(false);
+  });
+});
+
 describe("a file reference opened before the workspace is ready (ADR-128)", () => {
   it("ends with that file active at the requested line", async () => {
     // The click lands before the pane knows the thread's workspace (the

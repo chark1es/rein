@@ -46,6 +46,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { BLOCKED } from "@/features/servers/ServersList";
 import { useFrontClient, useThreadServers } from "@/features/servers/serversStore";
 import type { ThreadSummary } from "@/gen";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { harnessLabel } from "@/lib/entities";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
@@ -328,6 +329,18 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     if (!tabId) return;
     return () => pickingRef.current?.abort();
   }, [tabId]);
+
+  // The new-device card sits under the tab strip and status lines below
+  // (`.q-bw-line`) while the panel is maximized: attributes, not a :has()
+  // over the pane that holds the stream (streamRestyle.sweep.test.ts).
+  const drawn = support !== "loading" && support !== "linux" && support !== "web";
+  const lines =
+    (addressError ? 1 : 0) +
+    (picking || showingTab?.owner === "agent" || notice ? 1 : 0) +
+    (showingTab?.problem && !blocking ? 1 : 0);
+  useRootFlag("bw-tabs", drawn && tabs.length > 0);
+  useRootFlag("bw-line", drawn && lines > 0);
+  useRootFlag("bw-lines", drawn && lines > 1);
 
   if (support === "loading") return <div className="q-bw" />;
   if (support === "linux" || support === "web") {

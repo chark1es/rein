@@ -2,6 +2,7 @@ import { XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import { cn } from "@/lib/utils";
 import { type IdeTab, isDirty } from "./tabs";
 
@@ -24,6 +25,8 @@ export function TabStrip({
   onReorder,
 }: TabStripProps) {
   const { t } = useTranslation("ide");
+  // The new-device card sits under these tabs too (see IdePane's "ide-bar").
+  useRootFlag("ide-tabs", tabs.length > 0);
   if (tabs.length === 0) return null;
 
   return (

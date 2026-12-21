@@ -136,6 +136,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A big upload no longer freezes your computer's connection.** When a phone or another computer
+  sent more than 4 MiB that arrived out of order (a direct path coming up mid-upload, or a path
+  switch resending late), the daemon could get stuck handing it on and stop answering every remote
+  device until a restart. It now hands the whole upload on in order. The app also confirms the last
+  part of a large burst it received at once, instead of waiting for other traffic (ADR-211).
+- **Streaming replies restyle less of the page.** The new-device notice card now takes its
+  offsets from flags on the app root instead of a `:has()` selector, so each streamed block
+  no longer makes the browser restyle dozens of unrelated elements.
 - **An open Browser tab of another computer keeps working after the system takes its connection
   away.** When Windows or macOS closes the local listener a tab's `localhost` goes through, rein
   makes it again at once on the same port, for a person's tab and an agent's tab alike, so a
