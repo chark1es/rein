@@ -208,7 +208,7 @@ async fn a_new_thread_task_starts_a_new_thread_each_run() {
         .expect("create");
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let first = runs[0].thread_id.clone().expect("first thread");
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
@@ -221,7 +221,7 @@ async fn a_new_thread_task_starts_a_new_thread_each_run() {
     );
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     let second = runs[0].thread_id.clone().expect("second thread");
     assert_ne!(
@@ -250,14 +250,14 @@ async fn a_continuing_task_keeps_one_thread_and_its_session() {
         .expect("create");
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     sessions.wait_for(1).await;
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
     assert!(wait_idle(&fixture.manager, &thread_id).await);
@@ -283,14 +283,14 @@ async fn a_fresh_session_task_keeps_the_thread_but_starts_a_new_session() {
         .expect("create");
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     sessions.wait_for(1).await;
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
     tokio::time::timeout(Duration::from_secs(5), sessions.wait_for(2))
@@ -314,13 +314,13 @@ async fn a_busy_previous_run_skips_the_slot_and_records_it() {
         .expect("create");
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(fixture.manager.thread_is_busy(&thread_id).await);
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Skipped);
     assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
@@ -385,13 +385,13 @@ async fn a_missed_slot_after_downtime_runs_once_and_survives_a_restart() {
     assert_eq!(restored.name, "Nightly review");
     assert_eq!(restored.next_run_at, Some(next));
 
-    second.service.run_due().await;
+    second.service.run_due_settled().await;
     let runs = wait_runs(&second.service, &task.task_id, 1).await;
     assert_eq!(runs.len(), 1, "ten missed slots collapse into one run");
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     let after = second.service.task(&task.task_id).await.expect("task");
     assert!(after.next_run_at.is_some_and(|at| at > clock.now()));
-    second.service.run_due().await;
+    second.service.run_due_settled().await;
     assert_eq!(
         second
             .service
@@ -511,7 +511,7 @@ async fn a_disabled_task_does_not_run_and_its_thread_stays_kept_while_enabled() 
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(fixture.service.kept_threads().await.contains(&thread_id));
@@ -528,7 +528,7 @@ async fn a_disabled_task_does_not_run_and_its_thread_stays_kept_while_enabled() 
         "a paused task has no next run"
     );
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -633,7 +633,7 @@ async fn deleting_a_task_while_its_run_is_working_does_not_resurrect_it() {
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
 
@@ -668,7 +668,7 @@ async fn a_spent_once_task_still_saves_an_edit() {
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::days(32));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     let spent = fixture.service.task(&task.task_id).await.expect("task");
@@ -858,7 +858,7 @@ async fn a_slot_picked_before_a_pause_is_not_dispatched() {
             .await,
         Err(AdmissionError::Disabled)
     ));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert!(
         fixture
             .service
@@ -897,7 +897,7 @@ async fn a_continuing_run_never_lifts_a_permission_downgrade() {
     let task = fixture.service.create(first).await.expect("create");
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &thread_id).await);
@@ -910,7 +910,7 @@ async fn a_continuing_run_never_lifts_a_permission_downgrade() {
         .await
         .expect("downgrade");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_runs(&fixture.service, &task.task_id, 2).await;
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     assert_eq!(
@@ -944,7 +944,7 @@ async fn a_continuing_run_is_capped_by_a_stricter_saved_mode() {
     first.runtime_mode = RuntimeMode::FullAccess;
     let task = fixture.service.create(first).await.expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &thread_id).await);
@@ -964,7 +964,7 @@ async fn a_continuing_run_is_capped_by_a_stricter_saved_mode() {
         .await
         .expect("update");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_runs(&fixture.service, &task.task_id, 2).await;
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     assert_eq!(
@@ -1174,7 +1174,7 @@ async fn running_a_wakeup_by_hand_spends_its_slot() {
     );
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     fixture.clock.advance(chrono::Duration::minutes(15));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = fixture.service.runs(&wake.task_id).await.expect("runs");
     assert_eq!(
         runs.len(),
@@ -1220,7 +1220,7 @@ async fn a_spent_wakeup_left_armed_by_a_crash_stops_holding_its_thread() {
     // takes it out of the snapshot.
     assert_eq!(fixture.service.wakeups_for(&thread_id).len(), 1);
     fixture.clock.advance(chrono::Duration::minutes(3));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert!(
         fixture.service.wakeups_for(&thread_id).is_empty(),
         "a spent slot does not keep its thread waiting on a time in the past"
@@ -1279,7 +1279,7 @@ async fn changing_the_harness_starts_a_new_destination_thread() {
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let first_thread = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &first_thread).await);
@@ -1309,7 +1309,7 @@ async fn changing_the_harness_starts_a_new_destination_thread() {
     );
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     let second_thread = runs[0].thread_id.clone().expect("thread");
     assert_ne!(first_thread, second_thread);
@@ -1347,7 +1347,7 @@ async fn a_completed_once_task_is_never_run_again_in_the_repeated_hour() {
     fixture
         .clock
         .advance(chrono::Duration::minutes(12 * 60 + 31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     let spent = fixture.service.task(&task.task_id).await.expect("task");
@@ -1360,7 +1360,7 @@ async fn a_completed_once_task_is_never_run_again_in_the_repeated_hour() {
 
     // The second 02:30 (CET) is 01:30 UTC. It must not match again.
     fixture.clock.advance(chrono::Duration::hours(1));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -1400,7 +1400,7 @@ async fn a_completed_once_task_is_never_run_again_in_the_repeated_hour() {
             .is_err(),
         "a spent once task cannot be re-armed"
     );
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -1429,7 +1429,7 @@ async fn a_failed_recording_retries_only_that_write_and_keeps_the_real_slot() {
     let real_next = first_slot + chrono::Duration::minutes(1);
     fixture.clock.advance(chrono::Duration::seconds(61));
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
 
     let after_failure = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
@@ -1457,7 +1457,7 @@ async fn a_failed_recording_retries_only_that_write_and_keeps_the_real_slot() {
 
     // One second later the retry is not due, so nothing is re-admitted.
     fixture.clock.advance(chrono::Duration::seconds(1));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .manager
@@ -1470,7 +1470,7 @@ async fn a_failed_recording_retries_only_that_write_and_keeps_the_real_slot() {
 
     // Once the retry deadline passes, only the pending write is repeated.
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     assert_eq!(runs[0].scheduled_for, Some(first_slot));
@@ -1513,10 +1513,10 @@ async fn a_pending_write_is_never_a_due_slot_for_the_runner() {
     // The slot fails to record, then its retry fails too.
     fixture.clock.advance(chrono::Duration::seconds(61));
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     fixture.service.fail_next_commit();
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
 
     let real_next = fixture
         .service
@@ -1551,7 +1551,7 @@ async fn a_pending_write_is_never_a_due_slot_for_the_runner() {
 
     // The runner admits nothing for the pending slot, and still wakes on the
     // retry deadline rather than spinning on the past slot.
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let after = fixture
         .service
         .next_due()
@@ -1612,7 +1612,7 @@ async fn a_failed_webhook_or_manual_recording_never_writes_a_clock_slot() {
         "a failed webhook recording must not arm a clock slot"
     );
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &webhook.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     assert!(
@@ -1655,7 +1655,7 @@ async fn a_failed_webhook_or_manual_recording_never_writes_a_clock_slot() {
     assert!(after.last_run.is_none());
     wait_pending(&fixture.service, &clock_task.task_id).await;
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_runs(&fixture.service, &clock_task.task_id, 1).await;
     assert_eq!(
         fixture
@@ -1704,7 +1704,7 @@ async fn a_bad_stored_zone_disarms_the_task_instead_of_starting_more_threads() {
         .timezone = "Mars/Olympus_Mons".into();
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let after = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
         after.next_run_at.is_none(),
@@ -1733,7 +1733,7 @@ async fn a_bad_stored_zone_disarms_the_task_instead_of_starting_more_threads() {
     // backoff used to leave the slot armed, so every backoff started a thread.
     for _ in 0..4 {
         fixture.clock.advance(chrono::Duration::minutes(5));
-        fixture.service.run_due().await;
+        fixture.service.run_due_settled().await;
     }
     assert_eq!(
         fixture
@@ -1769,7 +1769,7 @@ async fn a_disarmed_task_is_paused_and_stops_keeping_its_thread() {
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(
@@ -1789,7 +1789,7 @@ async fn a_disarmed_task_is_paused_and_stops_keeping_its_thread() {
         .expect("task")
         .timezone = "Mars/Olympus_Mons".into();
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
 
     let disarmed = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
@@ -1832,7 +1832,7 @@ async fn a_disarmed_task_is_paused_and_stops_keeping_its_thread() {
         failure.detail
     );
     fixture.clock.advance(chrono::Duration::days(1));
-    restarted.run_due().await;
+    restarted.run_due_settled().await;
     assert_eq!(
         fixture
             .manager
@@ -1876,7 +1876,7 @@ async fn a_disarm_whose_write_fails_lands_its_pause_with_the_failure() {
     let task = a_task_that_cannot_name_its_next_slot(&fixture).await;
 
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_pending(&fixture.service, &task.task_id).await;
     let waiting = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
@@ -1891,7 +1891,7 @@ async fn a_disarm_whose_write_fails_lands_its_pause_with_the_failure() {
 
     // The retry writes the pause and the Failed run together.
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let disarmed = fixture.service.task(&task.task_id).await.expect("task");
     assert!(!disarmed.enabled, "the retried write pauses the task");
     assert!(disarmed.next_run_at.is_none());
@@ -1918,7 +1918,7 @@ async fn a_disarm_whose_write_fails_lands_its_pause_with_the_failure() {
         "one refusal, not one per retry"
     );
     fixture.clock.advance(chrono::Duration::days(1));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -1938,7 +1938,7 @@ async fn a_pause_that_cannot_be_saved_is_never_stored_without_its_failure() {
     let task = a_task_that_cannot_name_its_next_slot(&fixture).await;
 
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_pending(&fixture.service, &task.task_id).await;
 
     // The person corrects the zone while the failed write waits, and the
@@ -1994,7 +1994,7 @@ async fn a_pending_disarm_keeps_the_edit_the_person_saved() {
     let task = a_task_that_cannot_name_its_next_slot(&fixture).await;
 
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_pending(&fixture.service, &task.task_id).await;
 
     let waiting = fixture.service.task(&task.task_id).await.expect("task");
@@ -2011,7 +2011,7 @@ async fn a_pending_disarm_keeps_the_edit_the_person_saved() {
     // The retry records the failure but does not pause a task the person has
     // already moved to another slot.
     fixture.clock.advance(chrono::Duration::seconds(31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let live = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
         live.enabled,
@@ -2036,7 +2036,7 @@ async fn a_staged_pause_rechecks_the_settings_the_person_fixed() {
         .expect("the broken task is still armed for a slot");
 
     fixture.service.fail_next_commit();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     wait_pending(&fixture.service, &task.task_id).await;
 
     // The person fixes the zone while the failed write waits, and the clock is
@@ -2061,7 +2061,7 @@ async fn a_staged_pause_rechecks_the_settings_the_person_fixed() {
     // The retry still records the original failure, but the stale pause loses
     // to the fixed settings and the slot runs once.
     fixture.clock.advance(chrono::Duration::seconds(32));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let live = fixture.service.task(&task.task_id).await.expect("task");
     assert!(
         live.enabled,
@@ -2152,7 +2152,7 @@ async fn the_first_disarm_attempt_rechecks_the_settings_the_person_fixed() {
 
     // The corrected task runs that slot once.
     fixture.clock.advance(chrono::Duration::seconds(32));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     let started: Vec<&ScheduleRun> = runs
         .iter()
@@ -2191,7 +2191,7 @@ async fn a_row_disarmed_before_the_pause_existed_opens_paused() {
         .await
         .expect("create");
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     let live = fixture.service.task(&task.task_id).await.expect("task");
@@ -2509,7 +2509,7 @@ async fn a_legacy_once_marker_is_migrated_and_keeps_the_slot_spent() {
             fixture.clock.now() > slot,
             "the clock is past the slot the legacy row still named"
         );
-        reopened.run_due().await;
+        reopened.run_due_settled().await;
         assert_eq!(
             reopened.runs(&task.task_id).await.expect("runs").len(),
             0,
@@ -2535,7 +2535,7 @@ async fn a_legacy_once_marker_is_migrated_and_keeps_the_slot_spent() {
             Some("2026-10-25T02:30@Europe/Berlin")
         );
         fixture.clock.advance(chrono::Duration::days(1));
-        reopened.run_due().await;
+        reopened.run_due_settled().await;
         assert_eq!(
             reopened.runs(&task.task_id).await.expect("runs").len(),
             0,
@@ -2602,7 +2602,7 @@ async fn a_thread_pinned_to_working_but_idle_is_not_busy() {
     );
 
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(
         runs[0].outcome,
@@ -2686,7 +2686,7 @@ async fn a_recorded_run_survives_a_restart() {
         .await
         .expect("create");
     clock.advance(chrono::Duration::seconds(61));
-    first.service.run_due().await;
+    first.service.run_due_settled().await;
     let runs = wait_runs(&first.service, &task.task_id, 1).await;
     let run_id = runs[0].run_id;
     drop(first);
@@ -2933,7 +2933,7 @@ async fn a_harness_change_during_a_run_is_not_undone_by_the_run() {
         "the run must not reattach the thread it started on the old harness"
     );
     fixture.clock.advance(chrono::Duration::seconds(61));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     let second_thread = runs[0].thread_id.clone().expect("second thread");
     assert_ne!(first_thread, second_thread);
@@ -3064,7 +3064,7 @@ async fn a_paused_once_task_cannot_run_the_same_slot_twice() {
 
     // The second 02:30 (CET) is 01:30 UTC. One slot, one thread.
     fixture.clock.advance(chrono::Duration::hours(1));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -3111,7 +3111,7 @@ async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durabl
     // The spent marker cannot be written, so the run is refused before a
     // thread starts.
     fixture.service.fail_next_upsert();
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .manager
@@ -3155,7 +3155,7 @@ async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durabl
     .expect("restart");
     fixture.clock.advance(chrono::Duration::seconds(31));
     restarted.fail_next_commit();
-    restarted.run_due().await;
+    restarted.run_due_settled().await;
     assert!(
         restarted
             .runs(&task.task_id)
@@ -3174,7 +3174,7 @@ async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durabl
         "the started thread is the only one"
     );
     fixture.clock.advance(chrono::Duration::seconds(31));
-    restarted.run_due().await;
+    restarted.run_due_settled().await;
     let runs = wait_runs(&restarted, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     assert_eq!(
@@ -3187,7 +3187,7 @@ async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durabl
     );
 
     fixture.clock.advance(chrono::Duration::days(90));
-    restarted.run_due().await;
+    restarted.run_due_settled().await;
     assert_eq!(
         restarted.runs(&task.task_id).await.expect("runs").len(),
         1,
@@ -3226,7 +3226,7 @@ async fn a_used_once_slot_rearms_when_its_zone_names_another_instant() {
     fixture
         .clock
         .advance(chrono::Duration::minutes(12 * 60 + 31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let first = wait_runs(&fixture.service, &task.task_id, 1).await;
     // The first run's turn must end before the next slot, or that slot is
     // skipped as "still working" (this test is about the slot, not the skip).
@@ -3268,7 +3268,7 @@ async fn a_used_once_slot_rearms_when_its_zone_names_another_instant() {
         )
     );
     fixture.clock.advance(chrono::Duration::hours(2));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     assert_eq!(runs[1].outcome, ScheduleRunOutcome::Started);
@@ -3424,7 +3424,7 @@ async fn a_daily_task_runs_once_in_the_repeated_fall_back_hour() {
     fixture
         .clock
         .advance(chrono::Duration::minutes(12 * 60 + 31));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     let after = fixture.service.task(&task.task_id).await.expect("task");
@@ -3439,7 +3439,7 @@ async fn a_daily_task_runs_once_in_the_repeated_fall_back_hour() {
     );
 
     fixture.clock.advance(chrono::Duration::hours(1));
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(
         fixture
             .service
@@ -3579,6 +3579,76 @@ async fn a_clock_stepped_back_after_admission_never_rearms_the_slot_that_fired()
         "the slot that fired was armed again: {next} <= {slot}"
     );
     // And the runner, on the stepped-back clock, has nothing due.
-    fixture.service.run_due().await;
+    fixture.service.run_due_settled().await;
     assert_eq!(fixture.service.runs(&task.task_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn one_scheduled_run_stuck_starting_never_holds_back_the_others() {
+    let (stuck, gate) = FakeHarness::new().with_start_gate();
+    let free = FakeHarness::new().with_kind(HarnessKind::Codex);
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture_with_harnesses(vec![stuck, free], clock, None).await;
+    fixture
+        .service
+        .set_start_place_deadline(Duration::from_millis(50));
+    // More stuck tasks than there are places to start in: a start that
+    // overstays gives its place up.
+    let mut hung = Vec::new();
+    for _ in 0..MAX_STARTING_RUNS + 1 {
+        hung.push(
+            fixture
+                .service
+                .create(draft(
+                    &fixture.workspace_path,
+                    every_minute(),
+                    ScheduleDestination::NewThread,
+                ))
+                .await
+                .expect("create a stuck task")
+                .task_id,
+        );
+    }
+    // Its own folder too, so nothing per folder is shared with the stuck ones.
+    let other_workspace = tempfile::tempdir().expect("workspace");
+    let mut other = draft(
+        other_workspace.path(),
+        every_minute(),
+        ScheduleDestination::NewThread,
+    );
+    other.harness = HarnessKind::Codex;
+    let other = fixture.service.create(other).await.expect("create").task_id;
+
+    for minute in 1..=3 {
+        fixture.clock.advance(chrono::Duration::seconds(61));
+        tokio::time::timeout(Duration::from_secs(5), fixture.service.run_due())
+            .await
+            .expect("the runner never waits for a run to start");
+        let runs = wait_runs(&fixture.service, &other, minute).await;
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+        assert!(
+            fixture.service.next_due().await > Some(fixture.clock.now()),
+            "a slot that is still starting is not due again"
+        );
+    }
+    for task in &hung {
+        assert!(
+            fixture.service.runs(task).await.expect("runs").is_empty(),
+            "the stuck runs are still starting"
+        );
+    }
+
+    gate.release();
+    for task in &hung {
+        let runs = wait_runs(&fixture.service, task, 1).await;
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    }
+    fixture.service.run_due_settled().await;
+    for task in &hung {
+        assert_eq!(
+            fixture.service.runs(task).await.expect("runs").len(),
+            1,
+            "slots missed while starting never queue more starts"
+        );
+    }
 }

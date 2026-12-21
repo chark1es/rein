@@ -54,8 +54,8 @@ use rein_protocol::{
     WEBHOOK_RATE_LIMIT_PER_MINUTE,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::journal::{Journal, JournalError};
 use crate::threads::{Clock, NewThread, ThreadManager};
@@ -86,6 +86,20 @@ const MAX_RUNNER_SLEEP: Duration = Duration::from_secs(60);
 
 /// First wait after a run that could not be recorded.
 const RETRY_BASE_SECS: i64 = 30;
+
+/// Scheduled runs that may be starting their thread at once.
+///
+/// Each due run starts on its own task, so one that hangs while starting (a
+/// stuck git hook, a wedged harness) never holds back the others (t3code
+/// #52529). The cap keeps a burst of tasks due in the same minute from
+/// starting every agent at once.
+const MAX_STARTING_RUNS: usize = 4;
+
+/// How long a scheduled run's start may hold one of the
+/// [`MAX_STARTING_RUNS`] places. A start still going after this gives its
+/// place to the next run and is left to finish: cancelling a thread half way
+/// through its creation would be worse than a late start.
+const START_PLACE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Longest wait after repeated recording failures.
 const RETRY_CAP_SECS: i64 = 3600;
@@ -228,6 +242,13 @@ struct Inner {
     wake: Notify,
     closed: AtomicBool,
     runner: Mutex<Option<JoinHandle<()>>>,
+    /// Scheduled runs started by the runner, so shutdown can stop them.
+    runs: Mutex<JoinSet<()>>,
+    /// The slot each runner-started run is starting, by task. The runner
+    /// leaves that slot alone until the run records it.
+    starting: Mutex<HashMap<ScheduleTaskId, DateTime<Utc>>>,
+    /// Places for runs that are starting their thread right now.
+    start_places: Arc<Semaphore>,
     /// Rolling delivery times per task, for the webhook rate limit.
     deliveries: AsyncMutex<HashMap<String, VecDeque<Instant>>>,
     #[cfg(test)]
@@ -240,6 +261,8 @@ struct Inner {
 struct TestControl {
     fail_commit: AtomicBool,
     fail_upsert: AtomicBool,
+    /// A shorter [`START_PLACE_DEADLINE`], in milliseconds, when not zero.
+    start_place_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ScheduleService {
@@ -353,6 +376,9 @@ impl ScheduleService {
                 wake: Notify::new(),
                 closed: AtomicBool::new(false),
                 runner: Mutex::new(None),
+                runs: Mutex::new(JoinSet::new()),
+                starting: Mutex::new(HashMap::new()),
+                start_places: Arc::new(Semaphore::new(MAX_STARTING_RUNS)),
                 deliveries: AsyncMutex::new(HashMap::new()),
                 #[cfg(test)]
                 test: TestControl::default(),
@@ -718,6 +744,7 @@ impl ScheduleService {
         // A retry belongs to an earlier run that already started; write it
         // before anything else can be admitted.
         self.flush_pending(now).await;
+        let starting = lock(&self.inner.starting).clone();
         let due: Vec<(ScheduleTaskId, DateTime<Utc>)> = {
             let tasks = self.inner.tasks.lock().await;
             tasks
@@ -728,18 +755,39 @@ impl ScheduleService {
                         && task.next_run_at.is_some_and(|at| at <= now)
                 })
                 .filter_map(|task| task.next_run_at.map(|at| (task.task_id.clone(), at)))
+                // A slot whose run is still starting is that run's to record.
+                .filter(|(task_id, at)| starting.get(task_id) != Some(at))
                 .collect()
         };
+        // Finished runs leave the set as they go.
+        {
+            let mut runs = lock(&self.inner.runs);
+            while runs.try_join_next().is_some() {}
+        }
         for (task_id, slot) in due {
+            // Admission stays one at a time: it reserves the slot under the
+            // task's lock. The start itself runs on its own task.
             match self.admit(&task_id, Trigger::Scheduled, Some(slot)).await {
                 Ok((task, reservation)) => {
                     let prompt = task.prompt.clone();
-                    if let Err(error) = self
-                        .execute(reservation, task, Trigger::Scheduled, prompt)
-                        .await
-                    {
-                        tracing::warn!(task = %task_id, error = %error, "scheduled run failed to start");
-                    }
+                    lock(&self.inner.starting).insert(task_id.clone(), slot);
+                    let service = self.clone();
+                    lock(&self.inner.runs).spawn(async move {
+                        if let Err(error) = service
+                            .execute(reservation, task, Trigger::Scheduled, prompt)
+                            .await
+                        {
+                            tracing::warn!(task = %task_id, error = %error, "scheduled run failed to start");
+                        }
+                        {
+                            let mut starting = lock(&service.inner.starting);
+                            if starting.get(&task_id) == Some(&slot) {
+                                starting.remove(&task_id);
+                            }
+                        }
+                        // Its next slot is known now.
+                        service.wake();
+                    });
                 }
                 Err(AdmissionError::Busy) => {
                     self.record_skip(
@@ -776,6 +824,7 @@ impl ScheduleService {
                 pending.keys().cloned().collect::<HashSet<_>>(),
             )
         };
+        let starting = lock(&self.inner.starting).clone();
         let scheduled = self
             .inner
             .tasks
@@ -784,6 +833,11 @@ impl ScheduleService {
             .values()
             .filter(|task| task.enabled && !task.schedule.is_webhook())
             .filter(|task| !pending_ids.contains(&task.task_id))
+            // A slot whose run is still starting is not due again; the run
+            // wakes the runner when it records.
+            .filter(|task| {
+                task.next_run_at.is_none() || starting.get(&task.task_id) != task.next_run_at.as_ref()
+            })
             .filter_map(|task| task.next_run_at)
             .min();
         scheduled.into_iter().chain(pending_deadline).min()
@@ -829,6 +883,8 @@ impl ScheduleService {
             handle.abort();
             let _ = handle.await;
         }
+        let mut runs = std::mem::take(&mut *lock(&self.inner.runs));
+        runs.shutdown().await;
     }
 
     /// Creates a task whose runs continue `thread_id` from the first run on
@@ -1124,7 +1180,10 @@ impl ScheduleService {
                 )
                 .await;
         }
-        let result = self.start_thread(&task, prompt).await;
+        let result = match trigger {
+            Trigger::Scheduled => self.start_in_place(&task, prompt).await,
+            Trigger::Manual | Trigger::Webhook => self.start_thread(&task, prompt).await,
+        };
         let (thread_id, outcome, detail) = match result {
             Ok(thread_id) => (thread_id, ScheduleRunOutcome::Started, None),
             Err(error) => {
@@ -1164,6 +1223,39 @@ impl ScheduleService {
             ));
         }
         Ok(recorded)
+    }
+
+    /// [`Self::start_thread`] for a run the clock started, holding one of the
+    /// [`MAX_STARTING_RUNS`] places for at most [`START_PLACE_DEADLINE`].
+    async fn start_in_place(
+        &self,
+        task: &ScheduleTask,
+        prompt: String,
+    ) -> Result<Option<rein_protocol::ThreadId>, String> {
+        let place = Arc::clone(&self.inner.start_places).acquire_owned().await.ok();
+        let start = self.start_thread(task, prompt);
+        tokio::pin!(start);
+        tokio::select! {
+            result = &mut start => return result,
+            () = tokio::time::sleep(self.start_place_deadline()) => {}
+        }
+        drop(place);
+        tracing::warn!(
+            task = %task.task_id,
+            "a scheduled run is slow to start; letting other runs start meanwhile"
+        );
+        start.await
+    }
+
+    fn start_place_deadline(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let ms = self.inner.test.start_place_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+        START_PLACE_DEADLINE
     }
 
     /// Starts or continues the right thread for one run.
@@ -1894,6 +1986,23 @@ impl ScheduleService {
             created_at,
             updated_at: now,
         })
+    }
+
+    /// [`Self::run_due`], then waits for the runs it started to be recorded.
+    #[cfg(test)]
+    pub(crate) async fn run_due_settled(&self) {
+        self.run_due().await;
+        let mut runs = std::mem::take(&mut *lock(&self.inner.runs));
+        while runs.join_next().await.is_some() {}
+    }
+
+    /// Test seam: a shorter hold on a starting run's place.
+    #[cfg(test)]
+    pub(crate) fn set_start_place_deadline(&self, deadline: Duration) {
+        self.inner
+            .test
+            .start_place_ms
+            .store(deadline.as_millis().max(1) as u64, Ordering::SeqCst);
     }
 
     /// Test seam: make the next journal commit fail.

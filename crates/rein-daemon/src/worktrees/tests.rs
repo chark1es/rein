@@ -6905,7 +6905,7 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
             .expect("reopen the schedule service"),
     );
     tracker.set_schedule_service(Arc::clone(&reopened));
-    reopened.run_due().await;
+    reopened.run_due_settled().await;
     let disarmed = reopened.task(&task.task_id).await.expect("the task");
     assert!(!disarmed.enabled, "the disarmed task is paused");
     assert!(disarmed.next_run_at.is_none());
