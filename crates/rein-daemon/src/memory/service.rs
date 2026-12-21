@@ -2466,12 +2466,13 @@ fn take_rate_slot(
     true
 }
 
-
 /// The answer to a direct lookup of a note a model may not read now: says
 /// why, never quotes it.
 fn held_error() -> MemoryError {
     MemoryError::Forbidden(
-        "this note is held back: it contains a secret value rein is holding now; the person can edit it in Settings → Memory".to_owned(),
+        "this note is held back: it contains a secret value rein is holding now; the person \
+         can edit it in Settings → Memory"
+            .to_owned(),
     )
 }
 

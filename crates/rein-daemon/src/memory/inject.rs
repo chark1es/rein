@@ -251,8 +251,8 @@ pub struct FinishInput<'a> {
 pub type Finished = (MemorySlots, Vec<PreparedEntry>);
 
 /// Turns the picked notes into the memory slots of one prompt: the
-/// withdrawals the conversation is owed, the core tier, the title index on
-/// the first prompt of a session key, and the relevant tier.
+/// withdrawals the conversation is owed, the core tier and the title index
+/// on the session key's initial bundle, and the relevant tier.
 ///
 /// A note both owed a replacement and picked again goes as the replacement
 /// line only; a note owed a withdrawal but picked again (it is relevant
@@ -269,11 +269,14 @@ pub async fn finish(
         bundle: first_of_session,
         live,
     } = input;
-    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, access, live)
+    let owed: Vec<withdraw::Withdrawal> =
+        withdraw::pending(store, &request.thread_id, request.since, access, live)
             .await?
             .into_iter()
             // Already sent in this session key, before its row was written.
-            .filter(|line| !already.contains(&(line.memory_id.clone(), line.recorded_revision())))
+            .filter(|line| {
+                !already.contains(&(line.memory_id.clone(), line.recorded_revision()))
+            })
             .collect();
     let replaced: HashSet<MemoryId> = owed
         .iter()
