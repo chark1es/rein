@@ -451,10 +451,7 @@ mod tests {
         queue.push(in_state("a", "failed", Failed, socket));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.bytes(), cost(&activity("a", "failed")));
-        assert_eq!(
-            drained(&queue),
-            [("a".to_owned(), "failed".to_owned())]
-        );
+        assert_eq!(drained(&queue), [("a".to_owned(), "failed".to_owned())]);
     }
 
     #[tokio::test]
@@ -501,8 +498,14 @@ mod tests {
         };
         busy.await.unwrap();
         // While it stalls, a thread finishes and its next turn starts.
-        assert!(hub.push("m", in_state("th", "done", Completed, socket)).is_none());
-        assert!(hub.push("m", in_state("th", "run", Working, socket)).is_none());
+        assert!(
+            hub.push("m", in_state("th", "done", Completed, socket))
+                .is_none()
+        );
+        assert!(
+            hub.push("m", in_state("th", "run", Working, socket))
+                .is_none()
+        );
         let _ = release.send(());
         task.await.unwrap();
         assert_eq!(
