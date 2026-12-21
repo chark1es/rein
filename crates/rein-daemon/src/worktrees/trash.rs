@@ -29,10 +29,15 @@
 //!   anything else (an offline drive, an admin name reused by a later
 //!   checkout, a folder taken back).
 //! - A checkout something wrote to after the last check is kept in the
-//!   trash, not deleted.
+//!   trash, not deleted: a file modified since, or any folder's entries (the
+//!   checkout's own folder included) differing from when the check began, so
+//!   a file renamed in with its old modification time counts too.
+//! - A checked checkout's grace period ends at a deadline in its record, so
+//!   a restart inside it waits for the same moment instead of deleting early.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +59,14 @@ const DELETE_GRACE: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
     Duration::from_secs(5 * 60)
+};
+
+/// How often a delete waiting for its deadline looks at the clock again, so
+/// a clock set forward (or a test's) is noticed.
+const WAIT_STEP: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(1)
 };
 
 /// The record format this daemon writes.
@@ -269,12 +282,39 @@ struct Record {
     /// clear, which deletes whatever is there.
     #[serde(default)]
     checked_at: Option<u64>,
+    /// Every folder's entries in the checkout, its own folder included, as
+    /// the last check began ([`scan`]); `None` when they could not be read,
+    /// which is never read as unchanged.
+    #[serde(default)]
+    listing: Option<String>,
+    /// When a checked entry may be deleted, its grace period over
+    /// (nanoseconds since the Unix epoch, system clock). A checked record
+    /// without one waits a whole grace period from the start that finds it.
+    #[serde(default)]
+    delete_after: Option<u64>,
 }
 
 impl Record {
     fn checked_at(&self) -> Option<SystemTime> {
         UNIX_EPOCH.checked_add(Duration::from_nanos(self.checked_at?))
     }
+
+    /// When the startup sweep, at `now`, may delete this dropped entry: at
+    /// once after a forced clear, at its recorded deadline after a checked
+    /// one, and a whole grace period from `now` when none was recorded.
+    fn due(&self, now: SystemTime) -> SystemTime {
+        if self.checked_at.is_none() {
+            return UNIX_EPOCH;
+        }
+        self.delete_after
+            .and_then(|nanos| UNIX_EPOCH.checked_add(Duration::from_nanos(nanos)))
+            .unwrap_or_else(|| now + DELETE_GRACE)
+    }
+}
+
+/// `at` as nanoseconds since the Unix epoch, when it fits.
+fn epoch_nanos(at: SystemTime) -> Option<u64> {
+    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
 }
 
 /// A checkout on its way through the trash: its record and where it goes.
@@ -323,6 +363,8 @@ impl Aside {
                 backlink: text(&identity.backlink)?,
                 phase: Phase::Moving,
                 checked_at: None,
+                listing: None,
+                delete_after: None,
             },
         };
         aside
@@ -365,7 +407,12 @@ impl Aside {
     /// the trash's own filesystem (the same one the checkout is on, with the
     /// same clock and granularity). Anything in the checkout modified at or
     /// after it was written after the check.
+    ///
+    /// Every folder's entries are read first, the checkout's own folder
+    /// included: a file renamed into any of them from here on keeps its old
+    /// modification time, and only changes what the folder holds.
     pub(crate) fn stamp(&mut self) -> io::Result<SystemTime> {
+        self.record.listing = scan(&self.moved(), None);
         self.save()?;
         let at = std::fs::metadata(self.record_path())?.modified()?;
         let nanos = at
@@ -387,31 +434,116 @@ impl Aside {
     }
 
     /// Records that the registration is gone, so the checkout may be
-    /// deleted, and deletes it on its own thread: after [`DELETE_GRACE`]
-    /// when the clear checked it (`checked`), keeping it instead if anything
+    /// deleted, and deletes it on its own thread: when the clear checked it
+    /// (`checked`), at the end of [`DELETE_GRACE`] (a deadline the record
+    /// keeps, so a restart waits for it too), keeping it instead if anything
     /// wrote to it since. A failure is logged and left for the next start.
     pub(crate) fn finish(mut self, checked: bool) -> Option<std::thread::JoinHandle<()>> {
-        if !checked {
-            self.record.checked_at = None;
-        }
-        self.record.phase = Phase::Dropped;
-        if let Err(error) = self.save() {
+        let due = if checked {
+            SystemTime::now() + DELETE_GRACE
+        } else {
+            UNIX_EPOCH
+        };
+        if let Err(error) = self.mark_dropped(checked.then_some(due)) {
             // Still `Moving` on disk: a later sweep keeps it (its admin dir
             // is gone), which leaks the folder but loses nothing.
             tracing::warn!(%error, "could not record a dropped worktree registration");
             return None;
         }
-        let (moved, record_path, record) = (self.moved(), self.record_path(), self.record);
-        std::thread::Builder::new()
-            .name("worktree-trash".into())
-            .spawn(move || {
-                if record.checked_at.is_some() {
-                    std::thread::sleep(DELETE_GRACE);
-                }
-                delete_entry(&moved, &record_path, record);
-            })
-            .map_err(|error| tracing::warn!(%error, "could not start the worktree trash delete"))
-            .ok()
+        let pending = Pending {
+            moved: self.moved(),
+            record_path: self.record_path(),
+            record: self.record,
+            due,
+        };
+        claim(&pending.moved);
+        spawn_deletes("worktree-trash", vec![pending], SystemTime::now)
+    }
+
+    /// Records the registration as dropped: deleted at `delete_after` when
+    /// the clear checked it, at once (no check) when it is `None`.
+    fn mark_dropped(&mut self, delete_after: Option<SystemTime>) -> io::Result<()> {
+        if delete_after.is_none() {
+            self.record.checked_at = None;
+        }
+        self.record.delete_after = delete_after.and_then(epoch_nanos);
+        self.record.phase = Phase::Dropped;
+        self.save()
+    }
+}
+
+/// A dropped entry waiting for its delete.
+struct Pending {
+    moved: PathBuf,
+    record_path: PathBuf,
+    record: Record,
+    /// When it may be deleted ([`Record::due`]).
+    due: SystemTime,
+}
+
+/// Trash entries a delete thread of this daemon is waiting on, so a second
+/// sweep (or a sweep during a clear's own grace period) never schedules the
+/// same one twice.
+static SCHEDULED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn scheduled() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    SCHEDULED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Marks `moved` as waited on; `false` when a delete already waits on it.
+fn claim(moved: &Path) -> bool {
+    let mut scheduled = scheduled();
+    if scheduled.iter().any(|entry| entry == moved) {
+        return false;
+    }
+    scheduled.push(moved.to_path_buf());
+    true
+}
+
+fn release(moved: &Path) {
+    scheduled().retain(|entry| entry != moved);
+}
+
+/// Deletes each of `pending` (all [`claim`]ed) on one thread `name`, in
+/// deadline order, each once `now` reaches its deadline.
+fn spawn_deletes<F>(
+    name: &str,
+    mut pending: Vec<Pending>,
+    now: F,
+) -> Option<std::thread::JoinHandle<()>>
+where
+    F: Fn() -> SystemTime + Send + 'static,
+{
+    pending.sort_by_key(|entry| entry.due);
+    let claimed: Vec<PathBuf> = pending.iter().map(|entry| entry.moved.clone()).collect();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for entry in pending {
+                wait_until(entry.due, &now);
+                delete_entry(&entry.moved, &entry.record_path, entry.record);
+                release(&entry.moved);
+            }
+        })
+        .map_err(|error| {
+            for moved in &claimed {
+                release(moved);
+            }
+            tracing::warn!(%error, "could not start the worktree trash delete");
+        })
+        .ok()
+}
+
+/// Returns once `now()` reaches `due`, looking at the clock again at least
+/// every [`WAIT_STEP`].
+fn wait_until(due: SystemTime, now: &impl Fn() -> SystemTime) {
+    while let Ok(left) = due.duration_since(now()) {
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(WAIT_STEP));
     }
 }
 
@@ -453,7 +585,8 @@ fn unlock_if_ours(admin: &Path) {
 /// the record says so and the entry is kept.
 fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
     if let Some(checked_at) = record.checked_at()
-        && (changed_since(moved, checked_at) || in_use_by_process(moved))
+        && (changed_since(moved, checked_at, record.listing.as_deref())
+            || in_use_by_process(moved))
     {
         record.phase = Phase::Kept;
         let _ = save_record(record_path, &record);
@@ -475,31 +608,80 @@ fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
     }
 }
 
-/// Whether anything under `root` (the root itself aside, whose times the
-/// move changed) was modified at or after `since`, or could not be looked
-/// at (which is never read as "unchanged").
-fn changed_since(root: &Path, since: SystemTime) -> bool {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return true;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return true;
-            };
-            let Ok(meta) = entry.path().symlink_metadata() else {
-                return true;
-            };
-            if !meta.modified().is_ok_and(|modified| modified < since) {
-                return true;
+/// Whether anything in the checkout at `root` changed after its last check
+/// began at `since`: an entry under it (the root itself aside, whose times
+/// the move changed) modified at or after `since`, any folder's entries (the
+/// root's own included) differing from `listing`, no `listing` taken, or
+/// anything that could not be looked at (never read as "unchanged").
+fn changed_since(root: &Path, since: SystemTime, listing: Option<&str>) -> bool {
+    let Some(listing) = listing else {
+        return true;
+    };
+    scan(root, Some(since)).as_deref() != Some(listing)
+}
+
+/// A digest of what every folder under `root` holds, `root` included: each
+/// entry's name, kind and identity (device and inode on Unix; size and
+/// times elsewhere), so an entry added, removed, or renamed into or over one
+/// in any folder changes it, even when it keeps its old modification time.
+/// Links are listed, never followed.
+///
+/// `None` when anything could not be looked at, and, given `since`, as soon
+/// as an entry under `root` was modified at or after it.
+fn scan(root: &Path, since: Option<SystemTime>) -> Option<String> {
+    let mut digest = blake3::Hasher::new();
+    let mut put = |bytes: &[u8]| {
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    let mut stack = vec![PathBuf::new()];
+    while let Some(relative) = stack.pop() {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(root.join(&relative)).ok()? {
+            let entry = entry.ok()?;
+            let meta = entry.path().symlink_metadata().ok()?;
+            if let Some(since) = since
+                && !meta.modified().is_ok_and(|modified| modified < since)
+            {
+                return None;
             }
-            if meta.is_dir() && !is_link(&meta) {
-                stack.push(entry.path());
+            entries.push((entry.file_name(), meta));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        put(relative.as_os_str().as_encoded_bytes());
+        put(&(entries.len() as u64).to_le_bytes());
+        for (name, meta) in entries {
+            let real_dir = meta.is_dir() && !is_link(&meta);
+            put(name.as_encoded_bytes());
+            put(&[u8::from(real_dir) | (u8::from(is_link(&meta)) << 1)]);
+            put(&identity_bytes(&meta));
+            if real_dir {
+                stack.push(relative.join(name));
             }
         }
     }
-    false
+    Some(digest.finalize().to_hex().to_string())
+}
+
+/// What tells one file from another at the same name: its device and inode.
+#[cfg(unix)]
+fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+    [meta.dev(), meta.ino()]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// Without an inode to compare: its size and its creation and modification
+/// times, which a file renamed over another keeps from where it came from.
+#[cfg(not(unix))]
+fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
+    let nanos = |at: io::Result<SystemTime>| at.ok().and_then(epoch_nanos).unwrap_or(0);
+    [meta.len(), nanos(meta.created()), nanos(meta.modified())]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 /// Whether a running program (other than this daemon) has its working
@@ -615,8 +797,9 @@ pub(crate) fn in_use_by_process(_dir: &Path) -> bool {
 /// - The trash folder must be a private real folder (never a link or a
 ///   junction); otherwise it is left alone entirely.
 /// - An entry whose record says the registration drop finished is deleted
-///   (on a background thread, after the same "written since its last check"
-///   look as a clear's own delete).
+///   on a background thread, not before the deadline its record keeps (the
+///   end of a checked clear's grace period), after the same "written since
+///   its last check" look as a clear's own delete.
 /// - An entry whose record says the drop never finished is put back where it
 ///   came from, now, before this returns, when its `.git` file, its admin
 ///   dir's `gitdir` and rein's lock all still match the record and nothing is
@@ -624,6 +807,15 @@ pub(crate) fn in_use_by_process(_dir: &Path) -> bool {
 ///   later checkout reused, a folder taken back).
 /// - A folder without a record, and an entry recorded as kept, are kept.
 pub(crate) fn sweep(roots: &[PathBuf]) -> Option<std::thread::JoinHandle<()>> {
+    sweep_with(roots, SystemTime::now)
+}
+
+/// [`sweep`] with the clock deadlines are read against.
+fn sweep_with<F>(roots: &[PathBuf], now: F) -> Option<std::thread::JoinHandle<()>>
+where
+    F: Fn() -> SystemTime + Send + 'static,
+{
+    let started = now();
     let mut deletes = Vec::new();
     for root in roots {
         let trash = root.join(TRASH_DIR);
@@ -664,7 +856,17 @@ pub(crate) fn sweep(roots: &[PathBuf]) -> Option<std::thread::JoinHandle<()>> {
                     Entry::Missing => {
                         let _ = std::fs::remove_file(&record_path);
                     }
-                    Entry::Dir(_) => deletes.push((moved, record_path, record)),
+                    Entry::Dir(_) => {
+                        // Unless a delete of this daemon already waits on it.
+                        if claim(&moved) {
+                            deletes.push(Pending {
+                                due: record.due(started),
+                                moved,
+                                record_path,
+                                record,
+                            });
+                        }
+                    }
                     Entry::Other => tracing::warn!(
                         path = %moved.display(),
                         "kept a worktree trash entry that is not a real folder"
@@ -677,15 +879,7 @@ pub(crate) fn sweep(roots: &[PathBuf]) -> Option<std::thread::JoinHandle<()>> {
     if deletes.is_empty() {
         return None;
     }
-    std::thread::Builder::new()
-        .name("worktree-trash-sweep".into())
-        .spawn(move || {
-            for (moved, record_path, record) in deletes {
-                delete_entry(&moved, &record_path, record);
-            }
-        })
-        .map_err(|error| tracing::warn!(%error, "could not start the worktree trash sweep"))
-        .ok()
+    spawn_deletes("worktree-trash-sweep", deletes, now)
 }
 
 /// Settles an entry whose clear stopped before its registration was
@@ -1208,6 +1402,105 @@ mod tests {
         assert!(moved.join("late.txt").is_file(), "a kept entry stays kept");
     }
 
+    /// Sets `path`'s modification time to an hour ago, as a file kept from
+    /// older work has.
+    fn age(path: &Path) -> SystemTime {
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(old)
+            .expect("an old time");
+        old
+    }
+
+    /// A file renamed into the checkout after its last check keeps its old
+    /// modification time, yet still keeps the entry: into the checkout's own
+    /// folder, over a file already there, or into a subfolder.
+    #[test]
+    fn a_rename_after_the_check_keeps_the_entry_even_with_an_old_time() {
+        for (case, target) in [
+            ("top", "moved-in.txt"),
+            ("over", "README.md"),
+            ("nested", "sub/moved-in.txt"),
+        ] {
+            let l = linked(case);
+            std::fs::create_dir(l.wt.join("sub")).expect("subfolder");
+            let outside = l.root.join(format!("{case}.txt"));
+            std::fs::write(&outside, "older work").expect("outside");
+            let old = age(&outside);
+            let identity = prove(&l.wt, &l.admin).expect("proves");
+            let mut aside = Aside::begin(&l.wt, &l.trash(), &identity).expect("record");
+            assert!(matches!(aside.move_from(&l.wt), MoveAside::Moved));
+            // Past the filesystem clock's tick that wrote the checkout.
+            std::thread::sleep(Duration::from_millis(50));
+            aside.stamp().expect("stamp");
+            let moved = aside.moved();
+            let record = aside.record_path();
+            std::fs::rename(&outside, moved.join(target)).expect("renamed in");
+            let kept_time = moved.join(target).metadata().and_then(|meta| meta.modified());
+            assert!(
+                kept_time.is_ok_and(|time| time < old + Duration::from_secs(1)),
+                "{case}: the rename kept its old time"
+            );
+            aside
+                .finish(true)
+                .expect("delete thread")
+                .join()
+                .expect("finished");
+            assert!(moved.join(target).is_file(), "{case}: kept");
+            assert_eq!(
+                load_record(&record).expect("record").phase,
+                Phase::Kept,
+                "{case}"
+            );
+        }
+    }
+
+    /// A restart inside a checked entry's grace period does not delete it
+    /// early: the deadline is in its record, and the sweep waits for it on
+    /// its own clock. A second start meanwhile schedules nothing more.
+    #[test]
+    fn a_restart_before_the_deadline_waits_for_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let l = linked("deadline");
+        let identity = prove(&l.wt, &l.admin).expect("proves");
+        let mut aside = Aside::begin(&l.wt, &l.trash(), &identity).expect("record");
+        assert!(matches!(aside.move_from(&l.wt), MoveAside::Moved));
+        std::thread::sleep(Duration::from_millis(50));
+        aside.stamp().expect("stamp");
+        let cleared = SystemTime::now();
+        let deadline = cleared + Duration::from_secs(5 * 60);
+        aside.mark_dropped(Some(deadline)).expect("dropped");
+        let (moved, record) = (aside.moved(), aside.record_path());
+        // The daemon stops before its own delete runs.
+        drop(aside);
+
+        let clock = Arc::new(AtomicU64::new(
+            epoch_nanos(cleared + Duration::from_secs(10)).expect("now"),
+        ));
+        let now = {
+            let clock = Arc::clone(&clock);
+            move || UNIX_EPOCH + Duration::from_nanos(clock.load(Ordering::SeqCst))
+        };
+        let sweep = sweep_with(std::slice::from_ref(&l.root), now.clone())
+            .expect("a delete is scheduled");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(moved.join("README.md").is_file(), "kept until its deadline");
+        assert_eq!(load_record(&record).expect("record").phase, Phase::Dropped);
+        assert!(
+            sweep_with(std::slice::from_ref(&l.root), now).is_none(),
+            "a second start leaves it to the delete already waiting"
+        );
+
+        clock.store(epoch_nanos(deadline).expect("deadline"), Ordering::SeqCst);
+        sweep.join().expect("sweep");
+        assert!(!moved.exists(), "deleted at its deadline");
+        assert!(!record.exists());
+    }
+
     /// A trash folder that is a link (or holds links), pointing somewhere
     /// that holds names and records just like rein's, is never followed.
     #[cfg(unix)]
@@ -1225,6 +1518,8 @@ mod tests {
             backlink: String::new(),
             phase: Phase::Dropped,
             checked_at: None,
+            listing: None,
+            delete_after: None,
         };
         save_record(&record_path(&external, id), &record).expect("planted record");
         let root = base.path().join("root");

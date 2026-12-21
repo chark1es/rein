@@ -887,6 +887,12 @@ All notable changes to rein are recorded here. The format follows
   fails at once with "Send it again to retry" instead of staying Working until the 15-minute
   silence check (ADR-214).
 
+- **A cleared worktree is never deleted with a file moved into it, or before its five minutes.**
+  A file renamed into the moved checkout's top folder after its last check (keeping an older
+  modification time) now keeps it in `.rein-trash`, as a write anywhere else already did, and a
+  daemon restarted inside the five-minute wait deletes it only when that wait ends. A commit that
+  waited out another git's lock no longer runs past its time while it checks the branch again.
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over
