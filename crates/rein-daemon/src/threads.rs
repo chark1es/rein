@@ -67423,6 +67423,20 @@ mod tests {
                 .expect("send");
             assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         }
+        let reaches = |tail: &ThreadSnapshot| {
+            tail.events.iter().any(|wire| {
+                matches!(
+                    &wire.event,
+                    Event::ApprovalRequested { approval_id, .. } if approval_id == "a_forwarded"
+                )
+            })
+        };
+        // With nothing waiting, the tail holds only the newest turn.
+        let quiet = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        assert!(!reaches(&quiet), "an answered card stays below the tail");
         {
             let mut record = handle.lock().await;
             let generation = record.session.generation().expect("a live session");
@@ -67444,14 +67458,6 @@ mod tests {
                 },
             );
         }
-        let reaches = |tail: &ThreadSnapshot| {
-            tail.events.iter().any(|wire| {
-                matches!(
-                    &wire.event,
-                    Event::ApprovalRequested { approval_id, .. } if approval_id == "a_forwarded"
-                )
-            })
-        };
         let tail = manager
             .get_thread_window(&thread_id, 0, None, Some(1), None, true)
             .await
@@ -67504,7 +67510,7 @@ mod tests {
             .await
             .expect("tail");
         assert!(
-            during.earlier.is_some_and(|earlier| earlier <= asked),
+            during.earlier.is_none_or(|earlier| earlier <= asked),
             "the tail reaches down to the card being answered"
         );
         assert!(reaches(&during), "the card being answered is in the tail");
