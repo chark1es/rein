@@ -136,6 +136,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A big upload no longer freezes your computer's connection.** When a phone or another computer
+  sent more than 4 MiB that arrived out of order (a direct path coming up mid-upload, or a path
+  switch resending late), the daemon could get stuck handing it on and stop answering every remote
+  device until a restart. It now hands the whole upload on in order. The app also confirms the last
+  part of a large burst it received at once, instead of waiting for other traffic (ADR-211).
 - **A file you attach again is never swept before you send it.** Re-attaching a file rein had
   already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
   day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that

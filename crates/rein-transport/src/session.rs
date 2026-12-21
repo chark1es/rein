@@ -504,6 +504,11 @@ impl SessionLayer {
 
     /// Delivers queued in-order records until the drain budget is reached
     /// (ADR-211). The frames land in [`Self::take_deliveries`].
+    ///
+    /// Each drain that moves the receive position asks for another
+    /// acknowledgement: an earlier one may already have gone out for the
+    /// position before it, and the peer must not wait for unrelated traffic
+    /// to learn of the rest.
     pub fn drain_ready(&mut self) -> Result<(), SessionError> {
         while self.delivered_bytes < MAX_DRAIN_BYTES {
             let next = self.recv_next;
@@ -513,6 +518,7 @@ impl SessionLayer {
             self.recv_bytes = self.recv_bytes.saturating_sub(pending.payload.len());
             self.deliver_pending(pending)?;
             self.recv_next += 1;
+            self.ack_due = true;
         }
         Ok(())
     }
