@@ -2663,9 +2663,6 @@ impl Harness for FakeHarness {
             || (self.kind == HarnessKind::ClaudeCode
                 && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
                 && !self.drop_session_instructions);
-        let instructions_applied = self.kind == HarnessKind::ClaudeCode
-            && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
-            && !self.drop_session_instructions;
         let snapshot_off = self.kind == HarnessKind::ClaudeCode
             && self.snapshot_off_supported
             && !self.drop_session_instructions
@@ -2674,19 +2671,8 @@ impl Harness for FakeHarness {
                 .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
         Ok(Box::new(FakeSession {
             instructions_applied,
-        let native_channel = self.native_instruction_channel
-            && self.kind != HarnessKind::ClaudeCode
-            && spec.stable_instructions.is_some();
-        let instructions_applied = native_channel
-            || (self.kind == HarnessKind::ClaudeCode
-                && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
-                && !self.drop_session_instructions);
-        let snapshot_off = self.kind == HarnessKind::ClaudeCode
-            && self.snapshot_off_supported
-            && !self.drop_session_instructions
-            && spec
-                .env_overrides
-                .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+            channel_replaces: native_channel,
+            snapshot_off,
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
