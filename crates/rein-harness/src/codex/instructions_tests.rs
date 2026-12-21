@@ -20,6 +20,8 @@ use crate::{
 
 /// The thread id the recorded turn names.
 const THREAD: &str = "01a1d36f-1111-7222-8333-944455556666";
+/// The turn id the recorded `basic.ndjson` turn carries.
+const BASIC_TURN: &str = "01a1d36f-1111-7222-8333-944455556667";
 /// The thread id the recorded compaction names.
 const COMPACT_THREAD: &str = "01a2902c-a138-76c2-9065-8dc6bf60ba6a";
 
@@ -69,6 +71,7 @@ impl Run {
                 "compact": fixture("compact-start-0.179.jsonl"),
                 "refusal": fixture("additional-context-refused-0.179.jsonl"),
                 "thread": THREAD,
+                "basic_turn": BASIC_TURN,
                 "compact_thread": COMPACT_THREAD,
             })
             .to_string(),
@@ -113,10 +116,14 @@ impl Run {
             .expect("send");
         let mut events = Vec::new();
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(20), self.events.next())
-                .await
-                .expect("the turn ends")
-                .expect("the stream stays open");
+            let Ok(event) = tokio::time::timeout(Duration::from_secs(20), self.events.next()).await
+            else {
+                panic!(
+                    "the turn ends; got {events:?}; sent {}",
+                    std::fs::read_to_string(&self.log).unwrap_or_default()
+                );
+            };
+            let event = event.expect("the stream stays open");
             let done = matches!(event, HarnessEvent::TurnCompleted { .. });
             events.push(event);
             if done {
@@ -210,7 +217,9 @@ for line in sys.stdin:
                 for c in open(cfg["compact"]):
                     if json.loads(c).get("method") in ("item/started", "item/completed", "thread/tokenUsage/updated"):
                         sys.stdout.write(c.replace(cfg["compact_thread"], cfg["thread"]))
-            sys.stdout.write(l)
+            # Each turn has its own id, as Codex gives it: the session drops
+            # a repeated completion of a turn that already ended.
+            sys.stdout.write(l.replace(cfg["basic_turn"], "turn-%d" % turns))
         sys.stdout.flush()
     elif method == "model/list":
         out({{"id": ident, "result": {{"data": []}}}})
