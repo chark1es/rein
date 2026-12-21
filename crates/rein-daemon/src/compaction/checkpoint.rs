@@ -7,8 +7,10 @@
 //! history entry it came from, numbered the way `rein__thread_read` numbers
 //! them, so an agent can read the original.
 //!
-//! Text is kept verbatim here (cut whole at a character boundary when long);
-//! the renderer masks credentials and escapes rein's tags when it puts the
+//! Every text is masked for credentials whole, before it is cut (path 9,
+//! [`super::mask`]): the record is journaled and returned structured by
+//! `rein__checkpoint_get`, so nothing a rendered block would hide may sit in
+//! it. The renderer masks once more and escapes rein's tags when it puts the
 //! checkpoint in front of a model.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,7 +23,9 @@ use rein_protocol::{
 };
 use serde_json::Value;
 
+use super::mask::{mask_all, mask_head, mask_tail};
 use crate::journal::WireEvent;
+use crate::mcp_server::Redactor;
 
 /// The person's last messages a checkpoint keeps.
 pub const MAX_REQUESTS: usize = 5;
@@ -67,15 +71,24 @@ pub struct HistoryRef {
 }
 
 /// Builds the checkpoint of `events` (the thread's journal, in order) over
-/// `history` (its readable history). Workflow is left for the caller.
+/// `history` (its readable history), masking every text with `redactor`.
+/// Workflow is left for the caller.
 pub fn build(
     events: &[WireEvent],
     history: &[HistoryRef],
     workspace: &str,
+    redactor: Option<&Redactor>,
 ) -> (Checkpoint, CompactionCovers) {
-    let positions: HashMap<&str, u32> = history
+    // Keyed by turn and id: some providers reuse a tool call's id across
+    // turns, and the history numbers each turn's own.
+    let positions: HashMap<(&str, &str), u32> = history
         .iter()
-        .map(|entry| (entry.item_id.as_str(), entry.position))
+        .map(|entry| {
+            (
+                (entry.turn_id.as_str(), entry.item_id.as_str()),
+                entry.position,
+            )
+        })
         .collect();
     // The newest entry of each kept turn: what a plan or a turn's change
     // list cites, since neither is an entry of its own.
@@ -86,7 +99,7 @@ pub fn build(
     }
 
     let mut user: Vec<(u32, String)> = Vec::new();
-    let mut tools: BTreeMap<String, (u32, ToolCall)> = BTreeMap::new();
+    let mut tools: BTreeMap<(TurnId, String), (u32, ToolCall)> = BTreeMap::new();
     let mut plan: Option<CheckpointPlan> = None;
     let mut turn_changes: Vec<(u32, &rein_protocol::FsTurnFile)> = Vec::new();
     let mut approvals: Vec<(String, TurnId, ApprovalKind, String, Vec<String>)> = Vec::new();
@@ -98,6 +111,7 @@ pub fn build(
         match &wire.event {
             Event::TurnStarted { turn_id, .. } => last_turn = Some(turn_id),
             Event::ItemCompleted {
+                turn_id,
                 item:
                     Item::Message {
                         item_id,
@@ -107,18 +121,23 @@ pub fn build(
                     },
                 ..
             } => {
-                if let Some(position) = positions.get(item_id.as_str()) {
-                    user.push((*position, text.clone()));
+                if let Some(position) = positions.get(&(turn_id.as_str(), item_id.as_str())) {
+                    user.push((*position, mask_head(text, redactor, usize::MAX)));
                 }
             }
-            Event::ToolCall { tool_call, .. }
+            Event::ToolCall {
+                turn_id, tool_call, ..
+            }
             | Event::ItemCompleted {
+                turn_id,
                 item: Item::ToolCall { tool_call, .. },
                 ..
             } => {
-                if let Some(position) = positions.get(tool_call.tool_call_id.as_str()) {
+                if let Some(position) =
+                    positions.get(&(turn_id.as_str(), tool_call.tool_call_id.as_str()))
+                {
                     tools.insert(
-                        tool_call.tool_call_id.clone(),
+                        (turn_id.clone(), tool_call.tool_call_id.clone()),
                         (*position, tool_call.clone()),
                     );
                 }
@@ -131,7 +150,11 @@ pub fn build(
                         steps: entries
                             .iter()
                             .map(|step| CheckpointStep {
-                                text: cut_to_bytes(step.content.trim(), STEP_BYTES).to_owned(),
+                                text: cut_to_bytes(
+                                    mask_all(&step.content, redactor).trim(),
+                                    STEP_BYTES,
+                                )
+                                .to_owned(),
                                 status: step.status.clone(),
                             })
                             .collect(),
@@ -180,8 +203,8 @@ pub fn build(
 
     let requests = requests(&user);
     let constraints = constraints(&user);
-    let files = files(&tools, &turn_changes, workspace);
-    let errors = errors(&tools);
+    let files = files(&tools, &turn_changes, workspace, redactor);
+    let errors = errors(&tools, redactor);
     // Only the newest turn's open asks still wait: an older one was dropped
     // by a restart or a session that ended.
     let last_src = history
@@ -204,7 +227,7 @@ pub fn build(
             pending
                 .questions
                 .extend(texts.into_iter().map(|text| CheckpointText {
-                    text: cut_to_bytes(text.trim(), PENDING_BYTES).to_owned(),
+                    text: cut_to_bytes(mask_all(&text, redactor).trim(), PENDING_BYTES).to_owned(),
                     src,
                 }));
         } else {
@@ -217,7 +240,7 @@ pub fn build(
             };
             pending.approvals.push(format!(
                 "{label}: {}",
-                cut_to_bytes(prompt.trim(), PENDING_BYTES)
+                cut_to_bytes(mask_all(&prompt, redactor).trim(), PENDING_BYTES)
             ));
         }
     }
@@ -406,9 +429,11 @@ fn files(
     tools: &[(u32, ToolCall)],
     turn_changes: &[(u32, &rein_protocol::FsTurnFile)],
     workspace: &str,
+    redactor: Option<&Redactor>,
 ) -> Vec<CheckpointFile> {
     let mut by_path: HashMap<String, CheckpointFile> = HashMap::new();
     let mut touch = |path: String, role: CheckpointFileRole, src: u32, adds: u32, dels: u32| {
+        let path = mask_all(&path, redactor);
         let file = by_path
             .entry(path.clone())
             .or_insert_with(|| CheckpointFile {
@@ -542,11 +567,13 @@ fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
-fn errors(tools: &[(u32, ToolCall)]) -> Vec<CheckpointError> {
-    struct Run {
-        failing: Option<CheckpointError>,
+fn errors(tools: &[(u32, ToolCall)], redactor: Option<&Redactor>) -> Vec<CheckpointError> {
+    struct Run<'a> {
+        /// The latest failing run: its call, command and where it was.
+        failing: Option<(&'a ToolCall, String, u32)>,
+        first_src: u32,
     }
-    let mut heads: HashMap<String, Run> = HashMap::new();
+    let mut heads: HashMap<String, Run<'_>> = HashMap::new();
     for (src, call) in tools {
         if !is_command(call) {
             continue;
@@ -558,30 +585,50 @@ fn errors(tools: &[(u32, ToolCall)]) -> Vec<CheckpointError> {
         if head.is_empty() {
             continue;
         }
-        let run = heads.entry(head).or_insert(Run { failing: None });
+        let run = heads.entry(head).or_insert(Run {
+            failing: None,
+            first_src: *src,
+        });
         match call.status {
             ToolCallStatus::Completed => run.failing = None,
             ToolCallStatus::Failed => {
-                let output = call.output.as_deref().unwrap_or_default();
-                let first_src = run.failing.as_ref().map_or(*src, |error| error.first_src);
-                run.failing = Some(CheckpointError {
-                    command: cut_to_bytes(&command, ERROR_LINE_BYTES).to_owned(),
-                    line: error_line(output),
-                    tail: tail(output.trim_end(), ERROR_TAIL_BYTES).to_owned(),
-                    status: "unresolved".into(),
-                    first_src,
-                    last_src: *src,
-                });
+                if run.failing.is_none() {
+                    run.first_src = *src;
+                }
+                run.failing = Some((call, command, *src));
             }
             // A refused or still-running call says nothing about the command.
             ToolCallStatus::Denied | ToolCallStatus::Running => {}
         }
     }
-    let mut errors: Vec<CheckpointError> =
-        heads.into_values().filter_map(|run| run.failing).collect();
-    errors.sort_by_key(|error| std::cmp::Reverse(error.last_src));
-    errors.truncate(MAX_ERRORS);
-    errors
+    let mut failing: Vec<(&ToolCall, String, u32, u32)> = heads
+        .into_values()
+        .filter_map(|run| {
+            run.failing
+                .map(|(call, command, last)| (call, command, run.first_src, last))
+        })
+        .collect();
+    failing.sort_by_key(|(_, _, _, last)| std::cmp::Reverse(*last));
+    failing.truncate(MAX_ERRORS);
+    // Only the kept ones are masked, each whole before it is cut.
+    failing
+        .into_iter()
+        .map(|(call, command, first_src, last_src)| {
+            let output = mask_tail(
+                call.output.as_deref().unwrap_or_default(),
+                redactor,
+                usize::MAX,
+            );
+            CheckpointError {
+                command: cut_to_bytes(&mask_all(&command, redactor), ERROR_LINE_BYTES).to_owned(),
+                line: error_line(&output),
+                tail: tail(&output, ERROR_TAIL_BYTES).to_owned(),
+                status: "unresolved".into(),
+                first_src,
+                last_src,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -741,7 +788,7 @@ pub(crate) mod tests {
         }
 
         pub fn build(&self) -> (Checkpoint, CompactionCovers) {
-            build(&self.events, &self.history, "/work/repo")
+            build(&self.events, &self.history, "/work/repo", None)
         }
     }
 
@@ -989,5 +1036,53 @@ pub(crate) mod tests {
         assert!(checkpoint.plan.is_none());
         assert_eq!(checkpoint.errors.len(), 1);
         assert_eq!(checkpoint.errors[0].command, "cargo test -p parser");
+    }
+
+    /// A value only `detect` knows (no forge shape, no secret card) never
+    /// reaches the record: the error's command, line and tail, and the
+    /// person's request, are masked whole before they are cut.
+    #[test]
+    fn detect_only_values_never_reach_the_record() {
+        use crate::compaction::mask::tests::{fake_key, fake_password};
+        let password = fake_password();
+        let key = fake_key("AKIA");
+        let mut script = Script::default();
+        script.user(&format!("Deploy with password = \"{password}\" please."));
+        script.bash(
+            "a",
+            &format!("AWS_KEY={key} ./deploy.sh"),
+            false,
+            &format!("connecting\npassword: {password}\nerror: access denied for {key}"),
+        );
+        let (checkpoint, _) = script.build();
+        let shown = serde_json::to_string(&checkpoint).unwrap();
+        assert!(!shown.contains(&password), "{shown}");
+        assert!(!shown.contains(&key), "{shown}");
+        let error = &checkpoint.errors[0];
+        assert!(error.tail.contains("connecting"), "{:?}", error);
+        assert!(
+            error.line.starts_with("error: access denied"),
+            "{:?}",
+            error
+        );
+    }
+
+    /// A provider that reuses a tool call's id in a later turn keeps both
+    /// calls apart, each cited at its own entry.
+    #[test]
+    fn a_tool_id_reused_across_turns_keeps_both_calls() {
+        let mut script = Script::default();
+        script.user("first");
+        script.bash("call_1", "make lint", false, "error: lint failed");
+        script.user("second");
+        script.bash("call_1", "make test", false, "error: test failed");
+        let (checkpoint, _) = script.build();
+        let mut errors: Vec<_> = checkpoint
+            .errors
+            .iter()
+            .map(|error| (error.command.as_str(), error.last_src))
+            .collect();
+        errors.sort();
+        assert_eq!(errors, vec![("make lint", 2), ("make test", 4)]);
     }
 }

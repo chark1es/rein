@@ -739,7 +739,7 @@ async fn a_hung_native_compaction_falls_back_at_its_deadline() {
     let manager = open_test_manager(harness, host.clone()).await;
     manager.set_overflow_compact_deadline(Duration::from_millis(200));
     let mut events = manager.subscribe();
-    manager
+    let created = manager
         .create_thread(new_thread(host, dir.path(), "my request"))
         .await
         .unwrap();
@@ -758,5 +758,51 @@ async fn a_hung_native_compaction_falls_back_at_its_deadline() {
     let seen = watch_turn(&mut events).await;
     assert_eq!(seen.status, Some(TurnStatus::Completed), "{seen:?}");
     assert_eq!((seen.turns, seen.notes), (1, 1), "{seen:?}");
+    // The hung compaction's row ended failed when the fallback took the
+    // turn (ADR-245): it does not say "Compacting…" for good.
+    let journaled = manager
+        .inner
+        .journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .unwrap();
+    let records = super::super::checkpoints::visible_records(&journaled);
+    let harness = records
+        .iter()
+        .find(|record| record.owner == rein_protocol::CompactionOwner::Harness)
+        .expect("the harness's record");
+    assert_eq!(harness.status, rein_protocol::CompactionStatus::Failed);
+    assert!(harness.ended_at.is_some());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.status != rein_protocol::CompactionStatus::Running),
+        "{records:?}"
+    );
     manager.shutdown().await;
+}
+
+/// A retry after a compaction cut the context (a new memory session key)
+/// gets its own memory budget; a retry under the same key shares the first,
+/// however long ago it started.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_a_cut_gets_its_own_memory_budget() {
+    let dispatch = TurnDispatch::new_for_work(
+        TurnId::new("turn_memory"),
+        rein_harness::UserInput {
+            text: "go".into(),
+            attachments: Vec::new(),
+        },
+        None,
+        None,
+    );
+    let budget = Duration::from_millis(150);
+    let first = dispatch.memory_deadline(budget, "thread:boot:0");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    // The same key: the deadline that already passed.
+    assert_eq!(dispatch.memory_deadline(budget, "thread:boot:0"), first);
+    // A compaction moved the epoch: a whole new budget from now.
+    let after_cut = dispatch.memory_deadline(budget, "thread:boot:1");
+    assert_eq!(after_cut, tokio::time::Instant::now() + budget);
+    assert!(after_cut > first);
 }

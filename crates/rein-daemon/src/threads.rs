@@ -2884,14 +2884,16 @@ struct TurnDispatch {
     /// again on the same session: like a recovered retry, it keeps the
     /// original pre-turn checkpoint.
     native_compacted: AtomicBool,
-    /// The one memory deadline this turn has (ADR-087), set by whichever
-    /// retrieval runs first: a fresh session's native instructions or the
-    /// prompt's block. The other uses what is left of it, never a new one.
+    /// The memory deadline this turn has (ADR-087) for one memory session
+    /// key, set by whichever retrieval runs first: a fresh session's native
+    /// instructions or the prompt's block. The other uses what is left of
+    /// it, never a new one. A retry under a new key (a compaction cut the
+    /// context, so core and the index go again) starts its own.
     ///
     /// The block itself is never stored on the dispatch: it is composed onto
     /// the text the adapter receives, at the write, so a retried or parked
     /// prompt is never sent with a stale block.
-    memory_deadline: std::sync::OnceLock<tokio::time::Instant>,
+    memory_deadline: std::sync::Mutex<Option<(String, tokio::time::Instant)>>,
     /// The journaled id of the user message this turn's prompt was recorded as.
     ///
     /// A message promoted from the queue was journaled under the turn that was
@@ -3440,7 +3442,7 @@ impl TurnDispatch {
             recovery_noted: AtomicBool::new(false),
             native_compact_tried: AtomicBool::new(false),
             native_compacted: AtomicBool::new(false),
-            memory_deadline: std::sync::OnceLock::new(),
+            memory_deadline: std::sync::Mutex::new(None),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
             recover_pause: std::sync::Mutex::new(None),
@@ -3491,12 +3493,22 @@ impl TurnDispatch {
         self.handoff_applied.store(true, Ordering::SeqCst);
     }
 
-    /// The instant this turn's memory retrieval must be done by: started by
-    /// the first retrieval (`budget` from then), shared by every later one.
-    fn memory_deadline(&self, budget: std::time::Duration) -> tokio::time::Instant {
-        *self
+    /// The instant this turn's memory retrieval for session key `key` must
+    /// be done by: started by the first retrieval under that key (`budget`
+    /// from then), shared by every later one under it.
+    fn memory_deadline(&self, budget: std::time::Duration, key: &str) -> tokio::time::Instant {
+        let mut slot = self
             .memory_deadline
-            .get_or_init(|| tokio::time::Instant::now() + budget)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((held, deadline)) if held == key => *deadline,
+            _ => {
+                let deadline = tokio::time::Instant::now() + budget;
+                *slot = Some((key.to_owned(), deadline));
+                deadline
+            }
+        }
     }
 
     /// The most autonomy this turn may run with, when its sender named one.
@@ -6183,6 +6195,17 @@ impl ThreadRecord {
         // A fresh session mints a fresh tool token, so whatever this one had
         // is no longer owed.
         self.mcp_token_revoked = false;
+        // A `/compact` asked of this session after a refusal ends with it: a
+        // later session's compaction is not an overflow, and a later refusal
+        // may ask again (ADR-245).
+        if self
+            .compaction
+            .overflow
+            .as_ref()
+            .is_some_and(|armed| armed.generation == generation)
+        {
+            self.compaction.overflow = None;
+        }
         if self.handoff_satisfied_by == Some(generation) {
             // The session that held a native fork's copy is gone. The durable
             // `handoff_pending` now belongs to the next startup.
@@ -11210,10 +11233,10 @@ impl ThreadManager {
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
         record.suggested_prompt = None;
-        // A checkpoint still owed describes the cut conversation (ADR-245).
-        record.compaction.owed = None;
+        // A checkpoint still owed, or still being built, describes the cut
+        // conversation (ADR-245).
+        record.compaction.rewound();
         record.meta.instructions.checkpoint_owed = None;
-        record.compaction.fresh = None;
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -20563,6 +20586,10 @@ impl Inner {
             refuse_dropped_approvals(record.meta.thread_id.clone(), session, refused);
         }
         wire.extend(record.close_open_tools(now));
+        // Nor a compaction (ADR-245): one still running in the turn ends
+        // with it, and an ACP agent's advertised `/compact` turn is recorded.
+        let failure = error.as_ref().map(|error| error.message.clone());
+        wire.extend(self.end_turn_compaction(record, turn_id, status, failure.as_deref(), now));
         let mut domain = Vec::new();
         // A transport death noted while the turn ran is part of the turn's one
         // row: merged into the settlement's own transport failure, published on
@@ -23122,7 +23149,11 @@ impl Inner {
             {
                 active.model = model;
             }
-            if dispatch.handoff_applied() || !record.needs_history_handoff() {
+            // A `/` command is the harness's: the history a fresh session
+            // owes (and the checkpoint ahead of it) waits for the next plain
+            // prompt, which also keeps the command at the start of what the
+            // harness reads.
+            if dispatch.handoff_applied() || !record.needs_history_handoff() || !plain {
                 (None, memory_request, instruction_request)
             } else {
                 let thread_id = record.meta.thread_id.clone();
@@ -23153,7 +23184,10 @@ impl Inner {
         // it.
         let memory = match (memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                let deadline = dispatch.memory_deadline(source.budget());
+                // Keyed by the session key the request was read for: a retry
+                // after a compaction cut the context (a new key) gets its own
+                // budget, a retry in the same one shares the first.
+                let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
                 if tokio::time::Instant::now() >= deadline {
                     None
                 } else {
@@ -23178,8 +23212,12 @@ impl Inner {
         };
         // A checkpoint a daemon restart left owed (ADR-245) is read back
         // from the journal before the bundle's slots are filled.
+        // One still being built in the background is waited for (bounded),
+        // or built now, so a queued prompt or an overflow retry never goes
+        // out ahead of it.
         if self.checkpoints_on() && bundle::is_plain(&dispatch.original_text()) {
             self.restore_owed_checkpoint(&handle).await;
+            self.ensure_owed_checkpoint(&handle).await;
         }
         // An owed memory nudge goes only where memory reaches this thread's
         // agent (ADR-246): the check its tools and retrieval make.

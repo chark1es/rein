@@ -19,6 +19,7 @@
 //! do not depend on the switch.
 
 pub mod checkpoint;
+pub mod mask;
 pub mod render;
 
 use std::path::{Path, PathBuf};
@@ -76,6 +77,24 @@ pub struct ThreadCompaction {
     /// The harness's own `/compact`, asked for after the provider refused a
     /// turn's prompt as too long (Claude Code), still running.
     pub overflow: Option<OverflowCompact>,
+    /// The latest record that cut the conversation (a completed harness
+    /// compaction, or a rein fresh session): what the memory nudge's epoch
+    /// moves with. A failed or stopped attempt cuts nothing.
+    pub last_cut: Option<String>,
+    /// The checkpoint being built in the background for a completed harness
+    /// compaction: its record id, and a gate the builder holds until it is
+    /// done, so the next plain message can wait for it.
+    pub building: Option<(String, Arc<tokio::sync::Mutex<()>>)>,
+    /// The record whose checkpoint was last journaled, so a build the next
+    /// message did itself and the background one record it once.
+    pub published: Option<String>,
+    /// Bumped by every rewind: a checkpoint built before one describes a
+    /// conversation that is gone, and is not published.
+    pub rewinds: u64,
+    /// The turn the live session last reported a compaction in: an
+    /// advertised `/compact` turn on an ACP agent that reported none is
+    /// recorded by rein when it ends.
+    pub reported_turn: Option<rein_protocol::TurnId>,
 }
 
 /// A native compaction rein asked for because a prompt did not fit: the
@@ -120,9 +139,19 @@ impl ThreadCompaction {
     /// moot (the fresh session gets its own).
     pub fn conversation_replaced(&mut self) {
         self.owed = None;
+        self.building = None;
         self.running = None;
         self.overflow = None;
         self.cut = false;
+    }
+
+    /// The conversation was rewound: a checkpoint owed or being built
+    /// describes turns that are gone.
+    pub fn rewound(&mut self) {
+        self.owed = None;
+        self.building = None;
+        self.fresh = None;
+        self.rewinds = self.rewinds.wrapping_add(1);
     }
 }
 
@@ -155,26 +184,29 @@ pub fn checkpoint_pr(brief: Option<&ThreadPullRequestBrief>) -> Option<Checkpoin
 }
 
 /// The checkout as git sees it: branch, short head and whether anything is
-/// uncommitted. Bounded by [`GIT_WAIT`]; whatever git does not answer stays
-/// empty.
+/// uncommitted. The three questions run at once under one [`GIT_WAIT`]
+/// deadline; whatever git has not answered by then stays empty.
 pub async fn workflow(workspace: &str, pr: Option<CheckpointPr>) -> CheckpointWorkflow {
     let dir = Path::new(workspace);
-    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .filter(|branch| branch != "HEAD");
-    let head = git(dir, &["rev-parse", "--short", "HEAD"]).await;
-    let dirty = git(dir, &["status", "--porcelain", "--untracked-files=no"])
-        .await
-        .is_some_and(|status| !status.is_empty());
+    let deadline = tokio::time::Instant::now() + GIT_WAIT;
+    let (branch, head, status) = tokio::join!(
+        git(dir, &["rev-parse", "--abbrev-ref", "HEAD"], deadline),
+        git(dir, &["rev-parse", "--short", "HEAD"], deadline),
+        git(
+            dir,
+            &["status", "--porcelain", "--untracked-files=no"],
+            deadline
+        ),
+    );
     CheckpointWorkflow {
-        branch,
+        branch: branch.filter(|branch| branch != "HEAD"),
         head,
-        dirty,
+        dirty: status.is_some_and(|status| !status.is_empty()),
         pr,
     }
 }
 
-async fn git(dir: &Path, args: &[&str]) -> Option<String> {
+async fn git(dir: &Path, args: &[&str], deadline: tokio::time::Instant) -> Option<String> {
     let mut command = tokio::process::Command::new(crate::worktrees::git::program());
     command
         .args(crate::worktrees::git::NO_MONITOR_CONFIG)
@@ -185,7 +217,7 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(GIT_WAIT, command.output())
+    let output = tokio::time::timeout_at(deadline, command.output())
         .await
         .ok()?
         .ok()?;

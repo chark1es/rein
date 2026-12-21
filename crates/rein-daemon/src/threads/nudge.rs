@@ -11,9 +11,11 @@
 //!   was turned on, or when the daemon restarted, waits for the next epoch.
 //! - **Epoch**: what every compaction moves on: the thread's memory epoch
 //!   (a harness's compaction, an overflow) together with its latest
-//!   compaction record (also rein's fresh sessions). A note owed to an
-//!   epoch that ended before a plain prompt came is dropped: the compaction
-//!   already happened (an accepted gap, F24; the checkpoint still lands).
+//!   compaction that cut the conversation (also rein's fresh sessions). A
+//!   failed or stopped compaction cut nothing, so it keeps the epoch and an
+//!   owed note. A note owed to an epoch that ended before a plain prompt came
+//!   is dropped: the compaction already happened (an accepted gap, F24; the
+//!   checkpoint still lands).
 //! - **Delivery**: the bundle's note slot (ADR-243), only on a plain prompt
 //!   (never a steer, which never reaches the bundle, or a `/` command), and
 //!   it counts as sent only once the harness took the prompt. It never
@@ -127,7 +129,7 @@ pub(super) fn epoch_of(record: &ThreadRecord) -> u64 {
     // number for the life of the daemon, which is as long as this state.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     record.memory_epoch.hash(&mut hasher);
-    record.compaction.last_id.hash(&mut hasher);
+    record.compaction.last_cut.hash(&mut hasher);
     hasher.finish()
 }
 

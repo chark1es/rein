@@ -6,8 +6,10 @@
 //!
 //! - **What is indexed**: the person's and the agent's messages, and every
 //!   finished tool call as its name, summary, file path and the last 4 KB of
-//!   its output. Each is redacted with the daemon's [`Redactor`] before it
-//!   is indexed, so a credential is never a searchable term. Each row is one
+//!   its output. Each is masked whole before it is cut and indexed (the
+//!   daemon's [`Redactor`], `detect` and the live-secret check,
+//!   [`crate::compaction::mask`]), so a credential is never a searchable term
+//!   and never in a snippet or an entry read back. Each row is one
 //!   history entry, named by its turn and item id (a message's item id, a
 //!   tool call's id) and the journal sequence that last changed it, with its
 //!   role and kind (`message`, `tool`, `error` for a failed or denied call,
@@ -27,7 +29,9 @@
 //!   before a search of a thread that is behind. A backfill indexes every
 //!   thread once when the Labs switch is turned on; it resumes from its
 //!   cursor and from each thread's `indexed_seq`. An error is logged and
-//!   skipped: the journal never waits on the index.
+//!   skipped: the journal never waits on the index. A batch's entries are
+//!   read and masked before its transaction opens, so the journal's one
+//!   writer waits only for the index rows themselves.
 //! - **Off**: Settings → Labs → Compaction checkpoints off stops indexing at
 //!   once, and the next daemon start drops the tables. Turning it on again
 //!   rebuilds them.
@@ -38,7 +42,7 @@
 //! or a message no provider accepted yet.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rein_memory::tokens::{self, Term};
@@ -49,6 +53,7 @@ use serde_json::Value;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use tokio::sync::Notify;
 
+use crate::compaction::mask::{mask_head, mask_tail};
 use crate::mcp_server::Redactor;
 
 /// The longest message text indexed, in bytes.
@@ -83,8 +88,10 @@ const REDACTOR_WAIT: std::time::Duration = std::time::Duration::from_millis(200)
 pub type RedactorSource = Arc<dyn Fn() -> Option<Arc<Redactor>> + Send + Sync>;
 /// Threads the backfill reads per page.
 const BACKFILL_PAGE: i64 = 50;
-/// Bumped when the tables change shape: a mismatch rebuilds them.
-const SCHEMA_VERSION: &str = "1";
+/// Bumped when the tables change shape or what is indexed changes: a
+/// mismatch rebuilds them. 2: every entry masked with `detect` and the live
+/// check too, so terms indexed by 1 are dropped.
+const SCHEMA_VERSION: &str = "2";
 /// The highest slot whose row ids still fit a signed 64-bit rowid.
 const MAX_SLOT: i64 = i32::MAX as i64;
 /// The most rows one thread can have.
@@ -204,33 +211,8 @@ pub struct IndexEntry {
     pub role: RecallRole,
     /// What it is.
     pub kind: RecallKind,
-    /// The redacted, bounded text that is indexed.
+    /// The masked, bounded text that is indexed.
     pub text: String,
-}
-
-fn redacted(text: &str, redactor: Option<&Redactor>) -> String {
-    match redactor {
-        Some(redactor) => redactor.redact(text),
-        None => rein_forge::redact(text),
-    }
-}
-
-/// The first `bytes` of `text`, cut at a character boundary.
-fn head(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// The last `bytes` of `text`, cut at a character boundary.
-fn tail(text: &str, bytes: usize) -> &str {
-    let mut start = text.len().saturating_sub(bytes);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
 }
 
 /// What a finished tool call is: an error when it failed or was denied, a
@@ -261,8 +243,8 @@ fn input_path(input: Option<&Value>) -> Option<&str> {
 }
 
 /// A finished tool call as recall shows it: its name and status, summary,
-/// the path it touched and the tail of its output, redacted before it is
-/// cut. `None` while it runs.
+/// the path it touched and the tail of its output, each masked whole before
+/// it is cut. `None` while it runs.
 pub fn tool_text(call: &ToolCall, redactor: Option<&Redactor>) -> Option<String> {
     let status = match call.status {
         ToolCallStatus::Running => return None,
@@ -270,25 +252,25 @@ pub fn tool_text(call: &ToolCall, redactor: Option<&Redactor>) -> Option<String>
         ToolCallStatus::Failed => "failed",
         ToolCallStatus::Denied => "denied",
     };
-    let mut text = format!("{} {status}", head(&redacted(&call.name, redactor), 120));
-    let summary = redacted(call.summary.trim(), redactor);
+    let mut text = format!("{} {status}", mask_head(&call.name, redactor, 120));
+    let summary = mask_head(call.summary.trim(), redactor, SUMMARY_BYTES);
     if !summary.is_empty() {
         text.push_str(": ");
-        text.push_str(head(&summary, SUMMARY_BYTES));
+        text.push_str(&summary);
     }
     if let Some(path) = input_path(call.input.as_ref())
         && !summary.contains(path)
     {
         text.push_str("\npath: ");
-        text.push_str(head(&redacted(path, redactor), 512));
+        text.push_str(&mask_head(path, redactor, 512));
     }
     if let Some(output) = call.output.as_deref() {
-        // Redacted whole, then cut: a cut never leaves half a credential.
-        let output = redacted(output, redactor);
-        let output = tail(output.trim_end(), OUTPUT_TAIL_BYTES);
+        // Masked whole (or a wide window of its end), then cut: a cut never
+        // leaves half a credential.
+        let output = mask_tail(output, redactor, OUTPUT_TAIL_BYTES);
         if !output.trim().is_empty() {
             text.push('\n');
-            text.push_str(output);
+            text.push_str(&output);
         }
     }
     Some(text)
@@ -315,8 +297,8 @@ pub fn entry_of(event: &Event, redactor: Option<&Redactor>) -> Option<IndexEntry
                 MessageRole::Assistant => RecallRole::Assistant,
                 MessageRole::System => return None,
             };
-            let clean = redacted(text, redactor);
-            let clean = head(clean.trim(), MESSAGE_BYTES);
+            let clean = mask_head(text.trim(), redactor, MESSAGE_BYTES);
+            let clean = clean.trim();
             (!clean.is_empty()).then(|| IndexEntry {
                 turn_id: turn_id.clone(),
                 item_id: item_id.clone(),
@@ -510,7 +492,7 @@ pub struct RecallEntry {
     pub role: &'static str,
     /// For activity: `tool`, `error` or `file`.
     pub kind: Option<&'static str>,
-    /// The entry's text, not yet redacted for output.
+    /// The entry's text, masked (path 9).
     pub text: String,
 }
 
@@ -530,6 +512,9 @@ pub struct ThreadRecall {
     pool: SqlitePool,
     /// Indexing and searching are on (the Labs switch, with the tables made).
     on: AtomicBool,
+    /// Bumped by every switch change, at once: an enable that finishes its
+    /// table setup after a later disable sees it moved and stays off.
+    switched: AtomicU64,
     /// One indexing transaction at a time.
     write: tokio::sync::Mutex<()>,
     /// Threads whose turns completed and wait for the worker.
@@ -549,6 +534,7 @@ impl ThreadRecall {
         Arc::new(Self {
             pool,
             on: AtomicBool::new(false),
+            switched: AtomicU64::new(0),
             write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashSet::new()),
             wake: Arc::new(Notify::new()),
@@ -579,11 +565,12 @@ impl ThreadRecall {
         self.on.load(Ordering::SeqCst)
     }
 
-    /// At daemon start: with the switch on, make the tables and backfill;
-    /// with it off, drop them, so a later switch-on rebuilds from scratch.
-    pub async fn start(self: &Arc<Self>, enabled: bool) {
-        if enabled {
-            if let Err(error) = self.enable().await {
+    /// At daemon start: with the switch on (`switch` from [`Self::want_on`],
+    /// taken when the switch was read), make the tables and backfill; with it
+    /// off, drop them, so a later switch-on rebuilds from scratch.
+    pub async fn start(self: &Arc<Self>, switch: Option<u64>) {
+        if let Some(switch) = switch {
+            if let Err(error) = self.enable_for(switch).await {
                 tracing::warn!(%error, "could not open the thread recall index; recall stays off");
             }
         } else if let Err(error) = self.drop_unless_on().await {
@@ -594,14 +581,34 @@ impl ThreadRecall {
     /// Turns indexing on: the tables are made if missing, then every thread
     /// is backfilled in the background.
     pub async fn enable(self: &Arc<Self>) -> Result<(), sqlx::Error> {
-        self.ensure_schema(true).await?;
+        let switch = self.want_on();
+        self.enable_for(switch).await
+    }
+
+    /// Records, at once, that the switch is now on, and answers the switch
+    /// change [`Self::enable_for`] finishes: a disable after this, even one
+    /// that comes while the tables are still being made, wins.
+    pub fn want_on(&self) -> u64 {
+        self.switched.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Finishes the switch change `switch` ([`Self::want_on`]): the tables are
+    /// made, and recall turns on and starts indexing only if no later change
+    /// came meanwhile.
+    pub async fn enable_for(self: &Arc<Self>, switch: u64) -> Result<(), sqlx::Error> {
+        self.ensure_schema(Some(switch)).await?;
+        if !self.is_on() {
+            return Ok(());
+        }
         self.spawn_worker();
         self.spawn_backfill();
         Ok(())
     }
 
-    /// Turns indexing off now. The tables stay until the next start.
+    /// Turns indexing off now. The tables stay until the next start. An
+    /// enable still making the tables stays off.
     pub fn disable(&self) {
+        self.switched.fetch_add(1, Ordering::SeqCst);
         self.on.store(false, Ordering::SeqCst);
         self.pending
             .lock()
@@ -610,9 +617,10 @@ impl ThreadRecall {
     }
 
     /// Makes the tables (rebuilding them when their shape changed) and,
-    /// with `turn_on`, turns recall on under the same lock, so a drop at
-    /// start cannot land between the two.
-    async fn ensure_schema(&self, turn_on: bool) -> Result<(), sqlx::Error> {
+    /// with `turn_on`, turns recall on under the same lock (so a drop at
+    /// start cannot land between the two), if the switch has not changed
+    /// since that enable was asked for.
+    async fn ensure_schema(&self, turn_on: Option<u64>) -> Result<(), sqlx::Error> {
         let _write = self.write.lock().await;
         // An error means no table yet.
         let version: Option<String> =
@@ -638,7 +646,9 @@ impl ThreadRecall {
         .bind(SCHEMA_VERSION)
         .execute(&self.pool)
         .await?;
-        if turn_on {
+        if let Some(switch) = turn_on
+            && self.switched.load(Ordering::SeqCst) == switch
+        {
             self.on.store(true, Ordering::SeqCst);
         }
         Ok(())
@@ -813,15 +823,23 @@ impl ThreadRecall {
             if !self.is_on() {
                 return Ok(false);
             }
+            // One indexing pass at a time (this lock is the index's own, not
+            // the database's): the batch read below stays the batch written.
             let _write = self.write.lock().await;
+            // Read and masked before the transaction: the journal's one
+            // writer waits only for the index rows themselves.
+            let batch = read_batch(&self.pool, thread_id, redactor.as_deref()).await?;
+            if !self.is_on() {
+                return Ok(false);
+            }
             let mut conn = self.pool.acquire().await?;
             // The write lock up front: a deferred BEGIN that later writes can
             // fail with "database is locked" despite the busy timeout.
             sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-            match index_batch(&mut conn, thread_id, redactor.as_deref()).await {
-                Ok(more) => {
+            match write_batch(&mut conn, thread_id, &batch).await {
+                Ok(written) => {
                     sqlx::query("COMMIT").execute(&mut *conn).await?;
-                    if !more {
+                    if !written || !batch.more {
                         return Ok(true);
                     }
                 }
@@ -895,8 +913,22 @@ impl ThreadRecall {
         kind: Option<RecallKind>,
         candidates: usize,
     ) -> Result<Vec<RawHit>, sqlx::Error> {
+        Ok(self.search_page(threads, query, kind, candidates).await?.0)
+    }
+
+    /// [`Self::search`], also answering whether any pass stopped at
+    /// `candidates` (more matches may exist past it).
+    pub async fn search_page(
+        &self,
+        threads: &[ThreadId],
+        query: &Query,
+        kind: Option<RecallKind>,
+        candidates: usize,
+    ) -> Result<(Vec<RawHit>, bool), sqlx::Error> {
         let mut hits: Vec<RawHit> = Vec::new();
+        let mut capped = false;
         let candidates = i64::try_from(candidates.max(1)).unwrap_or(i64::MAX);
+        let full = |found: usize| i64::try_from(found).unwrap_or(i64::MAX) >= candidates;
         for thread_id in threads {
             let Some(slot) = slot_of(&self.pool, thread_id).await? else {
                 continue;
@@ -905,14 +937,16 @@ impl ThreadRecall {
                 .search_slot(thread_id, slot, &query.all, kind, candidates, true)
                 .await?;
             let found = all.len();
+            capped |= full(found);
             hits.extend(all);
             if let Some(any) = &query.any
-                && i64::try_from(found).unwrap_or(i64::MAX) < candidates
+                && !full(found)
             {
-                for hit in self
+                let some = self
                     .search_slot(thread_id, slot, any, kind, candidates, false)
-                    .await?
-                {
+                    .await?;
+                capped |= full(some.len());
+                for hit in some {
                     if !hits.iter().any(|seen| {
                         seen.thread_id == hit.thread_id
                             && seen.turn_id == hit.turn_id
@@ -923,7 +957,7 @@ impl ThreadRecall {
                 }
             }
         }
-        Ok(hits)
+        Ok((hits, capped))
     }
 
     async fn search_slot(
@@ -1006,12 +1040,71 @@ async fn slot_of(pool: &SqlitePool, thread_id: &ThreadId) -> Result<Option<i64>,
         .await
 }
 
-/// One indexing transaction's work: up to [`BATCH`] journal rows of
-/// `thread_id` past its `indexed_seq`. Answers whether more may follow.
-async fn index_batch(
-    conn: &mut SqliteConnection,
+/// One batch of a thread's journal, read and masked, ready to index.
+struct Batch {
+    /// Where the thread was indexed to when the batch was read.
+    from_seq: i64,
+    /// The last journal row the batch read (indexed or not).
+    to_seq: i64,
+    /// The entries, with the row each came from.
+    entries: Vec<(i64, IndexEntry)>,
+    /// More rows may follow.
+    more: bool,
+}
+
+/// Reads up to [`BATCH`] journal rows of `thread_id` past its `indexed_seq`
+/// and builds their entries (masked), outside any transaction.
+async fn read_batch(
+    pool: &SqlitePool,
     thread_id: &ThreadId,
     redactor: Option<&Redactor>,
+) -> Result<Batch, sqlx::Error> {
+    let from_seq: i64 =
+        sqlx::query_scalar("SELECT indexed_seq FROM daemon_recall_threads WHERE thread_id = ?")
+            .bind(thread_id.as_str())
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(0);
+    let rows = sqlx::query(
+        "SELECT seq, event_json FROM daemon_wire_events
+         WHERE thread_id = ? AND seq > ?
+           AND json_extract(event_json, '$.type') IN ('item_completed', 'tool_call')
+         ORDER BY seq ASC LIMIT ?",
+    )
+    .bind(thread_id.as_str())
+    .bind(from_seq)
+    .bind(BATCH)
+    .fetch_all(pool)
+    .await?;
+    let more = i64::try_from(rows.len()).unwrap_or(i64::MAX) == BATCH;
+    let mut to_seq = from_seq;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let seq: i64 = row.try_get("seq")?;
+        let json: String = row.try_get("event_json")?;
+        to_seq = seq;
+        let Ok(event) = serde_json::from_str::<Event>(&json) else {
+            continue;
+        };
+        if let Some(entry) = entry_of(&event, redactor) {
+            entries.push((seq, entry));
+        }
+    }
+    Ok(Batch {
+        from_seq,
+        to_seq,
+        entries,
+        more,
+    })
+}
+
+/// One indexing transaction's work: `batch`'s rows written and the thread's
+/// `indexed_seq` moved past them. Answers whether they were (`false`: the
+/// index has no room for the thread, or it moved meanwhile).
+async fn write_batch(
+    conn: &mut SqliteConnection,
+    thread_id: &ThreadId,
+    batch: &Batch,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query("INSERT OR IGNORE INTO daemon_recall_threads (thread_id) VALUES (?)")
         .bind(thread_id.as_str())
@@ -1024,43 +1117,27 @@ async fn index_batch(
     .fetch_one(&mut *conn)
     .await?;
     let slot: i64 = row.try_get("slot")?;
-    let mut indexed_seq: i64 = row.try_get("indexed_seq")?;
+    let indexed_seq: i64 = row.try_get("indexed_seq")?;
     let mut next_n: i64 = row.try_get("next_n")?;
     if slot > MAX_SLOT {
         tracing::warn!(thread = %thread_id, "the recall index has no room for another thread");
         return Ok(false);
     }
-    let rows = sqlx::query(
-        "SELECT seq, event_json FROM daemon_wire_events
-         WHERE thread_id = ? AND seq > ?
-           AND json_extract(event_json, '$.type') IN ('item_completed', 'tool_call')
-         ORDER BY seq ASC LIMIT ?",
-    )
-    .bind(thread_id.as_str())
-    .bind(indexed_seq)
-    .bind(BATCH)
-    .fetch_all(&mut *conn)
-    .await?;
-    let more = i64::try_from(rows.len()).unwrap_or(i64::MAX) == BATCH;
-    for row in rows {
-        let seq: i64 = row.try_get("seq")?;
-        let json: String = row.try_get("event_json")?;
-        indexed_seq = seq;
-        let Ok(event) = serde_json::from_str::<Event>(&json) else {
-            continue;
-        };
-        let Some(entry) = entry_of(&event, redactor) else {
-            continue;
-        };
-        upsert(&mut *conn, slot, &mut next_n, seq, &entry).await?;
+    if indexed_seq != batch.from_seq {
+        // Indexed meanwhile (not expected under the index's own lock): the
+        // next pass reads from where it is now.
+        return Ok(false);
+    }
+    for (seq, entry) in &batch.entries {
+        upsert(&mut *conn, slot, &mut next_n, *seq, entry).await?;
     }
     sqlx::query("UPDATE daemon_recall_threads SET indexed_seq = ?, next_n = ? WHERE slot = ?")
-        .bind(indexed_seq)
+        .bind(batch.to_seq)
         .bind(next_n)
         .bind(slot)
         .execute(&mut *conn)
         .await?;
-    Ok(more)
+    Ok(true)
 }
 
 /// Writes one entry's row, replacing the one it had (a tool call indexed
@@ -1184,7 +1261,8 @@ mod tests {
 
     async fn recall_over(journal: &SqliteJournal) -> Arc<ThreadRecall> {
         let recall = ThreadRecall::new(journal.sql_pool().expect("sql journal").clone());
-        recall.ensure_schema(true).await.expect("schema");
+        let switch = recall.want_on();
+        recall.ensure_schema(Some(switch)).await.expect("schema");
         recall
     }
 
@@ -1638,5 +1716,99 @@ mod tests {
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
         assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 5_020);
+    }
+
+    /// Values only `detect` knows (a vendor key the forge rules miss, a
+    /// password assignment) are never indexed and never in an entry read
+    /// back for a snippet.
+    #[tokio::test]
+    async fn detect_only_secrets_are_neither_indexed_nor_read_back() {
+        use crate::compaction::mask::tests::{fake_key, fake_password};
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_d");
+        let key = fake_key("AKIA");
+        let password = fake_password();
+        journal
+            .append_wire(
+                &thread,
+                &[
+                    tool(
+                        "th_d",
+                        "t1",
+                        call(
+                            "c1",
+                            "Bash",
+                            ToolCallStatus::Failed,
+                            "deploy",
+                            Some(&format!(
+                                "using {key}\npassword = \"{password}\"\nerror: unauthorized"
+                            )),
+                        ),
+                    ),
+                    message(
+                        "th_d",
+                        "t1",
+                        "m1",
+                        MessageRole::User,
+                        &format!("my key is {key}, deploy fails unauthorized"),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        let recall = recall_over(&journal).await;
+        recall.catch_up(&thread, usize::MAX).await.unwrap();
+        assert!(search(&recall, &["th_d"], &key).await.is_empty());
+        assert!(
+            search(&recall, &["th_d"], &key["AKIA".len()..])
+                .await
+                .is_empty()
+        );
+        assert!(search(&recall, &["th_d"], &password).await.is_empty());
+        let hits = search(&recall, &["th_d"], "unauthorized").await;
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        for hit in hits {
+            let entry = recall.entry_at(hit.seq).await.unwrap().unwrap();
+            assert!(
+                !entry.text.contains(&key) && !entry.text.contains(&password),
+                "{}",
+                entry.text
+            );
+        }
+    }
+
+    /// A switch-off while an earlier switch-on is still making the tables
+    /// wins: recall stays off, no worker starts and nothing is indexed.
+    #[tokio::test]
+    async fn an_off_during_a_slow_enable_stays_off() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_race");
+        journal
+            .append_wire(
+                &thread,
+                &[message("th_race", "t1", "m1", MessageRole::User, "quokka")],
+            )
+            .await
+            .unwrap();
+        let recall = ThreadRecall::new(journal.sql_pool().unwrap().clone());
+        // The table setup waits for the index lock, as for a slow database.
+        let held = recall.write.lock().await;
+        let switch = recall.want_on();
+        let enabling = tokio::spawn({
+            let recall = Arc::clone(&recall);
+            async move { recall.enable_for(switch).await }
+        });
+        tokio::task::yield_now().await;
+        recall.disable();
+        drop(held);
+        enabling.await.unwrap().unwrap();
+        assert!(!recall.is_on());
+        assert!(!recall.worker.load(Ordering::SeqCst), "no worker started");
+        recall.queue(&thread);
+        assert!(!recall.catch_up(&thread, usize::MAX).await.unwrap());
+        assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 0);
+        // A later switch-on works.
+        recall.enable().await.unwrap();
+        assert!(recall.is_on());
     }
 }

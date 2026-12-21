@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use rein_protocol::ToolCall;
 
 use super::*;
+use crate::compaction::mask::mask_all;
 use crate::thread_recall::{
     self, MAX_ENTRIES, Query, RawHit, RecallEntries, RecallEntry, RecallHit, RecallKind,
     SEARCH_CATCH_UP_BATCHES, ThreadRecall,
@@ -27,6 +28,10 @@ const LINEAGE_DEPTH: usize = 8;
 /// Extra candidates a search asks the index for, beyond the limit, since
 /// some fall outside the calling thread's history.
 const CANDIDATE_FACTOR: usize = 4;
+
+/// The most candidates a search asks for per thread and pass, however many
+/// fall outside the history: it pages up to this before giving up.
+const MAX_CANDIDATES: usize = 2_000;
 
 impl Inner {
     /// The recall index while it is on.
@@ -72,13 +77,18 @@ impl ThreadManager {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Taken now, with the switch as read: a switch-off before the task
+        // runs wins.
+        let switch = enabled.then(|| recall.want_on());
         runtime.spawn(async move {
-            recall.start(enabled).await;
+            recall.start(switch).await;
         });
     }
 
     /// The Labs switch changed: on makes the tables if needed and starts the
     /// backfill; off stops indexing now (the tables go at the next start).
+    /// The change is recorded before this returns, so an on whose table
+    /// setup is still running when the switch goes off again stays off.
     pub(super) fn recall_switched(&self, enabled: bool) {
         let Some(recall) = self.inner.recall.get() else {
             return;
@@ -87,12 +97,13 @@ impl ThreadManager {
             recall.disable();
             return;
         }
+        let switch = recall.want_on();
         let recall = Arc::clone(recall);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         runtime.spawn(async move {
-            if let Err(error) = recall.enable().await {
+            if let Err(error) = recall.enable_for(switch).await {
                 tracing::warn!(%error, "could not turn the thread recall index on");
             }
         });
@@ -164,11 +175,23 @@ impl ThreadManager {
                 )
             })
             .collect();
-        let raw = recall
-            .search(&lineage, &query, kind, limit * CANDIDATE_FACTOR + 10)
-            .await
-            .map_err(|error| ManagerError::Internal(format!("thread search failed: {error}")))?;
-        let placed = place(raw, &positions, limit);
+        // The index ranks entries a rewind removed (or past a fork point)
+        // with the rest: candidates are asked for in growing pages until
+        // enough land in the history or the matches run out.
+        let mut candidates = limit * CANDIDATE_FACTOR + 10;
+        let placed = loop {
+            let (raw, capped) = recall
+                .search_page(&lineage, &query, kind, candidates)
+                .await
+                .map_err(|error| {
+                    ManagerError::Internal(format!("thread search failed: {error}"))
+                })?;
+            let placed = place(raw, &positions, limit);
+            if placed.len() >= limit || !capped || candidates >= MAX_CANDIDATES {
+                break placed;
+            }
+            candidates = (candidates * 4).min(MAX_CANDIDATES);
+        };
         let mut hits = Vec::with_capacity(placed.len());
         for (entry, hit) in placed {
             let text = match recall.entry_at(hit.seq).await {
@@ -232,17 +255,21 @@ impl ThreadManager {
             self.recall_tool_calls(thread_id, &tools).await
         };
         let redactor = self.inner.redactor.get().map(Arc::as_ref);
+        // Every entry's text is masked whole here (path 9): a message as the
+        // person or the agent wrote it can hold what the index never would.
         let entries = found
             .into_iter()
             .map(|(entry, message)| {
                 let (role, kind, text) = match message.message.role {
-                    MessageRole::User => ("user", None, message.message.text.clone()),
-                    MessageRole::Assistant => ("assistant", None, message.message.text.clone()),
+                    MessageRole::User => ("user", None, mask_all(&message.message.text, redactor)),
+                    MessageRole::Assistant => {
+                        ("assistant", None, mask_all(&message.message.text, redactor))
+                    }
                     MessageRole::System => {
                         let call = calls.get(&(message.turn_id.clone(), message.item_id.clone()));
                         let text = call
                             .and_then(|call| thread_recall::tool_text(call, redactor))
-                            .unwrap_or_else(|| message.message.text.clone());
+                            .unwrap_or_else(|| mask_all(&message.message.text, redactor));
                         let kind = call.map_or(RecallKind::Tool, thread_recall::tool_kind);
                         ("activity", Some(kind.as_str()), text)
                     }

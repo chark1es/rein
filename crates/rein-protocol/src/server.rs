@@ -2550,8 +2550,9 @@ pub enum Event {
     CompactionRecorded {
         /// Thread.
         thread_id: ThreadId,
-        /// Turn it ran in, when it ran in one (the row's place).
-        #[serde(default)]
+        /// Turn it ran in, when it ran in one (the row's place). Left out,
+        /// never `null`, when it ran in none, as the binding says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         turn_id: Option<TurnId>,
         /// The whole record.
@@ -2563,8 +2564,9 @@ pub enum Event {
     CompactionUpdated {
         /// Thread.
         thread_id: ThreadId,
-        /// Turn it ran in, when it ran in one.
-        #[serde(default)]
+        /// Turn it ran in, when it ran in one. Left out, never `null`, when
+        /// it ran in none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         turn_id: Option<TurnId>,
         /// The whole record.

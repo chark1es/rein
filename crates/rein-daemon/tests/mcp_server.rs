@@ -5455,3 +5455,83 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     );
     daemon.stop().await;
 }
+
+/// Labs → Compaction checkpoints (ADR-245/246): off, an agent is offered no
+/// `checkpoint_get` or `thread_search`, a call to either is refused, and
+/// `thread_read` refuses `entries`; on, all three answer.
+#[tokio::test]
+async fn recall_tools_follow_the_compaction_checkpoints_switch() {
+    let daemon = boot(None).await;
+    let repo = git_repo_with_remote();
+    daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, repo.path(), "first"))
+        .await
+        .expect("create");
+    let injections = wait_for_injection(&daemon.mcp, 1).await;
+    let token = injections
+        .iter()
+        .find(|injection| injection.endpoint.as_deref() == Some(daemon.mcp_url().as_str()))
+        .and_then(|injection| injection.token.clone())
+        .expect("a session token");
+    let client = http();
+    let url = daemon.mcp_url();
+    initialize(&client, &url, &token).await;
+    let refused =
+        |response: &Value| response["error"].is_object() || response["result"]["isError"] == true;
+
+    let tools = list_tools(&client, &url, &token).await;
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool == "rein__checkpoint_get" || tool == "rein__thread_search"),
+        "{tools:?}"
+    );
+    let checkpoint = call_tool(&client, &url, &token, "rein__checkpoint_get", json!({})).await;
+    assert!(refused(&checkpoint), "{checkpoint}");
+    let search = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_search",
+        json!({"query": "first"}),
+    )
+    .await;
+    assert!(refused(&search), "{search}");
+    let entries = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_read",
+        json!({"entries": [1]}),
+    )
+    .await;
+    assert!(refused(&entries), "{entries}");
+
+    daemon
+        .manager
+        .set_compaction_checkpoints(true)
+        .expect("switch on");
+    let tools = list_tools(&client, &url, &token).await;
+    for name in ["rein__checkpoint_get", "rein__thread_search"] {
+        assert!(tools.iter().any(|tool| tool == name), "{name}: {tools:?}");
+    }
+    let entries = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_read",
+        json!({"entries": [1]}),
+    )
+    .await;
+    assert_eq!(
+        entries["result"]["structuredContent"]["entries"][0]["text"], "first",
+        "{entries}"
+    );
+    let checkpoint = call_tool(&client, &url, &token, "rein__checkpoint_get", json!({})).await;
+    assert!(
+        checkpoint["result"]["structuredContent"]["checkpoint"].is_null(),
+        "no compaction yet: {checkpoint}"
+    );
+    daemon.stop().await;
+}

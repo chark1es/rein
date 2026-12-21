@@ -317,7 +317,8 @@ const ENTRY_CHARS: usize = 6_000;
 /// The most characters one `thread_read {entries}` call returns.
 const ENTRIES_CHARS: usize = 12_000;
 
-/// `thread_read {entries}`'s answer: each entry redacted, then cut. An entry
+/// `thread_read {entries}`'s answer: each entry masked whole (the redactor,
+/// `detect` and the live check, path 9), then cut. An entry
 /// cut short says how to read the rest; entries past the call's budget are
 /// listed as `remaining`.
 fn entries_value(found: &RecallEntries, redactor: &Redactor) -> Value {
@@ -329,7 +330,7 @@ fn entries_value(found: &RecallEntries, redactor: &Redactor) -> Value {
             remaining.push(entry.entry);
             continue;
         }
-        let clean = redactor.redact(&entry.text);
+        let clean = crate::compaction::mask::mask_all(&entry.text, Some(redactor));
         let mut chars = clean.chars();
         let text: String = chars.by_ref().take(ENTRY_CHARS.min(budget)).collect();
         let used = text.chars().count();
@@ -446,20 +447,6 @@ fn checkpoint_get_tool() -> ToolDefinition {
             "additionalProperties": false
         }),
     )
-}
-
-/// Every string inside `value`, redacted.
-fn redact_strings(value: &mut Value, redactor: &Redactor) {
-    match value {
-        Value::String(text) => *text = redactor.redact(text),
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| redact_strings(item, redactor)),
-        Value::Object(map) => map
-            .values_mut()
-            .for_each(|item| redact_strings(item, redactor)),
-        _ => {}
-    }
 }
 
 fn structured(text: impl Into<String>, value: Value) -> CallToolResult {
@@ -826,8 +813,11 @@ impl ToolProvider for AgentToolsProvider {
                     lines.join("\n")
                 };
                 let mut value = json!({ "hits": hits });
-                redact_strings(&mut value, &self.redactor);
-                Ok(structured(self.redactor.redact(&text), value))
+                crate::compaction::mask::mask_value(&mut value, Some(&*self.redactor));
+                Ok(structured(
+                    crate::compaction::mask::mask_all(&text, Some(&*self.redactor)),
+                    value,
+                ))
             }
             "checkpoint_get" => {
                 if !self.manager.compaction_checkpoints_enabled() {
@@ -865,9 +855,11 @@ impl ToolProvider for AgentToolsProvider {
                     };
                     return Ok(structured(text, json!({ "checkpoint": null })));
                 };
+                // Every string masked again (path 9): a record journaled
+                // before the builder masked its fields still holds them raw.
                 let mut checkpoint =
                     serde_json::to_value(&view.record.checkpoint).unwrap_or(Value::Null);
-                redact_strings(&mut checkpoint, &self.redactor);
+                crate::compaction::mask::mask_value(&mut checkpoint, Some(&*self.redactor));
                 let text = view.rendered.clone().unwrap_or_else(|| {
                     format!("Checkpoint {} has nothing to list.", view.record.id)
                 });
