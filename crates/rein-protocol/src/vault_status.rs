@@ -75,6 +75,10 @@ pub enum VaultSyncState {
     Offline,
     /// Something on this computer failed; retrying.
     Failed,
+    /// rein-connect refused some changes for an account limit (records,
+    /// deletes or edits this month); they wait here and go out once the
+    /// limit allows. Never shown as "Up to date" (final council C P1-16).
+    Limited,
 }
 
 /// Which kind of record an item is.

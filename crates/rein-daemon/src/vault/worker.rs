@@ -6,9 +6,12 @@
 //!    another revision, or a refused push, ends the round);
 //! 2. attaches `memory.db` to the signed-in `(relay, user)`: the first
 //!    account seeds every eligible row; another account detaches them;
-//! 3. keys: opens wraps from computers the person confirmed, claims the
-//!    account's first key when there is none, rotates after a computer left,
-//!    and wraps every held epoch for confirmed computers that lack it;
+//! 3. keys: follows the relay's epoch list (a reset retires the keys held, a
+//!    claim whose answer was lost is held), opens wraps from computers the
+//!    person confirmed, claims the account's first key when there is none,
+//!    rotates when rein-connect says a revoke asked for it (durable there,
+//!    so no daemon needs to have seen the computer leave), and wraps every
+//!    held epoch for confirmed computers that lack one from this computer;
 //! 4. pulls pages and applies each in one transaction (open, secret check,
 //!    merge, write, cursor); a record that does not open is set aside;
 //! 5. seals and pushes the outbox; a stale answer pulls and merges again.
@@ -17,7 +20,7 @@
 //! runs), a `SyncChanged{Vault}` notice, a sign-in, and every 5 minutes.
 //! Offline, it backs off from 30 s to 10 minutes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +70,11 @@ enum Round {
     SignedOut,
     NeedsUpdate,
     NoKey,
+    /// rein-connect refused some records for an account limit.
+    Limited(String),
+    /// Every pass ran and changes still wait (a burst, or stale pushes):
+    /// another round soon.
+    Pending,
     Offline(String),
     Failed(String),
 }
@@ -101,8 +109,6 @@ struct Live {
     last_synced_at: Option<DateTime<Utc>>,
     asks: Vec<VaultTrustAsk>,
     names: BTreeMap<String, String>,
-    known_devices: Option<BTreeSet<String>>,
-    memory_was_on: Option<bool>,
     switch_revision: Option<i64>,
 }
 
@@ -115,8 +121,6 @@ impl Default for Live {
             last_synced_at: None,
             asks: Vec::new(),
             names: BTreeMap::new(),
-            known_devices: None,
-            memory_was_on: None,
             switch_revision: None,
         }
     }
@@ -126,6 +130,8 @@ enum Pushed {
     Done,
     Again,
     NewEpoch,
+    /// Refused for an account limit; the records stay queued.
+    Limited(&'static str),
 }
 
 /// Vault sync for one daemon.
@@ -289,6 +295,13 @@ impl VaultService {
             Round::SignedOut => (VaultSyncState::SignedOut, None, PERIOD, false),
             Round::NeedsUpdate => (VaultSyncState::NeedsUpdate, None, PERIOD, false),
             Round::NoKey => (VaultSyncState::WaitingForKey, None, PERIOD, false),
+            // Never "Up to date" while records wait on a limit or a burst
+            // (final council C P1-16); the outbox is watched meanwhile.
+            Round::Limited(message) => (VaultSyncState::Limited, Some(message), PERIOD, true),
+            Round::Pending => {
+                *backoff = FIRST_BACKOFF;
+                (VaultSyncState::Syncing, None, FIRST_BACKOFF, true)
+            }
             Round::Offline(message) => {
                 let wait = *backoff;
                 *backoff = (*backoff * 2).min(MAX_BACKOFF);
@@ -345,22 +358,27 @@ impl VaultService {
             Ok(_) => {}
             Err(error) => return local(error),
         }
-        // Memory turned on since the last round: its notes go out, and the
-        // ones skipped while it was off come in again.
-        let was_on = self.live().memory_was_on.replace(memory_on);
-        if memory_on && was_on == Some(false) {
-            if let Err(error) = self.store.vault_seed(&label, Seed::All).await {
-                return local(error);
+        // Memory turned on since a round ran with it off (remembered in
+        // memory.db, so a restart in between loses nothing; final council C
+        // P1-11): its notes go out, and the ones skipped while it was off
+        // come in again.
+        match self.store.vault_memory_seen(&label, memory_on).await {
+            Ok(true) => {
+                if let Err(error) = self.store.vault_seed(&label, Seed::All).await {
+                    return local(error);
+                }
+                if let Err(error) = self.store.vault_reset_cursor(&label).await {
+                    return local(error);
+                }
             }
-            if let Err(error) = self.store.vault_reset_cursor(&label).await {
-                return local(error);
-            }
+            Ok(false) => {}
+            Err(error) => return local(error),
         }
         let listed = match self.api.devices(&session).await {
             Ok(listed) => listed,
             Err(message) => return Round::Offline(message),
         };
-        let revoked = self.remember_devices(&listed);
+        self.remember_devices(&listed);
         let (peers, asks) = match self.trust().await {
             Some(trust) => (
                 trust.peers(&account.device_id, &listed).await,
@@ -376,7 +394,7 @@ impl VaultService {
             secret: &self.noise_secret,
         };
         let ring = match self
-            .keys(&client, keystore.as_ref(), &me, &peers, &label, revoked)
+            .keys(&client, keystore.as_ref(), &me, &peers, &label)
             .await
         {
             Ok(Some(ring)) => ring,
@@ -404,42 +422,62 @@ impl VaultService {
             {
                 Ok(Pushed::Done) => return Round::Done,
                 Ok(Pushed::Again) => {}
+                Ok(Pushed::Limited(words)) => return Round::Limited(words.to_owned()),
                 Ok(Pushed::NewEpoch) => {
-                    // Another computer moved to a newer key: take it.
-                    if let Err(error) =
-                        keys::receive_keys(&client, keystore.as_ref(), &me, &peers).await
+                    // Another computer moved to a newer key, or a revoke
+                    // asked for one: take it (or make it) the same way a
+                    // round does, so a key gained here replays what it now
+                    // opens (final council C P1-11).
+                    let next = match self
+                        .keys(&client, keystore.as_ref(), &me, &peers, &label)
+                        .await
                     {
-                        return key_failure(error);
+                        Ok(Some(next)) => next,
+                        Ok(None) => return Round::NoKey,
+                        Err(round) => return round,
+                    };
+                    // No newer key reached this computer yet: it waits for
+                    // a trusted computer to share it, never "Up to date"
+                    // (final council C P2-6).
+                    if next.current().map(rein_vault::VaultKey::epoch)
+                        == ring.current().map(rein_vault::VaultKey::epoch)
+                    {
+                        return Round::NoKey;
                     }
-                    match keystore.load() {
-                        Ok(stored) => ring = VaultKeyRing::new(stored.keys),
-                        Err(error) => return Round::Failed(error.to_string()),
-                    }
+                    ring = next;
                 }
                 Err(round) => return round,
             }
         }
-        Round::Done
+        Round::Pending
     }
 
-    /// Remembers the account's computers by name; answers whether one that
-    /// was listed before is gone (revoked).
-    fn remember_devices(&self, listed: &[rein_mcp::sync::SyncDevice]) -> bool {
+    /// Remembers the account's computers by name.
+    fn remember_devices(&self, listed: &[rein_mcp::sync::SyncDevice]) {
         let mut live = self.live();
         for device in listed {
             live.names
                 .insert(device.device_id.clone(), device.name.clone());
         }
-        let now: BTreeSet<String> = listed
-            .iter()
-            .map(|device| device.device_id.clone())
-            .collect();
-        let gone = live
-            .known_devices
-            .as_ref()
-            .is_some_and(|before| before.iter().any(|device| !now.contains(device)));
-        live.known_devices = Some(now);
-        gone
+    }
+
+    /// Opens the wraps addressed here; a key gained means records that did
+    /// not open before may open now, so the pull starts over.
+    async fn take_keys(
+        &self,
+        client: &VaultClient<SessionTransport>,
+        keystore: &dyn rein_vault::VaultKeyStore,
+        me: &LocalMachine<'_>,
+        peers: &ConfirmedPeers,
+        label: &str,
+    ) -> Result<(), Round> {
+        let gained = keys::receive_keys(client, keystore, me, peers)
+            .await
+            .map_err(key_failure)?;
+        if !gained.is_empty() {
+            self.store.vault_reset_cursor(label).await.map_err(local)?;
+        }
+        Ok(())
     }
 
     /// The key ring for this round, or `None` while no trusted computer has
@@ -451,24 +489,21 @@ impl VaultService {
         me: &LocalMachine<'_>,
         peers: &ConfirmedPeers,
         label: &str,
-        revoked: bool,
     ) -> Result<Option<VaultKeyRing>, Round> {
-        let gained = keys::receive_keys(client, keystore, me, peers)
-            .await
-            .map_err(key_failure)?;
-        if !gained.is_empty() {
-            // Records that did not open before may open now.
-            self.store.vault_reset_cursor(label).await.map_err(local)?;
-        }
+        // Also follows the epoch list: a reset retires the keys held, and a
+        // claim stored whose answer was lost is held now (final council C
+        // P0-2, P1-9), so neither leaves this computer waiting forever.
+        self.take_keys(client, keystore, me, peers, label).await?;
+        let listed = client.wraps().await.map_err(classify)?;
         let stored = keystore
             .load()
             .map_err(|error| Round::Failed(error.to_string()))?;
         if stored.keys.is_empty() {
-            let listed = client.wraps().await.map_err(classify)?;
             if !listed.keys.is_empty() {
                 return Ok(None);
             }
-            // The account has no key yet: this computer makes it.
+            // The account has no key yet (or it was reset): this computer
+            // makes it.
             match keys::claim_genesis(client, keystore)
                 .await
                 .map_err(key_failure)?
@@ -476,21 +511,21 @@ impl VaultService {
                 ClaimOutcome::Won(_) => {}
                 ClaimOutcome::Lost(_) => return Ok(None),
             }
-        } else if revoked {
-            // A computer left: the first to move the account to a new epoch
-            // wraps it for the rest. Old records keep their epoch.
-            let current = VaultKeyRing::new(stored.keys.clone())
-                .current()
-                .map(rein_vault::VaultKey::epoch);
-            if let Some(current) = current {
-                match keys::rotate(client, keystore, current).await {
-                    Ok(_) => {}
-                    Err(KeyError::Client(error)) => return Err(classify(error)),
-                    Err(error) => tracing::warn!(%error, "could not move to a new vault key"),
+        } else if let Some(from) = listed.rekey_from {
+            // A computer was revoked while `from` was current: until the
+            // account moves past it, rein-connect refuses writes under it.
+            // The first daemon to rotate wraps the new epoch for the rest;
+            // old records keep their epoch (final council C P1-8).
+            let current = listed.keys.iter().map(|key| key.epoch).max();
+            if let Some(current) = current.filter(|current| *current <= from) {
+                if stored.held(1).is_some() {
+                    match keys::rotate(client, keystore, current).await {
+                        Ok(_) => {}
+                        Err(KeyError::Client(error)) => return Err(classify(error)),
+                        Err(error) => tracing::warn!(%error, "could not move to a new vault key"),
+                    }
+                    self.take_keys(client, keystore, me, peers, label).await?;
                 }
-                keys::receive_keys(client, keystore, me, peers)
-                    .await
-                    .map_err(key_failure)?;
             }
         }
         if let Err(error) = keys::share_keys(client, keystore, me, peers).await {
@@ -611,7 +646,10 @@ impl VaultService {
         let mut sealed: Vec<(Outgoing, VaultRecord)> = Vec::with_capacity(out.len());
         for outgoing in out {
             let rid = index.rid(outgoing.kind, &outgoing.rid_logical);
-            let edit = uuid::Uuid::now_v7().simple().to_string();
+            // The canonical spelling: the edit id is bound into the record's
+            // associated data and rein-connect serves it back hyphenated
+            // (final council C P0-1; rein-connect refuses any other).
+            let edit = uuid::Uuid::now_v7().hyphenated().to_string();
             match ring.seal_record(
                 &account.user_id,
                 &account.device_id,
@@ -628,6 +666,7 @@ impl VaultService {
         }
         let mut stale = false;
         let mut new_epoch = false;
+        let mut limit = None;
         for chunk in chunks(&sealed) {
             let records: Vec<VaultRecord> =
                 chunk.iter().map(|(_, record)| record.clone()).collect();
@@ -646,7 +685,7 @@ impl VaultService {
                         ..
                     } => new_epoch = true,
                     VaultPushOutcome::Refused { reason, .. } => {
-                        self.live().error = Some(refusal_words(reason).to_owned());
+                        limit = Some(refusal_words(reason));
                     }
                 }
             }
@@ -654,6 +693,8 @@ impl VaultService {
         }
         Ok(if new_epoch {
             Pushed::NewEpoch
+        } else if let Some(words) = limit {
+            Pushed::Limited(words)
         } else if stale || full {
             Pushed::Again
         } else {
@@ -813,3 +854,6 @@ fn hold_reason(code: &str) -> VaultHoldReason {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod relay_tests;
