@@ -28,3 +28,6 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 rein-protocol = { path = "../rein-protocol" }
+# A dual-stack client in the owner check's tests: std cannot clear
+# IPV6_V6ONLY, which Windows sets by default.
+socket2 = "0.6.5"

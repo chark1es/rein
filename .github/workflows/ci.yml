@@ -365,11 +365,13 @@ jobs:
       # (ADR-147) behave differently from every other platform.
       # Run the harness and terminal tests in one Cargo invocation so
       # rein-harness compiles alongside rein-daemon with unified features instead
-      # of sequentially after it.
+      # of sequentially after it. rein-port-forward's owner check (the TCP
+      # table and process tokens, ADR-216) runs only on Windows, so all of
+      # its tests run here too.
       - run: >-
           cargo nextest run --locked --profile ci
-          -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files))'
+          -p rein-daemon -p rein-harness -p rein-port-forward --lib
+          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files)) | package(rein-port-forward)'
 
       - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
       - name: Measure nested job limits and verify Playwright workers
@@ -645,6 +647,9 @@ jobs:
         with:
           workspaces: apps/mobile/src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The preview forward's macOS owner check (`lsof`, ADR-216) runs only
+      # on a Mac, and this is the one macOS job. A small crate: a minute or so.
+      - run: cargo test --locked -p rein-port-forward --lib
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4

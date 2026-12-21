@@ -260,6 +260,11 @@ struct Shared {
     arriving: AtomicUsize,
     probes: Mutex<VecDeque<Probe>>,
     probed: Condvar,
+    /// The shell is probing this SOCKS listener ([`Forward::probing`]): only
+    /// then is a request for its own port a [`Probe`].
+    probing: AtomicBool,
+    /// The accept loop reported [`Event::ListenerLost`] and ended.
+    lost: AtomicBool,
 }
 
 impl Shared {
@@ -274,6 +279,8 @@ impl Shared {
             arriving: AtomicUsize::new(0),
             probes: Mutex::new(VecDeque::new()),
             probed: Condvar::new(),
+            probing: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         }
     }
 
@@ -384,10 +391,17 @@ impl Forward {
     /// [`Event::Connect`] and waits for [`Forward::answer`]. Every other
     /// request is refused at once: another command, another host (a DNS
     /// name is never looked up, so one that resolves to loopback is refused
-    /// too), or port 0. A request for the listener's own port is the shell's
-    /// [`Probe`] and is refused after it is noted.
+    /// too), or port 0. While the shell probes it ([`Forward::probing`]), a
+    /// request for the listener's own port is a [`Probe`] and is refused
+    /// after it is noted; otherwise that port is routed like any other.
     pub fn socks() -> io::Result<Self> {
-        Self::start(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?, Mode::Socks)
+        Self::socks_on(0)
+    }
+
+    /// [`Forward::socks`] on `127.0.0.1:<port>` exactly (0 for a free port):
+    /// a listener made again on the port a webview's proxy already names.
+    pub fn socks_on(port: u16) -> io::Result<Self> {
+        Self::start(TcpListener::bind((Ipv4Addr::LOCALHOST, port))?, Mode::Socks)
     }
 
     fn start(listener: TcpListener, mode: Mode) -> io::Result<Self> {
@@ -413,6 +427,24 @@ impl Forward {
     /// Whether it is a SOCKS listener ([`Forward::socks`]).
     pub fn is_socks(&self) -> bool {
         self.shared.mode == Mode::Socks
+    }
+
+    /// Whether it still accepts connections: not stopped, and its listener
+    /// not lost ([`Event::ListenerLost`]).
+    pub fn is_listening(&self) -> bool {
+        !self.shared.stopped.load(Ordering::SeqCst) && !self.shared.lost.load(Ordering::SeqCst)
+    }
+
+    /// Starts or ends the shell's probe of this SOCKS listener, forgetting
+    /// probe results heard so far. Only while it runs is a request for the
+    /// listener's own port, or a connection that does not speak SOCKS, a
+    /// [`Probe`]; at any other time a request for that port is an ordinary
+    /// [`Event::Connect`] (a listed server may use the same number on the
+    /// thread's computer), and a connection that does not speak SOCKS is
+    /// refused.
+    pub fn probing(&self, on: bool) {
+        self.shared.probing.store(on, Ordering::SeqCst);
+        self.clear_probes();
     }
 
     /// Waits up to `wait` for something to happen, then returns everything
@@ -662,6 +694,7 @@ fn accept_with(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if listener_gone(&error) => {
+                shared.lost.store(true, Ordering::SeqCst);
                 shared.emit(Event::ListenerLost(Some(error.to_string())));
                 return;
             }
@@ -714,7 +747,11 @@ fn serve(id: u32, stream: TcpStream, shared: Arc<Shared>) {
         Mode::Plain => None,
         Mode::Socks => {
             let _ = stream.set_read_timeout(Some(socks::GREETING_WAIT));
-            match socks::handshake(&mut &stream, shared.port) {
+            let own = shared
+                .probing
+                .load(Ordering::SeqCst)
+                .then_some(shared.port);
+            match socks::handshake(&mut &stream, own) {
                 socks::Handshake::Connect(port) => {
                     let _ = stream.set_read_timeout(None);
                     Some(port)
@@ -904,13 +941,23 @@ mod socks {
     /// Reads the greeting and the request, answering everything but a
     /// granted CONNECT. Reads exactly what the protocol says, so bytes a
     /// client sends right after its request stay for the reader.
-    pub(crate) fn handshake(stream: &mut (impl Read + Write), own_port: u16) -> Handshake {
+    /// `probe_port` is the listener's own port while the shell probes it
+    /// (see [`Probe`]), else none.
+    pub(crate) fn handshake(
+        stream: &mut (impl Read + Write),
+        probe_port: Option<u16>,
+    ) -> Handshake {
         let Some(head) = read_bytes(stream, 2) else {
             return Handshake::Refused;
         };
         if head[0] != 5 {
-            // Not SOCKS5 at all: a page that loaded the listener itself.
-            return Handshake::Probe(Probe::Direct);
+            // Not SOCKS5 at all: during a probe, a page that loaded the
+            // listener itself, past its proxy.
+            return if probe_port.is_some() {
+                Handshake::Probe(Probe::Direct)
+            } else {
+                Handshake::Refused
+            };
         }
         let Some(methods) = read_bytes(stream, usize::from(head[1])) else {
             return Handshake::Refused;
@@ -965,13 +1012,13 @@ mod socks {
             let _ = stream.write_all(&reply(NOT_ALLOWED));
             return Handshake::Refused;
         };
-        if port == 0 || port == own_port {
+        if port == 0 {
             let _ = stream.write_all(&reply(NOT_ALLOWED));
-            return if port == own_port {
-                Handshake::Probe(Probe::Proxied(host))
-            } else {
-                Handshake::Refused
-            };
+            return Handshake::Refused;
+        }
+        if probe_port == Some(port) {
+            let _ = stream.write_all(&reply(NOT_ALLOWED));
+            return Handshake::Probe(Probe::Proxied(host));
         }
         Handshake::Connect(port)
     }
@@ -983,18 +1030,43 @@ mod socks {
 /// this user's access (t3code #39393, #41988). Linux reads `/proc/net/tcp`,
 /// macOS asks `lsof`, and Windows reads the owning process from the TCP table
 /// and compares its user with ours.
+///
+/// The peer's own socket need not be of the listener's family: a dual-stack
+/// client (an IPv6 socket dialling `::ffff:127.0.0.1`, as .NET and Java do)
+/// reaches the IPv4 listener as `127.0.0.1`, but the OS lists its socket
+/// among IPv6 ones as `::ffff:127.0.0.1`. So both families are searched, and
+/// addresses are compared with IPv4-mapped ones read as IPv4. A peer found
+/// nowhere is refused on every platform: an unknown owner is never trusted.
 mod owner {
     use std::net::{IpAddr, SocketAddr, TcpStream};
 
+    /// `address` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) read as
+    /// the IPv4 address it carries.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows, test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
+        match address {
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+                None => address,
+            },
+            SocketAddr::V4(_) => address,
+        }
+    }
+
     /// The `uid` of the `/proc/net/tcp{,6}` row whose local address is
-    /// `local` and whose remote address is `remote`.
+    /// `local` and whose remote address is `remote`, either spelled as
+    /// IPv4 or IPv4-mapped IPv6.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn uid_of(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+        let (local, remote) = (canonical(local), canonical(remote));
         table.lines().skip(1).find_map(|line| {
             let mut fields = line.split_whitespace();
             let _slot = fields.next()?;
-            let row_local = address(fields.next()?)?;
-            let row_remote = address(fields.next()?)?;
+            let row_local = canonical(address(fields.next()?)?);
+            let row_remote = canonical(address(fields.next()?)?);
             if row_local != local || row_remote != remote {
                 return None;
             }
@@ -1026,9 +1098,10 @@ mod owner {
         Some(SocketAddr::new(ip, port))
     }
 
-    /// Whether the peer of an accepted connection runs as this user. Only a
-    /// row that names another user refuses: a table this process cannot read
-    /// says nothing.
+    /// Whether the peer of an accepted connection runs as this user: the
+    /// row of its socket, in `/proc/net/tcp` or `/proc/net/tcp6`, names this
+    /// user. A peer in neither table, or tables this process cannot read,
+    /// is refused.
     #[cfg(target_os = "linux")]
     pub(crate) fn same_user(stream: &TcpStream) -> bool {
         use std::os::unix::fs::MetadataExt as _;
@@ -1036,42 +1109,66 @@ mod owner {
             return false;
         };
         let Ok(me) = std::fs::metadata("/proc/self").map(|meta| meta.uid()) else {
-            return true;
+            return false;
         };
-        let table = if peer.is_ipv4() {
-            "/proc/net/tcp"
+        // The listener's own family first; a dual-stack peer is in the other.
+        let tables = if canonical(peer).is_ipv4() {
+            ["/proc/net/tcp", "/proc/net/tcp6"]
         } else {
-            "/proc/net/tcp6"
+            ["/proc/net/tcp6", "/proc/net/tcp"]
         };
-        match std::fs::read_to_string(table) {
-            Ok(rows) => peer_is(&rows, peer, ours, me),
-            Err(_) => true,
-        }
+        let rows: Vec<String> = tables
+            .iter()
+            .filter_map(|table| std::fs::read_to_string(table).ok())
+            .collect();
+        peer_is(rows.iter().map(String::as_str), peer, ours, me)
     }
 
-    /// Whether `table` says the peer at `peer`, connected to us at `ours`,
-    /// runs as `me`. The peer's own row is the one whose local end is `peer`;
-    /// a table without it says nothing.
+    /// Whether `tables` say the peer at `peer`, connected to us at `ours`,
+    /// runs as `me`. The peer's own row is the one whose local end is `peer`,
+    /// in whichever table lists it; no table listing it refuses.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-    pub(crate) fn peer_is(table: &str, peer: SocketAddr, ours: SocketAddr, me: u32) -> bool {
-        uid_of(table, peer, ours).is_none_or(|uid| uid == me)
+    pub(crate) fn peer_is<'a>(
+        tables: impl IntoIterator<Item = &'a str>,
+        peer: SocketAddr,
+        ours: SocketAddr,
+        me: u32,
+    ) -> bool {
+        tables
+            .into_iter()
+            .find_map(|table| uid_of(table, peer, ours))
+            == Some(me)
+    }
+
+    /// The two ends of an lsof socket name, `<local>-><remote>`, with
+    /// IPv4-mapped addresses (`[::ffff:127.0.0.1]:80`) read as IPv4.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn socket_ends(name: &str) -> Option<(SocketAddr, SocketAddr)> {
+        let (local, remote) = name.split_once("->")?;
+        Some((
+            canonical(local.parse().ok()?),
+            canonical(remote.parse().ok()?),
+        ))
     }
 
     /// The uid `lsof -F un` gives for the process holding the socket whose
-    /// local end is `peer` and whose remote end is `ours`. lsof prints a
-    /// process as `p<pid>` then `u<uid>`, then each socket as
+    /// local end is `peer` and whose remote end is `ours`, in either family.
+    /// lsof prints a process as `p<pid>` then `u<uid>`, then each socket as
     /// `n<local>-><remote>`. Without root it lists this user's processes
     /// only, so another user's client has no row at all.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn lsof_owner(output: &str, peer: SocketAddr, ours: SocketAddr) -> Option<u32> {
-        let socket = format!("n{peer}->{ours}");
+        let wanted = (canonical(peer), canonical(ours));
         let mut owner = None;
         for line in output.lines().map(str::trim) {
             if line.starts_with('p') {
                 owner = None;
             } else if let Some(uid) = line.strip_prefix('u') {
                 owner = uid.parse().ok();
-            } else if line == socket {
+            } else if line
+                .strip_prefix('n')
+                .is_some_and(|name| socket_ends(name) == Some(wanted))
+            {
                 return owner;
             }
         }
@@ -1082,16 +1179,19 @@ mod owner {
     #[cfg(target_os = "macos")]
     const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// What `lsof` says about the sockets at `peer`, or none when it could
-    /// not run or took too long.
+    /// What `lsof` says about the TCP sockets on `port` (the peer's own),
+    /// or none when it could not run or took too long. The port alone, not
+    /// an address, so a dual-stack peer's IPv6 socket is listed too. `-b`
+    /// skips the file-system calls that can block, and `-w` the warnings
+    /// that come with it.
     #[cfg(target_os = "macos")]
-    fn lsof(peer: SocketAddr) -> Option<String> {
+    fn lsof(port: u16) -> Option<String> {
         use std::io::Read as _;
         use std::process::{Command, Stdio};
 
         let mut child = Command::new("/usr/sbin/lsof")
-            .arg("-nP")
-            .arg(format!("-iTCP@{peer}"))
+            .args(["-b", "-w", "-nP"])
+            .arg(format!("-iTCP:{port}"))
             .args(["-F", "un"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1122,33 +1222,39 @@ mod owner {
         };
         // SAFETY: getuid has no preconditions and cannot fail.
         let me = unsafe { libc::getuid() };
-        lsof(peer).is_some_and(|output| lsof_owner(&output, peer, ours) == Some(me))
+        lsof(peer.port()).is_some_and(|output| lsof_owner(&output, peer, ours) == Some(me))
     }
 
     /// The owning process of the TCP table row whose local end is `peer`
-    /// and whose remote end is `ours` (rows as `(local, remote, pid)`).
+    /// and whose remote end is `ours`, either spelled as IPv4 or
+    /// IPv4-mapped IPv6 (rows as `(local, remote, pid)`).
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn row_owner(
         rows: impl IntoIterator<Item = (SocketAddr, SocketAddr, u32)>,
         peer: SocketAddr,
         ours: SocketAddr,
     ) -> Option<u32> {
+        let (peer, ours) = (canonical(peer), canonical(ours));
         rows.into_iter()
-            .find(|(local, remote, _)| *local == peer && *remote == ours)
+            .find(|(local, remote, _)| canonical(*local) == peer && canonical(*remote) == ours)
             .map(|(_, _, pid)| pid)
     }
 
     /// Whether the peer of an accepted connection runs as this user: its
-    /// process, from the TCP table, has this process's user SID. A process
-    /// this user may not open (another user's) is refused, and so is a
-    /// connection the table does not list.
+    /// process, from the IPv4 or IPv6 TCP table, has this process's user
+    /// SID. A process this user may not open (another user's) is refused,
+    /// and so is a connection neither table lists.
     #[cfg(windows)]
     pub(crate) fn same_user(stream: &TcpStream) -> bool {
         let (Ok(peer), Ok(ours)) = (stream.peer_addr(), stream.local_addr()) else {
             return false;
         };
-        windows::connections(peer.is_ipv4())
-            .and_then(|rows| row_owner(rows, peer, ours))
+        // The listener's own family first; a dual-stack peer is in the other.
+        let v4 = canonical(peer).is_ipv4();
+        [v4, !v4]
+            .into_iter()
+            .filter_map(windows::connections)
+            .find_map(|rows| row_owner(rows, peer, ours))
             .is_some_and(windows::runs_as_me)
     }
 
@@ -1643,11 +1749,50 @@ mod tests {
         let ours = SocketAddr::from(([127, 0, 0, 1], 54001));
         let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
         // The accept path's order: the peer's row, never our own.
-        assert!(!owner::peer_is(&table, peer, ours, 1000));
-        assert!(owner::peer_is(&table, peer, ours, 1001));
-        // A peer the table does not list says nothing.
+        assert!(!owner::peer_is([table.as_str()], peer, ours, 1000));
+        assert!(owner::peer_is([table.as_str()], peer, ours, 1001));
+        // A peer no table lists is refused, never trusted.
         let stranger = SocketAddr::from(([127, 0, 0, 1], 40001));
-        assert!(owner::peer_is(&table, stranger, ours, 1000));
+        assert!(!owner::peer_is([table.as_str()], stranger, ours, 1000));
+        assert!(!owner::peer_is([], peer, ours, 1001));
+    }
+
+    /// `/proc/net/tcp6`'s spelling of an IPv6 address: four words, each in
+    /// this machine's byte order.
+    fn tcp6_word(ip: Ipv6Addr) -> String {
+        ip.octets()
+            .chunks(4)
+            .map(|chunk| format!("{:08X}", u32::from_ne_bytes(chunk.try_into().unwrap())))
+            .collect()
+    }
+
+    #[test]
+    fn a_dual_stack_peer_is_found_in_the_ipv6_table() {
+        // A dual-stack client dialled `::ffff:127.0.0.1:54001`: the listener
+        // sees it as `127.0.0.1:40000`, but its row is in /proc/net/tcp6.
+        let a = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let mapped = tcp6_word(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let header = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        // The IPv4 table has only our accepted end (and the listener).
+        let tcp = format!(
+            "{header}   0: {a}:D2F1 {a}:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 1 1\n"
+        );
+        let tcp6 = |uid: u32| {
+            format!(
+                "{header}   0: {mapped}:9C40 {mapped}:D2F1 01 00000000:00000000 00:00000000 00000000  {uid}        0 2 1\n"
+            )
+        };
+        let ours = SocketAddr::from(([127, 0, 0, 1], 54001));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
+        assert_eq!(owner::uid_of(&tcp6(1001), peer, ours), Some(1001));
+        // Spelled either way, it is the same socket.
+        let mapped_peer = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 40000));
+        assert_eq!(owner::uid_of(&tcp6(1001), mapped_peer, ours), Some(1001));
+        let (mine, theirs) = (tcp6(1000), tcp6(1001));
+        assert!(owner::peer_is([tcp.as_str(), mine.as_str()], peer, ours, 1000));
+        assert!(!owner::peer_is([tcp.as_str(), theirs.as_str()], peer, ours, 1000));
+        // Only the IPv4 table: the peer is nowhere, so it is refused.
+        assert!(!owner::peer_is([tcp.as_str()], peer, ours, 1000));
     }
 
     #[test]
@@ -1676,7 +1821,8 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
+    /// The real owner lookup of each desktop OS: `/proc/net/tcp` on Linux,
+    /// `lsof` on macOS, the TCP table and process tokens on Windows.
     #[test]
     fn a_connection_from_this_user_is_accepted() {
         let forward = Forward::listen().unwrap();
@@ -1684,6 +1830,44 @@ mod tests {
         // The table names this process for both ends.
         assert!(owner::same_user(&browser));
         events_until(&forward, |events| events.contains(&Event::Opened(1)));
+    }
+
+    /// An IPv6 socket that dials `::ffff:127.0.0.1`, as .NET and Java
+    /// clients do; none on a machine without IPv6.
+    fn dual_stack(port: u16) -> Option<TcpStream> {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).ok()?;
+        socket.set_only_v6(false).ok()?;
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port));
+        socket.connect(&SockAddr::from(target)).ok()?;
+        let stream = TcpStream::from(socket);
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        Some(stream)
+    }
+
+    /// A dual-stack client of this user reaches a forward: its socket is
+    /// listed among IPv6 ones while the listener sees an IPv4 peer.
+    #[test]
+    fn a_dual_stack_connection_from_this_user_is_accepted() {
+        let forward = Forward::listen().unwrap();
+        let Some(mut browser) = dual_stack(forward.port()) else {
+            eprintln!("no IPv6 here: nothing to check");
+            return;
+        };
+        browser.write_all(b"GET").unwrap();
+        let events = events_until(&forward, |events| !data_of(events, 1).is_empty());
+        assert!(events.contains(&Event::Opened(1)), "{events:?}");
+        assert_eq!(data_of(&events, 1), b"GET");
+        // And through a SOCKS listener.
+        let socks = Forward::socks().unwrap();
+        let Some(mut client) = dual_stack(socks.port()) else {
+            return;
+        };
+        client
+            .write_all(&request(1, &name("localhost"), 5173))
+            .unwrap();
+        let events = events_until(&socks, |events| !events.is_empty());
+        assert_eq!(events, [Event::Connect(1, 5173)]);
     }
 
     // SOCKS (ADR-216).
@@ -1733,12 +1917,12 @@ mod tests {
         .concat()
     }
 
-    fn shake(input: Vec<u8>, own_port: u16) -> (socks::Handshake, Fake) {
+    fn shake(input: Vec<u8>, probe_port: Option<u16>) -> (socks::Handshake, Fake) {
         let mut fake = Fake {
             input: io::Cursor::new(input),
             output: Vec::new(),
         };
-        let outcome = socks::handshake(&mut fake, own_port);
+        let outcome = socks::handshake(&mut fake, probe_port);
         (outcome, fake)
     }
 
@@ -1761,7 +1945,7 @@ mod tests {
             v6(Ipv6Addr::UNSPECIFIED),
             v6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
         ] {
-            let (outcome, fake) = shake(request(1, &destination, 5173), 1080);
+            let (outcome, fake) = shake(request(1, &destination, 5173), Some(1080));
             assert_eq!(outcome, socks::Handshake::Connect(5173), "{destination:?}");
             // Only the method choice: the reply waits for the app.
             assert_eq!(fake.output, [5, 0], "{destination:?}");
@@ -1787,7 +1971,7 @@ mod tests {
             v6("fe80::1".parse().unwrap()),
             v6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
         ] {
-            let (outcome, fake) = shake(request(1, &destination, 5173), 1080);
+            let (outcome, fake) = shake(request(1, &destination, 5173), Some(1080));
             assert_eq!(outcome, socks::Handshake::Refused, "{destination:?}");
             assert_eq!(
                 fake.output,
@@ -1796,52 +1980,67 @@ mod tests {
             );
         }
         // Port 0.
-        let (outcome, _) = shake(request(1, &name("localhost"), 0), 1080);
+        let (outcome, _) = shake(request(1, &name("localhost"), 0), Some(1080));
         assert_eq!(outcome, socks::Handshake::Refused);
     }
 
     #[test]
     fn socks_refuses_other_commands_addresses_and_authentication() {
         // BIND.
-        let (outcome, fake) = shake(request(2, &name("localhost"), 5173), 1080);
+        let (outcome, fake) = shake(request(2, &name("localhost"), 5173), Some(1080));
         assert_eq!(outcome, socks::Handshake::Refused);
         assert_eq!(fake.output[2..], socks::reply(7));
         // An address type that does not exist.
-        let (outcome, fake) = shake(vec![5, 1, 0, 5, 1, 0, 9, 1, 2, 3, 4], 1080);
+        let (outcome, fake) = shake(vec![5, 1, 0, 5, 1, 0, 9, 1, 2, 3, 4], Some(1080));
         assert_eq!(outcome, socks::Handshake::Refused);
         assert_eq!(fake.output[2..], socks::reply(8));
         // Only username/password offered: no auth is ever bypassed.
-        let (outcome, fake) = shake(vec![5, 1, 2], 1080);
+        let (outcome, fake) = shake(vec![5, 1, 2], Some(1080));
         assert_eq!(outcome, socks::Handshake::Refused);
         assert_eq!(fake.output, [5, 0xff]);
         // A request cut short.
-        let (outcome, _) = shake(vec![5, 1, 0, 5, 1, 0, 3, 9, b'l'], 1080);
+        let (outcome, _) = shake(vec![5, 1, 0, 5, 1, 0, 3, 9, b'l'], Some(1080));
         assert_eq!(outcome, socks::Handshake::Refused);
     }
 
     #[test]
     fn socks_probes_are_told_apart() {
-        let (outcome, fake) = shake(request(1, &name("localhost"), 1080), 1080);
+        let (outcome, fake) = shake(request(1, &name("localhost"), 1080), Some(1080));
         assert_eq!(
             outcome,
             socks::Handshake::Probe(Probe::Proxied("localhost".into()))
         );
         assert_eq!(fake.output[2..], socks::reply(socks::NOT_ALLOWED));
-        let (outcome, _) = shake(request(1, &v4([127, 0, 0, 1]), 1080), 1080);
+        let (outcome, _) = shake(request(1, &v4([127, 0, 0, 1]), 1080), Some(1080));
         assert_eq!(
             outcome,
             socks::Handshake::Probe(Probe::Proxied("127.0.0.1".into()))
         );
         // A page that loaded the listener itself.
-        let (outcome, fake) = shake(b"GET / HTTP/1.1\r\n\r\n".to_vec(), 1080);
+        let (outcome, fake) = shake(b"GET / HTTP/1.1\r\n\r\n".to_vec(), Some(1080));
         assert_eq!(outcome, socks::Handshake::Probe(Probe::Direct));
         assert!(fake.output.is_empty());
     }
 
     #[test]
+    fn the_listener_s_own_port_is_routed_when_no_probe_runs() {
+        // A listed server on the thread's computer may use the same number.
+        let (outcome, fake) = shake(request(1, &name("localhost"), 1080), None);
+        assert_eq!(outcome, socks::Handshake::Connect(1080));
+        assert_eq!(fake.output, [5, 0]);
+        // A connection that does not speak SOCKS is just refused.
+        let (outcome, fake) = shake(b"GET / HTTP/1.1\r\n\r\n".to_vec(), None);
+        assert_eq!(outcome, socks::Handshake::Refused);
+        assert!(fake.output.is_empty());
+        // Port 0 stays refused.
+        let (outcome, _) = shake(request(1, &name("localhost"), 0), None);
+        assert_eq!(outcome, socks::Handshake::Refused);
+    }
+
+    #[test]
     fn bytes_sent_right_after_a_request_stay_for_the_reader() {
         let input = [request(1, &name("localhost"), 5173), b"GET".to_vec()].concat();
-        let (outcome, mut fake) = shake(input, 1080);
+        let (outcome, mut fake) = shake(input, Some(1080));
         assert_eq!(outcome, socks::Handshake::Connect(5173));
         let mut rest = Vec::new();
         fake.input.read_to_end(&mut rest).unwrap();
@@ -1984,6 +2183,7 @@ mod tests {
     #[test]
     fn a_socks_listener_notes_its_probes() {
         let forward = Forward::socks().unwrap();
+        forward.probing(true);
         let (_, code) = socks_connect(forward.port(), &name("localhost"), forward.port());
         assert_eq!(code, socks::NOT_ALLOWED);
         assert_eq!(
@@ -1997,6 +2197,48 @@ mod tests {
         // Neither reached the app.
         assert!(forward.next_events(Duration::from_millis(100)).is_empty());
         forward.clear_probes();
+
+        // Once the probe is over, the same port is an ordinary request.
+        forward.probing(false);
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, forward.port())).unwrap();
+        client
+            .write_all(&request(1, &name("localhost"), forward.port()))
+            .unwrap();
+        let events = events_until(&forward, |events| !events.is_empty());
+        assert!(
+            matches!(events[..], [Event::Connect(_, port)] if port == forward.port()),
+            "{events:?}"
+        );
+        assert_eq!(forward.wait_probe(Duration::from_millis(50)), None);
+    }
+
+    #[test]
+    fn a_lost_or_stopped_listener_is_not_listening() {
+        let (shared, _events) = shared();
+        assert!(!shared.lost.load(Ordering::SeqCst));
+        accept_with(
+            || Err(io::Error::from_raw_os_error(if cfg!(windows) { 10038 } else { 9 })),
+            &shared,
+            |_| panic!("a lost listener is not waited on"),
+        );
+        assert!(shared.lost.load(Ordering::SeqCst));
+        let forward = Forward::socks().unwrap();
+        assert!(forward.is_listening());
+        forward.stop();
+        assert!(!forward.is_listening());
+    }
+
+    #[test]
+    fn a_socks_listener_can_be_made_again_on_its_port() {
+        // A port nothing holds any more, as a lost listener's is.
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let again = Forward::socks_on(port).unwrap();
+        assert_eq!(again.port(), port);
+        assert!(again.is_socks());
+        // Taken while it listens.
+        assert!(Forward::socks_on(port).is_err());
     }
 
     #[test]
@@ -2094,6 +2336,12 @@ mod tests {
         let output = "p100\nu501\nf5\nn127.0.0.1:8080->127.0.0.1:54321\n";
         assert_eq!(owner::lsof_owner(output, peer, ours), None);
         assert_eq!(owner::lsof_owner("", peer, ours), None);
+        // A dual-stack client's socket is an IPv6 one, spelled v4-mapped.
+        let output = "p100\nu501\nf5\nn127.0.0.1:8080->127.0.0.1:54321\np300\nu503\nf9\nn[::ffff:127.0.0.1]:54321->[::ffff:127.0.0.1]:8080\n";
+        assert_eq!(owner::lsof_owner(output, peer, ours), Some(503));
+        // A listening socket or garbage is no match.
+        let output = "p100\nu501\nf5\nn*:54321\nf6\nnnonsense\n";
+        assert_eq!(owner::lsof_owner(output, peer, ours), None);
     }
 
     #[test]
@@ -2107,6 +2355,16 @@ mod tests {
         ];
         assert_eq!(owner::row_owner(rows, peer, ours), Some(20));
         assert_eq!(owner::row_owner(rows[..1].to_vec(), peer, ours), None);
+        // A dual-stack client's row is in the IPv6 table, v4-mapped.
+        let mapped = |address: SocketAddr| match address {
+            SocketAddr::V4(v4) => SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())),
+            other => other,
+        };
+        let v6_rows = [(mapped(ours), mapped(peer), 10), (mapped(peer), mapped(ours), 40)];
+        assert_eq!(owner::row_owner(v6_rows, peer, ours), Some(40));
+        assert_eq!(owner::canonical(mapped(peer)), peer);
+        let v6_peer = SocketAddr::from((Ipv6Addr::LOCALHOST, 54321));
+        assert_eq!(owner::canonical(v6_peer), v6_peer);
     }
 
     #[test]

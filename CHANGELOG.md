@@ -136,6 +136,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Another user on the same Linux machine can no longer use your preview forward through IPv6.**
+  A program that connected to a forward's port with an IPv6 socket was let in without its owner
+  being checked. Now every desktop finds the owner of such a connection, and refuses one it cannot
+  find, so programs like PowerShell 7 and Java that use those sockets work on Windows and macOS too
+  (ADR-216).
 - **A Codex turn that hits "model at capacity" tries again by itself.** When Codex ends a turn
   because the selected model is overloaded, rein keeps the turn going and asks Codex to continue
   the same conversation after a short wait (2, 4, 8, 16, then 30 seconds, five tries at most),
