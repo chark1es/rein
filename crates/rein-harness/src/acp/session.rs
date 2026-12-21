@@ -1726,8 +1726,7 @@ fn spawn_event_bridge(
                             // prompt's requests: this one was still queued, or
                             // the agent asked while it stopped. It gets the
                             // same answer and is never shown.
-                            if let Err(error) = client.respond_permission(&request_id, None).await
-                            {
+                            if let Err(error) = client.respond_permission(&request_id, None).await {
                                 tracing::debug!(
                                     target: "rein_harness::acp",
                                     %error,
@@ -3138,7 +3137,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(withdrawn, "the cancelled card was withdrawn before the turn ended");
+        assert!(
+            withdrawn,
+            "the cancelled card was withdrawn before the turn ended"
+        );
         let _pipes = agent.await.expect("agent");
         session.shutdown().await.expect("shutdown");
     }
@@ -3169,8 +3171,8 @@ mod tests {
             .await;
             // Nothing else was written for the request: no `selected` answer.
             let mut line = String::new();
-            let read = tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line))
-                .await;
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line)).await;
             assert!(
                 !matches!(read, Ok(Ok(n)) if n > 0),
                 "a withdrawn request got a second answer: {line}"
@@ -3245,8 +3247,8 @@ mod tests {
             .await;
             // Exactly once: nothing else arrives for it.
             let mut line = String::new();
-            let read = tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line))
-                .await;
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line)).await;
             assert!(
                 !matches!(read, Ok(Ok(n)) if n > 0),
                 "a request was answered twice: {line}"
@@ -3268,7 +3270,11 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(asked, vec!["903".to_owned()], "the late request never became a card");
+        assert_eq!(
+            asked,
+            vec!["903".to_owned()],
+            "the late request never became a card"
+        );
         let _pipes = agent.await.expect("agent");
         assert!(
             session
@@ -3304,13 +3310,18 @@ mod tests {
             generation,
         };
         tx.send(request(905, 3)).await.expect("queued request");
-        tx.send(request(906, 4)).await.expect("next prompt's request");
+        tx.send(request(906, 4))
+            .await
+            .expect("next prompt's request");
 
         let answer = next_frame(&mut reader).await;
         assert!(is_cancelled_answer(&answer, 905), "{answer}");
         match out_rx.recv().await.expect("an event") {
             HarnessEvent::ApprovalRequested { approval_id, .. } => {
-                assert_eq!(approval_id, "906", "only the next prompt's request is shown");
+                assert_eq!(
+                    approval_id, "906",
+                    "only the next prompt's request is shown"
+                );
             }
             other => panic!("unexpected event {other:?}"),
         }

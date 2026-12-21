@@ -782,7 +782,10 @@ mod tests {
             panic!("the child's event");
         };
         assert!(withdrawn(&events).is_empty(), "rein's own reply landed");
-        assert!(tracker.finish_answering("per_1"), "the confirmation is the reply's");
+        assert!(
+            tracker.finish_answering("per_1"),
+            "the confirmation is the reply's"
+        );
         assert_eq!(tracker.approval_session("per_1"), None);
 
         let late = json!({"type":"permission.replied","data":{"sessionID":CHILD,"requestID":"per_2","reply":"once"}});

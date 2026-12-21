@@ -2334,7 +2334,11 @@ mod tests {
         );
     }
 
-    fn replied(session_parser: &Arc<Mutex<OpenCodeParser>>, subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>, id: &str) -> Vec<HarnessEvent> {
+    fn replied(
+        session_parser: &Arc<Mutex<OpenCodeParser>>,
+        subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
+        id: &str,
+    ) -> Vec<HarnessEvent> {
         route_value(
             session_parser,
             subagents,
@@ -2366,7 +2370,10 @@ mod tests {
             .expect("read the reply");
         assert!(read > 0);
         let confirmed = replied(&parser, &subagents, "per_1");
-        assert!(withdrawn(&confirmed).is_empty(), "rein's own reply landed: {confirmed:?}");
+        assert!(
+            withdrawn(&confirmed).is_empty(),
+            "rein's own reply landed: {confirmed:?}"
+        );
 
         let (_session, answered) = answering.await.expect("answer task");
         assert!(answered.is_ok(), "{answered:?}");

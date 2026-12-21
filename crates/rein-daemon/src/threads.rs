@@ -14626,7 +14626,8 @@ impl ThreadManager {
                         )))
                     }
                     Some(Err(error)) => Err(ManagerError::Internal(error.to_string())),
-                    None => Err(ManagerError::Refused {
+                    // No session took it (`Some(Ok)` is handled below).
+                    None | Some(Ok(())) => Err(ManagerError::Refused {
                         message: format!(
                             "the harness session on {target_thread} that asked {approval_id} is gone"
                         ),
@@ -64855,7 +64856,10 @@ mod tests {
         resolved(&mut events, &cue).await;
         let record = handle.lock().await;
         assert!(record.pending_approvals.is_empty(), "the card stayed down");
-        assert!(record.withdrawn_answers.is_empty(), "the withdrawal was used");
+        assert!(
+            record.withdrawn_answers.is_empty(),
+            "the withdrawal was used"
+        );
         drop(record);
         *manager
             .inner

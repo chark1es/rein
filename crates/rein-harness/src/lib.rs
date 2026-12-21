@@ -88,11 +88,11 @@ pub use codex::{
     codex_history_item, detect_codex,
 };
 pub use fake::{
-    ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
-    Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory, RewindSpecs, SendCount,
-    SentPrompts, SessionCount, SessionEfforts, SessionInstructions, SessionMcp, SessionModels,
-    SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, SuggestionGates,
-    test_spec,
+    ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
+    FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
+    RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
+    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StartSpec,
+    SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
