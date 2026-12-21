@@ -30,6 +30,7 @@ import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
 
+import { MemorySavedRow, memorySave } from "@/features/memory/MemorySavedRow";
 import type { ToolCall } from "@/gen";
 import { setBounded } from "@/lib/boundedMap";
 import { toolStatsLabel } from "@/lib/format";
@@ -296,11 +297,14 @@ export const ToolCard = memo(function ToolCard({
   reveal?: boolean;
 }) {
   const [remembered, toggle] = useOpenRow(callKey(scope, toolCall));
+  const save = memorySave(toolCall);
   const open = remembered || reveal;
   const rowId = useId();
   const detailId = useId();
   const failed = isFailed(toolCall);
   const summary = toolSummary(toolCall);
+  // An agent's save to memory reads as what it did, with Undo (ADR-240).
+  if (save) return <MemorySavedRow save={save} />;
   return (
     <div className="q-tool-item" data-find-item={toolFindKey(toolCall.tool_call_id)}>
       <button

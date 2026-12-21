@@ -41,16 +41,19 @@
     "suggestionsWait_one": "{{count, number}} sugerencia de un agente te espera.",
     "suggestionsWait_many": "{{count, number}} sugerencias de agentes te esperan.",
     "suggestionsWait_other": "{{count, number}} sugerencias de agentes te esperan.",
-    "reviewsWait_one": "Un agente marcó {{count, number}} memoria como errónea o desactualizada.",
-    "reviewsWait_many": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
-    "reviewsWait_other": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
-    "review": "Revisar"
+    "review": "Revisar",
+    "reviewsWait_one": "{{count, number}} nota te necesita: un cambio propuesto o dos versiones para elegir.",
+    "reviewsWait_many": "{{count, number}} notas te necesitan: cambios propuestos o dos versiones para elegir.",
+    "reviewsWait_other": "{{count, number}} notas te necesitan: cambios propuestos o dos versiones para elegir."
   },
   "filters": {
     "scope": "Ámbito",
     "allScopes": "Todos los ámbitos",
-    "category": "Tipo",
-    "allCategories": "Todos los tipos"
+    "kind": "Tipo",
+    "allKinds": "Todos los tipos",
+    "author": "De",
+    "allAuthors": "Cualquiera",
+    "outOfDate": "Puede estar desactualizada"
   },
   "errors": {
     "list": "No se pudieron cargar las memorias",
@@ -68,7 +71,7 @@
     },
     "review": {
       "title": "Nada que revisar",
-      "body": "Una memoria que un agente marca como errónea o desactualizada espera aquí hasta que la compruebes."
+      "body": "Aquí esperan los cambios que los agentes proponen en notas que respaldas y las notas en las que dos hilos no coinciden."
     },
     "archived": {
       "title": "Nada archivado",
@@ -82,35 +85,26 @@
     "suggestedBy": "Sugerida por {{agent}}",
     "suggestedOutside": "Sugerida por un agente externo",
     "yours": "Escrita por ti",
-    "disputed": "Marcada como errónea"
-  },
-  "category": {
-    "personal": "Personal",
-    "project": "Proyecto",
-    "experiential": "Experiencia",
-    "working": "Nota del hilo"
+    "outside": "De un agente externo",
+    "accepted": "Aceptada",
+    "notAccepted": "Aún sin aceptar",
+    "conflict": "Dos versiones",
+    "outOfDate": "Puede estar desactualizada",
+    "localOnly": "Solo este ordenador"
   },
   "scope": {
-    "global": "En todas partes",
+    "global": "Sobre ti",
     "project": "Proyecto",
     "thread": "Hilo",
     "machine": "Esta máquina",
     "threadNamed": "Hilo: {{title}}"
   },
-  "verification": {
-    "user_stated": "Dicho por ti",
-    "verified": "Verificada",
-    "unverified": "Sin verificar",
-    "disputed": "Marcada como errónea o desactualizada"
-  },
   "origin": {
     "user_authored": "Escrita por ti",
     "user_requested": "Pedida por ti",
-    "consolidated": "Combinada a partir de otras memorias",
-    "inferredBy": "Deducida del trabajo de {{agent}}",
-    "inferred": "Deducida de un hilo",
     "savedBy": "Guardada por {{agent}}",
-    "outside": "Sugerida por un agente externo"
+    "outside": "Sugerida por un agente externo",
+    "agent": "Guardada por un agente"
   },
   "status": {
     "active": "En uso",
@@ -127,7 +121,7 @@
     "yours": "Escrita por ti",
     "keyword": "Palabras clave: {{terms}}",
     "scope": {
-      "global": "En todas partes",
+      "global": "Sobre ti",
       "project": "Este proyecto",
       "thread": "Este hilo",
       "machine": "Esta máquina"
@@ -146,9 +140,7 @@
     "whereLabel": "Visible en",
     "where": {
       "global": "En todas partes",
-      "globalHint": "Todos los hilos y proyectos",
-      "machine": "Esta máquina",
-      "machineHint": "Hilos que se ejecutan en esta máquina"
+      "globalHint": "Todos los hilos y proyectos"
     },
     "kind": "Tipo",
     "pin": "Fijar",
@@ -156,7 +148,9 @@
     "secretsNote": "rein rechaza notas que contengan claves, tokens o contraseñas.",
     "reviewUpdateNote": "Al aceptar solo cambian el título y el texto de la memoria a la que se refiere.",
     "create": "Guardar memoria",
-    "acceptEdited": "Aceptar"
+    "acceptEdited": "Aceptar",
+    "localOnly": "Solo este ordenador",
+    "localOnlyHint": "Nunca se sincroniza con tus otros ordenadores"
   },
   "detail": {
     "gone": "Esta memoria ya no existe",
@@ -166,9 +160,10 @@
     "superseded": "Reemplazada por una memoria más nueva. Los agentes ya no la reciben.",
     "noBody": "Sin nota, solo el título.",
     "tags": "Etiquetas",
-    "disputed": "Un agente marcó esta memoria como errónea o desactualizada. Se sigue enviando, con menos prioridad.",
-    "markVerified": "Marcar como verificada",
-    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla."
+    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla.",
+    "outOfDate": "Un archivo que nombra esta nota ya no existe, así que puede estar desactualizada. Se sigue mostrando, con un aviso.",
+    "notAccepted": "Un agente guardó esta nota. Acéptala para enviarla al inicio de cada sesión; después los agentes preguntarán antes de cambiarla.",
+    "accept": "Aceptar"
   },
   "actions": {
     "pin": "Fijar",
@@ -195,12 +190,10 @@
     "acceptForget": "Olvidarla"
   },
   "facts": {
-    "category": "Tipo",
     "scope": "Visible en",
     "origin": "Origen",
     "source": "Hilo",
     "sourceThread": "Abrir el hilo",
-    "verification": "Confianza",
     "created": "Guardada",
     "updated": "Modificada",
     "used": "Enviada a agentes",
@@ -208,8 +201,13 @@
     "usedCount_many": "{{count, number}} veces",
     "usedCount_other": "{{count, number}} veces",
     "neverUsed": "Todavía no",
-    "feedback": "Opinión de los agentes",
-    "feedbackCounts": "{{useful}} útil · {{notUseful}} no útil"
+    "kind": "Tipo",
+    "accepted": "Aceptada",
+    "yes": "Sí",
+    "no": "Aún no",
+    "sync": "Sincronización",
+    "localOnly": "Solo este ordenador",
+    "lastUsed": "Última vez que se usó"
   },
   "history": {
     "title": "Historial",
@@ -227,7 +225,9 @@
       "editedBeforeAccepting": "Editada antes de aceptarla",
       "remembered": "Guardada por un agente",
       "outside": "Sugerida por un agente externo",
-      "unused": "Archivada por no usarse"
+      "unused": "Archivada por no usarse",
+      "kept": "Conservada frente a otra versión",
+      "replacedInConflict": "Sustituida por la versión que conservaste"
     }
   },
   "thread": {
@@ -298,7 +298,7 @@
     "days_many": "{{count, number}} días",
     "days_other": "{{count, number}} días",
     "archive": "Notas de agentes sin usar",
-    "archiveHint": "Se archivan cuando nadie las encontró útiles y no cambiaron",
+    "archiveHint": "Se archivan cuando nadie las aceptó ni las usó durante este tiempo",
     "never": "Conservar",
     "after_one": "Archivar tras {{count, number}} día",
     "after_many": "Archivar tras {{count, number}} días",
@@ -322,5 +322,36 @@
     "deleted_other": "Se eliminaron {{count, number}} memorias.",
     "lastError": "Último problema: {{error}} ({{when}})",
     "openHintOn": "Lee, edita y revisa los recuerdos de {{computer}}, el ordenador en uso"
+  },
+  "kind": {
+    "preference": "Preferencia",
+    "convention": "Convención",
+    "fact": "Dato",
+    "lesson": "Lección",
+    "legacy": "Nota del hilo"
+  },
+  "kindHint": {
+    "preference": "Cómo te gusta trabajar",
+    "convention": "Una regla del proyecto o un comando que funciona",
+    "fact": "Dónde están las cosas, cómo funcionan, una decisión y su porqué",
+    "lesson": "Qué falló y cómo se arregló"
+  },
+  "author": {
+    "person": "Tú",
+    "agent": "Agentes",
+    "outside": "Agentes externos"
+  },
+  "conflict": {
+    "label": "Dos versiones",
+    "lead": "Dos hilos escribieron versiones distintas de esta nota esta semana. Los agentes reciben la más reciente hasta que conserves una.",
+    "thisVersion": "Esta versión",
+    "otherVersion": "La otra versión",
+    "keep": "Conservar esta"
+  },
+  "toolRow": {
+    "saved": "Guardada en memoria:",
+    "suggested": "Enviada a memoria para que la revises:",
+    "undo": "Deshacer",
+    "undone": "Quitada de la memoria:"
   }
 }

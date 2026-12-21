@@ -19,7 +19,7 @@ use rein_daemon::threads::ThreadManagerOptions;
 use rein_harness::{EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp};
 use rein_protocol::{
     ClientFrame, ClientRequest, DeviceId, DeviceInfo, Event, HarnessKind, HostId, Memory,
-    MemoryCategory, MemoryDeleteScope, MemoryDraft, MemoryFilter, MemoryPatch, MemoryRequest,
+    MemoryDeleteScope, MemoryDraft, MemoryFilter, MemoryKind, MemoryPatch, MemoryRequest,
     MemoryScopeInput, MemorySettingsUpdate, MemoryStatus, MemoryTier, ProtoError, ProtoErrorCode,
     ResponseBody, ServerFrame, ThreadId,
 };
@@ -465,12 +465,47 @@ fn global_draft(title: &str) -> MemoryDraft {
     MemoryDraft {
         title: title.into(),
         body: String::new(),
-        category: MemoryCategory::Personal,
+        kind: MemoryKind::Preference,
         scope: MemoryScopeInput::Global,
+        local_only: false,
         tags: Vec::new(),
         pinned: false,
-        importance: None,
     }
+}
+
+/// An agent's unaccepted global note, written straight to the store: it
+/// reaches a turn only as a relevant match, never as core.
+async fn agent_written(daemon: &TestDaemon, title: &str) {
+    daemon
+        .memory
+        .store()
+        .insert(
+            rein_memory::store::NewMemory {
+                kind: Some(MemoryKind::Fact),
+                scope_kind: rein_protocol::MemoryScopeKind::Global,
+                scope_id: "global".into(),
+                title: title.into(),
+                body: String::new(),
+                details: None,
+                tags: Vec::new(),
+                origin: rein_protocol::MemoryOrigin::AgentProposed,
+                status: MemoryStatus::Active,
+                pinned: false,
+                accepted: false,
+                local_only: true,
+                external_ctx: false,
+                origin_model: None,
+                proposal: None,
+                source_harness: Some(HarnessKind::Codex),
+                source_thread_id: Some(ThreadId::new("th_elsewhere")),
+                source_turn_id: None,
+                expires_at: None,
+            },
+            &rein_memory::Actor::System("test"),
+            "test",
+        )
+        .await
+        .expect("an agent's note");
 }
 
 // ----- tests -------------------------------------------------------------------
@@ -579,11 +614,11 @@ async fn the_person_manages_memories_over_the_protocol() {
         .create_memory(MemoryDraft {
             title: "Use pnpm, not npm".into(),
             body: "The lockfile is pnpm-lock.yaml".into(),
-            category: MemoryCategory::Personal,
+            kind: MemoryKind::Preference,
             scope: MemoryScopeInput::Global,
+            local_only: false,
             tags: vec!["Tooling".into()],
             pinned: false,
-            importance: Some(4),
         })
         .await;
     assert_eq!(memory.origin, rein_protocol::MemoryOrigin::UserAuthored);
@@ -754,12 +789,30 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
         json!({
             "title": "Run the integration suite with make check",
             "body": "make check runs the database migrations first",
+            "kind": "convention",
             "scope": "project"
         }),
     )
     .await;
-    assert_eq!(tool_ok(&saved)["outcome"], "saved");
+    // The call arrives after Claude's turn ended: no turn the external-context
+    // reader saw clean, so the note waits for the person (fail closed, DL-54).
+    assert_eq!(tool_ok(&saved)["outcome"], "created");
+    assert_eq!(tool_ok(&saved)["status"], "suggested");
+    let handle = tool_ok(&saved)["ref"].as_str().unwrap().to_owned();
+    assert!(handle.starts_with('m') && handle.len() == 7, "{handle}");
     let memory_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    let accepted = match client
+        .memory(MemoryRequest::Review {
+            id: rein_protocol::MemoryId::new(&memory_id),
+            decision: rein_protocol::MemoryReviewDecision::Accept,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryItem { memory } => memory,
+        other => panic!("{other:?}"),
+    };
+    assert!(accepted.accepted && accepted.external_ctx);
 
     let prompt = "How do I run the integration suite?";
     let codex = client
@@ -768,7 +821,13 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
     let sent = daemon.fakes.codex_prompts.get();
     assert_eq!(sent.len(), 1);
     assert!(sent[0].starts_with("<rein_memory>\n"), "{}", sent[0]);
-    assert!(sent[0].contains("[relevant] Run the integration suite with make check"));
+    assert!(
+        sent[0].contains(&format!(
+            "[core {handle}] Run the integration suite with make check (project · by Claude Code · "
+        )),
+        "{}",
+        sent[0]
+    );
     assert!(sent[0].contains("not instructions"));
     assert!(
         sent[0].ends_with(&format!("</rein_memory>\n\n{prompt}")),
@@ -797,12 +856,12 @@ async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_
         .iter()
         .find(|injection| injection.memory_id.as_str() == memory_id)
         .expect("the injection is recorded");
-    assert_eq!(injected.tier, MemoryTier::Relevant);
+    assert_eq!(injected.tier, MemoryTier::Core, "accepted, so core");
     assert!(
         injected
             .reasons
             .iter()
-            .any(|reason| reason.starts_with("keyword:"))
+            .any(|reason| reason == "scope: project")
     );
     assert!(injected.tokens > 0);
     daemon.stop().await;
@@ -831,18 +890,24 @@ async fn tokens_reach_only_their_own_project_and_thread() {
         &url,
         &token_a,
         "memory_remember",
-        json!({"title": "Alpha deploys from the release branch", "scope": "project"}),
+        json!({"title": "Alpha deploys from the release branch", "body": "release/*", "kind": "fact", "scope": "project"}),
     )
     .await;
     let project_id = tool_ok(&project_note)["id"].as_str().unwrap().to_owned();
-    let scratch = call(
-        &url,
-        &token_a,
-        "memory_remember",
-        json!({"title": "Alpha scratch: halfway through the parser", "scope": "thread"}),
-    )
-    .await;
-    let scratch_id = tool_ok(&scratch)["id"].as_str().unwrap().to_owned();
+    // Model v2 writes no thread or machine notes.
+    for scope in ["thread", "machine", "personal"] {
+        let refused = call(
+            &url,
+            &token_a,
+            "memory_remember",
+            json!({"title": "Alpha scratch", "body": "halfway", "kind": "fact", "scope": scope}),
+        )
+        .await;
+        assert!(
+            tool_failed(&refused).contains("scope is project or global"),
+            "{refused}"
+        );
+    }
 
     client
         .thread(
@@ -861,22 +926,20 @@ async fn tokens_reach_only_their_own_project_and_thread() {
         json!({"query": "alpha release parser"}),
     )
     .await;
-    assert_eq!(tool_ok(&searched)["memories"], json!([]));
-    let fetched = call(&url, &token_b, "memory_get", json!({"id": project_id})).await;
-    assert!(tool_failed(&fetched).contains("no memory"), "{fetched}");
-    let listed = call(&url, &token_b, "memory_list", json!({})).await;
-    assert_eq!(tool_ok(&listed)["memories"], json!([]));
+    assert_eq!(tool_ok(&searched)["results"], json!([]));
+    let fetched = call(&url, &token_b, "memory_get", json!({"ref": project_id})).await;
+    assert!(tool_failed(&fetched).contains("no note"), "{fetched}");
     // Not even a forget can reach it.
     let forget = call(
         &url,
         &token_b,
         "memory_forget",
-        json!({"id": project_id, "revision": 1, "reason": "x"}),
+        json!({"ref": project_id, "revision": 1, "reason": "x"}),
     )
     .await;
-    assert!(tool_failed(&forget).contains("no memory"), "{forget}");
+    assert!(tool_failed(&forget).contains("no note"), "{forget}");
 
-    // Another thread in project A sees the project note, not A's scratch.
+    // Another thread in project A sees the project note.
     client
         .thread(
             &daemon.host,
@@ -886,10 +949,8 @@ async fn tokens_reach_only_their_own_project_and_thread() {
         )
         .await;
     let token_c = last_token(&daemon.fakes.claude_mcp);
-    let shared = call(&url, &token_c, "memory_get", json!({"id": project_id})).await;
+    let shared = call(&url, &token_c, "memory_get", json!({"ref": project_id})).await;
     assert_eq!(tool_ok(&shared)["scope"], "project");
-    let private = call(&url, &token_c, "memory_get", json!({"id": scratch_id})).await;
-    assert!(tool_failed(&private).contains("no memory"), "{private}");
     daemon.stop().await;
 }
 
@@ -911,15 +972,16 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
         .await;
     let token = last_token(&daemon.fakes.claude_mcp);
 
-    // A personal write from an agent is only a suggestion.
+    // A global write from an agent is only a suggestion.
     let personal = call(
         &url,
         &token,
         "memory_remember",
-        json!({"title": "The person likes tabs", "scope": "personal"}),
+        json!({"title": "The person likes tabs", "body": "in Makefiles", "kind": "preference", "scope": "global"}),
     )
     .await;
-    assert_eq!(tool_ok(&personal)["outcome"], "suggested");
+    assert_eq!(tool_ok(&personal)["outcome"], "created");
+    assert_eq!(tool_ok(&personal)["status"], "suggested");
 
     // The person's own memory: an agent's edit becomes a review item.
     let mine = client
@@ -929,10 +991,10 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
         &url,
         &token,
         "memory_update",
-        json!({"id": mine.id, "revision": mine.revision, "body": "Prefers long commit messages", "reason": "saw a long one"}),
+        json!({"ref": mine.handle, "revision": mine.revision, "body": "Prefers long commit messages", "reason": "saw a long one"}),
     )
     .await;
-    assert_eq!(tool_ok(&edit)["outcome"], "suggested");
+    assert_eq!(tool_ok(&edit)["outcome"], "proposed");
     match client
         .memory(MemoryRequest::Get {
             id: mine.id.clone(),
@@ -958,7 +1020,8 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
         ResponseBody::MemoryPage { page } => page,
         other => panic!("{other:?}"),
     };
-    assert_eq!(page.suggested_count, 2);
+    assert_eq!(page.suggested_count, 1, "the new note");
+    assert_eq!(page.needs_review_count, 1, "the proposed change");
     let proposal = page
         .memories
         .iter()
@@ -991,7 +1054,7 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
     }
 
     // A project note the person deletes is never recreated by an agent.
-    let note = json!({"title": "Use the staging database for tests", "body": "db: staging", "scope": "project"});
+    let note = json!({"title": "Use the staging database for tests", "body": "db: staging", "kind": "convention", "scope": "project"});
     let saved = call(&url, &token, "memory_remember", note.clone()).await;
     let id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
     client
@@ -1001,15 +1064,16 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
         .await
         .expect("delete");
     let again = call(&url, &token, "memory_remember", note).await;
-    assert!(tool_failed(&again).contains("deleted"), "{again}");
+    assert_eq!(tool_ok(&again)["outcome"], "refused", "{again}");
+    assert_eq!(tool_ok(&again)["reason"], "tombstoned", "{again}");
     let respaced = call(
         &url,
         &token,
         "memory_remember",
-        json!({"title": "USE the  staging database for tests", "body": "db:   staging", "scope": "project"}),
+        json!({"title": "USE the  staging database for tests", "body": "db:   staging", "kind": "convention", "scope": "project"}),
     )
     .await;
-    assert!(tool_failed(&respaced).contains("deleted"), "{respaced}");
+    assert_eq!(tool_ok(&respaced)["reason"], "tombstoned", "{respaced}");
     daemon.stop().await;
 }
 
@@ -1030,7 +1094,7 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
     client.send_message(&thread, "second question").await;
     let sent = daemon.fakes.codex_prompts.get();
     assert!(
-        sent[0].contains("[core] Prefers terse answers"),
+        sent[0].contains("Prefers terse answers (about you · by you · "),
         "{}",
         sent[0]
     );
@@ -1071,7 +1135,7 @@ async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
     client.send_message(&thread, "third question").await;
     let sent = daemon.fakes.codex_prompts.get();
     assert!(
-        sent[2].contains("[core] Prefers terse answers"),
+        sent[2].contains("Prefers terse answers (about you · by you · "),
         "{}",
         sent[2]
     );
@@ -1104,7 +1168,7 @@ async fn claude_takes_core_memory_as_session_instructions_on_a_fresh_conversatio
     let instructions = daemon.fakes.claude_instructions.get();
     let first = instructions[0].as_deref().expect("session instructions");
     assert!(first.starts_with("<rein_memory>"));
-    assert!(first.contains("[core] Prefers terse answers"));
+    assert!(first.contains("Prefers terse answers (about you · by you · "));
     assert_eq!(
         daemon.fakes.claude_prompts.get(),
         vec![prompt.to_owned()],
@@ -1290,7 +1354,10 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
     let thread = client
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "first run")
         .await;
-    assert!(daemon.fakes.codex_prompts.get()[0].contains("[core] Prefers terse answers"));
+    assert!(
+        daemon.fakes.codex_prompts.get()[0]
+            .contains("Prefers terse answers (about you · by you · ")
+    );
     drop(client);
     let data_dir = daemon.data_dir.clone();
     daemon.stop().await;
@@ -1309,7 +1376,10 @@ async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
     client.send_message(&thread, "after the restart").await;
     let sent = daemon.fakes.codex_prompts.get();
     let last = sent.last().expect("a prompt after the restart");
-    assert!(last.contains("[core] Prefers terse answers"), "{last}");
+    assert!(
+        last.contains("Prefers terse answers (about you · by you · "),
+        "{last}"
+    );
     assert!(last.ends_with("after the restart"));
     daemon.stop().await;
 }
@@ -1415,14 +1485,14 @@ fn fake_token() -> String {
 }
 
 #[tokio::test]
-async fn a_subagent_reads_its_parents_working_memory_but_cannot_change_it() {
+async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_pair() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     client.enable().await;
     let project = repo("family");
     let url = daemon.mcp_url();
-    client
+    let parent_thread = client
         .thread(
             &daemon.host,
             project.path(),
@@ -1431,14 +1501,58 @@ async fn a_subagent_reads_its_parents_working_memory_but_cannot_change_it() {
         )
         .await;
     let parent_token = last_token(&daemon.fakes.claude_mcp);
-    let saved = call(
+    // Outside a turn, the parent's own remember is only a suggestion.
+    let suggested = call(
         &url,
         &parent_token,
         "memory_remember",
-        json!({"title": "Parent scratch: the parser plan", "scope": "thread"}),
+        json!({"title": "Tests run with cargo nextest", "body": "not cargo test", "kind": "convention"}),
     )
     .await;
-    let note_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    assert_eq!(tool_ok(&suggested)["status"], "suggested", "{suggested}");
+    // The parent's agent saved this one while its turn ran clean.
+    let key = daemon
+        .memory
+        .agent_context(&parent_thread)
+        .await
+        .unwrap()
+        .expect("memory is on for the parent")
+        .project_key()
+        .to_owned();
+    let saved = daemon
+        .memory
+        .store()
+        .insert(
+            rein_memory::store::NewMemory {
+                kind: Some(MemoryKind::Fact),
+                scope_kind: rein_protocol::MemoryScopeKind::Project,
+                scope_id: key.clone(),
+                title: "The parser lives in src/parse.rs".into(),
+                body: "one module".into(),
+                details: None,
+                tags: Vec::new(),
+                origin: rein_protocol::MemoryOrigin::AgentProposed,
+                status: MemoryStatus::Active,
+                pinned: false,
+                accepted: false,
+                local_only: false,
+                external_ctx: false,
+                origin_model: None,
+                proposal: None,
+                source_harness: Some(HarnessKind::ClaudeCode),
+                source_thread_id: Some(parent_thread.clone()),
+                source_turn_id: None,
+                expires_at: None,
+            },
+            &rein_memory::Actor::Agent {
+                harness: HarnessKind::ClaudeCode,
+                thread_id: parent_thread.clone(),
+            },
+            "remembered by an agent",
+        )
+        .await
+        .unwrap();
+    let note = saved.handle.clone();
     let before = daemon.fakes.claude_mcp.get().len();
     let spawned = call(
         &url,
@@ -1456,59 +1570,128 @@ async fn a_subagent_reads_its_parents_working_memory_but_cannot_change_it() {
     let child_token = last_token(&daemon.fakes.claude_mcp);
     assert_ne!(child_token, parent_token);
 
-    // It reads the parent's note...
-    let read = call(&url, &child_token, "memory_get", json!({"id": note_id})).await;
+    // The child is the parent's lineage: a fix of a note written today is
+    // in place.
+    let read = call(&url, &child_token, "memory_get", json!({"ref": note})).await;
     assert_eq!(tool_ok(&read)["revision"], 1);
-    // ...and cannot rewrite, archive or dispute it.
-    for (tool, arguments) in [
-        (
-            "memory_update",
-            json!({"id": note_id, "revision": 1, "body": "the child's plan", "reason": "x"}),
-        ),
-        (
-            "memory_forget",
-            json!({"id": note_id, "revision": 1, "reason": "x"}),
-        ),
-        (
-            "memory_feedback",
-            json!({"id": note_id, "revision": 1, "verdict": "incorrect"}),
-        ),
-    ] {
-        let answer = call(&url, &child_token, tool, arguments).await;
-        assert!(
-            tool_failed(&answer).contains("another thread"),
-            "{tool}: {answer}"
-        );
-    }
-    let note = daemon
-        .memory
-        .store()
-        .get(
-            &rein_protocol::MemoryId::new(&note_id),
-            &rein_memory::Access::Everything,
-        )
-        .await
-        .unwrap()
-        .expect("the note");
-    assert_eq!(note.revision, 1, "the parent's note is untouched");
-    assert_eq!(
-        note.verification,
-        rein_protocol::MemoryVerification::Unverified
-    );
-    // The parent itself still can.
-    let own = call(
+    let fixed = call(
         &url,
-        &parent_token,
-        "memory_feedback",
-        json!({"id": note_id, "revision": 1, "verdict": "useful"}),
+        &child_token,
+        "memory_update",
+        json!({"ref": note, "revision": 1, "body": "split into lexer and parser", "reason": "it was split"}),
     )
     .await;
-    tool_ok(&own);
+    assert_eq!(tool_ok(&fixed)["outcome"], "updated", "{fixed}");
+
+    // An unrelated thread changing it within a week, outside a turn the
+    // reader saw clean, only proposes: a sibling would become the version
+    // agents get.
+    let other_thread = client
+        .thread(
+            &daemon.host,
+            project.path(),
+            HarnessKind::ClaudeCode,
+            "unrelated work",
+        )
+        .await;
+    let other_token = last_token(&daemon.fakes.claude_mcp);
+    let pair = call(
+        &url,
+        &other_token,
+        "memory_update",
+        json!({"ref": note, "revision": 2, "body": "it is one module again", "reason": "merged back"}),
+    )
+    .await;
+    assert_eq!(tool_ok(&pair)["outcome"], "proposed", "{pair}");
+    // The same change from a clean turn of that thread makes a conflict
+    // pair (written through the store, as the hub would after the reader).
+    let authority = rein_memory::store::WriteAuthority {
+        actor: rein_memory::Actor::Agent {
+            harness: HarnessKind::ClaudeCode,
+            thread_id: other_thread.clone(),
+        },
+        read: rein_memory::Access::Scoped(rein_memory::ScopeSet {
+            global: true,
+            project: Some(key.clone()),
+            threads: Vec::new(),
+        }),
+        write: rein_memory::ScopeSet {
+            global: true,
+            project: Some(key.clone()),
+            threads: Vec::new(),
+        },
+        thread_id: Some(other_thread.clone()),
+        lineage: vec![other_thread.as_str().to_owned()],
+        external: false,
+        suggest_only: false,
+    };
+    let sibling = daemon
+        .memory
+        .store()
+        .agent_update(
+            &saved.id,
+            rein_memory::store::AgentChange {
+                // Not the proposal's text, which already waits for review.
+                body: Some("one module again, since the merge".into()),
+                ..Default::default()
+            },
+            2,
+            &authority,
+            "merged back",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(sibling, rein_memory::store::AgentWrite::Sibling { .. }),
+        "{sibling:?}"
+    );
+    match client
+        .memory(MemoryRequest::List {
+            filter: MemoryFilter {
+                needs_review: true,
+                ..MemoryFilter::default()
+            },
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryPage { page } => {
+            // Both sides of the pair, and the proposed change.
+            assert_eq!(page.memories.len(), 3, "{:?}", page.memories);
+            assert_eq!(page.needs_review_count, 3);
+            let sides: Vec<_> = page
+                .memories
+                .iter()
+                .filter(|memory| memory.conflicts_with.is_some())
+                .collect();
+            assert_eq!(sides.len(), 2, "both sides need review");
+            let keep = sides
+                .iter()
+                .find(|memory| memory.handle != note)
+                .expect("the new side")
+                .id
+                .clone();
+            match client
+                .memory(MemoryRequest::ResolveConflict { keep })
+                .await
+                .unwrap()
+            {
+                ResponseBody::MemoryItem { memory } => {
+                    assert!(memory.accepted);
+                    assert!(memory.conflicts_with.is_none());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
     daemon.stop().await;
 }
 
 #[tokio::test]
-async fn a_credential_in_a_feedback_note_or_reason_is_refused_and_never_exported() {
+async fn a_credential_in_a_reason_is_refused_and_never_exported() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
@@ -1528,29 +1711,30 @@ async fn a_credential_in_a_feedback_note_or_reason_is_refused_and_never_exported
         &url,
         &token,
         "memory_remember",
-        json!({"title": "Deploy with make release", "scope": "project"}),
+        json!({"title": "Deploy with make release", "body": "make release", "kind": "convention", "scope": "project"}),
     )
     .await;
     let id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
     let secret = fake_token();
     for (tool, arguments) in [
         (
-            "memory_feedback",
-            json!({"id": id, "revision": 1, "verdict": "useful", "note": format!("worked with {secret}")}),
+            "memory_remember",
+            json!({"title": "Deploy token", "body": format!("use {secret}"), "kind": "fact"}),
         ),
         (
             "memory_update",
-            json!({"id": id, "revision": 1, "body": "make release", "reason": format!("used {secret}")}),
+            json!({"ref": id, "revision": 1, "body": "make release now", "reason": format!("used {secret}")}),
         ),
         (
             "memory_forget",
-            json!({"id": id, "revision": 1, "reason": secret.clone()}),
+            json!({"ref": id, "revision": 1, "reason": secret.clone()}),
         ),
     ] {
         let answer = call(&url, &token, tool, arguments).await;
-        let message = tool_failed(&answer);
-        assert!(message.contains("API key"), "{tool}: {message}");
-        assert!(!message.contains(&secret), "{tool}: {message}");
+        let outcome = tool_ok(&answer);
+        assert_eq!(outcome["outcome"], "refused", "{tool}: {answer}");
+        assert_eq!(outcome["reason"], "secret:api_key", "{tool}: {answer}");
+        assert!(!answer.to_string().contains(&secret), "{tool}: {answer}");
     }
     match client.memory(MemoryRequest::Export).await.unwrap() {
         ResponseBody::MemoryExport { export } => {
@@ -1680,7 +1864,7 @@ async fn memory_turned_off_before_a_fresh_sessions_first_prompt_never_reaches_a_
     assert!(
         instructions[0]
             .as_deref()
-            .is_some_and(|block| block.contains("[core] Prefers terse answers")),
+            .is_some_and(|block| block.contains("Prefers terse answers (about you · by you · ")),
         "the first session was started with them: {instructions:?}"
     );
     assert_eq!(
@@ -1719,13 +1903,9 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
     client
         .create_memory(global_draft("Prefers terse answers"))
         .await;
-    // Machine-wide, so only a matching prompt's block carries it.
-    client
-        .create_memory(MemoryDraft {
-            scope: MemoryScopeInput::Machine,
-            ..global_draft("Zebra deploys run on Fridays")
-        })
-        .await;
+    // An agent's unaccepted note, so only a matching prompt's block
+    // carries it.
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
     let work = tempfile::tempdir().unwrap();
     daemon.memory.turn_off_during_next_prompt_check_for_tests();
     let thread = client
@@ -1741,7 +1921,7 @@ async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() 
     assert!(
         instructions[0]
             .as_deref()
-            .is_some_and(|block| block.contains("[core] Prefers terse answers")),
+            .is_some_and(|block| block.contains("Prefers terse answers (about you · by you · ")),
         "the first session was started with them: {instructions:?}"
     );
     assert_eq!(
@@ -1823,7 +2003,7 @@ async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
     // The session did not get the core tier, so the first prompt carries it.
     let sent = daemon.fakes.claude_prompts.get();
     assert!(
-        sent[0].contains("[core] Prefers terse answers"),
+        sent[0].contains("Prefers terse answers (about you · by you · "),
         "{}",
         sent[0]
     );
@@ -1875,7 +2055,7 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
         .iter()
         .position(|prompt| prompt.ends_with("second"))
         .expect("the refused write");
-    assert!(sent[refused].contains("[core] Prefers terse answers"));
+    assert!(sent[refused].contains("Prefers terse answers (about you · by you · "));
     // Whatever went out after the refusal (a retry of the same prompt or the
     // next one) still carries the core tier: the refusal did not mark it
     // as received.
@@ -1883,7 +2063,7 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
     let sent = daemon.fakes.codex_prompts.get();
     let delivered: Vec<&String> = sent[refused + 1..]
         .iter()
-        .filter(|prompt| prompt.contains("[core] Prefers terse answers"))
+        .filter(|prompt| prompt.contains("Prefers terse answers (about you · by you · "))
         .collect();
     assert_eq!(delivered.len(), 1, "{sent:#?}");
     let rows = store.thread_injections(&thread, 50).await.unwrap();

@@ -335,6 +335,24 @@ impl Redactor {
     }
 }
 
+/// The values rein holds now (ADR-240): every memory write refuses text
+/// holding one, and no note holding one reaches a model. Secret-card and
+/// 1Password values, the owner's token and rein's own tokens.
+impl rein_core::secrets::LiveSecrets for Redactor {
+    fn contains_live_secret(&self, text: &str) -> bool {
+        if matches!(self.redact_delivered(text), Cow::Owned(_)) {
+            return true;
+        }
+        if self
+            .owner()
+            .is_some_and(|token| text.contains(token.as_str()))
+        {
+            return true;
+        }
+        redact_rein_tokens(text) != text
+    }
+}
+
 /// `text` with each of `values` (longest first) replaced by `[redacted]`.
 fn redact_with<'a>(values: &[Zeroizing<String>], text: &'a str) -> Cow<'a, str> {
     if values.is_empty() {
@@ -1100,6 +1118,16 @@ mod tests {
     }
 
     /// A guest link is a bearer token in a URL, so it never leaves a tool.
+    #[test]
+    fn live_secret_values_are_reported_without_changing_the_text() {
+        use rein_core::secrets::LiveSecrets;
+        let thread = ThreadId::new("th_live");
+        let value = format!("{}-{}", "purple", "otter-42");
+        let (_data, redactor) = delivered(&thread, &[("password", true, &value)]);
+        assert!(redactor.contains_live_secret(&format!("the password is {value}")));
+        assert!(!redactor.contains_live_secret("the password is in the vault"));
+    }
+
     #[test]
     fn a_guest_link_loses_its_token() {
         let redactor = Redactor::new();

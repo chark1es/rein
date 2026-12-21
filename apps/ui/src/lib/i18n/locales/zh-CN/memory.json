@@ -35,14 +35,17 @@
     "reviews_other": "{{count, number}} 条待核实的记忆",
     "both": "{{suggestions}}和{{reviews}}等待你处理。",
     "suggestionsWait_other": "{{count, number}} 条来自智能体的建议等待你处理。",
-    "reviewsWait_other": "智能体报告有 {{count, number}} 条记忆有误或已过时。",
-    "review": "查看"
+    "review": "查看",
+    "reviewsWait_other": "{{count, number}} 条笔记需要你处理：有提议的修改，或有两个版本待选。"
   },
   "filters": {
     "scope": "范围",
     "allScopes": "全部范围",
-    "category": "类型",
-    "allCategories": "全部类型"
+    "kind": "类型",
+    "allKinds": "所有类型",
+    "author": "来源",
+    "allAuthors": "所有人",
+    "outOfDate": "可能已过时"
   },
   "errors": {
     "list": "无法加载记忆",
@@ -60,7 +63,7 @@
     },
     "review": {
       "title": "没有需要核实的内容",
-      "body": "智能体报告有误或已过时的记忆会在这里等你核实。"
+      "body": "智能体对你认可的笔记提出的修改，以及两个会话意见不一的笔记，会在这里等你。"
     },
     "archived": {
       "title": "没有已归档的记忆",
@@ -74,35 +77,26 @@
     "suggestedBy": "由 {{agent}} 建议",
     "suggestedOutside": "由外部智能体建议",
     "yours": "由你编写",
-    "disputed": "被报告有误"
-  },
-  "category": {
-    "personal": "个人",
-    "project": "项目",
-    "experiential": "经验",
-    "working": "对话笔记"
+    "outside": "来自外部智能体",
+    "accepted": "已接受",
+    "notAccepted": "尚未接受",
+    "conflict": "两个版本",
+    "outOfDate": "可能已过时",
+    "localOnly": "仅此电脑"
   },
   "scope": {
-    "global": "所有地方",
+    "global": "关于你",
     "project": "项目",
     "thread": "对话",
     "machine": "此机器",
     "threadNamed": "对话：{{title}}"
   },
-  "verification": {
-    "user_stated": "你说过的",
-    "verified": "已核实",
-    "unverified": "未核实",
-    "disputed": "被报告有误或已过时"
-  },
   "origin": {
     "user_authored": "由你编写",
     "user_requested": "应你要求",
-    "consolidated": "由其他记忆合并",
-    "inferredBy": "从 {{agent}} 的工作中推断",
-    "inferred": "从对话中推断",
     "savedBy": "由 {{agent}} 保存",
-    "outside": "由外部智能体建议"
+    "outside": "由外部智能体建议",
+    "agent": "由智能体保存"
   },
   "status": {
     "active": "使用中",
@@ -119,7 +113,7 @@
     "yours": "由你编写",
     "keyword": "关键词：{{terms}}",
     "scope": {
-      "global": "所有地方",
+      "global": "关于你",
       "project": "此项目",
       "thread": "此对话",
       "machine": "此机器"
@@ -138,9 +132,7 @@
     "whereLabel": "可见于",
     "where": {
       "global": "所有地方",
-      "globalHint": "所有对话、所有项目",
-      "machine": "此机器",
-      "machineHint": "在此机器上运行的对话"
+      "globalHint": "所有对话、所有项目"
     },
     "kind": "类型",
     "pin": "置顶",
@@ -148,7 +140,9 @@
     "secretsNote": "rein 会拒绝包含密钥、令牌或密码的笔记。",
     "reviewUpdateNote": "接受后只会修改所涉及记忆的标题和正文。",
     "create": "保存记忆",
-    "acceptEdited": "接受"
+    "acceptEdited": "接受",
+    "localOnly": "仅此电脑",
+    "localOnlyHint": "永不同步到你的其他电脑"
   },
   "detail": {
     "gone": "这条记忆已不存在",
@@ -158,9 +152,10 @@
     "superseded": "已被更新的记忆替换，不再发送给智能体。",
     "noBody": "没有笔记，只有标题。",
     "tags": "标签",
-    "disputed": "智能体报告这条记忆有误或已过时。它仍会被发送，但排序更靠后。",
-    "markVerified": "标为已核实",
-    "readOnly": "此设备可以查看记忆，但不能修改。"
+    "readOnly": "此设备可以查看记忆，但不能修改。",
+    "outOfDate": "这条笔记提到的文件已不存在，可能已过时。它仍会显示，并附带提醒。",
+    "notAccepted": "这条笔记由智能体保存。接受后会在每个会话开始时发送；之后智能体修改它前会先询问。",
+    "accept": "接受"
   },
   "actions": {
     "pin": "置顶",
@@ -187,19 +182,22 @@
     "acceptForget": "删除"
   },
   "facts": {
-    "category": "类型",
     "scope": "可见于",
     "origin": "来源",
     "source": "对话",
     "sourceThread": "打开对话",
-    "verification": "可信度",
     "created": "保存时间",
     "updated": "修改时间",
     "used": "发送给智能体",
     "usedCount_other": "{{count, number}} 次",
     "neverUsed": "尚未发送",
-    "feedback": "智能体反馈",
-    "feedbackCounts": "有用 {{useful}} · 没用 {{notUseful}}"
+    "kind": "类型",
+    "accepted": "已接受",
+    "yes": "是",
+    "no": "尚未",
+    "sync": "同步",
+    "localOnly": "仅此电脑",
+    "lastUsed": "最近一次被引用"
   },
   "history": {
     "title": "历史",
@@ -217,7 +215,9 @@
       "editedBeforeAccepting": "接受前已编辑",
       "remembered": "由智能体保存",
       "outside": "由外部智能体建议",
-      "unused": "因长期未用而归档"
+      "unused": "因长期未用而归档",
+      "kept": "保留了此版本而非另一个",
+      "replacedInConflict": "被你保留的版本取代"
     }
   },
   "thread": {
@@ -276,7 +276,7 @@
     "workingHint": "在对话了结后经过这段时间删除",
     "days_other": "{{count, number}} 天",
     "archive": "未使用的智能体笔记",
-    "archiveHint": "没人觉得有用且没有变化时归档",
+    "archiveHint": "在这段时间内无人接受或引用时归档",
     "never": "保留",
     "after_other": "{{count, number}} 天后归档",
     "storage": "存储",
@@ -296,5 +296,36 @@
     "deleted_other": "已删除 {{count, number}} 条记忆。",
     "lastError": "最近的问题：{{error}}（{{when}}）",
     "openHintOn": "阅读、编辑和审核正在使用的电脑 {{computer}} 上的记忆"
+  },
+  "kind": {
+    "preference": "偏好",
+    "convention": "约定",
+    "fact": "事实",
+    "lesson": "经验",
+    "legacy": "会话笔记"
+  },
+  "kindHint": {
+    "preference": "你喜欢的工作方式",
+    "convention": "项目规则或可用的命令",
+    "fact": "东西在哪、怎么运作、一个决定及原因",
+    "lesson": "出过什么问题以及怎么修好"
+  },
+  "author": {
+    "person": "你",
+    "agent": "智能体",
+    "outside": "外部智能体"
+  },
+  "conflict": {
+    "label": "两个版本",
+    "lead": "本周有两个会话写了这条笔记的不同版本。在你保留其中一个之前，智能体会收到较新的版本。",
+    "thisVersion": "此版本",
+    "otherVersion": "另一个版本",
+    "keep": "保留这个"
+  },
+  "toolRow": {
+    "saved": "已存入记忆：",
+    "suggested": "已提交记忆，等你审核：",
+    "undo": "撤销",
+    "undone": "已从记忆中移除："
   }
 }

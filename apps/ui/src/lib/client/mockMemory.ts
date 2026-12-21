@@ -1,10 +1,10 @@
 import type {
   Event,
   Memory,
-  MemoryCategory,
   MemoryChangeReason,
   MemoryFilter,
   MemoryInjection,
+  MemoryKind,
   MemoryProject,
   MemoryRequest,
   MemoryRevision,
@@ -60,10 +60,56 @@ function iso(agoMs: number): string {
   return new Date(Date.now() - agoMs).toISOString();
 }
 
+/** The seeds keep phase 1's category words; model v2 kinds come from them. */
+type Category = "personal" | "project" | "experiential" | "working";
+
+const KIND_OF: Record<Category, MemoryKind | null> = {
+  personal: "preference",
+  project: "fact",
+  experiential: "lesson",
+  working: null,
+};
+
+/** A demo handle: `m` and six base32 characters from the id. */
+function demoHandle(id: string): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let hash = 0;
+  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  let out = "m";
+  for (let i = 0; i < 6; i++) {
+    out += alphabet[hash % 32];
+    hash = Math.floor(hash / 32) + (i + 7) * 2654435761;
+    hash >>>= 0;
+  }
+  return out;
+}
+
+/** What Needs review lists: proposed changes and deletes, and open pairs. */
+function needsReview(entry: Memory): boolean {
+  return (
+    (entry.status === "suggested" &&
+      (entry.proposal?.kind === "update" || entry.proposal?.kind === "forget")) ||
+    (entry.status === "active" && entry.conflicts_with != null)
+  );
+}
+
 function memory(
-  partial: Partial<Memory> & Pick<Memory, "id" | "title" | "category" | "scope">,
+  seed: Partial<Memory> & Pick<Memory, "id" | "title" | "scope"> & { category?: Category },
 ): Memory {
-  return {
+  const { category, ...partial } = seed;
+  const origin = partial.origin ?? "agent_proposed";
+  const person = origin === "user_authored" || origin === "user_requested";
+  const author = person ? "person" : partial.source_harness ? "agent" : "outside";
+  const base: Memory = {
+    handle: demoHandle(partial.id),
+    kind: category ? KIND_OF[category] : "fact",
+    author,
+    accepted: person || partial.verification === "verified",
+    conflicts_with: null,
+    valid_to: null,
+    last_used_at: null,
+    external_ctx: false,
+    files_missing_at: null,
     body: "",
     details: null,
     tags: [],
@@ -90,6 +136,7 @@ function memory(
     revision: 1,
     ...partial,
   };
+  return base;
 }
 
 function seeds(): Memory[] {
@@ -230,6 +277,29 @@ function seeds(): Memory[] {
       created_at: iso(40 * DAY),
       updated_at: iso(12 * DAY),
     }),
+    // Two threads disagreed this week: a conflict pair (ADR-240).
+    memory({
+      id: "mem_11",
+      title: "Release builds use the nightly toolchain",
+      body: "rust-toolchain.toml pins nightly for the release job.",
+      category: "project",
+      scope: project(REIN),
+      source_harness: "codex",
+      conflicts_with: "mem_12",
+      created_at: iso(3 * DAY),
+      updated_at: iso(3 * DAY),
+    }),
+    memory({
+      id: "mem_12",
+      title: "Release builds use the stable toolchain",
+      body: "The release job moved back to stable in December.",
+      category: "project",
+      scope: project(REIN),
+      source_harness: "claude_code",
+      conflicts_with: "mem_11",
+      created_at: iso(1 * DAY),
+      updated_at: iso(1 * DAY),
+    }),
   ];
 }
 
@@ -324,12 +394,14 @@ export class MockMemory {
   private matches(entry: Memory, filter: MemoryFilter | undefined): boolean {
     const f = filter ?? {};
     if (f.needs_review) {
-      return entry.status === "active" && entry.verification === "disputed";
+      return needsReview(entry);
     }
     const statuses = f.statuses?.length ? f.statuses : ["active"];
     if (!statuses.includes(entry.status)) return false;
     if (f.scopes?.length && !f.scopes.includes(entry.scope.kind)) return false;
-    if (f.categories?.length && !f.categories.includes(entry.category)) return false;
+    if (f.kinds?.length && !(entry.kind && f.kinds.includes(entry.kind))) return false;
+    if (f.authors?.length && !f.authors.includes(entry.author)) return false;
+    if (f.out_of_date && !entry.files_missing_at) return false;
     if (f.source_thread_id && entry.source_thread_id !== f.source_thread_id) return false;
     return true;
   }
@@ -503,8 +575,7 @@ export class MockMemory {
             suggested: all.filter((m) => m.status === "suggested").length,
             archived: all.filter((m) => m.status === "archived").length,
             superseded: all.filter((m) => m.status === "superseded").length,
-            needs_review: all.filter((m) => m.status === "active" && m.verification === "disputed")
-              .length,
+            needs_review: all.filter(needsReview).length,
             storage_bytes: 98_304 + all.length * 2_048,
             injected_since_start: 71,
             injection_timeouts: 0,
@@ -605,24 +676,21 @@ export class MockMemory {
           return;
         }
         const scope: MemoryScope =
-          draft.scope.kind === "global"
-            ? { kind: "global", id: "global", label: "" }
-            : draft.scope.kind === "machine"
-              ? { kind: "machine", id: "atlas", label: "atlas" }
-              : draft.scope.kind === "project"
-                ? (() => {
-                    const key = draft.scope.key;
-                    const found = this.projects.find((p) => p.key === key);
-                    return { kind: "project" as const, id: key, label: found?.display_name ?? "" };
-                  })()
-                : { kind: "global", id: "global", label: "" };
+          draft.scope.kind === "project"
+            ? (() => {
+                const key = draft.scope.key;
+                const found = this.projects.find((p) => p.key === key);
+                return { kind: "project" as const, id: key, label: found?.display_name ?? "" };
+              })()
+            : { kind: "global", id: "global", label: "" };
         const id = `mem_${this.nextId++}`;
         const now = new Date().toISOString();
         const entry = memory({
           id,
           title,
           body: draft.body.trim(),
-          category: draft.category as MemoryCategory,
+          kind: draft.kind,
+          local_only: draft.local_only ?? false,
           scope,
           origin: "user_authored",
           verification: "user_stated",
@@ -665,8 +733,9 @@ export class MockMemory {
           {
             ...(p.title != null ? { title: p.title } : {}),
             ...(p.body != null ? { body: p.body } : {}),
-            ...(p.category != null ? { category: p.category } : {}),
-            ...(p.verification != null ? { verification: p.verification } : {}),
+            ...(p.kind != null ? { kind: p.kind } : {}),
+            ...(p.local_only != null ? { local_only: p.local_only } : {}),
+            ...(entry.status === "active" ? { accepted: true } : {}),
           },
           "edited in rein",
         );
@@ -733,20 +802,16 @@ export class MockMemory {
           };
         }
         const proposal = suggestion.proposal;
-        // The daemon's rule (`Change::only_title_and_body`): an accepted
-        // change to another memory carries a title and a body, nothing else.
+        // The daemon's rule (`Change::only_proposal_fields`): an accepted
+        // change to another memory carries a title, body, kind and tags.
         if (
           proposal?.kind === "update" &&
           decision.decision === "edit" &&
-          (decision.patch.category != null ||
-            decision.patch.tags != null ||
-            decision.patch.importance != null ||
-            decision.patch.priority != null ||
-            decision.patch.verification != null)
+          decision.patch.local_only != null
         ) {
           hooks.err(
             "invalid_request",
-            "a proposed change carries only a title and a body; change the memory's other fields on the memory itself",
+            "a proposed change carries only a title, a body, a kind and tags; change the memory's other fields on the memory itself",
             null,
           );
           return;
@@ -781,9 +846,17 @@ export class MockMemory {
             const edited = decision.decision === "edit" ? decision.patch : null;
             const title = edited?.title ?? proposal.title;
             const body = edited?.body ?? proposal.body;
+            const kind = edited?.kind ?? proposal.new_kind;
+            const tags = edited?.tags ?? proposal.tags;
             const next = this.bump(
               target,
-              { ...(title != null ? { title } : {}), ...(body != null ? { body } : {}) },
+              {
+                ...(title != null ? { title } : {}),
+                ...(body != null ? { body } : {}),
+                ...(kind != null ? { kind } : {}),
+                ...(tags != null ? { tags } : {}),
+                accepted: true,
+              },
               `accepted a change ${this.agentName(entry)} proposed`,
             );
             hooks.ok({ type: "memory_item", memory: next });
@@ -801,6 +874,46 @@ export class MockMemory {
           hooks.ok({ type: "memory_item", memory: next });
         }
         this.changed([entry.id], "reviewed");
+        return;
+      }
+      case "accept": {
+        const entry = this.memories.get(request.id);
+        if (!entry) {
+          hooks.err("not_found", `no memory ${request.id} here`, null);
+          return;
+        }
+        const next = entry.accepted ? entry : this.bump(entry, { accepted: true }, "accepted");
+        hooks.ok({ type: "memory_item", memory: next });
+        this.changed([next.id], "updated");
+        return;
+      }
+      case "resolve_conflict": {
+        const kept = this.memories.get(request.keep);
+        const otherId = kept?.conflicts_with;
+        if (!kept || !otherId) {
+          hooks.err("conflict", "that memory is not in a conflict pair any more", null);
+          return;
+        }
+        const next = this.bump(
+          kept,
+          { accepted: true, conflicts_with: null },
+          "kept in a conflict",
+        );
+        const other = this.memories.get(otherId);
+        if (other) {
+          this.bump(
+            other,
+            {
+              status: "superseded",
+              superseded_by: kept.id,
+              conflicts_with: null,
+              valid_to: new Date().toISOString(),
+            },
+            "the other side of a conflict was kept",
+          );
+        }
+        hooks.ok({ type: "memory_item", memory: next });
+        this.changed([next.id, otherId], "reviewed");
         return;
       }
       case "thread": {

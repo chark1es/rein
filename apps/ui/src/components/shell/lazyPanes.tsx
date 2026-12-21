@@ -155,7 +155,7 @@ export const PANE_NAMESPACES = {
   sshComputers: ["ssh"],
   approveComputer: ["pairing", "settings"],
   welcome: ["welcome", "settings", "dialogs"],
-  rightPanel: ["ide", "preview", "dialogs"],
+  rightPanel: ["ide", "preview", "dialogs", "memory"],
   previewPanel: ["preview", "ide"],
   browser: ["browser", "preview", "composer"],
   devicePanel: ["devices"],

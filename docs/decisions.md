@@ -17847,3 +17847,130 @@ secret or a command could reach something the person never chose.
   watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
   an update. An embedder that never calls it keeps reading the variable as before. The terminal
   blocklist (WP17) stays as a second layer.
+
+## ADR-240: Memory model v2: two scopes, four kinds, derived handles, one secret pipeline and the 7-day lineage rule
+
+**Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (scopes, kinds), ADR-087
+(entry format, core tier) and ADR-088 (tools, write rules). First of the system-prompt/memory
+program's ADRs (240–249); design converged in council round 5.
+
+Phase 1 had four scopes, four categories that also decided permissions, eight tools and a
+"disputed" flag. The program's goals (memory surfaced through the system prompt and tools, synced
+across computers, secrets never stored) need a smaller model that merges deterministically and
+that an agent can use without a manual. This ADR fixes that model; retrieval (ADR-241), delivery
+(ADR-243) and sync (ADR-248/249) build on it.
+
+- **Store.** `memory.db` stays the store of record, extended by the additive migration
+  `0003_model_v2.sql`: `kind`, `accepted`, `conflicts_with`, `valid_to`, `last_used_at`,
+  `external_ctx`, `origin_device`, `origin_model`, `files_missing_at`. Phase 1 columns stay;
+  `category` is still written from the kind (preference → personal, convention and fact → project,
+  lesson → experiential) so phase-1 paths keep working. Importance, priority, confidence and
+  verification are frozen at their defaults: not ranked (WP02 removes them from `rank.rs`), not
+  synced, not shown, not sent by the editor.
+- **Scopes.** Writes name `global` ("About you") or `project`. Machine-scope rows and their
+  tombstones migrate to `global` with `local_only = 1` (P1's global scope id, `global`), so a note
+  deleted in machine scope stays non-re-creatable. Thread-scope rows stay readable until their
+  retention expires; nothing new is written there (the compaction checkpoint, ADR-245, replaces
+  working memory).
+- **Kinds.** preference, convention, fact, lesson. Kind groups and filters; it never decides rank
+  or permission. Authorization moves to scope + origin + `accepted`.
+- **Frozen synced record v1** (DESIGN §3.4) is what sync will carry: `v, id, scope, project_id,
+  kind, title, body, tags, status, pinned, origin (person|agent|outside), accepted, superseded_by,
+  conflicts_with, valid_to, source{harness, model, device}, created_at, updated_at, last_used_at,
+  content_hash`. A new field needs a version bump and a merge rule in the same PR. The wire
+  `Memory` carries the derived `author` (person, agent, outside: an outside write has neither
+  harness nor thread).
+- **Handles.** `m` + the first 6 characters of base32(blake3(id)), computed, never stored or
+  synced. In a visible set, ids are taken in sorted order and a later id that collides is
+  lengthened a character at a time. A reference is a handle, a full id or a unique id prefix of at
+  least 8 characters; one that matches two notes answers `ambiguous{candidates}`. An uncontested
+  6-character handle shared by two visible ids is ambiguous too: a block shows each note's
+  uncontested handle, so it is never resolved to the earlier one.
+- **Write path**, in one `BEGIN IMMEDIATE` transaction: secret check (patterns and live values) →
+  tombstone → exact duplicate (`duplicate`, `last_used_at` touched daily) → near duplicate
+  (`sim = max(J, 0.6·T + 0.4·A)` over at most 10 same-scope word-search candidates; ≥ 0.8
+  `similar`, nothing written; 0.55–0.8 created with advice; A is 0 until WP02's anchors) → trust
+  and status → write.
+- **Trust.** The person's notes are active and accepted. An agent's project note is active, shown
+  in the thread as "Saved to memory: <title>" with Undo (archive); it is a suggestion when the
+  calling turn touched external content or the project review switch is on. Global notes from
+  agents and every outside-agent write are suggestions. **External context**: a daemon reader
+  follows the event stream and keeps, per thread, only the current turn's tool origins; a remember
+  waits at most 250 ms for the reader to see the harness report that very call (everything before
+  it is then seen). A timeout, a turn whose start the reader missed, a tool it cannot classify, a
+  turn under an outside agent's grant, or a request outside any turn (a background agent after its
+  turn ended, a `/loop` between turns) counts as external (fail closed). `memory_update` runs the
+  same gate on its own call: an update that would create a conflict sibling in an external turn is
+  a proposal instead, since the sibling would become the version agents get. A supersede sent as a
+  suggestion (external content, the review switch) is always a proposal and never retires or links
+  the old note. No thread-record state is added. The gate does not catch repository text read with `Read`/`cat`.
+- **The 7-day lineage rule** (update, forget, supersedes). An agent changes an agent-origin,
+  unaccepted, unpinned note in place, unless its **synced `updated_at`** is under 7 days old and its
+  latest revision came from **another lineage**: a thread outside the caller's own and its fork,
+  side-chat and delegation ancestors and descendants, or a revision with no thread (another
+  computer, the person, rein). Then an update creates an active sibling with `conflicts_with` on
+  both, a forget becomes a proposal, and `supersedes` creates the same pair with the target still
+  active. Pairs stay binary: a write to either side updates the newer side in place if allowed,
+  else it is a proposal; a target already paired gets a proposal. A note that leaves `active`
+  (archive, forget, supersede) leaves its pair on both rows in the same transaction, and Keep this
+  one works only on an open pair (both active, each naming the other). Recency never comes from a
+  local revision row. Person, pinned and accepted notes get proposals. In injection only the newer side
+  is used (WP02/WP04); a person resolves a pair with **Keep this one**, which accepts it and
+  supersedes the other.
+- **Core** = active and (pinned ∨ written by the person ∨ accepted), in global or project scope,
+  pinned first, then project before global, then the newest change. A person accepts by accepting
+  a suggestion, pressing Accept, editing the note, or keeping it in a pair.
+- **Five harness tools**: `memory_search`, `memory_get`, `memory_remember`, `memory_update`,
+  `memory_forget` with the DESIGN §3.7 schemas (a proposed change carries title, body, kind and tags,
+  applied on accept) and outcomes (`created`, `duplicate`, `similar`,
+  `proposed`, `sibling`, `updated`, `archived`, `stale`, `ambiguous`, `refused{secret:<kind> |
+  tombstoned | rate_limited}`); the five descriptions are pinned under 1,000 bytes by a test.
+  `memory_feedback` is folded into `forget{as}` and `update{reason}`; a **citation** in a completed
+  turn's assistant text of a handle that `memory_search` returned to that thread marks the note
+  used (an injected-only handle never does). Outside agents keep `memory_search`, `memory_get`,
+  `memory_list`, `memory_context` and the always-suggested `memory_remember`.
+- **Rendering.** Entries read `[core m7k2q9] Title (project · by you · 2026-12-03)` with the body
+  indented; relevant entries end with `matched: <why>`, a core entry naming a missing path gets
+  "(may be out of date: a file it names is gone)", and an open pair "(conflicts with m…)". Every
+  `<rein_memory>` block keeps phase 1's `PREAMBLE`; `<rein_memory_update>` opens with its own
+  framing sentence and lists at most 20 lines, then "and N more; search to check a note". Escaping
+  of `</rein_` is unchanged. The locked memory section of rein core is
+  `rein_memory::prompt::MEMORY_SECTION` (about 1.1 KB, byte-budget test).
+- **One secret pipeline.** `detect` moved to `rein_core::secrets` (re-exported at
+  `rein_memory::secrets`, API unchanged) with a `LiveSecrets` trait the daemon's `Redactor`
+  implements (secret-card and 1Password values, the owner token, rein tokens). Memory writes from
+  agents and the person (pipeline paths 1–2) and every note about to reach a model (path 8) check
+  both; writes are refused with the kind only, a note is held back with a notice, and nothing is
+  ever redacted and stored. Import (path 3) uses the same store guard when WP11 adds it.
+- **Markdown text form** (implemented by WP11, fixed here so the format is one decision). One file
+  per scope:
+
+  ```markdown
+  # rein — project memory
+  <!-- rein memory · project rein (git:9f3c…) · Each "##" block is one note. Delete a block to archive it. -->
+
+  ## SQLite writes use BEGIN IMMEDIATE
+  <!-- id=mem_0193ab4f… rev=4 kind=lesson pinned -->
+  A deferred BEGIN that upgrades to a write after sqlx queued a rollback fails with
+  "database is locked" despite busy_timeout. See #324.
+
+  ## A new note written by hand
+  <!-- kind=fact -->
+  Body…
+  ```
+
+  Apply parses everything first. A block with an id and changed fields is an update with a revision
+  precondition; a block without an id is a new person note; an id missing from the text means
+  archive, after confirming the count. Any stale revision, secret or parse error applies nothing and
+  keeps the text with the bad lines marked. Export is a zip of `global.md` + `projects/<name>.md` in
+  this format plus a lossless `memory.json`; import also reads a Claude Code auto-memory folder
+  (user → preference, feedback → convention, project → fact, reference → fact) as suggestions unless
+  "import as mine" is ticked.
+
+**Consequences.** Phase-1 tests that relied on thread-scope writes, `memory_feedback`, the eight-tool
+list, the old entry format and "disputed" were replaced (listed in the PR). Sync can treat `memory`
+as one record kind with deterministic merges, and later WPs (retrieval, delivery, identity, sync,
+text form) depend only on this model. The external-context gate depends on harnesses reporting a
+tool call before making it; one that does not makes every in-turn remember a suggestion, which
+fails safe. The conflict link is written without a revision bump (bookkeeping about both notes), so
+WP10 must enqueue both rows when it adds the outbox.

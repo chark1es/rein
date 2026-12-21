@@ -50,6 +50,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.q-mem-filter[aria-pressed="true"] {
+  background: var(--bg-sunk);
+  color: var(--fg);
+}
 .q-mem-head-detail {
   --page-w: 720px;
 }
@@ -446,16 +450,73 @@
 .q-mem-review .acts .gap {
   flex: 1;
 }
-.q-mem-disputed {
+/* An agent's note the person has not accepted; a note that may be stale. */
+.q-mem-accept,
+.q-mem-stale {
   height: auto;
   min-height: 36px;
   margin: 0 0 16px;
   padding: 6px 6px 6px 10px;
+}
+.q-mem-accept {
+  background: var(--bg-sunk);
+  color: var(--fg-2);
+}
+.q-mem-stale {
+  padding-inline-end: 10px;
   background: var(--warn-soft);
   color: var(--warn);
+  font-size: 12px;
+  line-height: 17px;
 }
-.q-mem-disputed .msg {
+.q-mem-accept .msg {
   white-space: normal;
+}
+
+/* A conflict pair: the two versions side by side (stacked on a phone). */
+.q-mem-pair-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.q-mem-pair .q-mem-pair-side {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  font-size: 13px;
+  line-height: 19px;
+}
+.q-mem-pair .q-mem-pair-side .k {
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-mem-pair .q-mem-pair-side .stl {
+  font-weight: 500;
+}
+.q-mem-pair .q-mem-pair-side .sbd {
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-mem-pair .q-mem-pair-side .keep {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+
+/* An agent's save in the thread: what it did, and Undo. */
+.q-mem-saved {
+  cursor: default;
+}
+.q-mem-saved .q-link {
+  margin-inline-start: auto;
+  font-size: 12px;
 }
 
 /* The editor. */

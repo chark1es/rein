@@ -21,7 +21,7 @@ archived: number,
  */
 superseded: number, 
 /**
- * Disputed memories that need review.
+ * Proposals and open conflict pairs that need review.
  */
 needs_review: number, 
 /**
