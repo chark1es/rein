@@ -1601,7 +1601,10 @@ impl MemoryService {
         filter: &MemoryFilter,
         limit: u32,
     ) -> Result<Vec<Ranked>, MemoryError> {
-        let hits = search(&self.store, access, query, filter, limit).await?;
+        // A note holding a value rein holds now never reaches a model, not
+        // even as a search hit (ADR-240, secret path 8).
+        let hits =
+            self.clean_hits_for_model(search(&self.store, access, query, filter, limit).await?);
         let ids: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id.clone()).collect();
         let _ = self.store.touch(&ids).await;
         Ok(hits)
@@ -1635,17 +1638,40 @@ impl MemoryService {
         let _ = self.store.touch_used(ids).await;
     }
 
-    /// Stored versions of a note the caller can see, newest first.
+    /// Stored versions of a note the caller can see, newest first, for a
+    /// model (`memory_get{history}`).
+    ///
+    /// The note itself must be readable now ([`Self::get_in`]). Each older
+    /// version is checked on its own: one whose text holds a secret value
+    /// rein holds now is left out, and a reason holding one is withheld, so
+    /// editing a value out of a note never leaves it readable in history.
     pub async fn revisions_in(
         &self,
         access: &Access,
         id: &MemoryId,
     ) -> Result<Vec<MemoryRevision>, MemoryError> {
-        self.store
+        let current = self
+            .store
             .get(id, access)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
-        self.store.revisions(id).await
+        if self.holds_secret(&current) {
+            return Err(held_error());
+        }
+        let live = self.store.live_secrets();
+        Ok(self
+            .store
+            .revisions(id)
+            .await?
+            .into_iter()
+            .filter(|revision| !self.holds_secret(&revision.snapshot))
+            .map(|mut revision| {
+                if rein_core::secrets::check(&revision.reason, live.as_ref()).is_some() {
+                    revision.reason = rein_core::secrets::REDACTED.to_owned();
+                }
+                revision
+            })
+            .collect())
     }
 
     /// A list page inside an access set.
@@ -1657,18 +1683,51 @@ impl MemoryService {
         limit: u32,
     ) -> Result<(Vec<Memory>, Option<String>), MemoryError> {
         let (memories, next) = self.store.list(access, filter, cursor, limit).await?;
+        let memories = self.clean_for_model(memories);
         Ok((self.decorate(memories).await, next))
     }
 
-    /// One memory inside an access set; outside it is "not found".
+    /// One memory inside an access set, for a model; outside it is "not
+    /// found". A note holding a value rein holds now is refused without
+    /// quoting it (ADR-240).
     pub async fn get_in(&self, access: &Access, id: &MemoryId) -> Result<Memory, MemoryError> {
         let memory = self
             .store
             .get(id, access)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        if self.holds_secret(&memory) {
+            return Err(held_error());
+        }
         let _ = self.store.touch(std::slice::from_ref(id)).await;
         Ok(self.decorate_one(memory).await)
+    }
+
+    /// The values rein holds now, for the tools' last masking pass
+    /// (`rein_core::secrets::mask_all`).
+    pub fn live_secrets(&self) -> Arc<dyn LiveSecrets> {
+        self.store.live_secrets()
+    }
+
+    /// A write's answer with every note a model may not read now left out
+    /// of its candidate lists (ADR-240): a near-duplicate or similar note
+    /// that holds a live value is never quoted back to the agent.
+    pub fn clean_write(&self, write: AgentWrite) -> AgentWrite {
+        match write {
+            AgentWrite::Created {
+                memory,
+                similar,
+                superseded,
+            } => AgentWrite::Created {
+                memory,
+                similar: self.clean_for_model(similar),
+                superseded,
+            },
+            AgentWrite::Similar(candidates) => {
+                AgentWrite::Similar(self.clean_for_model(candidates))
+            }
+            other => other,
+        }
     }
 
     /// A rendered context block inside an access set, for `memory_context`.
@@ -1711,9 +1770,9 @@ impl MemoryService {
     }
 
     /// Whether a note's text holds a secret now (secret path 8): a pattern,
-    /// or a value rein holds. Such a note is never sent; the person sees a
-    /// notice in the stats.
-    fn holds_secret(&self, memory: &Memory) -> bool {
+    /// or a value rein holds. Such a note is never sent, by injection, a
+    /// tool answer or the title index; the person sees a notice in the stats.
+    pub(crate) fn holds_secret(&self, memory: &Memory) -> bool {
         let live = self.store.live_secrets();
         let held = [memory.title.as_str(), memory.body.as_str()]
             .into_iter()
@@ -2323,6 +2382,15 @@ fn take_rate_slot(
     }
     hits.push_back(now);
     true
+}
+
+
+/// The answer to a direct lookup of a note a model may not read now: says
+/// why, never quotes it.
+fn held_error() -> MemoryError {
+    MemoryError::Forbidden(
+        "this note is held back: it contains a secret value rein is holding now; the person can edit it in Settings → Memory".to_owned(),
+    )
 }
 
 #[cfg(test)]

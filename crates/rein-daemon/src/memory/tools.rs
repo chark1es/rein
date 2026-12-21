@@ -768,6 +768,18 @@ impl ToolProvider for MemoryToolsProvider {
         arguments: Value,
         context: &ToolCallContext,
     ) -> Result<CallToolResult, ToolError> {
+        let result = self.call_inner(tool, arguments, context).await?;
+        Ok(mask_result(result, self.service.live_secrets().as_ref()))
+    }
+}
+
+impl MemoryToolsProvider {
+    async fn call_inner(
+        &self,
+        tool: &str,
+        arguments: Value,
+        context: &ToolCallContext,
+    ) -> Result<CallToolResult, ToolError> {
         if !TOOL_NAMES.contains(&tool) {
             return Err(ToolError::protocol(
                 rein_mcp::jsonrpc::METHOD_NOT_FOUND,
@@ -904,7 +916,7 @@ impl ToolProvider for MemoryToolsProvider {
                     )
                     .await
                 {
-                    Ok(write) => Ok(write_result(write, &handles)),
+                    Ok(write) => Ok(write_result(service.clean_write(write), &handles)),
                     Err(error) => write_error(error),
                 }
             }
@@ -948,7 +960,7 @@ impl ToolProvider for MemoryToolsProvider {
                                 .await
                                 .map_err(tool_error)?,
                         );
-                        Ok(write_result(write, &handles))
+                        Ok(write_result(service.clean_write(write), &handles))
                     }
                     Err(error) => write_error(error),
                 }
@@ -971,7 +983,7 @@ impl ToolProvider for MemoryToolsProvider {
                     .agent_forget(&agent, &id, revision, reason, as_)
                     .await
                 {
-                    Ok(write) => Ok(write_result(write, &handles)),
+                    Ok(write) => Ok(write_result(service.clean_write(write), &handles)),
                     Err(error) => write_error(error),
                 }
             }
@@ -991,7 +1003,71 @@ pub async fn call_outside(
     if !OUTSIDE_READ_TOOLS.contains(&tool) && !OUTSIDE_WRITE_TOOLS.contains(&tool) {
         return None;
     }
-    Some(outside_inner(service, client, tool, arguments).await)
+    let live = service.live_secrets();
+    Some(
+        outside_inner(service, client, tool, arguments)
+            .await
+            .map(|result| mask_result(result, live.as_ref())),
+    )
+}
+
+/// Keys of the tools' own answer whose strings are structure (ids, refs,
+/// enum words, times), never note text: masking one would break the answer.
+fn structural_key(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "ref"
+            | "proposal_id"
+            | "conflicts_with"
+            | "outcome"
+            | "status"
+            | "scope"
+            | "kind"
+            | "origin"
+            | "actor"
+            | "at"
+            | "updated_at"
+            | "searched"
+            | "flags"
+            | "next_cursor"
+    )
+}
+
+/// The last pass every memory tool answer takes before it leaves rein, for
+/// a harness or an outside agent (ADR-240): every text string goes through
+/// `rein_core::secrets::mask_all` (the redactor, the live values and
+/// `detect`). Held notes are already left out by the service; this catches
+/// a value that became live between the check and the answer, and any path
+/// added later.
+fn mask_result(mut result: CallToolResult, live: &dyn rein_core::secrets::LiveSecrets) -> CallToolResult {
+    for content in &mut result.content {
+        if let Content::Text { text } = content
+            && let std::borrow::Cow::Owned(masked) = rein_core::secrets::mask_all(text, live)
+        {
+            *text = masked;
+        }
+    }
+    if let Some(value) = result.structured_content.as_mut() {
+        mask_json(value, None, live);
+    }
+    result
+}
+
+fn mask_json(value: &mut Value, key: Option<&str>, live: &dyn rein_core::secrets::LiveSecrets) {
+    match value {
+        Value::String(text) => {
+            if !key.is_some_and(structural_key)
+                && let std::borrow::Cow::Owned(masked) = rein_core::secrets::mask_all(text, live)
+            {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_json(item, key, live)),
+        Value::Object(map) => map
+            .iter_mut()
+            .for_each(|(key, item)| mask_json(item, Some(key.as_str()), live)),
+        _ => {}
+    }
 }
 
 async fn outside_inner(
@@ -1114,7 +1190,7 @@ async fn outside_inner(
                 )
                 .await;
             match written {
-                Ok(write) => Ok(write_result(write, &handles)),
+                Ok(write) => Ok(write_result(service.clean_write(write), &handles)),
                 Err(MemoryError::Secret(kind)) => Ok(refused(&format!("secret:{}", kind.code()))),
                 Err(error) => Err(error.to_string()),
             }
@@ -1162,6 +1238,50 @@ mod tests {
         for tool in harness_tools() {
             assert!(DESCRIPTIONS.contains(&tool.description.as_deref().unwrap_or_default()));
         }
+    }
+
+    /// The last pass masks a live value in the text and in every note
+    /// string of the structured answer, and leaves ids and refs alone.
+    #[test]
+    fn tool_answers_are_masked_before_they_leave() {
+        struct Card(String);
+        impl rein_core::secrets::LiveSecrets for Card {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+            fn mask<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+                if text.contains(&self.0) {
+                    std::borrow::Cow::Owned(text.replace(&self.0, "[redacted]"))
+                } else {
+                    std::borrow::Cow::Borrowed(text)
+                }
+            }
+        }
+        let value = format!("{}-{}", "amber", "falcon-9");
+        let live = Card(value.clone());
+        let id = MemoryId::generate();
+        let result = structured(
+            format!("m3fq2a staging login: {value}"),
+            json!({
+                "ref": "m3fq2a",
+                "id": id,
+                "outcome": "similar",
+                "candidates": [{"ref": "m3fq2a", "title": "login", "body": format!("use {value}")}],
+                "history_on_this_computer": [{"reason": format!("was {value}"), "at": "2026-12-21T00:00:00Z"}],
+            }),
+        );
+        let masked = mask_result(result, &live);
+        let text = match &masked.content[0] {
+            Content::Text { text } => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!text.contains(&value), "{text}");
+        let structured = masked.structured_content.unwrap();
+        let dump = structured.to_string();
+        assert!(!dump.contains(&value), "{dump}");
+        assert_eq!(structured["ref"], "m3fq2a");
+        assert_eq!(structured["id"], json!(id));
+        assert_eq!(structured["candidates"][0]["body"], "use [redacted]");
     }
 
     #[test]
