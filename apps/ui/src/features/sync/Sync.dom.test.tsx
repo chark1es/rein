@@ -32,6 +32,7 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/remote/computerSignIn", () => ({ attachedToLocalDaemon: () => true }));
 
 import { LayerDraft } from "@/features/instructions/LayerDraft";
+import { setInstructionsRequesterForTests } from "@/features/instructions/store";
 import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { ReinClient } from "@/lib/client/client";
 import { SyncLabsGroup } from "./SyncLabsGroup";
@@ -75,6 +76,7 @@ let requests: VaultRequest[];
 let current: VaultStatus;
 let draftBody: string | null;
 let nextPut: InstructionPutOutcome | null;
+let keepOnDiscard: boolean;
 
 function answer(request: VaultRequest): ResponseBody {
   requests.push(request);
@@ -98,7 +100,19 @@ function answer(request: VaultRequest): ResponseBody {
         outcome: nextPut ?? { outcome: "saved", layer: layer(draftBody ?? "", 4) },
       };
     case "discard_draft":
-      return { type: "vault_draft", draft: null };
+      return {
+        type: "vault_draft",
+        draft:
+          keepOnDiscard && draftBody
+            ? {
+                body: draftBody,
+                inherit_global: true,
+                from_computer: "orion",
+                at: "2026-12-21T10:00:00Z",
+                draft_rev: 5,
+              }
+            : null,
+      };
     default:
       return { type: "vault_status", status: current };
   }
@@ -121,12 +135,14 @@ beforeEach(() => {
   current = status();
   draftBody = null;
   nextPut = null;
+  keepOnDiscard = false;
   setVaultRequesterForTests(async (request) => answer(request));
 });
 
 afterEach(async () => {
   cleanup();
   setVaultRequesterForTests(null);
+  setInstructionsRequesterForTests(null);
   setTrustConfirmerForTests(null);
   setVaultSwitchApiForTests(null);
   await act(async () => {
@@ -308,7 +324,8 @@ describe("a layer edited on two computers", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Keep theirs" }));
     await waitFor(() => expect(screen.queryByText("Edited on two computers at once")).toBeNull());
     expect(requests.map((r) => r.type)).toEqual(["draft", "discard_draft"]);
-    expect(requests[1]).toMatchObject({ draft_rev: 5 });
+    // Final council round 2, A4: names the draft and the layer it showed.
+    expect(requests[1]).toMatchObject({ draft_rev: 5, base_revision: 3 });
   });
 
   // Council A A4: a pull between showing the dialog and pressing "Use mine"
@@ -337,5 +354,34 @@ describe("a layer edited on two computers", () => {
     expect(stale.map((next) => next.revision)).toEqual([4]);
     expect(changed).toEqual([]);
     expect(requests.map((r) => r.type)).toEqual(["draft", "use_draft", "draft"]);
+  });
+
+  // Final council round 2, A4: "Keep theirs" after a pull moved the layer
+  // forgets nothing; the dialog reads the layer again and compares.
+  it("keeps the draft when the layer moved since it was shown", async () => {
+    draftBody = "Mine.";
+    keepOnDiscard = true;
+    setInstructionsRequesterForTests(async () => ({
+      type: "instruction_layer",
+      layer: layer("Theirs, newer.", 4),
+    }));
+    const stale: InstructionLayer[] = [];
+    render(
+      <LayerDraft
+        client={reinClient}
+        layer={{ kind: "global" }}
+        current={layer("Theirs.", 3)}
+        onChanged={() => {}}
+        onStale={(next) => stale.push(next)}
+        refusalText={() => "refused"}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Keep theirs" }));
+    expect(
+      await screen.findByText("These instructions changed again. Look at them and try once more."),
+    ).toBeTruthy();
+    expect(requests[1]).toMatchObject({ type: "discard_draft", base_revision: 3, draft_rev: 5 });
+    expect(stale.map((next) => next.revision)).toEqual([4]);
+    expect(screen.getByText("Edited on two computers at once")).toBeTruthy();
   });
 });

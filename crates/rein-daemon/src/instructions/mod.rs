@@ -831,6 +831,42 @@ impl InstructionService {
         base_revision: u64,
         actor: &str,
     ) -> Result<InstructionPutOutcome, ProtoError> {
+        self.put_guarded(layer, body, inherit_global, base_revision, actor, None)
+            .await
+    }
+
+    /// "Use mine" on a layer's conflicted draft (ADR-249; final council
+    /// round 2, A4): [`Self::put`] that saves only while the draft kept now
+    /// is `draft_id`, forgetting it in the same write transaction. A draft
+    /// replaced or discarded since answers stale.
+    pub async fn put_draft(
+        &self,
+        layer: &InstructionLayerRef,
+        body: &str,
+        inherit_global: Option<bool>,
+        base_revision: u64,
+        draft_id: u64,
+    ) -> Result<InstructionPutOutcome, ProtoError> {
+        self.put_guarded(
+            layer,
+            body,
+            inherit_global,
+            base_revision,
+            "person",
+            Some(draft_id),
+        )
+        .await
+    }
+
+    async fn put_guarded(
+        &self,
+        layer: &InstructionLayerRef,
+        body: &str,
+        inherit_global: Option<bool>,
+        base_revision: u64,
+        actor: &str,
+        draft: Option<u64>,
+    ) -> Result<InstructionPutOutcome, ProtoError> {
         let (id, project) = match self.resolve_ref(layer).await {
             Ok(resolved) => resolved,
             Err(refusal) => return Ok(InstructionPutOutcome::Refused { refusal }),
@@ -862,11 +898,19 @@ impl InstructionService {
         if let Err(refusal) = validate::check_live(&body, companion, live.as_ref()) {
             return Ok(InstructionPutOutcome::Refused { refusal });
         }
-        let outcome = self
-            .layers
-            .put(&id, &body, inherit, base_revision, actor, Utc::now())
-            .await
-            .map_err(store_error)?;
+        let outcome = match draft {
+            Some(draft) => {
+                self.layers
+                    .put_draft(&id, &body, inherit, base_revision, actor, Utc::now(), draft)
+                    .await
+            }
+            None => {
+                self.layers
+                    .put(&id, &body, inherit, base_revision, actor, Utc::now())
+                    .await
+            }
+        }
+        .map_err(store_error)?;
         Ok(match outcome {
             PutOutcome::Saved(row) => {
                 let layer = view(Some(&row), project);

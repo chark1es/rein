@@ -10,6 +10,8 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { pushToast } from "@/lib/toast";
 
+import { readLayer } from "./store";
+
 /**
  * A layer edited on two computers at once (ADR-249): the other computer's
  * text is in use and this computer's is kept. Both side by side, a line only
@@ -95,11 +97,18 @@ export function LayerDraft({
     setBusy(true);
     setProblem(null);
     try {
-      // Only the draft shown is forgotten; one a pull kept meanwhile comes
-      // back to be compared.
-      const kept = await discardDraft(client, layer, draft.draft_rev);
+      // Only the draft shown, and only while the layer is the revision it
+      // was compared with; otherwise both are read again to be compared.
+      const kept = await discardDraft(client, layer, {
+        baseRevision: current.revision,
+        draftRev: draft.draft_rev,
+      });
       setDraft(kept);
-      if (kept) setProblem(t("draft.stale"));
+      if (kept) {
+        const now = await readLayer(client, layer);
+        if (now.revision !== current.revision) onStale?.(now);
+        setProblem(t("draft.stale"));
+      }
     } catch (error) {
       pushToast({
         title: t("draft.failed"),

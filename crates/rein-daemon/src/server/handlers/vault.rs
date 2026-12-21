@@ -33,7 +33,9 @@ fn draft_view(
         at: chrono::DateTime::parse_from_rfc3339(&draft.at)
             .map(|at| at.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now()),
-        draft_rev: Some(draft.base_rev),
+        // The draft's own id, never a relay revision (final council round
+        // 2, A4).
+        draft_rev: Some(draft.draft_id),
     }
 }
 
@@ -98,69 +100,65 @@ pub(super) async fn handle(
             draft_rev,
         } => {
             let id = layer_id(conn, &layer).await?;
-            let Some(draft) = vault.store().vault_draft(&id).await.map_err(internal)? else {
-                return Err(ProtoError::plain(
-                    ProtoErrorCode::NotFound,
-                    "there is no kept draft of these instructions any more",
-                ));
+            let instructions = &conn.state.instructions;
+            // The person chose between one draft and one revision in use:
+            // both are named, or nothing is saved (an app that names neither
+            // compares again). The store checks both, saves and forgets that
+            // draft in one write transaction, so a pull, a discard or a draft
+            // kept meanwhile answers stale (final council round 2, A4).
+            let (Some(base_revision), Some(draft_id)) = (base_revision, draft_rev) else {
+                return Ok(ResponseBody::InstructionPut {
+                    outcome: InstructionPutOutcome::Stale {
+                        current: instructions.get(&layer).await?,
+                    },
+                });
+            };
+            let Some(draft) = vault
+                .store()
+                .vault_draft(&id)
+                .await
+                .map_err(internal)?
+                .filter(|draft| draft.draft_id == draft_id)
+            else {
+                return Ok(ResponseBody::InstructionPut {
+                    outcome: InstructionPutOutcome::Stale {
+                        current: instructions.get(&layer).await?,
+                    },
+                });
             };
             // Saved through the editor's own path (cleaning, size, secret
-            // checks) on the revision in use now; the save then syncs as the
-            // next revision.
-            let instructions = &conn.state.instructions;
-            let current = instructions.get(&layer).await?;
-            // The person chose between this draft and this revision: a draft
-            // a later pull kept instead, or a layer that moved on since, is
-            // not that choice. Nothing is saved; the dialog compares again.
-            if draft_rev.is_some_and(|rev| rev != draft.base_rev)
-                || base_revision.is_some_and(|rev| rev != current.revision)
-            {
-                return Ok(ResponseBody::InstructionPut {
-                    outcome: InstructionPutOutcome::Stale { current },
-                });
-            }
-            // The save itself is guarded by the revision compared (the
-            // store's own check), so a pull between this read and the write
-            // answers stale too.
+            // checks); the save then syncs as the next revision.
             let outcome = instructions
-                .put(
+                .put_draft(
                     &layer,
                     &draft.body,
                     Some(draft.inherit_global),
-                    base_revision.unwrap_or(current.revision),
-                    "person",
+                    base_revision,
+                    draft_id,
                 )
                 .await?;
             if matches!(outcome, InstructionPutOutcome::Saved { .. }) {
-                // Only the draft that was used: one a pull kept meanwhile
-                // stays for the person to see.
-                vault
-                    .store()
-                    .vault_drop_draft_at(&id, draft.base_rev)
-                    .await
-                    .map_err(internal)?;
                 vault.sync_soon();
             }
             Ok(ResponseBody::InstructionPut { outcome })
         }
-        VaultRequest::DiscardDraft { layer, draft_rev } => {
+        VaultRequest::DiscardDraft {
+            layer,
+            base_revision,
+            draft_rev,
+        } => {
             let id = layer_id(conn, &layer).await?;
-            match draft_rev {
-                // Only the draft shown: one a later pull kept stays.
-                Some(rev) => {
-                    vault
-                        .store()
-                        .vault_drop_draft_at(&id, rev)
-                        .await
-                        .map_err(internal)?;
-                }
-                None => vault
+            // Only the draft shown, and only while the layer is still the
+            // revision it was compared with: otherwise nothing is forgotten
+            // and the dialog compares again (final council round 2, A4).
+            if let (Some(draft_id), Some(head)) = (draft_rev, base_revision) {
+                vault
                     .store()
-                    .vault_drop_draft(&id)
+                    .vault_discard_draft(&id, draft_id, head)
                     .await
-                    .map_err(internal)?,
+                    .map_err(internal)?;
             }
-            // What is kept now: nothing, or a draft that arrived meanwhile.
+            // What is kept now: nothing, or the draft still to decide on.
             let draft = vault.store().vault_draft(&id).await.map_err(internal)?;
             Ok(ResponseBody::VaultDraft {
                 draft: draft.map(|draft| draft_view(vault, draft)),

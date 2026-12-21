@@ -111,18 +111,20 @@ export async function applyDraft(
 }
 
 /**
- * "Keep theirs": forgets the kept text shown (`draftRev`), never one a later
- * pull kept. Answers the draft kept now: `null`, or the newer one.
+ * "Keep theirs": forgets the kept text shown (`draftRev`) while the layer is
+ * still the revision it was compared with, never one a later pull kept.
+ * Answers the draft kept now: `null`, or the one still to decide on.
  */
 export async function discardDraft(
   client: ReinClient,
   layer: InstructionLayerRef,
-  draftRev?: number | null,
+  shown: ShownDraft,
 ): Promise<VaultDraft | null> {
   const request: VaultRequest = {
     type: "discard_draft",
     layer,
-    ...(draftRev != null ? { draft_rev: draftRev } : {}),
+    base_revision: shown.baseRevision,
+    ...(shown.draftRev != null ? { draft_rev: shown.draftRev } : {}),
   };
   return expect(await send(client, request), "vault_draft").draft;
 }
