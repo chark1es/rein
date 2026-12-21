@@ -17,8 +17,8 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import type { ComposerCommandIcon } from "@/lib/composerCommands";
 import {
   type PhoneSheetGeometry,
@@ -217,6 +217,8 @@ export function ComposerMenu({
   onClose: () => void;
 }) {
   const { t } = useTranslation(["composer", "common"]);
+  // The phone's sheet sits under the floating notices: they step aside.
+  useRootFlag("pane-modal", isPhone);
   const label = menuLabel(t, kind);
   const empty = emptyText(t, kind, query, error, workspaceName);
   // Rows still being read show rows shaped like results, not a sentence.

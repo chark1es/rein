@@ -58,6 +58,7 @@ import {
   type TabLayout,
 } from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
+import { noticeOverPage } from "./noticeCover";
 import { FORM_WATCH_SCRIPT, lockScript } from "./pageRuntime";
 import {
   captureName,
@@ -758,10 +759,10 @@ function relayout(): void {
       state.active[tab.threadId] === tab.id &&
       !tab.problem?.kind.startsWith("unreach");
     const previous = placements.get(tab.id);
+    const placed = shown && stage ? placePage(stage.rect, tab.viewport) : null;
+    // A notice card over the page itself (not just the panel) hides it.
     const layout: TabLayout =
-      shown && stage
-        ? { ...placePage(stage.rect, tab.viewport), visible: true }
-        : hiddenLayout(tab.id);
+      placed && !noticeOverPage(placed) ? { ...placed, visible: true } : hiddenLayout(tab.id);
     if (sameLayout(previous, layout)) continue;
     placements.set(tab.id, layout);
     void bridge.layout(tab.id, layout).catch(() => undefined);
