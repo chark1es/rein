@@ -475,9 +475,13 @@ and provenance are not in the text and are kept as they are.
   unnamed note in use says is that note (a block retyped without its id, or a text applied twice),
   so it is neither created again nor is the note archived.
 - A note whose block is gone is archived, only after you confirm the count ("Archive 2 notes?"
-  with their titles; the apply is sent again with `confirm_archive`). Only notes the text held when
-  it was read (`read_ids`) can be archived this way: a note an agent or another device saved while
-  the text was open is left alone.
+  with their titles; the apply is sent again with `confirm_archive` and the answer's
+  `confirm_token`, which names exactly that plan: those notes at those revisions, and that text. A
+  different deletion of the same count, such as an external file changed under the question,
+  asks again). Only notes the text held when it was read (`read_ids`) can be archived this way: a
+  note an agent or another device saved while the text was open is left alone, and one edited
+  since the revision it was read at (`read_revisions`) is not archived; the apply stops and asks
+  for a reload.
 - Every title and note is checked for credentials (patterns and the values rein holds now) before
   anything is written. Any stale note, credential or parse error applies nothing; the editor keeps
   the text, marks the bad lines in its gutter and lists the problems, each a link to its line.
@@ -559,10 +563,11 @@ and dismissing need `approve`, the others `admin`), and for delivery (ADR-243)
 `deliveries {id}` (the live threads holding a note, answered by `MemoryDeliveries`),
 `start_fresh {thread_ids}` (`MemoryStartedFresh {started, skipped}`) and
 `not_relevant {id, thread_id}` (`MemoryFeedback`), and `text {action}` for memory as text
-(`markdown_get {scope}`, `markdown_apply {scope, text, confirm_archive?, read_ids?}`, `export`,
+(`markdown_get {scope}` with `ids` and `revisions`, `markdown_apply {scope, text,
+confirm_archive?, confirm_token?, read_ids?, read_revisions?}`, `export`,
 `import {source: file {name, data_base64} | claude_code, as_mine}`, `preview {workspace_path |
 project_id, prompt}`), answered with `MemoryText { outcome }` (`markdown`, `applied` with
-`applied | confirm | rejected {errors: [{line, code, detail, message}]}`, `export {name,
+`applied | confirm {archive, titles, token} | rejected {errors: [{line, code, detail, message}]}`, `export {name,
 data_base64}`, `imported` with counts, `preview`); reading and previewing need `view`, applying
 `approve`, export and import `admin`, and only the export answers while memory is off. A
 `MemoryProject` carries its `identity`
