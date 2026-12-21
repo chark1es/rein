@@ -55,7 +55,8 @@
     "jwt": "JSON Web Token",
     "secret_assignment": "密码或密钥",
     "url_credentials": "带密码的 URL",
-    "random_token": "看起来随机的令牌"
+    "random_token": "看起来随机的令牌",
+    "live_value": "rein 正在保管的密钥值"
   },
   "unsupported": "{{computer}} 运行的是旧版 rein，无法保存指令。",
   "effective": {

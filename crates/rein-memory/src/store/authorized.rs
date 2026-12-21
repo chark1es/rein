@@ -372,11 +372,39 @@ impl MemoryStore {
         .fetch_all(&mut ***tx)
         .await
         .map_err(store_error)?;
-        let mut out = Vec::with_capacity(rows.len());
+        let mut found = Vec::with_capacity(rows.len());
         for row in &rows {
-            let (memory, _) = row_to_memory(row)?;
-            // Anchors arrive with WP02; until then A is 0.
-            let sim = similarity((title, body), (&memory.title, &memory.body), 0.0);
+            found.push(row_to_memory(row)?.0);
+        }
+        // The other candidate source: notes sharing an anchor (ADR-241).
+        let anchors = crate::anchors::extract(&format!("{title}\n{body}"));
+        let neighbours = crate::backfill::anchor_neighbours(
+            tx,
+            kind,
+            scope_id,
+            &anchors,
+            except,
+            SIMILAR_CANDIDATES,
+        )
+        .await?;
+        for id in neighbours {
+            if found.len() >= SIMILAR_CANDIDATES as usize {
+                break;
+            }
+            if found.iter().any(|memory| memory.id == id) {
+                continue;
+            }
+            if let Some(memory) = Self::read_in(tx, &id).await? {
+                found.push(memory);
+            }
+        }
+        let ids: Vec<MemoryId> = found.iter().map(|memory| memory.id.clone()).collect();
+        let stored = crate::backfill::anchors_of(tx, &ids).await?;
+        let mut out = Vec::with_capacity(found.len());
+        for memory in found {
+            let theirs = stored.get(&memory.id).map(Vec::as_slice).unwrap_or(&[]);
+            let a = crate::anchors::jaccard(&anchors, theirs);
+            let sim = similarity((title, body), (&memory.title, &memory.body), a);
             out.push((memory, sim));
         }
         out.sort_by(|a, b| {

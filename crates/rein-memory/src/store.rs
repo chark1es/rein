@@ -31,7 +31,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRo
 use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::MemoryError;
-use crate::search::FtsQuery;
+use crate::retrieve::{Delta, TermStats};
 
 mod authorized;
 
@@ -319,6 +319,9 @@ pub struct MemoryStore {
     /// The secret values rein holds now (ADR-240): every write refuses
     /// text containing one. Shared by every clone of the store.
     live: Arc<RwLock<Arc<dyn LiveSecrets>>>,
+    /// Per-scope document frequencies for retrieval's IDF (ADR-241), kept
+    /// current by every committed write.
+    pub(crate) stats: Arc<TermStats>,
     /// A test's hold on the next agent write.
     #[cfg(test)]
     pause: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<authorized::WritePause>>>>,
@@ -338,16 +341,37 @@ pub(crate) struct WriteTx<'s> {
     generation: &'s std::sync::atomic::AtomicU64,
     /// The live secret values, read once per transaction.
     pub(crate) live: Arc<dyn LiveSecrets>,
+    /// Retrieval's document frequencies, and what this transaction changes
+    /// in them (applied on commit, still under the writer lock).
+    stats: &'s TermStats,
+    deltas: Vec<Delta>,
+    notes_touched: bool,
     _writer: tokio::sync::MutexGuard<'s, ()>,
 }
 
 impl WriteTx<'_> {
     /// Commits a change to memory content, scope, status or who receives it.
     pub(crate) async fn commit(self) -> Result<(), MemoryError> {
-        self.tx.commit().await.map_err(store_error)?;
+        // A content commit that went around insert/update/delete leaves the
+        // counts unknown: they are forgotten rather than guessed.
+        self.stats.begin(&self.deltas, self.notes_touched);
+        let committed = self.tx.commit().await;
+        self.stats
+            .finish(&self.deltas, self.notes_touched, committed.is_ok());
+        committed.map_err(store_error)?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Records how a note's change moves the document frequencies.
+    pub(crate) fn note_changed(&mut self, before: Option<&Memory>, after: Option<&Memory>) {
+        self.notes_touched = true;
+        for (memory, sign) in [(before, -1), (after, 1)] {
+            if let Some(memory) = memory.filter(|memory| memory.status == MemoryStatus::Active) {
+                self.deltas.push(Delta::of(memory, sign));
+            }
+        }
     }
 
     /// Commits bookkeeping that no prepared block depends on.
@@ -522,7 +546,7 @@ pub(crate) fn row_to_memory(row: &SqliteRow) -> Result<(Memory, String), MemoryE
 }
 
 /// Appends `AND (<scope filter>)` for `access` to a query.
-fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Access) {
+pub(crate) fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Access) {
     let Access::Scoped(set) = access else {
         return;
     };
@@ -547,7 +571,7 @@ fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Access) {
 }
 
 /// Appends the filter's conditions.
-fn push_filter(builder: &mut QueryBuilder<'_, Sqlite>, filter: &MemoryFilter) {
+pub(crate) fn push_filter(builder: &mut QueryBuilder<'_, Sqlite>, filter: &MemoryFilter) {
     if !filter.scopes.is_empty() {
         builder.push(" AND m.scope_kind IN (");
         let mut separated = builder.separated(", ");
@@ -658,15 +682,18 @@ impl MemoryStore {
             .map_err(|error| MemoryError::Store(format!("could not migrate memory.db: {error}")))?;
         // Refresh the planner's statistics once per open (ADR-209).
         rein_core::optimize_sqlite_on_open(&pool).await;
-        Ok(Self {
+        let store = Self {
             pool,
             path: Some(path.to_path_buf()),
             writer: std::sync::Arc::default(),
             generation: std::sync::Arc::default(),
             live: Arc::new(RwLock::new(Arc::new(NoLiveSecrets))),
+            stats: Arc::default(),
             #[cfg(test)]
             pause: std::sync::Arc::default(),
-        })
+        };
+        crate::backfill::run(&store, None).await?;
+        Ok(store)
     }
 
     /// An in-memory store for tests.
@@ -680,15 +707,18 @@ impl MemoryStore {
             .run(&pool)
             .await
             .map_err(|error| MemoryError::Store(format!("could not migrate memory.db: {error}")))?;
-        Ok(Self {
+        let store = Self {
             pool,
             path: None,
             writer: std::sync::Arc::default(),
             generation: std::sync::Arc::default(),
             live: Arc::new(RwLock::new(Arc::new(NoLiveSecrets))),
+            stats: Arc::default(),
             #[cfg(test)]
             pause: std::sync::Arc::default(),
-        })
+        };
+        crate::backfill::run(&store, None).await?;
+        Ok(store)
     }
 
     /// Names the live secret values every write is checked against
@@ -708,10 +738,15 @@ impl MemoryStore {
             .clone()
     }
 
-    /// The pool, for tests that write rows another computer would.
-    #[cfg(test)]
+    /// The pool, for retrieval's read queries and for tests that write rows
+    /// another computer would.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Forgets the cached document frequencies (the next query recounts).
+    pub(crate) fn forget_term_stats(&self) {
+        self.stats.clear();
     }
 
     /// Phase 1's migrations alone, for a migration test's fixture.
@@ -756,6 +791,9 @@ impl MemoryStore {
             tx,
             generation: &self.generation,
             live: self.live_secrets(),
+            stats: &self.stats,
+            deltas: Vec::new(),
+            notes_touched: false,
             _writer: writer,
         })
     }
@@ -794,6 +832,9 @@ impl MemoryStore {
         let id = MemoryId::generate();
         let now = Utc::now();
         let hash = crate::model::content_hash(&new.title, &new.body);
+        // Anchors first: the trigram trigger reads them (ADR-241).
+        let derived = crate::backfill::derive(&new.title, &new.body, &new.tags);
+        crate::backfill::write_anchors(tx, &id, &derived.anchors).await?;
         // The phase-1 category, written from the kind for phase-1 paths.
         let category = match new.kind {
             Some(kind) => kind.category(),
@@ -809,9 +850,9 @@ impl MemoryStore {
              details_json, tags_json, tags_text, origin, status, verification, importance, \
              priority, pinned, accepted, local_only, external_ctx, origin_model, expires_at, \
              proposal_json, source_harness, source_thread_id, source_turn_id, created_at, \
-             updated_at, revision, content_hash) \
+             updated_at, revision, content_hash, search_text) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 3, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, 1, ?)",
+             ?, 1, ?, ?)",
         )
         .bind(id.as_str())
         .bind(category.as_str())
@@ -847,6 +888,7 @@ impl MemoryStore {
         .bind(ts(now))
         .bind(ts(now))
         .bind(&hash)
+        .bind(&derived.search_text)
         .execute(&mut ***tx)
         .await
         .map_err(store_error)?;
@@ -868,6 +910,7 @@ impl MemoryStore {
             .await?
             .ok_or_else(|| MemoryError::Store("a memory vanished inside its own insert".into()))?;
         Self::write_revision(tx, &memory, actor, reason, now).await?;
+        tx.note_changed(None, Some(&memory));
         Ok(memory)
     }
 
@@ -977,6 +1020,9 @@ impl MemoryStore {
         let body = change.body.clone().unwrap_or_else(|| current.body.clone());
         let tags = change.tags.clone().unwrap_or_else(|| current.tags.clone());
         let hash = crate::model::content_hash(&title, &body);
+        // Anchors first: the trigram trigger reads them (ADR-241).
+        let derived = crate::backfill::derive(&title, &body, &tags);
+        crate::backfill::write_anchors(tx, id, &derived.anchors).await?;
         let proposal = match &change.proposal {
             Some(next) => next.clone(),
             None => current.proposal.clone(),
@@ -990,6 +1036,8 @@ impl MemoryStore {
         set.push("tags_text = ")
             .push_bind_unseparated(tags.join(" "));
         set.push("content_hash = ").push_bind_unseparated(hash);
+        set.push("search_text = ")
+            .push_bind_unseparated(derived.search_text);
         set.push("proposal_json = ").push_bind_unseparated(
             proposal
                 .as_ref()
@@ -1061,6 +1109,7 @@ impl MemoryStore {
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         Self::write_revision(tx, &memory, actor, reason, now).await?;
+        tx.note_changed(Some(&current), Some(&memory));
         Ok(memory)
     }
 
@@ -1128,19 +1177,21 @@ impl MemoryStore {
     /// copied its title and body) with their own revisions, and the reasons
     /// on its injection rows (the id-only audit stays).
     pub(crate) async fn delete_rows(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut WriteTx<'_>,
         memory: &Memory,
         hash: &str,
         actor: &Actor,
         tombstone: bool,
     ) -> Result<(), MemoryError> {
+        // Its anchors and trigram row go by trigger; its counts go here.
+        tx.note_changed(Some(memory), None);
         let dependents: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM memories WHERE status = 'suggested' AND proposal_json IS NOT NULL \
              AND json_extract(proposal_json, '$.target') = ? AND id <> ?",
         )
         .bind(memory.id.as_str())
         .bind(memory.id.as_str())
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut ***tx)
         .await
         .map_err(store_error)?;
         for id in dependents
@@ -1158,7 +1209,7 @@ impl MemoryStore {
             ] {
                 sqlx::query(statement)
                     .bind(id)
-                    .execute(&mut **tx)
+                    .execute(&mut ***tx)
                     .await
                     .map_err(store_error)?;
             }
@@ -1174,7 +1225,7 @@ impl MemoryStore {
             .bind(&memory.scope.id)
             .bind(ts(Utc::now()))
             .bind(actor.label())
-            .execute(&mut **tx)
+            .execute(&mut ***tx)
             .await
             .map_err(store_error)?;
         }
@@ -1305,38 +1356,52 @@ impl MemoryStore {
         Ok((memories, next))
     }
 
-    /// Keyword candidates by BM25, best first, with their content hash.
-    ///
-    /// The scope filter is in the SQL, so a memory outside `access` can never
-    /// take a slot from one inside it.
-    pub async fn keyword_candidates(
+    /// The title index's notes (DL-24): active project notes that are not
+    /// core (neither pinned nor the person's nor accepted), not superseded,
+    /// not expired and not the older side of an open conflict pair, most
+    /// recently used or changed first. Prompt-independent; WP04 delivers it.
+    pub async fn title_index_candidates(
         &self,
         access: &Access,
-        query: &FtsQuery,
-        filter: &MemoryFilter,
+        project_key: &str,
         limit: u32,
-    ) -> Result<Vec<(Memory, String)>, MemoryError> {
+    ) -> Result<Vec<Memory>, MemoryError> {
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
-            "SELECT {COLUMNS}, bm25(memory_fts, 3.0, 1.0, 0.5) AS score FROM memory_fts \
-             JOIN memories m ON m.seq = memory_fts.rowid WHERE memory_fts MATCH "
+            "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' \
+             AND m.scope_kind = 'project' AND m.scope_id = "
         ));
-        builder.push_bind(query.expression.clone());
+        builder.push_bind(project_key.to_owned());
+        builder.push(
+            " AND m.pinned = 0 AND m.accepted = 0 \
+             AND m.origin NOT IN ('user_authored', 'user_requested') \
+             AND m.superseded_by IS NULL AND m.valid_to IS NULL",
+        );
+        builder.push(" AND (m.expires_at IS NULL OR m.expires_at > ");
+        builder.push_bind(ts(Utc::now()));
+        builder.push(") AND NOT ");
+        builder.push(crate::retrieve::OLDER_SIDE_SQL);
         push_access(&mut builder, access);
-        push_filter(&mut builder, filter);
-        builder.push(" ORDER BY score ASC, m.id ASC LIMIT ");
-        builder.push_bind(i64::from(limit.clamp(1, 400)));
+        builder.push(
+            " ORDER BY MAX(m.updated_at, COALESCE(m.last_used_at, '')) DESC, m.id DESC LIMIT ",
+        );
+        builder.push_bind(i64::from(limit.clamp(1, 200)));
         let rows = builder
             .build()
             .fetch_all(&self.pool)
             .await
             .map_err(store_error)?;
-        rows.iter().map(row_to_memory).collect()
+        rows.iter()
+            .map(|row| row_to_memory(row).map(|(memory, _)| memory))
+            .collect()
     }
 
     /// Active memories for the core tier (ADR-240): pinned, or written or
     /// accepted by the person, in global or project scope (a pinned legacy
     /// note too). Pinned first, then project before global, then the newest
     /// change.
+    ///
+    /// Core never filters on `files_missing_at` (ADR-241): a note whose
+    /// named file is gone stays, and its entry says it may be out of date.
     pub async fn core_candidates(
         &self,
         access: &Access,

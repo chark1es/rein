@@ -4,4 +4,4 @@
  * The kind of credential a refused layer looked like. The value itself is
  * never echoed.
  */
-export type InstructionSecretKind = "api_key" | "authorization_header" | "private_key" | "jwt" | "secret_assignment" | "url_credentials" | "random_token";
+export type InstructionSecretKind = "api_key" | "authorization_header" | "private_key" | "jwt" | "secret_assignment" | "url_credentials" | "random_token" | "live_value";

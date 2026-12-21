@@ -55,7 +55,8 @@
     "jwt": "un JSON Web Token",
     "secret_assignment": "una contraseña o un secreto",
     "url_credentials": "una URL con contraseña",
-    "random_token": "un token de aspecto aleatorio"
+    "random_token": "un token de aspecto aleatorio",
+    "live_value": "un valor secreto que rein está guardando"
   },
   "unsupported": "{{computer}} usa una versión antigua de rein que no puede guardar instrucciones.",
   "effective": {

@@ -101,6 +101,8 @@ pub enum InstructionSecretKind {
     UrlCredentials,
     /// A long random-looking string.
     RandomToken,
+    /// A value rein holds right now (a secret-card value, one of its tokens).
+    LiveValue,
 }
 
 /// Why a save was refused.

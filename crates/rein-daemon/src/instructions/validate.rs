@@ -50,6 +50,7 @@ pub fn secret_kind(kind: SecretKind) -> InstructionSecretKind {
         SecretKind::SecretAssignment => InstructionSecretKind::SecretAssignment,
         SecretKind::UrlCredentials => InstructionSecretKind::UrlCredentials,
         SecretKind::RandomToken => InstructionSecretKind::RandomToken,
+        SecretKind::LiveValue => InstructionSecretKind::LiveValue,
     }
 }
 

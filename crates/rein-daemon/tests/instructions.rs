@@ -23,9 +23,9 @@ use rein_harness::{
 use rein_protocol::{
     ClientFrame, ClientRequest, DeviceId, DeviceInfo, EffectiveInstructions, Event, HarnessKind,
     HostId, InstructionBlockState, InstructionChannel, InstructionLayer, InstructionLayerRef,
-    InstructionPutOutcome, InstructionRefusal, InstructionSource, InstructionsRequest,
-    MemoryCategory, MemoryDraft, MemoryRequest, MemoryScopeInput, MemorySettingsUpdate, ProtoError,
-    ResponseBody, ServerFrame, ThreadId, ThreadInstructionStatus,
+    InstructionPutOutcome, InstructionRefusal, InstructionSource, InstructionsRequest, MemoryDraft,
+    MemoryKind, MemoryRequest, MemoryScopeInput, MemorySettingsUpdate, ProtoError, ResponseBody,
+    ServerFrame, ThreadId, ThreadInstructionStatus,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -911,11 +911,11 @@ async fn a_project_that_does_not_inherit_drops_the_global_layer_and_memory_edits
                 draft: MemoryDraft {
                     title: "Prefers tabs".into(),
                     body: String::new(),
-                    category: MemoryCategory::Personal,
+                    kind: MemoryKind::Preference,
                     scope: MemoryScopeInput::Global,
+                    local_only: false,
                     tags: Vec::new(),
                     pinned: false,
-                    importance: None,
                 },
             },
         })

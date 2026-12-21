@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use rein_core::secrets::LiveSecrets;
 use rein_memory::handles::Resolved;
-use rein_memory::project::{ProjectIdentity, Unresolved};
-use rein_memory::retrieve::{Ranked, assemble, search};
+use rein_memory::project::{Probe, ProjectIdentity, Unresolved};
+use rein_memory::retrieve::{QueryContext, Ranked, assemble, retrieve, search};
 use rein_memory::store::{
     AgentChange, AgentWrite, Change, DeleteScope, ForgetAs, InjectionRecord, NewMemory, Refusal,
     Review, WriteAuthority,
@@ -1644,9 +1644,18 @@ impl MemoryService {
             .max(budget.min(100));
         let relevant_budget = budget.saturating_sub(core_budget);
         let core = self.clean_for_model(self.store.core_candidates(access, 50).await?);
+        // The same gate as a turn's relevant tier (ADR-241), without the
+        // missing-file guard: an outside client names no workspace.
         let relevant = match query {
             Some(query) => self.clean_hits_for_model(
-                search(&self.store, access, query, &MemoryFilter::default(), 20).await?,
+                retrieve(
+                    &self.store,
+                    access,
+                    &QueryContext::inject(query),
+                    &MemoryFilter::default(),
+                    20,
+                )
+                .await?,
             ),
             None => Vec::new(),
         };
@@ -1994,17 +2003,29 @@ impl MemoryService {
             request.context_window,
         );
         let relevant_budget = rein_memory::budget::clamp_to_window(
-            settings.relevant_budget_tokens,
+            settings
+                .relevant_budget_tokens
+                .min(rein_memory::budget::RELEVANT_MAX_TOKENS),
             request.context_window,
         );
         // Secret path 8: a final check per note before it can reach a model.
         let core = self.clean_for_model(self.store.core_candidates(&context.access, 50).await?);
-        let relevant = if with_relevant && !request.prompt.trim().is_empty() {
+        // The gated relevant tier (ADR-241). With the tier's default off
+        // (DL-23), it goes with a session's first prompt only.
+        let relevant_now = rein_memory::retrieve::RELEVANT_TIER_DEFAULT_ON || already.is_empty();
+        let relevant = if with_relevant && relevant_now && !request.prompt.trim().is_empty() {
+            let (root, cwd_rel) = workspace_scope(&context.project, &request.workspace_path);
+            let query = QueryContext {
+                cwd_rel: cwd_rel.as_deref(),
+                workspace_root: Some(root.as_path()),
+                already: Some(&already),
+                ..QueryContext::inject(&request.prompt)
+            };
             self.clean_hits_for_model(
-                search(
+                retrieve(
                     &self.store,
                     &context.access,
-                    &request.prompt,
+                    &query,
                     &MemoryFilter::default(),
                     20,
                 )
@@ -2063,6 +2084,32 @@ impl MemoryService {
     fn record_failure(&self, error: MemoryError) {
         self.counters.failures.fetch_add(1, Ordering::Relaxed);
         self.note_error(format!("retrieval failed: {error}"));
+    }
+}
+
+/// The root the missing-file guard checks repository paths under, and the
+/// thread's directory relative to it (ADR-241): the repository's top level
+/// when the workspace is inside it, else the workspace itself.
+fn workspace_scope(
+    project: &ProjectIdentity,
+    workspace: &str,
+) -> (std::path::PathBuf, Option<String>) {
+    let workspace = std::path::Path::new(workspace);
+    let top = match &project.probe {
+        Probe::Repo(repo) => repo.toplevel.as_path(),
+        Probe::Folder { canonical, .. } => canonical.as_path(),
+    };
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    match canonical.strip_prefix(top) {
+        Ok(rest) => {
+            let rest = rest
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            (top.to_path_buf(), (!rest.is_empty()).then_some(rest))
+        }
+        Err(_) => (workspace.to_path_buf(), None),
     }
 }
 

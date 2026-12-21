@@ -55,7 +55,8 @@
     "jwt": "JSON Web Token",
     "secret_assignment": "パスワードまたはシークレット",
     "url_credentials": "パスワード付きの URL",
-    "random_token": "ランダムに見えるトークン"
+    "random_token": "ランダムに見えるトークン",
+    "live_value": "rein が保持しているシークレット値"
   },
   "unsupported": "{{computer}} は指示を保存できない古い rein で動いています。",
   "effective": {
