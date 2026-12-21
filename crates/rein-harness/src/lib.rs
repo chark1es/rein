@@ -1580,6 +1580,14 @@ mod capability_tests {
     use super::*;
 
     #[test]
+    fn a_compact_command_is_read_with_its_focus_and_nothing_else_is() {
+        assert_eq!(compact_command("/compact"), Some(""));
+        assert_eq!(compact_command("  /compact  keep the plan "), Some("keep the plan"));
+        assert_eq!(compact_command("/compacted"), None);
+        assert_eq!(compact_command("please /compact"), None);
+    }
+
+    #[test]
     fn steering_distinguishes_native_input_from_restarting() {
         use rein_protocol::SteerMode;
         for kind in [
