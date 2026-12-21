@@ -63,7 +63,10 @@ Your text is escaped so it can never close its block or open another of rein's (
   page edits them once, on the computer in front. A layer edited on two computers at once keeps
   the text rein-connect took first; the other computer's text is kept as a conflicted draft that
   the editor shows beside it, with **Use mine** (saved through the same checks, then synced) and
-  **Keep theirs**. Layers marked local only, and layers of `path:` projects, never sync; a layer
+  **Keep theirs**. Both name the revision in use and the draft that were shown: when a pull kept a
+  newer draft or moved the layer on meanwhile, nothing is saved or forgotten and the dialog compares
+  again. A merge in the editor clears another project's layer only at the revision whose text it
+  merged; one saved since is kept and named. Layers marked local only, and layers of `path:` projects, never sync; a layer
   holding a secret-card value is never sealed (`docs/sync-vault.md`).
 - Saving needs the same pairing scope as a setting (admin); reading needs view.
 
@@ -75,7 +78,23 @@ Composition never fails a turn and never truncates:
   it, the all-projects layer is left out whole, then the project layer if it alone is still too
   large. The thread says so once.
 - A layer that now looks like it holds a credential is left out, with the same notice.
-- An unreadable row is skipped.
+- A stored layer that breaks a save's rules (longer than 8 KiB, or holding hidden control
+  characters; one that arrived by sync or from an older build) is left out whole, never cut or
+  silently cleaned ("Left out: too long, or holds hidden characters").
+- An unreadable row (a column of the wrong type) is skipped; the others still apply.
+- The budget uses the window the thread's own model is known to have: the one it reported, else
+  the one learned for that model or the proxy catalogue's, on a first spawn too. A reading left
+  from another model is not used.
+- A project's layer counts when it has text or turns the all-projects layer off: **Don't use my
+  all-projects instructions here** on a project with no text of its own still applies.
+- A folder's project is checked with git before a cached answer is used, so another repository
+  checked out at the same path never gets the old project's layer. When git does not answer, an
+  answer confirmed within the last minute stands; an older one is not used and the session gets no
+  project layer. The editor saves to the project it read.
+- The text kept for "View instructions sent" is checked once more against the values rein holds
+  at that moment (the patterns already ran on every layer), and is not kept when one matches. An ACP agent's
+  1Password values are read before its block is composed, so a layer holding one is left out of
+  the session's channel as well.
 
 ## Delivery
 
@@ -94,18 +113,29 @@ session uses no native channel at all, turns on no experimental API, and answers
 | Harness | Channel | Fresh session | Resumed conversation | Block changed mid-session | After the harness compacts |
 |---|---|---|---|---|---|
 | Claude Code | `--append-system-prompt-file` (0600, read once at launch; never a memory note) | appended | the snapshot replays the first request's prompt; when it differs, CLI 2.1.267 or newer is started with `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`, so the new file applies, and both flags go on every later spawn of that conversation (ADR-243); an older CLI gets `<rein_instructions_update>` with the next plain message | `<rein_instructions_update>` once per session key (the file is read once at launch) | `effective_fp = launch_fp` (VT-12) |
-| Codex ≥ 0.179 | `turn/start.additionalContext` entries `rein_instructions_1..n` (kind `application`, ≤ 4,000 bytes each), `experimentalApi` asked for only by this session | with the first turn; every set opens with "From rein: this supersedes any rein instructions given earlier in this conversation." | sent again with the first turn; Codex records an identical set once | `<rein_instructions_update>` with the next plain message (the set is fixed per process) | sent again with the first turn after any compaction |
+| Codex ≥ 0.179 | `turn/start.additionalContext` entries `rein_instructions_1..n` (kind `application`, ≤ 4,000 bytes each), `experimentalApi` asked for only by this session | with the first turn; every set opens with "From rein: this supersedes any rein instructions given earlier in this conversation." | sent again with the first turn; Codex records an identical set once | the new set goes with the next turn (the daemon hands the session the current block before every prompt); a revert to a set Codex already holds goes as `<rein_instructions_update>` | the current set is sent again with the first turn after any compaction (never the launch block once it changed) |
 | Codex, refused | Codex answered `-32600 "turn/start.additionalContext requires experimentalApi capability"` (or an unknown-field error) | the same turn is sent again without the field and with `<rein_instructions>` (in a resumed conversation, `<rein_instructions_update>`) in front of its text; the channel is off for the rest of the session and, until the daemon restarts, for every later session of that Codex install and version | | in-message rules below | |
-| OpenCode ≥ 2.6.4 | `PUT /api/experimental/session/{id}/instructions/entries/rein` `{"value": block}` (204) | put on session open | put again; OpenCode itself tells the model a changed value supersedes the previous one. An emptied block is put as rein core alone, never deleted | `<rein_instructions_update>` with the next plain message | the entry stays (VT-3) |
+| OpenCode ≥ 2.6.4 | `PUT /api/experimental/session/{id}/instructions/entries/rein` `{"value": block}` (204) | put on session open | put again; OpenCode itself tells the model a changed value supersedes the previous one. An emptied block is put as rein core alone, never deleted | the entry is put again before the next prompt; if that PUT fails, `<rein_instructions_update>` with the next plain message (and the entry is not tried again that session) | the entry stays (VT-3) |
 | Antigravity | `_meta.antigravity.systemPrompt.append` on `session/new` and `session/resume`, when `agentCapabilities._meta.antigravity.systemPrompt.append` is advertised | on `session/new` | on `session/resume` (preferred over `session/load` while a block is due); the new value replaces the old one | `<rein_instructions_update>` with the next plain message | unaffected: a system prompt, not history |
 | Generic ACP agent | `systemPrompt: {mode: "append", content: [text]}` on `session/new` and `session/resume`, only when `sessionCapabilities.systemPrompt` is advertised (no installed agent does yet) | on `session/new` | on `session/resume` | `<rein_instructions_update>` with the next plain message | |
-| Everything else (OpenCode ACP, older CLIs, a refused or failed channel) | none: the in-message path | `<rein_instructions>` with the first plain message, only when the block has content | nothing when the conversation already holds this block | `<rein_instructions_update>` with the next plain message, even when the block is now empty | the next plain message carries the block again |
+| Everything else (OpenCode ACP, older CLIs, a refused or failed channel) | none: the in-message path | `<rein_instructions>` with the first plain message, only when the block has content (a Claude Code session whose append failed gets it even with rein core alone: nothing else carries its display guidance) | nothing when the conversation already follows this block; otherwise `<rein_instructions_update>`, also when the block it follows came through a channel this session lost (an entry whose replacement failed, a downgraded CLI) | `<rein_instructions_update>` with the next plain message, even when the block is now empty | the next plain message carries the block again |
 
 The per-prompt `system` field of OpenCode's prompt API is never used (OpenCode drops it silently),
 and neither is Codex's `developerInstructions` (ignored on resume). A channel that replaces what the
 conversation held (every non-Claude channel; `instruction_channel_replaces()`) leaves a resumed
-conversation on the launch block, so a restart after an edit sends nothing in the message. Each
-adapter reports what it delivered by itself with `HarnessEvent::InstructionsDelivered { fp, via }`.
+conversation on the launch block, so a restart after an edit sends nothing in the message, with one
+exception: a block a message gave the conversation that is not the launch block stays in force,
+because nothing the resumed channel adds lands later in history (Codex records an identical set
+once, an unchanged OpenCode entry adds nothing, Antigravity's resume value is a system prompt). The
+next plain message then carries one `<rein_instructions_update>`. Before every prompt the daemon
+hands the live session the current block (`refresh_instructions`), so a set re-sent after a
+compaction or in a refusal's re-send is never one that was since edited, deleted or found to hold a
+secret; a channel that took a changed block that way puts the conversation on it. A generic ACP
+agent that can neither load nor resume opens a new conversation on every restart
+(`opened_new_conversation()`), so its delivery record starts over and its first plain message
+carries the block again. Each adapter reports what it delivered by itself with
+`HarnessEvent::InstructionsDelivered { fp, via }`; a report that the block went in the message
+(a refusal) turns the session's channel off in the effective view too.
 
 **MCP `initialize.instructions`.** The rein hub's instructions carry the display guidance for every
 harness except Claude Code, whose appended prompt already has it in rein core. Codex does not

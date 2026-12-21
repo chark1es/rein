@@ -18307,6 +18307,7 @@ Rules common to all of them:
 - **Deliveries are reported** with `HarnessEvent::InstructionsDelivered { fp, via }`.
 - **A mid-session edit still goes in the message.** A channel is fixed per process; the daemon's
   rule (a) sends one `<rein_instructions_update>` and the next spawn's channel carries the new block.
+  (Amended below: Codex and OpenCode now carry a mid-session edit in the channel.)
 - **Memory stays in the turn-channel bundle on every harness** (DL-14): `additionalContext` does not
   retract either, and one memory path keeps one withdrawal rule.
 - **MCP `initialize.instructions`.** The hub stops repeating the display guidance to Claude Code
@@ -18331,6 +18332,41 @@ no longer repeats the block in the transcript. Each such Codex session runs on t
 experimental API surface; a Codex that drops or renames the field falls back on the first turn.
 Antigravity resumes with `session/resume` while a block is due. Claude's MCP initialize is about
 1 KB shorter.
+
+**Amended (council final, 2026-12-21).**
+
+- *A mid-session edit rides a channel that can change.* The daemon hands the live session the
+  current block before every prompt (`HarnessSession::refresh_instructions`). Codex replaces its
+  cached block and sends the changed set with the next turn (WP05's "whenever the fp changes");
+  OpenCode puts the entry again (a failed PUT turns that off for the session). Either way a set
+  re-sent after a compaction or in a refusal's re-send is the current one, never a launch block that
+  was since edited, deleted or found to hold a live secret. A channel that took a changed block
+  answers `true` and the daemon records the conversation on it (`InstructionDelivery::refreshed`).
+  Claude's append and an ACP agent's session field stay fixed per process; rule (a) carries the
+  change in the message.
+- *A resume keeps an in-band block of another fingerprint.* Recording a replacing launch clears an
+  in-band record (`update_sent`, `fallback_sent_fp`) only when it names the launch block: Codex
+  dedupes an identical set, an unchanged OpenCode entry adds nothing, and Antigravity's resume value
+  leaves no marker in history, so the newer in-band text would otherwise stay in force while the
+  footer says "current". The next plain message carries one update.
+- *A lost channel withdraws what it delivered.* Without a channel, rules (b)/(c) compare against
+  the last block the conversation was given by any route (in-band, an update, or the channel's own
+  record), so a failed OpenCode PUT, a Codex downgrade or a Claude append that failed on a resumed
+  conversation still sends the explicit update. A Claude session whose append failed gets the block
+  even with rein core alone, since its MCP hub sends the intro only.
+- *A new conversation behind a resume id starts over.* `opened_new_conversation()` (a generic ACP
+  agent that can neither load nor resume) makes the daemon replace the delivery record.
+- *Live values before composition.* An ACP agent's `op://` values are resolved (and held) before the
+  block is composed, and the kept "instructions sent" snapshot is checked against live values again
+  before it is written (the patterns already ran on every layer at composition).
+- *Composition enforces the stored-layer rules.* A layer over 8 KiB or holding hidden controls is
+  left out whole (`InstructionBlockState::DroppedInvalid`), whatever the window; an unreadable row
+  is skipped instead of panicking.
+- *Projects and windows.* A cached project is revalidated with git before use (a replaced checkout
+  is resolved again; an answer older than a minute is not trusted when git does not answer), a blank
+  project layer that turns the global layer off counts, the 5% budget reads the thread's own model's
+  window (the learned or proxy one on a first spawn), and the conflict dialog and the merge action
+  only act on the revisions and draft the person saw.
 
 ## ADR-245: Compaction records, a deterministic checkpoint, its re-insertion, and Compact now
 
