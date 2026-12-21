@@ -18,7 +18,6 @@ import {
 } from "@/components/ui/dialog";
 import { externalEditor } from "@/features/instructions/store";
 import type {
-  MemoryId,
   MemoryMarkdownApply,
   MemoryMarkdownError,
   MemoryScopeInput,
@@ -30,9 +29,11 @@ import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 import { loadMemories, useMemoryProjects } from "./store";
-import { applyMarkdown, readMarkdown } from "./textStore";
+import { applyMarkdown, type MarkdownRead, readMarkdown } from "./textStore";
 
 type Confirm = Extract<MemoryMarkdownApply, { status: "confirm" }>;
+/** The text as read, with the notes it held and their revisions then. */
+type Read = { text: string } & MarkdownRead;
 
 function scopeInput(where: string): MemoryScopeInput {
   if (where === "global") return { kind: "global" };
@@ -93,7 +94,7 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
   const projects = useMemoryProjects();
   const [where, setWhere] = useState("global");
   const [text, setText] = useState("");
-  const [read, setRead] = useState<{ text: string; ids: MemoryId[] } | null>(null);
+  const [read, setRead] = useState<Read | null>(null);
   const [loadError, setLoadError] = useState<ProtoError | null>(null);
   const [errors, setErrors] = useState<MemoryMarkdownError[]>([]);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -128,7 +129,7 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
     readMarkdown(scopeInput(where))
       .then((doc) => {
         if (!live) return;
-        setRead({ text: doc.text, ids: doc.ids });
+        setRead({ text: doc.text, ids: doc.ids, revisions: doc.revisions });
         setText(doc.text);
       })
       .catch((error) => live && setLoadError(toProtoError(error)));
@@ -156,7 +157,7 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
     onClose();
   };
 
-  const apply = async (confirmArchive: number | null) => {
+  const apply = async (agreed: Confirm | null) => {
     if (!read || busy) return;
     setBusy(true);
     try {
@@ -166,7 +167,12 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
         markdown = await editor.read(editingPath);
         setText(markdown);
       }
-      const result = await applyMarkdown(scopeInput(where), markdown, read.ids, confirmArchive);
+      const result = await applyMarkdown(
+        scopeInput(where),
+        markdown,
+        { ids: read.ids, revisions: read.revisions },
+        agreed ? { archive: agreed.archive, token: agreed.token } : null,
+      );
       if (result.status === "applied") {
         pushToast({ title: appliedSummary(t, result), variant: "success" });
         void loadMemories();
@@ -321,7 +327,7 @@ export function MarkdownEditor({ open, onClose }: { open: boolean; onClose: () =
                   ))}
                 </ul>
                 <div className="acts">
-                  <Button size="sm" disabled={busy} onClick={() => void apply(confirm.archive)}>
+                  <Button size="sm" disabled={busy} onClick={() => void apply(confirm)}>
                     {t("text.confirmApply", { count: confirm.archive })}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>

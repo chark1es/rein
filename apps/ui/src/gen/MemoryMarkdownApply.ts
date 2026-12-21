@@ -34,7 +34,12 @@ archive: number,
 /**
  * Their titles, for the question.
  */
-titles: Array<string>, } | { "status": "rejected", 
+titles: Array<string>, 
+/**
+ * Names exactly this plan (the notes, their revisions and the
+ * text); echo it as `confirm_token`.
+ */
+token: string, } | { "status": "rejected", 
 /**
  * What is wrong, by line.
  */

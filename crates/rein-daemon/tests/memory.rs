@@ -2799,20 +2799,29 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
             "## Prefers terse answers, command first",
         )
         + "\n## Reply in English\n<!-- kind=preference -->\n";
-    let apply = |confirm| MemoryTextAction::MarkdownApply {
+    assert_eq!(doc.revisions, vec![1, 1]);
+    let apply = |confirm: Option<u32>, token: Option<String>| MemoryTextAction::MarkdownApply {
         scope: MemoryScopeInput::Global,
         text: edited.clone(),
         confirm_archive: confirm,
         read_ids: Some(doc.ids.clone()),
+        confirm_token: token,
+        read_revisions: Some(doc.revisions.clone()),
     };
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(None)).await else {
+    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(None, None)).await else {
         panic!("not an apply");
     };
-    assert!(
-        matches!(&result, MemoryMarkdownApply::Confirm { archive: 1, titles } if titles == &["Uses tabs".to_owned()]),
-        "{result:?}"
-    );
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+    let token = match &result {
+        MemoryMarkdownApply::Confirm {
+            archive: 1,
+            titles,
+            token,
+        } if titles == &["Uses tabs".to_owned()] => token.clone(),
+        other => panic!("{other:?}"),
+    };
+    let MemoryTextOutcome::Applied { result } =
+        text(&mut client, apply(Some(1), Some(token.clone()))).await
+    else {
         panic!("not an apply");
     };
     assert!(
@@ -2851,7 +2860,9 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
         other => panic!("{other:?}"),
     }
     // Applied twice, the same text changes nothing more.
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+    let MemoryTextOutcome::Applied { result } =
+        text(&mut client, apply(Some(1), Some(token))).await
+    else {
         panic!("not an apply");
     };
     assert!(
@@ -2878,6 +2889,8 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
             text: stale.clone(),
             confirm_archive: None,
             read_ids: Some(doc.ids.clone()),
+            confirm_token: None,
+            read_revisions: None,
         },
     )
     .await

@@ -1,6 +1,7 @@
 //! The Markdown text form: render, strict parse, plan, and the all-or-nothing
 //! apply through the store's write path.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rein_protocol::memory_text::{MemoryMarkdownApply, MemoryMarkdownErrorCode};
@@ -128,7 +129,7 @@ async fn a_rendered_scope_parses_back_to_no_changes_even_with_awkward_bodies() {
         "the body survives as written"
     );
     let current = store.markdown_notes(&access).await.unwrap();
-    let set = plan(&parsed, &current, None).unwrap();
+    let set = plan(&parsed, &current, None, &HashMap::new()).unwrap();
     assert!(set.is_empty(), "{set:?}");
     // Global renders its own header and reads back as global.
     let (text, _) = store.markdown(&Header::global(), &global()).await.unwrap();
@@ -171,7 +172,7 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
         )
         + "\n## Reply in English\n<!-- kind=preference -->\nEven when asked in another language.\n";
     let current = store.markdown_notes(&global()).await.unwrap();
-    let set = plan(&parse(&edited).unwrap(), &current, None).unwrap();
+    let set = plan(&parse(&edited).unwrap(), &current, None, &HashMap::new()).unwrap();
     assert_eq!(set.updates.len(), 2);
     let first = &set.updates[0];
     assert_eq!(first.id, notes[0].id);
@@ -195,26 +196,47 @@ async fn edits_new_blocks_and_deleted_blocks_become_updates_creates_and_archives
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &edited,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
         .unwrap();
-    assert_eq!(
-        first_try,
-        MemoryMarkdownApply::Confirm {
-            archive: 1,
-            titles: vec!["Tabs".into()]
-        }
-    );
+    let MemoryMarkdownApply::Confirm {
+        archive,
+        titles,
+        token,
+    } = first_try
+    else {
+        panic!("not a question: {first_try:?}");
+    };
+    assert_eq!((archive, titles), (1, vec!["Tabs".to_owned()]));
     assert_eq!(store.markdown_notes(&access).await.unwrap().len(), 3);
+    // The count alone is not a confirmation: the token names the plan.
+    let count_only = store
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &edited,
+            ApplyAs {
+                confirm_archive: Some(1),
+                ..ApplyAs::default()
+            },
+            &Actor::User,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(count_only, MemoryMarkdownApply::Confirm { .. }),
+        "{count_only:?}"
+    );
     let applied = store
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &edited,
-            Some(1),
-            None,
+            ApplyAs {
+                confirm_archive: Some(1),
+                confirm_token: Some(&token),
+                ..ApplyAs::default()
+            },
             &Actor::User,
         )
         .await
@@ -289,7 +311,7 @@ fn the_parser_is_strict_and_names_each_line() {
         token()
     );
     let parsed = parse(&text).unwrap();
-    let errors = plan(&parsed, &[], None).unwrap_err();
+    let errors = plan(&parsed, &[], None, &HashMap::new()).unwrap_err();
     let found: Vec<(u32, MemoryMarkdownErrorCode)> = errors
         .iter()
         .map(|error| (error.line, error.code))
@@ -366,8 +388,7 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Project, "git:abc"),
             &all_edited,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -423,8 +444,7 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Project, "git:abc"),
             &with_secret,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -441,8 +461,7 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Project, "git:abc"),
             &broken,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -459,8 +478,7 @@ async fn one_stale_revision_secret_or_parse_error_among_ten_applies_nothing() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Project, "git:abc"),
             &all_edited,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -502,8 +520,7 @@ async fn live_values_are_refused_by_line_and_duplicates_are_not_saved_twice() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &with_live,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -528,8 +545,7 @@ async fn live_values_are_refused_by_line_and_duplicates_are_not_saved_twice() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &again,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -569,8 +585,7 @@ async fn a_block_retyped_without_its_id_is_the_same_note_and_a_text_applied_twic
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             text,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -605,8 +620,10 @@ async fn a_block_retyped_without_its_id_is_the_same_note_and_a_text_applied_twic
             .apply_markdown(
                 target(&access, MemoryScopeKind::Global, "global"),
                 &edited,
-                None,
-                Some(&ids),
+                ApplyAs {
+                    read_ids: Some(&ids),
+                    ..ApplyAs::default()
+                },
                 &Actor::User,
             )
             .await
@@ -650,8 +667,10 @@ async fn a_note_saved_after_the_text_was_read_is_never_archived_by_it() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &read,
-            None,
-            Some(&ids),
+            ApplyAs {
+                read_ids: Some(&ids),
+                ..ApplyAs::default()
+            },
             &Actor::User,
         )
         .await
@@ -671,8 +690,7 @@ async fn a_note_saved_after_the_text_was_read_is_never_archived_by_it() {
         .apply_markdown(
             target(&access, MemoryScopeKind::Global, "global"),
             &read,
-            None,
-            None,
+            ApplyAs::default(),
             &Actor::User,
         )
         .await
@@ -681,4 +699,156 @@ async fn a_note_saved_after_the_text_was_read_is_never_archived_by_it() {
         matches!(answer, MemoryMarkdownApply::Confirm { archive: 1, .. }),
         "{answer:?}"
     );
+}
+
+/// `text` without the block titled `title`.
+fn without_block(text: &str, title: &str) -> String {
+    let start = text
+        .find(&format!("## {title}\n"))
+        .unwrap_or_else(|| panic!("no block {title} in {text}"));
+    let end = text[start + 3..]
+        .find("\n## ")
+        .map_or(text.len(), |offset| start + 3 + offset + 1);
+    format!("{}{}", &text[..start], &text[end..])
+}
+
+/// A note edited on another device while the archive question is open is
+/// not archived: the confirmation is for the revision the text was read
+/// at, and the apply stops (B12).
+#[tokio::test]
+async fn a_note_edited_while_its_archive_is_confirmed_is_not_archived() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let notes = seed(
+        &store,
+        vec![
+            note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm."),
+            note(MemoryScopeKind::Global, "global", "Tabs", "Two spaces."),
+        ],
+    )
+    .await;
+    let access = global();
+    let (read, pairs) = store
+        .markdown_read(&Header::global(), &access)
+        .await
+        .unwrap();
+    let (ids, revisions): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let edited = without_block(&read, "Tabs");
+    let base = ApplyAs {
+        read_ids: Some(&ids),
+        read_revisions: Some(&revisions),
+        ..ApplyAs::default()
+    };
+    let asked = store
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &edited,
+            base,
+            &Actor::User,
+        )
+        .await
+        .unwrap();
+    let MemoryMarkdownApply::Confirm { token, .. } = asked else {
+        panic!("not a question: {asked:?}");
+    };
+    // Another device edits the note while the question is open.
+    store
+        .update(
+            &notes[1].id,
+            crate::store::Change {
+                body: Some("Four spaces.".into()),
+                ..crate::store::Change::default()
+            },
+            &Actor::User,
+            "edited elsewhere",
+            None,
+        )
+        .await
+        .unwrap();
+    let answer = store
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &edited,
+            ApplyAs {
+                confirm_archive: Some(1),
+                confirm_token: Some(&token),
+                ..base
+            },
+            &Actor::User,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(answer, MemoryMarkdownApply::Rejected { .. }),
+        "{answer:?}"
+    );
+    let tabs = store
+        .get(&notes[1].id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tabs.status, MemoryStatus::Active);
+    assert_eq!(tabs.body, "Four spaces.");
+}
+
+/// A confirmation names one plan: a different deletion of the same count
+/// (the external file changed under the question) asks again (B12).
+#[tokio::test]
+async fn a_confirmation_never_applies_a_different_plan_of_the_same_count() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let notes = seed(
+        &store,
+        vec![
+            note(MemoryScopeKind::Global, "global", "Use pnpm", "Never npm."),
+            note(MemoryScopeKind::Global, "global", "Tabs", "Two spaces."),
+        ],
+    )
+    .await;
+    let access = global();
+    let (read, pairs) = store
+        .markdown_read(&Header::global(), &access)
+        .await
+        .unwrap();
+    let (ids, revisions): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let base = ApplyAs {
+        read_ids: Some(&ids),
+        read_revisions: Some(&revisions),
+        ..ApplyAs::default()
+    };
+    let asked = store
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &without_block(&read, "Tabs"),
+            base,
+            &Actor::User,
+        )
+        .await
+        .unwrap();
+    let MemoryMarkdownApply::Confirm { token, .. } = asked else {
+        panic!("not a question: {asked:?}");
+    };
+    let answer = store
+        .apply_markdown(
+            target(&access, MemoryScopeKind::Global, "global"),
+            &without_block(&read, "Use pnpm"),
+            ApplyAs {
+                confirm_archive: Some(1),
+                confirm_token: Some(&token),
+                ..base
+            },
+            &Actor::User,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, MemoryMarkdownApply::Confirm { titles, .. } if titles == &["Use pnpm".to_owned()]),
+        "{answer:?}"
+    );
+    for note in &notes {
+        let now = store
+            .get(&note.id, &Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.status, MemoryStatus::Active, "{}", now.title);
+    }
 }
