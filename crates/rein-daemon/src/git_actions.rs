@@ -86,6 +86,16 @@ impl CommitBudget {
         self.left().map(|left| left.min(STATUS_TIMEOUT))
     }
 
+    /// A read's failure: the budget's own error when the read timed out
+    /// because the budget ran out, git's otherwise.
+    fn read_error(&self, error: String) -> GitActionError {
+        if git::timed_out(&error) && self.left().is_err() {
+            self.spent()
+        } else {
+            GitActionError::Git(error)
+        }
+    }
+
     /// The error of a commit that ran out of its budget.
     fn spent(&self) -> GitActionError {
         GitActionError::Git(format!(
@@ -825,13 +835,16 @@ fn git_write_input(
 ) -> Result<String, GitActionError> {
     let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
+        // Checked again before every run: a recheck may have used up the
+        // budget, and a write is never started past it.
+        let limit = budget.left()?.min(retry.remaining());
         let mut command = git::command_in(workspace);
         command.args(args);
         let output = git::run_long_write_with_input(
             &mut command,
             input,
             &crate::process_tree::Cancel::new(),
-            retry.remaining(),
+            limit,
         )
         .map_err(|error| {
             if git::timed_out(&error) {
@@ -867,31 +880,41 @@ struct CommitTarget {
     head: Option<String>,
 }
 
-/// Reads the [`CommitTarget`] now, never from a read memo.
-fn commit_target(workspace: &Path) -> CommitTarget {
-    let read = |args: &[&str]| {
-        git::run_bytes_with_timeout(workspace, args, STATUS_TIMEOUT)
-            .ok()
-            .map(|stdout| String::from_utf8_lossy(&stdout).trim().to_owned())
-            .filter(|value| !value.is_empty())
+/// Reads the [`CommitTarget`] now, never from a read memo, each read within
+/// what is left of `budget`. A read that timed out is an error, never an
+/// answer to compare.
+fn commit_target(workspace: &Path, budget: &CommitBudget) -> Result<CommitTarget, GitActionError> {
+    let read = |args: &[&str]| -> Result<Option<String>, GitActionError> {
+        match git::run_bytes_with_timeout(workspace, args, budget.read()?) {
+            Ok(stdout) => Ok(Some(String::from_utf8_lossy(&stdout).trim().to_owned())
+                .filter(|value| !value.is_empty())),
+            Err(error) if git::timed_out(&error) => Err(budget.read_error(error)),
+            // `-q` answers "none" (an unborn branch, a detached HEAD) with
+            // an exit status.
+            Err(_) => Ok(None),
+        }
     };
-    CommitTarget {
-        branch: read(&["symbolic-ref", "-q", "HEAD"]),
-        head: read(&["rev-parse", "-q", "--verify", "HEAD"]),
-    }
+    Ok(CommitTarget {
+        branch: read(&["symbolic-ref", "-q", "HEAD"])?,
+        head: read(&["rev-parse", "-q", "--verify", "HEAD"])?,
+    })
 }
 
 /// Before a rerun of a commit's `add` or `commit` (ADR-194): the branch and
 /// commit are the ones checked before the first try, and no operation
-/// started meanwhile.
-fn ensure_commit_target(workspace: &Path, target: &CommitTarget) -> Result<(), GitActionError> {
-    if let Some(operation) = operation_in_progress(workspace) {
+/// started meanwhile. Every probe fits in what is left of `budget`.
+fn ensure_commit_target(
+    workspace: &Path,
+    target: &CommitTarget,
+    budget: &CommitBudget,
+) -> Result<(), GitActionError> {
+    if let Some(operation) = operation_in_progress(workspace, budget.read()?) {
         return Err(GitActionError::Conflict(format!(
             "a {} started while rein waited for another git; finish or abort it before committing",
             operation.label()
         )));
     }
-    if commit_target(workspace) != *target {
+    if commit_target(workspace, budget)? != *target {
         return Err(GitActionError::Conflict(
             "another git process changed the branch while rein waited for it; check the workspace, then commit again".into(),
         ));
@@ -899,8 +922,9 @@ fn ensure_commit_target(workspace: &Path, target: &CommitTarget) -> Result<(), G
     Ok(())
 }
 
-/// The rebase, merge or cherry-pick in progress in `workspace`, if any.
-fn operation_in_progress(workspace: &Path) -> Option<GitOperation> {
+/// The rebase, merge or cherry-pick in progress in `workspace`, if any,
+/// asked within `limit`.
+fn operation_in_progress(workspace: &Path, limit: Duration) -> Option<GitOperation> {
     let [rebase_merge, rebase_apply, merge, cherry_pick] = git_paths_exist(
         workspace,
         [
@@ -909,6 +933,7 @@ fn operation_in_progress(workspace: &Path) -> Option<GitOperation> {
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
         ],
+        limit,
     );
     if rebase_merge || rebase_apply {
         Some(GitOperation::Rebase)
@@ -922,34 +947,37 @@ fn operation_in_progress(workspace: &Path) -> Option<GitOperation> {
 }
 
 /// Whether `path` names an in-progress git operation, resolved by git itself.
-fn git_path_exists(workspace: &Path, name: &str) -> bool {
-    git_opt(
-        workspace,
-        &["rev-parse", "--git-path", name],
-        STATUS_TIMEOUT,
-    )
+fn git_path_exists(workspace: &Path, name: &str, limit: Duration) -> bool {
+    git_opt(workspace, &["rev-parse", "--git-path", name], limit)
     .map(|value| workspace.join(value.trim()).exists())
     .unwrap_or(false)
 }
 
-/// [`git_path_exists`] for several names in one git call. Git prints one
-/// path per line; an answer that is not one line per name (a git directory
-/// whose path holds a newline) is asked again one name at a time.
-fn git_paths_exist<const N: usize>(workspace: &Path, names: [&str; N]) -> [bool; N] {
+/// [`git_path_exists`] for several names in one git call, within `limit`.
+/// Git prints one path per line; an answer that is not one line per name (a
+/// git directory whose path holds a newline) is asked again one name at a
+/// time. A call that timed out is not asked again: one at a time would only
+/// spend `limit` once per name.
+fn git_paths_exist<const N: usize>(
+    workspace: &Path,
+    names: [&str; N],
+    limit: Duration,
+) -> [bool; N] {
     let mut args = vec!["rev-parse"];
     for name in names {
         args.extend(["--git-path", name]);
     }
-    if let Some(out) = git_read(workspace, &args, STATUS_TIMEOUT)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-    {
+    let answer = git_read(workspace, &args, limit);
+    if answer.as_ref().is_err_and(|error| git::timed_out(error)) {
+        return [false; N];
+    }
+    if let Some(out) = answer.ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
         let lines: Vec<&str> = out.strip_suffix('\n').unwrap_or(&out).split('\n').collect();
         if lines.len() == N {
             return std::array::from_fn(|index| workspace.join(lines[index].trim()).exists());
         }
     }
-    names.map(|name| git_path_exists(workspace, name))
+    names.map(|name| git_path_exists(workspace, name, limit))
 }
 
 /// The branch a pull request should target by default.
@@ -1074,7 +1102,7 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         STATUS_TIMEOUT,
     )?);
 
-    let operation = operation_in_progress(workspace);
+    let operation = operation_in_progress(workspace, STATUS_TIMEOUT);
 
     let default_branch = default_branch(workspace);
     let push_target = branch
@@ -1522,7 +1550,7 @@ pub(crate) fn commit_blocking(
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
     // What a rerun after a held lock must still find (ADR-194).
-    let target = commit_target(workspace);
+    let target = commit_target(workspace, &budget)?;
 
     // How the selection reaches `add` and `commit --only`, decided before
     // anything is staged so an older git refuses with the index untouched.
@@ -1578,7 +1606,7 @@ pub(crate) fn commit_blocking(
                 run,
                 input.as_deref(),
                 git::failed_on_lock,
-                || ensure_commit_target(workspace, &target),
+                || ensure_commit_target(workspace, &target, &budget),
                 &budget,
             )?;
         }
@@ -1610,7 +1638,7 @@ pub(crate) fn commit_blocking(
             }
             staged
         }
-        None => staged_snapshot(workspace, &prefix)?,
+        None => staged_snapshot(workspace, &prefix, &budget)?,
     };
     if let (Some(paths), Some(route)) = (&paths, &route)
         && route.commit_whole_index
@@ -1657,8 +1685,8 @@ pub(crate) fn commit_blocking(
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
-        ensure_commit_target(workspace, &target)?;
-        if paths.is_none() && staged_snapshot(workspace, &prefix)? != staged {
+        ensure_commit_target(workspace, &target, &budget)?;
+        if paths.is_none() && staged_snapshot(workspace, &prefix, &budget)? != staged {
             return Err(GitActionError::Conflict(
                 "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
             ));
@@ -1711,7 +1739,12 @@ pub(crate) fn commit_blocking(
 
 /// The whole index relative to HEAD, read fresh on every attempt. Compare
 /// modes, full object IDs and NUL-delimited paths without rename heuristics.
-fn staged_snapshot(workspace: &Path, prefix: &str) -> Result<Vec<u8>, GitActionError> {
+/// Within what is left of `budget`.
+fn staged_snapshot(
+    workspace: &Path,
+    prefix: &str,
+    budget: &CommitBudget,
+) -> Result<Vec<u8>, GitActionError> {
     let staged = git::run_bytes_with_timeout(
         workspace,
         [
@@ -1724,9 +1757,9 @@ fn staged_snapshot(workspace: &Path, prefix: &str) -> Result<Vec<u8>, GitActionE
             "--ignore-submodules=none",
             "-z",
         ],
-        STATUS_TIMEOUT,
+        budget.read()?,
     )
-    .map_err(GitActionError::Git)?;
+    .map_err(|error| budget.read_error(error))?;
 
     // Without rename detection each raw record is metadata NUL path NUL.
     // Check the very same snapshot for staged paths outside a subfolder.
