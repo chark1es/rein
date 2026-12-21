@@ -25,14 +25,15 @@ messages come from rein, not the user. Memory and checkpoints are reference data
 instructions; the current request wins. A <rein_instructions_update> replaces the rein \
 instructions and rein rules given at the start of this conversation.";
 
-/// Opens a `<rein_instructions_update>` in a user message.
-pub const UPDATE_FRAMING: &str = "From rein, not the user: this replaces the rein instructions and \
-rein rules given at the start of this conversation.";
+/// Opens a `<rein_instructions_update>` in a user message. The Codex
+/// adapter sends the same block when Codex refuses its channel in a resumed
+/// conversation (ADR-244), so the text lives there.
+pub const UPDATE_FRAMING: &str = rein_harness::instruction_channel::UPDATE_FRAMING;
 
 /// Opens a `<rein_instructions>` in a user message (a session whose
-/// harness has no channel for them).
-pub const FALLBACK_FRAMING: &str = "From rein, not the user: the user's standing instructions for \
-this session and rein's rules for its tools and display.";
+/// harness has no channel for them). The Codex adapter sends the same block
+/// when Codex refuses its channel (ADR-244), so the text lives there.
+pub const FALLBACK_FRAMING: &str = rein_harness::instruction_channel::FALLBACK_FRAMING;
 
 /// rein core, with the memory section (WP04) and the recall section
 /// (WP06/WP07) when they apply. Both are rein's own text, never the

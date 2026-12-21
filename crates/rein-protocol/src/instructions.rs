@@ -207,11 +207,18 @@ pub struct InstructionBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum InstructionChannel {
-    /// Appended to the harness's own system prompt (Claude Code).
+    /// Appended to the harness's own system prompt (Claude Code, and
+    /// Antigravity or an ACP agent that advertises it).
     SystemPrompt,
     /// Sent with the first message of each session, and again with the
     /// next message whenever it changes.
     FirstMessage,
+    /// Developer context the harness keeps in the conversation, sent with
+    /// the first turn of each session (Codex, ADR-244).
+    DeveloperContext,
+    /// An instruction entry stored with the harness's session (OpenCode,
+    /// ADR-244).
+    SessionEntry,
 }
 
 /// Whether a thread's conversation holds the current instructions.

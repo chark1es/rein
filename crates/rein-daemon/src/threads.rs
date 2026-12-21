@@ -21706,6 +21706,12 @@ impl Inner {
         let channel_applied = started
             .as_ref()
             .is_ok_and(|started| started.instruction_channel_applied());
+        // A channel that replaces what the conversation held (every non-Claude
+        // channel, ADR-244) leaves a resumed conversation on the launch block
+        // too, as a fresh one is.
+        let channel_replaces = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_replaces());
         let session = match started {
             Ok(started) => {
                 if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
@@ -21857,7 +21863,7 @@ impl Inner {
                 record.meta.instructions.launched(
                     instruction_fp.as_deref(),
                     channel_applied,
-                    fresh_conversation,
+                    fresh_conversation || channel_replaces,
                 );
                 if channel_applied
                     && instruction_fp.is_some()

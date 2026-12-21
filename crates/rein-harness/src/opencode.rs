@@ -80,6 +80,8 @@ use crate::{
     SessionSpec, TurnReport, UserInput,
 };
 
+#[cfg(test)]
+mod instructions_tests;
 mod limit;
 mod protocol;
 mod stream;
@@ -296,17 +298,25 @@ impl Harness for OpenCodeHarness {
 
         // The session is handed over only once the stream is attached, so
         // the first prompt's early events are not published to nobody.
+        // The instruction entry (ADR-244): only for a block the daemon handed
+        // over, on an OpenCode whose experimental entries API was checked.
+        let channel = instruction_channel(&spec, &install.version);
         let (handshake, subscribed) = tokio::join!(
-            handshake(&http, &base_url, &password, &spec, &parser, &events_tx),
+            handshake(
+                &http, &base_url, &password, &spec, channel, &parser, &events_tx
+            ),
             tokio::time::timeout(SUBSCRIBE_WAIT, subscribed_rx),
         );
-        if let Err(error) = handshake {
-            shutting_down.store(true, Ordering::SeqCst);
-            sse_task.abort();
-            stderr_task.abort();
-            signal_group(pid, GroupSignal::Kill);
-            return Err(error);
-        }
+        let channel_applied = match handshake {
+            Ok(applied) => applied,
+            Err(error) => {
+                shutting_down.store(true, Ordering::SeqCst);
+                sse_task.abort();
+                stderr_task.abort();
+                signal_group(pid, GroupSignal::Kill);
+                return Err(error);
+            }
+        };
         if !matches!(subscribed, Ok(Ok(()))) {
             tracing::warn!(
                 target: "rein_harness::opencode",
@@ -344,6 +354,7 @@ impl Harness for OpenCodeHarness {
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
+            channel_applied,
         }))
     }
 }
@@ -369,6 +380,8 @@ pub struct OpenCodeSession {
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
+    /// Whether the session's instruction entry holds the block (ADR-244).
+    channel_applied: bool,
 }
 
 impl OpenCodeSession {
@@ -431,6 +444,15 @@ impl OpenCodeSession {
 
 #[async_trait]
 impl HarnessSession for OpenCodeSession {
+    fn instruction_channel_applied(&self) -> bool {
+        self.channel_applied
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        // The entry is put again on every session open.
+        self.channel_applied
+    }
+
     fn steer_mode(&self) -> rein_protocol::SteerMode {
         if self.native_steer {
             rein_protocol::SteerMode::Native
@@ -1227,14 +1249,17 @@ async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched
     }
 }
 
+/// Opens (or looks up) the session and sets it up. Answers whether the
+/// instruction entry took `channel`'s block.
 async fn handshake(
     http: &reqwest::Client,
     base_url: &str,
     password: &str,
     spec: &SessionSpec,
+    channel: Option<&crate::StableInstructions>,
     parser: &Arc<Mutex<OpenCodeParser>>,
     events_tx: &mpsc::Sender<HarnessEvent>,
-) -> Result<(), HarnessError> {
+) -> Result<bool, HarnessError> {
     let kind = HarnessKind::Opencode;
     let session_id = match spec.resume_id.as_deref().filter(|id| !id.is_empty()) {
         Some(resume_id) => {
@@ -1353,7 +1378,83 @@ async fn handshake(
         wait_for_mcp(http, base_url, password, &directory).await?;
     }
 
-    Ok(())
+    let Some(block) = channel else {
+        return Ok(false);
+    };
+    let applied = put_instructions(http, base_url, password, &session_id, &block.text).await;
+    if applied {
+        let _ = events_tx
+            .send(HarnessEvent::InstructionsDelivered {
+                fp: block.fp.clone(),
+                via: crate::InstructionsVia::Channel,
+            })
+            .await;
+    }
+    Ok(applied)
+}
+
+/// How long the instruction entry PUT may take before the session starts
+/// without it (ADR-244).
+const INSTRUCTION_ENTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The block for the session's instruction entry: only one the daemon handed
+/// over (DL-56), and only on an OpenCode whose experimental entries API was
+/// checked ([`crate::instruction_channel::OPENCODE_MIN_VERSION`]).
+fn instruction_channel<'a>(
+    spec: &'a SessionSpec,
+    version: &str,
+) -> Option<&'a crate::StableInstructions> {
+    spec.stable_instructions.as_ref().filter(|_| {
+        crate::versions::at_least(version, crate::instruction_channel::OPENCODE_MIN_VERSION)
+    })
+}
+
+/// Puts the block in the session's `rein` instruction entry (VT-3): durable
+/// with the session, and OpenCode tells the model itself that a changed value
+/// supersedes the previous one. Answers whether OpenCode took it; any failure
+/// (a missing route, a refusal, no answer) leaves the in-message fallback and
+/// never fails the session. A per-prompt `system` field is never used:
+/// OpenCode drops it silently.
+async fn put_instructions(
+    http: &reqwest::Client,
+    base_url: &str,
+    password: &str,
+    session_id: &str,
+    block: &str,
+) -> bool {
+    let url = format!(
+        "{base_url}/api/experimental/session/{}/instructions/entries/{}",
+        path_segment(session_id),
+        crate::instruction_channel::OPENCODE_ENTRY_KEY
+    );
+    let reply = http
+        .put(url)
+        .basic_auth("opencode", Some(password))
+        // An experimental route with a working fallback: it never holds a
+        // session start for long.
+        .timeout(INSTRUCTION_ENTRY_TIMEOUT)
+        .json(&json!({ "value": block }))
+        .send()
+        .await;
+    match reply {
+        Ok(response) if response.status().is_success() => true,
+        Ok(response) => {
+            tracing::info!(
+                target: "rein_harness::opencode",
+                status = %response.status(),
+                "opencode did not take the instruction entry; the instructions go in the message"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::info!(
+                target: "rein_harness::opencode",
+                %error,
+                "opencode instruction entry failed; the instructions go in the message"
+            );
+            false
+        }
+    }
 }
 
 /// Reads OpenCode's model catalogue for `directory` and hands the parser
@@ -2110,6 +2211,7 @@ mod tests {
             first_attachments: Vec::new(),
             first_send: true,
             closed: false,
+            channel_applied: false,
         }
     }
 
@@ -2581,7 +2683,7 @@ mod tests {
 
     /// Runs the handshake for a stored session against a server that answers
     /// the lookup with `reply`.
-    async fn resume_handshake(reply: &'static [u8]) -> (Result<(), HarnessError>, String) {
+    async fn resume_handshake(reply: &'static [u8]) -> (Result<bool, HarnessError>, String) {
         let (base_url, server) = one_reply_server(reply).await;
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         let (events_tx, _events_rx) = mpsc::channel(8);
@@ -2593,6 +2695,7 @@ mod tests {
             &base_url,
             "test-password",
             &spec,
+            None,
             &parser,
             &events_tx,
         )
@@ -2627,12 +2730,12 @@ mod tests {
         )
         .await;
         assert!(
-            !matches!(server_error, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            !matches!(server_error, Err(HarnessError::ResumeGone { .. }) | Ok(_)),
             "a 500 is an ordinary failure: {server_error:?}"
         );
         let (dropped, _) = resume_handshake(b"").await;
         assert!(
-            !matches!(dropped, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            !matches!(dropped, Err(HarnessError::ResumeGone { .. }) | Ok(_)),
             "a dropped connection is an ordinary failure: {dropped:?}"
         );
     }

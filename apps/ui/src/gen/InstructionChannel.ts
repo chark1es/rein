@@ -3,4 +3,4 @@
 /**
  * How a harness receives the stable block.
  */
-export type InstructionChannel = "system_prompt" | "first_message";
+export type InstructionChannel = "system_prompt" | "first_message" | "developer_context" | "session_entry";

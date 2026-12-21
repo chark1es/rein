@@ -87,7 +87,9 @@
     },
     "channel": {
       "system_prompt": "附加到 {{harness}} 的系统提示词",
-      "first_message": "随每个会话的第一条消息发送"
+      "first_message": "随每个会话的第一条消息发送",
+      "developer_context": "作为 {{harness}} 对话中的开发者上下文，随每个会话的第一轮发送",
+      "session_entry": "作为指令保存在 {{harness}} 会话中"
     }
   },
   "thread": {

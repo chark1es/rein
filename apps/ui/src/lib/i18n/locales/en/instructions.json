@@ -87,7 +87,9 @@
     },
     "channel": {
       "system_prompt": "Appended to {{harness}}'s system prompt",
-      "first_message": "Sent with the first message of each session"
+      "first_message": "Sent with the first message of each session",
+      "developer_context": "Developer context in {{harness}}'s conversation, sent with the first turn of each session",
+      "session_entry": "Kept with the {{harness}} session as its instructions"
     }
   },
   "thread": {

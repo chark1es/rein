@@ -42,6 +42,7 @@ mod controls;
 mod fake;
 mod goals;
 mod homes;
+pub mod instruction_channel;
 pub mod models;
 pub mod native_transcript;
 mod opencode;
@@ -96,6 +97,7 @@ pub use fake::{
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
+pub use instruction_channel::{InstructionChannelKind, instruction_channel_kind};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
@@ -232,8 +234,10 @@ pub struct SessionSpec {
     ///
     /// Claude Code always gets one and appends it to its system prompt. Any
     /// other adapter gets one only when it carries content or its
-    /// conversation already holds one (DL-56); until it has a channel it
-    /// ignores it, answers `false` from
+    /// conversation already holds one (DL-56), and hands it to its harness's
+    /// own channel when the live session has one ([`instruction_channel`],
+    /// ADR-244). With `None`, or without a channel, it changes nothing,
+    /// answers `false` from
     /// [`HarnessSession::instruction_channel_applied`], and the daemon sends
     /// the block in a user message instead. Never put it in argv.
     pub stable_instructions: Option<StableInstructions>,
@@ -1067,7 +1071,24 @@ pub trait HarnessSession: Send {
     /// adapter that could not hand them over (Claude Code's instructions
     /// file could not be written) starts anyway and answers `false`.
     /// Adapters without a channel keep the default.
+    ///
+    /// A channel that carries the block with the session's next request
+    /// (Codex's `additionalContext` goes with the first turn) answers `true`
+    /// from the start, and `false` once the harness refused it (ADR-244).
     fn instruction_channel_applied(&self) -> bool {
+        false
+    }
+
+    /// Whether the block this session's channel took replaced whatever its
+    /// provider conversation held before, so a resumed conversation holds the
+    /// launch block too (ADR-244).
+    ///
+    /// Codex's set says it supersedes the earlier one, OpenCode's entry is
+    /// put again and Antigravity's resume value replaces the old one. Claude
+    /// Code's resumed conversation replays the system prompt its first
+    /// request recorded, so it keeps the default. Only meaningful while
+    /// [`Self::instruction_channel_applied`] is `true`.
+    fn instruction_channel_replaces(&self) -> bool {
         false
     }
 

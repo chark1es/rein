@@ -64,6 +64,14 @@ async fn boot(data_dir: &Path) -> TestDaemon {
 }
 
 async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarness) -> TestDaemon {
+    boot_harnesses(data_dir, claude, |fake| fake).await
+}
+
+async fn boot_harnesses(
+    data_dir: &Path,
+    claude: impl FnOnce(FakeHarness) -> FakeHarness,
+    codex: impl FnOnce(FakeHarness) -> FakeHarness,
+) -> TestDaemon {
     let config = Config {
         data_dir: data_dir.to_path_buf(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -76,10 +84,12 @@ async fn boot_with(data_dir: &Path, claude: impl FnOnce(FakeHarness) -> FakeHarn
     let (claude, claude_prompts) = claude(FakeHarness::new()).with_sent_prompts();
     let (claude, claude_stable) = claude.with_stable_instructions();
     let (claude, claude_injector) = claude.with_event_injector();
-    let (codex, codex_prompts) = FakeHarness::new()
-        .with_kind(HarnessKind::Codex)
-        .with_native_rewind()
-        .with_sent_prompts();
+    let (codex, codex_prompts) = codex(
+        FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_native_rewind(),
+    )
+    .with_sent_prompts();
     let (codex, codex_stable) = codex.with_stable_instructions();
     let (codex, codex_injector) = codex.with_event_injector();
     let catalog = rein_daemon::harnesses::StaticHarnessCatalog::with(std::sync::Arc::new(claude))
@@ -1025,5 +1035,84 @@ async fn start_them_fresh_starts_the_delivery_record_over() {
     let fresh = last(&daemon.codex_prompts);
     assert!(fresh.starts_with(FALLBACK), "{fresh}");
     assert!(fresh.ends_with("\n\nfresh run"));
+    daemon.stop().await;
+}
+
+/// A Codex kind whose sessions take the block through a native channel
+/// (ADR-244), like the real Codex, OpenCode and Antigravity adapters.
+async fn boot_native(data_dir: &Path) -> TestDaemon {
+    boot_harnesses(
+        data_dir,
+        |fake| fake,
+        FakeHarness::with_native_instruction_channel,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_native_channel_carries_the_block_and_a_resume_needs_no_update_in_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    // The channel took it: the message is exactly the person's.
+    assert_eq!(daemon.codex_prompts.get(), ["first"]);
+    let first = daemon.codex_stable.get()[0].clone().expect("the block");
+    assert!(first.text.contains("Be brief."));
+
+    // Edited while the session runs: its channel cannot change mid-process,
+    // so the next message carries one update.
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be thorough.", None)
+            .await,
+    );
+    client.send(&thread, "second").await;
+    let update = last(&daemon.codex_prompts);
+    assert!(
+        update.starts_with(UPDATE) && update.contains("Be thorough."),
+        "{update}"
+    );
+    daemon.stop().await;
+
+    // Resumed: the channel replaces the conversation's block, so nothing
+    // goes in the message again.
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "resumed").await;
+    assert_eq!(last(&daemon.codex_prompts), "resumed");
+    let resumed = daemon.codex_stable.get()[0].clone().expect("the block");
+    assert!(resumed.text.contains("Be thorough."));
+
+    // Edited while the daemon was down: the resumed channel carries it.
+    daemon.stop().await;
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be exact.", None)
+            .await,
+    );
+    client.send(&thread, "again").await;
+    assert_eq!(last(&daemon.codex_prompts), "again");
+    assert!(
+        daemon.codex_stable.get()[0]
+            .as_ref()
+            .is_some_and(|block| block.text.contains("Be exact."))
+    );
+    let view = client.effective(HarnessKind::Codex, Some(&thread)).await;
+    assert_eq!(view.channel, InstructionChannel::DeveloperContext);
+    assert_eq!(
+        view.thread.unwrap().status,
+        ThreadInstructionStatus::Current
+    );
     daemon.stop().await;
 }

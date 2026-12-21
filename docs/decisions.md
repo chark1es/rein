@@ -18132,6 +18132,94 @@ Consequences: Claude's appended prompt grows by rein core's scope and precedence
 1 KB) for everyone. Non-Claude harnesses get the person's layers in a user message until WP05
 gives them native channels. Layers are per computer until vault sync (WP10).
 
+## ADR-244: Native instruction channels for Codex, OpenCode, Antigravity and ACP agents
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-242 (the instruction block, its fingerprint and the in-message fallback). Amends
+ADR-128 (the MCP hub's display guidance) and ADR-143 (`experimentalApi` is no longer asked for
+only by sampling sessions).
+
+ADR-242 gave Claude Code the block in its system prompt and every other harness the block in a user
+message. A user message can be compacted away, sits in the transcript as if the person had typed
+part of it, and must be repeated after every compaction. Most harnesses have a better place, and
+live checks on 2026-12-19 (VT-2, VT-3, VT-5, VT-6) settled which ones work:
+
+- **Codex ≥ 0.179: `turn/start.additionalContext`.** Entries `rein_instructions_1..n` (kind
+  `application`, at most 4,000 bytes each, a deterministic split) become a developer message that
+  survives restart, resume and local compaction (VT-2). The field needs `capabilities.experimentalApi`
+  at `initialize`, which only a session with a block (or a sampling session) asks for. The set goes
+  with the first turn after every spawn and the first turn after any compaction (a
+  `contextCompaction` item or `thread/compacted` on the root thread): Codex records an identical set
+  once, so re-sending is free. A changed set **adds** and never retracts the old text, so every set
+  opens with "From rein: this supersedes any rein instructions given earlier in this conversation."
+  The same sentence on fresh and resumed sets keeps them byte-identical, so only a real change adds
+  a copy. When Codex refuses the field (`-32600 "turn/start.additionalContext requires
+  experimentalApi capability"`, or an unknown-field error naming it) the turn was not started, so the
+  adapter sends the same turn again without it and with the block in front of the first text input:
+  `<rein_instructions>` in a fresh conversation, `<rein_instructions_update>` in a resumed one (it
+  may hold an earlier rein block); both framing sentences are now defined in `rein-harness` and
+  reused by the daemon. It reports `Inband` and answers `false` for the rest of the session. The
+  refusal is remembered per Codex install and version for the daemon's lifetime, so later sessions
+  ask for no channel and the daemon's in-message rules decide, instead of each spawn re-sending the
+  full block. `developerInstructions` is never used: it is ignored on resume.
+- **OpenCode ≥ 2.6.4: the session's `rein` instruction entry.** `PUT
+  /api/experimental/session/{id}/instructions/entries/rein` with `{"value": block}` (204) on every
+  session open. It is stored with the session, survives compaction and server restarts, and OpenCode
+  itself frames a changed value as superseding the previous one (VT-3). An emptied block is put as
+  rein core alone, never deleted (OpenCode would not retract the history anyway). Any non-2xx answer
+  or transport error keeps the in-message path and never fails the start. The per-prompt `system`
+  field is not used: OpenCode 2.6.4 accepts and silently drops it. The API is experimental, so older
+  releases are not tried.
+- **Antigravity: `_meta.antigravity.systemPrompt.append`** on `session/new` and `session/resume`
+  when `agentCapabilities._meta.antigravity.systemPrompt.append` is advertised (agy 1.6.1 honours
+  both; a resume value replaces the old one, VT-6). agy also advertises `session/load`, which rein
+  preferred; `load` was not checked with the field, so a resumed session that has a block to give
+  uses `session/resume` instead (the history `load` replays is discarded anyway, and agy's resume
+  reply carries its model and mode catalogue).
+- **Generic ACP agents: `systemPrompt: {mode: "append", content: [text]}`** on `session/new` and
+  `session/resume`, only when `sessionCapabilities.systemPrompt` is advertised (and lists `append`
+  when it lists modes). No installed agent advertises it, so it is covered by a fake agent only.
+  `opencode acp` does not, and keeps the in-message path.
+
+Rules common to all of them:
+
+- **Only with `SessionSpec::stable_instructions`** (DL-56): the daemon hands a non-Claude adapter a
+  block only when it has content or the conversation already holds one. Without it an adapter
+  changes nothing from before, turns on no experimental API, and answers `false`.
+- **The live session answers.** `instruction_channel_applied()` is `true` when the session's channel
+  took the block or will carry it with its next request (Codex's first turn), and `false` once
+  refused. New `instruction_channel_replaces()` says the channel replaced what the conversation
+  held; every non-Claude channel does. The daemon then records a resumed conversation's
+  `effective_fp` as the launch block, as it does for a fresh one, so a restart after an edit puts
+  nothing in the message. Claude keeps `false`: its resume replays the first request's prompt.
+- **Deliveries are reported** with `HarnessEvent::InstructionsDelivered { fp, via }`.
+- **A mid-session edit still goes in the message.** A channel is fixed per process; the daemon's
+  rule (a) sends one `<rein_instructions_update>` and the next spawn's channel carries the new block.
+- **Memory stays in the turn-channel bundle on every harness** (DL-14): `additionalContext` does not
+  retract either, and one memory path keeps one withdrawal rule.
+- **MCP `initialize.instructions`.** The hub stops repeating the display guidance to Claude Code
+  sessions (their appended prompt carries it in rein core). Codex, OpenCode, ACP agents, local
+  clients and remote hubs keep it unchanged: display guidance alone is not content (DL-56), so it
+  must keep reaching harnesses whose block is not sent. Codex does not surface server instructions
+  (VT-5), which is today's behaviour; OpenCode does but drops them when the hub disappears, so rein
+  core also rides its entry and the duplicate is accepted.
+- **The effective-prompt view** names each harness's channel ("developer context", "session
+  instructions", "system prompt"), or the first message when a live session took none.
+
+**Codex account caveat.** The ChatGPT account behind Codex's default provider was at its usage limit
+during the live run (until 2026-12-22), so VT-2 ran through CLIProxy with Codex's local compaction.
+Whether OpenAI's remote compaction keeps the `additionalContext` developer message is unverified.
+Re-sending the set after every compaction covers both outcomes; VT-2 should be re-run on the default
+provider once the limit resets. The adapter fixtures were run with `experimentalApi` on (the recorded
+turn replays identically, with `thread/readState/changed` added).
+
+Consequences: Codex, OpenCode and Antigravity threads with instructions or memory get them as real
+system or developer context instead of a prefix to the first message, and a restart or a compaction
+no longer repeats the block in the transcript. Each such Codex session runs on the app-server's
+experimental API surface; a Codex that drops or renames the field falls back on the first turn.
+Antigravity resumes with `session/resume` while a block is due. Claude's MCP initialize is about
+1 KB shorter.
+
 ## ADR-248: Account vault key, mutual-trust key distribution, and a relay that orders records by compare-and-swap
 
 **Status:** Accepted (2026-12-19). Builds on ADR-136 (MCP sync: the authenticated X25519 seal and

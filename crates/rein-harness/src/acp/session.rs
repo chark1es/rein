@@ -233,6 +233,9 @@ pub(crate) struct AcpSession {
     policy: AcpSessionPolicy,
     /// The agent's own turn log, when the adapter can read it (ADR-213).
     outcome_log: Option<Arc<dyn TurnOutcomeLog>>,
+    /// Whether `session/new` or `session/resume` carried the instruction
+    /// block in a field the agent advertised (ADR-244).
+    instruction_channel: bool,
 }
 
 /// A started shared ACP session.
@@ -299,6 +302,23 @@ impl AcpSession {
             && crate::opencode::parse_semver(&info.agent_version).is_some_and(|v| v >= (1, 5, 0));
         let capabilities = info.capabilities.clone();
         let servers = mcp_servers(spec, &capabilities);
+        // The instruction block rides `session/new` or `session/resume` when
+        // the agent advertises a field for it (ADR-244): Antigravity's
+        // `_meta` append, or the ACP `systemPrompt`. Without a block, or
+        // without the field, nothing changes.
+        let channel = spec.stable_instructions.as_ref().and_then(|block| {
+            crate::instruction_channel::acp_session_params(
+                policy.harness,
+                &capabilities.raw,
+                &block.text,
+            )
+            .map(|params| (block, params))
+        });
+        let extra = channel
+            .as_ref()
+            .map(|(_, params)| params.clone())
+            .unwrap_or_default();
+        let mut channel_used = false;
 
         // Whether the agent continued an existing conversation. A load/resume
         // reply can leave out the catalogue, because the agent already knows
@@ -306,6 +326,18 @@ impl AcpSession {
         let resumed;
         let session: AcpSessionInfo =
             match spec.resume_id.as_deref().filter(|id| !id.trim().is_empty()) {
+                // The block is taken on `session/resume`, which VT-6 checked
+                // (a resume value replaces the old one); `session/load` is not
+                // known to honour it. An agent that offers both resumes, and
+                // the history `load` would replay is discarded anyway.
+                Some(session_id) if channel.is_some() && capabilities.supports_resume() => {
+                    resumed = true;
+                    channel_used = true;
+                    client
+                        .resume_session_with(session_id, workspace, &servers, &extra)
+                        .await
+                        .map_err(|error| map_resume_error(error, policy.harness))?
+                }
                 Some(session_id) if capabilities.supports_load() => {
                     resumed = true;
                     client
@@ -329,8 +361,9 @@ impl AcpSession {
                 // over is the only honest option; the new id replaces the old.
                 Some(_) if policy.fresh_without_load => {
                     resumed = false;
+                    channel_used = channel.is_some();
                     client
-                        .new_session(workspace, &servers)
+                        .new_session_with(workspace, &servers, &extra)
                         .await
                         .map_err(|error| map_acp_error(error, policy.harness))?
                 }
@@ -343,8 +376,9 @@ impl AcpSession {
                 }
                 None => {
                     resumed = false;
+                    channel_used = channel.is_some();
                     client
-                        .new_session(workspace, &servers)
+                        .new_session_with(workspace, &servers, &extra)
                         .await
                         .map_err(|error| map_acp_error(error, policy.harness))?
                 }
@@ -544,6 +578,14 @@ impl AcpSession {
                 harness: policy.harness,
                 message: "the harness event channel closed during startup".into(),
             })?;
+        if let Some((block, _)) = channel.as_ref().filter(|_| channel_used) {
+            let _ = events_tx
+                .send(HarnessEvent::InstructionsDelivered {
+                    fp: block.fp.clone(),
+                    via: crate::InstructionsVia::Channel,
+                })
+                .await;
+        }
 
         Ok(StartedAcpSession {
             session: Self {
@@ -567,6 +609,7 @@ impl AcpSession {
                 info: session,
                 policy,
                 outcome_log: None,
+                instruction_channel: channel_used,
             },
         })
     }
@@ -710,6 +753,15 @@ pub(crate) fn map_acp_error(error: AcpError, harness: HarnessKind) -> HarnessErr
 
 #[async_trait]
 impl HarnessSession for AcpSession {
+    fn instruction_channel_applied(&self) -> bool {
+        self.instruction_channel
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        // Taken on new and resume alike; a resume value replaces the old one.
+        self.instruction_channel
+    }
+
     fn steer_mode(&self) -> rein_protocol::SteerMode {
         if self.native_steer {
             rein_protocol::SteerMode::Native
@@ -2670,6 +2722,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod instructions_tests;
 
 #[cfg(test)]
 mod tests {

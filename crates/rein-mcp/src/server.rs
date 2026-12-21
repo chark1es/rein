@@ -401,13 +401,29 @@ impl Drop for InflightGuard {
     }
 }
 
-/// The hub's `initialize` instructions: how to call its tools, and how to
-/// show images and cite files in a rein thread (ADR-128).
-fn hub_instructions() -> String {
-    format!(
-        "This is the rein MCP hub. Use the server__tool names it lists; rein__ tools are rein's own.\n\n{}",
-        rein_protocol::AGENT_DISPLAY_INSTRUCTIONS
-    )
+/// The first line of the hub's `initialize` instructions.
+const HUB_INTRO: &str =
+    "This is the rein MCP hub. Use the server__tool names it lists; rein__ tools are rein's own.";
+
+/// The hub's `initialize` instructions for `caller`: how to call its tools,
+/// and how to show images and cite files in a rein thread (ADR-128).
+///
+/// A Claude Code session already has the display guidance in its appended
+/// system prompt (rein core, ADR-242), so it gets the first line alone
+/// (ADR-244). Every other harness, client and remote hub keeps the guidance
+/// here: Codex, OpenCode and ACP agents get it nowhere else unless their
+/// block has content (DL-56).
+fn hub_instructions(caller: &rein_protocol::McpCaller) -> String {
+    match caller {
+        rein_protocol::McpCaller::Harness {
+            harness: rein_protocol::HarnessKind::ClaudeCode,
+            ..
+        } => HUB_INTRO.to_owned(),
+        _ => format!(
+            "{HUB_INTRO}\n\n{}",
+            rein_protocol::AGENT_DISPLAY_INSTRUCTIONS
+        ),
+    }
 }
 async fn handle_request(
     state: &McpServerState,
@@ -437,7 +453,7 @@ async fn handle_request(
                     "name": crate::HUB_SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": hub_instructions()
+                "instructions": hub_instructions(&scope.caller)
             }))
         }
         "ping" => Ok(json!({})),
@@ -605,10 +621,45 @@ mod inflight_tests {
 mod instructions_tests {
     use super::*;
 
+    use rein_protocol::{HarnessKind, McpCaller};
+
+    fn harness(harness: HarnessKind) -> McpCaller {
+        McpCaller::Harness {
+            harness,
+            thread_id: None,
+        }
+    }
+
     #[test]
-    fn the_hub_tells_every_agent_how_to_show_images_and_cite_files() {
-        let text = hub_instructions();
-        assert!(text.starts_with("This is the rein MCP hub."));
-        assert!(text.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+    fn every_harness_but_claude_is_told_how_to_show_images_and_cite_files() {
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Opencode,
+            HarnessKind::Acp,
+            HarnessKind::Antigravity,
+        ] {
+            let text = hub_instructions(&harness(kind));
+            assert!(text.starts_with("This is the rein MCP hub."));
+            assert!(
+                text.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS),
+                "{kind:?}"
+            );
+        }
+        for caller in [
+            McpCaller::Client,
+            McpCaller::Remote {
+                device_id: None,
+                machine: None,
+            },
+        ] {
+            assert!(hub_instructions(&caller).ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+        }
+    }
+
+    #[test]
+    fn claude_gets_the_display_guidance_once_in_its_system_prompt_not_here() {
+        let text = hub_instructions(&harness(HarnessKind::ClaudeCode));
+        assert_eq!(text, HUB_INTRO);
+        assert!(!text.contains(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
     }
 }
