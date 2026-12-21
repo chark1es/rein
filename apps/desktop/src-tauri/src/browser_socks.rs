@@ -37,10 +37,13 @@
 //! pages reach only its own thread's servers; it stops when the tab closes
 //! or the page reloads.
 //!
-//! A listener the OS took away (`lost`) is made again when a tab next asks
-//! for it, on its old port when it can. A WebView2 browser keeps the proxy it
-//! started with, so on Windows only that port will do, and a computer whose
-//! port is taken gets an error: its tabs use plain forwards instead.
+//! A listener the OS took away (`lost`) is made again on its old port when it
+//! can, a computer's or an agent's tab's: the view asks for it at once while
+//! tabs hold it, since their webviews were made with that port. A WebView2
+//! browser keeps the proxy it started with, so on Windows only that port will
+//! do, and a listener whose port is taken gets an error: its tabs are made
+//! again with plain forwards. Elsewhere it gets a free port, and the view
+//! makes its tabs again with that one.
 
 use rein_port_forward::Forward;
 

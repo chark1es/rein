@@ -136,6 +136,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **An open Browser tab of another computer keeps working after the system takes its connection
+  away.** When Windows or macOS closes the local listener a tab's `localhost` goes through, rein
+  makes it again at once on the same port, for a person's tab and an agent's tab alike, so a
+  reload or a link in the tab that is already open reaches the thread's servers again. Where the
+  port is taken, the tab's page is opened again with a working route (ADR-216).
 - **A resent action never runs twice, and a card being answered still shows on another device.** A
   Stop, approval or thread action still waiting on the agent is no longer forgotten when hundreds of
   others finish meanwhile, so its resend waits instead of running a second copy, and the app no
