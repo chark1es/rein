@@ -181,6 +181,10 @@ impl HarnessSession for ScrubbedSession {
         self.inner.system_prompt_snapshot_off()
     }
 
+    fn compacts_on_overflow(&self) -> bool {
+        self.inner.compacts_on_overflow()
+    }
+
     fn provider_turn(&self) -> ProviderTurn {
         self.inner.provider_turn()
     }

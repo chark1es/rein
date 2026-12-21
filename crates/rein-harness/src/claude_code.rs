@@ -1187,6 +1187,11 @@ impl HarnessSession for ClaudeCodeSession {
         self.snapshot_off
     }
 
+    fn compacts_on_overflow(&self) -> bool {
+        // `/compact` in a stream-json prompt compacts in place (VT-10).
+        true
+    }
+
     fn kind(&self) -> HarnessKind {
         self.kind
     }

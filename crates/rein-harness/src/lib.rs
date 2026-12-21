@@ -1145,6 +1145,15 @@ pub trait HarnessSession: Send {
         false
     }
 
+    /// Whether a `/compact` prompt makes this session compact its own
+    /// conversation in place, so a prompt the provider refused as too long
+    /// can go again on the same session after it (ADR-245, DESIGN §5.1).
+    /// Only Claude Code answers `true`; every other adapter recovers from a
+    /// full context with a fresh session (ADR-177).
+    fn compacts_on_overflow(&self) -> bool {
+        false
+    }
+
     /// What the prompt just accepted means to the provider's own history.
     ///
     /// The daemon records this beside the turn so a later rewind can name the

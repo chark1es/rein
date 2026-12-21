@@ -34,6 +34,10 @@ use rein_protocol::{
 /// git leaves the workflow empty; it never holds a compaction.
 const GIT_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a harness's own `/compact` may take after a context refusal
+/// before the turn falls back to a fresh session (DESIGN §5.1, ADR-245).
+pub const OVERFLOW_COMPACT_DEADLINE: Duration = Duration::from_secs(120);
+
 /// A new record id: `cp_<uuid7>`.
 pub fn new_id() -> String {
     format!("cp_{}", uuid::Uuid::now_v7().simple())
@@ -69,6 +73,25 @@ pub struct ThreadCompaction {
     /// the message that carries it is accepted, so a retried delivery does
     /// not record it twice.
     pub fresh: Option<FreshCompaction>,
+    /// The harness's own `/compact`, asked for after the provider refused a
+    /// turn's prompt as too long (Claude Code), still running.
+    pub overflow: Option<OverflowCompact>,
+}
+
+/// A native compaction rein asked for because a prompt did not fit: the
+/// refused turn waits for it, then goes again on the same session; a failure,
+/// a Stop or [`OVERFLOW_COMPACT_DEADLINE`] ends it in the ADR-177 fresh
+/// session instead.
+#[derive(Clone, Debug)]
+pub struct OverflowCompact {
+    /// The refused turn.
+    pub turn_id: rein_protocol::TurnId,
+    /// The session generation the `/compact` went to.
+    pub generation: u64,
+    /// The provider's refusal, for the failure a fallback cannot recover.
+    pub message: String,
+    /// The harness reported the compaction completed.
+    pub compacted: bool,
 }
 
 /// A rein compaction waiting for its fresh session's first message.
@@ -98,6 +121,7 @@ impl ThreadCompaction {
     pub fn conversation_replaced(&mut self) {
         self.owed = None;
         self.running = None;
+        self.overflow = None;
         self.cut = false;
     }
 }

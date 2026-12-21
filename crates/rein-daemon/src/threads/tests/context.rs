@@ -572,3 +572,191 @@ async fn context_overflow_injects_once_per_native_session_and_fences_uncertain_w
         manager.shutdown().await;
     }
 }
+
+fn compaction(phase: rein_protocol::CompactionStatus) -> HarnessEvent {
+    HarnessEvent::Compaction {
+        trigger: rein_protocol::CompactionTrigger::Manual,
+        phase,
+        pre_tokens: Some(190_000),
+        post_tokens: (phase == rein_protocol::CompactionStatus::Completed).then_some(30_000),
+        native_summary: None,
+        error: None,
+    }
+}
+
+/// What a test saw of one turn until it completed.
+#[derive(Debug, Default)]
+struct Seen {
+    notes: usize,
+    errors: Vec<String>,
+    turns: usize,
+    overflow_records: usize,
+    status: Option<TurnStatus>,
+}
+
+async fn watch_turn(events: &mut broadcast::Receiver<WireEvent>) -> Seen {
+    let mut seen = Seen::default();
+    loop {
+        match next_event(events).await.event {
+            Event::TurnStarted { .. } => seen.turns += 1,
+            Event::ItemCompleted {
+                item:
+                    Item::Message {
+                        role: MessageRole::System,
+                        text,
+                        ..
+                    },
+                ..
+            } if text == recovery::NOTE => seen.notes += 1,
+            Event::Error { message, .. } => seen.errors.push(message),
+            Event::CompactionRecorded { record, .. } | Event::CompactionUpdated { record, .. }
+                if record.trigger == rein_protocol::CompactionTrigger::Overflow
+                    && record.status == rein_protocol::CompactionStatus::Completed =>
+            {
+                seen.overflow_records += 1;
+            }
+            Event::TurnCompleted { status, .. } => {
+                seen.status = Some(status);
+                return seen;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A Claude Code `prompt_too_long` first asks the session to compact in
+/// place (ADR-245, DESIGN §5.1): `/compact` goes on the same session, and
+/// once the harness reports the compaction the refused prompt goes again
+/// there, with no fresh session and no handoff.
+#[tokio::test]
+async fn a_context_refusal_compacts_in_place_and_sends_the_prompt_again_on_the_same_session() {
+    let host = HostId::new("host_context");
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, starts) = FakeHarness::with_events(vec![])
+        .with_overflow_compaction()
+        .with_session_starts();
+    let (harness, injector) = harness.with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "my request"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "partial work".into(),
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(wait_until(|| prompts.get().len() == 2).await);
+    assert_eq!(prompts.get()[1], "/compact");
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    injector.emit(completion(TurnStatus::Completed));
+    assert!(wait_until(|| prompts.get().len() == 3).await);
+    let again = prompts.get()[2].clone();
+    assert!(again.ends_with("my request"), "{again}");
+    assert!(!again.contains("partial work"), "no handoff: {again}");
+    injector.emit(completion(TurnStatus::Completed));
+    let seen = watch_turn(&mut events).await;
+    assert_eq!(seen.status, Some(TurnStatus::Completed), "{seen:?}");
+    assert_eq!((seen.turns, seen.notes), (1, 0), "{seen:?}");
+    assert!(seen.errors.is_empty(), "{seen:?}");
+    assert!(seen.overflow_records >= 1, "{seen:?}");
+    assert_eq!(starts.get().len(), 1, "the same session");
+    manager.shutdown().await;
+}
+
+/// A `/compact` that fails, or a refused prompt that the compacted session
+/// refuses again, falls back to the ADR-177 fresh session with history.
+#[tokio::test]
+async fn a_failed_native_compaction_falls_back_to_a_fresh_session() {
+    for refused_again in [false, true] {
+        let host = HostId::new("host_context");
+        let dir = tempfile::tempdir().unwrap();
+        let (harness, starts) = FakeHarness::with_events(vec![])
+            .with_overflow_compaction()
+            .with_session_starts();
+        let (harness, injector) = harness.with_event_injector();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        manager
+            .create_thread(new_thread(host, dir.path(), "my request"))
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        injector.emit(HarnessEvent::TextDelta {
+            text: "partial work".into(),
+        });
+        for event in overflow() {
+            injector.emit(event);
+        }
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        assert_eq!(prompts.get()[1], "/compact");
+        let fresh_at = if refused_again {
+            // The compaction works, the prompt goes again, and the provider
+            // still refuses it: no second `/compact`.
+            injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+            injector.emit(completion(TurnStatus::Completed));
+            assert!(wait_until(|| prompts.get().len() == 3).await);
+            for event in overflow() {
+                injector.emit(event);
+            }
+            3
+        } else {
+            injector.emit(compaction(rein_protocol::CompactionStatus::Failed));
+            injector.emit(completion(TurnStatus::Failed));
+            2
+        };
+        assert!(wait_until(|| starts.get().len() == 2).await);
+        assert!(wait_until(|| prompts.get().len() == fresh_at + 1).await);
+        let fresh = prompts.get()[fresh_at].clone();
+        assert!(fresh.contains("partial work"), "{fresh}");
+        assert!(fresh.ends_with("my request"), "{fresh}");
+        assert!(starts.get()[1].resume_id.is_none());
+        injector.emit(completion(TurnStatus::Completed));
+        let seen = watch_turn(&mut events).await;
+        assert_eq!(seen.status, Some(TurnStatus::Completed), "{seen:?}");
+        assert_eq!((seen.turns, seen.notes), (1, 1), "{seen:?}");
+        manager.shutdown().await;
+    }
+}
+
+/// A `/compact` that hangs past its deadline does not hold the turn: the
+/// hung session is shut down and a fresh session carries the prompt.
+#[tokio::test]
+async fn a_hung_native_compaction_falls_back_at_its_deadline() {
+    let host = HostId::new("host_context");
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, starts) = FakeHarness::with_events(vec![])
+        .with_overflow_compaction()
+        .with_session_starts();
+    let (harness, injector) = harness.with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager(harness, host.clone()).await;
+    manager.set_overflow_compact_deadline(Duration::from_millis(200));
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "my request"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(wait_until(|| prompts.get().len() == 2).await);
+    assert_eq!(prompts.get()[1], "/compact");
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    // Nothing more: the compaction hangs.
+    assert!(wait_until(|| starts.get().len() == 2).await);
+    assert!(wait_until(|| prompts.get().len() == 3).await);
+    assert!(prompts.get()[2].ends_with("my request"));
+    injector.emit(completion(TurnStatus::Completed));
+    let seen = watch_turn(&mut events).await;
+    assert_eq!(seen.status, Some(TurnStatus::Completed), "{seen:?}");
+    assert_eq!((seen.turns, seen.notes), (1, 1), "{seen:?}");
+    manager.shutdown().await;
+}

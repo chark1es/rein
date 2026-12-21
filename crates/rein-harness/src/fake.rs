@@ -455,6 +455,9 @@ pub struct FakeHarness {
     /// (ADR-243): a start asked for it reports it applied. Off by default,
     /// like an older CLI.
     snapshot_off_supported: bool,
+    /// Sessions answer `true` from `compacts_on_overflow`, as Claude Code's
+    /// do (ADR-245). Off by default, so a refusal goes to a fresh session.
+    compacts_on_overflow: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     native_history: Option<NativeHistory>,
@@ -1103,6 +1106,7 @@ impl Default for FakeHarness {
             drop_session_instructions: false,
             native_instruction_channel: false,
             snapshot_off_supported: false,
+            compacts_on_overflow: false,
             sent_prompts: None,
             native_history: None,
             session_settings: None,
@@ -1670,6 +1674,13 @@ impl FakeHarness {
     /// (ADR-243), or (`false`) one too old for it.
     pub fn with_snapshot_off_support(mut self, supported: bool) -> Self {
         self.snapshot_off_supported = supported;
+        self
+    }
+
+    /// Sessions compact in place on a `/compact` prompt, as Claude Code's
+    /// do (ADR-245): a context refusal asks for that before a fresh session.
+    pub fn with_overflow_compaction(mut self) -> Self {
+        self.compacts_on_overflow = true;
         self
     }
 
@@ -2673,6 +2684,7 @@ impl Harness for FakeHarness {
             instructions_applied,
             channel_replaces: native_channel,
             snapshot_off,
+            compacts_on_overflow: self.compacts_on_overflow,
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
@@ -2768,6 +2780,7 @@ pub struct FakeSession {
     /// Whether its channel replaced what the conversation held.
     channel_replaces: bool,
     snapshot_off: bool,
+    compacts_on_overflow: bool,
     kind: HarnessKind,
     workspace: PathBuf,
     /// The id this session reported, so the daemon can tag provider boundaries
@@ -2973,6 +2986,10 @@ impl HarnessSession for FakeSession {
 
     fn system_prompt_snapshot_off(&self) -> bool {
         self.snapshot_off
+    }
+
+    fn compacts_on_overflow(&self) -> bool {
+        self.compacts_on_overflow
     }
 
     fn session_id(&self) -> Option<String> {

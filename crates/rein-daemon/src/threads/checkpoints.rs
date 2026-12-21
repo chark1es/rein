@@ -201,10 +201,16 @@ impl Inner {
             .active
             .as_ref()
             .map(|active| (active.turn_id.clone(), active.dispatch.original_text()));
-        let trigger = crate::compaction::harness_trigger(
-            report.trigger,
-            turn.as_ref().map(|(_, text)| text.as_str()),
-        );
+        // A `/compact` rein sent because a prompt did not fit is an
+        // overflow, whatever the harness calls it.
+        let trigger = if record.compaction.overflow.is_some() {
+            CompactionTrigger::Overflow
+        } else {
+            crate::compaction::harness_trigger(
+                report.trigger,
+                turn.as_ref().map(|(_, text)| text.as_str()),
+            )
+        };
         let fresh_record = |status| CompactionRecord {
             id: new_id(),
             thread_id: record.meta.thread_id.clone(),
@@ -521,6 +527,16 @@ impl ThreadManager {
         let saved = store.set_checkpoints(enabled)?;
         self.recall_switched(saved.checkpoints);
         Ok(saved)
+    }
+
+    /// Shortens how long a native compaction after a context refusal may
+    /// take before the fresh-session fallback (120 s in production).
+    #[cfg(test)]
+    pub(crate) fn set_overflow_compact_deadline(&self, deadline: std::time::Duration) {
+        self.inner.overflow_compact_deadline_ms.store(
+            u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// Whether compaction checkpoints are on.

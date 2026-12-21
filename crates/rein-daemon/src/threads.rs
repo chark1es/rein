@@ -1351,6 +1351,9 @@ struct Inner {
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
     /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
     compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
+    /// How long a native `/compact` after a context refusal may take before
+    /// the turn falls back to a fresh session (ADR-245), in milliseconds.
+    overflow_compact_deadline_ms: AtomicU64,
     /// The in-thread recall index behind `rein__thread_search` (ADR-246),
     /// installed with the compaction settings when the journal has a
     /// database.
@@ -2873,6 +2876,14 @@ struct TurnDispatch {
     recovered: AtomicBool,
     /// A transport restart after recovery still belongs to the same notice.
     recovery_noted: AtomicBool,
+    /// A context refusal already asked the harness to compact in place
+    /// (ADR-245): a second refusal of this turn goes straight to the fresh
+    /// session (ADR-177).
+    native_compact_tried: AtomicBool,
+    /// The harness compacted in place for this turn and its prompt goes
+    /// again on the same session: like a recovered retry, it keeps the
+    /// original pre-turn checkpoint.
+    native_compacted: AtomicBool,
     /// The one memory deadline this turn has (ADR-087), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
@@ -3427,6 +3438,8 @@ impl TurnDispatch {
             handoff_applied: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
             recovery_noted: AtomicBool::new(false),
+            native_compact_tried: AtomicBool::new(false),
+            native_compacted: AtomicBool::new(false),
             memory_deadline: std::sync::OnceLock::new(),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
@@ -7431,6 +7444,10 @@ impl ThreadManager {
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
             compaction_settings: std::sync::OnceLock::new(),
+            overflow_compact_deadline_ms: AtomicU64::new(
+                u64::try_from(crate::compaction::OVERFLOW_COMPACT_DEADLINE.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             recall: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
@@ -23171,6 +23188,7 @@ impl Inner {
         // before the prompt leaves, so a later first observation of a file
         // whose mtime predates it can be written back by Revert (ADR-222).
         if !dispatch.recovered.load(Ordering::SeqCst)
+            && !dispatch.native_compacted.load(Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
             let (workspace, thread, linked) = {
@@ -25542,6 +25560,27 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    // The completion of a `/compact` rein sent for a refused
+                    // prompt (ADR-245): the prompt goes again on this session,
+                    // or the turn falls back to a fresh one.
+                    let status = match self
+                        .overflow_compact_ended(&handle, &mut record, generation, &session, status)
+                        .await
+                    {
+                        None => status,
+                        Some(context::OverflowEnd::Consumed) => {
+                            overflow = None;
+                            continue;
+                        }
+                        Some(context::OverflowEnd::Stopped) => {
+                            overflow = None;
+                            TurnStatus::Interrupted
+                        }
+                        Some(context::OverflowEnd::Fallback(dispatch, message)) => {
+                            overflow = Some((dispatch, message, false));
+                            TurnStatus::Failed
+                        }
+                    };
                     if let Some((dispatch, message, retryable)) = overflow.take()
                         && status == TurnStatus::Failed
                         && record
@@ -25549,6 +25588,18 @@ impl Inner {
                             .as_ref()
                             .is_some_and(|active| Arc::ptr_eq(&active.dispatch, &dispatch))
                     {
+                        // A session that compacts in place is asked to first;
+                        // the turn waits on it.
+                        if self.try_overflow_compact(
+                            &handle,
+                            &mut record,
+                            generation,
+                            &dispatch,
+                            &session,
+                            &message,
+                        ) {
+                            continue;
+                        }
                         let (message, retryable) = match self
                             .recover_context(&mut record, generation, &dispatch)
                             .await
@@ -25912,6 +25963,14 @@ impl Inner {
                     // record, a checkpoint, and what the next message owes.
                     // Only the live session speaks for the conversation.
                     if record.session.is_live(&session) {
+                        // A refused prompt waiting on this compaction goes
+                        // again once its turn completes.
+                        if phase == rein_protocol::CompactionStatus::Completed
+                            && let Some(armed) = record.compaction.overflow.as_mut()
+                            && armed.generation == generation
+                        {
+                            armed.compacted = true;
+                        }
                         self.note_harness_compaction(
                             &handle,
                             &mut record,

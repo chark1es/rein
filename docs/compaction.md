@@ -12,7 +12,7 @@ the system prompt, memory and compaction program (ADR-240..249).
 |---|---|---|---|---|
 | By itself | its own auto-compaction | its own (`contextCompaction` item) | its own | the agent's own, rarely visible |
 | **Compact now** | the prompt `/compact <focus>` | `thread/compact/start` (no focus) | `POST /api/session/{id}/compact` | `/compact <focus>` when the agent advertises it, else a rein compaction |
-| Context full | rein's fresh session (ADR-177) | same | same | same |
+| Context full | `/compact` on the same session first, then rein's fresh session if that fails or takes over 120 s | rein's fresh session (ADR-177) | same | same |
 | Switch, fork or rewind without a native copy, move, import, Start them fresh | rein's fresh session | same | same | same |
 
 - **The harness compacts in place.** rein observes it and records it.
@@ -30,6 +30,24 @@ the system prompt, memory and compaction program (ADR-240..249).
 - **rein compacts by starting a fresh session.** The next message starts a new provider
   conversation and carries the checkpoint, then the recent history verbatim (the ADR-177 handoff,
   its budget reduced by the checkpoint), then the request.
+
+## Context full
+
+When the provider refuses a turn's prompt as too long, rein recovers the turn; it is never left
+failed while a new context could take it.
+
+- **Claude Code** (`prompt_too_long`, `blocking_limit`): rein first sends `/compact` on the same
+  session (the turn stays Working; the compaction is recorded with the trigger `overflow`). When
+  the harness reports the compaction done and its turn completes, the refused prompt goes again on
+  that session, carrying the bundle a compaction owes (core memory, the instructions block if the
+  session had none, the checkpoint with the switch on). A `/compact` that fails, a turn that ends
+  without a completed compaction, one still running after 120 seconds (the hung session is shut
+  down), or the same prompt refused again ends in the fresh session below. A Stop meanwhile ends
+  the turn interrupted. Only adapters whose sessions say they compact on `/compact`
+  (`HarnessSession::compacts_on_overflow`) are asked; Claude Code's do.
+- **Every other harness**, and the fallback: rein's fresh session with the checkpoint and recent
+  history (ADR-177). The same checks apply as before: a prompt too large for any context, a pending
+  approval or running background work refuse it with a message instead.
 
 ## Compact now
 
@@ -201,9 +219,6 @@ marks where Claude Code compacts by itself (its window less 33K tokens).
 
 ## Not built
 
-- A native compaction tried first on Claude Code's `prompt_too_long`, with a 120-second deadline,
-  before the ADR-177 fresh session. A full context goes straight to the fresh session, which now
-  carries the checkpoint.
 - Model-written checkpoint fields and the model-run memory flush (deferred; the nudge asks the
   thread's own agent instead).
 - Moving the sidebar's thread search (ADR-110) onto the recall index.
