@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use rein_core::secrets::LiveSecrets;
 use rein_memory::handles::Resolved;
 use rein_memory::project::{Probe, ProjectIdentity, Unresolved};
-use rein_memory::retrieve::{QueryContext, Ranked, assemble, retrieve, search};
+use rein_memory::retrieve::{QueryContext, Ranked, agent_search, assemble, retrieve, search};
 use rein_memory::store::{
     AgentChange, AgentWrite, Change, DeleteScope, ForgetAs, InjectionRecord, NewMemory, Refusal,
     Review, WriteAuthority,
@@ -1732,9 +1732,11 @@ impl MemoryService {
         limit: u32,
     ) -> Result<Vec<Ranked>, MemoryError> {
         // A note holding a value rein holds now never reaches a model, not
-        // even as a search hit (ADR-240, secret path 8).
-        let hits =
-            self.clean_hits_for_model(search(&self.store, access, query, filter, limit).await?);
+        // even as a search hit (ADR-240, secret path 8), and neither does a
+        // quarantined one: the search leaves it out (B13).
+        let hits = self.clean_hits_for_model(
+            agent_search(&self.store, access, query, filter, limit).await?,
+        );
         let ids: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id.clone()).collect();
         let _ = self.store.touch(&ids).await;
         Ok(hits)
@@ -1785,9 +1787,7 @@ impl MemoryService {
             .get(id, access)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
-        if self.holds_secret(&current) {
-            return Err(held_error());
-        }
+        self.model_may_read(&current).await?;
         let live = self.store.live_secrets();
         Ok(self
             .store
@@ -1813,7 +1813,7 @@ impl MemoryService {
         limit: u32,
     ) -> Result<(Vec<Memory>, Option<String>), MemoryError> {
         let (memories, next) = self.store.list(access, filter, cursor, limit).await?;
-        let memories = self.clean_for_model(memories);
+        let memories = self.without_quarantined(self.clean_for_model(memories)).await?;
         Ok((self.decorate(memories).await, next))
     }
 
@@ -1826,11 +1826,39 @@ impl MemoryService {
             .get(id, access)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
-        if self.holds_secret(&memory) {
-            return Err(held_error());
-        }
+        self.model_may_read(&memory).await?;
         let _ = self.store.touch(std::slice::from_ref(id)).await;
         Ok(self.decorate_one(memory).await)
+    }
+
+    /// Refuses a note no model may read now: one holding a value rein holds
+    /// (ADR-240), or one whose newer version from another computer was
+    /// quarantined, so its row holds a revision that is no longer current
+    /// (final council B13). The one check `memory_get` and its history
+    /// make; search and list leave the same notes out.
+    async fn model_may_read(&self, memory: &Memory) -> Result<(), MemoryError> {
+        if self.holds_secret(memory) {
+            return Err(held_error());
+        }
+        if !self
+            .store
+            .quarantined_among(std::slice::from_ref(&memory.id))
+            .await?
+            .is_empty()
+        {
+            return Err(quarantined_error());
+        }
+        Ok(())
+    }
+
+    /// `memories` without the quarantined ones (B13).
+    async fn without_quarantined(&self, memories: Vec<Memory>) -> Result<Vec<Memory>, MemoryError> {
+        let ids: Vec<MemoryId> = memories.iter().map(|memory| memory.id.clone()).collect();
+        let quarantined = self.store.quarantined_among(&ids).await?;
+        Ok(memories
+            .into_iter()
+            .filter(|memory| !quarantined.contains(&memory.id))
+            .collect())
     }
 
     /// The values rein holds now, for the tools' last masking pass
@@ -2554,6 +2582,14 @@ fn take_rate_slot(
 
 /// The answer to a direct lookup of a note a model may not read now: says
 /// why, never quotes it.
+fn quarantined_error() -> MemoryError {
+    MemoryError::Forbidden(
+        "this note is held back: its newer version from another computer is waiting for the \
+         person's review in Settings → Sync"
+            .to_owned(),
+    )
+}
+
 fn held_error() -> MemoryError {
     MemoryError::Forbidden(
         "this note is held back: it contains a secret value rein is holding now; the person \

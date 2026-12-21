@@ -1887,3 +1887,90 @@ async fn memory_turned_on_is_noticed_across_restarts() {
     assert!(!a.vault_memory_seen(ACCOUNT, true).await.unwrap());
     assert!(!a.vault_memory_seen(OTHER, true).await.unwrap());
 }
+
+/// B13: a pull whose only record is a note's newer version quarantined
+/// moves the content generation, so a block prepared with the note before
+/// the pull is not sent. No model search finds the note then (the person's
+/// does), and a clean successor brings it back, moving the generation again.
+#[tokio::test]
+async fn a_quarantine_only_pull_invalidates_prepared_blocks() {
+    let a = machine().await;
+    let m = a
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Deploy steps",
+                "Deploy with make ship.",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    let relay = &mut Relay::default();
+    sync(&a, relay, "dev_a").await;
+    let everything = crate::Access::Everything;
+    let filter = rein_protocol::MemoryFilter::default();
+    async fn model_hits(store: &MemoryStore) -> usize {
+        crate::retrieve::agent_search(
+            store,
+            &crate::Access::Everything,
+            "deploy steps",
+            &rein_protocol::MemoryFilter::default(),
+            10,
+        )
+        .await
+        .unwrap()
+        .len()
+    }
+    assert_eq!(model_hits(&a).await, 1);
+
+    // A block is prepared with the note, then a page holding only its
+    // quarantined successor is applied.
+    let prepared_at = a.generation();
+    let token = format!("{}{}", "ghp_", "x".repeat(36));
+    let mut held = crate::vault_merge::tests_support::record(m.id.as_str(), "Deploy steps", "x");
+    held.body = format!("Deploy with {token}.");
+    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&held));
+    pull(&a, relay).await;
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM memories WHERE sync_state = 'quarantined'").await,
+        1
+    );
+    assert_ne!(
+        a.generation(),
+        prepared_at,
+        "the block prepared with the note is no longer sent"
+    );
+    assert!(
+        a.quarantined_among(std::slice::from_ref(&m.id))
+            .await
+            .unwrap()
+            .contains(&m.id)
+    );
+    assert_eq!(model_hits(&a).await, 0, "no model search finds it");
+    let person = crate::retrieve::search(&a, &everything, "deploy steps", &filter, 10)
+        .await
+        .unwrap();
+    assert_eq!(person.len(), 1, "the person's Memory page still lists it");
+
+    // A clean successor ends the quarantine.
+    let quarantined_at = a.generation();
+    let clean = crate::vault_merge::tests_support::record(
+        m.id.as_str(),
+        "Deploy steps",
+        "Deploy with make release.",
+    );
+    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&clean));
+    pull(&a, relay).await;
+    assert_ne!(a.generation(), quarantined_at);
+    assert!(
+        a.quarantined_among(std::slice::from_ref(&m.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(model_hits(&a).await, 1, "a model finds it again");
+}

@@ -356,6 +356,11 @@ pub(crate) struct WriteTx<'s> {
     stats: &'s TermStats,
     deltas: Vec<Delta>,
     notes_touched: bool,
+    /// A bookkeeping write changed which notes a block may hold (a note
+    /// entered quarantine): [`Self::commit_bookkeeping`] then moves the
+    /// generation on too, so a block prepared with the note is not sent
+    /// (final council B13).
+    eligibility_changed: bool,
     _writer: tokio::sync::MutexGuard<'s, ()>,
 }
 
@@ -384,9 +389,24 @@ impl WriteTx<'_> {
         }
     }
 
-    /// Commits bookkeeping that no prepared block depends on.
+    /// Marks a write that leaves every note's text, status and scope alone
+    /// but changes whether one may reach a model (it entered quarantine).
+    /// Retrieval's counts stay; prepared blocks are invalidated on commit.
+    pub(crate) fn eligibility_changed(&mut self) {
+        self.eligibility_changed = true;
+    }
+
+    /// Commits bookkeeping that no prepared block depends on, or, after
+    /// [`Self::eligibility_changed`], one that only changes who may be sent
+    /// a note: the generation moves on with it.
     pub(crate) async fn commit_bookkeeping(self) -> Result<(), MemoryError> {
-        self.tx.commit().await.map_err(store_error)
+        let eligibility_changed = self.eligibility_changed;
+        let generation = self.generation;
+        self.tx.commit().await.map_err(store_error)?;
+        if eligibility_changed {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     }
 }
 
@@ -855,6 +875,7 @@ impl MemoryStore {
             stats: &self.stats,
             deltas: Vec::new(),
             notes_touched: false,
+            eligibility_changed: false,
             _writer: writer,
         })
     }
@@ -1836,6 +1857,36 @@ impl MemoryStore {
         let mut builder: QueryBuilder<'_, Sqlite> =
             QueryBuilder::new("SELECT m.id AS id FROM memories m WHERE 1");
         push_access(&mut builder, access);
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| MemoryId::new(row.get::<String, _>("id")))
+            .collect())
+    }
+
+    /// Which of `ids` are quarantined: their newer version from another
+    /// computer was held for a secret, so the row holds a revision that is
+    /// no longer current. No model reads one (final council B13); the
+    /// person still sees it.
+    pub async fn quarantined_among(
+        &self,
+        ids: &[MemoryId],
+    ) -> Result<std::collections::HashSet<MemoryId>, MemoryError> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let ids = serde_json::to_string(&ids.iter().map(MemoryId::as_str).collect::<Vec<&str>>())
+            .map_err(|error| MemoryError::Invalid(error.to_string()))?;
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT m.id AS id FROM memories m WHERE m.id IN (SELECT value FROM json_each(",
+        );
+        builder.push_bind(ids);
+        builder.push(")) AND ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         let rows = builder
             .build()
             .fetch_all(&self.pool)

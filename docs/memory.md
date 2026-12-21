@@ -244,6 +244,11 @@ title index, withdrawals and every tool answer: a held note is left out of `memo
 leaves out each older version (or reason) that holds a live value. Every tool answer then takes a
 last `rein_core::secrets::mask_all` pass (the redactor, the live values and `detect`), the one
 masking helper for text that leaves rein. A hit is held back and noted in Settings → Memory.
+A note whose newer version from another computer was quarantined is held back from models the
+same way (its row holds a revision that is no longer current): no tier sends it, an earlier
+delivery is withdrawn, `memory_search` and `memory_list` leave it out and `memory_get` refuses it,
+while the Memory page still lists it. Entering quarantine invalidates any block already prepared
+with it.
 
 ## What a turn receives
 

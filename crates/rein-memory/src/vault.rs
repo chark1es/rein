@@ -1865,15 +1865,20 @@ async fn write_note(
 }
 
 /// Records only the revision and base of a note this computer keeps to
-/// itself (local only since), or of a quarantined record.
+/// itself (local only since), or of a quarantined record. A note entering
+/// quarantine leaves every tier and is withdrawn, so the write invalidates
+/// prepared blocks whichever commit ends it (final council B13).
 async fn note_learns(
-    conn: &mut SqliteConnection,
+    tx: &mut WriteTx<'_>,
     id: &str,
     rev: u64,
     payload: &[u8],
     account: &str,
     state: &str,
 ) -> Result<(), MemoryError> {
+    if state == "quarantined" {
+        tx.eligibility_changed();
+    }
     sqlx::query(
         "UPDATE memories SET sync_rev = ?, sync_json = ?, sync_state = ?, vault_account = ? \
          WHERE id = ?",
@@ -1883,7 +1888,7 @@ async fn note_learns(
     .bind(state)
     .bind(account)
     .bind(id)
-    .execute(&mut *conn)
+    .execute(&mut ***tx)
     .await
     .map_err(store_error)?;
     Ok(())
