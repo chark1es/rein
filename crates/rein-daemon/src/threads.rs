@@ -21641,9 +21641,8 @@ impl Inner {
         let channel_applied = started
             .as_ref()
             .is_ok_and(|started| started.instruction_channel_applied());
-        // A channel that replaces what the conversation held (every non-Claude
-        // channel, ADR-244) leaves a resumed conversation on the launch block
-        // too, as a fresh one is.
+        // How this launch's block relates to what a resumed conversation
+        // held (ADR-243, ADR-244): `bundle::record_launch` decides.
         let channel_replaces = started
             .as_ref()
             .is_ok_and(|started| started.instruction_channel_replaces());
@@ -21781,20 +21780,17 @@ impl Inner {
             // it from here on (DL-49).
             record.instruction_channel = Some(channel_applied);
             if let Some(composed) = instructions.as_ref() {
-                record.meta.instructions.launched(
-                    instruction_fp.as_deref(),
-                    channel_applied,
-                    fresh_conversation || channel_replaces,
-                );
-                // What Claude's conversation runs on after this spawn
-                // (ADR-243, DL-62).
-                if harness_kind_started == HarnessKind::ClaudeCode {
-                    bundle::snapshot_launched(
-                        &mut record.meta.instructions,
-                        fresh_conversation,
+                bundle::record_launch(
+                    &mut record.meta.instructions,
+                    harness_kind_started == HarnessKind::ClaudeCode,
+                    bundle::Launch {
+                        fp: instruction_fp.as_deref(),
+                        applied: channel_applied,
+                        fresh: fresh_conversation,
+                        replaces: channel_replaces,
                         snapshot_off,
-                    );
-                }
+                    },
+                );
                 if channel_applied
                     && instruction_fp.is_some()
                     && let Some(service) = self.instructions.get()

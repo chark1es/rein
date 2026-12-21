@@ -160,6 +160,41 @@ pub(super) fn wants_snapshot_off(delivery: &InstructionDelivery, current: &Compo
     }
 }
 
+/// What a spawn told the delivery record.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Launch<'a> {
+    /// The block handed to the session, when there was one.
+    pub fp: Option<&'a str>,
+    /// The live session took it through its own channel.
+    pub applied: bool,
+    /// The spawn opened a new provider conversation.
+    pub fresh: bool,
+    /// The session's channel replaced what its conversation held
+    /// (`HarnessSession::instruction_channel_replaces`, ADR-244).
+    pub replaces: bool,
+    /// Claude Code ran with `--system-prompt-snapshot off` (ADR-243).
+    pub snapshot_off: bool,
+}
+
+/// Records a spawn on the conversation's delivery record: one place for
+/// both ways a resumed conversation can end up on the launch block.
+///
+/// - Every harness but Claude Code: a channel that replaces what the
+///   conversation held (ADR-244) leaves a resumed conversation on the launch
+///   block, as a fresh one is.
+/// - Claude Code: its resumed conversation replays the prompt its first
+///   request recorded unless the spawn used snapshot-off (ADR-243, DL-62),
+///   which [`snapshot_launched`] decides from the record as it was before
+///   this launch. Its `replaces` is always `false`.
+pub(super) fn record_launch(delivery: &mut InstructionDelivery, claude: bool, launch: Launch<'_>) {
+    if claude {
+        delivery.launched(launch.fp, launch.applied, launch.fresh);
+        snapshot_launched(delivery, launch.fresh, launch.snapshot_off);
+    } else {
+        delivery.launched(launch.fp, launch.applied, launch.fresh || launch.replaces);
+    }
+}
+
 /// What a Claude Code spawn means for the prompt its conversation runs on
 /// (DL-62). `launch_fp` is already recorded for this launch.
 ///
@@ -419,6 +454,39 @@ mod tests {
         snapshot_launched(&mut delivery, false, false);
         assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
         assert!(instruction_slot(&delivery, true, &y, "k2").is_some());
+    }
+
+    #[test]
+    fn a_replacing_channel_puts_a_resumed_conversation_on_the_launch_block() {
+        let x = composed(Some("X"));
+        let y = composed(Some("Y"));
+        fn launch(fp: &str, fresh: bool, replaces: bool) -> Launch<'_> {
+            Launch {
+                fp: Some(fp),
+                applied: true,
+                fresh,
+                replaces,
+                snapshot_off: false,
+            }
+        }
+        let mut delivery = InstructionDelivery::default();
+        record_launch(&mut delivery, false, launch(&x.fp, true, true));
+        assert_eq!(delivery.effective_fp.as_deref(), Some(x.fp.as_str()));
+        // Resumed at Y through a channel that replaces: nothing in-band.
+        record_launch(&mut delivery, false, launch(&y.fp, false, true));
+        assert_eq!(delivery.effective_fp.as_deref(), Some(y.fp.as_str()));
+        assert_eq!(instruction_slot(&delivery, true, &y, "k"), None);
+        // A channel that does not replace keeps the record: the update fires.
+        let mut kept = InstructionDelivery::default();
+        record_launch(&mut kept, false, launch(&x.fp, true, false));
+        record_launch(&mut kept, false, launch(&y.fp, false, false));
+        assert_eq!(kept.effective_fp.as_deref(), Some(x.fp.as_str()));
+        assert!(instruction_slot(&kept, true, &y, "k").is_some());
+        // Claude ignores `replaces`: only snapshot-off moves its record.
+        let mut claude = InstructionDelivery::default();
+        record_launch(&mut claude, true, launch(&x.fp, true, false));
+        record_launch(&mut claude, true, launch(&y.fp, false, true));
+        assert_eq!(claude.effective_fp.as_deref(), Some(x.fp.as_str()));
     }
 
     #[test]

@@ -1087,8 +1087,10 @@ pub trait HarnessSession: Send {
     /// Codex's set says it supersedes the earlier one, OpenCode's entry is
     /// put again and Antigravity's resume value replaces the old one. Claude
     /// Code's resumed conversation replays the system prompt its first
-    /// request recorded, so it keeps the default. Only meaningful while
-    /// [`Self::instruction_channel_applied`] is `true`.
+    /// request recorded, so it keeps the default; what replaces that record
+    /// for Claude is [`Self::system_prompt_snapshot_off`], and the daemon
+    /// reads the two together when it records a launch. Only meaningful
+    /// while [`Self::instruction_channel_applied`] is `true`.
     fn instruction_channel_replaces(&self) -> bool {
         false
     }
