@@ -23181,6 +23181,18 @@ impl Inner {
         if self.checkpoints_on() && bundle::is_plain(&dispatch.original_text()) {
             self.restore_owed_checkpoint(&handle).await;
         }
+        // An owed memory nudge goes only where memory reaches this thread's
+        // agent (ADR-246): the check its tools and retrieval make.
+        let nudge_thread = {
+            let record = handle.lock().await;
+            (bundle::is_plain(&dispatch.original_text())
+                && bundle::note_slot(&record, self.memory_nudge_on()).is_some())
+            .then(|| record.meta.thread_id.clone())
+        };
+        let nudge_reaches = match &nudge_thread {
+            Some(thread_id) => self.nudge_reaches(thread_id).await,
+            None => false,
+        };
         // A complete pre-turn checkpoint covers every tracked file, including
         // ones a shell command changes without a tool call naming them. It is
         // captured before the prompt reaches the agent, so "revert files too"
@@ -23335,7 +23347,7 @@ impl Inner {
                     self.redactor.get().map(Arc::as_ref),
                 ),
                 plain
-                    .then(|| bundle::note_slot(&record, self.memory_nudge_on()))
+                    .then(|| bundle::note_slot(&record, self.memory_nudge_on() && nudge_reaches))
                     .flatten(),
             )
         };

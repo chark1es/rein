@@ -97,6 +97,12 @@ pub struct InstructionDelivery {
     /// forgetting it; cleared with the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_owed: Option<String>,
+    /// The memory nudge this conversation is owed (ADR-246): the context's
+    /// percentage when it crossed the soft threshold. Kept on the row so a
+    /// restart before the next plain message still sends it; a compaction
+    /// or a replaced conversation drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge_owed: Option<u8>,
 }
 
 /// An update sent within one session.

@@ -3269,3 +3269,80 @@ async fn an_export_zip_imported_into_another_computer_reproduces_the_notes() {
     );
     other.stop().await;
 }
+
+/// Reports a context reading past the memory nudge's soft threshold (65% of
+/// Codex's window) on the latest Codex session and waits until the thread
+/// shows it.
+async fn cross_soft_threshold(daemon: &TestDaemon, client: &mut Client, thread: &ThreadId) {
+    daemon
+        .fakes
+        .codex_injector
+        .emit(rein_harness::HarnessEvent::ContextUsage {
+            used_tokens: 150_000,
+            window: Some(200_000),
+            source: rein_harness::ContextSource::Request,
+        });
+    let started = Instant::now();
+    loop {
+        let summary = match client
+            .request(ClientRequest::GetThread {
+                thread_id: thread.clone(),
+                since_seq: u64::MAX,
+                skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Thread { summary, .. } => summary,
+            other => panic!("{other:?}"),
+        };
+        if summary.context_tokens == Some(150_000) {
+            return;
+        }
+        assert!(started.elapsed() < WAIT, "the reading was never applied");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The memory nudge (ADR-246) asks an agent to save to memory, so it goes
+/// only where memory reaches that agent: a thread in an excluded project is
+/// never nudged, by the same check its memory tools make (ADR-247).
+#[tokio::test]
+async fn the_memory_nudge_is_not_sent_to_a_thread_whose_project_is_excluded() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("nudged");
+    let thread = client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, "first")
+        .await;
+    cross_soft_threshold(&daemon, &mut client, &thread).await;
+    client.send_message(&thread, "second").await;
+    let sent = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(
+        sent.contains("<rein_note>A note from rein, not from the user."),
+        "{sent}"
+    );
+    assert!(sent.ends_with("second"), "{sent}");
+
+    let key = project_key(&mut client).await;
+    client
+        .memory(MemoryRequest::SetProjectExcluded {
+            key,
+            excluded: true,
+        })
+        .await
+        .expect("exclude the project");
+    let other = client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, "third")
+        .await;
+    cross_soft_threshold(&daemon, &mut client, &other).await;
+    client.send_message(&other, "fourth").await;
+    let sent = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(!sent.contains("<rein_note>"), "{sent}");
+    assert!(sent.ends_with("fourth"), "{sent}");
+    daemon.stop().await;
+}

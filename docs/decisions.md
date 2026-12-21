@@ -18461,14 +18461,18 @@ learned before the compaction either.
   previous reading was below it, arms the DESIGN §5.5 note ("A note from rein, not from the user…
   save it now with rein__memory_remember…"). The next plain message carries it in the bundle's note
   slot, once; it counts as sent when the harness takes the message. The epoch is the thread's memory
-  epoch, which every compaction moves on. Never on a steer or a `/` command. In-memory state read
-  under the record lock: it never blocks a turn.
+  epoch, which every compaction moves on. Never on a steer or a `/` command. It goes only where
+  memory reaches the thread's agent (`MemoryContextSource::reaches_thread`: the check the memory
+  tools and retrieval make, so an excluded thread or project, a merged project's aliases and the
+  checkout's folder key included, is never nudged), asked within memory's own deadline; an owed note
+  is also kept on the thread row (`InstructionDelivery::nudge_owed`), so a restart still sends it.
+  Read under the record lock: it never blocks a turn.
 
 **Consequences.** A checkpoint's `[#N]` expands with one call, and an agent can find an error string
 that only a tool's output held, after its context lost it. The journal database grows by the index
 (roughly the redacted text of messages and output tails) while the switch is on; turning it off and
 restarting reclaims it. Search is local to the computer that ran the thread: a moved thread's earlier
-computer is not searched. A restart forgets a nudge owed but not yet sent, and a thread already past
+computer is not searched. A nudge owed but not yet sent survives a restart, and a thread already past
 the threshold when memory is turned on waits for the next epoch. Removing a thread's rows exists
 (`ThreadRecall::forget_thread`) for when threads can be deleted; the journal keeps every thread today.
 The Labs switch's hint now names `rein__thread_search` and that the index is removed at the next

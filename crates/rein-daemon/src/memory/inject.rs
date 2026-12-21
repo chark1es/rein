@@ -173,6 +173,16 @@ pub trait MemoryContextSource: Send + Sync {
     /// Counts a retrieval that missed [`MEMORY_DEADLINE`].
     fn note_timeout(&self);
 
+    /// Whether memory reaches `thread_id`'s agent at all: memory on, the
+    /// thread not turned off, its project known and neither it, a project
+    /// merged into it nor the checkout's own folder key excluded (ADR-247).
+    /// The same check the memory tools and retrieval make; the memory nudge
+    /// asks it before it is sent (ADR-246). Fails closed.
+    async fn reaches_thread(&self, thread_id: &ThreadId) -> bool {
+        let _ = thread_id;
+        false
+    }
+
     /// Whether Claude Code sessions rein starts run without Claude's own
     /// auto-memory, because the person chose rein memory instead
     /// (DESIGN DL-20): the spawn then sets

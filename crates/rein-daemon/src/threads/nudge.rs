@@ -17,7 +17,15 @@
 //! - **Delivery**: the bundle's note slot (ADR-243), only on a plain prompt
 //!   (never a steer, which never reaches the bundle, or a `/` command), and
 //!   it counts as sent only once the harness took the prompt. It never
-//!   blocks a turn: it is in-memory state read under the record lock.
+//!   blocks a turn: it is read under the record lock, after one bounded
+//!   check that memory reaches the thread's agent at all (the check its
+//!   memory tools and retrieval make: the thread not turned off, its project
+//!   known and not excluded, a merged project's aliases included, ADR-247).
+//!   A thread memory does not reach is never asked to save to it.
+//! - **Restart**: the owed note's percentage is also kept on the thread row
+//!   (`InstructionDelivery::nudge_owed`), so a daemon that restarts before
+//!   the next plain prompt still sends it; a compaction or a replaced
+//!   conversation drops it there as well.
 
 use super::*;
 
@@ -151,20 +159,52 @@ impl Inner {
         let epoch = epoch_of(record);
         let harness = record.meta.harness;
         let memory_on = self.memory_nudge_on();
-        record
+        if record
             .nudge
-            .observe(epoch, harness, before, tokens, window, memory_on);
+            .observe(epoch, harness, before, tokens, window, memory_on)
+        {
+            // Saved with the row's next write, so a restart keeps it.
+            record.meta.instructions.nudge_owed = record.nudge.owed.map(|(_, pct)| pct);
+        }
+    }
+
+    /// Whether memory reaches this thread's agent, asked within memory's own
+    /// budget; a check that cannot finish answers `false` and the note stays
+    /// owed for the next plain prompt.
+    pub(super) async fn nudge_reaches(&self, thread_id: &ThreadId) -> bool {
+        let Some(source) = self.memory.get() else {
+            return false;
+        };
+        tokio::time::timeout(source.budget(), source.reaches_thread(thread_id))
+            .await
+            .unwrap_or(false)
     }
 
     /// The prompt that carried the note of `epoch` was taken.
     pub(super) async fn nudge_delivered(&self, handle: &ThreadHandle, epoch: u64) {
-        handle.lock().await.nudge.delivered(epoch);
+        let mut record = handle.lock().await;
+        record.nudge.delivered(epoch);
+        if record.meta.instructions.nudge_owed.take().is_some()
+            && let Err(error) = self.journal.upsert_thread(&record.meta).await
+        {
+            tracing::warn!(%error, thread = %record.meta.thread_id, "could not record a delivered memory nudge");
+        }
     }
 }
 
-/// The note slot of a plain prompt, with the epoch its delivery marks.
+/// The note slot of a plain prompt, with the epoch its delivery marks. A
+/// thread whose nudge state is untouched since it was loaded (a daemon
+/// restart) takes the note its row still owes.
 pub(super) fn note_slot(record: &ThreadRecord, memory_on: bool) -> Option<(String, u64)> {
     let epoch = epoch_of(record);
+    if record.nudge == NudgeState::default() {
+        return record
+            .meta
+            .instructions
+            .nudge_owed
+            .filter(|_| memory_on)
+            .map(|pct| (text(pct), epoch));
+    }
     record
         .nudge
         .note(epoch, memory_on)

@@ -167,6 +167,8 @@ pub(super) fn compacted(record: &mut ThreadRecord, live: bool) {
     // An in-band block may be gone (DL-61): the next plain prompt sends it
     // again; a record that never held one is left to rule (c).
     delivery.history_cut();
+    // A nudge owed before this compaction is moot (ADR-246, F24).
+    delivery.nudge_owed = None;
 }
 
 /// What a native fork starts with: the source conversation's record, since
@@ -179,8 +181,9 @@ pub(super) fn forked_delivery(source: &InstructionDelivery) -> InstructionDelive
         launch_fp: None,
         update_sent: None,
         // The source's own journal holds the record, and the fork's first
-        // compaction supersedes it (ADR-245).
+        // compaction supersedes it (ADR-245); a nudge is the source's.
         checkpoint_owed: None,
+        nudge_owed: None,
         ..source.clone()
     }
 }

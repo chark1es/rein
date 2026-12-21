@@ -189,6 +189,12 @@ Do not save task progress; rein keeps a checkpoint.</rein_note>
   can arrive before the nudge (accepted; the checkpoint still lands).
 - Never on a steer or a `/` command, and it counts as sent only when the harness took the message.
   It needs memory on, not the compaction switch, and never holds a turn.
+- Only where memory reaches the thread's agent: the check its memory tools and retrieval make (the
+  thread not turned off, its project known and not excluded, a project merged into it or the
+  checkout's own folder key included). An excluded thread is never asked to save to memory. The
+  check is bounded by memory's own deadline; one that cannot finish leaves the note owed.
+- A note still owed is also kept on the thread row (`InstructionDelivery::nudge_owed`), so a restart
+  before the next plain message still sends it; a compaction or a replaced conversation drops it.
 
 ## Every compaction re-sends the instructions (DL-61)
 

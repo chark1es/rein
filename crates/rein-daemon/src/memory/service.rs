@@ -2189,6 +2189,10 @@ impl MemoryContextSource for MemoryService {
         }
     }
 
+    async fn reaches_thread(&self, thread_id: &ThreadId) -> bool {
+        matches!(self.agent_context(thread_id).await, Ok(Some(_)))
+    }
+
     async fn still_valid(&self, prepared: &PreparedMemory) -> bool {
         if !self.still_fresh(prepared) {
             return false;

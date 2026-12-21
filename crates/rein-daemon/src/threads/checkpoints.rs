@@ -431,6 +431,8 @@ impl Inner {
         record.compaction.pending_trigger = None;
         record.compaction.owed = None;
         record.meta.instructions.checkpoint_owed = None;
+        // The conversation the nudge was for is being replaced (ADR-246).
+        record.meta.instructions.nudge_owed = None;
         record.compaction.running = None;
         record.compaction.last_id = Some(fresh.id.clone());
         let mut announced = false;
