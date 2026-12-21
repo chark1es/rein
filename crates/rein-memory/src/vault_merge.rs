@@ -262,14 +262,28 @@ pub enum DeleteMerge {
     },
 }
 
+/// Whether two records differ in nothing but bookkeeping: when the note was
+/// last used (a read touches it daily) and the edit time that follows a
+/// change. Such a difference is never an edit (final council C P0-4).
+pub fn same_but_usage(a: &MemoryRecord, b: &MemoryRecord) -> bool {
+    let strip = |record: &MemoryRecord| MemoryRecord {
+        last_used_at: None,
+        updated_at: String::new(),
+        ..record.clone()
+    };
+    strip(a) == strip(b)
+}
+
 /// A delete against an edit of the same note (one record id, so the relay
-/// ordered them). An edit that changed nothing since `base` is no edit.
+/// ordered them). An edit that changed nothing since `base` is no edit, and
+/// neither is one that only moved `last_used_at` (an ordinary read): a read
+/// on one computer never undoes a person's delete on another.
 pub fn delete_vs_edit(
     base: Option<&MemoryRecord>,
     edit: &MemoryRecord,
     deleted_by: DeletedBy,
 ) -> DeleteMerge {
-    let edited = base.is_none_or(|base| base != edit);
+    let edited = base.is_none_or(|base| !same_but_usage(base, edit));
     if edited && authority(edit) == Authority::Person {
         DeleteMerge::Restored {
             notice: deleted_by == DeletedBy::Person,
@@ -555,6 +569,30 @@ mod tests {
         assert_eq!(
             delete_vs_edit(Some(&untouched), &untouched, DeletedBy::Person),
             DeleteMerge::Deleted
+        );
+    }
+
+    /// Final council C P0-4: a read (only `last_used_at` moved) of an
+    /// accepted note is no edit, so it never restores a person's delete; a
+    /// real edit of the same note still does.
+    #[test]
+    fn a_read_never_undoes_a_delete() {
+        let mut base = record("m1", "x", "y");
+        base.accepted = true;
+        let mut read = base.clone();
+        read.last_used_at = Some("2026-12-21T00:00:00.000000Z".into());
+        assert!(same_but_usage(&base, &read));
+        assert_eq!(
+            delete_vs_edit(Some(&base), &read, DeletedBy::Person),
+            DeleteMerge::Deleted
+        );
+        let mut edit = read.clone();
+        edit.body = "a real change".into();
+        edit.updated_at = "2026-12-21T00:00:00.000000Z".into();
+        assert!(!same_but_usage(&base, &edit));
+        assert_eq!(
+            delete_vs_edit(Some(&base), &edit, DeletedBy::Person),
+            DeleteMerge::Restored { notice: true }
         );
     }
 

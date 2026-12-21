@@ -512,18 +512,55 @@ pub fn decode_prompt_deleted(bytes: &[u8]) -> Result<PromptDeleted, DecodeError>
     Ok(record)
 }
 
+// The secret check reads every field a person, a repository or an agent
+// can put text into, ids included: a fork's project id carries its remote,
+// so a live value in a repository name would ride out in every note,
+// layer id and alias of that fork (final council C P0-5). Push and pull use
+// these same lists, for live records and deletes alike.
+
 /// The texts of a memory record the secret check reads.
 pub fn memory_texts(record: &MemoryRecord) -> Vec<&str> {
     let mut out = vec![record.title.as_str(), record.body.as_str()];
     out.extend(record.tags.iter().map(String::as_str));
+    out.extend(
+        [
+            record.project_id.as_deref(),
+            record.superseded_by.as_deref(),
+            record.conflicts_with.as_deref(),
+            record.source.harness.as_deref(),
+            record.source.model.as_deref(),
+            record.source.device.as_deref(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    out
+}
+
+/// The texts of a memory delete the secret check reads.
+pub fn memory_deleted_texts(record: &MemoryDeleted) -> Vec<&str> {
+    let mut out = vec![record.id.as_str()];
+    out.extend(record.project_id.as_deref());
     out
 }
 
 /// The texts of a project record the secret check reads.
 pub fn project_texts(record: &ProjectRecord) -> Vec<&str> {
-    let mut out = vec![record.display_name.as_str()];
+    let mut out = vec![record.project_id.as_str(), record.display_name.as_str()];
     out.extend(record.remotes.iter().map(String::as_str));
+    out.extend(record.roots.iter().map(String::as_str));
+    out.extend(record.merged_into.as_deref());
     out
+}
+
+/// The texts of a layer the secret check reads.
+pub fn prompt_texts(record: &PromptRecord) -> Vec<&str> {
+    vec![record.layer.as_str(), record.body.as_str()]
+}
+
+/// The texts of a layer delete the secret check reads.
+pub fn prompt_deleted_texts(record: &PromptDeleted) -> Vec<&str> {
+    vec![record.layer.as_str()]
 }
 
 #[cfg(test)]
