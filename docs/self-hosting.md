@@ -448,7 +448,7 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   privacy policy. Vault edit decisions (`vault_edits`) go after 30 days. Each sweep that deletes
   anything logs the counts per table.
 - **Vault (memory, projects, instructions; ADR-248, [sync-vault.md](sync-vault.md)):** migration
-  `0020_vault.sql` adds `users.vault_sync` (off by default) and `vault_sync_revision`, and five
+  `0022_vault.sql` adds `users.vault_sync` (off by default) and `vault_sync_revision`, and five
   tables: `vault_keys` (one row per key epoch: a random key id, never the key), `vault_key_wraps`
   (each epoch's key sealed by one daemon to another; the relay cannot open them), `vault_clock`
   (the account's write sequence and live/deleted record counts), `vault_records` (the latest

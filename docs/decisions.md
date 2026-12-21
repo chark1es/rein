@@ -18471,5 +18471,5 @@ than `LibrarySyncKind::Vault` log each vault notice as a malformed relay event a
 ignore it. Handoff to WP10: one vault sync task per daemon; a daemon that cannot get the current
 epoch cannot push and rotates again only after a timeout, and only if no confirmed computer holds
 that epoch. The daemon crate gets one no-op match arm for the new kind (the minimal seam); the
-wire types live in `rein_protocol::vault_sync`. Migration `0020_vault.sql`;
+wire types live in `rein_protocol::vault_sync`. Migration `0022_vault.sql`;
 `docs/sync-vault.md`, `docs/self-hosting.md`. No daemon code uses the vault yet (WP10).
