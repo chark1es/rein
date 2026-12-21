@@ -301,7 +301,7 @@ async fn e1_offline_tag_and_body_edits_both_survive() {
     sync(&b, relay, "dev_b").await;
     sync(&a, relay, "dev_a").await;
     for store in [&a, &b] {
-        let note = store.get(&m.id, &crate::Access::All).await.unwrap().unwrap();
+        let note = store.get(&m.id, &crate::Access::Everything).await.unwrap().unwrap();
         assert_eq!(note.body, "Use just.");
         assert_eq!(note.tags, vec!["build".to_owned()]);
     }
@@ -330,7 +330,7 @@ async fn e2_two_prose_edits_keep_one_and_suggest_the_other() {
     sync(&b, relay, "dev_b").await;
     sync(&a, relay, "dev_a").await;
     for store in [&a, &b] {
-        let note = store.get(&m.id, &crate::Access::All).await.unwrap().unwrap();
+        let note = store.get(&m.id, &crate::Access::Everything).await.unwrap().unwrap();
         assert_eq!(note.body, "Deploys go through the release workflow only.");
     }
     assert_eq!(
@@ -382,7 +382,7 @@ async fn e3_delete_against_an_agent_edit_stays_deleted_in_both_orders() {
         }
         for store in [&a, &b, &c] {
             assert!(
-                store.get(&m.id, &crate::Access::All).await.unwrap().is_none(),
+                store.get(&m.id, &crate::Access::Everything).await.unwrap().is_none(),
                 "delete_first={delete_first}"
             );
         }
@@ -437,9 +437,9 @@ async fn e5_identical_creates_keep_the_lower_id() {
     }
     let (low, high) = if one.id.as_str() < two.id.as_str() { (one.id, two.id) } else { (two.id, one.id) };
     for store in [&a, &b] {
-        let survivor = store.get(&low, &crate::Access::All).await.unwrap().unwrap();
+        let survivor = store.get(&low, &crate::Access::Everything).await.unwrap().unwrap();
         assert_eq!(survivor.status, MemoryStatus::Active);
-        let loser = store.get(&high, &crate::Access::All).await.unwrap().unwrap();
+        let loser = store.get(&high, &crate::Access::Everything).await.unwrap().unwrap();
         assert_eq!(loser.status, MemoryStatus::Superseded);
         assert_eq!(loser.superseded_by.as_ref(), Some(&low));
     }
@@ -519,7 +519,7 @@ async fn e7_a_duplicate_project_becomes_an_alias() {
         assert_eq!(head, git('a'));
         assert_eq!(aliases, vec![git('b')]);
     }
-    assert!(a.get(&m.id, &crate::Access::All).await.unwrap().is_some());
+    assert!(a.get(&m.id, &crate::Access::Everything).await.unwrap().is_some());
 }
 
 /// DL-59: after a delete at revision 5, a replayed revision-4 page does not
@@ -556,7 +556,7 @@ async fn a_replayed_older_revision_never_recreates_a_deleted_note() {
     for store in [&a, &b] {
         let applied = store.vault_apply(ACCOUNT, &[replay.clone()], 99, true).await.unwrap();
         assert_eq!(applied.skipped, 1);
-        assert!(store.get(&m.id, &crate::Access::All).await.unwrap().is_none());
+        assert!(store.get(&m.id, &crate::Access::Everything).await.unwrap().is_none());
     }
     // The person brings it back here (the same id): it goes on revision 5.
     sqlx::query(
@@ -666,13 +666,13 @@ async fn seeding_uploads_what_already_exists() {
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&local.id, &crate::Access::All).await.unwrap().is_none());
+    assert!(b.get(&local.id, &crate::Access::Everything).await.unwrap().is_none());
     a.update(&local.id, Change { local_only: Some(false), ..Change::default() }, &Actor::User, "t", None)
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&local.id, &crate::Access::All).await.unwrap().is_some());
+    assert!(b.get(&local.id, &crate::Access::Everything).await.unwrap().is_some());
 
     // A folder's notes moved onto a repository project arrive.
     let folder = a
@@ -681,11 +681,11 @@ async fn seeding_uploads_what_already_exists() {
         .unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&folder.id, &crate::Access::All).await.unwrap().is_none());
+    assert!(b.get(&folder.id, &crate::Access::Everything).await.unwrap().is_none());
     a.move_notes("path:abc", &git('a'), None, &Actor::User).await.unwrap();
     sync(&a, relay, "dev_a").await;
     sync(&b, relay, "dev_b").await;
-    assert!(b.get(&folder.id, &crate::Access::All).await.unwrap().is_some());
+    assert!(b.get(&folder.id, &crate::Access::Everything).await.unwrap().is_some());
 }
 
 struct Values(Vec<String>);

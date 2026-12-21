@@ -79,6 +79,7 @@ pub mod mcp;
 pub mod mcp_peers;
 pub mod mcp_server;
 pub mod memory;
+pub mod vault;
 pub mod message_images;
 pub mod network_access;
 pub mod pr_links;

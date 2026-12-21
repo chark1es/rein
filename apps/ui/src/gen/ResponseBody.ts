@@ -166,6 +166,8 @@ import type { UploadState } from "./UploadState";
 import type { UploadTicket } from "./UploadTicket";
 import type { UsagePrices } from "./UsagePrices";
 import type { UsageReport } from "./UsageReport";
+import type { VaultDraft } from "./VaultDraft";
+import type { VaultStatus } from "./VaultStatus";
 import type { WorkflowAsk } from "./WorkflowAsk";
 import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
@@ -1317,7 +1319,15 @@ revisions: Array<InstructionRevision>, } | { "type": "instructions_effective",
 /**
  * The blocks and how they are sent.
  */
-view: EffectiveInstructions, } | { "type": "memory_item", 
+view: EffectiveInstructions, } | { "type": "vault_status", 
+/**
+ * Where it stands.
+ */
+status: VaultStatus, } | { "type": "vault_draft", 
+/**
+ * The draft; `None` when there is none.
+ */
+draft: VaultDraft | null, } | { "type": "memory_item", 
 /**
  * The memory.
  */

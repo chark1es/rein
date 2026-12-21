@@ -167,6 +167,8 @@ pub struct AppState {
     pub memory: Arc<crate::memory::MemoryService>,
     /// The person's instruction layers (ADR-242).
     pub instructions: Arc<crate::instructions::InstructionService>,
+    /// Vault sync of memory, projects and instructions (ADR-249).
+    pub vault: Arc<crate::vault::VaultService>,
     /// Durable multi-stage workflows (ADR-152).
     pub workflows: Arc<crate::workflows::WorkflowService>,
     /// Whether this machine is usually on (ADR-115).

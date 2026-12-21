@@ -935,6 +935,15 @@ impl MemoryStore {
         tx.commit_bookkeeping().await
     }
 
+    /// A cheap fingerprint of the outbox (rows, generations): the sync task
+    /// compares it every few seconds to see a local change.
+    pub async fn vault_outbox_signature(&self) -> Result<(i64, i64), MemoryError> {
+        sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(gen), 0) FROM vault_outbox")
+            .fetch_one(self.pool())
+            .await
+            .map_err(store_error)
+    }
+
     /// How far this computer has pulled for `account`.
     pub async fn vault_cursor(&self, account: &str) -> Result<u64, MemoryError> {
         let seq: Option<i64> =

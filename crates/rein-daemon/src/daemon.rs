@@ -1074,6 +1074,38 @@ impl DaemonBuilder {
         }
         manager.set_instructions(Arc::clone(&instructions));
 
+        // Vault sync (ADR-249): notes, project records and instruction layers
+        // kept the same on every computer the person trusts, sealed under the
+        // account vault key. It follows the stored Connect session, like MCP
+        // sync, and trusts the computers the person confirmed there.
+        let vault = crate::vault::VaultService::new(
+            memory.store().clone(),
+            Arc::clone(&owner_client) as Arc<dyn crate::vault::VaultApi>,
+            *identity.noise_secret(),
+            crate::vault::key_stores(&self.config.data_dir),
+            {
+                let memory = Arc::clone(&memory);
+                Arc::new(move || memory.enabled())
+            },
+            Some(mcp.registry_pool()),
+        );
+        {
+            // A pulled layer or project record reaches composition at once.
+            let instructions = Arc::clone(&instructions);
+            vault.set_layers_changed(Arc::new(move || {
+                let instructions = Arc::clone(&instructions);
+                tokio::spawn(async move {
+                    instructions.reload_layers().await;
+                    instructions.forget_projects();
+                });
+            }));
+        }
+        {
+            let vault = Arc::clone(&vault);
+            owner_client.observe_identity(Arc::new(move |_| vault.session_moved()));
+        }
+        vault.start();
+
         // Agents using a desktop app's built-in browser (ADR-148): the tools
         // list only while Labs → Agent browser access is on.
         let browser_agent =
@@ -1323,6 +1355,7 @@ impl DaemonBuilder {
             schedules,
             memory,
             instructions,
+            vault,
             workflows,
             browser_agent,
             device_hub,
@@ -1387,6 +1420,8 @@ pub struct Daemon {
     memory: Arc<crate::memory::MemoryService>,
     /// The person's instruction layers (ADR-242).
     instructions: Arc<crate::instructions::InstructionService>,
+    /// Vault sync of memory, projects and instructions (ADR-249).
+    vault: Arc<crate::vault::VaultService>,
     /// Durable workflows (ADR-152).
     workflows: Arc<crate::workflows::WorkflowService>,
     /// Agents using a desktop app's built-in browser (ADR-148).
@@ -1756,6 +1791,7 @@ impl Daemon {
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
             instructions: Arc::clone(&self.instructions),
+            vault: Arc::clone(&self.vault),
             workflows: Arc::clone(&self.workflows),
             device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),

@@ -400,6 +400,21 @@ impl InstructionService {
         service
     }
 
+    /// Reads every layer again: another computer's change arrived through
+    /// vault sync (ADR-249).
+    pub async fn reload_layers(&self) {
+        match self.layers.all().await {
+            Ok(rows) => {
+                let mut cache = self.rows.write().unwrap_or_else(|e| e.into_inner());
+                cache.clear();
+                for row in rows {
+                    cache.insert(row.id.clone(), row);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not read the instruction layers again"),
+        }
+    }
+
     /// Tells composition whether memory is on: while it is, rein core ends
     /// with the memory section (ADR-243), which changes the fingerprint, so
     /// turning memory on or off sends each conversation one update.

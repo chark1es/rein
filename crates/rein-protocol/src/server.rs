@@ -1472,6 +1472,16 @@ pub enum ResponseBody {
         /// The blocks and how they are sent.
         view: crate::instructions::EffectiveInstructions,
     },
+    /// Vault sync on a computer (ADR-249).
+    VaultStatus {
+        /// Where it stands.
+        status: crate::vault_status::VaultStatus,
+    },
+    /// A layer's conflicted draft, if one is kept (ADR-249).
+    VaultDraft {
+        /// The draft; `None` when there is none.
+        draft: Option<crate::vault_status::VaultDraft>,
+    },
     /// One memory after a read or a change.
     MemoryItem {
         /// The memory.
