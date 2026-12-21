@@ -27,7 +27,7 @@ use rein_protocol::{
     MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProjectAction,
     MemoryProjectOutcome, MemoryProposal, MemoryReviewDecision, MemoryRevision, MemoryScopeInput,
     MemoryScopeKind, MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus,
-    MemoryThreadView, ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
+    MemoryThreadView, MemoryTier, ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -153,9 +153,56 @@ pub struct UpdateInput {
     pub tags: Option<Vec<String>>,
 }
 
-/// One thread's live memory session key and the (memory, revision) pairs it
-/// received.
-type SessionSent = (String, HashSet<(MemoryId, u32)>);
+/// One thread's live memory session key and what it received.
+///
+/// The initial bundle (core and title index) is tracked apart from the
+/// notes sent in full, and a title shown in the index is not a note sent:
+/// core is packed once per session key, a title can still graduate to a
+/// full relevant match, and a withdrawal line stops counting once the note
+/// is shown again.
+#[derive(Clone, Debug, Default)]
+struct SessionSent {
+    /// The session key.
+    key: String,
+    /// The session's initial bundle (core, title index) was delivered.
+    bundled: bool,
+    /// (memory, revision) pairs delivered in full (core, relevant, a
+    /// replacement line), and (memory, 0) for a withdrawal line that is the
+    /// latest thing the session was told about that note.
+    full: HashSet<(MemoryId, u32)>,
+}
+
+impl SessionSent {
+    fn new(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes one delivered block.
+    fn record(&mut self, prepared: &PreparedMemory) {
+        if prepared.bundle {
+            self.bundled = true;
+        }
+        for item in &prepared.entries {
+            match item.tier {
+                // A title is not the note: it may still be sent in full.
+                MemoryTier::Index => {}
+                MemoryTier::Update if item.revision == 0 => {
+                    // Withdrawn: earlier full deliveries no longer stand.
+                    self.full.retain(|(id, _)| id != &item.memory_id);
+                    self.full.insert((item.memory_id.clone(), 0));
+                }
+                _ => {
+                    // Shown again: an earlier withdrawal is settled.
+                    self.full.remove(&(item.memory_id.clone(), 0));
+                    self.full.insert((item.memory_id.clone(), item.revision));
+                }
+            }
+        }
+    }
+}
 
 /// A test hook run inside a pre-send check.
 type CheckHook = Box<dyn FnOnce(&MemoryService) + Send>;
@@ -1774,10 +1821,7 @@ impl MemoryService {
     /// tool answer or the title index; the person sees a notice in the stats.
     pub(crate) fn holds_secret(&self, memory: &Memory) -> bool {
         let live = self.store.live_secrets();
-        let held = [memory.title.as_str(), memory.body.as_str()]
-            .into_iter()
-            .chain(memory.tags.iter().map(String::as_str))
-            .any(|text| rein_core::secrets::check(text, live.as_ref()).is_some());
+        let held = rein_memory::secrets::memory_holds_secret(memory, live.as_ref());
         if held {
             self.note_error(format!(
                 "memory {} was held back: it contains a secret value rein holds",
@@ -2062,14 +2106,20 @@ impl MemoryService {
 
     // ----- injection --------------------------------------------------------
 
-    fn already_sent(&self, thread_id: &ThreadId, session_key: &str) -> HashSet<(MemoryId, u32)> {
+    /// Whether this session key's initial bundle went, and what it
+    /// received in full.
+    fn already_sent(
+        &self,
+        thread_id: &ThreadId,
+        session_key: &str,
+    ) -> (bool, HashSet<(MemoryId, u32)>) {
         let sessions = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match sessions.get(thread_id) {
-            Some((key, sent)) if key == session_key => sent.clone(),
-            _ => HashSet::new(),
+            Some(sent) if sent.key == session_key => (sent.bundled, sent.full.clone()),
+            _ => (false, HashSet::new()),
         }
     }
 
@@ -2100,7 +2150,7 @@ impl MemoryService {
         let Some(context) = self.agent_context(&request.thread_id).await? else {
             return Ok(None);
         };
-        let already = self.already_sent(&request.thread_id, &request.session_key);
+        let (bundled, already) = self.already_sent(&request.thread_id, &request.session_key);
         let core_budget = rein_memory::budget::clamp_to_window(
             settings.core_budget_tokens,
             request.context_window,
@@ -2111,11 +2161,18 @@ impl MemoryService {
                 .min(rein_memory::budget::RELEVANT_MAX_TOKENS),
             request.context_window,
         );
+        // Core goes with the session's initial bundle only (DESIGN §3.6): a
+        // note that did not fit then waits for the next session key, so a
+        // later prompt never repacks what is left.
         // Secret path 8: a final check per note before it can reach a model.
-        let core = self.clean_for_model(self.store.core_candidates(&context.access, 50).await?);
+        let core = if bundled {
+            Vec::new()
+        } else {
+            self.clean_for_model(self.store.core_candidates(&context.access, 50).await?)
+        };
         // The gated relevant tier (ADR-241). With the tier's default off
         // (DL-23), it goes with a session's first prompt only.
-        let relevant_now = rein_memory::retrieve::RELEVANT_TIER_DEFAULT_ON || already.is_empty();
+        let relevant_now = rein_memory::retrieve::RELEVANT_TIER_DEFAULT_ON || !bundled;
         let relevant = if with_relevant && relevant_now && !request.prompt.trim().is_empty() {
             let (root, cwd_rel) = workspace_scope(&context.project, &request.workspace_path);
             let query = QueryContext {
@@ -2154,6 +2211,7 @@ impl MemoryService {
                 access: &context.access,
                 assembly,
                 already: &already,
+                bundle: !bundled,
                 live: live.as_ref(),
             },
         )
@@ -2185,6 +2243,7 @@ impl MemoryService {
             slots,
             delivery,
             entries,
+            bundle: !bundled,
         }))
     }
 
@@ -2300,13 +2359,11 @@ impl MemoryContextSource for MemoryService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = sessions
                 .entry(prepared.thread_id.clone())
-                .or_insert_with(|| (prepared.session_key.clone(), HashSet::new()));
-            if entry.0 != prepared.session_key {
-                *entry = (prepared.session_key.clone(), HashSet::new());
+                .or_insert_with(|| SessionSent::new(&prepared.session_key));
+            if entry.key != prepared.session_key {
+                *entry = SessionSent::new(&prepared.session_key);
             }
-            for item in &prepared.entries {
-                entry.1.insert((item.memory_id.clone(), item.revision));
-            }
+            entry.record(&prepared);
         }
         self.counters
             .injected
@@ -2428,5 +2485,79 @@ mod rate_tests {
             &thread,
             start + AGENT_WRITE_WINDOW
         ));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn project() -> ProjectIdentity {
+        let dir = std::env::temp_dir();
+        let anchor = rein_memory::project::FileId::of(&dir).expect("the temp dir exists");
+        rein_memory::project::identify(
+            "host",
+            &dir.display().to_string(),
+            Probe::Folder {
+                canonical: dir.clone(),
+                anchor,
+            },
+            None,
+        )
+        .expect("a folder identity")
+    }
+
+    fn prepared(bundle: bool, entries: &[(&str, u32, MemoryTier)]) -> PreparedMemory {
+        PreparedMemory {
+            thread_id: ThreadId::new("th_s"),
+            session_key: "k1".into(),
+            generation: 1,
+            settings_epoch: 0,
+            store_generation: 0,
+            project: Arc::new(project()),
+            slots: Default::default(),
+            delivery: MemoryDelivery::Prompt,
+            entries: entries
+                .iter()
+                .map(|(id, revision, tier)| super::super::inject::PreparedEntry {
+                    memory_id: MemoryId::new(*id),
+                    revision: *revision,
+                    tier: *tier,
+                    tokens: 1,
+                    reasons: Vec::new(),
+                })
+                .collect(),
+            bundle,
+        }
+    }
+
+    #[test]
+    fn a_title_is_not_a_delivery_and_a_withdrawal_settles_when_shown_again() {
+        let mut sent = SessionSent::new("k1");
+        sent.record(&prepared(
+            true,
+            &[("mem_core", 1, MemoryTier::Core), ("mem_title", 3, MemoryTier::Index)],
+        ));
+        assert!(sent.bundled);
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 1)));
+        // The title can still go in full as a relevant match.
+        assert!(!sent.full.contains(&(MemoryId::new("mem_title"), 3)));
+
+        // Withdrawn, shown again, withdrawn again: each withdrawal counts.
+        sent.record(&prepared(false, &[("mem_core", 0, MemoryTier::Update)]));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+        assert!(!sent.full.contains(&(MemoryId::new("mem_core"), 1)));
+        sent.record(&prepared(false, &[("mem_core", 2, MemoryTier::Relevant)]));
+        assert!(!sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 2)));
+        sent.record(&prepared(false, &[("mem_core", 0, MemoryTier::Update)]));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+    }
+
+    #[test]
+    fn a_block_without_the_bundle_does_not_mark_the_session_bundled() {
+        let mut sent = SessionSent::new("k1");
+        sent.record(&prepared(false, &[("mem_rel", 1, MemoryTier::Relevant)]));
+        assert!(!sent.bundled);
     }
 }

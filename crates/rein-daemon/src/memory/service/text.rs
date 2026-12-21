@@ -487,6 +487,15 @@ impl MemoryService {
         if !settings.enabled {
             return Ok(skipped(MemoryPreviewSkip::MemoryOff, None));
         }
+        // A `/` prompt carries no memory slot at all (the bundle defers to the
+        // next plain prompt), so the preview shows nothing rather than a
+        // bundle that could never be sent.
+        if slash_command {
+            return Ok(MemoryPreview {
+                skipped: None,
+                ..skipped(MemoryPreviewSkip::MemoryOff, None)
+            });
+        }
         let path = match (
             workspace_path.filter(|path| !path.trim().is_empty()),
             project_id,
@@ -596,6 +605,7 @@ impl MemoryService {
                 access: &access,
                 assembly,
                 already: &already,
+                bundle: true,
                 live: live.as_ref(),
             },
         )

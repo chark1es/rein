@@ -3006,6 +3006,25 @@ async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
             assert!(sent.contains(block), "{block}\nnot in\n{sent}");
         }
     }
+
+    // A `/` prompt carries no memory slot, so its preview shows none, even
+    // with core notes in place.
+    let MemoryTextOutcome::Preview { preview } = text(
+        &mut client,
+        MemoryTextAction::Preview {
+            workspace_path: Some(work.path().display().to_string()),
+            project_id: None,
+            prompt: "/compact zebra deploys".into(),
+        },
+    )
+    .await
+    else {
+        panic!("not a preview");
+    };
+    assert!(preview.slash_command);
+    assert_eq!(preview.skipped, None);
+    assert!(preview.core.is_empty() && preview.index.is_empty() && preview.relevant.is_empty());
+    assert!(preview.text.is_empty());
     daemon.stop().await;
 }
 
@@ -3358,5 +3377,50 @@ async fn the_memory_nudge_is_not_sent_to_a_thread_whose_project_is_excluded() {
     let sent = last_stripped(&daemon.fakes.codex_prompts);
     assert!(!sent.contains("<rein_note>"), "{sent}");
     assert!(sent.ends_with("fourth"), "{sent}");
+    daemon.stop().await;
+}
+
+// ----- final council fixes (area B) ------------------------------------------
+
+/// Core goes with a session key's initial bundle only: a core note that
+/// did not fit then waits for the next session key instead of riding on
+/// an unrelated later prompt (DESIGN §3.6).
+#[tokio::test]
+async fn core_that_did_not_fit_waits_for_the_next_session_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                core_budget_tokens: Some(100),
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .expect("a small core budget");
+    // Each entry is about 70 tokens: one fits in 100, two do not.
+    let body = "keep the release notes short and plain ".repeat(5);
+    for title in ["Alpha preference", "Beta preference"] {
+        client
+            .create_memory(MemoryDraft {
+                body: body.clone(),
+                ..global_draft(title)
+            })
+            .await;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    client.send_message(&thread, "second question").await;
+    let sent = stripped(&daemon.fakes.codex_prompts);
+    let packed = ["Alpha preference", "Beta preference"]
+        .iter()
+        .filter(|title| sent[0].contains(*title))
+        .count();
+    assert_eq!(packed, 1, "{}", sent[0]);
+    assert_eq!(sent[1], "second question", "no leftover core mid-session");
     daemon.stop().await;
 }

@@ -234,8 +234,7 @@ fn judge(memory: &Memory, seen: &Shown, now: DateTime<Utc>, live: &dyn LiveSecre
     let left_core = seen.delivered == Some(MemoryTier::Core) && !core_eligible(memory, now);
     // A note that now holds a secret is never repeated, not even to retract
     // its words.
-    let secret = rein_core::secrets::check(&memory.title, live).is_some()
-        || rein_core::secrets::check(&memory.body, live).is_some();
+    let secret = crate::secrets::memory_holds_secret(memory, live);
     if gone || left_core || secret {
         Judged::Withdrawn
     } else if memory.revision > seen.revision {
