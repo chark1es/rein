@@ -307,6 +307,8 @@ impl Client {
                 thread_id: thread_id.clone(),
                 since_seq: 0,
                 skip_summaries: false,
+                tail_turns: None,
+                before_seq: None,
             })
             .await
             .expect("get thread");
