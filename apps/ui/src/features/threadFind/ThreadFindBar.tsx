@@ -2,6 +2,7 @@ import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
 import { loadEarlierUntil, useApp } from "@/lib/store/appStore";
@@ -61,6 +62,8 @@ export function ThreadFindBar({
   const { t } = useTranslation("thread");
   const find = useThreadFind();
   const open = find.open && find.threadId === threadId;
+  // The floating notices move under the bar.
+  useRootFlag("thread-find", open);
   const input = useRef<HTMLInputElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [index, setIndex] = useState(-1);

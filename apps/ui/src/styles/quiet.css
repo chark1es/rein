@@ -12719,8 +12719,9 @@ button.q-upd-notes {
   width: calc(100% - 2rem + 16px);
   max-height: calc(100% - 3.25rem + 8px);
 }
-/* Find in thread takes that spot: the notices sit under it. */
-:is(.q-pane-host, .q-ph-content):has(.q-find) > .q-notice-float {
+/* Find in thread takes that spot: the notices sit under it. (Attributes
+   from React, not a :has() over the stream: streamRestyle.sweep.test.ts.) */
+:root[data-thread-find] .q-notice-float {
   top: calc(var(--header-height) + 42px);
   max-height: calc(100% - var(--header-height) - 42px);
 }
@@ -12753,13 +12754,10 @@ button.q-upd-notes {
   top: calc(var(--header-height) + 152px);
   max-height: calc(100% - var(--header-height) - 152px);
 }
-/* The harness switch and the phone's sheets opened inside the pane sit in
-   its stacking context, under this card whatever their z-index: it steps
-   aside while one is open. (Opened from the command palette they draw
-   outside the pane, above it.) Scoped to the pane, never the app's root
-   (hasScope.test.ts). */
-:is(.q-pane-host, .q-ph-content):has(:is(.q-switch-scrim, .q-ph-scrim, .q-ph-sheet))
-  > .q-notice-float {
+/* The harness switch and the phone's sheets open inside the pane, in its
+   stacking context, under this card whatever their z-index: it steps aside
+   while one is open (`useRootFlag("pane-modal")`). */
+:root[data-pane-modal] .q-notice-float {
   display: none;
 }
 .q-device-notice {

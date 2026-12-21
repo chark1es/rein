@@ -14,6 +14,7 @@ import { catalogKey, useModels } from "@/features/models/modelStore";
 import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
 import type { HarnessKind, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useRootFlag } from "@/hooks/use-root-flag";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
@@ -298,6 +299,8 @@ export function HarnessSwitchSheet({
 }) {
   const { t } = useTranslation(["thread", "common"]);
   const isPhone = useIsPhone();
+  // Opened in the pane it sits under the floating notices: they step aside.
+  useRootFlag("pane-modal");
   const sheet = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     // Modal: take focus so a `/` command that opened it does not edit the
