@@ -164,7 +164,10 @@ transaction as every change of a note, layer or project record: inserts, updates
 a hard delete (the delete trigger keeps the note's sync state, and the tombstone trigger moves it
 onto the tombstone, DL-59), a conflict link (WP01 writes both sides without a revision bump; both
 enqueue), a registry revision bump, and a row becoming syncable (`local_only` cleared, a note moved
-onto a `git:` project, a fork split). A crash between a write and its push loses nothing. The
+onto a `git:` project, a fork split). A synced note that stops syncing (made `local_only`, moved
+onto a `path:` project) is enqueued too (`0008_vault_unsync.sql`): its push is a delete on the
+synced revision, so the other computers drop it, and once that is acked the row here is `local`
+and sends nothing more; pulled records for it only move its revision. A crash between a write and its push loses nothing. The
 outbox is keyed by logical id because a computer without the key cannot compute record ids yet;
 the base revision is read from the row when it is pushed.
 

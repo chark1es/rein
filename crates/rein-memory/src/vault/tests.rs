@@ -1185,3 +1185,116 @@ async fn a_vault_reset_seeds_everything_again() {
     let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
     assert_eq!(out[0].base_rev, 0);
 }
+
+/// A note that already synced and is then kept on one computer (local only)
+/// is deleted on the others: its delete goes out on the synced revision, the
+/// row stays here, nothing more is sent for it, and nothing pulled later
+/// brings another computer's text back or drops it here.
+#[tokio::test]
+async fn a_synced_note_made_local_only_is_deleted_elsewhere_and_kept_here() {
+    let (a, b) = (machine().await, machine().await);
+    let relay = &mut Relay::default();
+    let m = a
+        .insert(
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Mine",
+                "shared for now",
+                true,
+            ),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    sync(&b, relay, "dev_b").await;
+    assert!(
+        b.get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let shared = relay
+        .slots
+        .get(&("memory".to_owned(), m.id.as_str().to_owned()))
+        .expect("the synced record")
+        .plaintext
+        .clone();
+
+    a.update(
+        &m.id,
+        Change {
+            local_only: Some(true),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    let delete = out
+        .iter()
+        .find(|o| o.logical_id == m.id.as_str())
+        .expect("a delete for the note");
+    assert!(delete.deleted);
+    assert_eq!(delete.base_rev, 1);
+    let acked = relay.push("dev_a", out);
+    a.vault_acked(ACCOUNT, &acked).await.unwrap();
+    assert_eq!(waiting(&a).await, 0);
+    let kept = a
+        .get(&m.id, &crate::Access::Everything)
+        .await
+        .unwrap()
+        .expect("kept on this computer");
+    assert!(kept.local_only);
+
+    // The other computer drops it, and its tombstone refuses it again.
+    sync(&b, relay, "dev_b").await;
+    assert!(
+        b.get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        count(
+            &b,
+            "SELECT COUNT(*) FROM memory_tombstones WHERE rid IS NOT NULL"
+        )
+        .await,
+        1
+    );
+
+    // An edit here sends nothing.
+    a.update(
+        &m.id,
+        Change {
+            body: Some("edited here".into()),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+
+    // Another computer brings the shared text back to life, and a replayed
+    // pull runs everything again: this computer keeps its own note as it is.
+    relay.put(VaultKind::Memory, m.id.as_str(), false, shared);
+    a.vault_reset_cursor(ACCOUNT).await.unwrap();
+    pull(&a, relay).await;
+    let kept = a
+        .get(&m.id, &crate::Access::Everything)
+        .await
+        .unwrap()
+        .expect("still kept here");
+    assert!(kept.local_only);
+    assert_eq!(kept.body, "edited here");
+    assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+}

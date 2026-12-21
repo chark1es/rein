@@ -18699,8 +18699,10 @@ secret or another account's data on the wire.
 
 **Consequences.** Offline edits never lose data and never ping-pong. The relay can withhold but
 not roll a computer back. A conflict on a note leaves review work only on the computer that lost
-the race. A note synced and later made `local_only` stays on the other computers as it was (no
-delete is sent). Rows of another account are invisible to sync until copied in, and a project
+the race. A note synced and later made `local_only`, or moved onto a `path:` project, is deleted on
+the other computers: `0008_vault_unsync.sql` enqueues it, the push sends its delete on the synced
+revision, and this computer keeps the row, which from then on only learns revisions (a pulled edit
+or delete never changes or removes it). Syncing it again is an undelete on that revision. Rows of another account are invisible to sync until copied in, and a project
 record of the same repository under two accounts converges as one record per account. Memory
 records skipped while memory was off are pulled again when it is turned on. `docs/sync-vault.md`,
 `docs/memory.md`, `docs/instructions.md`, `PRIVACY.md`.

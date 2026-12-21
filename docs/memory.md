@@ -55,7 +55,8 @@ Notes sync only on computers where memory is on. What changes:
   lists it for review. A note that holds one is never sent.
 - `local_only` notes, legacy thread notes, notes of `path:` projects and proposals never sync, and
   neither do anchors, search text, counters, injections, revisions or evidence. Turning
-  `local_only` off, or moving notes onto a repository project, sends them.
+  `local_only` off, or moving notes onto a repository project, sends them. Turning it on for a note
+  that already synced deletes it on the other computers and keeps it on this one.
 
 Writes go one at a time. Each one takes SQLite's write lock as it starts (`BEGIN IMMEDIATE`), so
 a write that finds the lock held, by a write that just failed and is still being rolled back or by

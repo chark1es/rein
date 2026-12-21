@@ -234,6 +234,8 @@ struct SyncCols {
     rev: u64,
     base: Option<String>,
     account: Option<String>,
+    /// `sync_state` (notes only; empty where it is not read).
+    state: String,
 }
 
 /// A local tombstone's sync state (the newest for an id).
@@ -284,7 +286,7 @@ async fn local_note(
          accepted, local_only, proposal_json IS NOT NULL AS proposal, superseded_by, \
          conflicts_with, valid_to, source_harness, source_thread_id IS NOT NULL AS has_thread, \
          origin_model, origin_device, created_at, updated_at, last_used_at, content_hash, \
-         sync_rev, sync_json, vault_account FROM memories WHERE id = ?",
+         sync_rev, sync_json, vault_account, sync_state FROM memories WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -324,6 +326,7 @@ async fn local_note(
         rev: rev_of(row.get("sync_rev")),
         base: row.get("sync_json"),
         account: row.get("vault_account"),
+        state: row.get("sync_state"),
     };
     Ok(Some((note, sync)))
 }
@@ -503,7 +506,7 @@ async fn prepare_memory(
             return Ok(Prepared::Drop);
         }
         let Ok(record) = codec::memory_record(&note) else {
-            return Ok(Prepared::Drop);
+            return Ok(unsynced_delete(&note, &sync));
         };
         if let Some(kind) = secret_in(codec::memory_texts(&record), live) {
             return Ok(Prepared::Held(HoldReason::Secret(kind)));
@@ -543,6 +546,46 @@ async fn prepare_memory(
         true,
         codec::canonical(&deleted),
     ))
+}
+
+/// A note that synced before and no longer does (made local only, moved
+/// onto a path: project): the other computers drop it, by a delete on its
+/// synced revision under the scope they know it by. This computer keeps the
+/// row; once the delete is acked the row is `local` and sends nothing more.
+fn unsynced_delete(note: &LocalNote, sync: &SyncCols) -> Prepared {
+    if sync.rev == 0 || sync.state == "local" {
+        return Prepared::Drop;
+    }
+    let known = sync
+        .base
+        .as_deref()
+        .and_then(|json| codec::decode_memory(json.as_bytes()).ok());
+    let (scope_kind, scope_id) = match &known {
+        Some(record) => (
+            record.scope.clone(),
+            record
+                .project_id
+                .clone()
+                .unwrap_or_else(|| "global".to_owned()),
+        ),
+        None => (note.scope_kind.clone(), note.scope_id.clone()),
+    };
+    match codec::memory_deleted(
+        &note.id,
+        &note.content_hash,
+        &scope_kind,
+        &scope_id,
+        DeletedBy::Person,
+    ) {
+        Ok(deleted) => ready(
+            VaultKind::Memory,
+            &note.id,
+            sync.rev,
+            true,
+            codec::canonical(&deleted),
+        ),
+        Err(_) => Prepared::Drop,
+    }
 }
 
 async fn prepare_prompt(
@@ -628,6 +671,7 @@ async fn local_project(
         rev: rev_of(row.get("sync_rev")),
         base: row.get("sync_base_json"),
         account: row.get("vault_account"),
+        ..SyncCols::default()
     };
     let revision = u32::try_from(row.get::<i64, _>("revision")).unwrap_or(1);
     Ok(Some((record, sync, revision)))
@@ -956,6 +1000,19 @@ impl MemoryStore {
                          WHERE id = ?",
                     )
                     .bind(&ack.rid)
+                    .bind(rev)
+                    .bind(account)
+                    .bind(&out.logical_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(store_error)?;
+                    // A note kept here that stopped syncing: deleted on the
+                    // other computers now, this computer's own from here on.
+                    // A later undelete (syncing again) goes on this revision.
+                    sqlx::query(
+                        "UPDATE memories SET sync_rev = ?, sync_state = 'local', sync_json = NULL, \
+                         vault_account = ? WHERE id = ?",
+                    )
                     .bind(rev)
                     .bind(account)
                     .bind(&out.logical_id)
@@ -1908,6 +1965,7 @@ async fn local_layer(
             rev: rev_of(row.get("sync_rev")),
             base: row.get("sync_base_json"),
             account: row.get("vault_account"),
+            ..SyncCols::default()
         },
     }))
 }
