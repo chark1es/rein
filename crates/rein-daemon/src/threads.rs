@@ -4276,6 +4276,106 @@ impl Drop for RestoreReservation {
 }
 
 impl Inner {
+    /// Completes a native fork's copy of its source's memory deliveries
+    /// (ADR-243, council B7): the marker the fork was written with names
+    /// the source, its conversation start and the copied turns. The copy is
+    /// idempotent, so it runs right after the fork, again at startup and
+    /// before every prompt that reads memory while the marker stands, and
+    /// the marker clears only once a copy completed (every delivery of the
+    /// source settled and written). A restart, a stalled recording or a
+    /// failed copy therefore never leaves a fork that misses a withdrawal.
+    ///
+    /// A fork of a fork copies from its source's rows, so the copies its
+    /// lineage still owes run first, oldest first, and this one waits while
+    /// any of them stands.
+    async fn inherit_memory(&self, handle: &ThreadHandle) {
+        /// Forks are rarely nested deeper; a longer chain finishes on a
+        /// later attempt.
+        const LINEAGE: usize = 16;
+        if self.memory.get().is_none() {
+            return;
+        }
+        let mut chain = vec![Arc::clone(handle)];
+        while chain.len() < LINEAGE {
+            let source = {
+                let record = chain[chain.len() - 1].lock().await;
+                match &record.meta.instructions.memory_inherit {
+                    Some(pending) => pending.source.clone(),
+                    None => break,
+                }
+            };
+            let Some(source) = self.threads.lock().await.get(source.as_str()).cloned() else {
+                break;
+            };
+            let owes = source.lock().await.meta.instructions.memory_inherit.is_some();
+            if !owes {
+                break;
+            }
+            chain.push(source);
+        }
+        for fork in chain.iter().rev() {
+            if !self.inherit_memory_once(fork).await {
+                return;
+            }
+        }
+    }
+
+    /// Runs [`Self::inherit_memory`] for every restored fork that still
+    /// owes its copy.
+    async fn inherit_pending_forks(&self) {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let owes = handle.lock().await.meta.instructions.memory_inherit.is_some();
+            if owes {
+                self.inherit_memory(&handle).await;
+            }
+        }
+    }
+
+    /// One fork's copy ([`Self::inherit_memory`]): `true` once it holds no
+    /// marker any more.
+    async fn inherit_memory_once(&self, handle: &ThreadHandle) -> bool {
+        let (thread_id, pending) = {
+            let record = handle.lock().await;
+            match &record.meta.instructions.memory_inherit {
+                Some(pending) => (record.meta.thread_id.clone(), pending.clone()),
+                None => return true,
+            }
+        };
+        let Some(memory) = self.memory.get() else {
+            return false;
+        };
+        let complete = memory
+            .inherit_deliveries(
+                &pending.source,
+                &thread_id,
+                pending.since,
+                &pending.turns,
+                pending.untagged_until,
+            )
+            .await;
+        if !complete {
+            return false;
+        }
+        let mut record = handle.lock().await;
+        // A conversation replaced meanwhile owes nothing inherited; a marker
+        // set again since is another copy's.
+        if record.meta.instructions.memory_inherit.as_ref() != Some(&pending) {
+            return record.meta.instructions.memory_inherit.is_none();
+        }
+        record.meta.instructions.memory_inherit = None;
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+            // Still set on disk: the next startup copies again, adding
+            // nothing twice.
+            tracing::warn!(
+                %error,
+                thread = %record.meta.thread_id,
+                "could not record a fork's finished memory copy"
+            );
+        }
+        true
+    }
+
     /// Records a prompt's instruction slot once the harness took it, and
     /// tells the thread once when a layer had to be left out.
     async fn instructions_delivered(
@@ -7624,6 +7724,12 @@ impl ThreadManager {
     /// exactly as they were sent.
     pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
         let _ = self.inner.memory.set(source);
+        // A native fork whose copy of its source's deliveries a restart cut
+        // short finishes it now, before anyone prompts it (council B7).
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(&self.inner);
+            runtime.spawn(async move { inner.inherit_pending_forks().await });
+        }
     }
 
     /// Attaches the person's instruction layers (ADR-242).
@@ -10483,7 +10589,19 @@ impl ThreadManager {
             // it starts with what that conversation was given (ADR-243); a
             // handoff fork starts a new one.
             instructions: if native_fork {
-                bundle::forked_delivery(&meta.instructions)
+                let mut delivery = bundle::forked_delivery(&meta.instructions);
+                // Written with the fork's own row (council B7): until the copy
+                // of the source's deliveries completes, the marker stands, and
+                // a restart or a stalled copy is retried, never forgotten.
+                if self.inner.memory.get().is_some() {
+                    delivery.memory_inherit = Some(crate::instructions::MemoryInheritance {
+                        source: meta.thread_id.clone(),
+                        since: meta.instructions.conversation_since,
+                        turns: conversation_turns,
+                        untagged_until: last_active,
+                    });
+                }
+                delivery
             } else {
                 Default::default()
             },
@@ -10856,17 +10974,11 @@ impl ThreadManager {
         // conversation. Membership is each delivery's turn, never the last
         // copied item's time: a turn interrupted right after the harness
         // took its prompt ends on that prompt, and its delivery is recorded
-        // later (final council B7).
-        if native_fork && let Some(memory) = self.inner.memory.get() {
-            memory
-                .inherit_deliveries(
-                    &meta.thread_id,
-                    &thread_id,
-                    meta.instructions.conversation_since,
-                    &conversation_turns,
-                    last_active,
-                )
-                .await;
+        // later (final council B7). The fork's row carries the copy's
+        // marker, so a copy this cannot finish is completed later
+        // ([`Inner::inherit_memory`]).
+        if native_fork {
+            self.inner.inherit_memory(&handle).await;
         }
         Ok(ForkedThread { thread_id, summary })
     }
@@ -20101,7 +20213,6 @@ impl Inner {
         // and off the async workers (ADR-125).
         let workspace_facts =
             probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
-
         for mut meta in metas {
             if let Some(reading) = &meta.context
                 && let Some(window) = reading.window
@@ -23254,6 +23365,14 @@ impl Inner {
                 }
             }
         };
+        // A native fork whose copy of its source's deliveries is unfinished
+        // completes it first (council B7), so the withdrawals this prompt
+        // owes include what the copied turns were shown. A copy that still
+        // cannot finish keeps its marker and is tried again; it never holds
+        // the prompt longer than the copy's own wait.
+        if memory_request.is_some() {
+            self.inherit_memory(&handle).await;
+        }
         // Keyword retrieval only, under the turn's one deadline: a slow or
         // failing memory store leaves the prompt exactly as the person sent
         // it.
@@ -29855,6 +29974,7 @@ mod tests {
     mod compaction;
     mod context;
     mod extras;
+    mod fork_memory;
     mod goals;
     mod groups;
     mod idempotent_actions;

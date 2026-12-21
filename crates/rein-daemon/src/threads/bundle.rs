@@ -216,6 +216,9 @@ pub(super) fn forked_delivery(source: &InstructionDelivery) -> InstructionDelive
         update_sent: None,
         // A block the source's process holds unsent is its own.
         staged_fp: None,
+        staged_launch: None,
+        // The fork sets its own copy of the source's deliveries.
+        memory_inherit: None,
         // The source's own journal holds the record, and the fork's first
         // compaction supersedes it (ADR-245); a nudge is the source's.
         checkpoint_owed: None,

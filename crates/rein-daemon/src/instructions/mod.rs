@@ -120,6 +120,31 @@ pub struct InstructionDelivery {
     /// channel that delivers at launch. Bound to the process, never stored.
     #[serde(skip)]
     pub staged_launch: Option<bool>,
+    /// A native fork's copy of what its source's conversation was shown
+    /// that has not completed yet (council B7). Written with the fork's own
+    /// row, so a restart, a stalled recording or a failed copy leaves it
+    /// here; the copy is retried at startup and before every prompt that
+    /// reads memory, and the marker clears only when a copy succeeded.
+    /// Cleared with the conversation: a fresh one owes nothing inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_inherit: Option<MemoryInheritance>,
+}
+
+/// What a native fork inherits of its source's memory deliveries (ADR-243,
+/// council B7): the rows of the source's conversation (since `since`) that
+/// belong to the copied turns, the withdrawal lines among them, and an
+/// untagged row only when it is no later than `untagged_until`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryInheritance {
+    /// The thread forked from.
+    pub source: rein_protocol::ThreadId,
+    /// When the source's provider conversation started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<Utc>>,
+    /// The source's turns through the fork point.
+    pub turns: Vec<rein_protocol::TurnId>,
+    /// The last copied record's time.
+    pub untagged_until: chrono::DateTime<Utc>,
 }
 
 /// An update sent within one session.
