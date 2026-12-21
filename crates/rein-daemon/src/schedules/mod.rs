@@ -1232,7 +1232,10 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
     ) -> Result<Option<rein_protocol::ThreadId>, String> {
-        let place = Arc::clone(&self.inner.start_places).acquire_owned().await.ok();
+        let place = Arc::clone(&self.inner.start_places)
+            .acquire_owned()
+            .await
+            .ok();
         let start = self.start_thread(task, prompt);
         tokio::pin!(start);
         tokio::select! {

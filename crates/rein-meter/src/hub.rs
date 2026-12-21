@@ -1065,7 +1065,10 @@ mod tests {
             .saturating_add(report.totals.output_tokens);
         assert_eq!(from_report, 2 * 107, "the deduped proxy row is not counted");
         let before = store.usage_rows_read_for_tests();
-        assert_eq!(hub.thread_tokens("th_budget").await.expect("tokens"), from_report);
+        assert_eq!(
+            hub.thread_tokens("th_budget").await.expect("tokens"),
+            from_report
+        );
         assert_eq!(
             store.usage_rows_read_for_tests(),
             before,

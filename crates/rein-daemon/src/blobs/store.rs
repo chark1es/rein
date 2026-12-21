@@ -2078,7 +2078,10 @@ mod tests {
         assert_eq!(wide.mime, "image/png");
         assert!(!wide.has_thumbnail);
         assert!(!store.thumbnail_path(&wide.id).exists());
-        assert!(store.blob_path(&wide.id).is_file(), "the image itself is kept");
+        assert!(
+            store.blob_path(&wide.id).is_file(),
+            "the image itself is kept"
+        );
     }
 
     #[tokio::test]

@@ -16962,10 +16962,7 @@ impl ThreadManager {
     pub async fn metered_tokens(&self, thread_id: &ThreadId) -> Option<u64> {
         // Summed in the ledger: a subagent budget check never loads the
         // thread's usage rows.
-        self.meter()?
-            .thread_tokens(thread_id.as_str())
-            .await
-            .ok()
+        self.meter()?.thread_tokens(thread_id.as_str()).await.ok()
     }
 
     /// Known limits plus the auto-resume policy.

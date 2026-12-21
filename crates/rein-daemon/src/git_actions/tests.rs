@@ -426,7 +426,9 @@ fn a_path_limited_commit_ignores_a_change_staged_elsewhere() {
 
 #[test]
 fn path_batches_keep_every_path_in_order_and_each_run_fits_a_command_line() {
-    let paths: Vec<String> = (0..2_000).map(|index| format!("src/{index:05}/{}.rs", "n".repeat(40))).collect();
+    let paths: Vec<String> = (0..2_000)
+        .map(|index| format!("src/{index:05}/{}.rs", "n".repeat(40)))
+        .collect();
     let batches = path_batches(Some(paths.as_slice()));
     assert!(batches.len() > 1, "a big selection is split");
     let mut joined = Vec::new();
@@ -439,7 +441,11 @@ fn path_batches_keep_every_path_in_order_and_each_run_fits_a_command_line() {
     assert_eq!(joined, paths);
 
     // One path longer than a whole run still goes, on its own.
-    let long = vec!["a".to_owned(), "x".repeat(PATHS_PER_COMMAND_LINE + 10), "b".to_owned()];
+    let long = vec![
+        "a".to_owned(),
+        "x".repeat(PATHS_PER_COMMAND_LINE + 10),
+        "b".to_owned(),
+    ];
     let batches = path_batches(Some(long.as_slice()));
     assert_eq!(batches.len(), 3);
     assert_eq!(path_batches(None), vec![None]);
@@ -449,9 +455,11 @@ fn path_batches_keep_every_path_in_order_and_each_run_fits_a_command_line() {
     assert!(push_pathspecs(&mut args, Some(small.as_slice()), ".").is_none());
     assert_eq!(args, ["add", "--", "a.txt"]);
     let mut args = vec!["add"];
-    let input =
-        push_pathspecs(&mut args, Some(paths.as_slice()), ".").expect("stdin pathspecs");
-    assert_eq!(args, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+    let input = push_pathspecs(&mut args, Some(paths.as_slice()), ".").expect("stdin pathspecs");
+    assert_eq!(
+        args,
+        ["add", "--pathspec-from-file=-", "--pathspec-file-nul"]
+    );
     assert_eq!(input.iter().filter(|byte| **byte == 0).count(), paths.len());
 }
 
@@ -465,7 +473,11 @@ fn a_huge_selection_commits_exactly_the_named_files() {
     #[cfg(windows)]
     let (count, folder, pad) = (1_200, "src/feature".to_owned(), 40);
     #[cfg(not(windows))]
-    let (count, folder, pad) = (3_600, format!("{}/{}", "d".repeat(200), "e".repeat(200)), 230);
+    let (count, folder, pad) = (
+        3_600,
+        format!("{}/{}", "d".repeat(200), "e".repeat(200)),
+        230,
+    );
     let mut paths = Vec::with_capacity(count + 1);
     for index in 0..count {
         let path = format!("{folder}/{index:05}-{}.txt", "x".repeat(pad));
@@ -486,12 +498,18 @@ fn a_huge_selection_commits_exactly_the_named_files() {
     let result = commit_blocking(repo.path(), "Many files", true, Some(&paths)).expect("commit");
     assert_eq!(repo.head(), result.commit);
     let committed = repo.git(&["show", "--name-only", "--format=", "-z", "HEAD"]);
-    let mut committed: Vec<&str> = committed.split('\0').filter(|path| !path.is_empty()).collect();
+    let mut committed: Vec<&str> = committed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
     committed.sort_unstable();
     let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
     expected.sort_unstable();
     assert_eq!(committed.len(), expected.len());
-    assert!(committed == expected, "exactly the named files were committed");
+    assert!(
+        committed == expected,
+        "exactly the named files were committed"
+    );
     assert_eq!(result.status.unstaged.paths, vec!["b.txt".to_owned()]);
     assert_eq!(result.status.untracked.paths, vec!["i.tsx".to_owned()]);
 }

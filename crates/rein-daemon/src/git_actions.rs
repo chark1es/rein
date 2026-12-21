@@ -809,17 +809,9 @@ fn worktree_bytes(
 /// A long write (ADR-208): only `budget` bounds it, shared with the rest of
 /// the request, and a hook's leftover process holding git's output does not
 /// turn a commit that landed into a failure.
-fn git_write(
-    workspace: &Path,
-    args: &[&str],
-    retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
-    recheck: impl FnMut() -> Result<(), GitActionError>,
-    budget: &CommitBudget,
-) -> Result<String, GitActionError> {
-    git_write_input(workspace, args, None, retry_on, recheck, budget)
-}
-
-/// [`git_write`] with bytes on git's stdin (each try gets them again).
+///
+/// `input`, when given, goes to git's stdin on each try (pathspecs read with
+/// `--pathspec-from-file=-`).
 fn git_write_input(
     workspace: &Path,
     args: &[&str],
@@ -2573,7 +2565,10 @@ fn commit_input_blocking(
         // dump counts `+1`. The read keeps only what the message can use and
         // drains the rest without holding it; batches stop once it is full.
         let mut patch = Vec::new();
-        for batch in path_batches(Some(plan.read.as_slice())).into_iter().flatten() {
+        for batch in path_batches(Some(plan.read.as_slice()))
+            .into_iter()
+            .flatten()
+        {
             let room = DIFF_READ_MAX_BYTES.saturating_sub(patch.len());
             if room == 0 {
                 break;
