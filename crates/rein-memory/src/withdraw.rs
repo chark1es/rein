@@ -201,9 +201,15 @@ pub async fn pending(
             // Gone, or out of the thread's reach now (moved to another
             // project): withdrawn, and its text there never shown here.
             (None, _) | (_, None) => Some(Change::Withdrawn),
-            (Some(_), Some(Reach { older: true, .. } | Reach { quarantined: true, .. })) => {
-                Some(Change::Withdrawn)
-            }
+            (
+                Some(_),
+                Some(
+                    Reach { older: true, .. }
+                    | Reach {
+                        quarantined: true, ..
+                    },
+                ),
+            ) => Some(Change::Withdrawn),
             (Some(memory), Some(_)) => match judge(memory, seen, now, live) {
                 Judged::Withdrawn => Some(Change::Withdrawn),
                 Judged::Unchanged => None,
@@ -471,8 +477,8 @@ mod tests {
             &Access::Everything,
             &NoLiveSecrets,
         )
-            .await
-            .unwrap()
+        .await
+        .unwrap()
     }
 
     fn project_access(key: &str) -> Access {
@@ -576,9 +582,7 @@ mod tests {
         let lines = owed(&store, None).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
-            lines
-                .iter()
-                .all(|line| line.change == Change::Withdrawn),
+            lines.iter().all(|line| line.change == Change::Withdrawn),
             "{lines:?}"
         );
     }
@@ -599,23 +603,38 @@ mod tests {
         late.at = fork_point + chrono::TimeDelta::seconds(5);
         let mut stale = record(&after, MemoryTier::Relevant, MemoryDelivery::Prompt);
         stale.at = start - chrono::TimeDelta::seconds(5);
-        store.record_injections(&[stale, early, late]).await.unwrap();
+        store
+            .record_injections(&[stale, early, late])
+            .await
+            .unwrap();
         let child = ThreadId::new("t_fork");
         let copied = store
             .inherit_injections(&ThreadId::new("t1"), &child, Some(start), fork_point)
             .await
             .unwrap();
-        assert_eq!(copied, 1, "only the row inside the conversation and before the fork");
+        assert_eq!(
+            copied, 1,
+            "only the row inside the conversation and before the fork"
+        );
         store.delete(&before.id, &Actor::User).await.unwrap();
         store.delete(&after.id, &Actor::User).await.unwrap();
-        let lines = pending(&store, &child, Some(start), &Access::Everything, &NoLiveSecrets)
-            .await
-            .unwrap();
+        let lines = pending(
+            &store,
+            &child,
+            Some(start),
+            &Access::Everything,
+            &NoLiveSecrets,
+        )
+        .await
+        .unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].memory_id, before.id);
         assert_eq!(lines[0].change, Change::Withdrawn);
         let holders = deliveries(&store, &before.id).await.unwrap();
-        assert!(holders.iter().any(|(thread, _)| *thread == child), "{holders:?}");
+        assert!(
+            holders.iter().any(|(thread, _)| *thread == child),
+            "{holders:?}"
+        );
     }
 
     #[tokio::test]

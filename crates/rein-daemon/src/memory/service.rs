@@ -2562,7 +2562,10 @@ mod session_tests {
         let mut sent = SessionSent::new("k1");
         sent.record(&prepared(
             true,
-            &[("mem_core", 1, MemoryTier::Core), ("mem_title", 3, MemoryTier::Index)],
+            &[
+                ("mem_core", 1, MemoryTier::Core),
+                ("mem_title", 3, MemoryTier::Index),
+            ],
         ));
         assert!(sent.bundled);
         assert!(sent.full.contains(&(MemoryId::new("mem_core"), 1)));

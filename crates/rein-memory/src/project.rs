@@ -1799,15 +1799,10 @@ impl MemoryStore {
             for target in &targets {
                 deleted |= tombstoned(&mut tx, &hash, MemoryScopeKind::Project, target).await?;
                 if duplicate.is_none() && memory.status != MemoryStatus::Archived {
-                    duplicate = live_duplicate(
-                        &mut tx,
-                        &hash,
-                        MemoryScopeKind::Project,
-                        target,
-                        Some(&id),
-                    )
-                    .await?
-                    .filter(|found| found.id != id);
+                    duplicate =
+                        live_duplicate(&mut tx, &hash, MemoryScopeKind::Project, target, Some(&id))
+                            .await?
+                            .filter(|found| found.id != id);
                 }
             }
             if deleted {
@@ -3518,7 +3513,12 @@ mod registry_tests {
                 .unwrap();
         }
         let outcome = store
-            .move_notes(&from, &to, Some(std::slice::from_ref(&newer.id)), &Actor::User)
+            .move_notes(
+                &from,
+                &to,
+                Some(std::slice::from_ref(&newer.id)),
+                &Actor::User,
+            )
             .await
             .unwrap();
         assert_eq!(outcome.moved, 1);

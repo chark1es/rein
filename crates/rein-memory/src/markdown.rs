@@ -809,11 +809,9 @@ impl MemoryStore {
         let read: Option<HashSet<MemoryId>> =
             client.read_ids.map(|ids| ids.iter().cloned().collect());
         let baseline: HashMap<MemoryId, u32> = match (client.read_ids, client.read_revisions) {
-            (Some(ids), Some(revisions)) if ids.len() == revisions.len() => ids
-                .iter()
-                .cloned()
-                .zip(revisions.iter().copied())
-                .collect(),
+            (Some(ids), Some(revisions)) if ids.len() == revisions.len() => {
+                ids.iter().cloned().zip(revisions.iter().copied()).collect()
+            }
             _ => HashMap::new(),
         };
         let mut tx = self.begin_write().await?;

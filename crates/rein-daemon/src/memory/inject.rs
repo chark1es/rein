@@ -269,8 +269,7 @@ pub async fn finish(
         bundle: first_of_session,
         live,
     } = input;
-    let owed: Vec<withdraw::Withdrawal> =
-        withdraw::pending(store, &request.thread_id, request.since, access, live)
+    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, access, live)
             .await?
             .into_iter()
             // Already sent in this session key, before its row was written.
@@ -334,8 +333,7 @@ pub async fn finish(
         let mut exclude = picked.clone();
         exclude.extend(replaced.iter().cloned());
         // The one selector Try a prompt and the eval measure (DL-24).
-        let titles: Vec<(MemoryId, u32, String)> =
-            rein_memory::retrieve::title_index(store, access, &exclude)
+        let titles: Vec<(MemoryId, u32, String)> = rein_memory::retrieve::title_index(store, access, &exclude)
                 .await?
                 .into_iter()
                 .take(TITLE_INDEX_MAX as usize)

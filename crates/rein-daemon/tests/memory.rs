@@ -3560,13 +3560,7 @@ async fn a_value_that_became_a_live_secret_never_comes_back_out_of_a_tool() {
     assert!(!found.contains(held.id.as_str()), "{found}");
     assert!(found.contains(cleaned.id.as_str()), "{found}");
 
-    let got = call(
-        &url,
-        &token,
-        "memory_get",
-        json!({"ref": held.id.as_str()}),
-    )
-    .await;
+    let got = call(&url, &token, "memory_get", json!({"ref": held.id.as_str()})).await;
     assert!(!got.to_string().contains(&value), "{got}");
     assert!(tool_failed(&got).contains("held back"), "{got}");
 
