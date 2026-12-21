@@ -76,6 +76,10 @@ const socks = vi.hoisted(() => ({
   polls: new Map<number, (events: unknown[]) => void>(),
   /** When set, `forward_socks` answers only once the test lets it. */
   hold: null as Promise<void> | null,
+  /** The port each key's listener last had, as the shell keeps it. */
+  ports: new Map<string, number>(),
+  /** A lost listener's old port is taken: a free one (a Mac) or none (Windows). */
+  taken: null as "move" | "fail" | null,
 }));
 
 /** Hands `events` to listener `forward`'s poll, as `forward_next` would. */
@@ -93,11 +97,15 @@ function socksBridge() {
       if (socks.hold) await socks.hold;
       let id = socks.ids.get(key);
       if (id === undefined) {
+        const last = socks.ports.get(key);
+        if (last !== undefined && socks.taken === "fail") throw new Error("port taken");
         socks.nextId += 1;
         id = socks.nextId;
         socks.ids.set(key, id);
+        // Made again on its old port when that is free.
+        socks.ports.set(key, last !== undefined && socks.taken !== "move" ? last : 41000 + id);
       }
-      return { forward: id, port: 41000 + id };
+      return { forward: id, port: socks.ports.get(key) ?? 0 };
     },
     answer: async (forward: number, conn: number, granted: boolean) => {
       socks.answers.push(`${forward}:${conn}:${granted}`);
@@ -378,6 +386,8 @@ beforeEach(() => {
   socks.queued = new Map();
   socks.polls = new Map();
   socks.hold = null;
+  socks.ports = new Map();
+  socks.taken = null;
   world.remote.tunnels = [];
 });
 
@@ -775,6 +785,125 @@ describe("a remote thread's tab through the shell's SOCKS listener (ADR-216)", (
     // The first tab's thread is still held on the new listener.
     servers.view = view([5173]);
     expect(await connectThrough("computer:box", 5173, 1)).toBe(`${second}:1:true`);
+  });
+
+  /** Opens one tab of `owner` on localhost:5173 and has the shell lose its listener. */
+  async function loseListener(owner: "person" | "agent") {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/", { owner });
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    const key = owner === "agent" ? `agent:${opened.tabId}` : "computer:box";
+    const first = socks.ids.get(key);
+    if (first === undefined) throw new Error("listener");
+    deliver(first, [{ kind: "lost", message: "gone" }]);
+    await settle();
+    return { calls, tabId: opened.tabId, key, first };
+  }
+
+  for (const owner of ["person", "agent"] as const) {
+    it(`makes a lost listener again for a lone ${owner}'s tab, which reloads through it`, async () => {
+      const { calls, tabId, key, first } = await loseListener(owner);
+      // Asked for again at once, on the port the tab's page was made with.
+      expect(socks.keys).toEqual([key, key]);
+      const second = socks.ids.get(key);
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+      expect(socks.ports.get(key)).toBe(41000 + (first ?? 0));
+      // So the page stays as it is, and a reload goes through the new listener.
+      expect(calls.open).toHaveLength(1);
+      expect(calls.close).toEqual([]);
+      await reloadTab(tabId);
+      await settle();
+      expect(calls.reload).toEqual([tabId]);
+      expect(await connectThrough(key, 5173, 1)).toBe(`${second}:1:true`);
+      expect(world.remote.tunnels).toEqual(["t1:5173"]);
+    });
+
+    it(`makes a lone ${owner}'s tab again when its listener came back on another port`, async () => {
+      socks.taken = "move";
+      const { calls, tabId, key, first } = await loseListener(owner);
+      await settle();
+      const second = socks.ids.get(key);
+      expect(socks.ports.get(key)).toBe(41000 + (second ?? 0));
+      // A webview's proxy is fixed: its page is made again, same address, same key.
+      expect(calls.close).toEqual([tabId]);
+      expect(calls.open).toHaveLength(2);
+      expect(calls.open[1]).toMatchObject({
+        tab: tabId,
+        url: "http://localhost:5173/",
+        proxy: key,
+      });
+      expect(getTabs().tabs[0]).toMatchObject({ live: true, problem: null });
+      expect(second).not.toBe(first);
+      expect(await connectThrough(key, 5173, 1)).toBe(`${second}:1:true`);
+      // A reload now is a plain one.
+      await reloadTab(tabId);
+      expect(calls.reload).toEqual([tabId]);
+      expect(calls.open).toHaveLength(2);
+    });
+
+    it(`moves a lone ${owner}'s tab to a forward when its listener cannot be made again`, async () => {
+      socks.taken = "fail";
+      const { calls, tabId } = await loseListener(owner);
+      await settle();
+      expect(calls.close).toEqual([tabId]);
+      expect(calls.open[1]).toMatchObject({
+        tab: tabId,
+        url: "http://127.0.0.1:54001/",
+        proxy: null,
+      });
+      expect(getTabs().tabs[0]).toMatchObject({ live: true, problem: null });
+    });
+  }
+
+  it("has a reload wait for a lost listener to be made again", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    const first = socks.ids.get("computer:box");
+    if (first === undefined) throw new Error("listener");
+    let letGo = (): void => undefined;
+    socks.hold = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    deliver(first, [{ kind: "lost", message: "gone" }]);
+    await settle();
+    const reloaded = reloadTab(opened.tabId);
+    await settle();
+    expect(calls.reload).toEqual([]);
+    letGo();
+    await reloaded;
+    expect(calls.reload).toEqual([opened.tabId]);
+    expect(calls.open).toHaveLength(1);
+  });
+
+  it("stops an agent's listener made again after its tab closed", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/", { owner: "agent" });
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    const key = `agent:${opened.tabId}`;
+    const first = socks.ids.get(key);
+    if (first === undefined) throw new Error("listener");
+    let letGo = (): void => undefined;
+    socks.hold = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    deliver(first, [{ kind: "lost", message: "gone" }]);
+    await settle();
+    // Closed while the shell makes the listener again: it is stopped once made.
+    closeTab(opened.tabId);
+    letGo();
+    await settle();
+    expect(socks.ids.has(key)).toBe(false);
+    expect(socks.stopped).toHaveLength(2);
+    expect(calls.open).toHaveLength(1);
+    expect(calls.close).toEqual([opened.tabId]);
   });
 
   it("asks for a new listener when the shell says the tab's is gone", async () => {

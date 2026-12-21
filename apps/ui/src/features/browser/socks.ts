@@ -22,6 +22,11 @@
  * fetch the thread's `localhost` too. The hold also keeps the thread's server
  * list fresh. Holders belong to the key, not to one listener, so a listener
  * the shell lost and made again still routes the tabs that held it.
+ *
+ * A listener the shell lost while tabs hold it is asked for again at once
+ * ([`watchSocks`] hears how that went): their pages were made with its port,
+ * and the shell makes it again on that port when it can, so they keep
+ * working without a new tab to ask for it.
  */
 
 import { holdServers, latestServers } from "@/features/servers/serversStore";
@@ -40,6 +45,8 @@ type Holder = { client: ReinClient; threadId: string };
 type Gate = { started: Promise<ActiveForward> };
 
 const gates = new Map<string, Gate>();
+/** Who hears a held listener made again after a loss (`watchSocks`). */
+const watchers = new Set<(key: string, port: number | null) => void>();
 /** Each listener key's holders, kept apart from its gate (see above). */
 const holdersByKey = new Map<string, Map<number, Holder>>();
 /** One link per client, so a listener hears each computer's tunnels once. */
@@ -81,9 +88,10 @@ export function routeFor(holders: Iterable<Holder>, port: number): Route | null 
 
 /**
  * Makes sure the shell's listener `key` exists and is served by this page;
- * resolves once it listens. Rejects when the shell has none to give.
+ * resolves with its port once it listens. Rejects when the shell has none to
+ * give.
  */
-export async function openSocks(bridge: SocksBridge, key: string): Promise<void> {
+export async function openSocks(bridge: SocksBridge, key: string): Promise<number> {
   let gate = gates.get(key);
   if (!gate) {
     const created: Gate = {
@@ -92,9 +100,12 @@ export async function openSocks(bridge: SocksBridge, key: string): Promise<void>
         key,
         route: (port) => routeFor(holdersByKey.get(key)?.values() ?? [], port),
         // The OS took the listener away: the next tab asks the shell for a
-        // new one rather than getting this stopped one back.
+        // new one rather than getting this stopped one back, and tabs that
+        // hold it get one now (`rebind`).
         onLost: () => {
-          if (gates.get(key) === created) gates.delete(key);
+          if (gates.get(key) !== created) return;
+          gates.delete(key);
+          rebind(bridge, key);
         },
       }),
     };
@@ -105,7 +116,43 @@ export async function openSocks(bridge: SocksBridge, key: string): Promise<void>
       if (gates.get(key) === created) gates.delete(key);
     });
   }
-  await gate.started;
+  return (await gate.started).localPort;
+}
+
+/**
+ * Asks the shell again for lost listener `key` while tabs hold it: their
+ * pages were made with its port, and a reload or a link reaches nothing
+ * until a listener is there. The shell makes it on the same port when it can
+ * (which Windows needs: a data folder's proxy is fixed); `watchSocks` hears
+ * the port it got, or null when there is none.
+ */
+function rebind(bridge: SocksBridge, key: string): void {
+  if (!holdersByKey.get(key)?.size) return;
+  openSocks(bridge, key).then(
+    (port) => tell(key, port),
+    () => tell(key, null),
+  );
+}
+
+function tell(key: string, port: number | null): void {
+  for (const watcher of watchers) watcher(key, port);
+}
+
+/**
+ * Hears each held listener the shell lost and was asked for again: its key,
+ * and its new port, or null when the shell could not make it.
+ */
+export function watchSocks(watcher: (key: string, port: number | null) => void): () => void {
+  watchers.add(watcher);
+  return () => watchers.delete(watcher);
+}
+
+/**
+ * The port listener `key` listens on now, asking the shell for it when it is
+ * gone (lost, or never asked for this page); null when there is none.
+ */
+export function socksPort(bridge: SocksBridge, key: string): Promise<number | null> {
+  return openSocks(bridge, key).catch(() => null);
 }
 
 /**

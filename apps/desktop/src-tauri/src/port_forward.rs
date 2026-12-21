@@ -51,8 +51,11 @@ pub struct Forwards {
     /// SOCKS listeners by the view's key (ADR-216). Never locked while
     /// `open` is held.
     kept: Mutex<HashMap<String, u32>>,
-    /// The port each computer's listener last had, so one whose listener
-    /// was lost is made again on it. Never locked while `open` is held.
+    /// The port each listener last had, so one whose listener was lost is
+    /// made again on it: a webview's proxy is fixed when it is made. A
+    /// computer's is kept for the app's life; an agent's tab's until it is
+    /// stopped on purpose or the page loads again. Never locked while `open`
+    /// is held.
     ports: Mutex<HashMap<String, u16>>,
 }
 
@@ -83,7 +86,7 @@ impl Forwards {
 
     /// The listener kept under `key`, made by `make` the first time, or
     /// again once its listener is gone: its id and the listener. `make`
-    /// hears the port a computer's listener had before, if any.
+    /// hears the port the listener had before, if any.
     #[allow(dead_code)] // The desktop's browser tabs only; the phone includes this file too.
     pub(crate) fn kept_or(
         &self,
@@ -120,12 +123,10 @@ impl Forwards {
         let port = forward.port();
         let id = self.add(forward)?;
         kept.insert(key.to_owned(), id);
-        if key.starts_with(APP_LIFE) {
-            self.ports
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key.to_owned(), port);
-        }
+        self.ports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_owned(), port);
         Ok((id, self.get(id)?))
     }
 
@@ -138,6 +139,11 @@ impl Forwards {
             kept.retain(|key, _| key.starts_with(APP_LIFE));
             kept.values().copied().collect()
         };
+        // The new page's agent tabs are new: no port of an old one is kept.
+        self.ports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, _| key.starts_with(APP_LIFE));
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let (reset, stopped): (Vec<_>, Vec<_>) =
             open.drain().partition(|(id, _)| keep.contains(id));
@@ -146,6 +152,39 @@ impl Forwards {
             reset.into_iter().map(|(_, forward)| forward).collect(),
             stopped.into_iter().map(|(_, forward)| forward).collect(),
         )
+    }
+
+    /// Takes forward `id` out, to stop. An agent's tab's listener stopped
+    /// while it still listens (its tab closed) forgets its port too; one the
+    /// OS took away keeps it, so it is made again on the port its tab's
+    /// webview was made with.
+    fn take(&self, id: u32) -> Option<Arc<Forward>> {
+        let removed = self
+            .open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        let mut gone = Vec::new();
+        self.kept
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, kept| {
+                let ours = *kept == id;
+                if ours {
+                    gone.push(key.clone());
+                }
+                !ours
+            });
+        if removed
+            .as_ref()
+            .is_some_and(|forward| forward.is_listening())
+        {
+            let mut ports = self.ports.lock().unwrap_or_else(|p| p.into_inner());
+            for key in gone.iter().filter(|key| !key.starts_with(APP_LIFE)) {
+                ports.remove(key);
+            }
+        }
+        removed
     }
 
     /// The listener kept under `key`, if there is one.
@@ -310,17 +349,7 @@ pub async fn forward_close(
 /// an agent's tab closed).
 #[tauri::command]
 pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Result<(), String> {
-    let removed = state
-        .open
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&forward);
-    state
-        .kept
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|_, id| *id != forward);
-    if let Some(forward) = removed {
+    if let Some(forward) = state.take(forward) {
         blocking(move || forward.stop()).await?;
     }
     Ok(())
@@ -400,14 +429,43 @@ mod tests {
         assert_ne!(second, first);
         assert!(forwards.get(first).is_err());
         assert_eq!(forwards.open.lock().unwrap().len(), 1);
-        // An agent's listener remembers no port.
-        let (_, agent) = forwards.kept_or("agent:t1", |_| Forward::socks()).unwrap();
+    }
+
+    #[test]
+    fn a_lost_agent_listener_is_made_again_on_its_port_until_its_tab_closes() {
+        let forwards = Forwards::default();
+        let (first, agent) = forwards.kept_or("agent:t1", |_| Forward::socks()).unwrap();
+        let port = agent.port();
+        // Lost, then stopped by the view (as it stops a lost listener): its
+        // tab's webview still has the port, so the port is kept.
         agent.stop();
+        assert!(forwards.take(first).is_some());
+        let (second, again) = forwards
+            .kept_or("agent:t1", |last| {
+                assert_eq!(last, Some(port));
+                Forward::socks()
+            })
+            .unwrap();
+        // The tab closed: its listener, still listening, is stopped on purpose.
+        assert!(again.is_listening());
+        assert!(forwards.take(second).is_some());
+        again.stop();
         forwards
             .kept_or("agent:t1", |last| {
                 assert_eq!(last, None);
                 Forward::socks()
             })
             .unwrap();
+        // A page load forgets every agent's port, and keeps each computer's.
+        forwards
+            .kept_or("computer:a", |_| Forward::socks())
+            .unwrap();
+        let (reset, stopped) = forwards.take_page_listeners();
+        for forward in reset.into_iter().chain(stopped) {
+            forward.stop();
+        }
+        let ports = forwards.ports.lock().unwrap();
+        assert!(ports.contains_key("computer:a"));
+        assert!(!ports.contains_key("agent:t1"));
     }
 }

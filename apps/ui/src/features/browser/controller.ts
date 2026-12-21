@@ -21,7 +21,9 @@
  * its pages load at their own `localhost:<port>` address and every loopback
  * connection they make reaches the thread's listed servers. A Mac that
  * cannot prove the proxy works falls back to forwards for the session; a
- * listener that is merely gone is asked for again.
+ * listener that is merely gone is asked for again. A webview's proxy is fixed
+ * when it is made, so a tab whose listener came back on another port, or not
+ * at all, gets its page made again (`remake`).
  */
 
 import { threadTrayKey } from "@/features/attachments/persistence";
@@ -68,7 +70,16 @@ import {
   pickedText,
   readPicked,
 } from "./pick";
-import { closeSocks, dropSocks, holdSocks, openSocks, resetSocksForTests, socksKey } from "./socks";
+import {
+  closeSocks,
+  dropSocks,
+  holdSocks,
+  openSocks,
+  resetSocksForTests,
+  socksKey,
+  socksPort,
+  watchSocks,
+} from "./socks";
 import {
   addTab,
   type BrowserTab,
@@ -98,6 +109,8 @@ export function browserBridge(client: ReinClient = getClient()): BrowserBridge |
 export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefined): void {
   stopListening?.();
   stopListening = null;
+  stopWatchingSocks?.();
+  stopWatchingSocks = null;
   cached = bridge;
   releases.clear();
   placements.clear();
@@ -108,6 +121,8 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
   latestLoad.clear();
   requests.clear();
   proxies.clear();
+  proxyPorts.clear();
+  closing.clear();
   for (const letGo of socksHolds.values()) letGo();
   socksHolds.clear();
   proxyGone.clear();
@@ -122,12 +137,14 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
 }
 
 let stopListening: (() => void) | null = null;
+let stopWatchingSocks: (() => void) | null = null;
 
 function start(bridge: BrowserBridge): void {
   // A page left by an earlier load of the view (a reload, an interface
   // update) is closed: nothing here knows about it any more.
   void bridge.closeAll().catch(() => undefined);
   stopListening = bridge.listen(onShellEvent);
+  stopWatchingSocks = watchSocks(onSocksRebound);
 }
 
 /** Each tab's forward use (ADR-158), released when the tab stops showing it. */
@@ -172,6 +189,10 @@ let loadCount = 0;
  * listener's key, fixed when the shell made the tab's page.
  */
 const proxies = new Map<string, string>();
+/** The port of the listener each proxied tab's page was made with. */
+const proxyPorts = new Map<string, number>();
+/** Tabs whose page the shell is closing, to be made again (`remake`). */
+const closing = new Map<string, Promise<void>>();
 /**
  * Each proxied tab's hold of its thread on its listener, for the tab's whole
  * life: a page it shows on a public address may fetch the thread's
@@ -219,6 +240,7 @@ function unproxy(tabId: string): void {
   socksHolds.delete(tabId);
   const proxy = proxies.get(tabId);
   proxies.delete(tabId);
+  proxyPorts.delete(tabId);
   // An agent's tab's listener is its own; a person's is its computer's.
   if (proxy?.startsWith("agent:")) closeSocks(proxy);
 }
@@ -366,15 +388,76 @@ async function proxyFor(
   bridge: BrowserBridge,
   socks: SocksBridge,
   tab: BrowserTab,
-): Promise<string | null> {
+): Promise<{ key: string; port: number } | null> {
   if (!(await socksSupported(bridge))) return null;
   const key = socksKey({ ...tab, machine: tab.machine ?? frontMachine() });
   try {
-    await openSocks(socks, key);
-    return key;
+    return { key, port: await openSocks(socks, key) };
   } catch {
     return null;
   }
+}
+
+/**
+ * A listener the shell lost while tabs held it was asked for again
+ * (`socks.ts`). A tab whose page was made with its port keeps working when
+ * it came back on that port (the shell's aim); one whose listener moved, or
+ * could not be made, gets its page made again.
+ */
+function onSocksRebound(key: string, port: number | null): void {
+  const moved: string[] = [];
+  for (const [tabId, proxy] of proxies) {
+    if (proxy !== key) continue;
+    if (!findTab(getTabs(), tabId)?.live) {
+      // Its page is still being made, with the listener there is then.
+      if (port !== null) proxyPorts.set(tabId, port);
+      continue;
+    }
+    if (port === null || proxyPorts.get(tabId) !== port) moved.push(tabId);
+  }
+  for (const tabId of moved) {
+    const tab = findTab(getTabs(), tabId);
+    if (tab) void remake(tabId, tab.url, port);
+  }
+}
+
+/**
+ * Makes a proxied tab's page again, at `shown`: a webview's proxy is fixed
+ * when it is made, and its listener now listens on `port`, or nowhere (null:
+ * the tab uses forwards from now on).
+ */
+async function remake(tabId: string, shown: string, port: number | null): Promise<void> {
+  const bridge = browserBridge();
+  if (!bridge || !findTab(getTabs(), tabId)) return;
+  if (port === null) {
+    unproxy(tabId);
+    proxyGone.add(tabId);
+    unproxied.add(tabId);
+  } else {
+    proxyPorts.set(tabId, port);
+  }
+  release(tabId);
+  setTabs((state) => patchTab(state, tabId, { live: false, forwarded: null }));
+  const closed = bridge.close(tabId).catch(() => undefined);
+  closing.set(tabId, closed);
+  await closed;
+  if (closing.get(tabId) === closed) closing.delete(tabId);
+  await load(tabId, shown, { follows: true });
+}
+
+/**
+ * Whether a proxied tab's page still has its listener's port: waits for a
+ * listener the shell lost to be made again (asking for it when nobody has).
+ * True for a tab with no listener.
+ */
+async function proxyHolds(tabId: string): Promise<{ holds: boolean; port: number | null }> {
+  const proxy = proxies.get(tabId);
+  const socks = proxy ? shellSocksBridge() : null;
+  if (!proxy || !socks) return { holds: true, port: null };
+  const port = await socksPort(socks, proxy);
+  // Unproxied or remade meanwhile: whoever did that decided.
+  if (proxies.get(tabId) !== proxy) return { holds: true, port };
+  return { holds: port !== null && proxyPorts.get(tabId) === port, port };
 }
 
 function forwardPort(forwarded: Forwarded): number | null {
@@ -555,13 +638,22 @@ async function load(
       const proxy = await proxyFor(bridge, socks, tab);
       if (proxy && !findTab(getTabs(), tabId)) {
         // Closed while the shell made the listener: an agent's own goes too.
-        if (proxy.startsWith("agent:")) closeSocks(proxy);
+        if (proxy.key.startsWith("agent:")) closeSocks(proxy.key);
         return;
       }
       const client = clientOf(tab);
       if (proxy && client && !proxies.has(tabId)) {
-        proxies.set(tabId, proxy);
-        socksHolds.set(tabId, holdSocks(proxy, client, tab.threadId));
+        proxies.set(tabId, proxy.key);
+        proxyPorts.set(tabId, proxy.port);
+        socksHolds.set(tabId, holdSocks(proxy.key, client, tab.threadId));
+      }
+    } else if (tab.live && proxies.has(tabId)) {
+      // A link or an address typed: the page's listener must be there, on
+      // the port the page was made with, or the page is made again.
+      const { holds, port } = await proxyHolds(tabId);
+      if (!holds) {
+        if (latest() && findTab(getTabs(), tabId)?.live) void remake(tabId, shown, port);
+        return;
       }
     }
     const next = await target(tab, shown);
@@ -584,6 +676,8 @@ async function load(
       await bridge.policy(tabId, next.policy);
       await bridge.navigate(tabId, next.load);
     } else {
+      // A page being made again (`remake`) is closed first.
+      await closing.get(tabId);
       const layout = hiddenLayout(tabId);
       placements.set(tabId, layout);
       await bridge.open(tabId, next.load, layout, {
@@ -701,6 +795,12 @@ export async function reloadTab(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
   if (!tab) return;
   if (!tab.live || tab.problem?.kind === "unreachable" || tab.forwarded) {
+    await load(tabId, tab.url);
+    return;
+  }
+  // A proxied page whose listener the shell lost reloads once it is back,
+  // or is made again where it moved (`load`).
+  if (proxies.has(tabId) && !(await proxyHolds(tabId)).holds) {
     await load(tabId, tab.url);
     return;
   }

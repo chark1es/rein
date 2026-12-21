@@ -144,6 +144,17 @@ All notable changes to rein are recorded here. The format follows
 - **Streaming replies restyle less of the page.** The new-device notice card now takes its
   offsets from flags on the app root instead of a `:has()` selector, so each streamed block
   no longer makes the browser restyle dozens of unrelated elements.
+- **An open Browser tab of another computer keeps working after the system takes its connection
+  away.** When Windows or macOS closes the local listener a tab's `localhost` goes through, rein
+  makes it again at once on the same port, for a person's tab and an agent's tab alike, so a
+  reload or a link in the tab that is already open reaches the thread's servers again. Where the
+  port is taken, the tab's page is opened again with a working route (ADR-216).
+- **A resent action never runs twice, and a card being answered still shows on another device.** A
+  Stop, approval or thread action still waiting on the agent is no longer forgotten when hundreds of
+  others finish meanwhile, so its resend waits instead of running a second copy, and the app no
+  longer resends one to a computer whose daemon restarted since. A device that opens a thread while
+  another one is answering an older approval card now still sees the card, and can answer it if
+  that answer could not be confirmed (ADR-210, ADR-229).
 - **Phone alerts no longer go missing or out of order between relays.** A relay without Apple's
   credentials now leaves an iPhone's alert for one that has them, instead of dropping it; a
   database hiccup while saving an alert is retried rather than losing it; a finished agent's
