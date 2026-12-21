@@ -507,14 +507,20 @@ pub struct RecallEntries {
     pub total: usize,
 }
 
+/// The on bit of [`ThreadRecall::switch`].
+const SWITCH_ON: u64 = 1;
+
 /// The index over the journal database (see the module docs).
 pub struct ThreadRecall {
     pool: SqlitePool,
-    /// Indexing and searching are on (the Labs switch, with the tables made).
-    on: AtomicBool,
-    /// Bumped by every switch change, at once: an enable that finishes its
-    /// table setup after a later disable sees it moved and stays off.
-    switched: AtomicU64,
+    /// The switch as one value, so a check and a change of it are one atomic
+    /// step: the low bit says indexing and searching are on (the Labs switch,
+    /// with the tables made); the rest counts switch changes, bumped by every
+    /// one at once. An enable turns recall on only while the count is still
+    /// the one it was asked at ([`Self::turn_on_if`]), and a disable bumps the
+    /// count and clears the bit together, so neither can land between the
+    /// other's check and write.
+    switch: AtomicU64,
     /// One indexing transaction at a time.
     write: tokio::sync::Mutex<()>,
     /// Threads whose turns completed and wait for the worker.
@@ -533,8 +539,7 @@ impl ThreadRecall {
     pub fn new(pool: SqlitePool) -> Arc<Self> {
         Arc::new(Self {
             pool,
-            on: AtomicBool::new(false),
-            switched: AtomicU64::new(0),
+            switch: AtomicU64::new(0),
             write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashSet::new()),
             wake: Arc::new(Notify::new()),
@@ -562,7 +567,19 @@ impl ThreadRecall {
 
     /// Whether indexing and searching are on.
     pub fn is_on(&self) -> bool {
-        self.on.load(Ordering::SeqCst)
+        self.switch.load(Ordering::SeqCst) & SWITCH_ON != 0
+    }
+
+    /// Turns recall on if the switch has not changed since `switch` (from
+    /// [`Self::want_on`]): the comparison and the write are one
+    /// compare-exchange, so a disable is either seen (and recall stays off)
+    /// or comes after (and turns it off again).
+    fn turn_on_if(&self, switch: u64) -> bool {
+        self.switch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state >> 1 == switch).then_some(state | SWITCH_ON)
+            })
+            .is_ok()
     }
 
     /// At daemon start: with the switch on (`switch` from [`Self::want_on`],
@@ -589,7 +606,8 @@ impl ThreadRecall {
     /// change [`Self::enable_for`] finishes: a disable after this, even one
     /// that comes while the tables are still being made, wins.
     pub fn want_on(&self) -> u64 {
-        self.switched.fetch_add(1, Ordering::SeqCst) + 1
+        // One change counted, the on bit untouched (the enable sets it).
+        (self.switch.fetch_add(2, Ordering::SeqCst) >> 1) + 1
     }
 
     /// Finishes the switch change `switch` ([`Self::want_on`]): the tables are
@@ -608,8 +626,12 @@ impl ThreadRecall {
     /// Turns indexing off now. The tables stay until the next start. An
     /// enable still making the tables stays off.
     pub fn disable(&self) {
-        self.switched.fetch_add(1, Ordering::SeqCst);
-        self.on.store(false, Ordering::SeqCst);
+        // One step: the change is counted and the on bit cleared together.
+        let _ = self
+            .switch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                Some(((state >> 1).wrapping_add(1) << 1) & !SWITCH_ON)
+            });
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -646,10 +668,8 @@ impl ThreadRecall {
         .bind(SCHEMA_VERSION)
         .execute(&self.pool)
         .await?;
-        if let Some(switch) = turn_on
-            && self.switched.load(Ordering::SeqCst) == switch
-        {
-            self.on.store(true, Ordering::SeqCst);
+        if let Some(switch) = turn_on {
+            self.turn_on_if(switch);
         }
         Ok(())
     }
@@ -1809,6 +1829,62 @@ mod tests {
         assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 0);
         // A later switch-on works.
         recall.enable().await.unwrap();
+        assert!(recall.is_on());
+    }
+
+    /// An enable whose switch check passed and a disable on another runtime
+    /// thread can never leave recall on: the check and the publication are
+    /// one compare-exchange, so the disable either comes first (the enable
+    /// sees the count moved) or after (it clears the bit). Raced many times
+    /// on two OS threads released by one barrier; then a later append is
+    /// not indexed.
+    #[tokio::test]
+    async fn a_delayed_enable_never_wins_over_a_disable() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let recall = ThreadRecall::new(journal.sql_pool().unwrap().clone());
+        for _ in 0..2_000 {
+            let switch = recall.want_on();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let enabling = std::thread::spawn({
+                let recall = Arc::clone(&recall);
+                let barrier = Arc::clone(&barrier);
+                move || {
+                    barrier.wait();
+                    recall.turn_on_if(switch)
+                }
+            });
+            let disabling = std::thread::spawn({
+                let recall = Arc::clone(&recall);
+                let barrier = Arc::clone(&barrier);
+                move || {
+                    barrier.wait();
+                    recall.disable();
+                }
+            });
+            enabling.join().unwrap();
+            disabling.join().unwrap();
+            assert!(!recall.is_on(), "the disable came after the switch-on");
+        }
+        // An enable asked before a disable stays off however late it runs.
+        let switch = recall.want_on();
+        recall.disable();
+        assert!(!recall.turn_on_if(switch));
+        recall.ensure_schema(Some(switch)).await.unwrap();
+        assert!(!recall.is_on());
+        let thread = ThreadId::new("th_late");
+        journal
+            .append_wire(
+                &thread,
+                &[message("th_late", "t1", "m1", MessageRole::User, "quokka")],
+            )
+            .await
+            .unwrap();
+        recall.queue(&thread);
+        assert!(!recall.catch_up(&thread, usize::MAX).await.unwrap());
+        assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 0);
+        // The current switch still turns it on.
+        let switch = recall.want_on();
+        assert!(recall.turn_on_if(switch));
         assert!(recall.is_on());
     }
 }
