@@ -15,10 +15,11 @@
 //! one computer let an old socket's stale "needs approval" land after the new
 //! socket's "working", and every reconnect added another queue.
 //!
-//! The queue keeps the latest state per thread, the rule the daemon's own
-//! outbox uses. It is bounded in threads ([`ACTIVITY_QUEUE_THREADS`]) and in
-//! bytes ([`ACTIVITY_QUEUE_BYTES`], replacements included); past either the
-//! oldest waiting frame goes. Each frame is bounded before it is queued
+//! The queue keeps each thread's latest finish and, after it, its latest other
+//! state: a finish is never replaced by the next turn's start, which the alerts
+//! need to see after it. It is bounded in frames ([`ACTIVITY_QUEUE_THREADS`])
+//! and in bytes ([`ACTIVITY_QUEUE_BYTES`], replacements included); past either
+//! the oldest waiting frame goes. Each frame is bounded before it is queued
 //! ([`bounded`]): ids longer than [`ACTIVITY_ID_BYTES`] are refused, and the
 //! title and project are cut to [`ACTIVITY_TEXT_BYTES`], far more than an
 //! alert shows.
@@ -39,7 +40,8 @@ use uuid::Uuid;
 
 use crate::rate_limit::RateLimiter;
 
-/// The most threads one computer may have activity waiting for.
+/// The most frames one computer may have waiting (a thread holds at most two:
+/// a finish and the state after it).
 pub const ACTIVITY_QUEUE_THREADS: usize = 256;
 
 /// The most bytes of activity one computer may have waiting, counted by
@@ -154,16 +156,46 @@ impl ActivityQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Leaves one frame. A frame for a thread that already has one waiting
-    /// replaces it in its place. Returns whether a task must be started.
+    /// Leaves one frame. Returns whether a task must be started.
+    ///
+    /// A thread keeps at most its latest finish and, after it, its latest
+    /// other state (ADR-218, amended 2026-12-21). A finish replaces whatever
+    /// the thread had waiting, in the place of the first; another state
+    /// replaces the thread's waiting non-finish in its place, or goes behind
+    /// a waiting finish. A finish followed by the next turn's `working` used
+    /// to leave only `working`, so the finish never reached the alerts: an
+    /// iPhone, which gets no `working`, was told nothing.
     fn push(&self, waiting: Waiting) -> bool {
         let mut state = self.state();
         let cost = cost(&waiting.activity);
         state.last_connection = Some(waiting.connection);
-        if let Some(index) = state
+        let thread = waiting.activity.thread_id.clone();
+        let same = |held: &Waiting| held.activity.thread_id == thread;
+        if waiting.activity.state.is_terminal() {
+            if let Some(index) = state.waiting.iter().position(|(held, _)| same(held)) {
+                let old = std::mem::replace(&mut state.waiting[index], (waiting, cost)).1;
+                state.bytes = state.bytes - old + cost;
+                // Anything else the thread had waiting is older than this
+                // finish, and replaced by it.
+                let mut dropped = 0;
+                let mut position = 0;
+                state.waiting.retain(|(held, held_cost)| {
+                    let keep = position <= index || !same(held);
+                    position += 1;
+                    if !keep {
+                        dropped += held_cost;
+                    }
+                    keep
+                });
+                state.bytes -= dropped;
+            } else {
+                state.waiting.push_back((waiting, cost));
+                state.bytes += cost;
+            }
+        } else if let Some(index) = state
             .waiting
             .iter()
-            .position(|(held, _)| held.activity.thread_id == waiting.activity.thread_id)
+            .position(|(held, _)| same(held) && !held.activity.state.is_terminal())
         {
             let old = std::mem::replace(&mut state.waiting[index], (waiting, cost)).1;
             state.bytes = state.bytes - old + cost;
@@ -362,6 +394,123 @@ mod tests {
         );
         assert_eq!(queue.pop().unwrap().activity.thread_id.as_str(), "b");
         assert_eq!(queue.bytes(), 0);
+    }
+
+    fn in_state(
+        thread: &str,
+        transition: &str,
+        state: rein_protocol::AgentAlertState,
+        connection: Uuid,
+    ) -> Waiting {
+        let mut frame = waiting(thread, transition, connection);
+        frame.activity.state = state;
+        frame
+    }
+
+    fn drained(queue: &ActivityQueue) -> Vec<(String, String)> {
+        std::iter::from_fn(|| queue.pop())
+            .map(|frame| {
+                (
+                    frame.activity.thread_id.as_str().to_owned(),
+                    frame.activity.transition,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_waiting_finish_is_kept_ahead_of_the_next_turn() {
+        use rein_protocol::AgentAlertState::{Approval, Completed, Failed, Working};
+        let queue = ActivityQueue::default();
+        let socket = Uuid::now_v7();
+        queue.push(in_state("a", "ask", Approval, socket));
+        queue.push(in_state("b", "1", Approval, socket));
+        // The finish replaces the request in its place; the next turn's
+        // start and request go behind it, the later replacing the earlier.
+        queue.push(in_state("a", "done", Completed, socket));
+        queue.push(in_state("a", "run", Working, socket));
+        queue.push(in_state("a", "ask-2", Approval, socket));
+        assert_eq!(queue.len(), 3);
+        assert_eq!(
+            queue.bytes(),
+            [("a", "done"), ("b", "1"), ("a", "ask-2")]
+                .iter()
+                .map(|(thread, transition)| cost(&activity(thread, transition)))
+                .sum::<usize>()
+        );
+        assert_eq!(
+            drained(&queue),
+            [("a", "done"), ("b", "1"), ("a", "ask-2")]
+                .map(|(thread, transition)| (thread.to_owned(), transition.to_owned()))
+        );
+        assert_eq!(queue.bytes(), 0);
+
+        // A later finish replaces everything the thread had waiting.
+        queue.push(in_state("a", "done", Completed, socket));
+        queue.push(in_state("a", "run", Working, socket));
+        queue.push(in_state("a", "failed", Failed, socket));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.bytes(), cost(&activity("a", "failed")));
+        assert_eq!(
+            drained(&queue),
+            [("a".to_owned(), "failed".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finish_and_the_next_turn_both_reach_a_busy_worker() {
+        use rein_protocol::AgentAlertState::{Completed, Working};
+        let hub = Arc::new(ActivityHub::default());
+        let rate = Arc::new(RateLimiter::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let socket = Uuid::now_v7();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (started, busy) = tokio::sync::oneshot::channel::<()>();
+        let queue = hub
+            .push("m", in_state("other", "1", Completed, socket))
+            .expect("a task starts");
+        let task = {
+            let (hub, rate, seen) = (Arc::clone(&hub), Arc::clone(&rate), Arc::clone(&seen));
+            let mut gate = Some((started, held));
+            tokio::spawn(async move {
+                drain(
+                    &hub,
+                    "m",
+                    queue,
+                    &rate,
+                    0,
+                    |_, _| std::future::ready(()),
+                    |frame| {
+                        let gate = gate.take();
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            // The first lookup stalls (a slow database).
+                            if let Some((started, held)) = gate {
+                                let _ = started.send(());
+                                let _ = held.await;
+                            }
+                            seen.lock().unwrap().push((
+                                frame.activity.thread_id.as_str().to_owned(),
+                                frame.activity.transition,
+                            ));
+                        }
+                    },
+                )
+                .await
+            })
+        };
+        busy.await.unwrap();
+        // While it stalls, a thread finishes and its next turn starts.
+        assert!(hub.push("m", in_state("th", "done", Completed, socket)).is_none());
+        assert!(hub.push("m", in_state("th", "run", Working, socket)).is_none());
+        let _ = release.send(());
+        task.await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("other", "1"), ("th", "done"), ("th", "run")]
+                .map(|(thread, transition)| (thread.to_owned(), transition.to_owned())),
+            "the finish was lost to the next turn's start"
+        );
     }
 
     #[test]
