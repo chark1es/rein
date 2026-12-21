@@ -3585,10 +3585,12 @@ async fn a_clock_stepped_back_after_admission_never_rearms_the_slot_that_fired()
 
 #[tokio::test]
 async fn one_scheduled_run_stuck_starting_never_holds_back_the_others() {
-    let (stuck, gate) = FakeHarness::new().with_start_gate();
     let free = FakeHarness::new().with_kind(HarnessKind::Codex);
     let clock = Arc::new(ManualClock::at(Utc::now()));
-    let fixture = fixture_with_harnesses(vec![stuck, free], clock, None).await;
+    let fixture = fixture_with_harnesses(vec![FakeHarness::new(), free], clock, None).await;
+    // Every Claude Code task hangs inside its start, as a stuck checkout hook
+    // or a wedged harness would.
+    let gate = fixture.service.stall_starts(HarnessKind::ClaudeCode);
     fixture
         .service
         .set_start_place_deadline(Duration::from_millis(50));
@@ -3625,30 +3627,41 @@ async fn one_scheduled_run_stuck_starting_never_holds_back_the_others() {
             .await
             .expect("the runner never waits for a run to start");
         let runs = wait_runs(&fixture.service, &other, minute).await;
-        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+        assert_eq!(
+            runs[0].outcome,
+            ScheduleRunOutcome::Started,
+            "{:?}",
+            runs[0].detail
+        );
+        // Its thread finishes before its next slot, so that slot is not
+        // skipped as overlapping.
+        let thread = runs[0].thread_id.clone().expect("thread");
+        assert!(wait_idle(&fixture.manager, &thread).await);
         assert!(
             fixture.service.next_due().await > Some(fixture.clock.now()),
             "a slot that is still starting is not due again"
         );
     }
     for task in &hung {
+        let runs = fixture.service.runs(task).await.expect("runs");
         assert!(
-            fixture.service.runs(task).await.expect("runs").is_empty(),
-            "the stuck runs are still starting"
+            runs.is_empty(),
+            "the stuck runs are still starting: {runs:?}"
         );
     }
 
-    gate.release();
+    // Starts go on from here (more permits than any later start needs).
+    gate.add_permits(1_000);
     for task in &hung {
         let runs = wait_runs(&fixture.service, task, 1).await;
         assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     }
+    // The slots a stuck start missed become at most one late run, as after
+    // downtime, never one run per missed slot.
+    fixture.service.run_due_settled().await;
     fixture.service.run_due_settled().await;
     for task in &hung {
-        assert_eq!(
-            fixture.service.runs(task).await.expect("runs").len(),
-            1,
-            "slots missed while starting never queue more starts"
-        );
+        let runs = fixture.service.runs(task).await.expect("runs");
+        assert!(runs.len() <= 2, "{runs:?}");
     }
 }

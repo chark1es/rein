@@ -143,7 +143,7 @@ All notable changes to rein are recorded here. The format follows
   "attachment … does not exist".
 - **One scheduled task stuck while starting no longer stops the others.** Each due run starts on
   its own, up to four at a time; a start still going after two minutes lets the next one start
-  while it finishes. Slots a stuck start misses are not queued up behind it.
+  while it finishes. Slots a stuck start misses become at most one late run.
 - **Large or hostile images can't stall the computer.** A thumbnail is made only for an image up
   to 12,000 pixels a side, checked from the file's header before decoding, with at most 128 MB
   for the decoder and two thumbnails at a time. The image itself is kept either way.

@@ -263,6 +263,9 @@ struct TestControl {
     fail_upsert: AtomicBool,
     /// A shorter [`START_PLACE_DEADLINE`], in milliseconds, when not zero.
     start_place_ms: std::sync::atomic::AtomicU64,
+    /// Holds every start of a task on this harness until a permit is added,
+    /// as a stuck checkout hook or a wedged harness would.
+    stall_starts: Mutex<Option<(rein_protocol::HarnessKind, Arc<Semaphore>)>>,
 }
 
 impl ScheduleService {
@@ -1271,6 +1274,18 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
     ) -> Result<Option<rein_protocol::ThreadId>, String> {
+        #[cfg(test)]
+        {
+            let stall = lock(&self.inner.test.stall_starts)
+                .as_ref()
+                .filter(|(harness, _)| *harness == task.harness)
+                .map(|(_, gate)| Arc::clone(gate));
+            if let Some(gate) = stall
+                && let Ok(permit) = gate.acquire().await
+            {
+                permit.forget();
+            }
+        }
         let open = |prompt: String| NewThread {
             thread_id: None,
             parent_thread_id: None,
@@ -1997,6 +2012,15 @@ impl ScheduleService {
         self.run_due().await;
         let mut runs = std::mem::take(&mut *lock(&self.inner.runs));
         while runs.join_next().await.is_some() {}
+    }
+
+    /// Test seam: hold every start of a task on `harness` until the returned
+    /// gate gets permits.
+    #[cfg(test)]
+    pub(crate) fn stall_starts(&self, harness: rein_protocol::HarnessKind) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.inner.test.stall_starts) = Some((harness, Arc::clone(&gate)));
+        gate
     }
 
     /// Test seam: a shorter hold on a starting run's place.

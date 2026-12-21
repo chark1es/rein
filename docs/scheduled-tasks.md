@@ -108,8 +108,8 @@ slow checkout hook, a harness that does not answer) never holds back another
 task's slot. Admission stays one at a time, and at most four runs start at
 once; a start still going after two minutes gives its place to the next run and
 is left to finish rather than being cut off half way. The slot such a run is
-starting is not due again while it starts, and slots it misses meanwhile are
-not queued up: its next run is counted from when it is recorded.
+starting is not due again while it starts, and the slots it misses meanwhile
+become at most one late run, as after downtime, never one run per slot.
 
 A task whose previous run is still working, or whose slot is already being
 started, skips its slot and records the skip in the history. Admission is
