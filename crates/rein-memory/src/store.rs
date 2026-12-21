@@ -1658,17 +1658,30 @@ impl MemoryStore {
     /// A native fork continues its source's provider conversation, so it
     /// inherits what that conversation was shown (ADR-243): every injection
     /// row of `from` recorded since its conversation started (`since`,
-    /// `None`: all) and up to the fork point (`until`), copied to `to` in
+    /// `None`: all) for a turn the fork copied (`turns`), copied to `to` in
     /// order with its own time. Withdrawals and Start them fresh then reach
     /// the fork; a fork that falls back to a fresh conversation counts from
     /// then and leaves the copies behind. Bookkeeping only.
+    ///
+    /// Membership is the row's own turn, never its time: a prompt's
+    /// delivery is recorded after the harness took it, later than the
+    /// prompt item the fork's last copied turn may end on (an interrupt
+    /// right after acceptance), and a later turn's delivery is not the
+    /// fork's however close in time (final council B7). A row with no turn
+    /// (written before turns were recorded) falls back to its time: it
+    /// counts when it is no later than `untagged_until`, the fork point.
     pub async fn inherit_injections(
         &self,
         from: &ThreadId,
         to: &ThreadId,
         since: Option<DateTime<Utc>>,
-        until: DateTime<Utc>,
+        turns: &[TurnId],
+        untagged_until: DateTime<Utc>,
     ) -> Result<u64, MemoryError> {
+        let turns = serde_json::to_string(
+            &turns.iter().map(TurnId::as_str).collect::<Vec<&str>>(),
+        )
+        .map_err(|error| MemoryError::Invalid(error.to_string()))?;
         let mut tx = self.begin_write().await?;
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
             "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \
@@ -1680,8 +1693,11 @@ impl MemoryStore {
              FROM memory_injections WHERE thread_id = ",
         );
         builder.push_bind(from.as_str().to_owned());
-        builder.push(" AND at <= ");
-        builder.push_bind(ts(until));
+        builder.push(" AND (turn_id IN (SELECT value FROM json_each(");
+        builder.push_bind(turns);
+        builder.push(")) OR (turn_id IS NULL AND at <= ");
+        builder.push_bind(ts(untagged_until));
+        builder.push("))");
         if let Some(since) = since {
             builder.push(" AND at >= ");
             builder.push_bind(ts(since));

@@ -219,6 +219,72 @@ struct Counters {
     last_error: Mutex<Option<(String, DateTime<Utc>)>>,
 }
 
+/// How long a fork waits for its source's injection rows to be written.
+const RECORDING_WAIT: Duration = Duration::from_secs(2);
+
+/// Injection rows a delivery is still writing, per thread.
+///
+/// A delivery is counted synchronously when the harness took the block,
+/// before its write is spawned, so a fork that settles first sees it.
+#[derive(Default)]
+struct Recording {
+    threads: Mutex<HashMap<ThreadId, usize>>,
+    done: Notify,
+}
+
+impl Recording {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, usize>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts one write for `thread`; dropping the guard ends it, also when
+    /// the write fails or its task panics.
+    fn start(self: &Arc<Self>, thread: &ThreadId) -> RecordingGuard {
+        *self.lock().entry(thread.clone()).or_default() += 1;
+        RecordingGuard {
+            recording: Arc::clone(self),
+            thread: thread.clone(),
+        }
+    }
+
+    /// Whether every write of `thread` finished, waiting until `deadline`.
+    async fn settled(&self, thread: &ThreadId, deadline: tokio::time::Instant) -> bool {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.lock().contains_key(thread) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.lock().contains_key(thread);
+            }
+        }
+    }
+}
+
+struct RecordingGuard {
+    recording: Arc<Recording>,
+    thread: ThreadId,
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        {
+            let mut threads = self.recording.lock();
+            if let Some(count) = threads.get_mut(&self.thread) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    threads.remove(&self.thread);
+                }
+            }
+        }
+        self.recording.done.notify_waiters();
+    }
+}
+
 /// The memory service.
 pub struct MemoryService {
     store: MemoryStore,
@@ -231,6 +297,9 @@ pub struct MemoryService {
     events: broadcast::Sender<MemoryEvent>,
     /// Per thread: the live session key and what it received.
     sessions: Mutex<HashMap<ThreadId, SessionSent>>,
+    /// Injection rows still being written, per thread: a native fork waits
+    /// for its source's before it copies them (final council B7).
+    recording: Arc<Recording>,
     counters: Counters,
     rate: Mutex<HashMap<ThreadId, VecDeque<Instant>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -327,6 +396,7 @@ impl MemoryService {
             resolver,
             events,
             sessions: Mutex::new(HashMap::new()),
+            recording: Arc::default(),
             counters: Counters::default(),
             rate: Mutex::new(HashMap::new()),
             worker: Mutex::new(None),
@@ -2329,9 +2399,22 @@ impl MemoryContextSource for MemoryService {
         from: &ThreadId,
         to: &ThreadId,
         since: Option<DateTime<Utc>>,
-        until: DateTime<Utc>,
+        turns: &[TurnId],
+        untagged_until: DateTime<Utc>,
     ) {
-        if let Err(error) = self.store.inherit_injections(from, to, since, until).await {
+        // A delivery the harness took is counted before its row is written:
+        // the copy waits for it, so an immediate fork never misses one.
+        let deadline = tokio::time::Instant::now() + RECORDING_WAIT;
+        if !self.recording.settled(from, deadline).await {
+            self.note_error(
+                "a fork copied its notes while one delivery was still being recorded",
+            );
+        }
+        if let Err(error) = self
+            .store
+            .inherit_injections(from, to, since, turns, untagged_until)
+            .await
+        {
             self.note_error(format!("a fork could not inherit its notes: {error}"));
         }
     }
@@ -2418,8 +2501,11 @@ impl MemoryContextSource for MemoryService {
         let store = self.store.clone();
         let events = self.events.clone();
         let thread_id = prepared.thread_id.clone();
+        let recording = self.recording.start(&thread_id);
         tokio::spawn(async move {
-            if let Err(error) = store.record_injections(&records).await {
+            let written = store.record_injections(&records).await;
+            drop(recording);
+            if let Err(error) = written {
                 tracing::warn!(%error, "memory could not record an injection");
             }
             let _ = events.send(MemoryEvent {
@@ -2588,5 +2674,48 @@ mod session_tests {
         let mut sent = SessionSent::new("k1");
         sent.record(&prepared(false, &[("mem_rel", 1, MemoryTier::Relevant)]));
         assert!(!sent.bundled);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    /// A fork right after a delivery waits for its row: the count is taken
+    /// before the write is spawned and dropped when it ends (B7).
+    #[tokio::test]
+    async fn a_fork_waits_for_its_sources_delivery_rows() {
+        let recording = Arc::new(Recording::default());
+        let source = ThreadId::new("th_source");
+        let other = ThreadId::new("th_other");
+        let soon = || tokio::time::Instant::now() + Duration::from_millis(30);
+        assert!(recording.settled(&source, soon()).await, "nothing in flight");
+
+        let first = recording.start(&source);
+        let second = recording.start(&source);
+        let busy = recording.start(&other);
+        assert!(
+            !recording.settled(&source, soon()).await,
+            "a write still in flight is waited for, up to the deadline"
+        );
+        let waiting = {
+            let recording = Arc::clone(&recording);
+            let source = source.clone();
+            tokio::spawn(async move {
+                recording
+                    .settled(&source, tokio::time::Instant::now() + Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "one write of the source remains");
+        drop(second);
+        assert!(waiting.await.unwrap(), "settled once both rows are written");
+        // Another thread's write never holds the source's fork up.
+        assert!(recording.settled(&source, soon()).await);
+        drop(busy);
+        assert!(recording.lock().is_empty());
     }
 }

@@ -409,7 +409,7 @@ mod tests {
     use crate::store::{Change as Edit, InjectionRecord, NewMemory};
     use crate::{Actor, ScopeSet};
     use rein_core::secrets::NoLiveSecrets;
-    use rein_protocol::{MemoryDelivery, MemoryKind, MemoryOrigin};
+    use rein_protocol::{MemoryDelivery, MemoryKind, MemoryOrigin, TurnId};
 
     async fn store() -> (tempfile::TempDir, MemoryStore) {
         let dir = tempfile::tempdir().unwrap();
@@ -587,35 +587,78 @@ mod tests {
         );
     }
 
-    /// A native fork inherits what its source's conversation was shown
-    /// through the fork point, and nothing after: a delete then withdraws
-    /// the inherited note in the fork, and the fork holds it (B7).
+    /// A native fork inherits what its source's conversation was shown in
+    /// the turns it copied, and nothing of a later turn: membership is the
+    /// row's turn, not its time, so a delivery recorded after the copied
+    /// turn's last item still counts. A delete then withdraws the inherited
+    /// note in the fork, and the fork holds it (B7).
     #[tokio::test]
-    async fn a_native_fork_inherits_deliveries_through_the_fork_point() {
+    async fn a_native_fork_inherits_deliveries_of_the_turns_it_copied() {
         let (_dir, store) = store().await;
         let before = note(&store, "Shown before the fork").await;
         let after = note(&store, "Shown after the fork").await;
+        let accepted = note(&store, "Shown as the copied turn was interrupted").await;
+        let untagged = note(&store, "Shown by an older version").await;
         let start = Utc::now() - chrono::TimeDelta::seconds(60);
+        // The last copied item's time: the interrupted turn's prompt.
         let fork_point = Utc::now() - chrono::TimeDelta::seconds(30);
-        let mut early = record(&before, MemoryTier::Relevant, MemoryDelivery::Prompt);
-        early.at = fork_point - chrono::TimeDelta::seconds(5);
-        let mut late = record(&after, MemoryTier::Relevant, MemoryDelivery::Prompt);
-        late.at = fork_point + chrono::TimeDelta::seconds(5);
-        let mut stale = record(&after, MemoryTier::Relevant, MemoryDelivery::Prompt);
-        stale.at = start - chrono::TimeDelta::seconds(5);
-        store
-            .record_injections(&[stale, early, late])
-            .await
-            .unwrap();
+        let (first, copied_turn, later) = (
+            TurnId::new("tu_first"),
+            TurnId::new("tu_copied"),
+            TurnId::new("tu_later"),
+        );
+        let in_turn = |memory: &Memory, turn: Option<&TurnId>, at: DateTime<Utc>| InjectionRecord {
+            turn_id: turn.cloned(),
+            at,
+            ..record(memory, MemoryTier::Relevant, MemoryDelivery::Prompt)
+        };
+        let rows = [
+            // An earlier conversation of the source: not the fork's.
+            in_turn(&after, Some(&first), start - chrono::TimeDelta::seconds(5)),
+            in_turn(&before, Some(&first), fork_point - chrono::TimeDelta::seconds(5)),
+            // Recorded after the harness took the prompt: later than the
+            // prompt item, but the copied turn's own delivery.
+            in_turn(
+                &accepted,
+                Some(&copied_turn),
+                fork_point + chrono::TimeDelta::milliseconds(200),
+            ),
+            // A turn the fork did not copy, however close in time.
+            in_turn(&after, Some(&later), fork_point - chrono::TimeDelta::seconds(1)),
+            // No turn recorded: the fork point decides.
+            in_turn(&untagged, None, fork_point - chrono::TimeDelta::seconds(2)),
+            in_turn(&after, None, fork_point + chrono::TimeDelta::seconds(5)),
+        ];
+        store.record_injections(&rows).await.unwrap();
         let child = ThreadId::new("t_fork");
         let copied = store
-            .inherit_injections(&ThreadId::new("t1"), &child, Some(start), fork_point)
+            .inherit_injections(
+                &ThreadId::new("t1"),
+                &child,
+                Some(start),
+                &[first.clone(), copied_turn.clone()],
+                fork_point,
+            )
             .await
             .unwrap();
         assert_eq!(
-            copied, 1,
-            "only the row inside the conversation and before the fork"
+            copied, 3,
+            "the copied turns' rows inside the conversation, and the untagged one before the fork"
         );
+        let held = deliveries(&store, &accepted.id).await.unwrap();
+        assert!(
+            held.iter().any(|(thread, _)| *thread == child),
+            "the interrupted turn's delivery is inherited: {held:?}"
+        );
+        let held = deliveries(&store, &untagged.id).await.unwrap();
+        assert!(held.iter().any(|(thread, _)| *thread == child), "{held:?}");
+        let held = deliveries(&store, &after.id).await.unwrap();
+        assert!(
+            held.iter().all(|(thread, _)| *thread != child),
+            "nothing of a later turn, an earlier conversation or after the fork: {held:?}"
+        );
+        store.delete(&accepted.id, &Actor::User).await.unwrap();
+        store.delete(&untagged.id, &Actor::User).await.unwrap();
         store.delete(&before.id, &Actor::User).await.unwrap();
         store.delete(&after.id, &Actor::User).await.unwrap();
         let lines = pending(
@@ -627,9 +670,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].memory_id, before.id);
-        assert_eq!(lines[0].change, Change::Withdrawn);
+        let mut withdrawn: Vec<&MemoryId> = lines.iter().map(|line| &line.memory_id).collect();
+        withdrawn.sort();
+        let mut expected = vec![&before.id, &accepted.id, &untagged.id];
+        expected.sort();
+        assert_eq!(withdrawn, expected, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| line.change == Change::Withdrawn),
+            "{lines:?}"
+        );
         let holders = deliveries(&store, &before.id).await.unwrap();
         assert!(
             holders.iter().any(|(thread, _)| *thread == child),

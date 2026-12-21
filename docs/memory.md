@@ -281,7 +281,10 @@ own token budget (a note that does not fit is skipped, never cut):
   check a note", and the rest follow on the next message. Each line goes once per conversation:
   a restart or compaction of the same conversation does not repeat it. Rows P1 put in Claude's
   appended prompt before this change count too. A native fork inherits what its source's
-  conversation was shown up to the fork point, so withdrawals and Start them fresh reach it; a
+  conversation was shown in the turns up to the fork point, so withdrawals and Start them fresh
+  reach it; each delivery belongs to the turn it went with (not to a time, so a turn interrupted
+  right after its prompt was taken keeps its delivery), the fork waits for rows still being
+  written, and rows from before turns were recorded count up to the fork's last copied item. A
   fork that falls back to a fresh conversation starts counting again.
 
 Budgets are capped at 5 % of the model's context window when the harness reports one. A session
