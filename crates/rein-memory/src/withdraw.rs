@@ -267,8 +267,8 @@ async fn reachable(
             out.insert(
                 MemoryId::new(row.get::<String, _>("id")),
                 Reach {
-                    older: row.get::<bool, _>("older"),
-                    quarantined: row.get::<bool, _>("quarantined"),
+                    older: row.get::<i64, _>("older") != 0,
+                    quarantined: row.get::<i64, _>("quarantined") != 0,
                 },
             );
         }

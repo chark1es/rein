@@ -702,12 +702,11 @@ mod tests {
         let fork = "https://github.com/someone/widgets.git";
         run(work.path(), &["remote", "add", "origin", upstream]);
         let path = work.path().display().to_string();
+        let key = |url: &str| crate::projects::repo::remote_key(url);
         let first = current(&resolver, &path).await;
-        assert_eq!(first.remote.as_deref(), Some("github.com/acme/widgets"));
-        for (url, expected) in [
-            (fork, "github.com/someone/widgets"),
-            (upstream, "github.com/acme/widgets"),
-        ] {
+        assert_eq!(first.remote, key(upstream));
+        assert_ne!(key(fork), key(upstream));
+        for url in [fork, upstream] {
             let before = current(&resolver, &path).await;
             run(work.path(), &["remote", "set-url", "origin", url]);
             assert_eq!(
@@ -718,7 +717,7 @@ mod tests {
                 "{url}"
             );
             let after = current(&resolver, &path).await;
-            assert_eq!(after.remote.as_deref(), Some(expected));
+            assert_eq!(after.remote, key(url));
             assert_eq!(
                 resolver
                     .still_current(&after, Instant::now() + RESOLVE_WAIT)

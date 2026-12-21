@@ -1039,7 +1039,10 @@ fn structural_key(key: &str) -> bool {
 /// `detect`). Held notes are already left out by the service; this catches
 /// a value that became live between the check and the answer, and any path
 /// added later.
-fn mask_result(mut result: CallToolResult, live: &dyn rein_core::secrets::LiveSecrets) -> CallToolResult {
+fn mask_result(
+    mut result: CallToolResult,
+    live: &dyn rein_core::secrets::LiveSecrets,
+) -> CallToolResult {
     for content in &mut result.content {
         if let Content::Text { text } = content
             && let std::borrow::Cow::Owned(masked) = rein_core::secrets::mask_all(text, live)
@@ -1267,7 +1270,9 @@ mod tests {
                 "id": id,
                 "outcome": "similar",
                 "candidates": [{"ref": "m3fq2a", "title": "login", "body": format!("use {value}")}],
-                "history_on_this_computer": [{"reason": format!("was {value}"), "at": "2026-12-21T00:00:00Z"}],
+                "history_on_this_computer": [
+                    {"reason": format!("was {value}"), "at": "2026-12-21T00:00:00Z"}
+                ],
             }),
         );
         let masked = mask_result(result, &live);

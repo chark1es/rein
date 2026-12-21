@@ -142,9 +142,13 @@ pub const REDACTED: &str = "[redacted]";
 /// Borrowed when nothing matched.
 pub fn mask_all<'a>(text: &'a str, live: &dyn LiveSecrets) -> Cow<'a, str> {
     let redacted = live.mask(text);
-    let masked = match mask_detected(&redacted) {
-        Cow::Borrowed(_) => redacted,
-        Cow::Owned(masked) => Cow::Owned(masked),
+    let detected = match mask_detected(&redacted) {
+        Cow::Owned(masked) => Some(masked),
+        Cow::Borrowed(_) => None,
+    };
+    let masked = match detected {
+        Some(masked) => Cow::Owned(masked),
+        None => redacted,
     };
     if check(&masked, live).is_some() {
         return Cow::Owned(REDACTED.to_owned());
