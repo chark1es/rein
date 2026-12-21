@@ -481,14 +481,21 @@ impl CodexParser {
         let window = report["modelContextWindow"]
             .as_u64()
             .filter(|window| *window > 0);
-        if last.total_tokens() > 0 {
-            self.last_context = Some(last.total_tokens());
+        // The reported `totalTokens` is the request's size. The report that
+        // closes a compaction carries only it, with every part zero (VT-7),
+        // so the parts' sum is only the fallback.
+        let last_size = match u64_field(&report["last"], "totalTokens") {
+            0 => last.total_tokens(),
+            reported => reported,
+        };
+        if last_size > 0 {
+            self.last_context = Some(last_size);
             // The last report inside a compaction is what it left (VT-7).
             if let Some(open) = self.compaction.as_mut() {
-                open.post_tokens = Some(last.total_tokens());
+                open.post_tokens = Some(last_size);
             }
             events.push(HarnessEvent::ContextUsage {
-                used_tokens: last.total_tokens(),
+                used_tokens: last_size,
                 window,
                 source: crate::ContextSource::Request,
             });
