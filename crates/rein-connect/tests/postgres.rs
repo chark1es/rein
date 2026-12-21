@@ -9828,6 +9828,19 @@ fn push_config(server: &MockServer) -> Config {
     }
 }
 
+/// A device of `subject`'s account, signed in through a store of its own, so
+/// the relay's sign-in alert task never hears of it. These tests count and
+/// order the outbox's rows, and a relay writes a sign-in alert for every
+/// registered phone whatever senders it has (ADR-219, amended 2026-12-21);
+/// when that task would run is not up to the test.
+async fn push_actor(state: &AppState, kind: ConnectDeviceKind, subject: &str) -> Actor {
+    let quiet = AppState {
+        store: rein_connect::store::Store::from_pool(state.store.pool().clone()),
+        ..state.clone()
+    };
+    actor_with_subject(&quiet, kind, None, subject).await
+}
+
 async fn fcm_token_ok(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -9929,8 +9942,8 @@ async fn one_hung_phone_never_holds_up_the_others_and_is_tried_once() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let hung = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let fine = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let hung = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let fine = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     // Registered first, so a one-by-one delivery would wait on it first.
     register_phone(&state, &hung, "hung-fcm-token", "android").await;
     register_phone(&state, &fine, "fine-fcm-token", "android").await;
@@ -10076,8 +10089,8 @@ async fn expired_and_abandoned_retries_are_dropped_unsent() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let first = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let second = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let first = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let second = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     register_phone(&state, &first, "expired-fcm-token", "android").await;
     register_phone(&state, &second, "abandoned-fcm-token", "android").await;
     let service = outbox_service(&state, &config, Duration::from_secs(5));
@@ -10151,8 +10164,8 @@ async fn an_approval_answered_while_it_waits_is_never_sent() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = android.user.id;
     register_phone(&state, &android, "answered-fcm-token", "android").await;
     let iphone_token = apns_device_token();
@@ -10498,7 +10511,7 @@ async fn a_restart_with_more_due_alerts_than_send_slots_loses_none() {
     let mut tokens = Vec::new();
     let mut user = Uuid::nil();
     for index in 0..12 {
-        let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+        let phone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
         let token = format!("slot-{index}-{}", Uuid::now_v7());
         register_phone(&state, &phone, &token, "android").await;
         tokens.push(token);
@@ -10596,9 +10609,9 @@ async fn a_waiting_alert_is_checked_again_when_it_is_sent() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let removed = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let moved = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let kept = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let removed = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let moved = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let kept = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = kept.user.id;
     register_phone(&state, &removed, "recheck-removed-token", "android").await;
     register_phone(&state, &moved, "recheck-moved-token", "android").await;
@@ -10809,8 +10822,8 @@ async fn a_refused_finish_survives_the_next_turn_and_comes_first_on_android() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = android.user.id;
     register_phone(&state, &android, "finish-first-fcm-token", "android").await;
     let iphone_token = apns_device_token();
@@ -11032,8 +11045,8 @@ async fn an_interrupted_outbox_write_reaches_only_the_phones_that_missed_it() {
     let state = test_state().await;
     install_outbox_failures(&state).await;
     let subject = Uuid::now_v7().to_string();
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = android.user.id;
     register_phone(&state, &android, "interrupted-fcm-token", "android").await;
     let iphone_token = apns_device_token();
@@ -11083,7 +11096,7 @@ async fn an_interrupted_outbox_write_reaches_only_the_phones_that_missed_it() {
     // Android takes the next alert, a third phone's request times out, and
     // Apple turns the iPhone away; recording that refusal fails for a
     // moment. The iPhone still gets it, and neither of the others twice.
-    let hung = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let hung = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     register_phone(&state, &hung, "interrupted-hung-token", "android").await;
     sqlx::query(
         "INSERT INTO test_push_outbox_failures (user_id, reschedules_until)
@@ -11164,8 +11177,8 @@ async fn a_relay_without_apns_leaves_iphone_alerts_to_one_with_it() {
     };
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = iphone.user.id;
     let token = apns_device_token();
     register_phone(&state, &iphone, &token, "ios").await;
@@ -11450,8 +11463,8 @@ async fn a_retried_sign_in_alert_needs_its_code_to_be_still_waiting() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let laptop = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let phone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let laptop = push_actor(&state, ConnectDeviceKind::Web, &subject).await;
     let user = phone.user.id;
     register_phone(&state, &phone, "sign-in-fcm-token", "android").await;
     let pool = state.store.pool();
@@ -11708,8 +11721,8 @@ async fn a_finish_one_relay_holds_goes_before_the_turn_another_relay_starts() {
     let config = push_config(&server);
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = android.user.id;
     register_phone(&state, &android, "held-finish-fcm-token", "android").await;
     let iphone_token = apns_device_token();
@@ -11765,8 +11778,8 @@ async fn a_relay_with_no_sender_still_deletes_expired_alerts() {
 
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
-    let android = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
-    let iphone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let android = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
     let user = android.user.id;
     register_phone(&state, &android, "senderless-fcm-token", "android").await;
     register_phone(&state, &iphone, &apns_device_token(), "ios").await;
