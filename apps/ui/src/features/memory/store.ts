@@ -1,5 +1,5 @@
 /**
- * Memory (ADR-085): the person's view of what rein remembers.
+ * Memory (ADR-085, model v2 ADR-240): the person's view of what rein remembers.
  *
  * The daemon owns every memory and decides who may see it; this store only
  * mirrors what the Memory page, the thread indicator and Settings → Memory
@@ -13,14 +13,18 @@ import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
   Event,
   Memory,
-  MemoryCategory,
+  MemoryAuthor,
   MemoryDeleteScope,
+  MemoryDeliveryThread,
   MemoryDraft,
   MemoryExport,
   MemoryFilter,
   MemoryId,
+  MemoryKind,
   MemoryPatch,
   MemoryProject,
+  MemoryProjectAction,
+  MemoryProjectOutcome,
   MemoryRequest,
   MemoryReviewDecision,
   MemoryRevision,
@@ -28,6 +32,7 @@ import type {
   MemorySettings,
   MemorySettingsUpdate,
   MemorySettingsView,
+  MemoryStartedFresh,
   MemoryStats,
   MemoryThreadView,
   ProtoError,
@@ -59,7 +64,13 @@ export type MemoryState = {
   listLoaded: boolean;
   view: MemoryView;
   query: string;
-  filter: { scopes: MemoryScopeKind[]; categories: MemoryCategory[] };
+  filter: {
+    scopes: MemoryScopeKind[];
+    kinds: MemoryKind[];
+    authors: MemoryAuthor[];
+    /** Only notes that name a path found missing. */
+    outOfDate: boolean;
+  };
   /** Memories read one by one (the detail pane), by id. */
   items: Record<string, Memory>;
   /** Ids the daemon no longer has. */
@@ -88,7 +99,7 @@ const initialState: MemoryState = {
   listLoaded: false,
   view: "active",
   query: "",
-  filter: { scopes: [], categories: [] },
+  filter: { scopes: [], kinds: [], authors: [], outOfDate: false },
   items: {},
   missing: {},
   revisions: {},
@@ -171,6 +182,11 @@ export function resetMemoryStoreForTests(): void {
 async function send(request: MemoryRequest): Promise<ResponseBody> {
   if (requester) return requester(request);
   return getClient().request({ type: "memory", request });
+}
+
+/** Sends one memory request to the computer in front. */
+export function sendMemoryRequest(request: MemoryRequest): Promise<ResponseBody> {
+  return send(request);
 }
 
 /** The client refused it: this daemon has no memory at all. */
@@ -275,6 +291,57 @@ export async function setProjectExcluded(key: string, excluded: boolean): Promis
   }
 }
 
+/**
+ * A project identity action (ADR-247): link, merge, split a fork, move notes,
+ * dismiss a suggestion. Throws the daemon's refusal for the caller to show.
+ */
+export async function applyProjectAction(
+  action: MemoryProjectAction,
+): Promise<MemoryProjectOutcome> {
+  setPending("project-identity", true);
+  try {
+    const body = expect(await send({ type: "project", action }), "memory_project");
+    set({ settings: body.outcome.settings, settingsError: null });
+    if (state.listLoaded) void loadMemories();
+    return body.outcome;
+  } finally {
+    setPending("project-identity", false);
+  }
+}
+
+/**
+ * Every note of one project that can be moved, for "Move notes…": read page by
+ * page to the end, so the dialog lists all of them and "all" means what it
+ * shows. The list reads a project with its aliases; only its own notes move.
+ */
+export async function loadProjectNotes(key: string): Promise<Memory[]> {
+  const notes: Memory[] = [];
+  let cursor: string | null = null;
+  do {
+    const body: Extract<ResponseBody, { type: "memory_page" }> = expect(
+      await send({
+        type: "list",
+        filter: {
+          scopes: [],
+          project_key: key,
+          kinds: [],
+          authors: [],
+          out_of_date: false,
+          statuses: ["active", "suggested", "archived"],
+          needs_review: false,
+          source_thread_id: null,
+        },
+        cursor,
+        limit: 100,
+      }),
+      "memory_page",
+    );
+    notes.push(...body.page.memories.filter((memory) => memory.scope.id === key));
+    cursor = body.page.next_cursor;
+  } while (cursor);
+  return notes;
+}
+
 export async function loadMemoryStats(): Promise<void> {
   try {
     const body = expect(await send({ type: "stats" }), "memory_stats");
@@ -316,7 +383,9 @@ function currentFilter(): MemoryFilter {
   return {
     scopes: state.filter.scopes,
     project_key: null,
-    categories: state.filter.categories,
+    kinds: state.filter.kinds,
+    authors: state.filter.authors,
+    out_of_date: state.filter.outOfDate,
     statuses: [...statuses],
     needs_review: state.view === "review",
     source_thread_id: null,
@@ -488,6 +557,26 @@ export async function deleteMemory(id: MemoryId): Promise<void> {
   }
 }
 
+/** Stands behind an agent's note: it may be core memory, and agents ask before changing it. */
+export async function acceptMemory(id: MemoryId): Promise<void> {
+  await change(id, "accept", { type: "accept", id });
+  void loadMemories();
+}
+
+/** "Keep this one" on a conflict pair: the other side is replaced by it. */
+export async function keepConflictSide(keep: MemoryId, other: MemoryId): Promise<Memory | null> {
+  const kept = await change(keep, "keep", { type: "resolve_conflict", keep });
+  void loadMemory(other).catch(() => undefined);
+  void loadMemories();
+  return kept;
+}
+
+/** Undo of an agent's save from the thread: archives the note. */
+export async function undoMemorySave(id: MemoryId): Promise<void> {
+  await change(id, "archive", { type: "archive", id });
+  if (state.listLoaded) void loadMemories();
+}
+
 /** Accepts, rejects or edits a suggestion. Returns the memory it became, if any. */
 export async function reviewMemory(
   id: MemoryId,
@@ -507,6 +596,27 @@ export async function reviewMemory(
   } finally {
     setPending(`${id}:review`, false);
   }
+}
+
+// ----- delivery (ADR-243) -----------------------------------------------------------
+
+/** The live threads whose conversation was shown a memory, newest first. */
+export async function loadDeliveries(id: MemoryId): Promise<MemoryDeliveryThread[]> {
+  return expect(await send({ type: "deliveries", id }), "memory_deliveries").deliveries.threads;
+}
+
+/**
+ * Start them fresh: each idle thread's next turn starts a new conversation,
+ * handed the history, so a note's old text leaves it.
+ */
+export async function startThreadsFresh(threadIds: string[]): Promise<MemoryStartedFresh> {
+  return expect(await send({ type: "start_fresh", thread_ids: threadIds }), "memory_started_fresh")
+    .result;
+}
+
+/** The person says a note a thread was shown did not fit it (local feedback). */
+export async function markNotRelevant(id: MemoryId, threadId: string): Promise<void> {
+  expect(await send({ type: "not_relevant", id, thread_id: threadId }), "memory_feedback");
 }
 
 // ----- threads ---------------------------------------------------------------------

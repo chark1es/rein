@@ -17847,3 +17847,1066 @@ secret or a command could reach something the person never chose.
   watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
   an update. An embedder that never calls it keeps reading the variable as before. The terminal
   blocklist (WP17) stays as a second layer.
+
+## ADR-240: Memory model v2: two scopes, four kinds, derived handles, one secret pipeline and the 7-day lineage rule
+
+**Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (scopes, kinds), ADR-087
+(entry format, core tier) and ADR-088 (tools, write rules). First of the system-prompt/memory
+program's ADRs (240–249); design converged in council round 5.
+
+Phase 1 had four scopes, four categories that also decided permissions, eight tools and a
+"disputed" flag. The program's goals (memory surfaced through the system prompt and tools, synced
+across computers, secrets never stored) need a smaller model that merges deterministically and
+that an agent can use without a manual. This ADR fixes that model; retrieval (ADR-241), delivery
+(ADR-243) and sync (ADR-248/249) build on it.
+
+- **Store.** `memory.db` stays the store of record, extended by the additive migration
+  `0003_model_v2.sql`: `kind`, `accepted`, `conflicts_with`, `valid_to`, `last_used_at`,
+  `external_ctx`, `origin_device`, `origin_model`, `files_missing_at`. Phase 1 columns stay;
+  `category` is still written from the kind (preference → personal, convention and fact → project,
+  lesson → experiential) so phase-1 paths keep working. Importance, priority, confidence and
+  verification are frozen at their defaults: not ranked (WP02 removes them from `rank.rs`), not
+  synced, not shown, not sent by the editor.
+- **Scopes.** Writes name `global` ("About you") or `project`. Machine-scope rows and their
+  tombstones migrate to `global` with `local_only = 1` (P1's global scope id, `global`), so a note
+  deleted in machine scope stays non-re-creatable. Thread-scope rows stay readable until their
+  retention expires; nothing new is written there (the compaction checkpoint, ADR-245, replaces
+  working memory).
+- **Kinds.** preference, convention, fact, lesson. Kind groups and filters; it never decides rank
+  or permission. Authorization moves to scope + origin + `accepted`.
+- **Frozen synced record v1** (DESIGN §3.4) is what sync will carry: `v, id, scope, project_id,
+  kind, title, body, tags, status, pinned, origin (person|agent|outside), accepted, superseded_by,
+  conflicts_with, valid_to, source{harness, model, device}, created_at, updated_at, last_used_at,
+  content_hash`. A new field needs a version bump and a merge rule in the same PR. The wire
+  `Memory` carries the derived `author` (person, agent, outside: an outside write has neither
+  harness nor thread).
+- **Handles.** `m` + the first 6 characters of base32(blake3(id)), computed, never stored or
+  synced. In a visible set, ids are taken in sorted order and a later id that collides is
+  lengthened a character at a time. A reference is a handle, a full id or a unique id prefix of at
+  least 8 characters; one that matches two notes answers `ambiguous{candidates}`. An uncontested
+  6-character handle shared by two visible ids is ambiguous too: a block shows each note's
+  uncontested handle, so it is never resolved to the earlier one.
+- **Write path**, in one `BEGIN IMMEDIATE` transaction: secret check (patterns and live values) →
+  tombstone → exact duplicate (`duplicate`, `last_used_at` touched daily) → near duplicate
+  (`sim = max(J, 0.6·T + 0.4·A)` over at most 10 same-scope word-search candidates; ≥ 0.8
+  `similar`, nothing written; 0.55–0.8 created with advice; A is 0 until WP02's anchors) → trust
+  and status → write.
+- **Trust.** The person's notes are active and accepted. An agent's project note is active, shown
+  in the thread as "Saved to memory: <title>" with Undo (archive); it is a suggestion when the
+  calling turn touched external content or the project review switch is on. Global notes from
+  agents and every outside-agent write are suggestions. **External context**: a daemon reader
+  follows the event stream and keeps, per thread, only the current turn's tool origins; a remember
+  waits at most 250 ms for the reader to see the harness report that very call (everything before
+  it is then seen). A timeout, a turn whose start the reader missed, a tool it cannot classify, a
+  turn under an outside agent's grant, or a request outside any turn (a background agent after its
+  turn ended, a `/loop` between turns) counts as external (fail closed). `memory_update` runs the
+  same gate on its own call: an update that would create a conflict sibling in an external turn is
+  a proposal instead, since the sibling would become the version agents get. A supersede sent as a
+  suggestion (external content, the review switch) is always a proposal and never retires or links
+  the old note. No thread-record state is added. The gate does not catch repository text read with `Read`/`cat`.
+- **The 7-day lineage rule** (update, forget, supersedes). An agent changes an agent-origin,
+  unaccepted, unpinned note in place, unless its **synced `updated_at`** is under 7 days old and its
+  latest revision came from **another lineage**: a thread outside the caller's own and its fork,
+  side-chat and delegation ancestors and descendants, or a revision with no thread (another
+  computer, the person, rein). Then an update creates an active sibling with `conflicts_with` on
+  both, a forget becomes a proposal, and `supersedes` creates the same pair with the target still
+  active. Pairs stay binary: a write to either side updates the newer side in place if allowed,
+  else it is a proposal; a target already paired gets a proposal. A note that leaves `active`
+  (archive, forget, supersede) leaves its pair on both rows in the same transaction, and Keep this
+  one works only on an open pair (both active, each naming the other). Recency never comes from a
+  local revision row. Person, pinned and accepted notes get proposals. In injection only the newer side
+  is used (WP02/WP04); a person resolves a pair with **Keep this one**, which accepts it and
+  supersedes the other.
+- **Core** = active and (pinned ∨ written by the person ∨ accepted), in global or project scope,
+  pinned first, then project before global, then the newest change. A person accepts by accepting
+  a suggestion, pressing Accept, editing the note, or keeping it in a pair.
+- **Five harness tools**: `memory_search`, `memory_get`, `memory_remember`, `memory_update`,
+  `memory_forget` with the DESIGN §3.7 schemas (a proposed change carries title, body, kind and tags,
+  applied on accept) and outcomes (`created`, `duplicate`, `similar`,
+  `proposed`, `sibling`, `updated`, `archived`, `stale`, `ambiguous`, `refused{secret:<kind> |
+  tombstoned | rate_limited}`); the five descriptions are pinned under 1,000 bytes by a test.
+  `memory_feedback` is folded into `forget{as}` and `update{reason}`; a **citation** in a completed
+  turn's assistant text of a handle that `memory_search` returned to that thread marks the note
+  used (an injected-only handle never does). Outside agents keep `memory_search`, `memory_get`,
+  `memory_list`, `memory_context` and the always-suggested `memory_remember`.
+- **Rendering.** Entries read `[core m7k2q9] Title (project · by you · 2026-12-03)` with the body
+  indented; relevant entries end with `matched: <why>`, a core entry naming a missing path gets
+  "(may be out of date: a file it names is gone)", and an open pair "(conflicts with m…)". Every
+  `<rein_memory>` block keeps phase 1's `PREAMBLE`; `<rein_memory_update>` opens with its own
+  framing sentence and lists at most 20 lines, then "and N more; search to check a note". Escaping
+  of `</rein_` is unchanged. The locked memory section of rein core is
+  `rein_memory::prompt::MEMORY_SECTION` (about 1.1 KB, byte-budget test).
+- **One secret pipeline.** `detect` moved to `rein_core::secrets` (re-exported at
+  `rein_memory::secrets`, API unchanged) with a `LiveSecrets` trait the daemon's `Redactor`
+  implements (secret-card and 1Password values, the owner token, rein tokens). Memory writes from
+  agents and the person (pipeline paths 1–2) and every note about to reach a model (path 8) check
+  both; writes are refused with the kind only, a note is held back with a notice, and nothing is
+  ever redacted and stored. Import (path 3) uses the same store guard when WP11 adds it.
+- **Markdown text form** (implemented by WP11, fixed here so the format is one decision). One file
+  per scope:
+
+  ```markdown
+  # rein — project memory
+  <!-- rein memory · project rein (git:9f3c…) · Each "##" block is one note. Delete a block to archive it. -->
+
+  ## SQLite writes use BEGIN IMMEDIATE
+  <!-- id=mem_0193ab4f… rev=4 kind=lesson pinned -->
+  A deferred BEGIN that upgrades to a write after sqlx queued a rollback fails with
+  "database is locked" despite busy_timeout. See #324.
+
+  ## A new note written by hand
+  <!-- kind=fact -->
+  Body…
+  ```
+
+  Apply parses everything first. A block with an id and changed fields is an update with a revision
+  precondition; a block without an id is a new person note; an id missing from the text means
+  archive, after confirming the count. Any stale revision, secret or parse error applies nothing and
+  keeps the text with the bad lines marked. Export is a zip of `global.md` + `projects/<name>.md` in
+  this format plus a lossless `memory.json`; import also reads a Claude Code auto-memory folder
+  (user → preference, feedback → convention, project → fact, reference → fact) as suggestions unless
+  "import as mine" is ticked.
+
+**Consequences.** Phase-1 tests that relied on thread-scope writes, `memory_feedback`, the eight-tool
+list, the old entry format and "disputed" were replaced (listed in the PR). Sync can treat `memory`
+as one record kind with deterministic merges, and later WPs (retrieval, delivery, identity, sync,
+text form) depend only on this model. The external-context gate depends on harnesses reporting a
+tool call before making it; one that does not makes every in-turn remember a suggestion, which
+fails safe. The conflict link is written without a revision bump (bookkeeping about both notes), so
+WP10 must enqueue both rows when it adds the outbox.
+
+**Follow-up: the text form as built (WP11).** `rein_memory::markdown` and `rein_memory::import`,
+`MemoryRequest::Text`. Decided while building it:
+
+- *Scope of a text.* One text is the notes **in use** (active) of global, or of one project read
+  with its aliases (ADR-247); new blocks go to the alias head. Suggestions, archived notes and
+  legacy thread notes are not in it, so a text never resurrects or accepts them by accident.
+- *Lossless round trip.* A body line that would read as a heading gets one more leading
+  backslash on render and loses one on parse. Tags, `local_only` and provenance are outside the
+  format and kept as they are; Markdown keeps title, body, kind and pin, `memory.json` everything.
+- *No lost updates.* The apply carries `read_ids`, the notes the text held when read: only those
+  can be archived by a deleted block, so a note saved while the text was open survives. A changed
+  block whose `rev` is not the note's revision is `stale`; an unchanged block is not checked. A new
+  block equal (content hash) to an unnamed note in use **is** that note: no archive, no copy (a
+  retyped block, a double Apply). A new block equal to a named note is a duplicate, counted.
+- *Archive confirmation* is a second request echoing the count (`confirm_archive`); a different
+  count, or none, applies nothing and answers `confirm {archive, titles}`.
+- *Errors* carry a code, a detail (the token, the current revision, the credential's kind code;
+  never a value) and English text; the UI translates the code. Store refusals during the write
+  (a live secret, a revision moved between plan and write) map to the block's line.
+- *Imports* are written as the person (`Actor::User`, reason *imported from a file* / *from
+  Claude Code*). Suggestions are `origin = inferred` with a `Create` proposal; Claude's carry
+  `source_harness = claude_code`, so the page says who wrote them. A duplicate is any note with
+  the same content hash in the scope, in any state, so a re-import changes nothing; a tombstone
+  blocks a note as it does an agent write. `git:` keys are kept even when unseen here; a `path:`
+  key unknown to this computer is skipped.
+- *Claude auto-memory* is a per-computer setting, `replace_claude_auto_memory: Option<bool>`
+  (`None` = not asked yet). The env var is set at spawn while memory is on and the answer is
+  `true`; it passes to the CLI like any other override (VT-11 PASS on 2.1.353).
+- *Try a prompt* reuses `inject::finish` with a thread id no real thread has, so its blocks are
+  byte-for-byte a new session's first message (no withdrawals owed) and nothing is recorded; the
+  missing-file guard may still mark `files_missing_at`, as a turn would.
+
+**Amended (final council, area B).** One masking rule for text that leaves rein:
+`rein_core::secrets::mask_all` runs the daemon's redactor (`LiveSecrets::mask`), the live values
+and `detect`, and withholds the whole text if anything is still recognised; `check` stays the
+refusing form for stores. Memory tool answers leave out every note `memory_holds_secret` holds
+(search, list, history versions, write candidates; `memory_get` refuses without quoting), then
+take a last `mask_all` pass. The external-context gate counts a native subagent launch and a tool
+the hub forwards under rein's namespace as external, and only rein's own write calls move its
+wait. An in-place agent fix from an external turn keeps `external_ctx`. A Markdown archive
+confirmation carries a token over the planned archives and the text, and each archive is checked
+against the revision the text was read at (`read_revisions`). Restore clears `valid_to` and
+`superseded_by`. A pair whose sides sit in two scopes is not open: no write follows it and Keep
+this one refuses it.
+
+## ADR-241: Memory retrieval: identifier-aware lexical lists, a multiplicative prior, an injection gate that can return nothing, and an eval set
+
+**Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (ranking) and ADR-087
+(the relevant tier). Second ADR of the system-prompt/memory program (ADR-240..249); design converged in council
+round 5 (DESIGN §3.5, DL-06, DL-23, DL-24, DL-26, DL-44).
+
+Phase 1 OR-ed up to 24 words and let any single match into the relevant tier, so a prompt
+mentioning "test" or "store" pulled in whatever said "test" or "store", while `MemoryStore` missed a
+note about the "memory store" and `snooze_test` missed `snoozetest`. Its prior was additive in
+effect (importance, priority, verification, usefulness), so a pinned note could outrank the right
+answer. Retrieval has to be good at identifiers, paths and error strings (most coding prompts),
+and it has to be able to say "nothing here".
+
+- **Store (`0004_retrieval.sql`).** `memories.search_text` holds the spellings `unicode61` misses
+  (camel-case parts, joined snake/kebab forms; `tokens.rs`, shared with the journal index of
+  ADR-246). `memory_fts` is rebuilt with `search_text` as a fourth column. `memory_fts_tri` is a
+  contentless trigram index (`contentless_delete = 1`, SQLite ≥ 3.43, bundled 3.46) over title,
+  identifier forms and anchors of **live** notes only: an edit, an archive or a delete removes the
+  row. `memory_anchors` holds mechanically extracted paths, symbols, commands, errors and URLs
+  (`anchors.rs`; conservative: bare tool words only for unambiguous tools, `make` only in code, a
+  list of product names that are not symbols, `:12`/`#L10` stripped). The store writes anchors and
+  `search_text` in the note's own write transaction; triggers keep both FTS tables and delete
+  anchors with the note. All of it is derived, local and never synced; anchors are not editable
+  (DL-21). A store from before 0004 is filled by an idempotent backfill at open, a batch of 200 per
+  transaction, resuming from `memory_meta.retrieval_backfill_seq` and finished at
+  `retrieval_version`. `memory_fts_vocab` exists for inspection only.
+- **Query.** Words and identifiers (`MemoryStore` searches `("memorystore" OR ("memory" AND
+  "store"))`), anchors, and identifier-like substrings. IDF is BM25's
+  `ln(1 + (N − df + 0.5)/(df + 0.5))` with N and df over **active** notes in the caller's scope
+  set, from a per-scope cache kept current by every commit's deltas (a commit that changed notes
+  another way clears it). A scope is counted once, without the writer lock and tokenised off the
+  runtime; the count is dropped if a commit touching that scope began or landed meanwhile. The cache
+  also counts anchors (and every path's bare file name). A prompt drops words in more
+  than 25 % of those notes when N ≥ 8; a search keeps them (BM25 already ranks them low).
+- **Lists and rank.** Anchors (exact, and a path by `/`-suffix either way or under the thread's
+  directory) weight 1.5; words weight 1.0 (every term first, any term for what that missed; BM25
+  title 3, body 1, tags 0.5, search_text 1); trigrams weight 0.6. RRF with k = 20, times a
+  **bounded multiplicative prior**: `max(0.1, 1 + 0.25·pinned + 0.15·(person ∨ accepted) +
+  0.15·project + 0.15·recency(max(updated, last used), half-life 60 d) − 0.15·(unused agent note)
+  − 0.10·external_ctx)`. Importance, priority, verification and usefulness votes are not read;
+  injection and read counts never raise rank. One note per content hash; a superseded note gives
+  way to its head.
+- **Common anchors.** An anchor in more than 25 % of the accessible notes (N ≥ 8), such as
+  `cargo test` or `Cargo.toml` in a Rust project, still ranks in list A but is not evidence, like
+  a common word.
+- **Inject mode (the relevant tier).** Live notes only (active, not expired, not superseded, no
+  `valid_to`, not the older side of an open pair; the newer side says "(conflicts with m…)"). The
+  **gate**: a hit on an uncommon anchor, or matched terms covering at least half of the IDF of the prompt's five
+  rarest terms that are either ≥ 2 terms with summed IDF ≥ 4.0 or one title term with IDF ≥ 2.5;
+  and a score ≥ 0.5 × the best qualified note (including ones the session already has, which are
+  then skipped). At most 5 items (2 per anchor set), 1,000 tokens (or the Settings budget, lower),
+  clamped to 5 % of the window; zero is a valid answer. A prompt starting with `/` skips retrieval.
+  `RELEVANT_TIER_DEFAULT_ON` (DL-23) sends the tier with every plain prompt; set to false it goes
+  with a session's first prompt only.
+- **Missing-file guard (DL-06).** Only for unpinned **project** notes in the relevant tier, and only
+  their repository-relative path anchors (no leading `/`, `~`, drive letter, no `..`, no glob
+  characters, a directory in the path, not under `target`, `node_modules`, `dist`, `build`,
+  `.git`), stat'ed under the repository top level of the thread's project. All gone: held back and
+  `files_missing_at` set (bookkeeping, no generation move); any present: cleared. Core never filters
+  on it and renders "(may be out of date: a file it names is gone)".
+- **Core and title index.** Core packs project notes into 55 % of its budget and global notes into
+  45 %, spilling what either leaves. The title index query (DL-24) lists up to 20 non-core active
+  project notes, not superseded, not the older side of a pair, by `max(last_used_at, updated_at)`,
+  cut to 300 tokens; WP04 delivers it behind `TITLE_INDEX_DEFAULT_ON`.
+- **Near duplicates** now count anchors: candidates come from the word index and from notes sharing
+  an anchor, and A in `max(J, 0.6·T + 0.4·A)` is the anchor-set Jaccard.
+- **Eval set.** `crates/rein-memory/tests/eval/` (233 notes: three projects, a monorepo, a 5-note
+  project, a CLI project where most notes name `cargo test`, and global notes; 163 short queries of
+  six types, a slice of 35 realistic 25–60-word prompts, and 10 guard cases) runs in CI. It fails
+  below identifier+path recall@5 0.90, error 0.85, concept 0.60, below an identifier+path+error
+  **inject-hit** (the right note injected) of 0.80 on the short set or the long slice, below
+  injection precision 0.80, above 10 % off-topic false injection (short or long), or above 400
+  mean injected tokens (with the title index counted on every prompt while
+  `TITLE_INDEX_DEFAULT_ON`). At merge: recall 1.00 / 1.00 / 1.00, paraphrase recall 0.64;
+  inject-hit 0.92 short and 1.00 long; concept inject-hit 0.76 short and **0.50 long**; precision
+  0.92; off-topic 8 % short and 0 % long; 45 relevant + 256 index tokens per prompt.
+
+**Deviation from DESIGN §3.5, measured.** As written, the gate injected at precision 0.45 and 44 %
+of off-topic prompts ("what time is it in Tokyo" → "Works in US Pacific time"): in a scope of about
+a hundred notes every English word in under ten of them has IDF ≥ 2.5, so one title word was
+enough. The coverage condition (half the IDF mass of the prompt's five rarest terms) is the one
+added rule; the 4.0 / 2.5 / 0.5 constants are unchanged. The mass is over the five rarest terms: over
+the three rarest, long concept prompts inject the right note every time, but 20 % of long off-topic
+prompts inject something and precision falls to 0.82, so five stays.
+
+**Embeddings stay out** (DESIGN §3.5 gate): they would be considered only if concept + paraphrase
+recall@5 falls below 0.70 while identifier + path stay ≥ 0.90 (today 0.82 and 1.00), and a hybrid
+prototype lifts concept recall by ≥ 0.15 without lowering injection precision below 0.80. Ambient
+anchors (DL-44) stay deferred.
+
+**Consequences.** Small scopes inject only on anchors: with five notes no word is rare enough,
+which the eval's small project pins down. Long prompts inject mostly on anchors too, since word
+evidence has to cover their rarest terms: on the eval's long slice, prompts naming an identifier,
+path or error find their note every time, and concept questions half the time. The guard stats a few paths per prompt on the turn path,
+and the first prompt after the daemon starts counts each scope once. On 10,000 notes (release
+build, loaded box) that count took 329 ms and every query after it at most 45 ms; the count runs
+on its own task, so a turn that gives up at its 150 ms deadline does not throw it away. Tools (`memory_search`) use Tool mode: no gate, the caller's
+filter, every list.
+
+## ADR-242: Your instructions for every harness: two layers, rein core last, a fingerprint per conversation
+
+**Status:** Accepted. First package of the system prompt, memory and compaction program (ADR-240..249).
+Amends ADR-087 (the session-instructions channel and `session_instructions_applied`) and ADR-128
+(the display guidance now rides inside rein core).
+
+People wanted to tell every agent the same standing things once ("answer briefly", "use pnpm in
+this repository") instead of repeating them per harness, and rein had no place for it: Claude Code
+got rein's display guidance in its appended system prompt, other harnesses got nothing, and a
+resumed Claude conversation keeps the system prompt its first request recorded
+(`--system-prompt-snapshot`), so an appended file only reaches fresh conversations.
+
+- **Two layers the person writes, rein core last.** Settings → Instructions edits one layer for all
+  projects and one per project (memory's project id, ADR-086); a project layer can drop the first
+  (`inherit_global: false`). They are composed as `<rein_instructions scope=…>` blocks, the
+  person's text escaped against `<rein_`, followed by `<rein_core>`: a scope sentence, the display
+  guidance, the precedence rules (project over global, the person over CLAUDE.md/AGENTS.md, the
+  current message over everything) and what rein's in-message blocks are, with empty slots for
+  the memory and recall sections later packages fill. No variables, no computer or thread layers.
+- **Rows in `memory.db`, opened whether or not memory is on.** Migration 0005 adds
+  `prompt_layers`, `prompt_layer_revisions` and `instruction_snapshots`. A save names its base
+  revision (`stale` otherwise), is cleaned of NUL, bidi and zero-width controls, and is refused
+  over 8 KiB per layer or 16 KiB together, or when it looks like a credential (only the kind is
+  named). Layer writes never move the memory content generation. Rows, not files: a file edited in
+  two places loses an update, and "Open in my editor" on the desktop is a private temp file whose
+  Apply goes through the same revision check.
+- **Composition never fails or truncates.** When the context window is known and the layers would
+  take more than 5% of it, the all-projects layer is left out whole first; a layer that now looks
+  like a credential is left out too; the thread is told once per block.
+- **A fingerprint per conversation, and the live session decides the channel.** `fp = blake3`
+  of the block alone (P1 memory, which still rides Claude's append beside it, is outside it, so a
+  memory edit never sends an instruction update). The thread row records `launch_fp`,
+  `effective_fp`, `channel_sent_fp`, `fallback_sent_fp` and the update sent per session key,
+  cleared whenever the provider conversation is replaced. `session_instructions_applied()` is
+  renamed `instruction_channel_applied()` and answered per live session; the static
+  `HarnessCapabilities::session_instructions` is gone. Claude answers `true` when its append file
+  was written; every other adapter answers `false` until it has a channel (WP05).
+- **Rules for the next plain message.** Channel applied: when the conversation's record
+  (`effective_fp`) differs from the current block, the message opens with
+  `<rein_instructions_update>` carrying the full block (empty layers explicit, rein core
+  included), once per session key. No channel: a block with content goes once as
+  `<rein_instructions>`, and every later change, an emptied block included, as an update. A thread
+  from before this ADR (no fp) gets one only when the block has content. Never on steers or `/`
+  commands; the journaled text stays the person's. After Claude's `compact_boundary`,
+  `effective_fp = launch_fp` (VT-12). Adapters report their own deliveries with
+  `HarnessEvent::InstructionsDelivered { fp, via }`.
+- **Native channels only for content (DL-56).** `SessionSpec::stable_instructions` goes to a
+  non-Claude adapter only when the block is meaningful or the conversation already holds one, so
+  an upgrade with nothing configured turns on no experimental API anywhere. Claude always gets it.
+- **Effective prompt view and thread chip.** `instructions.effective` lists each block with its
+  source, state, bytes, tokens and channel, the harness base prompt and the repository files the
+  harness loads; with a thread it says whether an update is pending and returns the text last sent
+  (kept 30 days after last use). Text generation never sees the layers.
+
+Consequences: Claude's appended prompt grows by rein core's scope and precedence lines (about
+1 KB) for everyone. Non-Claude harnesses get the person's layers in a user message until WP05
+gives them native channels. Layers are per computer until vault sync (WP10).
+
+## ADR-243: Memory goes in the turn, never in a frozen channel; withdrawals and Start them fresh
+
+**Status:** Accepted. Second package of the system prompt, memory and compaction program
+(ADR-240..249). Amends ADR-087 (the session-instructions channel for memory is gone) and ADR-242
+(rein core gains its memory section; Claude spawns gain snapshot-off).
+
+P1 put Claude's core memory in its appended system prompt on a fresh conversation. That prompt is
+frozen twice: the CLI reads the file once per process, and a resumed conversation replays the
+prompt its first request recorded. A note deleted or edited after delivery stayed in force for
+the life of the conversation, with no way to take it back, and a change to the person's layers
+reached a resumed Claude conversation only through an in-band update on every new session key.
+
+- **One turn-channel bundle on every harness** (`threads/bundle.rs`). In front of a plain message,
+  in order: the instruction slot (`<rein_instructions_update>`, `<rein_instructions>` or
+  nothing), `<rein_memory_update>`, `<rein_memory tier="core">`, `<rein_memory tier="index">`, the
+  checkpoint and note slots (empty hooks for ADR-245 and ADR-246), the ADR-177 history handoff,
+  then `<rein_memory tier="relevant">` and the person's text, unchanged in the journal. Steers and
+  `/` commands carry none of it. The instruction slot is decided only from the live session's
+  `instruction_channel_applied()` and the conversation's delivery record (ADR-242 rules a–c), so
+  native channels (ADR-244) change adapters, never this file. Every block opens with its fixed
+  framing sentence.
+- **Memory out of Claude's append file.** The native path (`session_context`, the stale-session
+  replacement, the `native_memory` bookkeeping) is deleted; the append file carries only the
+  instruction block, whose rein core ends with `rein_memory::prompt::MEMORY_SECTION` while memory
+  is on (so turning memory on sends each conversation one update). The prompt-path freshness
+  guard stays and now covers every memory slot of the bundle and the relevant tier as one
+  prepared unit: if `still_valid` (after the git probe) or `still_fresh` (no await before the
+  write) fails, none of them is sent; the instruction slot still goes.
+- **Title index.** At most 20 active project notes not in core, by title and handle, newest use
+  or change first, 300 tokens, once per session key, recorded as tier `index`. A newest-first
+  query until retrieval v2 (ADR-241) replaces it behind the same signature.
+- **Withdrawal** (`rein_memory::withdraw`). From `memory_injections` for the thread since its
+  conversation started (a `conversation_since` time on the delivery record; P1 `delivery =
+  session` rows count), a note now deleted, archived, superseded, suggested, out of core or
+  holding a secret is `withdrawn`; one whose title, body or kind changed is `replaced: <title> —
+  <body>` (a pin or an accept bumps the revision but changes nothing the agent read, so it sends
+  nothing). "Out of core" is judged from the tier the note was last delivered in, so a core note
+  edited (one replacement line) and then unpinned is still withdrawn. Lines are recorded as tier
+  `update` (a withdrawal at revision 0, a replacement at its new revision), so each goes once per
+  conversation; at most 20 per block, the rest on the next message. A note owed a replacement and
+  picked again goes only as the line. The scan reads only the latest row per note (one grouped
+  query), so a long thread stays inside the turn's memory deadline. Once per conversation, not per
+  session key, is a choice: a restart would otherwise repeat every line, and a compaction that
+  summarises a line away leaves the note's own old text summarised too.
+- **Start them fresh.** `memory.deliveries{id}` lists the live threads whose current conversation
+  holds a note; `memory.start_fresh{thread_ids}` (both answered while memory is off, since
+  turning memory off stops withdrawals) ends each idle one's session, clears its resume
+  id and arms the ADR-177 handoff (the next start is a new session generation), so its next message starts a new
+  conversation that never held rein's blocks. The delete and unpin dialogs carry the DESIGN §4.7
+  sentence and offer it; the thread popover shows each note's handle and a local "Not relevant"
+  (`not_useful_count`).
+- **Claude delivery decision (snapshot-off, DL-32, DL-62, VT-1).** A Claude resume whose recorded
+  prompt (`snapshot_fp`, else `effective_fp`) differs from the current block asks for
+  `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`
+  (`REIN_CLAUDE_SYSTEM_PROMPT_SNAPSHOT_OFF`, a rein-only env key). The adapter passes both flags on
+  CLI 2.1.267 or newer and reports it (`HarnessSession::system_prompt_snapshot_off`); then
+  `effective_fp = launch_fp`, no update is needed for that spawn, and `snapshot_off` is set, so
+  every later spawn of the conversation asks again (a spawn without it brings back the first
+  request's prompt). A spawn that cannot pass it runs on `snapshot_fp` and gets the in-band
+  update. The file is read once at launch, so an edit while the process runs still goes in-band.
+  `snapshot_fp` is set at the first request and replaced by `launch_fp` at each compaction;
+  `snapshot_off` is cleared only when the conversation is replaced. The flag is never passed without
+  an appended file (the conversation would lose rein core). A native fork continues its source's
+  conversation, so it starts with the source's delivery record (not its launch or per-session
+  update), asks for snapshot-off the same way, and counts withdrawals from the source's start.
+- **Every compaction marks the in-band block stale (DL-61).** A compaction on any harness bumps
+  `memory_epoch` (core and the index go again), moves Claude's record to its launch block, and
+  turns `fallback_sent_fp` into a value no fingerprint equals, so a session without a channel gets
+  the full block again on its next plain message. A small helper beside the bundle does it until
+  the instructions module's own history-cut helper (written for native rewinds) replaces it.
+- **Live secrets for layers (DL-53).** A layer save refuses a live secret value (a secret card's
+  value, rein's tokens) by kind, and composition leaves out a stored layer that now holds one,
+  with the notice a credential pattern gives.
+
+Consequences: every harness gets memory the same way, a deleted or edited note is corrected in
+the conversation on its next message, and "Start them fresh" is the only way to remove a note's
+bytes from a provider conversation (F30, stated in the dialogs). Claude's first message of each
+session key is larger by the core and index blocks, and its append file smaller by the notes.
+Claude's own subagents still see none of it.
+
+**Amended (final council, area B).** Session bookkeeping tracks the initial bundle apart from
+notes sent in full: core and the title index go once per session key (a core note that did not
+fit waits for the next key), a title shown in the index can still go in full as a relevant match,
+and a withdrawal stops counting once the note is shown again. The title index is the one
+alias-aware `retrieve::title_index` the eval measures, behind `TITLE_INDEX_DEFAULT_ON`; core and
+the index skip the older side of an open pair and quarantined rows. Withdrawals take the
+thread's current access: a note it can no longer read (moved away), the older side of an open
+pair and a quarantined note are withdrawn, never replaced with text from elsewhere. A native fork
+copies its source's injection rows since the conversation started and up to the fork point, so
+withdrawals and Start them fresh reach it; a fallback to a fresh conversation counts from then. A
+`/` prompt's Try a prompt preview is empty.
+
+## ADR-244: Native instruction channels for Codex, OpenCode, Antigravity and ACP agents
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-242 (the instruction block, its fingerprint and the in-message fallback). Amends
+ADR-128 (the MCP hub's display guidance) and ADR-143 (`experimentalApi` is no longer asked for
+only by sampling sessions).
+
+ADR-242 gave Claude Code the block in its system prompt and every other harness the block in a user
+message. A user message can be compacted away, sits in the transcript as if the person had typed
+part of it, and must be repeated after every compaction. Most harnesses have a better place, and
+live checks on 2026-12-19 (VT-2, VT-3, VT-5, VT-6) settled which ones work:
+
+- **Codex ≥ 0.179: `turn/start.additionalContext`.** Entries `rein_instructions_1..n` (kind
+  `application`, at most 4,000 bytes each, a deterministic split) become a developer message that
+  survives restart, resume and local compaction (VT-2). The field needs `capabilities.experimentalApi`
+  at `initialize`, which only a session with a block (or a sampling session) asks for. The set goes
+  with the first turn after every spawn and the first turn after any compaction (a
+  `contextCompaction` item or `thread/compacted` on the root thread): Codex records an identical set
+  once, so re-sending is free. A changed set **adds** and never retracts the old text, so every set
+  opens with "From rein: this supersedes any rein instructions given earlier in this conversation."
+  The same sentence on fresh and resumed sets keeps them byte-identical, so only a real change adds
+  a copy. When Codex refuses the field (`-32600 "turn/start.additionalContext requires
+  experimentalApi capability"`, or an unknown-field error naming it) the turn was not started, so the
+  adapter sends the same turn again without it and with the block in front of the first text input:
+  `<rein_instructions>` in a fresh conversation, `<rein_instructions_update>` in a resumed one (it
+  may hold an earlier rein block); both framing sentences are now defined in `rein-harness` and
+  reused by the daemon. It reports `Inband` and answers `false` for the rest of the session. The
+  refusal is remembered per Codex install and version for the daemon's lifetime, so later sessions
+  ask for no channel and the daemon's in-message rules decide, instead of each spawn re-sending the
+  full block. `developerInstructions` is never used: it is ignored on resume.
+- **OpenCode ≥ 2.6.4: the session's `rein` instruction entry.** `PUT
+  /api/experimental/session/{id}/instructions/entries/rein` with `{"value": block}` (204) on every
+  session open. It is stored with the session, survives compaction and server restarts, and OpenCode
+  itself frames a changed value as superseding the previous one (VT-3). An emptied block is put as
+  rein core alone, never deleted (OpenCode would not retract the history anyway). Any non-2xx answer
+  or transport error keeps the in-message path and never fails the start. The per-prompt `system`
+  field is not used: OpenCode 2.6.4 accepts and silently drops it. The API is experimental, so older
+  releases are not tried.
+- **Antigravity: `_meta.antigravity.systemPrompt.append`** on `session/new` and `session/resume`
+  when `agentCapabilities._meta.antigravity.systemPrompt.append` is advertised (agy 1.6.1 honours
+  both; a resume value replaces the old one, VT-6). agy also advertises `session/load`, which rein
+  preferred; `load` was not checked with the field, so a resumed session that has a block to give
+  uses `session/resume` instead (the history `load` replays is discarded anyway, and agy's resume
+  reply carries its model and mode catalogue).
+- **Generic ACP agents: `systemPrompt: {mode: "append", content: [text]}`** on `session/new` and
+  `session/resume`, only when `sessionCapabilities.systemPrompt` is advertised (and lists `append`
+  when it lists modes). No installed agent advertises it, so it is covered by a fake agent only.
+  `opencode acp` does not, and keeps the in-message path.
+
+Rules common to all of them:
+
+- **Only with `SessionSpec::stable_instructions`** (DL-56): the daemon hands a non-Claude adapter a
+  block only when it has content or the conversation already holds one. Without it an adapter
+  changes nothing from before, turns on no experimental API, and answers `false`.
+- **The live session answers.** `instruction_channel_applied()` is `true` when the session's channel
+  took the block or will carry it with its next request (Codex's first turn), and `false` once
+  refused. New `instruction_channel_replaces()` says the channel replaced what the conversation
+  held; every non-Claude channel does. The daemon then records a resumed conversation's
+  `effective_fp` as the launch block, as it does for a fresh one, so a restart after an edit puts
+  nothing in the message. Claude keeps `false`: its resume replays the first request's prompt.
+- **Deliveries are reported** with `HarnessEvent::InstructionsDelivered { fp, via }`.
+- **A mid-session edit still goes in the message.** A channel is fixed per process; the daemon's
+  rule (a) sends one `<rein_instructions_update>` and the next spawn's channel carries the new block.
+  (Amended below: Codex and OpenCode now carry a mid-session edit in the channel.)
+- **Memory stays in the turn-channel bundle on every harness** (DL-14): `additionalContext` does not
+  retract either, and one memory path keeps one withdrawal rule.
+- **MCP `initialize.instructions`.** The hub stops repeating the display guidance to Claude Code
+  sessions (their appended prompt carries it in rein core). Codex, OpenCode, ACP agents, local
+  clients and remote hubs keep it unchanged: display guidance alone is not content (DL-56), so it
+  must keep reaching harnesses whose block is not sent. Codex does not surface server instructions
+  (VT-5), which is today's behaviour; OpenCode does but drops them when the hub disappears, so rein
+  core also rides its entry and the duplicate is accepted.
+- **The effective-prompt view** names each harness's channel ("developer context", "session
+  instructions", "system prompt"), or the first message when a live session took none.
+
+**Codex account caveat.** The ChatGPT account behind Codex's default provider was at its usage limit
+during the live run (until 2026-12-22), so VT-2 ran through CLIProxy with Codex's local compaction.
+Whether OpenAI's remote compaction keeps the `additionalContext` developer message is unverified.
+Re-sending the set after every compaction covers both outcomes; VT-2 should be re-run on the default
+provider once the limit resets. The adapter fixtures were run with `experimentalApi` on (the recorded
+turn replays identically, with `thread/readState/changed` added).
+
+Consequences: Codex, OpenCode and Antigravity threads with instructions or memory get them as real
+system or developer context instead of a prefix to the first message, and a restart or a compaction
+no longer repeats the block in the transcript. Each such Codex session runs on the app-server's
+experimental API surface; a Codex that drops or renames the field falls back on the first turn.
+Antigravity resumes with `session/resume` while a block is due. Claude's MCP initialize is about
+1 KB shorter.
+
+**Amended (council final, 2026-12-21).**
+
+- *A mid-session edit rides a channel that can change.* The daemon hands the live session the
+  current block before every prompt (`HarnessSession::refresh_instructions`). Codex replaces its
+  cached block and sends the changed set with the next turn (WP05's "whenever the fp changes");
+  OpenCode puts the entry again (a failed PUT turns that off for the session). Either way a set
+  re-sent after a compaction or in a refusal's re-send is the current one, never a launch block that
+  was since edited, deleted or found to hold a live secret. OpenCode's PUT puts the conversation on
+  the changed block at once (`InstructionRefresh::Delivered`, `InstructionDelivery::refreshed`).
+  Codex only stages it (`InstructionRefresh::Staged`, `InstructionDelivery::staged_fp`, never
+  stored): the conversation's record changes when `start_turn` reports the accepted turn that
+  carried it (`InstructionsDelivered`), so a `/compact`, a start that failed, a cancelled write or a
+  restart leaves the earlier delivery standing and a channel-less successor still withdraws it.
+  Claude's append and an ACP agent's session field stay fixed per process; rule (a) carries the
+  change in the message.
+- *A resume keeps an in-band block of another fingerprint.* Recording a replacing launch clears an
+  in-band record (`update_sent`, `fallback_sent_fp`) only when it names the launch block: Codex
+  dedupes an identical set, an unchanged OpenCode entry adds nothing, and Antigravity's resume value
+  leaves no marker in history, so the newer in-band text would otherwise stay in force while the
+  footer says "current". The next plain message carries one update.
+- *A lost channel withdraws what it delivered.* Without a channel, rules (b)/(c) compare against
+  the last block the conversation was given by any route (in-band, an update, or the channel's own
+  record), so a failed OpenCode PUT, a Codex downgrade or a Claude append that failed on a resumed
+  conversation still sends the explicit update. A Claude session whose append failed gets the block
+  even with rein core alone, since its MCP hub sends the intro only.
+- *A new conversation behind a resume id starts over.* `opened_new_conversation()` (a generic ACP
+  agent that can neither load nor resume) makes the daemon replace the delivery record.
+- *Live values before composition.* An ACP agent's `op://` values are resolved (and held) before the
+  block is composed, and the kept "instructions sent" snapshot is checked against live values again
+  before it is written (the patterns already ran on every layer at composition).
+- *Live values at every write.* A block composed before the waits ahead of a prompt (a checkpoint, a
+  file snapshot, a grant) is checked against the live values again under the session lock: one that
+  holds a value registered meanwhile is neither handed to the channel nor put in the message, and the
+  in-band slot is checked once more at the write itself. The session is handed the same check
+  (`InstructionGuard`, `HarnessSession::guard_instructions`); Codex asks it when it builds a due set,
+  before a refusal's re-send and before a capacity retry repeats a held set, withholds a flagged
+  block, reports nothing for it and keeps the set due for the clean block the next prompt hands over.
+- *Composition enforces the stored-layer rules.* A layer over 8 KiB or holding hidden controls is
+  left out whole (`InstructionBlockState::DroppedInvalid`), whatever the window; an unreadable row
+  is skipped instead of panicking.
+- *Projects and windows.* A cached project is revalidated with git before use (a replaced checkout
+  is resolved again; when git does not answer no cached answer is used, however recent, so the
+  folder gets no project layer and a workspace save is refused), a blank
+  project layer that turns the global layer off counts, the 5% budget reads the thread's own model's
+  window (the learned or proxy one on a first spawn), and the conflict dialog and the merge action
+  only act on the revisions and draft the person saw.
+
+## ADR-245: Compaction records, a deterministic checkpoint, its re-insertion, and Compact now
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-177 (the fresh-session handoff), ADR-242 and ADR-243 (the instruction block and the
+turn-channel bundle) and ADR-244 (Codex's own re-send after a compaction).
+
+rein let harnesses compact on their own and saw it only through the context meter. Claude Code's
+summary arrived on the stream and was dropped, Codex's `contextCompaction` item and OpenCode's
+`session.compaction.*` events were ignored, and nothing recorded what a compaction lost: rules the
+person stated mid-thread, the open plan, the files in play, the command still failing. A
+channel-less session could also lose the `<rein_instructions>` it got in a user message.
+
+**Decision.**
+
+- **One record per compaction**, journaled (`compaction_recorded`, then `compaction_updated`, each
+  carrying the whole `CompactionRecord`), local and never synced. Owner `harness` (in place) or
+  `rein` (a fresh session); trigger `auto`, `manual`, `overflow`, `switch`, `fork`, `rewind`, `move`,
+  `import` or `lost` (the conversation could not be resumed, ADR-200); status `running`,
+  `completed`, `failed` or `stopped`; tokens before and after; what it covers; the harness's summary
+  when it showed one (redacted, at most 32 KB); rein's checkpoint; `supersedes` the previous record,
+  or for a fork's first, its source's latest. Records are always on.
+- **Capture per harness** (`HarnessEvent::Compaction`, live checks VT-7..10):
+  - Claude Code: `status: compacting` opens it, `compact_result: failed` fails it, and
+    `compact_boundary` (with `pre_tokens`, `post_tokens`) completes it with the next line, which is
+    its summary when it is a synthetic user line whose uuid is the boundary's anchor and that opens
+    "This session is being continued from a previous conversation". Anything else completes it
+    without a summary: a changed format never fails a record.
+  - Codex: `item/started` / `item/completed` of `contextCompaction`. Tokens after are the last
+    `thread/tokenUsage/updated` inside it; a turn that ends without `item/completed` fails it, an
+    interrupted one stops it. No summary (it is only in the rollout file).
+  - OpenCode: `session.compaction.started`, its deltas, `ended` (whose `text` is the summary, else the
+    deltas), `failed`.
+  The context meter keeps its `ContextSource::Compaction` reading.
+- **A deterministic checkpoint**, built from the journal and git with no model: the last five
+  requests, the person's sentences with *never/always/don't/do not/must/only/make sure* (verbatim,
+  ten), the latest plan, files from tool arguments and turn change lists (thirty, newest first),
+  commands whose last run failed with no later success of the same command head (exact line, a
+  400-byte tail), branch/head/dirty/pull request, and the last turn's unanswered approvals and
+  questions. Every item cites its history entry. `model_fields` is reserved and always `null`.
+- **Re-insertion behind Settings → Labs → Compaction checkpoints** (off by default, per computer):
+  the bundle's checkpoint slot (ADR-243) carries `<rein_checkpoint id covers kind>` on the next plain
+  message after a harness compaction (`delta` of what the summary does not mention when a summary was
+  shown, else `full`, at most 1,500 estimated tokens, lower-priority items cut whole), and a rein fresh
+  session carries the full checkpoint ahead of its history, whose budget it reduces. The block opens
+  with its framing sentence (DL-47), ends with the recall hint, masks credentials at render time and
+  escapes `<rein_` tags. rein core gains its recall section, and `rein__checkpoint_get {id?}` reads a
+  record from the thread's lineage. With the switch off nothing is added.
+- **Every completed compaction marks the in-band instruction copy stale** through
+  `InstructionDelivery::history_cut` (DL-61), so a channel-less session gets the full block on its
+  next plain message. A rein fresh session is a new conversation and gets the block as one.
+- **Compact now** (`compact_thread {thread_id, focus?}`, the composer's `/compact [focus]` and its
+  `/` menu): Claude Code gets the prompt `/compact <focus>`; Codex's adapter turns a `/compact` prompt
+  into `thread/compact/start`, OpenCode's into `POST /api/session/{id}/compact`; an ACP agent that
+  advertises `/compact` gets it as a prompt. Each is queued like a message and runs as a turn. Any
+  other harness gets a rein compaction: Start them fresh's path, with the record journaled at once,
+  refused while the thread works.
+- Rewind hides records whose checkpoint reaches past the rewound message and drops a checkpoint still
+  owed. A switch already clears the resume id (DL-45); a regression test covers A→B→A.
+- **Context full on Claude Code compacts in place first** (DESIGN §5.1): a `prompt_too_long` or
+  `blocking_limit` refusal sends `/compact` on the same session (trigger `overflow`), and once the
+  harness reports the compaction completed and its turn ends, the refused prompt goes again there,
+  on the same turn. A failed compaction, a turn that ends without one, 120 seconds without an end
+  (the hung session is shut down) or a second refusal of the same prompt falls back to the ADR-177
+  fresh session; a Stop ends the turn interrupted. Only sessions that answer
+  `HarnessSession::compacts_on_overflow` are asked (Claude Code's).
+- **A checkpoint owed after a harness compaction is named on the thread row**
+  (`InstructionDelivery::checkpoint_owed`, cleared with the conversation), so after a daemon restart
+  the next plain message reads the record back from the journal and still carries it, once. A record
+  that is no longer the thread's latest visible one is forgotten.
+- **Final-council fixes (2026-12-21).**
+  - *Path 9, one mask.* Every text the checkpoint, a record's summary or error, the recall index,
+    `thread_search`, `thread_read {entries}` and `checkpoint_get`'s structured result hold passes one
+    rule, ADR-240's `rein_core::secrets::mask_all` (the redactor, `detect` and the live-secret
+    check), on the whole field before it is cut. `compaction::mask` only wraps it for transcripts: a
+    key block a window cut left headless goes whole first, a text the rule would withhold whole is
+    masked line by line and checked once more, and long fields are masked over a window cut at a
+    line, with the kept part cut afterwards.
+  - *No running row for good.* A harness compaction left running ends with its turn (`stopped` on a
+    Stop, else `failed`), when the overflow `/compact` runs out of time or fails, and when the
+    conversation is replaced. An advertised `/compact` on an ACP agent that reports nothing is
+    recorded by rein at the turn's end (completed when the turn completed: a new epoch, DL-61).
+  - *The owed checkpoint is never outrun.* The next plain message waits (up to 3 s) for the
+    background build, then builds the checkpoint itself; a failed build is retried by the next
+    message, and the two record it once. A rewind fences a build in flight, and a late update of a
+    record a rewind removed never brings it back.
+  - *`/` commands neither carry nor use up* a fresh session's checkpoint or history, or an owed one.
+    A debt with nothing to say, or left from before the switch was turned off, is paid silently.
+  - *Only cuts move epochs.* A failed or stopped attempt keeps the nudge's epoch, and an owed
+    checkpoint is checked against the latest completed record.
+  - *Forks see what they inherited.* `supersedes` and `checkpoint_get` take from a fork's source only
+    records written for the copied turn or before the source's next turn, minus those reaching a
+    message the fork rewound to.
+  - *Bounded overflow.* The 120 s include the lock waits and the `/compact` write, and the retry after
+    a successful cut gets its own memory budget (keyed by the new session key). Git's three questions
+    share one 2 s deadline.
+
+**Consequences.** The timeline shows every compaction with its counts and, on demand, the summary
+and the checkpoint. A Codex conversation, whose summary is opaque, gets back the rules and failing
+commands its summary may have lost. A typed `/compact` on Codex and OpenCode now compacts instead of
+reaching the model as text. A checkpoint owed after a harness compaction survives a daemon restart;
+rein fresh sessions rebuild theirs from the journal. Every fresh-session handoff now reads the
+journal once more and asks git three short questions (at once, bounded at 2 s in all). A full Claude
+Code context usually keeps its session (and the conversation's prompt cache) instead of starting a
+fresh one; a refused prompt can wait up to 120 s for the compaction before the fresh session, and its
+retry after a successful cut gets its own memory budget. The first plain message after a compaction
+can wait up to 3 s for its checkpoint. The journal search behind
+`rein__thread_search` and `rein__thread_read {entries}` is ADR-246. `docs/compaction.md`.
+
+## ADR-246: In-thread recall: a per-thread journal index behind thread_search and thread_read entries, and a one-time memory nudge
+
+**Status:** Accepted. Part of the system prompt, memory and compaction program (ADR-240..249).
+Builds on ADR-245 (checkpoints that cite history entries and the Labs switch), ADR-243 (the bundle's
+note slot), ADR-241 (the identifier-aware tokens) and ADR-110 (the sidebar's thread search, unchanged).
+
+ADR-245's checkpoints end with "Recover detail with rein__thread_search … or rein__thread_read
+{entries}", but neither existed. `thread_read` only paged the history from a start entry, with a
+240-character output tail per tool call; the ADR-110 search is a linear scan of message text across
+all threads, capped at 5,000 messages, that sees no tool output. After a compaction an agent had no
+way to get back the exact error line or the output a summary dropped. Nothing asked it to save what it
+learned before the compaction either.
+
+**Decision.**
+
+- **A per-thread full-text index in the journal database**, local and never synced: a contentless
+  FTS5 table (`contentless_delete = 1`) over redacted entries, tokenized `porter unicode61` plus a
+  column of the identifier forms from `rein_memory::tokens::search_text`, so "memory store" finds
+  `MemoryStore` and `snooze_test` finds "snooze test". An entry is a person's or agent's message (at
+  most 16 KB) or a finished tool call (name, summary, the path its arguments name, the last 4 KB of its
+  output), redacted with the daemon's redactor before it is indexed; its row keeps the turn and item
+  id, the journal sequence that last changed it, the role and the kind (`message`, `tool`, `error` for
+  a failed or denied call, `file` for an edit). Text is not stored twice: a hit's snippet is read back
+  from its journal row and redacted again.
+- **Rowids are `slot << 32 | n`**, one slot per thread, so a thread's search is a rowid range FTS5
+  seeks inside, not a filter over every thread's matches. The slot row keeps how far the thread is
+  indexed.
+- **Filled after each turn completes** (the committed `turn_completed` queues the thread for a
+  background worker; one `BEGIN IMMEDIATE` transaction per batch of journal rows, read and masked
+  before the transaction opens; an error is logged and
+  skipped, so the journal never waits on the index), and caught up (bounded) before a thread is
+  searched, which also covers a fork's copied history. Turning the switch on backfills every thread,
+  resumably (a cursor plus each thread's indexed sequence). Turning it off stops indexing at once (a
+  switch generation, taken when the switch changes, keeps an earlier turn-on still making the tables
+  from turning it back on); the next start drops the tables; turning it on again rebuilds them. A
+  changed table shape, or a change to what is indexed (version 2: masked with `detect` and the live
+  check too), rebuilds them. Entries are masked whole (path 9, ADR-245's `mask_all`) before they are
+  cut and indexed, and again on the way out, messages included.
+- **`rein__thread_search {query, kind?, limit?}`** (Labs on, DESIGN §5.4 schema): the calling thread
+  and its fork sources (up to 8; a fork's copy keeps its source's turn and item ids). The query never
+  reaches FTS5 as syntax (`rein_memory::search`); every word is asked first, then any word; stop
+  words are dropped unless nothing else is left. Every hit is placed in the calling thread's readable
+  history, the numbering `thread_read`, the ADR-177 handoff and checkpoint items share, and dropped
+  when it is not there (past a rewind, after a fork point, an undelivered message); that filter is
+  applied before the limit (each pass reads matches in rank order until enough are visible or they
+  end), so removed entries never crowd the answer out. Answers
+  `{hits: [{entry, role, kind, snippet (240 chars), why}]}`.
+- **`rein__thread_read` gains `entries`** (Labs on; at most 20; not combined with paging): exactly
+  those entries, a tool call with its output tail, unknown numbers under `missing`, 6,000 characters
+  per entry and 12,000 per call. The token scope check is `thread_read`'s.
+- **The memory nudge**: with memory on, the first context reading in a compaction epoch at or past
+  65% of where the harness compacts by itself (Claude Code: window − 33K) or else of the window, whose
+  previous reading was below it, arms the DESIGN §5.5 note ("A note from rein, not from the user…
+  save it now with rein__memory_remember…"). The next plain message carries it in the bundle's note
+  slot, once; it counts as sent when the harness takes the message. The epoch is the thread's memory
+  epoch with its latest compaction that cut the conversation: a failed or stopped one moves nothing.
+  Never on a steer or a `/` command. It goes only where
+  memory reaches the thread's agent (`MemoryContextSource::reaches_thread`: the check the memory
+  tools and retrieval make, so an excluded thread or project, a merged project's aliases and the
+  checkout's folder key included, is never nudged), asked within memory's own deadline; an owed note
+  is also kept on the thread row (`InstructionDelivery::nudge_owed`), so a restart still sends it.
+  Read under the record lock: it never blocks a turn.
+
+**Consequences.** A checkpoint's `[#N]` expands with one call, and an agent can find an error string
+that only a tool's output held, after its context lost it. The journal database grows by the index
+(roughly the redacted text of messages and output tails) while the switch is on; turning it off and
+restarting reclaims it. Search is local to the computer that ran the thread: a moved thread's earlier
+computer is not searched. A nudge owed but not yet sent survives a restart, and a thread already past
+the threshold when memory is turned on waits for the next epoch. Removing a thread's rows exists
+(`ThreadRecall::forget_thread`) for when threads can be deleted; the journal keeps every thread today.
+The Labs switch's hint now names `rein__thread_search` and that the index is removed at the next
+start (four locales). Not built: the model-run memory flush (deferred), moving the ADR-110 sidebar
+search onto this index. `docs/compaction.md`, `docs/mcp.md`.
+
+## ADR-247: Project identity v2: a root-set registry, so a key never moves
+
+**Status:** Accepted (memory behind Settings → Labs → Memory; the resolver also names project
+instruction layers, which are not Labs). Supersedes the identity part of ADR-086 ("lowest hash
+when a merged history has several roots"); everything else in ADR-086 (hardened probe, `path:`
+keys, fail closed, deadlines) stands.
+
+**Problem.** ADR-086 keyed a repository by the lowest root commit reachable from `HEAD`
+(`project.rs` `root_commit`). A branch that merges an unrelated history whose root sorts lower
+moved the key: a worktree on that branch resolved to a new project while a worktree on `main` kept
+the old one, and once the merge reached `main` every checkout moved and the project's notes and
+instructions stopped applying (council F-ID1, DL-27). Forks shared memory with no way to separate
+them except turning memory off, and a rewritten history or a shallow clone had no way back to its
+project's notes.
+
+**Decision.**
+
+- **A root-set registry** (`0006_identity.sql`): `memory_project_registry` (`project_id`,
+  `display_name`, `remotes_json`, `merged_into`, `split_by_remote`, `created_at`, `updated_at`,
+  `revision`; synced as vault kind `project` by WP10), `memory_project_roots` (every root a
+  project owns; `root` is the primary key) and `memory_bindings` (local: one row per (checkout anchor,
+  project), the anchor keyed like the checkout's `path:` key; `sticky` rows from the resolver,
+  at most one `manual` row per anchor from a link). A local `memory_project_hints`
+  table keeps suggestions and their dismissal. The migration backfills one registry row per `git:`
+  key phase 1 knew (project rows, notes, project layers) with `roots = [root]`; **no key, note or
+  layer is rewritten.**
+- **The resolver** walks every root reachable from `HEAD` (the incremental walk now unions root
+  sets instead of taking a minimum), reads the normalised `origin` remote (ADR-134 form) with the
+  same hardened git, and asks the registry, in this order: a fork kept apart
+  (`git:<r>#<remote>` with `split_by_remote`, `r` in the root set) wins, even over a binding made
+  before the split; else the newest binding of this checkout whose project's head still owns
+  one of the roots keeps that project (a binding to another root set, such as an orphan branch,
+  is added beside it and never replaces it, so switching back never moves the key); otherwise the heads owning the roots decide: none → a new project `git:<lowest root>`;
+  one → that project, and unowned roots are added as its aliases; two or more → the lower
+  `(created_at, project_id)`, no roots added, and a **merge suggestion**. The answer is bound to
+  the checkout (a new row only for a project it was not bound to, so a known checkout writes
+  nothing). Keys are never moved: the first-sighting key stays the key.
+- **Fast path.** The planner is a pure function over a read of the registry; when it needs no
+  write (a known checkout) the turn costs a few indexed reads and no write transaction. The root
+  set and the remote are cached per (common dir, `HEAD`, shallow) as before, so the 150 ms turn
+  budget holds (a test with a slow git); a remote changed without a new `HEAD` is seen at the next
+  commit or restart. A registry that cannot be read is a failure: no memory for that use.
+- **Read-through aliases.** `merged_into` joins projects without moving notes (DL-12: re-scoping
+  would be a CAS storm under sync). `ScopeSet` gains `aliases`; a scope reads the head and every
+  project whose head it is, and the SQL hides a note whose `content_hash` another project of the
+  set holds in the same status (the head's copy wins, else the lowest id). New notes go to the
+  head. The Memory page's project filter becomes that scoped read.
+- **Duplicate winner.** `duplicate_winner` is min `(created_at, project_id)`.
+  `apply_project_record` (WP10's pull path) runs it **before** inserting a pulled record's roots:
+  a root another live project owns stays with that owner, and the loser of the two heads gets
+  `merged_into` (returned so WP10 can push the CAS edit). Two computers converge whichever record
+  they see first; a `merged_into` cycle ends at its lowest id. The check only runs for roots
+  another project owns: a record whose own fields clear a winner decision (`merged_into = NULL`)
+  is applied as sent, so WP10's per-field merge must keep `merged_into`, and WP10 should re-run
+  the winner over every pair of live heads sharing a root in `memory_project_roots ∪ record.roots`
+  after each pulled page.
+- **Exclusion fails closed.** Memory is off for a checkout when it is off for its project, for any
+  project merged into it, or for the checkout's own machine-local key (a linked folder).
+  Merging (and the winner rule) carries an exclusion onto the head, and the project switch in
+  Settings → Memory applies to the whole alias set, so a merge or a link never turns a privacy
+  switch back on.
+- **Project instruction layers** use the same resolver (a quiet `ProjectResolver` that records
+  nothing for the Memory page) and alias set: the head's layer applies, else the newest non-empty
+  alias layer. On the head, `InstructionLayer.merged_layers` lists the other non-empty layers
+  newest first: with its own layer the editor says "This merged project has two instruction
+  layers", without one it names the layer that applies; **Merge them here** appends them, saves
+  the head and clears the others (a changed one is retried at its current revision, else
+  named). On an alias, `merged_into` names the head whose instructions apply. The effective view
+  for an alias id composes as the head, which is what its sessions receive.
+- **Explicit actions** (`MemoryRequest::Project`, `rein-protocol/src/memory_identity.rs`):
+  `link{anchor, project_id}` (a manual binding for a folder, shallow clone or unborn repository;
+  only `path:` anchors), `merge{from, into}`, `split_fork{project_id, remote}`,
+  `move_notes{from, to, ids?}` (through the write path: a target's live duplicate supersedes the
+  moved note, a target tombstone skips it, every move is a revision) and `dismiss_hint`. Moving and
+  dismissing need `approve`; link, merge and split need `admin`, like a project's exclusion.
+  Nothing is inferred from URLs: a matching remote only **suggests** "Link to <name>" (a rewritten
+  history or a shallow clone) or "Keep <remote>'s notes separate" (a checkout whose remote, under
+  another owner, the project did not have first). Which remote is the upstream is not known, so
+  that hint names both remotes. A dismissed suggestion ("Don't suggest again") is not suggested
+  again.
+- **Labels.** A repository project is shown by `remotes[0]`, else its folder name. Sidebar
+  grouping is unchanged (ADR-134).
+
+**Consequences.** F-ID1 is fixed: worktrees on different branches agree, and every checkout that
+has resolved the project keeps its key before and after a merge of unrelated history. A clone with
+a single owner among its roots joins that project. A fresh clone (no binding yet) whose roots
+reach two projects takes the winner rule, the older project, until the person merges them. A fork can be kept apart deterministically on every
+computer. Two projects that turn out to be one are joined by the person (locally) or by the winner
+rule (pulled records), never by rewriting notes. Phase-1 keys and layer keys keep working
+unchanged. Registry edits (new roots, remotes, merges, splits) bump the record's revision for WP10
+to sync; bindings and hints never sync. Deviation from DESIGN §4.1's pseudocode: the fork check
+runs before the sticky binding, because a binding written before a split names the upstream and
+would otherwise hold the fork's checkouts there forever.
+
+**Amended (final council, area B).** Only the root walk is cached per repository and `HEAD`;
+the normalised remote is read on every resolve and again in the pre-send check, and a remote git
+cannot read fails that use instead of counting as no remote. `move_notes` refuses a move inside
+one alias set, never supersedes a note with itself, records term-statistics deltas for the scope
+change, and unlinks a conflict pair whose other side stays behind.
+
+## ADR-248: Account vault key, mutual-trust key distribution, and a relay that orders records by compare-and-swap
+
+**Status:** Accepted (2026-12-19). Builds on ADR-136 (MCP sync: the authenticated X25519 seal and
+mutual fingerprint confirmation) and ADR-135 (the switch-revision rule). The daemon side (worker,
+outbox, merge, quarantine, account binding) is ADR-249.
+
+Memory notes, project records and instruction layers need to sync between a person's computers
+without rein-connect reading them, and with deletes and edits of one note ordered against each
+other. Skills sync lets the relay read bundles (ADR-135), and MCP sync seals only secret values
+per recipient; neither fits thousands of small records that every computer reads.
+
+**Decision.**
+
+- **One account vault key (AVK) per epoch**: 32 random bytes and a 16-byte random key id, held only
+  by daemons (never phones or browsers). HKDF-SHA256 with the key id as salt derives `K_rec`
+  (`"rein vault record v1"`) for XChaCha20-Poly1305 and `K_idx` (`"rein vault index v1"`) for
+  record ids. Record ids use epoch 1's `K_idx` forever, so they never change on rotation.
+- **Records** (`crates/rein-vault`, wire types in `rein_protocol::vault_sync`): kind
+  `memory | project | prompt` (no tombstone kind), `rid = b64url(HMAC(K_idx, kind ‖ 0 ‖ logical
+  id))[..22]`, `base_rev`, a UUID `edit_id`, `epoch`, `author_device`, `deleted`, a 24-byte nonce
+  and the ciphertext of the plaintext padded (`0x80`, zeros) to a multiple of 256 bytes, at most
+  16 KiB. The associated data binds user, kind, rid, `base_rev + 1`, `base_rev`, edit, epoch,
+  author and `deleted`, each length-prefixed: a relay that moves or relabels a record gets one no
+  daemon opens.
+- **A delete is the same record with `deleted: true`**, pushed on the last synced revision, so a
+  delete and an edit of one note compete for one compare-and-swap slot. The relay keeps it as the
+  synced tombstone.
+- **Genesis and rotation are compare-and-swap at the relay** (`POST /v1/vault/genesis {key_id}`,
+  `POST /v1/vault/epoch {from, to, key_id}`) under one advisory lock per account. A claim wins
+  exactly when the claimed epoch holds its key id, whatever came since; the answer also names the
+  current epoch. A daemon keeps its candidate as *pending*, one per epoch, before claiming (a
+  crash or lost answer cannot lose the account's key, a retry wins again, and a rotation never
+  overwrites an unresolved genesis) and discards it on a loss before sealing anything. Rotation applies to new writes only: the relay refuses a record sealed under an older
+  epoch (`old_epoch`, not recorded), and nothing is re-encrypted. Old epochs are kept.
+- **Distribution follows mutual trust.** A wrap is `rein-mcp`'s seal (generalised as
+  `seal_with`/`open_with`) under info `"rein vault key wrap v1"` and associated data
+  `"rein-vault-wrap-v1" ‖ user ‖ epoch ‖ key_id ‖ sender ‖ recipient`. A daemon wraps only for a
+  computer its person confirmed, to the key they compared, and opens only from a computer its
+  person confirmed, with that computer's confirmed key (`rein_vault::TrustedPeers`, which the
+  daemon fills from its ADR-136 trust store). The relay stores wraps with both machines' keys and
+  serves or counts them only while both still have those keys. A revoke deletes the device's wraps
+  in its transaction.
+- **The relay is a per-record sequencer.** `POST /v1/vault/push` (≤256 records, ≤4 MiB) decides
+  each record in one transaction: an edit accepted before on the same base gets the same answer
+  (`vault_edits`, 30 days, ≤500,000 per account); `stored.rev == base_rev` (or new and 0) →
+  accepted as `base_rev + 1` at the next sequence; else `stale {stored_rev}`, not recorded
+  (revisions only grow, so it stays stale, and the merged record may reuse the edit id; stale
+  pushes cost the relay no rows). A delete holds at most 1 KiB padded. `POST /v1/vault/pull {after_seq, limit ≤ 500}` reads the
+  clock first and pages records up to it in sequence order. Limits: 50,000 live and 250,000
+  deleted records per account (counters in `vault_clock`), 120 pushes per daemon per minute.
+  Accepted pushes, new epochs and stored wraps send the other daemons
+  `SyncChanged{kind: vault}` (`LibrarySyncKind::Vault`; a daemon older than the kind logs the
+  notice as malformed and ignores it).
+- **Its own switch**: `users.vault_sync`, off by default, with `vault_sync_revision` (the 0017
+  pattern). Only a person's app turns it. Push and pull need it on and a push carries the revision
+  it read (`x-rein-vault-sync-revision`); key management does not, so a post-revoke rotation is
+  never held back.
+- **Reset**: `POST /v1/vault/reset {"confirm": "RESET"}`, from a person's app only, forgets every
+  epoch, wrap, record and edit decision of the account on the relay (the sequence is kept, the
+  switch revision moves on). It is the way back when epoch 1's only holder is lost: nothing can be
+  sealed without epoch 1's index key. Daemons keep their replicas, see a new epoch-1 key id,
+  detach and seed again (ADR-249).
+- **Keys at rest**: one `0600` file sealed under a 32-byte file key, which sits in the OS keychain
+  (service `rein-vault`, account = the vault's relay and user) or a `0600` encrypted sibling file.
+  Only 32 bytes reach the keychain, so Windows' 2,560-byte credential limit never caps the epochs
+  kept. A keychain read error is an error, never "no keys". Changes are locked read-modify-writes.
+  Held keys go only when the relay lists their epoch with another key id (a lost claim, a reset).
+
+**Consequences.** The relay learns kinds, counts, padded size classes, timing and authors, never
+content, scopes, project ids, remotes or roots. A malicious relay can withhold or roll back
+records (availability only; the daemon never applies `rev ≤` what it holds, ADR-249) but cannot
+read, forge, or plant a device that gets a key. A revoked computer keeps what it already saw. With
+no recovery code, losing every daemon that holds epoch 1 means a reset (deferred). Daemons older
+than `LibrarySyncKind::Vault` log each vault notice as a malformed relay event at warn level and
+ignore it. Handoff to WP10: one vault sync task per daemon; a daemon that cannot get the current
+epoch cannot push and rotates again only after a timeout, and only if no confirmed computer holds
+that epoch. The daemon crate gets one no-op match arm for the new kind (the minimal seam); the
+wire types live in `rein_protocol::vault_sync`. Migration `0022_vault.sql`;
+`docs/sync-vault.md`, `docs/self-hosting.md`. No daemon code uses the vault yet (WP10).
+
+**Amended (final council, 2026-12-21).**
+
+- The relay accepts an `edit_id` and an `author_device` only in Postgres' spelling (lowercase,
+  hyphenated): both are bound into the associated data and served back that way, so any other
+  spelling would be stored and never open elsewhere.
+- `vault_records.author_device` is a plain `UUID NOT NULL` (AAD material, not a relation): the
+  30-day sweep of a revoked device's row no longer makes the records it wrote unreadable.
+- A revoke records `vault_clock.rekey_from` (the epoch current then) in its transaction; writes
+  under an epoch up to it are refused as `old_epoch`, the wraps listing carries it, and the next
+  epoch claim clears it. The rotation no longer depends on a daemon having seen the computer go.
+- Wrap needs are per sender: a daemon is listed as lacking an epoch until the caller itself
+  wrapped it, since a wrap from a computer the recipient does not trust gives it nothing.
+- Keys the relay shows were replaced are retired, not deleted, and come back if listed again; a
+  pending candidate the relay lists as its epoch's key is held (the claim's answer was lost); no
+  epoch listed while keys are held is a reset.
+
+## ADR-249: Vault sync in the daemon: transactional outbox, 3-way merge, quarantine, account binding, and what never syncs
+
+**Status:** Accepted (2026-12-21). Builds on ADR-248 (the vault key and relay), ADR-240 (memory
+model v2, the 7-day lineage rule), ADR-242 (instruction layers), ADR-247 (project identity) and
+ADR-136 (mutual fingerprint trust).
+
+Memory, project records and instruction layers have to be the same on every computer a person
+trusts: offline first, never two current versions of a record, never a silent prose merge, never a
+secret or another account's data on the wire.
+
+**Decision.**
+
+- **Frozen records** (`rein_memory::vault_codec`): the memory record v1 of DESIGN §3.4 as
+  canonical JSON (golden test; a new field needs a version bump and a merge rule), its delete
+  payload `{id, content_hash, scope, project_id, deleted_by}`, and project and prompt records. The
+  encoders **refuse** `local_only` notes, legacy thread notes, scopes other than global or a
+  `git:` project, `path:` projects and their layers, `local_only` layers, and proposals (a
+  suggested change or delete is this computer's review item). Decoders refuse the same on pull.
+- **Transactional outbox by trigger** (`0007_vault.sql`): every insert, synced-field update and
+  hard delete of a note, layer or project record, and every registry root insert, enqueues the
+  logical id in `vault_outbox` inside the writing transaction, coalesced per record with a
+  generation. Triggers rather than calls in each write path, so no path can forget (WP01's
+  conflict link writes both sides with no revision bump; WP08 bumps the registry revision; both
+  enqueue). A pull's apply sets a transaction-local marker table that silences them.
+- **Deletes are the same record** (DL-51). The delete trigger carries the note's sync state onto
+  its tombstone (`rid`, `sync_rev`, `vault_account`, `sync_base_json`, DL-59), so the replay
+  guard and an undelete's base revision survive the row.
+- **Seeding** (DL-52) enqueues every eligible row not synced for the account on first attach,
+  when memory is turned on (and the cursor restarts, since notes were skipped while it was off),
+  on "Copy my memory into this account", and after a vault reset (a new epoch-1 key id).
+- **Apply per page in one transaction**: open (failures to `vault_bad`, cursor advances, pulled
+  again when a key arrives), never `rev ≤ sync_rev`, secret check, merge with a pending edit, write
+  row + base + a revision row with a remote actor and no thread id, cursor. `updated_at` is stored
+  as sent (DL-58). The cursor never goes back.
+- **Merge** (`rein_memory::vault_merge`, pure; DESIGN §4.4) with two refinements: the losing
+  prose becomes a **proposed update** of the head (local, under Needs review, accept applies it as
+  an edit that syncs), not a synced sibling row; and a head that only repeats theirs keeps their
+  `updated_at`, so a lost race neither looks recent nor pushes again. Authority without a
+  per-edit actor in record v1: an accepted, pinned or person-origin note was last changed with the
+  person's authority (an agent edits only its own unaccepted, unpinned notes in place).
+- **Project records** go through WP08's winner function on every apply, over every head that
+  shares a root with the record, before roots are inserted; a resulting alias is pushed as one
+  edit.
+- **Secrets** (DESIGN §4.6): push runs `detect` + live values on every kind (a hit is
+  `held_secret`, never sealed, rechecked each round); pull quarantines a hit with its revision, so
+  it is kept for convergence but never written as a note or layer.
+- **Account binding**: vault state belongs to `(relay, user)`. Attaching to another account
+  stamps every unbound row with the previous account; such rows are never pushed until the person
+  copies them in. A layer that collides with the new account's is kept as a draft, never lost.
+- **One task per daemon** (`rein_daemon::vault`), one round at a time, triggered by an outbox
+  change (polled every 2 s while sync runs), `SyncChanged{Vault}`, sign-in and a 5-minute timer;
+  30 s → 10 min backoff. Keys through `rein-vault`; `TrustedPeers` reads MCP sync's trust
+  decisions, so one "Trust this computer with end-to-end data (MCP secrets, memory,
+  instructions)" covers both. Rotation when a computer leaves the device list.
+- **UI**: the account switch in Labs (off by default; notes need memory on, layers sync either
+  way), Settings → Sync per computer, the trust prompt, the draft compare in the Instructions
+  editor, and, while sync is on, one Instructions editor instead of the All-computers fan-out
+  (DL-40).
+
+**Consequences.** Offline edits never lose data and never ping-pong. The relay can withhold but
+not roll a computer back. A conflict on a note leaves review work only on the computer that lost
+the race. A note synced and later made `local_only`, or moved onto a `path:` project, is deleted on
+the other computers: `0008_vault_unsync.sql` enqueues it, the push sends its delete on the synced
+revision, and this computer keeps the row, which from then on only learns revisions (a pulled edit
+or delete never changes or removes it). Syncing it again is an undelete on that revision. Rows of another account are invisible to sync until copied in, and a project
+record of the same repository under two accounts converges as one record per account. Memory
+records skipped while memory was off are pulled again when it is turned on. `docs/sync-vault.md`,
+`docs/memory.md`, `docs/instructions.md`, `PRIVACY.md`.
+
+**Amended (final council, 2026-12-21).**
+
+- Nothing waiting is dropped on an account switch: a change of a row another account owns is
+  parked under it (`vault_parked`, `0009_vault_parked.sql`) and goes out when that account signs in
+  again (its unsynced rows are seeded, its records pulled again). A pulled project record never
+  merges into another account's project row.
+- Whether a round ran with memory off is stored in `memory.db`, so turning memory on after a
+  restart still pulls what was skipped; every key gained (also after an `old_epoch` refusal)
+  restarts the pull.
+- The secret check (push and pull) reads every field text can reach, ids, sources and deletes
+  included; an id holding a secret is never shown in Settings → Sync.
+- Bookkeeping is not an edit: a change of only `last_used_at` never restores a deleted note, and a
+  pulled one writes no revision row (it would make the note's author another lineage).
+- An ack never erases a delete made while the push was out (the delete goes out on the accepted
+  revision), and a note made local only meanwhile is withdrawn next. A note that stopped syncing by
+  any rule (local only, a `path:` project) keeps its text through pulls. A pulled delete stores the
+  content it names on every computer. A held edit counts as pending in a merge. A clean local
+  record supersedes a quarantined revision on its revision.
+- A limit refusal is the `limited` state, never "Up to date"; rounds that end with changes still
+  waiting run again soon; a newer epoch nobody shared yet waits for the key. Settings → Sync reads
+  the status every 5 s while open, and a trust decision wakes vault sync.
+
+**Amended (final council round 2, 2026-12-21).**
+
+- **One ownership rule on pull**: a pulled record never merges with, restamps or deletes another
+  account's row. Another account's note or project row, or another account's project owning one of
+  a project record's roots, defers the record until "Copy my memory into this account" (which now
+  pulls again from the start); winners and alias heads are decided among the signed-in account's
+  projects only. Another account's layer row (`global` is every account's) is replaced only after
+  its unsent text, base revision, base and state are parked under that account
+  (`0010_vault_owned_drafts.sql`), and is put back when it signs in again; one holding a secret is
+  never replaced. Drafts belong to an account.
+- **A held edit stays in place**: a pending edit the secret check flags is never merged, copied
+  into a draft or proposal, or rewritten; the row learns the peer revision as its base. Anything a
+  pull copies passes `mask_all`. Each pulled record applies under its own savepoint, so one that
+  cannot be written is set aside and never stalls its page or the cursor.
+- **A draft has its own never-reused id**; "Use mine" and "Keep theirs" name it and the revision
+  in use the person compared, checked and acted on in one write transaction.
+- **Replay requests are transactional**: the memory-off marker and the set of key ids pulls were
+  replayed with are updated in the transaction that moves the cursor back.
+
+**Amended (final council round 3, 2026-12-21).** Every record that enters or leaves this machine
+is bound to the signed-in account at the moment of the operation and passes the one secret check:
+
+- **Local sightings follow the ownership rule**: the project resolver plans over the signed-in
+  account's projects only; a checkout only another account's project knows resolves to its key and
+  writes nothing (no remote, root, alias or revision) until the memory is copied in.
+- **Drafts are decided on under the signed-in account only**: a draft is shown, applied ("Use
+  mine") or forgotten ("Keep theirs") only while the layer row in use is that account's too.
+  "Use mine" re-checks the *stored* draft in its write transaction and refuses (draft kept) when
+  it now holds a live secret, so a masked display text is never saved in its place.
+- **A parked layer is restored only clean**: the parked text passes the secret check before any
+  write; a held one stays parked (listed as held, retried every round), and a late restore merges
+  with the row its account's pull wrote meanwhile.
+- **A hold is what the next push would answer**: an obsolete hold (the text was saved clean since)
+  is cleared before a pull merges, and a held layer edit keeps the base it was made on
+  (`0011_vault_unmerged.sql`), so once clean it is merged with the peer edit that arrived while it
+  was held (conflict → draft) instead of going out over it.

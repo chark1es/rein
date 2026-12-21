@@ -9,6 +9,8 @@ import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
 import type { BrowserAgentSettings } from "./BrowserAgentSettings";
+import type { CompactionOwner } from "./CompactionOwner";
+import type { CompactionSettings } from "./CompactionSettings";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
 import type { DevicesSettingsView } from "./DevicesSettingsView";
@@ -17,6 +19,7 @@ import type { DictationSettings } from "./DictationSettings";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
 import type { DroppedSetting } from "./DroppedSetting";
+import type { EffectiveInstructions } from "./EffectiveInstructions";
 import type { FailoverOptions } from "./FailoverOptions";
 import type { FileEntry } from "./FileEntry";
 import type { ForgeAccount } from "./ForgeAccount";
@@ -66,6 +69,9 @@ import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
 import type { ImportScan } from "./ImportScan";
+import type { InstructionLayer } from "./InstructionLayer";
+import type { InstructionPutOutcome } from "./InstructionPutOutcome";
+import type { InstructionRevision } from "./InstructionRevision";
 import type { LimitsReport } from "./LimitsReport";
 import type { LinearAccount } from "./LinearAccount";
 import type { LinearIssue } from "./LinearIssue";
@@ -84,12 +90,16 @@ import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
 import type { Memory } from "./Memory";
+import type { MemoryDeliveries } from "./MemoryDeliveries";
 import type { MemoryExport } from "./MemoryExport";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPage } from "./MemoryPage";
+import type { MemoryProjectOutcome } from "./MemoryProjectOutcome";
 import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
+import type { MemoryStartedFresh } from "./MemoryStartedFresh";
 import type { MemoryStats } from "./MemoryStats";
+import type { MemoryTextOutcome } from "./MemoryTextOutcome";
 import type { MemoryThreadView } from "./MemoryThreadView";
 import type { MessageImage } from "./MessageImage";
 import type { ModelMergeChange } from "./ModelMergeChange";
@@ -159,6 +169,8 @@ import type { UploadState } from "./UploadState";
 import type { UploadTicket } from "./UploadTicket";
 import type { UsagePrices } from "./UsagePrices";
 import type { UsageReport } from "./UsageReport";
+import type { VaultDraft } from "./VaultDraft";
+import type { VaultStatus } from "./VaultStatus";
 import type { WorkflowAsk } from "./WorkflowAsk";
 import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
@@ -261,6 +273,11 @@ usage_hidden_models?: boolean,
  * `account_limits`.
  */
 memory?: boolean, 
+/**
+ * Whether the daemon answers `Instructions` requests (ADR-242),
+ * whether or not memory is on. Omitted (`false`) by an older daemon.
+ */
+instructions?: boolean, 
 /**
  * Whether the daemon answers `Workflow` requests (ADR-152).
  *
@@ -688,7 +705,21 @@ settings: GitSettings, } | { "type": "rewind_settings",
 /**
  * Current settings.
  */
-settings: RewindSettings, } | { "type": "terminal_opened", 
+settings: RewindSettings, } | { "type": "compaction_settings", 
+/**
+ * Current settings.
+ */
+settings: CompactionSettings, } | { "type": "compact_started", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * `harness`: the harness compacts in place (queued like a message);
+ * `rein`: the next message starts a fresh session with the
+ * checkpoint.
+ */
+owner: CompactionOwner, } | { "type": "terminal_opened", 
 /**
  * The new terminal, including its effective size.
  */
@@ -1289,7 +1320,31 @@ subagents: Array<SubagentView>, } | { "type": "subagent",
 /**
  * Current view.
  */
-subagent: SubagentView, } | { "type": "memory_item", 
+subagent: SubagentView, } | { "type": "instruction_layer", 
+/**
+ * The layer.
+ */
+layer: InstructionLayer, } | { "type": "instruction_put", 
+/**
+ * Saved, stale or refused.
+ */
+outcome: InstructionPutOutcome, } | { "type": "instruction_history", 
+/**
+ * The versions.
+ */
+revisions: Array<InstructionRevision>, } | { "type": "instructions_effective", 
+/**
+ * The blocks and how they are sent.
+ */
+view: EffectiveInstructions, } | { "type": "vault_status", 
+/**
+ * Where it stands.
+ */
+status: VaultStatus, } | { "type": "vault_draft", 
+/**
+ * The draft; `None` when there is none.
+ */
+draft: VaultDraft | null, } | { "type": "memory_item", 
 /**
  * The memory.
  */
@@ -1313,7 +1368,15 @@ thread: MemoryThreadView, } | { "type": "memory_settings",
 /**
  * The settings.
  */
-settings: MemorySettingsView, } | { "type": "memory_stats", 
+settings: MemorySettingsView, } | { "type": "memory_project", 
+/**
+ * What it did, and the settings after it.
+ */
+outcome: MemoryProjectOutcome, } | { "type": "memory_text", 
+/**
+ * What it answered.
+ */
+outcome: MemoryTextOutcome, } | { "type": "memory_stats", 
 /**
  * The stats.
  */
@@ -1325,7 +1388,19 @@ export: MemoryExport, } | { "type": "memory_deleted",
 /**
  * How many.
  */
-count: number, } | { "type": "workflow_settings", 
+count: number, } | { "type": "memory_deliveries", 
+/**
+ * The threads.
+ */
+deliveries: MemoryDeliveries, } | { "type": "memory_started_fresh", 
+/**
+ * Started and skipped threads.
+ */
+result: MemoryStartedFresh, } | { "type": "memory_feedback", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "workflow_settings", 
 /**
  * The settings.
  */

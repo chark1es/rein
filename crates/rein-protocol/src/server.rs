@@ -364,6 +364,11 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         memory: bool,
+        /// Whether the daemon answers `Instructions` requests (ADR-242),
+        /// whether or not memory is on. Omitted (`false`) by an older daemon.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        instructions: bool,
         /// Whether the daemon answers `Workflow` requests (ADR-152).
         ///
         /// This says the daemon speaks the workflow protocol, not that
@@ -794,6 +799,20 @@ pub enum ResponseBody {
     RewindSettings {
         /// Current settings.
         settings: crate::RewindSettings,
+    },
+    /// This machine's Labs switch for compaction checkpoints (ADR-245).
+    CompactionSettings {
+        /// Current settings.
+        settings: crate::CompactionSettings,
+    },
+    /// A compaction was asked for (ADR-245).
+    CompactStarted {
+        /// Thread.
+        thread_id: ThreadId,
+        /// `harness`: the harness compacts in place (queued like a message);
+        /// `rein`: the next message starts a fresh session with the
+        /// checkpoint.
+        owner: crate::CompactionOwner,
     },
     /// A terminal was opened.
     TerminalOpened {
@@ -1447,6 +1466,36 @@ pub enum ResponseBody {
         /// Current view.
         subagent: SubagentView,
     },
+    /// One instruction layer (ADR-242).
+    InstructionLayer {
+        /// The layer.
+        layer: crate::instructions::InstructionLayer,
+    },
+    /// What an instruction save did.
+    InstructionPut {
+        /// Saved, stale or refused.
+        outcome: crate::instructions::InstructionPutOutcome,
+    },
+    /// A layer's saved versions, newest first.
+    InstructionHistory {
+        /// The versions.
+        revisions: Vec<crate::instructions::InstructionRevision>,
+    },
+    /// What a harness receives in a project.
+    InstructionsEffective {
+        /// The blocks and how they are sent.
+        view: crate::instructions::EffectiveInstructions,
+    },
+    /// Vault sync on a computer (ADR-249).
+    VaultStatus {
+        /// Where it stands.
+        status: crate::vault_status::VaultStatus,
+    },
+    /// A layer's conflicted draft, if one is kept (ADR-249).
+    VaultDraft {
+        /// The draft; `None` when there is none.
+        draft: Option<crate::vault_status::VaultDraft>,
+    },
     /// One memory after a read or a change.
     MemoryItem {
         /// The memory.
@@ -1474,6 +1523,17 @@ pub enum ResponseBody {
         /// The settings.
         settings: crate::memory::MemorySettingsView,
     },
+    /// A project identity action was applied (ADR-247).
+    MemoryProject {
+        /// What it did, and the settings after it.
+        outcome: crate::memory_identity::MemoryProjectOutcome,
+    },
+    /// A memory-as-text answer: Markdown, an apply, an export, an import or
+    /// a prompt preview (ADR-240, text form).
+    MemoryText {
+        /// What it answered.
+        outcome: crate::memory_text::MemoryTextOutcome,
+    },
     /// Memory counts and storage.
     MemoryStats {
         /// The stats.
@@ -1488,6 +1548,21 @@ pub enum ResponseBody {
     MemoryDeleted {
         /// How many.
         count: u32,
+    },
+    /// The live threads that hold a memory (ADR-243).
+    MemoryDeliveries {
+        /// The threads.
+        deliveries: crate::memory::MemoryDeliveries,
+    },
+    /// What Start them fresh did (ADR-243).
+    MemoryStartedFresh {
+        /// Started and skipped threads.
+        result: crate::memory::MemoryStartedFresh,
+    },
+    /// A note was marked not relevant to a thread.
+    MemoryFeedback {
+        /// The memory.
+        id: crate::memory::MemoryId,
     },
     /// The workflow Labs switch and folder (ADR-152).
     WorkflowSettings {
@@ -2465,6 +2540,37 @@ pub enum Event {
         turn_id: TurnId,
         /// Current view.
         subagent: crate::NativeSubagent,
+    },
+    /// The thread's conversation started compacting, or a compaction rein
+    /// had not seen start was found over (ADR-245).
+    ///
+    /// Durable: written to the thread's log, so the work-log row and
+    /// `rein__checkpoint_get` survive a restart. A record from a fork's first
+    /// compaction names its parent's latest in `supersedes`.
+    CompactionRecorded {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn it ran in, when it ran in one (the row's place). Left out,
+        /// never `null`, when it ran in none, as the binding says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
+        /// The whole record.
+        record: Box<crate::CompactionRecord>,
+    },
+    /// A compaction changed: it finished, failed or stopped, its summary
+    /// arrived, or its checkpoint was built (ADR-245). Replaces the record
+    /// with the same id.
+    CompactionUpdated {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn it ran in, when it ran in one. Left out, never `null`, when
+        /// it ran in none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
+        /// The whole record.
+        record: Box<crate::CompactionRecord>,
     },
     /// An agent asked for a secret in a private card (ADR-151).
     ///

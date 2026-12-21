@@ -12,6 +12,7 @@ use super::*;
 pub(super) fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        stable_instructions: None,
         prompt_suggestions: None,
         effort_named: false,
         workspace: workspace.to_path_buf(),

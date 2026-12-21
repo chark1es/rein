@@ -39,8 +39,8 @@ the calling thread and accept no thread id:
 | `thread_read` | Read saved messages and compact tool outcomes in this thread. `start` counts from 1, `count` defaults to 10 (maximum 20), and `offset` skips characters in the first entry. Each page returns up to 4,000 characters of redacted text. Pass `next` back as the arguments to continue. |
 | `thread_status` | The thread's state and how many messages wait behind the running turn. |
 | `list_forge_pull_requests` | Open, mine or review-requested PRs in the workspace repository. |
-| `memory_search`, `memory_get`, `memory_list`, `memory_context` | Read rein's memory in the thread's own scopes: personal, its project, the thread (and its parents), this machine. Listed only while Settings → Labs → Memory is on ([memory.md](memory.md)). |
-| `memory_remember`, `memory_update`, `memory_forget`, `memory_feedback` | Save, correct, archive or rate a memory. Update, forget and feedback take the `revision` the agent read; a parent thread's notes can be read but not changed. Personal notes and changes to the person's own or pinned notes become suggestions they review (ADR-088). |
+| `memory_search`, `memory_get` | Read rein's memory in the thread's own scopes: notes about the person, its project, and its own and its parents' legacy thread notes. A note is named by its handle (`m7k2q9`), id or a unique id prefix. Listed only while Settings → Labs → Memory is on ([memory.md](memory.md)). |
+| `memory_remember`, `memory_update`, `memory_forget` | Save, correct or archive a note (ADR-240). Update and forget take the `revision` the agent read. Project notes are saved in use (a suggestion when the turn read external content); notes about the person, and changes to the person's own, pinned or accepted notes, become suggestions they review; another thread's change within 7 days makes a conflict pair. |
 | `request_secret` | Asks the person for one or more values in a private card in the thread and waits; answers with owner-only file paths, never the values ([secrets.md](secrets.md), ADR-151). Not offered to outside agents. |
 
 `link_pull_request` names a repository only when the workspace has more than one forge remote;
@@ -194,7 +194,7 @@ never spends a rate-limit hit.
 | `list_providers` | read (harnesses, models recent threads used, proxy models) |
 | `start_thread` | supervised, full |
 | `send_thread_message` | supervised, full |
-| `memory_search`, `memory_get`, `memory_list`, `memory_context` | read; personal memory plus the registered project named by `project_id`, while Labs → Memory is on |
+| `memory_search`, `memory_get`, `memory_list`, `memory_context` | read; notes about the person plus the registered project named by `project_id`, while Labs → Memory is on. `memory_get` takes a `ref` (handle, id or id prefix; `id` still works) |
 | `memory_remember` | supervised, full; always saved as a suggestion the person accepts or rejects |
 
 `start_thread` needs a project id or an absolute workspace, plus a harness and a model from

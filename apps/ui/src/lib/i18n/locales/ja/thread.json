@@ -681,5 +681,49 @@
   "attachmentsLeftOut": {
     "title_other": "{{count, number}} 件のファイルを添付できませんでした",
     "description": "1 つのメッセージに添付できるのは {{max}} 件までです。追加するには 1 件削除してください。"
+  },
+  "compaction": {
+    "running": "会話を圧縮しています…",
+    "completed": "コンテキストを圧縮しました · {{trigger}}",
+    "completedTokens": "コンテキストを圧縮しました · {{before}} → {{after}} · {{trigger}}",
+    "fresh": "チェックポイント付きで新しいセッションを開始しました · {{trigger}}",
+    "failed": "圧縮に失敗しました",
+    "failedWith": "圧縮に失敗しました: {{reason}}",
+    "stopped": "圧縮を停止しました",
+    "tabs": "保持された内容",
+    "checkpointTab": "rein のチェックポイント",
+    "summaryTab": "ハーネスの要約",
+    "emptyCheckpoint": "引き継ぐものはありません: ルール、未完了の計画、ファイル、失敗中のコマンドはありません。",
+    "workflow": "{{branch}} の {{head}}",
+    "dirty": "未コミットの変更あり",
+    "sections": {
+      "rules": "あなたのルール",
+      "errors": "失敗が続いているもの",
+      "plan": "計画",
+      "pending": "あなたの返答待ち",
+      "requests": "最近の依頼",
+      "files": "ファイル"
+    },
+    "trigger": {
+      "auto": "自動",
+      "manual": "手動",
+      "overflow": "コンテキスト上限",
+      "switch": "ハーネス切り替え",
+      "fork": "フォーク",
+      "rewind": "編集",
+      "move": "コンピューター移動",
+      "import": "インポート",
+      "lost": "セッション消失"
+    },
+    "role": {
+      "edited": "編集済み",
+      "created": "作成済み",
+      "read": "読み取り済み"
+    },
+    "stepStatus": {
+      "pending": "未着手",
+      "in_progress": "進行中",
+      "completed": "完了"
+    }
   }
 }

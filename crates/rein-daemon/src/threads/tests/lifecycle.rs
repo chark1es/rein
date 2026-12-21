@@ -1303,6 +1303,7 @@ async fn settle_turns_off_an_armed_limit_resume() {
     let reset_at = chrono::Utc::now() + chrono::Duration::minutes(5);
     let (harness, harness_events) = FakeHarness::new().with_event_injector();
     let (harness, completion) = harness.with_later_completion_gate();
+    let (harness, sends) = harness.with_send_count();
     let host = HostId::new("host_test");
     let manager = open_test_manager(harness, host.clone()).await;
     let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
@@ -1325,6 +1326,11 @@ async fn settle_turns_off_an_armed_limit_resume() {
         .expect("queue third")
         .queued_message_id
         .expect("queued");
+    // The second prompt is on the session before its transport dies: the
+    // prompt is written after `send_message` returns.
+    tokio::time::timeout(Duration::from_secs(5), sends.wait_for(2))
+        .await
+        .expect("the second prompt reached the session");
 
     // The turn ends on a usage limit with a known reset: auto-resume arms.
     let handle = manager

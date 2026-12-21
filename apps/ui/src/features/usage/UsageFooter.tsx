@@ -73,6 +73,7 @@ export function useThreadUsage(threadId: string): ThreadUsage | null {
     context: contextFill(
       live?.context_tokens ?? summary.context_tokens,
       live?.context_window ?? summary.context_window,
+      summary.harness,
     ),
   };
 }
@@ -180,7 +181,7 @@ export function ContextMeter({ context }: { context: ContextFill }) {
     context.window === null
       ? used
       : t("footer.contextOf", { used, window: formatTokens(context.window) });
-  const detail =
+  const counts =
     context.window === null || context.percent === null
       ? t("footer.contextTokensHint", { used: formatNumber(context.used) })
       : t("footer.contextHint", {
@@ -188,6 +189,16 @@ export function ContextMeter({ context }: { context: ContextFill }) {
           used: formatNumber(context.used),
           window: formatNumber(context.window),
         });
+  // Where the harness compacts by itself, when known (ADR-245).
+  const compactAt = context.compactAt ?? null;
+  const tick =
+    compactAt !== null && context.window !== null && context.window > 0
+      ? Math.min(100, Math.floor((compactAt / context.window) * 100))
+      : null;
+  const detail =
+    compactAt === null
+      ? counts
+      : `${counts} · ${t("footer.compactsAt", { tokens: formatTokens(compactAt) })}`;
   return (
     <Tip label={detail} type="description" side="top">
       <span
@@ -201,6 +212,9 @@ export function ContextMeter({ context }: { context: ContextFill }) {
         {context.percent !== null ? (
           <span className="q-ctxbar" aria-hidden>
             <i style={{ "--ctx-fill": `${context.percent}%` } as CSSProperties} />
+            {tick !== null ? (
+              <b className="q-ctxtick" style={{ "--ctx-tick": `${tick}%` } as CSSProperties} />
+            ) : null}
           </span>
         ) : null}
         {/* A narrow footer keeps the hairline and the tokens held, and leaves

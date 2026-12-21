@@ -1,3 +1,4 @@
+import "@/styles/memory.css";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
@@ -7,31 +8,42 @@ import {
   PinOffIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { PhoneBackButton } from "@/components/shell/PhoneNav";
-import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import type { Memory, MemoryRevision } from "@/gen";
+import type { Memory, MemoryDeliveryThread, MemoryRevision } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
-import { formatAge, formatDateTime, formatNumber } from "@/lib/i18n";
+import { formatAge, formatDateTime } from "@/lib/i18n";
 import { navigate, pushToast } from "@/lib/store/appStore";
-import { categoryLabel, originLabel, scopeLabel, verificationLabel } from "./labels";
+import { awaitsAcceptance, kindLabel, originLabel, scopeLabel } from "./labels";
 import { MemoryEditor } from "./MemoryEditor";
 import { openMemory } from "./routes";
 import {
+  acceptMemory,
   deleteMemory,
+  keepConflictSide,
+  loadDeliveries,
   loadMemory,
   loadRevisions,
   reviewMemory,
   setMemoryArchived,
   setMemoryPinned,
-  updateMemory,
+  startThreadsFresh,
   useMemory,
   useMemoryCanWrite,
 } from "./store";
@@ -43,6 +55,7 @@ export function MemoryDetail({ id }: { id: string }) {
   const memory = useMemory((state) => state.items[id] ?? null);
   const missing = useMemory((state) => Boolean(state.missing[id]));
   const [loadError, setLoadError] = useState<string | null>(null);
+  const deliveries = useDeliveries(memory ? id : null, memory?.revision ?? 0);
 
   useEffect(() => {
     setLoadError(null);
@@ -58,7 +71,7 @@ export function MemoryDetail({ id }: { id: string }) {
   );
 
   let content: React.ReactNode;
-  if (memory) content = <Loaded memory={memory} />;
+  if (memory) content = <Loaded memory={memory} deliveries={deliveries} />;
   else if (missing) {
     content = (
       <div className="q-empty q-mem-empty">
@@ -88,7 +101,7 @@ export function MemoryDetail({ id }: { id: string }) {
         <header className="q-page-head q-mem-head q-mem-head-detail">
           {back}
           <span className="grow" />
-          {memory ? <Actions memory={memory} /> : null}
+          {memory ? <Actions memory={memory} deliveries={deliveries} /> : null}
         </header>
       )}
       <div className={isPhone ? "q-ph-body" : "q-page"}>
@@ -96,7 +109,7 @@ export function MemoryDetail({ id }: { id: string }) {
           {content}
           {isPhone && memory ? (
             <div className="q-mem-ph-actions">
-              <Actions memory={memory} />
+              <Actions memory={memory} deliveries={deliveries} />
             </div>
           ) : null}
         </div>
@@ -105,12 +118,119 @@ export function MemoryDetail({ id }: { id: string }) {
   );
 }
 
-function Actions({ memory }: { memory: Memory }) {
+/** Who holds a memory now (ADR-243), and a way to read it again. */
+type Deliveries = {
+  threads: MemoryDeliveryThread[];
+  reload: () => void;
+};
+
+function useDeliveries(id: string | null, revision: number): Deliveries {
+  const [threads, setThreads] = useState<MemoryDeliveryThread[]>([]);
+  const [tick, setTick] = useState(0);
+  const reload = useCallback(() => setTick((value) => value + 1), []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new revision or a reload reads it again
+  useEffect(() => {
+    if (!id) return;
+    let live = true;
+    loadDeliveries(id)
+      .then((next) => {
+        if (live) setThreads(next);
+      })
+      .catch(() => {
+        if (live) setThreads([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [id, revision, tick]);
+  return { threads, reload };
+}
+
+/** Starts the threads fresh and says how it went. */
+async function startFresh(
+  t: ReturnType<typeof useTranslation<["memory", "common"]>>["t"],
+  threads: MemoryDeliveryThread[],
+): Promise<void> {
+  const result = await startThreadsFresh(threads.map((thread) => thread.thread_id));
+  if (result.started.length > 0) {
+    pushToast({ title: t("delivery.started", { count: result.started.length }) });
+  }
+  if (result.skipped.length > 0) {
+    pushToast({
+      title: t("delivery.skipped", { count: result.skipped.length }),
+      variant: "error",
+    });
+  }
+}
+
+/**
+ * A confirmation that says what happens to threads that already hold the
+ * note (DESIGN §4.7), with a second way out that also starts them fresh.
+ */
+function DeliveryConfirm({
+  open,
+  title,
+  body,
+  confirmLabel,
+  freshLabel,
+  holders,
+  tone,
+  onOpenChange,
+  onConfirm,
+}: {
+  open: boolean;
+  title: string;
+  body: string;
+  confirmLabel: string;
+  freshLabel: string;
+  holders: number;
+  tone: "destructive" | "default";
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (fresh: boolean) => void;
+}) {
+  const { t } = useTranslation(["memory", "common"]);
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next, details) => {
+        onOpenChange(next);
+        if (!next && details.returnValue === "confirm") onConfirm(false);
+        if (!next && details.returnValue === "fresh") onConfirm(true);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {body} {t("delivery.lead")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogClose className={buttonVariants({ variant: "secondary" })}>
+            {t("common:cancel")}
+          </AlertDialogClose>
+          {holders > 0 ? (
+            <AlertDialogClose value="fresh" className={buttonVariants({ variant: "secondary" })}>
+              {freshLabel}
+            </AlertDialogClose>
+          ) : null}
+          <AlertDialogClose value="confirm" className={buttonVariants({ variant: tone })}>
+            {confirmLabel}
+          </AlertDialogClose>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function Actions({ memory, deliveries }: { memory: Memory; deliveries: Deliveries }) {
   const { t } = useTranslation(["memory", "common"]);
   const pending = useMemory((state) => state.pending);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmUnpin, setConfirmUnpin] = useState(false);
   const canWrite = useMemoryCanWrite();
+  const holders = deliveries.threads;
   if (memory.status === "suggested" || !canWrite) return null;
   const busy = (kind: string) => Boolean(pending[`${memory.id}:${kind}`]);
   const archived = memory.status === "archived" || memory.status === "superseded";
@@ -127,7 +247,11 @@ function Actions({ memory }: { memory: Memory }) {
           size="icon"
           aria-label={memory.pinned ? t("actions.unpin") : t("actions.pin")}
           disabled={busy("pin")}
-          onClick={() => run(() => setMemoryPinned(memory.id, !memory.pinned))}
+          onClick={() =>
+            memory.pinned && holders.length > 0
+              ? setConfirmUnpin(true)
+              : run(() => setMemoryPinned(memory.id, !memory.pinned))
+          }
         >
           {memory.pinned ? (
             <PinOffIcon strokeWidth={1.5} aria-hidden />
@@ -167,16 +291,39 @@ function Actions({ memory }: { memory: Memory }) {
         {t("common:edit")}
       </Button>
       <MemoryEditor open={editing} memory={memory} onClose={() => setEditing(false)} />
-      <ConfirmDialog
+      <DeliveryConfirm
         open={confirmDelete}
         title={t("delete.title")}
-        description={t("delete.body")}
+        body={t("delete.body")}
         confirmLabel={t("common:delete")}
+        freshLabel={t("delivery.deleteAndFresh", { count: holders.length })}
+        holders={holders.length}
+        tone="destructive"
         onOpenChange={setConfirmDelete}
-        onConfirm={() =>
+        onConfirm={(fresh) =>
           run(async () => {
             await deleteMemory(memory.id);
+            if (fresh) await startFresh(t, holders);
             openMemory();
+          })
+        }
+      />
+      <DeliveryConfirm
+        open={confirmUnpin}
+        title={t("delivery.unpinTitle")}
+        body={t("delivery.unpinBody")}
+        confirmLabel={t("actions.unpin")}
+        freshLabel={t("delivery.unpinAndFresh", { count: holders.length })}
+        holders={holders.length}
+        tone="default"
+        onOpenChange={setConfirmUnpin}
+        onConfirm={(fresh) =>
+          run(async () => {
+            await setMemoryPinned(memory.id, false);
+            if (fresh) {
+              await startFresh(t, holders);
+              deliveries.reload();
+            }
           })
         }
       />
@@ -184,20 +331,25 @@ function Actions({ memory }: { memory: Memory }) {
   );
 }
 
-function Loaded({ memory }: { memory: Memory }) {
+function Loaded({ memory, deliveries }: { memory: Memory; deliveries: Deliveries }) {
   const { t } = useTranslation(["memory", "common"]);
-  const disputed = memory.status === "active" && memory.verification === "disputed";
+  const conflict =
+    memory.status === "active" && memory.conflicts_with ? memory.conflicts_with : null;
   return (
     <article className="q-mem-article">
       <h2 className="q-mem-title">{memory.title}</h2>
       <p className="q-mem-prov">
         <span>{scopeLabel(t, memory)}</span>
-        <span>{categoryLabel(t, memory.category)}</span>
+        <span>{kindLabel(t, memory.kind)}</span>
         <span>{originLabel(t, memory)}</span>
         <span>{t("detail.updated", { age: formatAge(memory.updated_at) })}</span>
       </p>
       {memory.status === "suggested" ? <Suggestion memory={memory} /> : null}
-      {disputed ? <Disputed memory={memory} /> : null}
+      {conflict ? <ConflictPair memory={memory} otherId={conflict} /> : null}
+      {!conflict && awaitsAcceptance(memory) ? <AcceptNote memory={memory} /> : null}
+      {memory.files_missing_at ? (
+        <p className="q-banner q-mem-stale">{t("detail.outOfDate")}</p>
+      ) : null}
       {memory.status === "archived" || memory.status === "superseded" ? (
         <p className="q-mem-state">{t(`detail.${memory.status}`)}</p>
       ) : null}
@@ -214,6 +366,7 @@ function Loaded({ memory }: { memory: Memory }) {
         </ul>
       ) : null}
       <Facts memory={memory} />
+      <Delivered deliveries={deliveries} />
       <History id={memory.id} />
     </article>
   );
@@ -295,36 +448,83 @@ function Suggestion({ memory }: { memory: Memory }) {
   );
 }
 
-function Disputed({ memory }: { memory: Memory }) {
+/**
+ * Two thread lineages wrote different versions within a week (ADR-240).
+ * Only the newer is sent to agents; the person keeps one, and the other is
+ * replaced by it.
+ */
+function ConflictPair({ memory, otherId }: { memory: Memory; otherId: string }) {
   const { t } = useTranslation("memory");
-  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:update`]));
+  const other = useMemory((state) => state.items[otherId] ?? null);
+  const pending = useMemory(
+    (state) =>
+      Boolean(state.pending[`${memory.id}:keep`]) || Boolean(state.pending[`${otherId}:keep`]),
+  );
   const canWrite = useMemoryCanWrite();
+  useEffect(() => {
+    loadMemory(otherId).catch(() => undefined);
+  }, [otherId]);
+  const keep = (keepId: string, dropId: string) => {
+    keepConflictSide(keepId, dropId)
+      .then((kept) => {
+        if (kept && kept.id !== memory.id) openMemory(kept.id);
+      })
+      .catch((error) =>
+        pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+      );
+  };
+  const sides = other ? [memory, other] : [memory];
   return (
-    <div className="q-banner q-mem-disputed">
-      <span className="msg">{t("detail.disputed")}</span>
+    <section className="q-mem-review q-mem-pair" aria-label={t("conflict.label")}>
+      <p className="lead">{t("conflict.lead")}</p>
+      {canWrite ? null : <p className="rsn">{t("detail.readOnly")}</p>}
+      <ul className="q-mem-pair-sides">
+        {sides.map((side) => (
+          <li key={side.id} className="q-mem-pair-side">
+            <span className="k">
+              {side.id === memory.id ? t("conflict.thisVersion") : t("conflict.otherVersion")}
+              {" · "}
+              {originLabel(t, side)}
+              {" · "}
+              {formatAge(side.updated_at)}
+            </span>
+            <span className="stl">{side.title}</span>
+            {side.body ? <span className="sbd">{side.body}</span> : null}
+            <Button
+              variant="secondary"
+              className="keep"
+              hidden={!canWrite}
+              disabled={pending || !other}
+              onClick={() => keep(side.id, side.id === memory.id ? otherId : memory.id)}
+            >
+              {t("conflict.keep")}
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** An agent's note in use that the person has not stood behind yet. */
+function AcceptNote({ memory }: { memory: Memory }) {
+  const { t } = useTranslation("memory");
+  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:accept`]));
+  const canWrite = useMemoryCanWrite();
+  if (!canWrite) return null;
+  return (
+    <div className="q-banner q-mem-accept">
+      <span className="msg">{t("detail.notAccepted")}</span>
       <Button
-        hidden={!canWrite}
         variant="ghost"
         disabled={pending}
         onClick={() =>
-          void updateMemory(
-            memory.id,
-            {
-              title: null,
-              body: null,
-              category: null,
-              tags: null,
-              importance: null,
-              priority: null,
-              verification: "verified",
-            },
-            memory.revision,
-          ).catch((error) =>
+          void acceptMemory(memory.id).catch((error) =>
             pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
           )
         }
       >
-        {t("detail.markVerified")}
+        {t("detail.accept")}
       </Button>
     </div>
   );
@@ -333,10 +533,15 @@ function Disputed({ memory }: { memory: Memory }) {
 function Facts({ memory }: { memory: Memory }) {
   const { t } = useTranslation("memory");
   const rows: [string, React.ReactNode][] = [
-    [t("facts.category"), categoryLabel(t, memory.category)],
+    [t("facts.kind"), kindLabel(t, memory.kind)],
     [t("facts.scope"), scopeLabel(t, memory)],
     [t("facts.origin"), originLabel(t, memory)],
+    [
+      t("facts.accepted"),
+      memory.author === "person" || memory.accepted ? t("facts.yes") : t("facts.no"),
+    ],
   ];
+  if (memory.local_only) rows.push([t("facts.sync"), t("facts.localOnly")]);
   if (memory.source_thread_id) {
     const threadId = memory.source_thread_id;
     rows.push([
@@ -352,7 +557,6 @@ function Facts({ memory }: { memory: Memory }) {
     ]);
   }
   rows.push(
-    [t("facts.verification"), verificationLabel(t, memory.verification)],
     [t("facts.created"), formatDateTime(memory.created_at)],
     [t("facts.updated"), formatDateTime(memory.updated_at)],
     [
@@ -362,14 +566,8 @@ function Facts({ memory }: { memory: Memory }) {
         : t("facts.neverUsed"),
     ],
   );
-  if (memory.useful_count + memory.not_useful_count > 0) {
-    rows.push([
-      t("facts.feedback"),
-      t("facts.feedbackCounts", {
-        useful: formatNumber(memory.useful_count),
-        notUseful: formatNumber(memory.not_useful_count),
-      }),
-    ]);
+  if (memory.last_used_at) {
+    rows.push([t("facts.lastUsed"), formatAge(memory.last_used_at)]);
   }
   return (
     <dl className="q-mem-facts">
@@ -380,6 +578,54 @@ function Facts({ memory }: { memory: Memory }) {
         </div>
       ))}
     </dl>
+  );
+}
+
+/**
+ * "Sent to N live threads" (ADR-243): the conversations that hold this note
+ * now, and Start them fresh, the one way to take it back out of them.
+ */
+function Delivered({ deliveries }: { deliveries: Deliveries }) {
+  const { t } = useTranslation(["memory", "common"]);
+  const canWrite = useMemoryCanWrite();
+  const [busy, setBusy] = useState(false);
+  const threads = deliveries.threads;
+  if (threads.length === 0) return null;
+  const start = () => {
+    setBusy(true);
+    startFresh(t, threads)
+      .then(() => deliveries.reload())
+      .catch((error) =>
+        pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+      )
+      .finally(() => setBusy(false));
+  };
+  return (
+    <section className="q-mem-history q-mem-sent" aria-labelledby="memory-sent">
+      <h3 id="memory-sent">{t("delivery.count", { count: threads.length })}</h3>
+      <p className="q-mem-sent-lead">{t("delivery.lead")}</p>
+      <ul className="q-mem-sent-list">
+        {threads.map((thread) => (
+          <li key={thread.thread_id} className="q-mem-sent-row">
+            <button
+              type="button"
+              className="q-link q-mem-sent-ttl"
+              onClick={() => navigate({ kind: "thread", threadId: thread.thread_id })}
+            >
+              {thread.title || t("facts.sourceThread")}
+            </button>
+            <span className="q-faint q-mem-sent-when">
+              {thread.working ? t("delivery.working") : formatAge(thread.at)}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {canWrite ? (
+        <Button variant="secondary" disabled={busy} onClick={start}>
+          {t("delivery.startCount", { count: threads.length })}
+        </Button>
+      ) : null}
+    </section>
   );
 }
 
@@ -432,10 +678,17 @@ const KNOWN_REASONS = {
   archived: "archived",
   restored: "restored",
   accepted: "accepted",
+  "kept in a conflict": "kept",
+  "the other side of a conflict was kept": "replacedInConflict",
   "edited before accepting": "editedBeforeAccepting",
   "remembered by an agent": "remembered",
   "proposed by an outside agent": "outside",
   "unused for too long": "unused",
+  "edited as Markdown": "editedMarkdown",
+  "written as Markdown": "writtenMarkdown",
+  "removed from the Markdown text": "removedMarkdown",
+  "imported from a file": "importedFile",
+  "imported from Claude Code": "importedClaude",
 } as const;
 
 function revisionReason(t: MemoryT, reason: string): string {

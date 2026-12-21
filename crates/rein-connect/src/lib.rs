@@ -36,6 +36,7 @@ pub mod rate_limit;
 pub mod relay;
 pub mod retention;
 pub mod store;
+pub mod vault_sync;
 pub mod web;
 
 pub use api::{AppState, build_state, router};

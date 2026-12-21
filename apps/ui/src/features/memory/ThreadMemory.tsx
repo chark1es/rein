@@ -1,17 +1,20 @@
+import "@/styles/memory.css";
 import { BookMarkedIcon } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import type { Memory, MemoryInjection } from "@/gen";
-import { errorWords } from "@/lib/client/errors";
+import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
+import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { reasonLabel } from "./labels";
 import { openMemory } from "./routes";
 import {
   loadThreadMemory,
+  markNotRelevant,
   setThreadMemoryDisabled,
   useMemory,
   useMemoryCanWrite,
@@ -38,7 +41,7 @@ function Indicator({ threadId }: { threadId: string }) {
     void loadThreadMemory(threadId);
   }, [threadId]);
 
-  const count = view ? new Set(view.injections.map((entry) => entry.memory_id)).size : 0;
+  const count = view ? new Set(delivered(view.injections).map((entry) => entry.memory_id)).size : 0;
   const label = !view
     ? t("thread.label")
     : view.disabled
@@ -76,7 +79,8 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
       <p className="q-mem-pop-note">{t("loading")}</p>
     );
   }
-  const tokens = view.injections.reduce((sum, entry) => sum + entry.tokens, 0);
+  const sent = delivered(view.injections);
+  const tokens = sent.reduce((sum, entry) => sum + entry.tokens, 0);
   return (
     <div className="q-mem-panel">
       <div className="hd">
@@ -98,14 +102,19 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
         <>
           <Section
             title={t("thread.sent")}
-            meta={view.injections.length > 0 ? t("thread.tokens", { count: tokens }) : undefined}
+            meta={sent.length > 0 ? t("thread.tokens", { count: tokens }) : undefined}
           >
-            {view.injections.length === 0 ? (
+            {sent.length === 0 ? (
               <p className="q-mem-pop-note">{t("thread.nothingSent")}</p>
             ) : (
               <ul>
-                {view.injections.map((entry) => (
-                  <InjectionRow key={`${entry.memory_id}:${entry.revision}`} entry={entry} />
+                {sent.map((entry) => (
+                  <InjectionRow
+                    key={`${entry.memory_id}:${entry.revision}:${entry.tier}`}
+                    entry={entry}
+                    threadId={threadId}
+                    canWrite={canWrite}
+                  />
                 ))}
               </ul>
             )}
@@ -164,11 +173,37 @@ function Section({
   );
 }
 
-function InjectionRow({ entry }: { entry: MemoryInjection }) {
+/**
+ * The notes the session was shown. Withdrawal lines (`update`) are rein's
+ * corrections, not notes the agent was given, so they are not listed.
+ */
+function delivered(injections: MemoryInjection[]): MemoryInjection[] {
+  return injections.filter((entry) => entry.tier !== "update");
+}
+
+function InjectionRow({
+  entry,
+  threadId,
+  canWrite,
+}: {
+  entry: MemoryInjection;
+  threadId: string;
+  canWrite: boolean;
+}) {
   const { t } = useTranslation("memory");
+  const [marked, setMarked] = useState(false);
   const reasons = entry.reasons
-    .filter((reason) => !reason.startsWith("scope: "))
+    .filter((reason) => !reason.startsWith("scope: ") && reason !== "title index")
     .map((reason) => reasonLabel(t, reason));
+  const notRelevant = () => {
+    setMarked(true);
+    markNotRelevant(entry.memory_id, threadId)
+      .then(() => pushToast({ title: t("delivery.notRelevantDone") }))
+      .catch((error) => {
+        setMarked(false);
+        pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+      });
+  };
   return (
     <li>
       {entry.title === null ? (
@@ -179,9 +214,24 @@ function InjectionRow({ entry }: { entry: MemoryInjection }) {
         </button>
       )}
       <span className="meta">
+        {entry.handle ? (
+          <span className="q-mono" title={t("delivery.handle", { handle: entry.handle })}>
+            {entry.handle}
+          </span>
+        ) : null}
         <span>{t(`tier.${entry.tier}`)}</span>
         {reasons.length > 0 ? <span>{reasons.join(" · ")}</span> : null}
         <span className="q-num">{t("thread.tokens", { count: entry.tokens })}</span>
+        {canWrite && entry.title !== null ? (
+          <button
+            type="button"
+            className="q-link q-mem-not-rel"
+            disabled={marked}
+            onClick={notRelevant}
+          >
+            {t("delivery.notRelevant")}
+          </button>
+        ) : null}
       </span>
     </li>
   );

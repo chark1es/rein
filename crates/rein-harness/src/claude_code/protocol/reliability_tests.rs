@@ -877,7 +877,18 @@ fn a_compaction_holds_the_window_until_the_status_moves_on() {
     let compacting = parser.push_line(
         r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#,
     );
-    assert_eq!(compacting, vec![HarnessEvent::Reasoning { open: true }]);
+    // The hold opens, and the running compaction is reported (ADR-245).
+    assert_eq!(compacting[0], HarnessEvent::Reasoning { open: true });
+    assert!(
+        matches!(
+            &compacting[1..],
+            [HarnessEvent::Compaction {
+                phase: rein_protocol::CompactionStatus::Running,
+                ..
+            }]
+        ),
+        "{compacting:?}"
+    );
     let done = parser.push_line(
         r#"{"type":"system","subtype":"status","status":null,"session_id":"s","uuid":"u2"}"#,
     );

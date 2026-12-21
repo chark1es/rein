@@ -122,6 +122,39 @@ pub const ENV_PERMISSION_MODE: &str = "REIN_CLAUDE_PERMISSION_MODE";
 /// Names another handler for permission prompts (an MCP tool) instead of
 /// rein's own stdio answers.
 pub const ENV_PERMISSION_PROMPT_TOOL: &str = "REIN_CLAUDE_PERMISSION_PROMPT_TOOL";
+/// Asks for `--system-prompt-snapshot off
+/// --exclude-dynamic-system-prompt-sections` (ADR-243): the conversation's
+/// recorded system prompt is replaced by this launch's appended file. The
+/// daemon sets it on every spawn of a conversation once it was used, because
+/// a spawn without it brings back the prompt of the conversation's first
+/// request (VT-1). A CLI older than [`MIN_SNAPSHOT_OFF_VERSION`] starts
+/// without it, and [`HarnessSession::system_prompt_snapshot_off`] says so.
+pub const ENV_SYSTEM_PROMPT_SNAPSHOT_OFF: &str = "REIN_CLAUDE_SYSTEM_PROMPT_SNAPSHOT_OFF";
+/// Claude Code's switch for its own auto-memory (`~/.claude/projects/*/memory`).
+/// The daemon sets it to `1` on the sessions it starts when the person chose
+/// rein memory instead (DESIGN DL-20): checked live on 2.1.353 (VT-11), the
+/// CLI then neither reads nor writes those files. It passes to the CLI like
+/// any other override.
+pub const ENV_DISABLE_AUTO_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+/// The first Claude Code release with `--system-prompt-snapshot off`.
+pub const MIN_SNAPSHOT_OFF_VERSION: &str = "2.1.267";
+
+/// Drops the snapshot-off ask (ADR-243) unless the CLI knows the flag and
+/// the session has an appended file to run on; answers whether it stays.
+fn keep_snapshot_off(spec: &mut SessionSpec, version: &str, appended: bool) -> bool {
+    if !snapshot_off_supported(version) || !appended {
+        spec.env_overrides.remove(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+    }
+    spec.env_overrides
+        .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF)
+}
+
+/// Whether the installed Claude Code can replace a resumed conversation's
+/// recorded system prompt. An unknown version is treated as too old: an
+/// unknown flag would stop the CLI from starting.
+pub fn snapshot_off_supported(version: &str) -> bool {
+    crate::versions::at_least(version, MIN_SNAPSHOT_OFF_VERSION)
+}
 /// The permission-prompt handler rein uses unless told otherwise: the SDK
 /// control channel on the CLI's own stdin and stdout (ADR-155).
 const STDIO_PROMPT_TOOL: &str = "stdio";
@@ -243,6 +276,7 @@ const REIN_ONLY_ENV: &[&str] = &[
     ENV_MCP_BEARER_TOKEN,
     ENV_PERMISSION_MODE,
     ENV_PERMISSION_PROMPT_TOOL,
+    ENV_SYSTEM_PROMPT_SNAPSHOT_OFF,
 ];
 
 const PERMISSION_MODES: &[&str] = &[
@@ -462,15 +496,27 @@ impl Harness for ClaudeCodeHarness {
             .filter(|endpoint| !endpoint.trim().is_empty())
             .map(|endpoint| write_mcp_config(endpoint, mcp_token))
             .transpose()?;
-        // rein's memory block and its display guidance (ADR-128) ride the
-        // CLI's appended system prompt. It is read from a 0600 file that lives
-        // as long as the session, never from argv, where `ps` could read it.
-        // Both are optional: a file that cannot be written starts Claude
-        // without them, and the session says so.
+        // The person's instruction layers and rein core (ADR-242) ride the
+        // CLI's appended system prompt. Memory never does: the CLI freezes
+        // that prompt per conversation, so notes go with the messages
+        // (ADR-243). It is read from a 0600 file that lives as long as the
+        // session, never from argv, where `ps` could read it. A file that
+        // cannot be written starts Claude without it; the session answers
+        // `false` from `instruction_channel_applied` and the daemon sends the
+        // block with the first message instead.
         let instructions = prepare_session_instructions(
-            &compose_session_instructions(spec.session_instructions.as_deref()),
+            &compose_session_instructions(
+                spec.stable_instructions
+                    .as_ref()
+                    .map(|stable| stable.text.as_str()),
+            ),
             None,
         );
+        // The snapshot switch (ADR-243) goes only to a CLI that knows it, and
+        // only with an appended file: without one, the conversation would
+        // lose rein core entirely instead of replaying its recorded prompt.
+        // The daemon then sends the changed instructions in the next message.
+        let snapshot_off = keep_snapshot_off(&mut spec, &install.version, instructions.is_some());
 
         let mut command = std::process::Command::new(&install.path);
         command
@@ -589,6 +635,7 @@ impl Harness for ClaudeCodeHarness {
             shared,
             mcp_config,
             instructions,
+            snapshot_off,
             first_attachments: spec.attachments,
             first_send: true,
             closed: false,
@@ -620,6 +667,8 @@ pub struct ClaudeCodeSession {
     /// The appended system prompt rein wrote for this session, kept until the
     /// session ends so the CLI can read it whenever it renders the prompt.
     instructions: Option<tempfile::NamedTempFile>,
+    /// Started with `--system-prompt-snapshot off` (ADR-243).
+    snapshot_off: bool,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -1130,8 +1179,17 @@ impl HarnessSession for ClaudeCodeSession {
         Some(self.pid)
     }
 
-    fn session_instructions_applied(&self) -> bool {
+    fn instruction_channel_applied(&self) -> bool {
         self.instructions.is_some()
+    }
+
+    fn system_prompt_snapshot_off(&self) -> bool {
+        self.snapshot_off
+    }
+
+    fn compacts_on_overflow(&self) -> bool {
+        // `/compact` in a stream-json prompt compacts in place (VT-10).
+        true
     }
 
     fn kind(&self) -> HarnessKind {
@@ -2266,6 +2324,16 @@ fn session_args(
         args.push("--append-system-prompt-file".into());
         args.push(file.display().to_string());
     }
+    // Both together (VT-1): the appended file replaces the recorded prompt,
+    // and the dynamic sections move into the first user message.
+    if spec
+        .env_overrides
+        .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF)
+    {
+        args.push("--system-prompt-snapshot".into());
+        args.push("off".into());
+        args.push("--exclude-dynamic-system-prompt-sections".into());
+    }
     if let Some(config) = mcp_config {
         args.push("--mcp-config".into());
         args.push(config.display().to_string());
@@ -2317,13 +2385,17 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
     }
 }
 
-/// The appended system prompt: the memory block when there is one, then the
-/// display guidance every session gets. Either stands without the other.
-fn compose_session_instructions(memory: Option<&str>) -> String {
-    match memory.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(memory) => format!("{memory}\n\n{}", rein_protocol::AGENT_DISPLAY_INSTRUCTIONS),
-        None => rein_protocol::AGENT_DISPLAY_INSTRUCTIONS.to_owned(),
-    }
+/// The appended system prompt: the daemon's instruction block (the
+/// person's layers, then rein core, which carries the display guidance).
+/// Never a memory note (ADR-243). A session started without a block (a
+/// daemon without layers) gets the display guidance alone, as before
+/// ADR-242.
+fn compose_session_instructions(stable: Option<&str>) -> String {
+    stable
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS)
+        .to_owned()
 }
 
 /// The session's instructions file, or `None` (logged) when it could not be
@@ -2332,7 +2404,7 @@ fn prepare_session_instructions(text: &str, dir: Option<&Path>) -> Option<tempfi
     match write_session_instructions(text, dir) {
         Ok(file) => Some(file),
         Err(error) => {
-            tracing::warn!(%error, "Claude Code starts without rein's memory instructions");
+            tracing::warn!(%error, "Claude Code starts without rein's instructions file");
             None
         }
     }
@@ -2717,6 +2789,7 @@ mod tests {
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
+            stable_instructions: None,
             prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
@@ -2736,11 +2809,9 @@ mod tests {
     }
 
     #[test]
-    fn an_instructions_file_that_cannot_be_written_starts_without_memory() {
+    fn an_instructions_file_that_cannot_be_written_starts_without_it() {
         let missing = tempfile::tempdir().unwrap().path().join("gone");
-        assert!(
-            prepare_session_instructions("<rein_memory>x</rein_memory>", Some(&missing)).is_none()
-        );
+        assert!(prepare_session_instructions("<rein_core>x</rein_core>", Some(&missing)).is_none());
         let session_args = session_args(&spec(Path::new("/tmp")), None, None);
         assert!(
             !session_args
@@ -2750,18 +2821,75 @@ mod tests {
     }
 
     #[test]
-    fn display_guidance_rides_with_or_without_memory() {
+    fn display_guidance_rides_alone_without_a_block() {
         let alone = compose_session_instructions(None);
         assert_eq!(alone, rein_protocol::AGENT_DISPLAY_INSTRUCTIONS);
         assert_eq!(compose_session_instructions(Some("  ")), alone);
-        let both = compose_session_instructions(Some("<rein_memory>x</rein_memory>"));
-        assert!(both.starts_with("<rein_memory>x</rein_memory>\n\n"));
-        assert!(both.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn the_append_file_holds_the_instruction_block_and_never_memory() {
+        let block = "<rein_instructions scope=\"global\">\nAnswer briefly.\n</rein_instructions>\n\
+                     <rein_instructions scope=\"project\" name=\"rein\" inherit_global=\"true\">\n\
+                     Use pnpm.\n</rein_instructions>\n<rein_core>\nrules\n</rein_core>";
+        let text = compose_session_instructions(Some(block));
+        let file = write_session_instructions(&text, None).expect("file");
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        let global = written.find("Answer briefly.").unwrap();
+        let project = written.find("Use pnpm.").unwrap();
+        let core = written.find("<rein_core>").unwrap();
+        assert!(global < project && project < core, "{written}");
+        assert!(written.ends_with("</rein_core>"));
+        assert!(!written.contains("<rein_memory"));
+        assert!(!written.contains(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn snapshot_off_passes_both_flags_and_only_on_a_cli_that_knows_them() {
+        assert!(!snapshot_off_supported("2.1.266"));
+        assert!(snapshot_off_supported("2.1.267"));
+        assert!(snapshot_off_supported("2.1.353"));
+        assert!(!snapshot_off_supported("unknown"));
+        let mut spec = spec(Path::new("/tmp"));
+        // Kept only on a new CLI with an appended file to run on.
+        let asked = |spec: &mut SessionSpec| {
+            spec.env_overrides
+                .insert(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.into(), "1".into());
+        };
+        asked(&mut spec);
+        assert!(!keep_snapshot_off(&mut spec, "2.1.353", false));
+        assert!(
+            !spec
+                .env_overrides
+                .contains_key(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF)
+        );
+        asked(&mut spec);
+        assert!(!keep_snapshot_off(&mut spec, "2.1.266", true));
+        asked(&mut spec);
+        assert!(keep_snapshot_off(&mut spec, "2.1.353", true));
+        spec.env_overrides.remove(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+        let plain = session_args(&spec, None, None);
+        assert!(
+            !plain
+                .iter()
+                .any(|arg| arg.starts_with("--system-prompt-snapshot"))
+        );
+        spec.env_overrides
+            .insert(ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.into(), "1".into());
+        let args = session_args(&spec, None, None);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--system-prompt-snapshot" && pair[1] == "off"),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--exclude-dynamic-system-prompt-sections".to_owned()));
+        // rein's own switch never reaches the CLI's environment.
+        assert!(REIN_ONLY_ENV.contains(&ENV_SYSTEM_PROMPT_SNAPSHOT_OFF));
     }
 
     #[test]
     fn session_instructions_go_through_a_private_file_not_argv() {
-        let text = "<rein_memory>\nUse pnpm\n</rein_memory>";
+        let text = "<rein_core>\nUse pnpm\n</rein_core>";
         let file = write_session_instructions(text, None).expect("file");
         assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
         #[cfg(unix)]
@@ -2780,7 +2908,7 @@ mod tests {
         );
         assert!(
             args.iter().all(|arg| !arg.contains("Use pnpm")),
-            "the memory text reached argv: {args:?}"
+            "the instruction text reached argv: {args:?}"
         );
         assert!(
             !session_args(&spec(Path::new("/tmp")), None, None)
@@ -3225,6 +3353,7 @@ done
             shared: Arc::new(Mutex::new(SharedState::new())),
             mcp_config: None,
             instructions: None,
+            snapshot_off: false,
             first_attachments: Vec::new(),
             first_send: false,
             closed: false,

@@ -89,6 +89,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::CommandsAdvertised { .. }
         | HarnessEvent::ControlsChanged
         | HarnessEvent::PromptSuggestion { .. }
+        | HarnessEvent::InstructionsDelivered { .. }
         | HarnessEvent::BackgroundWork { .. } => Touch::Nothing,
         HarnessEvent::SessionStarted { .. }
         | HarnessEvent::TextDelta { .. }
@@ -108,6 +109,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::Notice { .. }
         | HarnessEvent::ResumeGone { .. }
         | HarnessEvent::NativeHistoryRejected { .. }
+        | HarnessEvent::Compaction { .. }
         | HarnessEvent::Error { .. }
         | HarnessEvent::TransportClosed { .. }
         | HarnessEvent::Progress => Touch::Life,

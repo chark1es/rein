@@ -38,15 +38,18 @@
     "both": "{{suggestions}} and {{reviews}} wait for you.",
     "suggestionsWait_one": "{{count, number}} suggestion from an agent waits for you.",
     "suggestionsWait_other": "{{count, number}} suggestions from agents wait for you.",
-    "reviewsWait_one": "An agent reported {{count, number}} memory as wrong or outdated.",
-    "reviewsWait_other": "Agents reported {{count, number}} memories as wrong or outdated.",
-    "review": "Review"
+    "review": "Review",
+    "reviewsWait_one": "{{count, number}} note needs you: a proposed change, or two versions to pick from.",
+    "reviewsWait_other": "{{count, number}} notes need you: proposed changes, or two versions to pick from."
   },
   "filters": {
     "scope": "Scope",
     "allScopes": "All scopes",
-    "category": "Kind",
-    "allCategories": "All kinds"
+    "kind": "Kind",
+    "allKinds": "All kinds",
+    "author": "From",
+    "allAuthors": "Anyone",
+    "outOfDate": "May be out of date"
   },
   "errors": {
     "list": "Memories could not load",
@@ -64,7 +67,7 @@
     },
     "review": {
       "title": "Nothing to review",
-      "body": "A memory an agent reports as wrong or outdated waits here until you check it."
+      "body": "Changes agents propose to notes you stand behind, and notes two threads disagree about, wait here."
     },
     "archived": {
       "title": "Nothing archived",
@@ -78,35 +81,26 @@
     "suggestedBy": "Suggested by {{agent}}",
     "suggestedOutside": "Suggested by an outside agent",
     "yours": "Written by you",
-    "disputed": "Reported wrong"
-  },
-  "category": {
-    "personal": "Personal",
-    "project": "Project",
-    "experiential": "Experience",
-    "working": "Thread note"
+    "outside": "From an outside agent",
+    "accepted": "Accepted",
+    "notAccepted": "Not accepted yet",
+    "conflict": "Two versions",
+    "outOfDate": "May be out of date",
+    "localOnly": "This computer only"
   },
   "scope": {
-    "global": "Everywhere",
+    "global": "About you",
     "project": "Project",
     "thread": "Thread",
     "machine": "This machine",
     "threadNamed": "Thread: {{title}}"
   },
-  "verification": {
-    "user_stated": "Stated by you",
-    "verified": "Verified",
-    "unverified": "Unverified",
-    "disputed": "Reported wrong or outdated"
-  },
   "origin": {
     "user_authored": "Written by you",
     "user_requested": "Asked for by you",
-    "consolidated": "Merged from other memories",
-    "inferredBy": "Inferred from {{agent}}'s work",
-    "inferred": "Inferred from a thread",
     "savedBy": "Saved by {{agent}}",
-    "outside": "Suggested by an outside agent"
+    "outside": "Suggested by an outside agent",
+    "agent": "Saved by an agent"
   },
   "status": {
     "active": "In use",
@@ -116,18 +110,22 @@
   },
   "tier": {
     "core": "Core",
-    "relevant": "Relevant"
+    "relevant": "Relevant",
+    "index": "Title index",
+    "update": "Update"
   },
   "reason": {
     "pinned": "Pinned",
     "yours": "Written by you",
     "keyword": "Keywords: {{terms}}",
     "scope": {
-      "global": "Everywhere",
+      "global": "About you",
       "project": "This project",
       "thread": "This thread",
       "machine": "This machine"
-    }
+    },
+    "accepted": "Accepted by you",
+    "anchor": "Names {{value}}"
   },
   "editor": {
     "newTitle": "New memory",
@@ -142,9 +140,7 @@
     "whereLabel": "Visible in",
     "where": {
       "global": "Everywhere",
-      "globalHint": "Every thread, every project",
-      "machine": "This machine",
-      "machineHint": "Threads that run on this machine"
+      "globalHint": "Every thread, every project"
     },
     "kind": "Kind",
     "pin": "Pin",
@@ -152,7 +148,9 @@
     "secretsNote": "rein refuses notes that hold keys, tokens or passwords.",
     "reviewUpdateNote": "Accepting changes only the title and body of the memory it is about.",
     "create": "Save memory",
-    "acceptEdited": "Accept"
+    "acceptEdited": "Accept",
+    "localOnly": "This computer only",
+    "localOnlyHint": "Never synced to your other computers"
   },
   "detail": {
     "gone": "This memory is gone",
@@ -162,9 +160,10 @@
     "superseded": "Replaced by a newer memory. Agents no longer get it.",
     "noBody": "No note, only the title.",
     "tags": "Tags",
-    "disputed": "An agent reported this memory as wrong or outdated. It is still sent, ranked lower.",
-    "markVerified": "Mark as verified",
-    "readOnly": "This device can read memory but not change it."
+    "readOnly": "This device can read memory but not change it.",
+    "outOfDate": "A file this note names is gone, so it may be out of date. It is still shown, with a warning.",
+    "notAccepted": "An agent saved this note. Accept it to send it at the start of every session; agents then ask before changing it.",
+    "accept": "Accept"
   },
   "actions": {
     "pin": "Pin",
@@ -174,7 +173,7 @@
   },
   "delete": {
     "title": "Delete this memory?",
-    "body": "Agents stop getting it, and none can save the same note again in this scope. Thread history is not touched."
+    "body": "Agents stop getting it, and none can save the same note again in this scope."
   },
   "suggestion": {
     "label": "Waiting for you",
@@ -191,20 +190,23 @@
     "acceptForget": "Forget it"
   },
   "facts": {
-    "category": "Kind",
     "scope": "Visible in",
     "origin": "From",
     "source": "Thread",
     "sourceThread": "Open the thread",
-    "verification": "Trust",
     "created": "Saved",
     "updated": "Changed",
     "used": "Sent to agents",
     "usedCount_one": "{{count, number}} time",
     "usedCount_other": "{{count, number}} times",
     "neverUsed": "Not yet",
-    "feedback": "Agent feedback",
-    "feedbackCounts": "{{useful}} useful · {{notUseful}} not useful"
+    "kind": "Kind",
+    "accepted": "Accepted",
+    "yes": "Yes",
+    "no": "Not yet",
+    "sync": "Sync",
+    "localOnly": "This computer only",
+    "lastUsed": "Last relied on"
   },
   "history": {
     "title": "History",
@@ -222,7 +224,14 @@
       "editedBeforeAccepting": "Edited before accepting",
       "remembered": "Saved by an agent",
       "outside": "Suggested by an outside agent",
-      "unused": "Archived after going unused"
+      "unused": "Archived after going unused",
+      "kept": "Kept over another version",
+      "replacedInConflict": "Replaced by the version you kept",
+      "editedMarkdown": "Edited as Markdown",
+      "writtenMarkdown": "Written as Markdown",
+      "removedMarkdown": "Removed in the Markdown text",
+      "importedFile": "Imported from a file",
+      "importedClaude": "Imported from Claude Code"
     }
   },
   "thread": {
@@ -287,7 +296,7 @@
     "days_one": "{{count, number}} day",
     "days_other": "{{count, number}} days",
     "archive": "Unused agent notes",
-    "archiveHint": "Archived when no one found them useful and they did not change",
+    "archiveHint": "Archived when no one accepted or relied on them for this long",
     "never": "Keep",
     "after_one": "Archive after {{count, number}} day",
     "after_other": "Archive after {{count, number}} days",
@@ -298,7 +307,7 @@
     "openHint": "Read, edit and review every memory",
     "openAction": "Open Memory",
     "export": "Export",
-    "exportHint": "Every memory and its history, as JSON",
+    "exportHint": "Every memory and its history: a Markdown file per scope and a lossless memory.json, in a zip",
     "exportAction": "Export…",
     "deleteAll": "Delete all memory",
     "deleteAllHint": "Every memory in every scope on this machine",
@@ -309,5 +318,192 @@
     "deleted_other": "Deleted {{count, number}} memories.",
     "lastError": "Last problem: {{error}} ({{when}})",
     "openHintOn": "Read, edit and review the memories of {{computer}}, the computer in use"
+  },
+  "kind": {
+    "preference": "Preference",
+    "convention": "Convention",
+    "fact": "Fact",
+    "lesson": "Lesson",
+    "legacy": "Thread note"
+  },
+  "kindHint": {
+    "preference": "How you like to work",
+    "convention": "A project rule or a command that works",
+    "fact": "Where things are, how they work, a decision and why",
+    "lesson": "What went wrong and the fix"
+  },
+  "author": {
+    "person": "You",
+    "agent": "Agents",
+    "outside": "Outside agents"
+  },
+  "conflict": {
+    "label": "Two versions",
+    "lead": "Two threads wrote different versions of this note this week. Agents get the newer one until you keep one.",
+    "thisVersion": "This version",
+    "otherVersion": "Other version",
+    "keep": "Keep this one"
+  },
+  "toolRow": {
+    "saved": "Saved to memory:",
+    "suggested": "Sent to memory for your review:",
+    "undo": "Undo",
+    "undone": "Removed from memory:"
+  },
+  "delivery": {
+    "title": "Sent to threads",
+    "count_one": "Sent to {{count, number}} live thread",
+    "count_other": "Sent to {{count, number}} live threads",
+    "none": "No live thread holds this note now.",
+    "lead": "Threads that already received this note keep it in their history until they compact or start fresh.",
+    "working": "Working",
+    "startCount_one": "Start {{count, number}} thread fresh",
+    "startCount_other": "Start {{count, number}} threads fresh",
+    "started_one": "{{count, number}} thread starts fresh with its next message.",
+    "started_other": "{{count, number}} threads start fresh with their next message.",
+    "skipped_one": "{{count, number}} thread is busy. Try again when it is idle.",
+    "skipped_other": "{{count, number}} threads are busy. Try again when they are idle.",
+    "deleteAndFresh_one": "Delete and start {{count, number}} thread fresh",
+    "deleteAndFresh_other": "Delete and start {{count, number}} threads fresh",
+    "unpinTitle": "Unpin this memory?",
+    "unpinBody": "New sessions get it only when it fits a prompt.",
+    "unpinAndFresh_one": "Unpin and start {{count, number}} thread fresh",
+    "unpinAndFresh_other": "Unpin and start {{count, number}} threads fresh",
+    "notRelevant": "Not relevant",
+    "notRelevantDone": "Noted for this memory.",
+    "handle": "Handle {{handle}}"
+  },
+  "projects": {
+    "suggestions": "Project suggestions",
+    "hint": {
+      "merge": "{{subject}} and {{target}} look like one project.",
+      "link": "{{subject}} looks like a copy of {{target}}.",
+      "split": "{{subject}} has checkouts from two remotes, {{first}} and {{remote}}. If {{remote}} is a fork, its notes can be kept apart."
+    },
+    "merge": "Merge",
+    "linkTo": "Link to {{target}}",
+    "split": "Keep {{remote}}'s notes separate",
+    "dismiss": "Don't suggest again",
+    "merged": "{{subject}} now reads as {{target}}.",
+    "linked": "{{subject}} now uses {{target}}'s notes.",
+    "splitDone": "{{remote}} has its own notes now.",
+    "move": {
+      "open": "Move notes…",
+      "title": "Move notes",
+      "description": "Notes go to the other project on this computer. A note the other project already has is not copied twice, and one you deleted there stays deleted.",
+      "from": "From",
+      "to": "To",
+      "which": "Notes",
+      "all": "Select all",
+      "none": "Select none",
+      "empty": "This project has no notes to move.",
+      "nothing": "Memory needs two projects, one with notes, before notes can move.",
+      "submit_one": "Move {{count, number}} note",
+      "submit_other": "Move {{count, number}} notes",
+      "notes_one": "{{count, number}} note",
+      "notes_other": "{{count, number}} notes",
+      "done_one": "Moved {{count, number}} note.",
+      "done_other": "Moved {{count, number}} notes.",
+      "doneWithKept": "Moved {{moved}}. {{kept}} the other project already had, or had deleted, stayed."
+    }
+  },
+  "text": {
+    "open": "Edit as Markdown",
+    "title": "Edit as Markdown",
+    "lead": "Each “##” block is one note. Change a title or a note, add a block, or delete one to archive it. Apply changes everything together, or nothing.",
+    "scope": "Notes",
+    "editor": "Memory as Markdown",
+    "reload": "Discard changes",
+    "openEditor": "Open in my editor",
+    "editorOpen": "Open in your editor. Save the file there, then press Apply: rein reads it back.",
+    "apply": "Apply",
+    "notes_one": "{{count, number}} note",
+    "notes_other": "{{count, number}} notes",
+    "line": "Line {{line, number}}",
+    "errorsTitle_one": "{{count, number}} problem. Nothing was changed.",
+    "errorsTitle_other": "{{count, number}} problems. Nothing was changed.",
+    "confirmTitle_one": "Archive {{count, number}} note?",
+    "confirmTitle_other": "Archive {{count, number}} notes?",
+    "confirmBody": "Their blocks are gone from the text. Archived notes are kept, but agents no longer get them.",
+    "confirmApply_one": "Archive it and apply",
+    "confirmApply_other": "Archive them and apply",
+    "keepEditing": "Keep editing",
+    "applied": "Memory updated: {{summary}}.",
+    "nothing": "Nothing to change.",
+    "count": {
+      "updated_one": "{{count, number}} changed",
+      "updated_other": "{{count, number}} changed",
+      "created_one": "{{count, number}} new",
+      "created_other": "{{count, number}} new",
+      "archived_one": "{{count, number}} archived",
+      "archived_other": "{{count, number}} archived",
+      "duplicates_one": "{{count, number}} already saved",
+      "duplicates_other": "{{count, number}} already saved"
+    },
+    "errors": {
+      "text_before_first_note": "Only the title and comments can come before the first “##” note.",
+      "missing_meta": "Put a <!-- kind=… --> line right under the note's “##” title.",
+      "unclosed_comment": "Close this comment with --> on the same line.",
+      "bad_meta": "rein doesn't understand “{{detail}}” here. Use id=, rev=, kind= and pinned.",
+      "bad_kind": "kind= must be preference, convention, fact or lesson.",
+      "bad_revision": "id= and rev= go together, and rev= is a number.",
+      "duplicate_id": "This id is already used by a note above.",
+      "unknown_note": "No note in use here has this id. Remove id= and rev= to save it as a new note.",
+      "stale": "This note changed after you opened the text (it is at revision {{detail}}). Copy your change, discard, and edit again.",
+      "secret": "This note looks like it contains {{kind}}. rein doesn't keep credentials, so remove it.",
+      "empty_title": "Write a title after “## ”.",
+      "title_too_long": "A title can be at most 120 characters.",
+      "body_too_long": "A note can be at most 4 KB."
+    },
+    "secretKind": {
+      "api_key": "an API key or access token",
+      "authorization_header": "an Authorization header",
+      "private_key": "a private key",
+      "jwt": "a JSON Web Token",
+      "secret_assignment": "a password or secret",
+      "url_credentials": "a URL with a password",
+      "random_token": "a random-looking token",
+      "live_value": "a secret value rein is holding"
+    }
+  },
+  "import": {
+    "row": "Import",
+    "rowHint": "From a rein export or Claude Code's auto-memory",
+    "open": "Import…",
+    "title": "Import memory",
+    "lead": "Imported notes wait under Suggested for you to accept, unless you import them as yours. Notes that look like credentials are refused, and notes you deleted stay deleted.",
+    "asMine": "Import as mine",
+    "asMineHint": "In use at once, as if you wrote them",
+    "file": "A rein export",
+    "fileHint": "The zip from Export, its memory.json, or one of its Markdown files",
+    "pick": "Choose a file…",
+    "claude": "Claude Code's auto-memory",
+    "claudeHint": "The notes Claude Code keeps for its projects on {{computer}}",
+    "claudeAction": "Import",
+    "tooLarge": "That file is too large to import. The limit is 4 MB.",
+    "none": "Nothing new to import.",
+    "importedMine_one": "Imported {{count, number}} note.",
+    "importedMine_other": "Imported {{count, number}} notes.",
+    "importedSuggested_one": "Imported {{count, number}} note. It waits under Suggested.",
+    "importedSuggested_other": "Imported {{count, number}} notes. They wait under Suggested.",
+    "rest": "Left out: {{list}}.",
+    "duplicates_one": "{{count, number}} already here",
+    "duplicates_other": "{{count, number}} already here",
+    "deleted_one": "{{count, number}} you deleted before",
+    "deleted_other": "{{count, number}} you deleted before",
+    "secrets_one": "{{count, number}} that looks like a credential",
+    "secrets_other": "{{count, number}} that look like credentials",
+    "skipped_one": "{{count, number}} that can't be used here",
+    "skipped_other": "{{count, number}} that can't be used here"
+  },
+  "autoMemory": {
+    "title": "Use rein memory instead of Claude's?",
+    "body": "Claude Code keeps its own auto-memory on this computer. In the threads rein runs, rein memory can take its place, so every harness works from the same notes.",
+    "switchHint": "Import and switch brings Claude's notes in as suggestions for you to review, and Claude stops reading and writing its own memory in rein threads. You can change this in Settings → Memory.",
+    "switch": "Import and switch",
+    "keep": "Keep both",
+    "group": "Claude Code",
+    "setting": "Use rein memory instead of Claude's auto-memory",
+    "settingHint": "In threads rein runs on this computer, Claude Code doesn't read or write its own memory files; rein memory is what the agent is told to use. An agent allowed to write files can still save to another file, such as CLAUDE.md, if you ask it to remember something."
   }
 }

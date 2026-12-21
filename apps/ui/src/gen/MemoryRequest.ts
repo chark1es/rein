@@ -4,8 +4,10 @@ import type { MemoryDraft } from "./MemoryDraft";
 import type { MemoryFilter } from "./MemoryFilter";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPatch } from "./MemoryPatch";
+import type { MemoryProjectAction } from "./MemoryProjectAction";
 import type { MemoryReviewDecision } from "./MemoryReviewDecision";
 import type { MemorySettingsUpdate } from "./MemorySettingsUpdate";
+import type { MemoryTextAction } from "./MemoryTextAction";
 import type { ThreadId } from "./ThreadId";
 
 /**
@@ -88,7 +90,15 @@ id: MemoryId,
 /**
  * The answer.
  */
-decision: MemoryReviewDecision, } | { "type": "thread", 
+decision: MemoryReviewDecision, } | { "type": "accept", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "resolve_conflict", 
+/**
+ * The side to keep.
+ */
+keep: MemoryId, } | { "type": "thread", 
 /**
  * The thread.
  */
@@ -116,4 +126,28 @@ excluded: boolean, } | { "type": "stats" } | { "type": "export" } | { "type": "d
 /**
  * Which.
  */
-scope: MemoryDeleteScope, };
+scope: MemoryDeleteScope, } | { "type": "deliveries", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "start_fresh", 
+/**
+ * The threads.
+ */
+thread_ids: Array<ThreadId>, } | { "type": "not_relevant", 
+/**
+ * The memory.
+ */
+id: MemoryId, 
+/**
+ * The thread it was shown in.
+ */
+thread_id: ThreadId, } | { "type": "project", 
+/**
+ * The action.
+ */
+action: MemoryProjectAction, } | { "type": "text", 
+/**
+ * The action.
+ */
+action: MemoryTextAction, };

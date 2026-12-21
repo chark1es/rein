@@ -28,6 +28,7 @@ pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
+pub(super) mod instructions;
 pub(super) mod local_servers;
 pub(super) mod machine_appearance;
 pub(super) mod mcp;
@@ -45,6 +46,7 @@ pub(super) mod text_generation;
 pub(super) mod thread_extras;
 pub(super) mod thread_lifecycle;
 pub(super) mod usage;
+pub(super) mod vault;
 pub(super) mod workflows;
 pub(super) mod worktrees;
 
@@ -104,6 +106,8 @@ declare_services! {
     Skills => skills,
     Mcp => mcp,
     Memory => memory,
+    Instructions => instructions,
+    Vault => vault,
     Subagents => subagents,
     Usage => usage,
     AccountLimits => account_limits,

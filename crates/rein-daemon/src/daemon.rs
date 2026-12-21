@@ -549,6 +549,12 @@ impl DaemonBuilder {
                 .map_err(|error| anyhow::anyhow!("open rewind settings: {error}"))?,
         );
         manager.set_file_rewind_enabled(rewind_settings.files_enabled());
+        // Compaction checkpoints are a Labs feature, off by default
+        // (ADR-245); records, the timeline row and Compact now are not.
+        let compaction_settings = Arc::new(crate::compaction::CompactionSettingsStore::open(
+            &self.config.data_dir,
+        ));
+        manager.set_compaction_settings(Arc::clone(&compaction_settings));
         // Fork pull requests in the main project are a Labs feature, off by
         // default; git status and the pinned open read it per request.
         let git_settings = Arc::new(crate::git_settings::GitSettingsStore::open(
@@ -1053,7 +1059,64 @@ impl DaemonBuilder {
                 hosts.local_id().clone(),
             )));
         outside.set_memory(Arc::clone(&memory));
+        // Live secret values refuse memory writes and hold notes back
+        // (ADR-240).
+        memory.set_live_secrets(Arc::clone(&redactor) as Arc<dyn rein_core::secrets::LiveSecrets>);
         memory.start();
+
+        // The person's instruction layers (ADR-242) live in memory.db and are
+        // read whether or not memory is switched on.
+        let instructions = Arc::new(
+            crate::instructions::InstructionService::open(
+                rein_memory::layers::LayerStore::new(memory.store().clone()),
+                hosts.local_id().as_str().to_owned(),
+            )
+            .await,
+        );
+        // While memory is on, rein core carries its memory section (ADR-243).
+        {
+            let memory = Arc::clone(&memory);
+            instructions.set_memory_switch(Arc::new(move || memory.enabled()));
+        }
+        // While compaction checkpoints are on, rein core says how to recover
+        // what a compaction dropped (ADR-245).
+        {
+            let compaction = Arc::clone(&compaction_settings);
+            instructions.set_recall_switch(Arc::new(move || compaction.get().checkpoints));
+        }
+        manager.set_instructions(Arc::clone(&instructions));
+
+        // Vault sync (ADR-249): notes, project records and instruction layers
+        // kept the same on every computer the person trusts, sealed under the
+        // account vault key. It follows the stored Connect session, like MCP
+        // sync, and trusts the computers the person confirmed there.
+        let vault = crate::vault::VaultService::new(
+            memory.store().clone(),
+            Arc::clone(&owner_client) as Arc<dyn crate::vault::VaultApi>,
+            *identity.noise_secret(),
+            crate::vault::key_stores(&self.config.data_dir),
+            {
+                let memory = Arc::clone(&memory);
+                Arc::new(move || memory.enabled())
+            },
+            Some(mcp.registry_pool()),
+        );
+        {
+            // A pulled layer or project record reaches composition at once.
+            let instructions = Arc::clone(&instructions);
+            vault.set_layers_changed(Arc::new(move || {
+                let instructions = Arc::clone(&instructions);
+                tokio::spawn(async move {
+                    instructions.reload_layers().await;
+                    instructions.forget_projects();
+                });
+            }));
+        }
+        {
+            let vault = Arc::clone(&vault);
+            owner_client.observe_identity(Arc::new(move |_| vault.session_moved()));
+        }
+        vault.start();
 
         // Agents using a desktop app's built-in browser (ADR-148): the tools
         // list only while Labs → Agent browser access is on.
@@ -1303,6 +1366,8 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            instructions,
+            vault,
             workflows,
             browser_agent,
             device_hub,
@@ -1365,6 +1430,10 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// The person's instruction layers (ADR-242).
+    instructions: Arc<crate::instructions::InstructionService>,
+    /// Vault sync of memory, projects and instructions (ADR-249).
+    vault: Arc<crate::vault::VaultService>,
     /// Durable workflows (ADR-152).
     workflows: Arc<crate::workflows::WorkflowService>,
     /// Agents using a desktop app's built-in browser (ADR-148).
@@ -1533,6 +1602,11 @@ impl Daemon {
     /// Cross-harness memory (tests and diagnostics).
     pub fn memory(&self) -> Arc<crate::memory::MemoryService> {
         Arc::clone(&self.memory)
+    }
+
+    /// The person's instruction layers (tests and diagnostics).
+    pub fn instructions(&self) -> Arc<crate::instructions::InstructionService> {
+        Arc::clone(&self.instructions)
     }
 
     /// Durable workflows (tests and diagnostics).
@@ -1728,6 +1802,8 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            instructions: Arc::clone(&self.instructions),
+            vault: Arc::clone(&self.vault),
             workflows: Arc::clone(&self.workflows),
             device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),

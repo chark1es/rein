@@ -1561,7 +1561,20 @@
     "deviceAgents": "Agents can use devices",
     "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
     "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
-    "devicesNotAdmin": "Only a device with admin access can change these."
+    "devicesNotAdmin": "Only a device with admin access can change these.",
+    "vaultGroup": "Sync",
+    "vaultSync": "Sync memory and instructions (end-to-end encrypted)",
+    "vaultSyncHint": "Keep memory, projects and your instructions the same on every computer you trust. rein-connect stores only ciphertext. Notes sync on computers where memory is on; instructions sync either way.",
+    "vaultOpen": "Open",
+    "vaultOffNote": "Off by default. While it's off, everything stays on each computer.",
+    "vaultOnNote": "Turning it off stops syncing. Every computer keeps what it has.",
+    "vaultSignedOut": "Sign in to rein-connect to sync between computers.",
+    "vaultNeedsRelay": "The rein-connect you use needs an update to sync memory.",
+    "compaction": "Compaction",
+    "compactionCheckpoints": "Compaction checkpoints",
+    "compactionCheckpointsHint": "After a compaction, the next message carries what the summary may have lost: your rules, the open plan, files and failing commands. Agents can read it with rein__checkpoint_get, and search the thread's own history (kept on this computer) with rein__thread_search.",
+    "compactionCheckpointsOffNote": "While this is off, every compaction is still recorded and shown in the thread, and Compact now still works; nothing is added to your messages, and the history search index is removed when rein next starts.",
+    "compactionCheckpointsFailed": "The compaction checkpoints switch could not be changed"
   },
   "access": {
     "title": "Sharing & access",

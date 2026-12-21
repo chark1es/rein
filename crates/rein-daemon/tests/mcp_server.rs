@@ -2482,6 +2482,7 @@ async fn a_revoke_waits_for_a_real_prompt_write() {
 #[tokio::test]
 async fn a_revoke_drops_the_running_sessions_tool_token() {
     let (fake, completion) = FakeHarness::new().with_completion_gate();
+    let (fake, sends) = fake.with_send_count();
     let daemon = boot_with(fake, None, None).await;
     let client = http();
     let redirect = "http://localhost:1455/callback";
@@ -2522,6 +2523,12 @@ async fn a_revoke_drops_the_running_sessions_tool_token() {
     );
     let injections = wait_for_injection(&daemon.mcp, 1).await;
     let harness_token = injections[0].token.clone().expect("harness token");
+    // The revoke must find the turn running under A's grant: once the
+    // harness took the prompt. One between the session start (its MCP
+    // injection) and the write fails the turn before it runs instead.
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt was never written");
 
     daemon
         .outside
@@ -2831,6 +2838,7 @@ async fn an_idle_revoke_keeps_the_tools_of_a_session_whose_next_turn_is_another_
 #[tokio::test]
 async fn the_next_turn_has_tools_again_after_a_revoke_dropped_its_session_token() {
     let (fake, completion) = FakeHarness::new().with_completion_gate();
+    let (fake, sends) = fake.with_send_count();
     let daemon = boot_with(fake, None, None).await;
     let client = http();
     let (client_a, token_a) = approved_agent(&daemon, &client, "supervised").await;
@@ -2857,6 +2865,12 @@ async fn the_next_turn_has_tools_again_after_a_revoke_dropped_its_session_token(
     );
     let first = wait_for_injection(&daemon.mcp, 1).await;
     let first_token = first[0].token.clone().expect("harness token");
+    // The revoke must find the turn running under A's grant: once the
+    // harness took the prompt. One between the session start (its MCP
+    // injection) and the write fails the turn before it runs instead.
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt was never written");
 
     // A's turn is in flight, so this revoke drops the session's token.
     daemon
@@ -5368,11 +5382,11 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
         .create(rein_protocol::MemoryDraft {
             title: "Prefers pnpm over npm".into(),
             body: String::new(),
-            category: rein_protocol::MemoryCategory::Personal,
+            kind: rein_protocol::MemoryKind::Preference,
             scope: rein_protocol::MemoryScopeInput::Global,
+            local_only: false,
             tags: Vec::new(),
             pinned: false,
-            importance: None,
         })
         .await
         .expect("a personal memory");
@@ -5396,7 +5410,7 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        found["result"]["structuredContent"]["memories"][0]["title"], "Prefers pnpm over npm",
+        found["result"]["structuredContent"]["results"][0]["title"], "Prefers pnpm over npm",
         "{found}"
     );
     let refused = call_tool(
@@ -5433,7 +5447,11 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        suggested["result"]["structuredContent"]["outcome"], "suggested",
+        suggested["result"]["structuredContent"]["outcome"], "created",
+        "{suggested}"
+    );
+    assert_eq!(
+        suggested["result"]["structuredContent"]["status"], "suggested",
         "{suggested}"
     );
     // A suggestion is never handed to agents until the person accepts it.
@@ -5446,8 +5464,88 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        searched["result"]["structuredContent"]["memories"],
+        searched["result"]["structuredContent"]["results"],
         json!([])
+    );
+    daemon.stop().await;
+}
+
+/// Labs → Compaction checkpoints (ADR-245/246): off, an agent is offered no
+/// `checkpoint_get` or `thread_search`, a call to either is refused, and
+/// `thread_read` refuses `entries`; on, all three answer.
+#[tokio::test]
+async fn recall_tools_follow_the_compaction_checkpoints_switch() {
+    let daemon = boot(None).await;
+    let repo = git_repo_with_remote();
+    daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, repo.path(), "first"))
+        .await
+        .expect("create");
+    let injections = wait_for_injection(&daemon.mcp, 1).await;
+    let token = injections
+        .iter()
+        .find(|injection| injection.endpoint.as_deref() == Some(daemon.mcp_url().as_str()))
+        .and_then(|injection| injection.token.clone())
+        .expect("a session token");
+    let client = http();
+    let url = daemon.mcp_url();
+    initialize(&client, &url, &token).await;
+    let refused =
+        |response: &Value| response["error"].is_object() || response["result"]["isError"] == true;
+
+    let tools = list_tools(&client, &url, &token).await;
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool == "rein__checkpoint_get" || tool == "rein__thread_search"),
+        "{tools:?}"
+    );
+    let checkpoint = call_tool(&client, &url, &token, "rein__checkpoint_get", json!({})).await;
+    assert!(refused(&checkpoint), "{checkpoint}");
+    let search = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_search",
+        json!({"query": "first"}),
+    )
+    .await;
+    assert!(refused(&search), "{search}");
+    let entries = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_read",
+        json!({"entries": [1]}),
+    )
+    .await;
+    assert!(refused(&entries), "{entries}");
+
+    daemon
+        .manager
+        .set_compaction_checkpoints(true)
+        .expect("switch on");
+    let tools = list_tools(&client, &url, &token).await;
+    for name in ["rein__checkpoint_get", "rein__thread_search"] {
+        assert!(tools.iter().any(|tool| tool == name), "{name}: {tools:?}");
+    }
+    let entries = call_tool(
+        &client,
+        &url,
+        &token,
+        "rein__thread_read",
+        json!({"entries": [1]}),
+    )
+    .await;
+    assert_eq!(
+        entries["result"]["structuredContent"]["entries"][0]["text"], "first",
+        "{entries}"
+    );
+    let checkpoint = call_tool(&client, &url, &token, "rein__checkpoint_get", json!({})).await;
+    assert!(
+        checkpoint["result"]["structuredContent"]["checkpoint"].is_null(),
+        "no compaction yet: {checkpoint}"
     );
     daemon.stop().await;
 }

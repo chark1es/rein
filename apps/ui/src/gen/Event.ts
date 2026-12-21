@@ -4,6 +4,7 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalKind } from "./ApprovalKind";
 import type { ApprovalOption } from "./ApprovalOption";
 import type { ApprovalQuestion } from "./ApprovalQuestion";
+import type { CompactionRecord } from "./CompactionRecord";
 import type { DeviceId } from "./DeviceId";
 import type { ForgeChecks } from "./ForgeChecks";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
@@ -562,7 +563,33 @@ turn_id: TurnId,
 /**
  * Current view.
  */
-subagent: NativeSubagent, } | { "type": "secret_requested", 
+subagent: NativeSubagent, } | { "type": "compaction_recorded", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Turn it ran in, when it ran in one (the row's place). Left out,
+ * never `null`, when it ran in none, as the binding says.
+ */
+turn_id?: TurnId, 
+/**
+ * The whole record.
+ */
+record: CompactionRecord, } | { "type": "compaction_updated", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Turn it ran in, when it ran in one. Left out, never `null`, when
+ * it ran in none.
+ */
+turn_id?: TurnId, 
+/**
+ * The whole record.
+ */
+record: CompactionRecord, } | { "type": "secret_requested", 
 /**
  * Thread.
  */

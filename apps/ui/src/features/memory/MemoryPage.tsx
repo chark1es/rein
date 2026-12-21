@@ -1,4 +1,13 @@
-import { BookMarkedIcon, ChevronDownIcon, PinIcon, PlusIcon, SearchIcon } from "lucide-react";
+import "@/styles/memory.css";
+import {
+  BookMarkedIcon,
+  ChevronDownIcon,
+  FileTextIcon,
+  FolderInputIcon,
+  PinIcon,
+  PlusIcon,
+  SearchIcon,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -23,7 +32,7 @@ import {
   SegmentedControlItem,
 } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import type { Memory, MemoryCategory, MemoryScopeKind } from "@/gen";
+import type { Memory, MemoryAuthor, MemoryKind, MemoryScopeKind } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
@@ -31,9 +40,20 @@ import { formatAge, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { CATEGORIES, categoryLabel, SCOPES, scopeKindLabel, scopeLabel } from "./labels";
+import {
+  AUTHORS,
+  authorLabel,
+  awaitsAcceptance,
+  KINDS,
+  kindLabel,
+  SCOPES,
+  scopeKindLabel,
+  scopeLabel,
+} from "./labels";
+import { MarkdownEditor } from "./MarkdownEditor";
 import { MemoryDetail } from "./MemoryDetail";
 import { MemoryEditor } from "./MemoryEditor";
+import { MoveNotesDialog, ProjectSuggestions } from "./ProjectIdentity";
 import { memoryPath, openMemory } from "./routes";
 import {
   isMemoryOff,
@@ -46,6 +66,7 @@ import {
   setMemoryView,
   useMemory,
   useMemoryCanWrite,
+  useMemoryProjects,
 } from "./store";
 
 export { memoryPath, openMemory };
@@ -141,14 +162,26 @@ function MemoryList() {
   const view = useMemory((state) => state.view);
   const listLoaded = useMemory((state) => state.listLoaded);
   const canWrite = useMemoryCanWrite();
+  const projects = useMemoryProjects();
   const [editorOpen, setEditorOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [textOpen, setTextOpen] = useState(false);
   const onCreate = canWrite ? () => setEditorOpen(true) : undefined;
+  // Notes move between projects (ADR-247): two projects and one with notes.
+  const canMove =
+    canWrite && projects.length > 1 && projects.some((project) => project.memory_count > 0);
 
   useEffect(() => {
     void loadMemories();
   }, []);
 
-  const editor = <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />;
+  const editor = (
+    <>
+      <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />
+      {canMove ? <MoveNotesDialog open={moveOpen} onClose={() => setMoveOpen(false)} /> : null}
+      {canWrite ? <MarkdownEditor open={textOpen} onClose={() => setTextOpen(false)} /> : null}
+    </>
+  );
 
   if (isPhone) {
     return (
@@ -158,9 +191,19 @@ function MemoryList() {
           back={<MemorySettingsBack />}
           actions={
             canWrite ? (
-              <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
-                <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-              </PhoneNavButton>
+              <>
+                <PhoneNavButton label={t("text.open")} onClick={() => setTextOpen(true)}>
+                  <FileTextIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                </PhoneNavButton>
+                {canMove ? (
+                  <PhoneNavButton label={t("projects.move.open")} onClick={() => setMoveOpen(true)}>
+                    <FolderInputIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                  </PhoneNavButton>
+                ) : null}
+                <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
+                  <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+                </PhoneNavButton>
+              </>
             ) : null
           }
         />
@@ -172,6 +215,7 @@ function MemoryList() {
             </div>
           </div>
           <ReviewNote />
+          {view === "active" ? <ProjectSuggestions /> : null}
           <div className="q-ph-group">
             <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
           </div>
@@ -188,7 +232,19 @@ function MemoryList() {
         <span className="grow" />
         <SearchField />
         <ScopeFilter />
-        <CategoryFilter />
+        <KindFilter />
+        <AuthorFilter />
+        <OutOfDateFilter />
+        {canMove ? (
+          <Button variant="ghost" onClick={() => setMoveOpen(true)}>
+            {t("projects.move.open")}
+          </Button>
+        ) : null}
+        {canWrite ? (
+          <Button variant="ghost" onClick={() => setTextOpen(true)}>
+            {t("text.open")}
+          </Button>
+        ) : null}
         {canWrite ? (
           <Button variant="secondary" onClick={() => setEditorOpen(true)}>
             <PlusIcon strokeWidth={1.5} aria-hidden />
@@ -200,6 +256,7 @@ function MemoryList() {
         <div className="q-mem-wrap">
           <ViewSwitch />
           <ReviewNote />
+          {view === "active" ? <ProjectSuggestions /> : null}
           <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
         </div>
       </div>
@@ -375,20 +432,48 @@ function ScopeFilter() {
   );
 }
 
-function CategoryFilter() {
+function KindFilter() {
   const { t } = useTranslation("memory");
-  const categories = useMemory((state) => state.filter.categories);
+  const kinds = useMemory((state) => state.filter.kinds);
   return (
-    <FilterMenu<MemoryCategory>
-      label={t("filters.category")}
-      allLabel={t("filters.allCategories")}
-      options={CATEGORIES.map((category) => ({
-        value: category,
-        label: categoryLabel(t, category),
-      }))}
-      selected={categories}
-      onChange={(next) => setMemoryFilter({ categories: next })}
+    <FilterMenu<MemoryKind>
+      label={t("filters.kind")}
+      allLabel={t("filters.allKinds")}
+      options={KINDS.map((kind) => ({ value: kind, label: kindLabel(t, kind) }))}
+      selected={kinds}
+      onChange={(next) => setMemoryFilter({ kinds: next })}
     />
+  );
+}
+
+function AuthorFilter() {
+  const { t } = useTranslation("memory");
+  const authors = useMemory((state) => state.filter.authors);
+  return (
+    <FilterMenu<MemoryAuthor>
+      label={t("filters.author")}
+      allLabel={t("filters.allAuthors")}
+      options={AUTHORS.map((author) => ({ value: author, label: authorLabel(t, author) }))}
+      selected={authors}
+      onChange={(next) => setMemoryFilter({ authors: next })}
+    />
+  );
+}
+
+/** "May be out of date": notes that name a path found missing. */
+function OutOfDateFilter() {
+  const { t } = useTranslation("memory");
+  const on = useMemory((state) => state.filter.outOfDate);
+  return (
+    <Button
+      variant="ghost"
+      className="q-mem-filter"
+      aria-pressed={on}
+      data-on={on ? "" : undefined}
+      onClick={() => setMemoryFilter({ outOfDate: !on })}
+    >
+      {t("filters.outOfDate")}
+    </Button>
   );
 }
 
@@ -462,11 +547,10 @@ function Rows({
 
 export function MemoryRow({ memory }: { memory: Memory }) {
   const { t } = useTranslation("memory");
-  const waiting =
-    memory.status === "suggested" ||
-    (memory.status === "active" && memory.verification === "disputed");
+  const conflict = memory.status === "active" && Boolean(memory.conflicts_with);
+  const waiting = memory.status === "suggested" || conflict;
   const meta = useMemo(() => {
-    const parts = [scopeLabel(t, memory), categoryLabel(t, memory.category)];
+    const parts = [scopeLabel(t, memory), kindLabel(t, memory.kind)];
     if (memory.status === "suggested") {
       const agent = memory.source_harness ? harnessLabel(memory.source_harness) : null;
       parts.push(
@@ -478,16 +562,22 @@ export function MemoryRow({ memory }: { memory: Memory }) {
               ? t("row.suggestedBy", { agent })
               : t("row.suggestedOutside"),
       );
-    } else if (memory.origin === "user_authored" || memory.origin === "user_requested") {
+    } else if (memory.author === "person") {
       parts.push(t("row.yours"));
+    } else if (memory.author === "outside") {
+      parts.push(t("row.outside"));
     } else if (memory.source_harness) {
       parts.push(harnessLabel(memory.source_harness));
     }
-    if (memory.status === "active" && memory.verification === "disputed") {
-      parts.push(t("row.disputed"));
+    if (memory.status === "active" && memory.author !== "person" && memory.accepted) {
+      parts.push(t("row.accepted"));
     }
+    if (awaitsAcceptance(memory) && !conflict) parts.push(t("row.notAccepted"));
+    if (conflict) parts.push(t("row.conflict"));
+    if (memory.files_missing_at) parts.push(t("row.outOfDate"));
+    if (memory.local_only) parts.push(t("row.localOnly"));
     return parts;
-  }, [memory, t]);
+  }, [memory, conflict, t]);
   return (
     <button
       type="button"

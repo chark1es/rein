@@ -29,6 +29,7 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
+import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
@@ -271,6 +272,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         phone: isPhone,
         openPhonePanel,
         sideChats: threadExtras,
+        compact: true,
         language,
       }),
     [summary, terminalOpen, view, isPhone, language, threadExtras],
@@ -835,6 +837,34 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         }
       }
       if (goal !== "none") return;
+    }
+    // `/compact [focus]` compacts the conversation (ADR-245): the harness's
+    // own compaction where it has one, else rein's. Guarded like `/goal`:
+    // one request per press, and only the draft that was sent is cleared.
+    const compactFocus =
+      attachments.attachments.length === 0 && references.length === 0
+        ? parseCompactCommand(typed)
+        : null;
+    if (compactFocus !== null) {
+      editor.closeMenu(false);
+      flushDrafts();
+      goalSending.current = true;
+      setSending(true);
+      const owner = await compactThread(summary.thread_id, compactFocus || null);
+      goalSending.current = false;
+      setSending(false);
+      if (owner !== null) {
+        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+        const stillShowing =
+          shownThread.current.host === submittedHost &&
+          shownThread.current.threadId === submittedThread;
+        if (cleared && stillShowing) {
+          revision.current = null;
+          box.show("");
+          requestAnimationFrame(autosize);
+        }
+      }
+      return;
     }
     // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
     // Guarded like `/goal`: one start per press, and only the draft that was

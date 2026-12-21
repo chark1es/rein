@@ -398,6 +398,10 @@
       "message": "Elige primero un commit con el que comparar.",
       "hint": "Elige un commit en el selector de origen."
     },
+    "instructionsUnsupported": {
+      "message": "Este equipo no puede guardar instrucciones.",
+      "hint": "Actualiza rein en ese equipo para que sus agentes reciban tus instrucciones."
+    },
     "memoryUnsupported": {
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."

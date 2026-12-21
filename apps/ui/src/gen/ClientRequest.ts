@@ -24,6 +24,7 @@ import type { GitTarget } from "./GitTarget";
 import type { GoalCommand } from "./GoalCommand";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
+import type { InstructionsRequest } from "./InstructionsRequest";
 import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LocalServersRequest } from "./LocalServersRequest";
@@ -68,6 +69,7 @@ import type { UsageBucket } from "./UsageBucket";
 import type { UsageGroupBy } from "./UsageGroupBy";
 import type { UsageRange } from "./UsageRange";
 import type { UsageScope } from "./UsageScope";
+import type { VaultRequest } from "./VaultRequest";
 import type { WorkflowRequest } from "./WorkflowRequest";
 import type { WorktreeRequest } from "./WorktreeRequest";
 import type { WorktreeSettings } from "./WorktreeSettings";
@@ -329,7 +331,19 @@ enabled: boolean, } | { "type": "set_rewind_settings_enabled",
 /**
  * New value.
  */
-enabled: boolean, } | { "type": "interrupt", 
+enabled: boolean, } | { "type": "get_compaction_settings" } | { "type": "set_compaction_checkpoints", 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "compact_thread", 
+/**
+ * Thread to compact.
+ */
+thread_id: ThreadId, 
+/**
+ * What the summary should keep, when the harness takes a focus.
+ */
+focus?: string, } | { "type": "interrupt", 
 /**
  * Thread whose turn should stop.
  */
@@ -1038,7 +1052,15 @@ request: McpRequest, } | { "type": "memory",
 /**
  * Operation to perform.
  */
-request: MemoryRequest, } | { "type": "workflow", 
+request: MemoryRequest, } | { "type": "instructions", 
+/**
+ * Operation to perform.
+ */
+request: InstructionsRequest, } | { "type": "vault", 
+/**
+ * Operation to perform.
+ */
+request: VaultRequest, } | { "type": "workflow", 
 /**
  * Operation to perform.
  */

@@ -360,6 +360,35 @@ pub enum ClientRequest {
         /// New value.
         enabled: bool,
     },
+    /// This machine's Labs switch for compaction checkpoints (ADR-245).
+    ///
+    /// Answered with [`crate::ResponseBody::CompactionSettings`].
+    GetCompactionSettings,
+    /// Turn compaction checkpoints on or off for this machine (ADR-245).
+    ///
+    /// Answered with the saved [`crate::ResponseBody::CompactionSettings`].
+    SetCompactionCheckpoints {
+        /// New value.
+        enabled: bool,
+    },
+    /// Compact a thread's conversation now (ADR-245).
+    ///
+    /// A harness that compacts in place gets its own compaction, queued
+    /// behind a running turn like a message: Claude Code a `/compact
+    /// <focus>` prompt, Codex `thread/compact/start`, OpenCode its compact
+    /// endpoint, an ACP agent `/compact` when it advertises one. Any other
+    /// harness gets a rein compaction: the next message starts a fresh
+    /// session with the checkpoint and recent history, which is refused with
+    /// [`crate::ProtoErrorCode::Conflict`] while a turn runs. Answered with
+    /// [`crate::ResponseBody::CompactStarted`].
+    CompactThread {
+        /// Thread to compact.
+        thread_id: ThreadId,
+        /// What the summary should keep, when the harness takes a focus.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        focus: Option<String>,
+    },
     /// Interrupt the running turn.
     Interrupt {
         /// Thread whose turn should stop.
@@ -1115,6 +1144,21 @@ pub enum ClientRequest {
     Memory {
         /// Operation to perform.
         request: crate::memory::MemoryRequest,
+    },
+    /// One instructions operation (ADR-242): the person's own instruction
+    /// layers and what each harness receives. Answered while memory is off
+    /// too; a daemon that predates them does not set `instructions` in its
+    /// handshake.
+    Instructions {
+        /// Operation to perform.
+        request: crate::instructions::InstructionsRequest,
+    },
+    /// One vault sync operation (ADR-249): Settings → Sync, the trust
+    /// question and a layer's conflicted draft. A daemon that predates vault
+    /// sync answers it with an error, and the app says so.
+    Vault {
+        /// Operation to perform.
+        request: crate::vault_status::VaultRequest,
     },
     /// One workflow operation (ADR-152).
     ///
@@ -3052,6 +3096,7 @@ impl ClientRequest {
             | Self::GetWorktreeSettings
             | Self::RewindPlan { .. }
             | Self::GetRewindSettings
+            | Self::GetCompactionSettings
             | Self::GetGitSettings
             | Self::ForgeListAccounts
             | Self::ForgeDetectRepo { .. }
@@ -3101,6 +3146,7 @@ impl ClientRequest {
             Self::CreateThread { .. }
             | Self::ForkThread { .. }
             | Self::SendMessage { .. }
+            | Self::CompactThread { .. }
             | Self::RewindThread { .. }
             | Self::QueueMessage { .. }
             | Self::Interrupt { .. }
@@ -3260,6 +3306,7 @@ impl ClientRequest {
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
+            | Self::SetCompactionCheckpoints { .. }
             | Self::SetGitForkPrsEnabled { .. }
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }
@@ -3315,6 +3362,8 @@ impl ClientRequest {
             Self::Memory { request } => request.required_scope(),
             // What it wraps decides (ADR-210).
             Self::Once { request, .. } => request.required_scope(),
+            Self::Instructions { request } => request.required_scope(),
+            Self::Vault { request } => request.required_scope(),
             Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),

@@ -35,14 +35,17 @@
     "reviews_other": "{{count, number}} 条待核实的记忆",
     "both": "{{suggestions}}和{{reviews}}等待你处理。",
     "suggestionsWait_other": "{{count, number}} 条来自智能体的建议等待你处理。",
-    "reviewsWait_other": "智能体报告有 {{count, number}} 条记忆有误或已过时。",
-    "review": "查看"
+    "review": "查看",
+    "reviewsWait_other": "{{count, number}} 条笔记需要你处理：有提议的修改，或有两个版本待选。"
   },
   "filters": {
     "scope": "范围",
     "allScopes": "全部范围",
-    "category": "类型",
-    "allCategories": "全部类型"
+    "kind": "类型",
+    "allKinds": "所有类型",
+    "author": "来源",
+    "allAuthors": "所有人",
+    "outOfDate": "可能已过时"
   },
   "errors": {
     "list": "无法加载记忆",
@@ -60,7 +63,7 @@
     },
     "review": {
       "title": "没有需要核实的内容",
-      "body": "智能体报告有误或已过时的记忆会在这里等你核实。"
+      "body": "智能体对你认可的笔记提出的修改，以及两个会话意见不一的笔记，会在这里等你。"
     },
     "archived": {
       "title": "没有已归档的记忆",
@@ -74,35 +77,26 @@
     "suggestedBy": "由 {{agent}} 建议",
     "suggestedOutside": "由外部智能体建议",
     "yours": "由你编写",
-    "disputed": "被报告有误"
-  },
-  "category": {
-    "personal": "个人",
-    "project": "项目",
-    "experiential": "经验",
-    "working": "对话笔记"
+    "outside": "来自外部智能体",
+    "accepted": "已接受",
+    "notAccepted": "尚未接受",
+    "conflict": "两个版本",
+    "outOfDate": "可能已过时",
+    "localOnly": "仅此电脑"
   },
   "scope": {
-    "global": "所有地方",
+    "global": "关于你",
     "project": "项目",
     "thread": "对话",
     "machine": "此机器",
     "threadNamed": "对话：{{title}}"
   },
-  "verification": {
-    "user_stated": "你说过的",
-    "verified": "已核实",
-    "unverified": "未核实",
-    "disputed": "被报告有误或已过时"
-  },
   "origin": {
     "user_authored": "由你编写",
     "user_requested": "应你要求",
-    "consolidated": "由其他记忆合并",
-    "inferredBy": "从 {{agent}} 的工作中推断",
-    "inferred": "从对话中推断",
     "savedBy": "由 {{agent}} 保存",
-    "outside": "由外部智能体建议"
+    "outside": "由外部智能体建议",
+    "agent": "由智能体保存"
   },
   "status": {
     "active": "使用中",
@@ -112,18 +106,22 @@
   },
   "tier": {
     "core": "基础",
-    "relevant": "相关"
+    "relevant": "相关",
+    "index": "标题索引",
+    "update": "更新"
   },
   "reason": {
     "pinned": "已置顶",
     "yours": "由你编写",
     "keyword": "关键词：{{terms}}",
     "scope": {
-      "global": "所有地方",
+      "global": "关于你",
       "project": "此项目",
       "thread": "此对话",
       "machine": "此机器"
-    }
+    },
+    "accepted": "你已接受",
+    "anchor": "提到 {{value}}"
   },
   "editor": {
     "newTitle": "新建记忆",
@@ -138,9 +136,7 @@
     "whereLabel": "可见于",
     "where": {
       "global": "所有地方",
-      "globalHint": "所有对话、所有项目",
-      "machine": "此机器",
-      "machineHint": "在此机器上运行的对话"
+      "globalHint": "所有对话、所有项目"
     },
     "kind": "类型",
     "pin": "置顶",
@@ -148,7 +144,9 @@
     "secretsNote": "rein 会拒绝包含密钥、令牌或密码的笔记。",
     "reviewUpdateNote": "接受后只会修改所涉及记忆的标题和正文。",
     "create": "保存记忆",
-    "acceptEdited": "接受"
+    "acceptEdited": "接受",
+    "localOnly": "仅此电脑",
+    "localOnlyHint": "永不同步到你的其他电脑"
   },
   "detail": {
     "gone": "这条记忆已不存在",
@@ -158,9 +156,10 @@
     "superseded": "已被更新的记忆替换，不再发送给智能体。",
     "noBody": "没有笔记，只有标题。",
     "tags": "标签",
-    "disputed": "智能体报告这条记忆有误或已过时。它仍会被发送，但排序更靠后。",
-    "markVerified": "标为已核实",
-    "readOnly": "此设备可以查看记忆，但不能修改。"
+    "readOnly": "此设备可以查看记忆，但不能修改。",
+    "outOfDate": "这条笔记提到的文件已不存在，可能已过时。它仍会显示，并附带提醒。",
+    "notAccepted": "这条笔记由智能体保存。接受后会在每个会话开始时发送；之后智能体修改它前会先询问。",
+    "accept": "接受"
   },
   "actions": {
     "pin": "置顶",
@@ -170,7 +169,7 @@
   },
   "delete": {
     "title": "删除这条记忆？",
-    "body": "智能体将不再收到它，也无法在此范围内再次保存相同的笔记。对话历史不受影响。"
+    "body": "智能体将不再收到它，也无法在此范围内再次保存相同的笔记。"
   },
   "suggestion": {
     "label": "等你处理",
@@ -187,19 +186,22 @@
     "acceptForget": "删除"
   },
   "facts": {
-    "category": "类型",
     "scope": "可见于",
     "origin": "来源",
     "source": "对话",
     "sourceThread": "打开对话",
-    "verification": "可信度",
     "created": "保存时间",
     "updated": "修改时间",
     "used": "发送给智能体",
     "usedCount_other": "{{count, number}} 次",
     "neverUsed": "尚未发送",
-    "feedback": "智能体反馈",
-    "feedbackCounts": "有用 {{useful}} · 没用 {{notUseful}}"
+    "kind": "类型",
+    "accepted": "已接受",
+    "yes": "是",
+    "no": "尚未",
+    "sync": "同步",
+    "localOnly": "仅此电脑",
+    "lastUsed": "最近一次被引用"
   },
   "history": {
     "title": "历史",
@@ -217,7 +219,14 @@
       "editedBeforeAccepting": "接受前已编辑",
       "remembered": "由智能体保存",
       "outside": "由外部智能体建议",
-      "unused": "因长期未用而归档"
+      "unused": "因长期未用而归档",
+      "kept": "保留了此版本而非另一个",
+      "replacedInConflict": "被你保留的版本取代",
+      "editedMarkdown": "以 Markdown 编辑",
+      "writtenMarkdown": "以 Markdown 写入",
+      "removedMarkdown": "在 Markdown 文本中删除",
+      "importedFile": "从文件导入",
+      "importedClaude": "从 Claude Code 导入"
     }
   },
   "thread": {
@@ -276,7 +285,7 @@
     "workingHint": "在对话了结后经过这段时间删除",
     "days_other": "{{count, number}} 天",
     "archive": "未使用的智能体笔记",
-    "archiveHint": "没人觉得有用且没有变化时归档",
+    "archiveHint": "在这段时间内无人接受或引用时归档",
     "never": "保留",
     "after_other": "{{count, number}} 天后归档",
     "storage": "存储",
@@ -286,7 +295,7 @@
     "openHint": "查看、编辑和核实所有记忆",
     "openAction": "打开记忆",
     "export": "导出",
-    "exportHint": "所有记忆及其历史，JSON 格式",
+    "exportHint": "所有记忆及其历史：每个范围一个 Markdown 文件，加上无损的 memory.json，打包为 zip",
     "exportAction": "导出…",
     "deleteAll": "删除全部记忆",
     "deleteAllHint": "此机器上所有范围内的全部记忆",
@@ -296,5 +305,169 @@
     "deleted_other": "已删除 {{count, number}} 条记忆。",
     "lastError": "最近的问题：{{error}}（{{when}}）",
     "openHintOn": "阅读、编辑和审核正在使用的电脑 {{computer}} 上的记忆"
+  },
+  "kind": {
+    "preference": "偏好",
+    "convention": "约定",
+    "fact": "事实",
+    "lesson": "经验",
+    "legacy": "会话笔记"
+  },
+  "kindHint": {
+    "preference": "你喜欢的工作方式",
+    "convention": "项目规则或可用的命令",
+    "fact": "东西在哪、怎么运作、一个决定及原因",
+    "lesson": "出过什么问题以及怎么修好"
+  },
+  "author": {
+    "person": "你",
+    "agent": "智能体",
+    "outside": "外部智能体"
+  },
+  "conflict": {
+    "label": "两个版本",
+    "lead": "本周有两个会话写了这条笔记的不同版本。在你保留其中一个之前，智能体会收到较新的版本。",
+    "thisVersion": "此版本",
+    "otherVersion": "另一个版本",
+    "keep": "保留这个"
+  },
+  "toolRow": {
+    "saved": "已存入记忆：",
+    "suggested": "已提交记忆，等你审核：",
+    "undo": "撤销",
+    "undone": "已从记忆中移除："
+  },
+  "delivery": {
+    "title": "已发送的对话",
+    "count_other": "已发送到 {{count, number}} 个活动对话",
+    "none": "目前没有活动对话包含这条笔记。",
+    "lead": "已经收到这条笔记的对话会把它保留在历史中，直到它们压缩上下文或重新开始。",
+    "working": "运行中",
+    "startCount_other": "让 {{count, number}} 个对话重新开始",
+    "started_other": "{{count, number}} 个对话会在下一条消息时重新开始。",
+    "skipped_other": "{{count, number}} 个对话正忙，请在空闲时再试。",
+    "deleteAndFresh_other": "删除并让 {{count, number}} 个对话重新开始",
+    "unpinTitle": "取消置顶这条记忆？",
+    "unpinBody": "新的会话只会在它与提示相关时收到它。",
+    "unpinAndFresh_other": "取消置顶并让 {{count, number}} 个对话重新开始",
+    "notRelevant": "不相关",
+    "notRelevantDone": "已为这条记忆记下。",
+    "handle": "标识 {{handle}}"
+  },
+  "projects": {
+    "suggestions": "项目建议",
+    "hint": {
+      "merge": "{{subject}} 和 {{target}} 看起来是同一个项目。",
+      "link": "{{subject}} 看起来是 {{target}} 的副本。",
+      "split": "{{subject}} 有来自两个远程仓库的检出：{{first}} 和 {{remote}}。如果 {{remote}} 是分叉，可以单独保留它的笔记。"
+    },
+    "merge": "合并",
+    "linkTo": "关联到 {{target}}",
+    "split": "单独保留 {{remote}} 的笔记",
+    "dismiss": "不再建议",
+    "merged": "{{subject}} 现在按 {{target}} 读取。",
+    "linked": "{{subject}} 现在使用 {{target}} 的笔记。",
+    "splitDone": "{{remote}} 现在有自己的笔记了。",
+    "move": {
+      "open": "移动笔记…",
+      "title": "移动笔记",
+      "description": "笔记会在这台电脑上移到另一个项目。另一个项目已有的笔记不会重复复制，你在那里删除的笔记仍保持删除。",
+      "from": "从",
+      "to": "到",
+      "which": "笔记",
+      "all": "全选",
+      "none": "全不选",
+      "empty": "这个项目没有可移动的笔记。",
+      "nothing": "要移动笔记，记忆中需要有两个项目，且其中一个有笔记。",
+      "submit_other": "移动 {{count, number}} 条笔记",
+      "notes_other": "{{count, number}} 条笔记",
+      "done_other": "已移动 {{count, number}} 条笔记。",
+      "doneWithKept": "已移动{{moved}}。另一个项目已有或已删除的 {{kept}} 条保持不动。"
+    }
+  },
+  "text": {
+    "open": "以 Markdown 编辑",
+    "title": "以 Markdown 编辑",
+    "lead": "每个“##”块是一条笔记。可以修改标题或内容、添加块，或删除块以将其归档。应用时要么全部生效，要么全不生效。",
+    "scope": "笔记",
+    "editor": "Markdown 形式的记忆",
+    "reload": "放弃更改",
+    "openEditor": "在我的编辑器中打开",
+    "editorOpen": "已在你的编辑器中打开。在那里保存文件，然后点“应用”：rein 会读回文件。",
+    "apply": "应用",
+    "notes_other": "{{count, number}} 条笔记",
+    "line": "第 {{line, number}} 行",
+    "errorsTitle_other": "有 {{count, number}} 个问题。没有做任何更改。",
+    "confirmTitle_other": "归档 {{count, number}} 条笔记？",
+    "confirmBody": "它们的块已从文本中删除。归档的笔记会保留，但不再发送给代理。",
+    "confirmApply_other": "归档并应用",
+    "keepEditing": "继续编辑",
+    "applied": "记忆已更新：{{summary}}。",
+    "nothing": "没有要更改的内容。",
+    "count": {
+      "updated_other": "{{count, number}} 条已更改",
+      "created_other": "{{count, number}} 条新增",
+      "archived_other": "{{count, number}} 条已归档",
+      "duplicates_other": "{{count, number}} 条已存在"
+    },
+    "errors": {
+      "text_before_first_note": "第一条“##”笔记之前只能有标题和注释。",
+      "missing_meta": "在笔记的“##”标题正下方加一行 <!-- kind=… -->。",
+      "unclosed_comment": "请在同一行用 --> 结束这条注释。",
+      "bad_meta": "rein 不理解这里的“{{detail}}”。请使用 id=、rev=、kind= 和 pinned。",
+      "bad_kind": "kind= 必须是 preference、convention、fact 或 lesson。",
+      "bad_revision": "id= 和 rev= 要一起出现，且 rev= 是数字。",
+      "duplicate_id": "上面的笔记已经用了这个 id。",
+      "unknown_note": "这里没有使用中的笔记是这个 id。删除 id= 和 rev= 即可保存为新笔记。",
+      "stale": "你打开文本后这条笔记已更改（当前为第 {{detail}} 版）。请复制你的更改，放弃后重新编辑。",
+      "secret": "这条笔记似乎包含{{kind}}。rein 不保存凭据，请删除它。",
+      "empty_title": "请在“## ”后写标题。",
+      "title_too_long": "标题最多 120 个字符。",
+      "body_too_long": "笔记最多 4 KB。"
+    },
+    "secretKind": {
+      "api_key": "API 密钥或访问令牌",
+      "authorization_header": "Authorization 头",
+      "private_key": "私钥",
+      "jwt": "JSON Web Token",
+      "secret_assignment": "密码或密钥",
+      "url_credentials": "带密码的 URL",
+      "random_token": "看似随机的令牌",
+      "live_value": "rein 正持有的秘密值"
+    }
+  },
+  "import": {
+    "row": "导入",
+    "rowHint": "从 rein 导出文件或 Claude Code 的自动记忆导入",
+    "open": "导入…",
+    "title": "导入记忆",
+    "lead": "导入的笔记会在“建议”中等你接受，除非你将其作为自己的笔记导入。看起来像凭据的笔记会被拒绝，你删除过的笔记仍保持删除。",
+    "asMine": "作为我的笔记导入",
+    "asMineHint": "立即启用，就像你自己写的一样",
+    "file": "rein 导出文件",
+    "fileHint": "“导出”生成的 zip、其中的 memory.json，或其中一个 Markdown 文件",
+    "pick": "选择文件…",
+    "claude": "Claude Code 的自动记忆",
+    "claudeHint": "Claude Code 在 {{computer}} 上为各项目保存的笔记",
+    "claudeAction": "导入",
+    "tooLarge": "文件太大，无法导入。上限为 4 MB。",
+    "none": "没有可导入的新内容。",
+    "importedMine_other": "已导入 {{count, number}} 条笔记。",
+    "importedSuggested_other": "已导入 {{count, number}} 条笔记，在“建议”中等待。",
+    "rest": "未导入：{{list}}。",
+    "duplicates_other": "{{count, number}} 条已存在",
+    "deleted_other": "{{count, number}} 条你之前删除过",
+    "secrets_other": "{{count, number}} 条看似凭据",
+    "skipped_other": "{{count, number}} 条在此无法使用"
+  },
+  "autoMemory": {
+    "title": "用 rein 记忆代替 Claude 的记忆？",
+    "body": "Claude Code 在这台电脑上有自己的自动记忆。在 rein 运行的线程中，可以用 rein 记忆代替它，让每个工具都使用同一套笔记。",
+    "switchHint": "“导入并切换”会把 Claude 的笔记作为建议导入供你审核，并且在 rein 线程中 Claude 不再读写自己的记忆。你可以在 设置 → 记忆 中更改。",
+    "switch": "导入并切换",
+    "keep": "两者都保留",
+    "group": "Claude Code",
+    "setting": "用 rein 记忆代替 Claude 的自动记忆",
+    "settingHint": "在 rein 于这台电脑上运行的线程中，Claude Code 不读写自己的记忆文件；会告诉代理使用 rein 记忆。允许写文件的代理在你让它记住某事时，仍可能保存到其他文件，例如 CLAUDE.md。"
   }
 }

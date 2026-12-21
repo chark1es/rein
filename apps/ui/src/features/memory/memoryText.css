@@ -1,0 +1,189 @@
+/* Memory as text (ADR-240): Edit as Markdown, Import. Tokens only; see
+   DESIGN.md. The editor is a plain monospace text area with a line-number
+   gutter; a line with a problem is marked in the gutter. */
+
+.q-mtx {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.q-mtx-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.q-mtx-bar .grow {
+  flex: 1;
+}
+.q-mtx-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-mtx-editor {
+  display: flex;
+  height: min(56vh, 520px);
+  min-height: 220px;
+  border-radius: 8px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-mtx-editor:focus-within {
+  box-shadow: inset 0 0 0 1px var(--focus);
+}
+.q-mtx-editor.loading {
+  opacity: 0.6;
+}
+.q-mtx-gutter {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 0;
+  min-width: 40px;
+  overflow: hidden;
+  color: var(--fg-3);
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  border-inline-end: 1px solid var(--line);
+}
+.q-mtx-gutter > span {
+  display: block;
+  padding: 0 8px 0 6px;
+  height: 18px;
+}
+.q-mtx-gutter > span.bad {
+  color: var(--danger);
+  background: var(--danger-soft);
+  font-weight: 600;
+}
+.q-mtx-area {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+.q-mtx-area::selection {
+  background: var(--accent-soft);
+}
+.q-mtx-area:disabled {
+  color: var(--fg-2);
+}
+.q-mtx-errors,
+.q-mtx-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg);
+}
+.q-mtx-errors {
+  background: var(--danger-soft);
+}
+.q-mtx-confirm {
+  background: var(--warn-soft);
+}
+.q-mtx-errors .ttl,
+.q-mtx-confirm .ttl {
+  margin: 0;
+  font-weight: 600;
+}
+.q-mtx-errors .ttl {
+  color: var(--danger);
+}
+.q-mtx-confirm .ttl {
+  color: var(--warn);
+}
+.q-mtx-confirm p {
+  margin: 0;
+}
+.q-mtx-errors ul,
+.q-mtx-confirm ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.q-mtx-errors li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+.q-mtx-errors li .q-link {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.q-mtx-errors li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-mtx-confirm li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-mtx-confirm .acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.q-mtx-count {
+  margin-inline-end: auto;
+  align-self: center;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+
+.q-mtx-import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.q-mtx-source {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.q-mtx-source .txt {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.q-mtx-source .pt {
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-mtx-source .ps {
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 16px;
+}

@@ -215,6 +215,12 @@ impl McpService {
         Ok(Arc::clone(sync))
     }
 
+    /// The registry's database, where MCP sync keeps the person's trust
+    /// decisions; vault sync reads them (ADR-249).
+    pub fn registry_pool(&self) -> sqlx::SqlitePool {
+        self.sqlite.pool()
+    }
+
     /// MCP sync, once started.
     pub fn sync(&self) -> Option<Arc<rein_mcp::sync::McpSync>> {
         self.sync.get().map(|(sync, _)| Arc::clone(sync))

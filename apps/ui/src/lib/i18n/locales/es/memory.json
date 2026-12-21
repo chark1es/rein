@@ -41,16 +41,19 @@
     "suggestionsWait_one": "{{count, number}} sugerencia de un agente te espera.",
     "suggestionsWait_many": "{{count, number}} sugerencias de agentes te esperan.",
     "suggestionsWait_other": "{{count, number}} sugerencias de agentes te esperan.",
-    "reviewsWait_one": "Un agente marcó {{count, number}} memoria como errónea o desactualizada.",
-    "reviewsWait_many": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
-    "reviewsWait_other": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
-    "review": "Revisar"
+    "review": "Revisar",
+    "reviewsWait_one": "{{count, number}} nota te necesita: un cambio propuesto o dos versiones para elegir.",
+    "reviewsWait_many": "{{count, number}} notas te necesitan: cambios propuestos o dos versiones para elegir.",
+    "reviewsWait_other": "{{count, number}} notas te necesitan: cambios propuestos o dos versiones para elegir."
   },
   "filters": {
     "scope": "Ámbito",
     "allScopes": "Todos los ámbitos",
-    "category": "Tipo",
-    "allCategories": "Todos los tipos"
+    "kind": "Tipo",
+    "allKinds": "Todos los tipos",
+    "author": "De",
+    "allAuthors": "Cualquiera",
+    "outOfDate": "Puede estar desactualizada"
   },
   "errors": {
     "list": "No se pudieron cargar las memorias",
@@ -68,7 +71,7 @@
     },
     "review": {
       "title": "Nada que revisar",
-      "body": "Una memoria que un agente marca como errónea o desactualizada espera aquí hasta que la compruebes."
+      "body": "Aquí esperan los cambios que los agentes proponen en notas que respaldas y las notas en las que dos hilos no coinciden."
     },
     "archived": {
       "title": "Nada archivado",
@@ -82,35 +85,26 @@
     "suggestedBy": "Sugerida por {{agent}}",
     "suggestedOutside": "Sugerida por un agente externo",
     "yours": "Escrita por ti",
-    "disputed": "Marcada como errónea"
-  },
-  "category": {
-    "personal": "Personal",
-    "project": "Proyecto",
-    "experiential": "Experiencia",
-    "working": "Nota del hilo"
+    "outside": "De un agente externo",
+    "accepted": "Aceptada",
+    "notAccepted": "Aún sin aceptar",
+    "conflict": "Dos versiones",
+    "outOfDate": "Puede estar desactualizada",
+    "localOnly": "Solo este ordenador"
   },
   "scope": {
-    "global": "En todas partes",
+    "global": "Sobre ti",
     "project": "Proyecto",
     "thread": "Hilo",
     "machine": "Esta máquina",
     "threadNamed": "Hilo: {{title}}"
   },
-  "verification": {
-    "user_stated": "Dicho por ti",
-    "verified": "Verificada",
-    "unverified": "Sin verificar",
-    "disputed": "Marcada como errónea o desactualizada"
-  },
   "origin": {
     "user_authored": "Escrita por ti",
     "user_requested": "Pedida por ti",
-    "consolidated": "Combinada a partir de otras memorias",
-    "inferredBy": "Deducida del trabajo de {{agent}}",
-    "inferred": "Deducida de un hilo",
     "savedBy": "Guardada por {{agent}}",
-    "outside": "Sugerida por un agente externo"
+    "outside": "Sugerida por un agente externo",
+    "agent": "Guardada por un agente"
   },
   "status": {
     "active": "En uso",
@@ -120,18 +114,22 @@
   },
   "tier": {
     "core": "Básica",
-    "relevant": "Relevante"
+    "relevant": "Relevante",
+    "index": "Índice de títulos",
+    "update": "Actualización"
   },
   "reason": {
     "pinned": "Fijada",
     "yours": "Escrita por ti",
     "keyword": "Palabras clave: {{terms}}",
     "scope": {
-      "global": "En todas partes",
+      "global": "Sobre ti",
       "project": "Este proyecto",
       "thread": "Este hilo",
       "machine": "Esta máquina"
-    }
+    },
+    "accepted": "Aceptada por ti",
+    "anchor": "Menciona {{value}}"
   },
   "editor": {
     "newTitle": "Nueva memoria",
@@ -146,9 +144,7 @@
     "whereLabel": "Visible en",
     "where": {
       "global": "En todas partes",
-      "globalHint": "Todos los hilos y proyectos",
-      "machine": "Esta máquina",
-      "machineHint": "Hilos que se ejecutan en esta máquina"
+      "globalHint": "Todos los hilos y proyectos"
     },
     "kind": "Tipo",
     "pin": "Fijar",
@@ -156,7 +152,9 @@
     "secretsNote": "rein rechaza notas que contengan claves, tokens o contraseñas.",
     "reviewUpdateNote": "Al aceptar solo cambian el título y el texto de la memoria a la que se refiere.",
     "create": "Guardar memoria",
-    "acceptEdited": "Aceptar"
+    "acceptEdited": "Aceptar",
+    "localOnly": "Solo este ordenador",
+    "localOnlyHint": "Nunca se sincroniza con tus otros ordenadores"
   },
   "detail": {
     "gone": "Esta memoria ya no existe",
@@ -166,9 +164,10 @@
     "superseded": "Reemplazada por una memoria más nueva. Los agentes ya no la reciben.",
     "noBody": "Sin nota, solo el título.",
     "tags": "Etiquetas",
-    "disputed": "Un agente marcó esta memoria como errónea o desactualizada. Se sigue enviando, con menos prioridad.",
-    "markVerified": "Marcar como verificada",
-    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla."
+    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla.",
+    "outOfDate": "Un archivo que nombra esta nota ya no existe, así que puede estar desactualizada. Se sigue mostrando, con un aviso.",
+    "notAccepted": "Un agente guardó esta nota. Acéptala para enviarla al inicio de cada sesión; después los agentes preguntarán antes de cambiarla.",
+    "accept": "Aceptar"
   },
   "actions": {
     "pin": "Fijar",
@@ -178,7 +177,7 @@
   },
   "delete": {
     "title": "¿Eliminar esta memoria?",
-    "body": "Los agentes dejan de recibirla y ninguno puede volver a guardar la misma nota en este ámbito. El historial de los hilos no se toca."
+    "body": "Los agentes dejan de recibirla y ninguno puede volver a guardar la misma nota en este ámbito."
   },
   "suggestion": {
     "label": "Te espera",
@@ -195,12 +194,10 @@
     "acceptForget": "Olvidarla"
   },
   "facts": {
-    "category": "Tipo",
     "scope": "Visible en",
     "origin": "Origen",
     "source": "Hilo",
     "sourceThread": "Abrir el hilo",
-    "verification": "Confianza",
     "created": "Guardada",
     "updated": "Modificada",
     "used": "Enviada a agentes",
@@ -208,8 +205,13 @@
     "usedCount_many": "{{count, number}} veces",
     "usedCount_other": "{{count, number}} veces",
     "neverUsed": "Todavía no",
-    "feedback": "Opinión de los agentes",
-    "feedbackCounts": "{{useful}} útil · {{notUseful}} no útil"
+    "kind": "Tipo",
+    "accepted": "Aceptada",
+    "yes": "Sí",
+    "no": "Aún no",
+    "sync": "Sincronización",
+    "localOnly": "Solo este ordenador",
+    "lastUsed": "Última vez que se usó"
   },
   "history": {
     "title": "Historial",
@@ -227,7 +229,14 @@
       "editedBeforeAccepting": "Editada antes de aceptarla",
       "remembered": "Guardada por un agente",
       "outside": "Sugerida por un agente externo",
-      "unused": "Archivada por no usarse"
+      "unused": "Archivada por no usarse",
+      "kept": "Conservada frente a otra versión",
+      "replacedInConflict": "Sustituida por la versión que conservaste",
+      "editedMarkdown": "Editada como Markdown",
+      "writtenMarkdown": "Escrita como Markdown",
+      "removedMarkdown": "Quitada en el texto Markdown",
+      "importedFile": "Importada de un archivo",
+      "importedClaude": "Importada de Claude Code"
     }
   },
   "thread": {
@@ -298,7 +307,7 @@
     "days_many": "{{count, number}} días",
     "days_other": "{{count, number}} días",
     "archive": "Notas de agentes sin usar",
-    "archiveHint": "Se archivan cuando nadie las encontró útiles y no cambiaron",
+    "archiveHint": "Se archivan cuando nadie las aceptó ni las usó durante este tiempo",
     "never": "Conservar",
     "after_one": "Archivar tras {{count, number}} día",
     "after_many": "Archivar tras {{count, number}} días",
@@ -310,7 +319,7 @@
     "openHint": "Lee, edita y revisa todas las memorias",
     "openAction": "Abrir Memoria",
     "export": "Exportar",
-    "exportHint": "Todas las memorias y su historial, en JSON",
+    "exportHint": "Todas las memorias y su historial: un archivo Markdown por ámbito y un memory.json sin pérdidas, en un zip",
     "exportAction": "Exportar…",
     "deleteAll": "Eliminar toda la memoria",
     "deleteAllHint": "Todas las memorias de todos los ámbitos en esta máquina",
@@ -322,5 +331,215 @@
     "deleted_other": "Se eliminaron {{count, number}} memorias.",
     "lastError": "Último problema: {{error}} ({{when}})",
     "openHintOn": "Lee, edita y revisa los recuerdos de {{computer}}, el ordenador en uso"
+  },
+  "kind": {
+    "preference": "Preferencia",
+    "convention": "Convención",
+    "fact": "Dato",
+    "lesson": "Lección",
+    "legacy": "Nota del hilo"
+  },
+  "kindHint": {
+    "preference": "Cómo te gusta trabajar",
+    "convention": "Una regla del proyecto o un comando que funciona",
+    "fact": "Dónde están las cosas, cómo funcionan, una decisión y su porqué",
+    "lesson": "Qué falló y cómo se arregló"
+  },
+  "author": {
+    "person": "Tú",
+    "agent": "Agentes",
+    "outside": "Agentes externos"
+  },
+  "conflict": {
+    "label": "Dos versiones",
+    "lead": "Dos hilos escribieron versiones distintas de esta nota esta semana. Los agentes reciben la más reciente hasta que conserves una.",
+    "thisVersion": "Esta versión",
+    "otherVersion": "La otra versión",
+    "keep": "Conservar esta"
+  },
+  "toolRow": {
+    "saved": "Guardada en memoria:",
+    "suggested": "Enviada a memoria para que la revises:",
+    "undo": "Deshacer",
+    "undone": "Quitada de la memoria:"
+  },
+  "delivery": {
+    "title": "Enviada a hilos",
+    "count_one": "Enviada a {{count, number}} hilo activo",
+    "count_many": "Enviada a {{count, number}} hilos activos",
+    "count_other": "Enviada a {{count, number}} hilos activos",
+    "none": "Ningún hilo activo tiene esta nota ahora.",
+    "lead": "Los hilos que ya recibieron esta nota la conservan en su historial hasta que se compacten o empiecen de nuevo.",
+    "working": "Trabajando",
+    "startCount_one": "Empezar {{count, number}} hilo de nuevo",
+    "startCount_many": "Empezar {{count, number}} hilos de nuevo",
+    "startCount_other": "Empezar {{count, number}} hilos de nuevo",
+    "started_one": "{{count, number}} hilo empieza de nuevo con su próximo mensaje.",
+    "started_many": "{{count, number}} hilos empiezan de nuevo con su próximo mensaje.",
+    "started_other": "{{count, number}} hilos empiezan de nuevo con su próximo mensaje.",
+    "skipped_one": "{{count, number}} hilo está ocupado. Vuelve a intentarlo cuando esté libre.",
+    "skipped_many": "{{count, number}} hilos están ocupados. Vuelve a intentarlo cuando estén libres.",
+    "skipped_other": "{{count, number}} hilos están ocupados. Vuelve a intentarlo cuando estén libres.",
+    "deleteAndFresh_one": "Eliminar y empezar {{count, number}} hilo de nuevo",
+    "deleteAndFresh_many": "Eliminar y empezar {{count, number}} hilos de nuevo",
+    "deleteAndFresh_other": "Eliminar y empezar {{count, number}} hilos de nuevo",
+    "unpinTitle": "¿Desfijar esta memoria?",
+    "unpinBody": "Las sesiones nuevas solo la reciben cuando encaja con un mensaje.",
+    "unpinAndFresh_one": "Desfijar y empezar {{count, number}} hilo de nuevo",
+    "unpinAndFresh_many": "Desfijar y empezar {{count, number}} hilos de nuevo",
+    "unpinAndFresh_other": "Desfijar y empezar {{count, number}} hilos de nuevo",
+    "notRelevant": "No es relevante",
+    "notRelevantDone": "Anotado para esta memoria.",
+    "handle": "Identificador {{handle}}"
+  },
+  "projects": {
+    "suggestions": "Sugerencias de proyectos",
+    "hint": {
+      "merge": "{{subject}} y {{target}} parecen el mismo proyecto.",
+      "link": "{{subject}} parece una copia de {{target}}.",
+      "split": "{{subject}} tiene copias de dos remotos, {{first}} y {{remote}}. Si {{remote}} es un fork, sus notas pueden mantenerse aparte."
+    },
+    "merge": "Unir",
+    "linkTo": "Vincular a {{target}}",
+    "split": "Mantener aparte las notas de {{remote}}",
+    "dismiss": "No volver a sugerir",
+    "merged": "{{subject}} ahora se lee como {{target}}.",
+    "linked": "{{subject}} ahora usa las notas de {{target}}.",
+    "splitDone": "{{remote}} ya tiene sus propias notas.",
+    "move": {
+      "open": "Mover notas…",
+      "title": "Mover notas",
+      "description": "Las notas pasan al otro proyecto en este ordenador. Una nota que el otro proyecto ya tiene no se copia dos veces, y una que borraste allí sigue borrada.",
+      "from": "Desde",
+      "to": "A",
+      "which": "Notas",
+      "all": "Seleccionar todas",
+      "none": "No seleccionar ninguna",
+      "empty": "Este proyecto no tiene notas que mover.",
+      "nothing": "Para mover notas, la memoria necesita dos proyectos y que uno tenga notas.",
+      "submit_one": "Mover {{count, number}} nota",
+      "submit_many": "Mover {{count, number}} notas",
+      "submit_other": "Mover {{count, number}} notas",
+      "notes_one": "{{count, number}} nota",
+      "notes_many": "{{count, number}} notas",
+      "notes_other": "{{count, number}} notas",
+      "done_one": "Se movió {{count, number}} nota.",
+      "done_many": "Se movieron {{count, number}} notas.",
+      "done_other": "Se movieron {{count, number}} notas.",
+      "doneWithKept": "Se movieron {{moved}}. {{kept}} que el otro proyecto ya tenía, o había borrado, se quedaron."
+    }
+  },
+  "text": {
+    "open": "Editar como Markdown",
+    "title": "Editar como Markdown",
+    "lead": "Cada bloque «##» es una nota. Cambia un título o una nota, añade un bloque o borra uno para archivarlo. Aplicar lo cambia todo a la vez, o nada.",
+    "scope": "Notas",
+    "editor": "Memoria como Markdown",
+    "reload": "Descartar cambios",
+    "openEditor": "Abrir en mi editor",
+    "editorOpen": "Abierto en tu editor. Guarda el archivo allí y pulsa Aplicar: rein lo vuelve a leer.",
+    "apply": "Aplicar",
+    "notes_one": "{{count, number}} nota",
+    "notes_other": "{{count, number}} notas",
+    "notes_many": "{{count, number}} notas",
+    "line": "Línea {{line, number}}",
+    "errorsTitle_one": "{{count, number}} problema. No se cambió nada.",
+    "errorsTitle_other": "{{count, number}} problemas. No se cambió nada.",
+    "errorsTitle_many": "{{count, number}} problemas. No se cambió nada.",
+    "confirmTitle_one": "¿Archivar {{count, number}} nota?",
+    "confirmTitle_other": "¿Archivar {{count, number}} notas?",
+    "confirmTitle_many": "¿Archivar {{count, number}} notas?",
+    "confirmBody": "Sus bloques ya no están en el texto. Las notas archivadas se conservan, pero los agentes dejan de recibirlas.",
+    "confirmApply_one": "Archivarla y aplicar",
+    "confirmApply_other": "Archivarlas y aplicar",
+    "confirmApply_many": "Archivarlas y aplicar",
+    "keepEditing": "Seguir editando",
+    "applied": "Memoria actualizada: {{summary}}.",
+    "nothing": "No hay nada que cambiar.",
+    "count": {
+      "updated_one": "{{count, number}} cambiada",
+      "updated_other": "{{count, number}} cambiadas",
+      "updated_many": "{{count, number}} cambiadas",
+      "created_one": "{{count, number}} nueva",
+      "created_other": "{{count, number}} nuevas",
+      "created_many": "{{count, number}} nuevas",
+      "archived_one": "{{count, number}} archivada",
+      "archived_other": "{{count, number}} archivadas",
+      "archived_many": "{{count, number}} archivadas",
+      "duplicates_one": "{{count, number}} ya guardada",
+      "duplicates_other": "{{count, number}} ya guardadas",
+      "duplicates_many": "{{count, number}} ya guardadas"
+    },
+    "errors": {
+      "text_before_first_note": "Antes de la primera nota «##» solo pueden ir el título y comentarios.",
+      "missing_meta": "Pon una línea <!-- kind=… --> justo debajo del título «##» de la nota.",
+      "unclosed_comment": "Cierra este comentario con --> en la misma línea.",
+      "bad_meta": "rein no entiende «{{detail}}» aquí. Usa id=, rev=, kind= y pinned.",
+      "bad_kind": "kind= debe ser preference, convention, fact o lesson.",
+      "bad_revision": "id= y rev= van juntos, y rev= es un número.",
+      "duplicate_id": "Una nota de arriba ya usa este id.",
+      "unknown_note": "Ninguna nota en uso aquí tiene este id. Quita id= y rev= para guardarla como nota nueva.",
+      "stale": "Esta nota cambió después de que abrieras el texto (está en la revisión {{detail}}). Copia tu cambio, descarta y vuelve a editar.",
+      "secret": "Esta nota parece contener {{kind}}. rein no guarda credenciales, así que quítala.",
+      "empty_title": "Escribe un título después de «## ».",
+      "title_too_long": "Un título puede tener como máximo 120 caracteres.",
+      "body_too_long": "Una nota puede ocupar como máximo 4 KB."
+    },
+    "secretKind": {
+      "api_key": "una clave de API o un token de acceso",
+      "authorization_header": "una cabecera Authorization",
+      "private_key": "una clave privada",
+      "jwt": "un JSON Web Token",
+      "secret_assignment": "una contraseña o un secreto",
+      "url_credentials": "una URL con contraseña",
+      "random_token": "un token de aspecto aleatorio",
+      "live_value": "un valor secreto que rein tiene ahora"
+    }
+  },
+  "import": {
+    "row": "Importar",
+    "rowHint": "Desde una exportación de rein o la memoria automática de Claude Code",
+    "open": "Importar…",
+    "title": "Importar memoria",
+    "lead": "Las notas importadas esperan en Sugeridas a que las aceptes, salvo que las importes como tuyas. Las que parecen credenciales se rechazan, y las que borraste siguen borradas.",
+    "asMine": "Importar como mías",
+    "asMineHint": "En uso de inmediato, como si las hubieras escrito tú",
+    "file": "Una exportación de rein",
+    "fileHint": "El zip de Exportar, su memory.json o uno de sus archivos Markdown",
+    "pick": "Elegir un archivo…",
+    "claude": "Memoria automática de Claude Code",
+    "claudeHint": "Las notas que Claude Code guarda para sus proyectos en {{computer}}",
+    "claudeAction": "Importar",
+    "tooLarge": "Ese archivo es demasiado grande para importarlo. El límite es 4 MB.",
+    "none": "No hay nada nuevo que importar.",
+    "importedMine_one": "Se importó {{count, number}} nota.",
+    "importedMine_other": "Se importaron {{count, number}} notas.",
+    "importedMine_many": "Se importaron {{count, number}} notas.",
+    "importedSuggested_one": "Se importó {{count, number}} nota. Espera en Sugeridas.",
+    "importedSuggested_other": "Se importaron {{count, number}} notas. Esperan en Sugeridas.",
+    "importedSuggested_many": "Se importaron {{count, number}} notas. Esperan en Sugeridas.",
+    "rest": "Quedaron fuera: {{list}}.",
+    "duplicates_one": "{{count, number}} que ya estaba",
+    "duplicates_other": "{{count, number}} que ya estaban",
+    "duplicates_many": "{{count, number}} que ya estaban",
+    "deleted_one": "{{count, number}} que borraste antes",
+    "deleted_other": "{{count, number}} que borraste antes",
+    "deleted_many": "{{count, number}} que borraste antes",
+    "secrets_one": "{{count, number}} que parece una credencial",
+    "secrets_other": "{{count, number}} que parecen credenciales",
+    "secrets_many": "{{count, number}} que parecen credenciales",
+    "skipped_one": "{{count, number}} que no se puede usar aquí",
+    "skipped_other": "{{count, number}} que no se pueden usar aquí",
+    "skipped_many": "{{count, number}} que no se pueden usar aquí"
+  },
+  "autoMemory": {
+    "title": "¿Usar la memoria de rein en lugar de la de Claude?",
+    "body": "Claude Code guarda su propia memoria automática en este ordenador. En los hilos que ejecuta rein, la memoria de rein puede ocupar su lugar, para que todos los harnesses trabajen con las mismas notas.",
+    "switchHint": "Importar y cambiar trae las notas de Claude como sugerencias para que las revises, y Claude deja de leer y escribir su propia memoria en los hilos de rein. Puedes cambiarlo en Ajustes → Memoria.",
+    "switch": "Importar y cambiar",
+    "keep": "Mantener ambas",
+    "group": "Claude Code",
+    "setting": "Usar la memoria de rein en lugar de la memoria automática de Claude",
+    "settingHint": "En los hilos que rein ejecuta en este ordenador, Claude Code no lee ni escribe sus propios archivos de memoria; la memoria de rein es la que se indica al agente. Un agente con permiso para escribir archivos aún puede guardar en otro, como CLAUDE.md, si le pides que recuerde algo."
   }
 }

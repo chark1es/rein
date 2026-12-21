@@ -508,16 +508,29 @@ agent to ask for less at a time (ADR-224). Images, audio and blobs (a device or 
 are never counted or cut; they have their own limits where they are made.
 
 The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
-`crates/rein-daemon/src/mcp_server/agent_tools.rs`. The memory tools (`rein__memory_search`,
-`_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
-`MemoryToolsProvider` in `crates/rein-daemon/src/memory/tools.rs`, listed only while Settings →
-Labs → Memory is on, the harness's rein-tools switch is on and memory is not off for the thread or
-its project ([memory.md](memory.md), ADR-088). The browser tools (`rein__browser_open`,
+`crates/rein-daemon/src/mcp_server/agent_tools.rs`. The five memory tools (`rein__memory_search`,
+`_get`, `_remember`, `_update`, `_forget`) are the `MemoryToolsProvider` in
+`crates/rein-daemon/src/memory/tools.rs`, listed only while Settings → Labs → Memory is on, the
+harness's rein-tools switch is on and memory is not off for the thread or its project
+([memory.md](memory.md), ADR-088, ADR-240). `memory_list`, `memory_context` and
+`memory_feedback` are no longer offered to harnesses. The browser tools (`rein__browser_open`,
 `_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close`) are the
 `BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
 Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a
 desktop app that hosts the browser ([browser.md](browser.md), ADR-148). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
+
+### Recall tools (Labs)
+
+While Settings → Labs → Compaction checkpoints is on, agents can get back what a compaction took out
+of their context ([compaction.md](compaction.md), ADR-245, ADR-246). All act on the calling thread
+(and, for search, the threads it was forked from), on this computer only.
+
+| Tool | What it does |
+| --- | --- |
+| `checkpoint_get {id?}` | rein's checkpoint of a compaction: the latest when `id` is omitted. Of a fork's source, only what the fork inherited. Every string is masked for credentials. |
+| `thread_search {query, kind?, limit?}` | Searches the thread's own history: messages and finished tool calls (name, summary, path, the last 4 KB of output), masked for credentials (the redactor, `detect` and the live-secret check) before it is indexed and again in every snippet. `kind` is `message`, `tool`, `error` or `file`; `limit` 1–20 (default 10). Returns `{hits: [{entry, role, kind, snippet, why}]}`, ranked by BM25 with hits matching every word first. |
+| `thread_read {entries: [N…]}` | Exactly those entries (at most 20), numbered as `thread_read` pages and checkpoint items `[#N]` number them; a tool call comes back with its output tail. Not combined with `start`, `count` or `offset`; numbers the history does not have are listed under `missing`. The `entries` argument is only in the schema while the switch is on. |
 
 ### Waiting tools
 

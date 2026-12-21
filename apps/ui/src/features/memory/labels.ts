@@ -1,15 +1,23 @@
 import type { TFunction } from "i18next";
 
-import type { Memory, MemoryCategory, MemoryScopeKind, MemoryVerification } from "@/gen";
+import type { Memory, MemoryAuthor, MemoryKind, MemoryScopeKind } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 
 type T = TFunction<"memory">;
 
-export const CATEGORIES: MemoryCategory[] = ["personal", "project", "experiential", "working"];
-export const SCOPES: MemoryScopeKind[] = ["global", "project", "thread", "machine"];
+/** The four kinds (ADR-240), in display order. */
+export const KINDS: MemoryKind[] = ["preference", "convention", "fact", "lesson"];
+/** The scopes a note can be written to; thread notes are legacy. */
+export const SCOPES: MemoryScopeKind[] = ["global", "project"];
+export const AUTHORS: MemoryAuthor[] = ["person", "agent", "outside"];
 
-export function categoryLabel(t: T, category: MemoryCategory): string {
-  return t(`category.${category}`);
+/** A kind as words; a legacy thread note has none. */
+export function kindLabel(t: T, kind: MemoryKind | null | undefined): string {
+  return kind ? t(`kind.${kind}`) : t("kind.legacy");
+}
+
+export function authorLabel(t: T, author: MemoryAuthor): string {
+  return t(`author.${author}`);
 }
 
 export function scopeKindLabel(t: T, scope: MemoryScopeKind): string {
@@ -25,39 +33,41 @@ export function scopeLabel(t: T, memory: Pick<Memory, "scope">): string {
   return label;
 }
 
-export function verificationLabel(t: T, verification: MemoryVerification): string {
-  return t(`verification.${verification}`);
+/** Who wrote it: the person, the agent and harness that saved it, or an outside agent. */
+export function originLabel(t: T, memory: Memory): string {
+  if (memory.author === "person") {
+    return memory.origin === "user_requested"
+      ? t("origin.user_requested")
+      : t("origin.user_authored");
+  }
+  if (memory.author === "outside") return t("origin.outside");
+  return memory.source_harness
+    ? t("origin.savedBy", { agent: harnessLabel(memory.source_harness) })
+    : t("origin.agent");
 }
 
-/** Who wrote it: the person, or the agent and harness that saved it. */
-export function originLabel(t: T, memory: Memory): string {
-  switch (memory.origin) {
-    case "user_authored":
-      return t("origin.user_authored");
-    case "user_requested":
-      return t("origin.user_requested");
-    case "consolidated":
-      return t("origin.consolidated");
-    case "inferred":
-      return memory.source_harness
-        ? t("origin.inferredBy", { agent: harnessLabel(memory.source_harness) })
-        : t("origin.inferred");
-    case "agent_proposed":
-      return memory.source_harness
-        ? t("origin.savedBy", { agent: harnessLabel(memory.source_harness) })
-        : t("origin.outside");
-  }
+/** An agent's note the person has not accepted yet. */
+export function awaitsAcceptance(memory: Memory): boolean {
+  return memory.status === "active" && memory.author !== "person" && !memory.accepted;
 }
 
 /**
  * A reason the daemon gave for sending a memory, in the active language.
  *
  * The daemon writes a small fixed vocabulary (`pinned`, `written by you`,
- * `keyword: a, b`, `scope: project`); anything else is shown as sent.
+ * `accepted by you`, `anchor: path a.rs`, `keyword: a, b`, `scope: project`);
+ * anything else is shown as sent.
  */
 export function reasonLabel(t: T, reason: string): string {
   if (reason === "pinned") return t("reason.pinned");
   if (reason === "written by you") return t("reason.yours");
+  if (reason === "accepted by you") return t("reason.accepted");
+  if (reason.startsWith("anchor: ")) {
+    // `anchor: <kind> <value>`: the value is what matched.
+    const anchor = reason.slice("anchor: ".length);
+    const space = anchor.indexOf(" ");
+    return t("reason.anchor", { value: space >= 0 ? anchor.slice(space + 1) : anchor });
+  }
   if (reason.startsWith("keyword: ")) {
     return t("reason.keyword", { terms: reason.slice("keyword: ".length) });
   }

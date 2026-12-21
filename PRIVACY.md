@@ -101,14 +101,41 @@ to rate-limit abuse.
 
 Memory is a Labs feature on your computer, off until you turn it on. It keeps
 short notes about you, your projects and what worked, written by you or saved
-by your agents, in a file on your computer (`memory.db`). None of it is sent to
-the rein server. When an agent runs a turn, the notes that fit that turn are
-added to what your computer sends that agent's model provider (for example
-Anthropic or OpenAI), the same way your prompt is: they reach that provider
-under its own terms. rein refuses to save notes that look like keys, tokens or
-passwords. You can export every note, turn memory off for a thread or a
-project, and delete one note or all of them in Settings → Memory; deleting a
-note does not touch your conversations.
+by your agents, in a file on your computer (`memory.db`). Unless you turn on
+sync (below), none of it is sent to the rein server. When an agent runs a turn,
+the notes that fit that turn are added to what your computer sends that agent's
+model provider (for example Anthropic or OpenAI), the same way your prompt is:
+they reach that provider under its own terms. rein refuses to save notes that
+look like keys, tokens or passwords. You can export every note, turn memory off
+for a thread or a project, and delete one note or all of them in Settings →
+Memory; deleting a note does not touch your conversations.
+
+A note reaches the model provider of every thread that received it. Threads
+that already received a note keep it in their history until they compact or
+start fresh, so deleting or unpinning a note offers to start those threads
+fresh.
+
+### Syncing memory and instructions (only if you turn it on)
+
+"Sync memory and instructions" is a Labs switch for your account, off until you
+turn it on. With it on, your memory notes, the projects they belong to and your
+custom instructions travel between the computers you trust, so each has the
+same copy. They reach the rein server only as ciphertext, sealed with a key the
+server never holds: your computers make that key and pass it only to computers
+you confirmed by comparing a key fingerprint on both screens. The server stores
+the sealed records so a computer that was off can catch up, and it can see how
+many records there are, roughly how large each is, when they change and which
+of your computers wrote them, but not what they say, which project they belong
+to or which repository it is. Phones and the web app never hold the key.
+
+Some things never sync: notes you keep on one computer, notes and instructions
+for folders that are not repositories, retrieval indexes, and usage counts. A
+note or instruction that looks like a key, token or password is never sealed;
+Settings → Sync lists it so you can fix it. One that arrives from another
+computer looking like one is kept aside, never shown to an agent, and listed
+there for review. Turning sync off stops it; every computer keeps what it has.
+Signing in to another account on a computer never sends the first account's
+notes to it unless you choose "Copy my memory into this account".
 
 ### Secrets you give an agent
 
@@ -185,6 +212,9 @@ your computers. If you pair over your own network instead, the server is not
 involved.
 Connections to the rein server use HTTPS or secure WebSockets.
 
+Synced memory and instructions are end-to-end encrypted too, under a key only
+your computers hold (see "Syncing memory and instructions" above).
+
 Two features are exceptions, and the server can read what they carry:
 
 - **Guest links** (a desktop Labs feature). When you share a thread with a
@@ -238,6 +268,13 @@ days unused.
 - **Sign-in sessions** expire 30 days after a device last renewed them, and are
   deleted, with the IP address and user agent recorded for them, a day after
   that. Unfinished sign-ins are deleted a day after they expire.
+- **Synced memory and instructions** stay on the server, sealed, until the
+  vault is reset or your account is deleted; turning sync off stops new
+  changes but deletes nothing. A deleted note stays only as a sealed marker
+  that it was deleted, so a computer that was off deletes it too. Revoking a device deletes the keys
+  sealed to it; computers that remain move to a new key for new changes, but a
+  revoked computer keeps what it already received. Deleting your account
+  deletes all of it from the server.
 - **Everything else** in your account is kept while your account exists.
 
 ### Deleting your account

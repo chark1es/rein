@@ -1,0 +1,32 @@
+[package]
+name = "rein-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The account vault key and the end-to-end-encrypted vault records synced through rein-connect (ADR-248)"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+hmac = "0.12.1"
+keyring.workspace = true
+rein-mcp.workspace = true
+rein-protocol.workspace = true
+rein-transport = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

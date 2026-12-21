@@ -1,0 +1,67 @@
+{
+  "title": "Sync",
+  "lead": "Memory, projects and your instructions, kept the same on every computer you trust. End-to-end encrypted: rein-connect only ever stores ciphertext.",
+  "off": {
+    "title": "Sync is off for your account",
+    "body": "Everything stays on each computer. Turn it on in Labs.",
+    "open": "Open Labs"
+  },
+  "unsupported": "rein on {{computer}} doesn't sync memory yet. Update it to sync.",
+  "status": {
+    "label": "Status",
+    "synced": "Up to date",
+    "syncedAt": "Up to date · synced {{when}}",
+    "syncing": "Syncing…",
+    "waiting_for_key": "Waiting for a trusted computer to share the key",
+    "waitingForKeyHint": "Memory and instructions keep working here. Changes go out once a computer that has the key and this one trust each other.",
+    "offline": "rein-connect can't be reached. Retrying.",
+    "failed": "Sync failed. Retrying.",
+    "limited": "Some changes wait: your account reached a sync limit.",
+    "signed_out": "This computer isn't signed in to rein-connect.",
+    "needs_update": "The rein-connect this computer uses needs an update to sync memory.",
+    "off": "Sync is off for your account."
+  },
+  "waiting_one": "{{count, number}} change waiting to sync",
+  "waiting_other": "{{count, number}} changes waiting to sync",
+  "syncNow": "Sync now",
+  "memoryOff": "Memory is off on this computer, so only instructions and projects sync here.",
+  "thisKey": "This computer's key",
+  "thisKeyHint": "Compare it on the other computer before you trust this one there.",
+  "fingerprintLabel": "Key fingerprint",
+  "trust": {
+    "title": "Trust computers",
+    "hint": "End-to-end data travels only between two computers that trust each other.",
+    "ask": "Trust {{name}} with end-to-end data (MCP secrets, memory, instructions)?",
+    "body": "On {{name}}, open Settings → Sync and check that its key matches the one below. Trust it only if they match, then trust this computer there too.",
+    "keyChanged": "Its key changed since you trusted it.",
+    "yes": "Trust",
+    "no": "Not this computer",
+    "localOnly": "Answer this in the rein app on this computer.",
+    "failed": "That decision couldn't be saved"
+  },
+  "held": {
+    "title": "Not syncing",
+    "hint": "These stay on this computer until you change them.",
+    "secret": "Looks like it holds {{kind}}",
+    "tooLarge": "Too large to sync",
+    "hidden": "Title hidden because it holds the secret"
+  },
+  "quarantined": {
+    "title": "Held for review",
+    "hint": "These arrived from another computer holding something that looks like a credential. They are kept but never shown to agents or used in a prompt. Edit or delete them on the computer they came from."
+  },
+  "kind": {
+    "memory": "Note",
+    "project": "Project",
+    "prompt": "Instructions"
+  },
+  "unreadable_one": "{{count, number}} change from another computer couldn't be opened yet. It's tried again once a key arrives.",
+  "unreadable_other": "{{count, number}} changes from other computers couldn't be opened yet. They're tried again once a key arrives.",
+  "detached_one": "{{count, number}} note or instruction layer belongs to another account you used on this computer.",
+  "detached_other": "{{count, number}} notes and instruction layers belong to another account you used on this computer.",
+  "copyIn": "Copy my memory into this account",
+  "copied": "Copied. It syncs with this account from now on.",
+  "restored": "“{{title}}” came back because it was edited on {{computer}}.",
+  "dismiss": "Dismiss",
+  "actionFailed": "That didn't work"
+}

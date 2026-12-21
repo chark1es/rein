@@ -13,6 +13,10 @@ export type MemoryInjection = {
  */
 memory_id: MemoryId, 
 /**
+ * Its short handle, as the agent saw it (`m7k2q9`).
+ */
+handle: string, 
+/**
  * Its title now, or `None` when it has been deleted since.
  */
 title: string | null, 
@@ -21,7 +25,7 @@ title: string | null,
  */
 revision: number, 
 /**
- * Core or relevant.
+ * Core, relevant, the title index, or a withdrawal line.
  */
 tier: MemoryTier, 
 /**

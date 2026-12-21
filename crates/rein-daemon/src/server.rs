@@ -165,6 +165,10 @@ pub struct AppState {
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
     pub memory: Arc<crate::memory::MemoryService>,
+    /// The person's instruction layers (ADR-242).
+    pub instructions: Arc<crate::instructions::InstructionService>,
+    /// Vault sync of memory, projects and instructions (ADR-249).
+    pub vault: Arc<crate::vault::VaultService>,
     /// Durable multi-stage workflows (ADR-152).
     pub workflows: Arc<crate::workflows::WorkflowService>,
     /// Whether this machine is usually on (ADR-115).
@@ -2600,6 +2604,7 @@ impl Connection {
                             usage_prices: true,
                             usage_hidden_models: true,
                             memory: true,
+                            instructions: true,
                             workflows: true,
                             usage_model_merges: true,
                             journal_id: self.state.manager.journal_id().await,
@@ -2890,6 +2895,16 @@ impl Connection {
                     .await
                     .map(message_accepted)
                     .map_err(crate::threads::ManagerError::into_proto),
+                ClientRequest::CompactThread { thread_id, focus } => {
+                    let result = self
+                        .state
+                        .manager
+                        .compact_thread(&thread_id, focus.as_deref())
+                        .await;
+                    result
+                        .map(|owner| ResponseBody::CompactStarted { thread_id, owner })
+                        .map_err(crate::threads::ManagerError::into_proto)
+                }
                 ClientRequest::RewindThread {
                     thread_id,
                     before_item_id,
@@ -2941,6 +2956,18 @@ impl Connection {
                 ClientRequest::GetRewindSettings => Ok(ResponseBody::RewindSettings {
                     settings: self.state.rewind_settings.get(),
                 }),
+                ClientRequest::GetCompactionSettings => Ok(ResponseBody::CompactionSettings {
+                    settings: self.state.manager.compaction_settings(),
+                }),
+                ClientRequest::SetCompactionCheckpoints { enabled } => {
+                    match self.state.manager.set_compaction_checkpoints(enabled) {
+                        Ok(settings) => Ok(ResponseBody::CompactionSettings { settings }),
+                        Err(error) => Err(ProtoError::plain(
+                            ProtoErrorCode::Internal,
+                            format!("could not save the compaction checkpoints switch: {error}"),
+                        )),
+                    }
+                }
                 ClientRequest::SetRewindSettingsEnabled { enabled } => {
                     match self.state.rewind_settings.set_files_enabled(enabled) {
                         Ok(settings) => {

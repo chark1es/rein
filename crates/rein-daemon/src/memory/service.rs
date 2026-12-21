@@ -1,4 +1,4 @@
-//! The daemon's memory service (ADR-085).
+//! The daemon's memory service (ADR-085; model v2: ADR-240).
 //!
 //! It owns `memory.db` and `memory-settings.json`, decides every caller's
 //! scope, applies the write rules (who may change what), hands memory to turns
@@ -12,30 +12,35 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rein_memory::project::{ProjectIdentity, Unresolved};
-use rein_memory::retrieve::{Ranked, assemble, search};
+use rein_core::secrets::LiveSecrets;
+use rein_memory::handles::Resolved;
+use rein_memory::project::{Probe, ProjectIdentity, Unresolved};
+use rein_memory::retrieve::{QueryContext, Ranked, agent_search, assemble, retrieve, search};
 use rein_memory::store::{
-    Change, DeleteScope, Feedback, InjectionRecord, NewMemory, Review, WriteAuthority, WriteOutcome,
+    AgentChange, AgentWrite, Change, DeleteScope, ForgetAs, InjectionRecord, NewMemory, Refusal,
+    Review, WriteAuthority,
 };
 use rein_memory::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
 use rein_protocol::{
-    HarnessKind, HostId, Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope,
-    MemoryDelivery, MemoryDraft, MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId,
-    MemoryInjection, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProposal,
-    MemoryReviewDecision, MemoryRevision, MemoryScopeInput, MemoryScopeKind, MemorySettingsUpdate,
-    MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView, MemoryVerification,
-    ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
+    HarnessKind, HostId, Memory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery,
+    MemoryDraft, MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection,
+    MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProjectAction,
+    MemoryProjectOutcome, MemoryProposal, MemoryReviewDecision, MemoryRevision, MemoryScopeInput,
+    MemoryScopeKind, MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus,
+    MemoryThreadView, MemoryTier, ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
-use super::inject::{
-    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
-};
+use super::external::{EXTERNAL_WAIT, GatedTool, TurnReader};
+use super::inject::{MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedMemory};
 use super::scope::{ProjectResolver, RESOLVE_WAIT};
 use super::settings::MemorySettingsStore;
 use crate::projects::ProjectService;
 use crate::threads::ThreadManager;
+
+/// Memory as text: Markdown, export and import, Try a prompt (ADR-240).
+mod text;
 
 /// The database file inside the data directory.
 pub const DB_FILE: &str = "memory.db";
@@ -70,13 +75,17 @@ pub struct AgentContext {
     /// Its project, resolved: a thread whose project is not known has no
     /// context at all.
     pub project: Arc<ProjectIdentity>,
-    /// What it may read: its own and its ancestors' working memory, its
-    /// project, its machine and personal memory.
+    /// What it may read: global and project notes, and its own and its
+    /// ancestors' legacy thread notes.
     pub access: Access,
-    /// What it may change: its own thread's working memory (never an
-    /// ancestor's), its project, its machine, and personal memory as
-    /// suggestions. Enforced by the store inside the write transaction.
+    /// What it may change: its project, and global notes as suggestions.
+    /// Enforced by the store inside the write transaction.
     pub write: ScopeSet,
+    /// Its own thread and its fork, side-chat and delegation ancestors:
+    /// the start of its lineage (descendants are added per write).
+    pub lineage: Vec<String>,
+    /// The model the thread runs, when one was chosen.
+    pub model: Option<String>,
 }
 
 impl AgentContext {
@@ -85,7 +94,7 @@ impl AgentContext {
         &self.project.key
     }
 
-    fn authority(&self) -> WriteAuthority {
+    fn authority(&self, lineage: Vec<String>, external: bool) -> WriteAuthority {
         WriteAuthority {
             actor: Actor::Agent {
                 harness: self.harness,
@@ -94,6 +103,8 @@ impl AgentContext {
             read: self.access.clone(),
             write: self.write.clone(),
             thread_id: Some(self.thread_id.clone()),
+            lineage,
+            external,
             suggest_only: false,
         }
     }
@@ -110,9 +121,88 @@ pub struct OutsideContext {
     pub access: Access,
 }
 
-/// One thread's live memory session key and the (memory, revision) pairs it
-/// received.
-type SessionSent = (String, HashSet<(MemoryId, u32)>);
+/// What `memory_remember` asks to save. Content is cleaned by the service.
+#[derive(Clone, Debug)]
+pub struct RememberInput {
+    /// One-line title.
+    pub title: String,
+    /// The note.
+    pub body: String,
+    /// Its kind.
+    pub kind: MemoryKind,
+    /// `project` or `global`.
+    pub scope: String,
+    /// Free-form tags.
+    pub tags: Vec<String>,
+    /// The note it replaces, resolved from the agent's ref.
+    pub supersedes: Option<MemoryId>,
+    /// Keep it on this computer only.
+    pub local_only: bool,
+}
+
+/// What `memory_update` asks to change; absent fields are kept.
+#[derive(Clone, Debug, Default)]
+pub struct UpdateInput {
+    /// New title.
+    pub title: Option<String>,
+    /// New body.
+    pub body: Option<String>,
+    /// New kind.
+    pub kind: Option<MemoryKind>,
+    /// New tags.
+    pub tags: Option<Vec<String>>,
+}
+
+/// One thread's live memory session key and what it received.
+///
+/// The initial bundle (core and title index) is tracked apart from the
+/// notes sent in full, and a title shown in the index is not a note sent:
+/// core is packed once per session key, a title can still graduate to a
+/// full relevant match, and a withdrawal line stops counting once the note
+/// is shown again.
+#[derive(Clone, Debug, Default)]
+struct SessionSent {
+    /// The session key.
+    key: String,
+    /// The session's initial bundle (core, title index) was delivered.
+    bundled: bool,
+    /// (memory, revision) pairs delivered in full (core, relevant, a
+    /// replacement line), and (memory, 0) for a withdrawal line that is the
+    /// latest thing the session was told about that note.
+    full: HashSet<(MemoryId, u32)>,
+}
+
+impl SessionSent {
+    fn new(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes one delivered block.
+    fn record(&mut self, prepared: &PreparedMemory) {
+        if prepared.bundle {
+            self.bundled = true;
+        }
+        for item in &prepared.entries {
+            match item.tier {
+                // A title is not the note: it may still be sent in full.
+                MemoryTier::Index => {}
+                MemoryTier::Update if item.revision == 0 => {
+                    // Withdrawn: earlier full deliveries no longer stand.
+                    self.full.retain(|(id, _)| id != &item.memory_id);
+                    self.full.insert((item.memory_id.clone(), 0));
+                }
+                _ => {
+                    // Shown again: an earlier withdrawal is settled.
+                    self.full.remove(&(item.memory_id.clone(), 0));
+                    self.full.insert((item.memory_id.clone(), item.revision));
+                }
+            }
+        }
+    }
+}
 
 /// A test hook run inside a pre-send check.
 type CheckHook = Box<dyn FnOnce(&MemoryService) + Send>;
@@ -129,6 +219,72 @@ struct Counters {
     last_error: Mutex<Option<(String, DateTime<Utc>)>>,
 }
 
+/// How long a fork waits for its source's injection rows to be written.
+const RECORDING_WAIT: Duration = Duration::from_secs(2);
+
+/// Injection rows a delivery is still writing, per thread.
+///
+/// A delivery is counted synchronously when the harness took the block,
+/// before its write is spawned, so a fork that settles first sees it.
+#[derive(Default)]
+struct Recording {
+    threads: Mutex<HashMap<ThreadId, usize>>,
+    done: Notify,
+}
+
+impl Recording {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, usize>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts one write for `thread`; dropping the guard ends it, also when
+    /// the write fails or its task panics.
+    fn start(self: &Arc<Self>, thread: &ThreadId) -> RecordingGuard {
+        *self.lock().entry(thread.clone()).or_default() += 1;
+        RecordingGuard {
+            recording: Arc::clone(self),
+            thread: thread.clone(),
+        }
+    }
+
+    /// Whether every write of `thread` finished, waiting until `deadline`.
+    async fn settled(&self, thread: &ThreadId, deadline: tokio::time::Instant) -> bool {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.lock().contains_key(thread) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.lock().contains_key(thread);
+            }
+        }
+    }
+}
+
+struct RecordingGuard {
+    recording: Arc<Recording>,
+    thread: ThreadId,
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        {
+            let mut threads = self.recording.lock();
+            if let Some(count) = threads.get_mut(&self.thread) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    threads.remove(&self.thread);
+                }
+            }
+        }
+        self.recording.done.notify_waiters();
+    }
+}
+
 /// The memory service.
 pub struct MemoryService {
     store: MemoryStore,
@@ -141,9 +297,16 @@ pub struct MemoryService {
     events: broadcast::Sender<MemoryEvent>,
     /// Per thread: the live session key and what it received.
     sessions: Mutex<HashMap<ThreadId, SessionSent>>,
+    /// Injection rows still being written, per thread: a native fork waits
+    /// for its source's before it copies them (final council B7).
+    recording: Arc<Recording>,
     counters: Counters,
     rate: Mutex<HashMap<ThreadId, VecDeque<Instant>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Follows the event stream for the external-context gate and
+    /// citations (ADR-240).
+    reader: Arc<TurnReader>,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
     /// Moves on whenever the settings file changes. Everything in
     /// `memory.db` (a delete, an archive, a thread or project switch, an
     /// agent's write, retention) moves the store's own generation as it
@@ -233,9 +396,12 @@ impl MemoryService {
             resolver,
             events,
             sessions: Mutex::new(HashMap::new()),
+            recording: Arc::default(),
             counters: Counters::default(),
             rate: Mutex::new(HashMap::new()),
             worker: Mutex::new(None),
+            reader: Arc::new(TurnReader::new()),
+            reader_task: Mutex::new(None),
             epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             wake: Notify::new(),
@@ -253,6 +419,18 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn store(&self) -> &MemoryStore {
         &self.store
+    }
+
+    /// Names the live secret values every memory write and every note about
+    /// to reach a model is checked against (ADR-240): the daemon's redactor.
+    pub fn set_live_secrets(&self, live: Arc<dyn LiveSecrets>) {
+        self.store.set_live_secrets(live);
+    }
+
+    /// The reader behind the external-context gate and citations.
+    #[doc(hidden)]
+    pub fn turn_reader(&self) -> &Arc<TurnReader> {
+        &self.reader
     }
 
     /// Makes every retrieval for a turn wait `delay` first (tests prove the
@@ -379,8 +557,15 @@ impl MemoryService {
 
     // ----- lifecycle -------------------------------------------------------
 
-    /// Starts retention and warms every known workspace.
+    /// Starts retention, the turn reader, and warms every known workspace.
     pub fn start(self: &Arc<Self>) {
+        let reader = tokio::spawn(
+            Arc::clone(&self.reader).run(self.manager.subscribe(), self.store.clone()),
+        );
+        *self
+            .reader_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reader);
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
             if this.enabled() {
@@ -421,6 +606,15 @@ impl MemoryService {
         if let Some(handle) = handle {
             handle.abort();
             let _ = handle.await;
+        }
+        let reader = self
+            .reader_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(reader) = reader {
+            reader.abort();
+            let _ = reader.await;
         }
         self.store.close().await;
     }
@@ -479,18 +673,14 @@ impl MemoryService {
                 Ok(ids) => {
                     for id in ids {
                         let still = |memory: &Memory| {
+                            let last = memory
+                                .last_used_at
+                                .map_or(memory.updated_at, |used| used.max(memory.updated_at));
                             let unused = memory.status == MemoryStatus::Active
                                 && !memory.pinned
-                                && matches!(
-                                    memory.origin,
-                                    MemoryOrigin::AgentProposed | MemoryOrigin::Inferred
-                                )
-                                && memory.useful_count == 0
-                                && !matches!(
-                                    memory.verification,
-                                    MemoryVerification::Verified | MemoryVerification::UserStated
-                                )
-                                && memory.updated_at < before;
+                                && !memory.accepted
+                                && !memory.origin.is_from_person()
+                                && last < before;
                             Ok(unused.then(|| {
                                 (
                                     Change {
@@ -528,6 +718,12 @@ impl MemoryService {
         {
             for (row, _) in rows {
                 projects.insert(row.key, row.display_name);
+            }
+            // A repository project is named by its remote (ADR-247).
+            for project in self.store.registry_projects().await.unwrap_or_default() {
+                if let Some(remote) = project.remotes.first() {
+                    projects.insert(project.project_id, remote.clone());
+                }
             }
         }
         let mut titles: HashMap<ThreadId, Option<String>> = HashMap::new();
@@ -592,14 +788,10 @@ impl MemoryService {
         limit: Option<u32>,
     ) -> Result<MemoryPage, ProtoError> {
         self.require_on()?;
+        let (access, filter) = self.filter_access(filter).await?;
         let (memories, next_cursor) = self
             .store
-            .list(
-                &Access::Everything,
-                &filter,
-                cursor.as_deref(),
-                limit.unwrap_or(50),
-            )
+            .list(&access, &filter, cursor.as_deref(), limit.unwrap_or(50))
             .await
             .map_err(proto)?;
         let (suggested_count, needs_review_count) = self
@@ -615,6 +807,21 @@ impl MemoryService {
         })
     }
 
+    /// The Memory page's project filter reads the project with its aliases
+    /// (ADR-247): it becomes the access, equal text shown once.
+    async fn filter_access(
+        &self,
+        mut filter: MemoryFilter,
+    ) -> Result<(Access, MemoryFilter), ProtoError> {
+        match filter.project_key.take() {
+            Some(key) => Ok((
+                self.resolver.project_access(&key).await.map_err(proto)?,
+                filter,
+            )),
+            None => Ok((Access::Everything, filter)),
+        }
+    }
+
     /// Ranked keyword search for the Memory page.
     pub async fn search(
         &self,
@@ -626,7 +833,8 @@ impl MemoryService {
         let limit = limit
             .unwrap_or(50)
             .clamp(1, rein_protocol::memory::MEMORY_PAGE_MAX);
-        let mut hits = search(&self.store, &Access::Everything, &query, &filter, limit)
+        let (access, filter) = self.filter_access(filter).await?;
+        let mut hits = search(&self.store, &access, &query, &filter, limit)
             .await
             .map_err(proto)?;
         // Pinned first, then by rank.
@@ -664,7 +872,6 @@ impl MemoryService {
     ) -> Result<(MemoryScopeKind, String), MemoryError> {
         Ok(match input {
             MemoryScopeInput::Global => (MemoryScopeKind::Global, "global".into()),
-            MemoryScopeInput::Machine => (MemoryScopeKind::Machine, self.host.as_str().to_owned()),
             MemoryScopeInput::Project { key } => {
                 if self.store.project(key).await?.is_none() {
                     return Err(MemoryError::Invalid(
@@ -676,14 +883,6 @@ impl MemoryService {
             MemoryScopeInput::RegisteredProject { project_id } => {
                 let key = self.registered_project_key(project_id).await?;
                 (MemoryScopeKind::Project, key)
-            }
-            MemoryScopeInput::Thread { thread_id } => {
-                if self.manager.thread_meta(thread_id).await.is_none() {
-                    return Err(MemoryError::Invalid(format!(
-                        "thread {thread_id} does not exist"
-                    )));
-                }
-                (MemoryScopeKind::Thread, thread_id.as_str().to_owned())
             }
         })
     }
@@ -713,16 +912,13 @@ impl MemoryService {
             .resolve_scope_input(&draft.scope)
             .await
             .map_err(proto)?;
-        rein_memory::model::check_category(draft.category, kind).map_err(proto)?;
         let clean = rein_memory::model::clean_content(&draft.title, &draft.body, &draft.tags)
             .map_err(proto)?;
-        let importance =
-            rein_memory::model::check_importance(draft.importance.unwrap_or(3)).map_err(proto)?;
         let memory = self
             .store
             .insert(
                 NewMemory {
-                    category: draft.category,
+                    kind: Some(draft.kind),
                     scope_kind: kind,
                     scope_id,
                     title: clean.title,
@@ -731,10 +927,11 @@ impl MemoryService {
                     tags: clean.tags,
                     origin: MemoryOrigin::UserAuthored,
                     status: MemoryStatus::Active,
-                    verification: MemoryVerification::UserStated,
-                    importance,
-                    priority: 0,
                     pinned: draft.pinned,
+                    accepted: true,
+                    local_only: draft.local_only,
+                    external_ctx: false,
+                    origin_model: None,
                     proposal: None,
                     source_harness: None,
                     source_thread_id: None,
@@ -768,19 +965,8 @@ impl MemoryService {
                 change.tags = Some(clean.tags);
             }
         }
-        if let Some(category) = patch.category {
-            rein_memory::model::check_category(category, current.scope.kind)?;
-            change.category = Some(category);
-        }
-        if let Some(importance) = patch.importance {
-            change.importance = Some(rein_memory::model::check_importance(importance)?);
-        }
-        if let Some(priority) = patch.priority {
-            change.priority = Some(rein_memory::model::check_priority(priority)?);
-        }
-        if let Some(verification) = patch.verification {
-            change.verification = Some(verification);
-        }
+        change.kind = patch.kind;
+        change.local_only = patch.local_only;
         Ok(change)
     }
 
@@ -805,10 +991,12 @@ impl MemoryService {
                         current.revision
                     )));
                 }
-                Ok(Some((
-                    Self::patch_to_change(current, &patch)?,
-                    "edited in rein".to_owned(),
-                )))
+                let mut change = Self::patch_to_change(current, &patch)?;
+                // The person's edit means they stand behind the note.
+                if current.status == MemoryStatus::Active {
+                    change.accepted = Some(true);
+                }
+                Ok(Some((change, "edited in rein".to_owned())))
             })
             .await
             .map_err(proto)?;
@@ -871,11 +1059,24 @@ impl MemoryService {
                     ));
                 }
                 Ok((current.status != status).then(|| {
-                    (
+                    let change = if archived {
                         Change {
                             status: Some(status),
                             ..Change::default()
-                        },
+                        }
+                    } else {
+                        // Restored means in use again: a forgotten note's
+                        // `valid_to` and a superseded note's replacement go
+                        // with the status, or no tier would ever pick it.
+                        Change {
+                            status: Some(status),
+                            valid_to: Some(None),
+                            superseded_by: Some(None),
+                            ..Change::default()
+                        }
+                    };
+                    (
+                        change,
                         if archived { "archived" } else { "restored" }.to_owned(),
                     )
                 }))
@@ -947,6 +1148,32 @@ impl MemoryService {
         }
     }
 
+    /// The person accepts an agent's active note (ADR-240).
+    pub async fn accept(&self, id: &MemoryId) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let (memory, changed) = self.store.accept(id).await.map_err(proto)?;
+        if changed {
+            self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
+        }
+        Ok(self.decorate_one(memory).await)
+    }
+
+    /// "Keep this one" on an open conflict pair (ADR-240).
+    pub async fn resolve_conflict(&self, keep: &MemoryId) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let (memory, other) = self
+            .store
+            .resolve_conflict(keep, &Actor::User)
+            .await
+            .map_err(proto)?;
+        self.emit(
+            vec![memory.id.clone(), other],
+            MemoryChangeReason::Reviewed,
+            None,
+        );
+        Ok(self.decorate_one(memory).await)
+    }
+
     /// What memory did in one thread.
     pub async fn thread_view(&self, thread_id: &ThreadId) -> Result<MemoryThreadView, ProtoError> {
         self.require_on()?;
@@ -969,6 +1196,7 @@ impl MemoryService {
         for (row, title) in rows {
             if Some(&row.session_key) == current.as_ref() {
                 injections.push(MemoryInjection {
+                    handle: rein_memory::handles::handle(&row.memory_id),
                     memory_id: row.memory_id,
                     title,
                     revision: row.revision,
@@ -1026,6 +1254,7 @@ impl MemoryService {
                 last_path: row.last_path,
                 excluded: row.excluded,
                 memory_count: count,
+                identity: None,
             })
     }
 
@@ -1062,23 +1291,14 @@ impl MemoryService {
         editable: bool,
         can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
-        let projects = self
-            .store
-            .projects()
+        let rows = self.store.projects().await.map_err(proto)?;
+        let (projects, hints) = super::scope::project_views(&self.store, rows)
             .await
-            .map_err(proto)?
-            .into_iter()
-            .map(|(row, count)| MemoryProject {
-                key: row.key,
-                display_name: row.display_name,
-                last_path: row.last_path,
-                excluded: row.excluded,
-                memory_count: count,
-            })
-            .collect();
+            .map_err(proto)?;
         Ok(MemorySettingsView {
             settings: self.settings.get(),
             projects,
+            hints,
             editable,
             can_write,
         })
@@ -1128,12 +1348,21 @@ impl MemoryService {
         editable: bool,
         can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
-        if !self
-            .store
-            .set_project_excluded(key, excluded)
-            .await
-            .map_err(proto)?
+        // The switch covers the project and every project merged into it,
+        // so turning a merged project back on really turns it on.
+        let (head, aliases) = self.store.project_alias_set(key).await.map_err(proto)?;
+        let mut found = false;
+        for member in std::iter::once(key.to_owned())
+            .chain(std::iter::once(head))
+            .chain(aliases)
         {
+            found |= self
+                .store
+                .set_project_excluded(&member, excluded)
+                .await
+                .map_err(proto)?;
+        }
+        if !found {
             return Err(ProtoError::plain(
                 ProtoErrorCode::NotFound,
                 "memory has not seen that project",
@@ -1141,6 +1370,32 @@ impl MemoryService {
         }
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
         self.settings_view(editable, can_write).await
+    }
+
+    /// A project identity action (ADR-247): link, merge, split a fork, move
+    /// notes, dismiss a suggestion. Answers with what it did and the view
+    /// the caller may see.
+    pub async fn project_action(
+        &self,
+        action: MemoryProjectAction,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemoryProjectOutcome, ProtoError> {
+        self.require_on()?;
+        let (outcome, changes) = super::scope::apply_project_action(&self.store, action)
+            .await
+            .map_err(proto)?;
+        if changes {
+            // Which notes a project reads changed: every prepared block.
+            self.bump_epoch();
+        }
+        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
+        Ok(MemoryProjectOutcome {
+            moved: outcome.moved,
+            merged: outcome.merged,
+            skipped: outcome.skipped,
+            settings: self.settings_view(editable, can_write).await?,
+        })
     }
 
     /// Counts and storage.
@@ -1279,15 +1534,14 @@ impl MemoryService {
         let Some(project) = self.thread_project(thread_id, &meta.workspace_path).await else {
             return Ok(None);
         };
-        if self
-            .store
-            .project(&project.key)
+        // Off for the project, a project merged into it or the checkout's
+        // own folder key: off (ADR-247).
+        if super::scope::checkout_excluded(&self.store, &project.key, Some(&project.anchor_key))
             .await?
-            .is_some_and(|row| row.excluded)
         {
             return Ok(None);
         }
-        // Own working memory, plus the ancestors' (read, never write).
+        // Own legacy working memory, plus the ancestors' (read only).
         let mut threads = vec![thread_id.as_str().to_owned()];
         let mut current = meta.parent_thread_id.clone();
         for _ in 0..8 {
@@ -1299,22 +1553,25 @@ impl MemoryService {
                 .await
                 .and_then(|meta| meta.parent_thread_id);
         }
-        let machine = Some(self.host.as_str().to_owned());
+        let mut lineage = vec![thread_id.as_str().to_owned()];
+        lineage.extend(self.ancestors(thread_id).await);
+        let model = meta
+            .reported_model
+            .clone()
+            .or_else(|| Some(meta.model.clone()))
+            .filter(|model| !model.is_empty() && model != "default");
+        let scope = self.resolver.scope_set(&project.key, true).await?;
         Ok(Some(AgentContext {
             thread_id: thread_id.clone(),
             harness: meta.harness,
+            // The project and the projects merged into it (ADR-247).
             access: Access::Scoped(ScopeSet {
-                global: true,
-                project: Some(project.key.clone()),
                 threads,
-                machine: machine.clone(),
+                ..scope.clone()
             }),
-            write: ScopeSet {
-                global: true,
-                project: Some(project.key.clone()),
-                threads: vec![thread_id.as_str().to_owned()],
-                machine,
-            },
+            write: scope,
+            lineage,
+            model,
             project,
         }))
     }
@@ -1332,12 +1589,7 @@ impl MemoryService {
         let project_key = match project_id {
             Some(id) => {
                 let key = self.registered_project_key(id).await?;
-                if self
-                    .store
-                    .project(&key)
-                    .await?
-                    .is_some_and(|row| row.excluded)
-                {
+                if super::scope::checkout_excluded(&self.store, &key, None).await? {
                     return Err(MemoryError::Forbidden(
                         "memory is turned off for that project".into(),
                     ));
@@ -1346,31 +1598,90 @@ impl MemoryService {
             }
             None => None,
         };
+        let access = match &project_key {
+            Some(key) => self.resolver.scope_set(key, true).await?,
+            None => ScopeSet {
+                global: true,
+                ..ScopeSet::default()
+            },
+        };
         Ok(Some(OutsideContext {
             client: client.to_owned(),
-            access: Access::Scoped(ScopeSet {
-                global: true,
-                project: project_key.clone(),
-                threads: Vec::new(),
-                machine: None,
-            }),
+            access: Access::Scoped(access),
             project_key,
         }))
     }
 
     // ----- agent operations (MCP) ------------------------------------------
 
-    fn check_rate(&self, thread_id: &ThreadId) -> Result<(), MemoryError> {
+    /// Takes one of the thread's agent writes for the hour; `false` when the
+    /// limit is reached.
+    fn take_rate(&self, thread_id: &ThreadId) -> bool {
         let mut rate = self
             .rate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !take_rate_slot(&mut rate, thread_id, Instant::now()) {
-            return Err(MemoryError::Forbidden(format!(
-                "this thread has written {AGENT_WRITES_PER_HOUR} memories in the last hour; wait before writing more"
-            )));
+        take_rate_slot(&mut rate, thread_id, Instant::now())
+    }
+
+    /// A thread's fork, side-chat and delegation ancestors, nearest first.
+    async fn ancestors(&self, thread_id: &ThreadId) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut queue: VecDeque<ThreadId> = VecDeque::from([thread_id.clone()]);
+        while let Some(current) = queue.pop_front() {
+            if out.len() >= 32 {
+                break;
+            }
+            let Some(meta) = self.manager.thread_meta(&current).await else {
+                continue;
+            };
+            let parents = [
+                meta.parent_thread_id.clone(),
+                meta.forked_from.as_ref().map(|fork| fork.thread_id.clone()),
+                meta.side_chat_of.clone(),
+            ];
+            for parent in parents.into_iter().flatten() {
+                let id = parent.as_str().to_owned();
+                if id != thread_id.as_str() && !out.contains(&id) {
+                    out.push(id);
+                    queue.push_back(parent);
+                }
+            }
         }
-        Ok(())
+        out
+    }
+
+    /// The caller's lineage for a write touching `targets`: its own thread
+    /// and ancestors, plus the thread behind each target's (and its pair
+    /// partner's) latest revision when that thread descends from the caller.
+    async fn lineage_for(&self, context: &AgentContext, targets: &[MemoryId]) -> Vec<String> {
+        let mut lineage = context.lineage.clone();
+        let caller = context.thread_id.as_str();
+        let mut ids: Vec<MemoryId> = targets.to_vec();
+        for id in targets {
+            if let Ok(Some(memory)) = self.store.get(id, &Access::Everything).await
+                && let Some(partner) = memory.conflicts_with
+            {
+                ids.push(partner);
+            }
+        }
+        for id in ids {
+            let Ok(Some(Some(actor))) = self.store.latest_actor_thread(&id).await else {
+                continue;
+            };
+            if lineage.contains(&actor) {
+                continue;
+            }
+            if self
+                .ancestors(&ThreadId::new(&actor))
+                .await
+                .iter()
+                .any(|ancestor| ancestor == caller)
+            {
+                lineage.push(actor);
+            }
+        }
+        lineage
     }
 
     /// Maps a tool's `scope` word to the caller's own scope.
@@ -1380,38 +1691,34 @@ impl MemoryService {
         scope: &str,
     ) -> Result<(MemoryScopeKind, String), MemoryError> {
         match scope {
-            "personal" => Ok((MemoryScopeKind::Global, "global".into())),
+            "global" => Ok((MemoryScopeKind::Global, "global".into())),
             "project" => Ok((MemoryScopeKind::Project, context.project_key().to_owned())),
-            "thread" => Ok((
-                MemoryScopeKind::Thread,
-                context.thread_id.as_str().to_owned(),
-            )),
-            "machine" => Ok((MemoryScopeKind::Machine, self.host.as_str().to_owned())),
             other => Err(MemoryError::Invalid(format!(
-                "scope is personal, project, thread or machine, not `{other}`"
+                "scope is project or global, not `{other}`"
             ))),
         }
     }
 
-    /// A filter for a tool's optional `scope` and `category`.
+    /// A filter for a tool's optional `scope` (`all`, `project`, `global`)
+    /// and `kind`.
     pub fn agent_filter(
         &self,
         context: &AgentContext,
         scope: Option<&str>,
-        category: Option<MemoryCategory>,
+        kind: Option<MemoryKind>,
         statuses: Vec<MemoryStatus>,
     ) -> Result<MemoryFilter, MemoryError> {
         let mut filter = MemoryFilter {
-            categories: category.into_iter().collect(),
+            kinds: kind.into_iter().collect(),
             statuses,
             ..MemoryFilter::default()
         };
-        if let Some(scope) = scope {
-            let (kind, id) = self.agent_scope(context, scope)?;
+        if let Some(scope) = scope.filter(|scope| *scope != "all") {
+            // The scope kind only: the caller's access already names its
+            // project and every project merged into it (ADR-247), and an
+            // exact key here would drop the merged ones.
+            let (kind, _) = self.agent_scope(context, scope)?;
             filter.scopes = vec![kind];
-            if kind == MemoryScopeKind::Project {
-                filter.project_key = Some(id);
-            }
         }
         Ok(filter)
     }
@@ -1424,10 +1731,76 @@ impl MemoryService {
         filter: &MemoryFilter,
         limit: u32,
     ) -> Result<Vec<Ranked>, MemoryError> {
-        let hits = search(&self.store, access, query, filter, limit).await?;
+        // A note holding a value rein holds now never reaches a model, not
+        // even as a search hit (ADR-240, secret path 8), and neither does a
+        // quarantined one: the search leaves it out (B13).
+        let hits = self
+            .clean_hits_for_model(agent_search(&self.store, access, query, filter, limit).await?);
         let ids: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id.clone()).collect();
         let _ = self.store.touch(&ids).await;
         Ok(hits)
+    }
+
+    /// Remembers the handles `memory_search` returned to a thread, so a
+    /// citation of one marks it used (ADR-240).
+    pub fn note_searched(&self, thread_id: &ThreadId, handles: Vec<(String, MemoryId)>) {
+        self.reader.note_searched(thread_id, handles);
+    }
+
+    /// Handles over a caller's visible set.
+    pub async fn handles_in(
+        &self,
+        access: &Access,
+    ) -> Result<HashMap<MemoryId, String>, MemoryError> {
+        self.store.handles(access).await
+    }
+
+    /// What a reference names inside a caller's visible set.
+    pub async fn resolve_in(
+        &self,
+        access: &Access,
+        reference: &str,
+    ) -> Result<Resolved, MemoryError> {
+        self.store.resolve_ref(reference, access).await
+    }
+
+    /// Marks notes used today (`memory_get`).
+    pub async fn touch_used(&self, ids: &[MemoryId]) {
+        let _ = self.store.touch_used(ids).await;
+    }
+
+    /// Stored versions of a note the caller can see, newest first, for a
+    /// model (`memory_get{history}`).
+    ///
+    /// The note itself must be readable now ([`Self::get_in`]). Each older
+    /// version is checked on its own: one whose text holds a secret value
+    /// rein holds now is left out, and a reason holding one is withheld, so
+    /// editing a value out of a note never leaves it readable in history.
+    pub async fn revisions_in(
+        &self,
+        access: &Access,
+        id: &MemoryId,
+    ) -> Result<Vec<MemoryRevision>, MemoryError> {
+        let current = self
+            .store
+            .get(id, access)
+            .await?
+            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        self.model_may_read(&current).await?;
+        let live = self.store.live_secrets();
+        Ok(self
+            .store
+            .revisions(id)
+            .await?
+            .into_iter()
+            .filter(|revision| !self.holds_secret(&revision.snapshot))
+            .map(|mut revision| {
+                if rein_core::secrets::check(&revision.reason, live.as_ref()).is_some() {
+                    revision.reason = rein_core::secrets::REDACTED.to_owned();
+                }
+                revision
+            })
+            .collect())
     }
 
     /// A list page inside an access set.
@@ -1439,18 +1812,81 @@ impl MemoryService {
         limit: u32,
     ) -> Result<(Vec<Memory>, Option<String>), MemoryError> {
         let (memories, next) = self.store.list(access, filter, cursor, limit).await?;
+        let memories = self
+            .without_quarantined(self.clean_for_model(memories))
+            .await?;
         Ok((self.decorate(memories).await, next))
     }
 
-    /// One memory inside an access set; outside it is "not found".
+    /// One memory inside an access set, for a model; outside it is "not
+    /// found". A note holding a value rein holds now is refused without
+    /// quoting it (ADR-240).
     pub async fn get_in(&self, access: &Access, id: &MemoryId) -> Result<Memory, MemoryError> {
         let memory = self
             .store
             .get(id, access)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        self.model_may_read(&memory).await?;
         let _ = self.store.touch(std::slice::from_ref(id)).await;
         Ok(self.decorate_one(memory).await)
+    }
+
+    /// Refuses a note no model may read now: one holding a value rein holds
+    /// (ADR-240), or one whose newer version from another computer was
+    /// quarantined, so its row holds a revision that is no longer current
+    /// (final council B13). The one check `memory_get` and its history
+    /// make; search and list leave the same notes out.
+    async fn model_may_read(&self, memory: &Memory) -> Result<(), MemoryError> {
+        if self.holds_secret(memory) {
+            return Err(held_error());
+        }
+        if !self
+            .store
+            .quarantined_among(std::slice::from_ref(&memory.id))
+            .await?
+            .is_empty()
+        {
+            return Err(quarantined_error());
+        }
+        Ok(())
+    }
+
+    /// `memories` without the quarantined ones (B13).
+    async fn without_quarantined(&self, memories: Vec<Memory>) -> Result<Vec<Memory>, MemoryError> {
+        let ids: Vec<MemoryId> = memories.iter().map(|memory| memory.id.clone()).collect();
+        let quarantined = self.store.quarantined_among(&ids).await?;
+        Ok(memories
+            .into_iter()
+            .filter(|memory| !quarantined.contains(&memory.id))
+            .collect())
+    }
+
+    /// The values rein holds now, for the tools' last masking pass
+    /// (`rein_core::secrets::mask_all`).
+    pub fn live_secrets(&self) -> Arc<dyn LiveSecrets> {
+        self.store.live_secrets()
+    }
+
+    /// A write's answer with every note a model may not read now left out
+    /// of its candidate lists (ADR-240): a near-duplicate or similar note
+    /// that holds a live value is never quoted back to the agent.
+    pub fn clean_write(&self, write: AgentWrite) -> AgentWrite {
+        match write {
+            AgentWrite::Created {
+                memory,
+                similar,
+                superseded,
+            } => AgentWrite::Created {
+                memory,
+                similar: self.clean_for_model(similar),
+                superseded,
+            },
+            AgentWrite::Similar(candidates) => {
+                AgentWrite::Similar(self.clean_for_model(candidates))
+            }
+            other => other,
+        }
     }
 
     /// A rendered context block inside an access set, for `memory_context`.
@@ -1466,9 +1902,20 @@ impl MemoryService {
             .min(budget / 3)
             .max(budget.min(100));
         let relevant_budget = budget.saturating_sub(core_budget);
-        let core = self.store.core_candidates(access, 50).await?;
+        let core = self.clean_for_model(self.store.core_candidates(access, 50).await?);
+        // The same gate as a turn's relevant tier (ADR-241), without the
+        // missing-file guard: an outside client names no workspace.
         let relevant = match query {
-            Some(query) => search(&self.store, access, query, &MemoryFilter::default(), 20).await?,
+            Some(query) => self.clean_hits_for_model(
+                retrieve(
+                    &self.store,
+                    access,
+                    &QueryContext::inject(query),
+                    &MemoryFilter::default(),
+                    20,
+                )
+                .await?,
+            ),
             None => Vec::new(),
         };
         Ok(assemble(
@@ -1481,94 +1928,88 @@ impl MemoryService {
         .block)
     }
 
-    /// Cleans and checks a new agent or outside memory, then hands it to the
-    /// store, which authorizes it inside the write transaction.
-    #[allow(clippy::too_many_arguments)]
-    async fn write_new(
-        &self,
-        authority: &WriteAuthority,
-        kind: MemoryScopeKind,
-        scope_id: String,
-        category: MemoryCategory,
-        title: &str,
-        body: &str,
-        tags: &[String],
-        details: Option<serde_json::Value>,
-        status: MemoryStatus,
-        turn_id: Option<TurnId>,
-        reason: &str,
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        rein_memory::model::check_category(category, kind)?;
-        let clean = rein_memory::model::clean_content(title, body, tags)?;
-        if let Some(details) = &details
-            && details.to_string().len() > 2048
-        {
-            return Err(MemoryError::Invalid("details are at most 2 KiB".into()));
+    /// Whether a note's text holds a secret now (secret path 8): a pattern,
+    /// or a value rein holds. Such a note is never sent, by injection, a
+    /// tool answer or the title index; the person sees a notice in the stats.
+    pub(crate) fn holds_secret(&self, memory: &Memory) -> bool {
+        let live = self.store.live_secrets();
+        let held = rein_memory::secrets::memory_holds_secret(memory, live.as_ref());
+        if held {
+            self.note_error(format!(
+                "memory {} was held back: it contains a secret value rein holds",
+                memory.handle
+            ));
         }
-        let harness = match &authority.actor {
-            Actor::Agent { harness, .. } => Some(*harness),
-            _ => None,
-        };
-        let (memory, outcome) = self
-            .store
-            .agent_insert(
-                NewMemory {
-                    category,
-                    scope_kind: kind,
-                    scope_id,
-                    title: clean.title,
-                    body: clean.body,
-                    details,
-                    tags: clean.tags,
-                    origin: MemoryOrigin::AgentProposed,
-                    proposal: (status == MemoryStatus::Suggested).then_some(MemoryProposal::Create),
-                    status,
-                    verification: MemoryVerification::Unverified,
-                    importance: 3,
-                    priority: 0,
-                    pinned: false,
-                    source_harness: harness,
-                    source_thread_id: authority.thread_id.clone(),
-                    source_turn_id: turn_id,
-                    expires_at: None,
-                },
-                authority,
-                reason,
-            )
-            .await?;
-        if outcome != WriteOutcome::Duplicate {
-            self.emit(
-                vec![memory.id.clone()],
-                MemoryChangeReason::Created,
-                authority.thread_id.clone(),
-            );
-        }
-        Ok((memory, outcome))
+        held
     }
 
-    /// `memory_remember` from a harness session.
-    #[allow(clippy::too_many_arguments)]
+    fn clean_for_model(&self, memories: Vec<Memory>) -> Vec<Memory> {
+        memories
+            .into_iter()
+            .filter(|memory| !self.holds_secret(memory))
+            .collect()
+    }
+
+    fn clean_hits_for_model(&self, hits: Vec<Ranked>) -> Vec<Ranked> {
+        hits.into_iter()
+            .filter(|hit| !self.holds_secret(&hit.memory))
+            .collect()
+    }
+
+    fn emit_write(&self, write: &AgentWrite, thread_id: Option<ThreadId>) {
+        let (ids, reason) = match write {
+            AgentWrite::Created {
+                memory, superseded, ..
+            } => {
+                let mut ids = vec![memory.id.clone()];
+                ids.extend(superseded.clone());
+                (ids, MemoryChangeReason::Created)
+            }
+            AgentWrite::Sibling { memory, target } => (
+                vec![memory.id.clone(), target.id.clone()],
+                MemoryChangeReason::Created,
+            ),
+            AgentWrite::Proposed(memory) => (vec![memory.id.clone()], MemoryChangeReason::Created),
+            AgentWrite::Updated(memory) => (vec![memory.id.clone()], MemoryChangeReason::Updated),
+            AgentWrite::Archived(memory) => (vec![memory.id.clone()], MemoryChangeReason::Archived),
+            AgentWrite::Duplicate(_)
+            | AgentWrite::Similar(_)
+            | AgentWrite::Stale { .. }
+            | AgentWrite::Refused(_) => return,
+        };
+        self.emit(ids, reason, thread_id);
+    }
+
+    /// `memory_remember` from a harness session (ADR-240).
+    ///
+    /// Project notes are active, unless the calling turn touched external
+    /// content (web, browser, another MCP server, an outside agent's grant)
+    /// or the project wants review: then, like every global note, they are
+    /// suggestions.
     pub async fn agent_remember(
         &self,
         context: &AgentContext,
-        title: &str,
-        body: &str,
-        category: Option<MemoryCategory>,
-        scope: &str,
-        tags: &[String],
-        details: Option<serde_json::Value>,
+        input: RememberInput,
         turn_id: Option<TurnId>,
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        let (kind, scope_id) = self.agent_scope(context, scope)?;
-        let category = category.unwrap_or(match kind {
-            MemoryScopeKind::Global => MemoryCategory::Personal,
-            MemoryScopeKind::Project => MemoryCategory::Project,
-            MemoryScopeKind::Thread => MemoryCategory::Working,
-            MemoryScopeKind::Machine => MemoryCategory::Experiential,
-        });
-        self.check_rate(&context.thread_id)?;
-        // Personal memory is about the person: an agent only proposes it.
+        outside_grant: bool,
+    ) -> Result<AgentWrite, MemoryError> {
+        let (kind, scope_id) = self.agent_scope(context, &input.scope)?;
+        let clean = rein_memory::model::clean_content(&input.title, &input.body, &input.tags)?;
+        if !self.take_rate(&context.thread_id) {
+            return Ok(AgentWrite::Refused(Refusal::RateLimited));
+        }
+        let external = outside_grant
+            || self
+                .reader
+                .external(
+                    &context.thread_id,
+                    turn_id.as_ref(),
+                    GatedTool::Remember,
+                    EXTERNAL_WAIT,
+                )
+                .await;
         let review = kind == MemoryScopeKind::Global
+            || external
             || (kind == MemoryScopeKind::Project
                 && self.settings.get().review_agent_project_memories);
         let status = if review {
@@ -1576,153 +2017,153 @@ impl MemoryService {
         } else {
             MemoryStatus::Active
         };
-        self.write_new(
-            &context.authority(),
-            kind,
-            scope_id,
-            category,
-            title,
-            body,
-            tags,
-            details,
-            status,
-            turn_id,
-            "remembered by an agent",
-        )
-        .await
+        let targets: Vec<MemoryId> = input.supersedes.iter().cloned().collect();
+        let lineage = self.lineage_for(context, &targets).await;
+        let write = self
+            .store
+            .agent_insert(
+                NewMemory {
+                    kind: Some(input.kind),
+                    scope_kind: kind,
+                    scope_id,
+                    title: clean.title,
+                    body: clean.body,
+                    details: None,
+                    tags: clean.tags,
+                    origin: MemoryOrigin::AgentProposed,
+                    proposal: review.then_some(MemoryProposal::Create),
+                    status,
+                    pinned: false,
+                    accepted: false,
+                    local_only: input.local_only,
+                    external_ctx: external,
+                    origin_model: context.model.clone(),
+                    source_harness: Some(context.harness),
+                    source_thread_id: Some(context.thread_id.clone()),
+                    source_turn_id: turn_id,
+                    expires_at: None,
+                },
+                &context.authority(lineage, external),
+                "remembered by an agent",
+                input.supersedes.as_ref(),
+            )
+            .await?;
+        self.emit_write(&write, Some(context.thread_id.clone()));
+        Ok(write)
     }
 
     /// `memory_update` from a harness session, against the revision the
-    /// agent read. A memory the person wrote or pinned, or a personal one,
-    /// becomes a review item carrying only the changed fields.
+    /// agent read (ADR-240).
+    #[allow(clippy::too_many_arguments)]
     pub async fn agent_update(
         &self,
         context: &AgentContext,
         id: &MemoryId,
-        title: Option<&str>,
-        body: Option<&str>,
+        input: UpdateInput,
         revision: u32,
         reason: &str,
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        if title.is_none() && body.is_none() {
-            return Err(MemoryError::Invalid("give a new title or body".into()));
-        }
+        turn_id: Option<TurnId>,
+        outside_grant: bool,
+    ) -> Result<AgentWrite, MemoryError> {
         // Only the fields the agent changed are cleaned and carried; the
         // rest stay as stored.
-        let title = title.map(rein_memory::model::clean_title).transpose()?;
-        let body = body.map(rein_memory::model::clean_body).transpose()?;
-        self.check_rate(&context.thread_id)?;
-        let reason = truncate_chars(reason.trim(), 280);
-        let (memory, outcome) = self
-            .store
-            .agent_update(id, title, body, revision, &context.authority(), &reason)
-            .await?;
-        if outcome != WriteOutcome::Duplicate {
-            self.emit(
-                vec![memory.id.clone()],
-                if outcome == WriteOutcome::Suggested {
-                    MemoryChangeReason::Created
-                } else {
-                    MemoryChangeReason::Updated
-                },
-                Some(context.thread_id.clone()),
-            );
+        let tags = match &input.tags {
+            Some(tags) => Some(rein_memory::model::clean_content("t", "", tags)?.tags),
+            None => None,
+        };
+        let change = AgentChange {
+            title: input
+                .title
+                .as_deref()
+                .map(rein_memory::model::clean_title)
+                .transpose()?,
+            body: input
+                .body
+                .as_deref()
+                .map(rein_memory::model::clean_body)
+                .transpose()?,
+            kind: input.kind,
+            tags,
+        };
+        if !self.take_rate(&context.thread_id) {
+            return Ok(AgentWrite::Refused(Refusal::RateLimited));
         }
-        Ok((memory, outcome))
+        let reason = truncate_chars(reason.trim(), 280);
+        // A sibling becomes the version agents get, so an update made in a
+        // turn that read external content proposes instead of pairing.
+        let external = outside_grant
+            || self
+                .reader
+                .external(
+                    &context.thread_id,
+                    turn_id.as_ref(),
+                    GatedTool::Update,
+                    EXTERNAL_WAIT,
+                )
+                .await;
+        let lineage = self.lineage_for(context, std::slice::from_ref(id)).await;
+        let write = self
+            .store
+            .agent_update(
+                id,
+                change,
+                revision,
+                &context.authority(lineage, external),
+                &reason,
+            )
+            .await?;
+        self.emit_write(&write, Some(context.thread_id.clone()));
+        Ok(write)
     }
 
     /// `memory_forget` from a harness session, against the revision the
-    /// agent read. An agent may archive only what its own thread saved;
-    /// anything else becomes a review item.
+    /// agent read (ADR-240).
     pub async fn agent_forget(
         &self,
         context: &AgentContext,
         id: &MemoryId,
         revision: u32,
         reason: &str,
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        self.check_rate(&context.thread_id)?;
+        as_: ForgetAs,
+    ) -> Result<AgentWrite, MemoryError> {
+        if !self.take_rate(&context.thread_id) {
+            return Ok(AgentWrite::Refused(Refusal::RateLimited));
+        }
         let reason = truncate_chars(reason.trim(), 280);
-        let (memory, outcome) = self
+        let lineage = self.lineage_for(context, std::slice::from_ref(id)).await;
+        let write = self
             .store
-            .agent_forget(id, revision, &context.authority(), &reason)
+            .agent_forget(
+                id,
+                revision,
+                &context.authority(lineage, false),
+                &reason,
+                as_,
+            )
             .await?;
-        if outcome != WriteOutcome::Duplicate {
-            self.emit(
-                vec![memory.id.clone()],
-                if outcome == WriteOutcome::Archived {
-                    MemoryChangeReason::Archived
-                } else {
-                    MemoryChangeReason::Created
-                },
-                Some(context.thread_id.clone()),
-            );
-        }
-        Ok((memory, outcome))
-    }
-
-    /// `memory_feedback` from a harness session, against the revision the
-    /// agent read.
-    pub async fn agent_feedback(
-        &self,
-        context: &AgentContext,
-        id: &MemoryId,
-        verdict: &str,
-        revision: u32,
-        note: Option<&str>,
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        let verdict = Feedback::parse(verdict).ok_or_else(|| {
-            MemoryError::Invalid(format!(
-                "verdict is useful, not_useful, incorrect or outdated, not `{verdict}`"
-            ))
-        })?;
-        self.check_rate(&context.thread_id)?;
-        let note = note
-            .map(|note| truncate_chars(note.trim(), 280))
-            .unwrap_or_default();
-        let reason = if note.is_empty() {
-            format!("feedback: {}", verdict.as_str())
-        } else {
-            format!("feedback: {}. {note}", verdict.as_str())
-        };
-        let (memory, outcome) = self
-            .store
-            .agent_feedback(id, verdict, revision, &context.authority(), &reason)
-            .await?;
-        match outcome {
-            WriteOutcome::Saved => self.emit(
-                vec![memory.id.clone()],
-                MemoryChangeReason::Updated,
-                Some(context.thread_id.clone()),
-            ),
-            WriteOutcome::Suggested => self.emit(
-                vec![memory.id.clone()],
-                MemoryChangeReason::Created,
-                Some(context.thread_id.clone()),
-            ),
-            WriteOutcome::Duplicate | WriteOutcome::Ignored | WriteOutcome::Archived => {}
-        }
-        Ok((memory, outcome))
+        self.emit_write(&write, Some(context.thread_id.clone()));
+        Ok(write)
     }
 
     /// `memory_remember` from an outside agent: always a suggestion, only in
-    /// personal memory or the project it named.
+    /// global memory or the project it named.
     pub async fn outside_remember(
         &self,
         context: &OutsideContext,
         title: &str,
         body: &str,
-        category: Option<MemoryCategory>,
+        kind: Option<MemoryKind>,
         tags: &[String],
-    ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        let (kind, scope_id) = match &context.project_key {
+    ) -> Result<AgentWrite, MemoryError> {
+        let (scope_kind, scope_id) = match &context.project_key {
             Some(key) => (MemoryScopeKind::Project, key.clone()),
             None => (MemoryScopeKind::Global, "global".to_owned()),
         };
-        let category = category.unwrap_or(match kind {
-            MemoryScopeKind::Project => MemoryCategory::Project,
-            _ => MemoryCategory::Personal,
+        let kind = kind.unwrap_or(match scope_kind {
+            MemoryScopeKind::Project => MemoryKind::Fact,
+            _ => MemoryKind::Preference,
         });
+        let clean = rein_memory::model::clean_content(title, body, tags)?;
         let authority = WriteAuthority {
             actor: Actor::Outside {
                 client: context.client.clone(),
@@ -1731,38 +2172,66 @@ impl MemoryService {
             write: ScopeSet {
                 global: true,
                 project: context.project_key.clone(),
+                aliases: match &context.access {
+                    Access::Scoped(set) => set.aliases.clone(),
+                    Access::Everything => Vec::new(),
+                },
                 threads: Vec::new(),
-                machine: None,
             },
             thread_id: None,
+            lineage: Vec::new(),
+            external: true,
             suggest_only: true,
         };
-        self.write_new(
-            &authority,
-            kind,
-            scope_id,
-            category,
-            title,
-            body,
-            tags,
-            None,
-            MemoryStatus::Suggested,
-            None,
-            "proposed by an outside agent",
-        )
-        .await
+        let write = self
+            .store
+            .agent_insert(
+                NewMemory {
+                    kind: Some(kind),
+                    scope_kind,
+                    scope_id,
+                    title: clean.title,
+                    body: clean.body,
+                    details: None,
+                    tags: clean.tags,
+                    origin: MemoryOrigin::AgentProposed,
+                    proposal: Some(MemoryProposal::Create),
+                    status: MemoryStatus::Suggested,
+                    pinned: false,
+                    accepted: false,
+                    local_only: false,
+                    external_ctx: true,
+                    origin_model: None,
+                    source_harness: None,
+                    source_thread_id: None,
+                    source_turn_id: None,
+                    expires_at: None,
+                },
+                &authority,
+                "proposed by an outside agent",
+                None,
+            )
+            .await?;
+        self.emit_write(&write, None);
+        Ok(write)
     }
 
     // ----- injection --------------------------------------------------------
 
-    fn already_sent(&self, thread_id: &ThreadId, session_key: &str) -> HashSet<(MemoryId, u32)> {
+    /// Whether this session key's initial bundle went, and what it
+    /// received in full.
+    fn already_sent(
+        &self,
+        thread_id: &ThreadId,
+        session_key: &str,
+    ) -> (bool, HashSet<(MemoryId, u32)>) {
         let sessions = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match sessions.get(thread_id) {
-            Some((key, sent)) if key == session_key => sent.clone(),
-            _ => HashSet::new(),
+            Some(sent) if sent.key == session_key => (sent.bundled, sent.full.clone()),
+            _ => (false, HashSet::new()),
         }
     }
 
@@ -1793,26 +2262,47 @@ impl MemoryService {
         let Some(context) = self.agent_context(&request.thread_id).await? else {
             return Ok(None);
         };
-        let mut already = self.already_sent(&request.thread_id, &request.session_key);
-        already.extend(request.exclude.iter().cloned());
+        let (bundled, already) = self.already_sent(&request.thread_id, &request.session_key);
         let core_budget = rein_memory::budget::clamp_to_window(
             settings.core_budget_tokens,
             request.context_window,
         );
         let relevant_budget = rein_memory::budget::clamp_to_window(
-            settings.relevant_budget_tokens,
+            settings
+                .relevant_budget_tokens
+                .min(rein_memory::budget::RELEVANT_MAX_TOKENS),
             request.context_window,
         );
-        let core = self.store.core_candidates(&context.access, 50).await?;
-        let relevant = if with_relevant && !request.prompt.trim().is_empty() {
-            search(
-                &self.store,
-                &context.access,
-                &request.prompt,
-                &MemoryFilter::default(),
-                20,
+        // Core goes with the session's initial bundle only (DESIGN §3.6): a
+        // note that did not fit then waits for the next session key, so a
+        // later prompt never repacks what is left.
+        // Secret path 8: a final check per note before it can reach a model.
+        let core = if bundled {
+            Vec::new()
+        } else {
+            self.clean_for_model(self.store.core_candidates(&context.access, 50).await?)
+        };
+        // The gated relevant tier (ADR-241). With the tier's default off
+        // (DL-23), it goes with a session's first prompt only.
+        let relevant_now = rein_memory::retrieve::RELEVANT_TIER_DEFAULT_ON || !bundled;
+        let relevant = if with_relevant && relevant_now && !request.prompt.trim().is_empty() {
+            let (root, cwd_rel) = workspace_scope(&context.project, &request.workspace_path);
+            let query = QueryContext {
+                cwd_rel: cwd_rel.as_deref(),
+                workspace_root: Some(root.as_path()),
+                already: Some(&already),
+                ..QueryContext::inject(&request.prompt)
+            };
+            self.clean_hits_for_model(
+                retrieve(
+                    &self.store,
+                    &context.access,
+                    &query,
+                    &MemoryFilter::default(),
+                    20,
+                )
+                .await?,
             )
-            .await?
         } else {
             Vec::new()
         };
@@ -1823,7 +2313,22 @@ impl MemoryService {
             core_budget,
             if with_relevant { relevant_budget } else { 0 },
         );
-        let Some(block) = assembly.block else {
+        // The bundle's memory slots (ADR-243): withdrawals, core, the title
+        // index and the relevant tier.
+        let live = self.store.live_secrets();
+        let Some((slots, entries)) = super::inject::finish(
+            &self.store,
+            super::inject::FinishInput {
+                request: &request,
+                access: &context.access,
+                assembly,
+                already: &already,
+                bundle: !bundled,
+                live: live.as_ref(),
+            },
+        )
+        .await?
+        else {
             return Ok(None);
         };
         if self.test_off_after_prepare.swap(false, Ordering::SeqCst) {
@@ -1847,25 +2352,42 @@ impl MemoryService {
             settings_epoch,
             store_generation,
             project: context.project,
-            block,
+            slots,
             delivery,
-            entries: assembly
-                .chosen
-                .into_iter()
-                .map(|item| PreparedEntry {
-                    memory_id: item.memory.id,
-                    revision: item.memory.revision,
-                    tier: item.tier,
-                    tokens: item.tokens,
-                    reasons: item.reasons,
-                })
-                .collect(),
+            entries,
+            bundle: !bundled,
         }))
     }
 
     fn record_failure(&self, error: MemoryError) {
         self.counters.failures.fetch_add(1, Ordering::Relaxed);
         self.note_error(format!("retrieval failed: {error}"));
+    }
+}
+
+/// The root the missing-file guard checks repository paths under, and the
+/// thread's directory relative to it (ADR-241): the repository's top level
+/// when the workspace is inside it, else the workspace itself.
+fn workspace_scope(
+    project: &ProjectIdentity,
+    workspace: &str,
+) -> (std::path::PathBuf, Option<String>) {
+    let workspace = std::path::Path::new(workspace);
+    let top = match &project.probe {
+        Probe::Repo(repo) => repo.toplevel.as_path(),
+        Probe::Folder { canonical, .. } => canonical.as_path(),
+    };
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    match canonical.strip_prefix(top) {
+        Ok(rest) => {
+            let rest = rest
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            (top.to_path_buf(), (!rest.is_empty()).then_some(rest))
+        }
+        Err(_) => (workspace.to_path_buf(), None),
     }
 }
 
@@ -1881,16 +2403,6 @@ impl MemoryContextSource for MemoryService {
         }
     }
 
-    async fn session_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
-        match self.prepare(request, false, MemoryDelivery::Session).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.record_failure(error);
-                None
-            }
-        }
-    }
-
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
         if self.test_off_before_prompt.swap(false, Ordering::SeqCst) {
             let _ = self.apply_settings(&MemorySettingsUpdate {
@@ -1903,6 +2415,44 @@ impl MemoryContextSource for MemoryService {
             Err(error) => {
                 self.record_failure(error);
                 None
+            }
+        }
+    }
+
+    async fn reaches_thread(&self, thread_id: &ThreadId) -> bool {
+        matches!(self.agent_context(thread_id).await, Ok(Some(_)))
+    }
+
+    async fn inherit_deliveries(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        turns: &[TurnId],
+        untagged_until: DateTime<Utc>,
+    ) -> bool {
+        // A delivery the harness took is counted before its row is written:
+        // the copy waits for it, so an immediate fork never misses one.
+        let deadline = tokio::time::Instant::now() + RECORDING_WAIT;
+        let settled = self.recording.settled(from, deadline).await;
+        // What is written is copied now (the copy skips rows the fork already
+        // holds); a delivery still being recorded is copied by the retry.
+        match self
+            .store
+            .inherit_injections(from, to, since, turns, untagged_until)
+            .await
+        {
+            Ok(_) if settled => true,
+            Ok(_) => {
+                self.note_error(
+                    "a fork copied its notes while one delivery was still being recorded; \
+                     it copies again",
+                );
+                false
+            }
+            Err(error) => {
+                self.note_error(format!("a fork could not inherit its notes: {error}"));
+                false
             }
         }
     }
@@ -1955,13 +2505,11 @@ impl MemoryContextSource for MemoryService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = sessions
                 .entry(prepared.thread_id.clone())
-                .or_insert_with(|| (prepared.session_key.clone(), HashSet::new()));
-            if entry.0 != prepared.session_key {
-                *entry = (prepared.session_key.clone(), HashSet::new());
+                .or_insert_with(|| SessionSent::new(&prepared.session_key));
+            if entry.key != prepared.session_key {
+                *entry = SessionSent::new(&prepared.session_key);
             }
-            for item in &prepared.entries {
-                entry.1.insert((item.memory_id.clone(), item.revision));
-            }
+            entry.record(&prepared);
         }
         self.counters
             .injected
@@ -1991,8 +2539,11 @@ impl MemoryContextSource for MemoryService {
         let store = self.store.clone();
         let events = self.events.clone();
         let thread_id = prepared.thread_id.clone();
+        let recording = self.recording.start(&thread_id);
         tokio::spawn(async move {
-            if let Err(error) = store.record_injections(&records).await {
+            let written = store.record_injections(&records).await;
+            drop(recording);
+            if let Err(error) = written {
                 tracing::warn!(%error, "memory could not record an injection");
             }
             let _ = events.send(MemoryEvent {
@@ -2003,14 +2554,13 @@ impl MemoryContextSource for MemoryService {
         });
     }
 
+    fn replaces_claude_auto_memory(&self) -> bool {
+        MemoryService::replaces_claude_auto_memory(self)
+    }
+
     fn note_timeout(&self) {
         self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
         self.note_error("retrieval missed its 150 ms deadline; the turn went without memory");
-    }
-
-    fn note_failure(&self, message: &str) {
-        self.counters.failures.fetch_add(1, Ordering::Relaxed);
-        self.note_error(format!("injection failed: {message}"));
     }
 }
 
@@ -2038,6 +2588,24 @@ fn take_rate_slot(
     }
     hits.push_back(now);
     true
+}
+
+/// The answer to a direct lookup of a note a model may not read now: says
+/// why, never quotes it.
+fn quarantined_error() -> MemoryError {
+    MemoryError::Forbidden(
+        "this note is held back: its newer version from another computer is waiting for the \
+         person's review in Settings → Sync"
+            .to_owned(),
+    )
+}
+
+fn held_error() -> MemoryError {
+    MemoryError::Forbidden(
+        "this note is held back: it contains a secret value rein is holding now; the person \
+         can edit it in Settings → Memory"
+            .to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -2075,5 +2643,131 @@ mod rate_tests {
             &thread,
             start + AGENT_WRITE_WINDOW
         ));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn project() -> ProjectIdentity {
+        let dir = std::env::temp_dir();
+        let anchor = rein_memory::project::FileId::of(&dir).expect("the temp dir exists");
+        rein_memory::project::identify(
+            "host",
+            &dir.display().to_string(),
+            Probe::Folder {
+                canonical: dir.clone(),
+                anchor,
+            },
+            None,
+        )
+        .expect("a folder identity")
+    }
+
+    fn prepared(bundle: bool, entries: &[(&str, u32, MemoryTier)]) -> PreparedMemory {
+        PreparedMemory {
+            thread_id: ThreadId::new("th_s"),
+            session_key: "k1".into(),
+            generation: 1,
+            settings_epoch: 0,
+            store_generation: 0,
+            project: Arc::new(project()),
+            slots: Default::default(),
+            delivery: MemoryDelivery::Prompt,
+            entries: entries
+                .iter()
+                .map(|(id, revision, tier)| super::super::inject::PreparedEntry {
+                    memory_id: MemoryId::new(*id),
+                    revision: *revision,
+                    tier: *tier,
+                    tokens: 1,
+                    reasons: Vec::new(),
+                })
+                .collect(),
+            bundle,
+        }
+    }
+
+    #[test]
+    fn a_title_is_not_a_delivery_and_a_withdrawal_settles_when_shown_again() {
+        let mut sent = SessionSent::new("k1");
+        sent.record(&prepared(
+            true,
+            &[
+                ("mem_core", 1, MemoryTier::Core),
+                ("mem_title", 3, MemoryTier::Index),
+            ],
+        ));
+        assert!(sent.bundled);
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 1)));
+        // The title can still go in full as a relevant match.
+        assert!(!sent.full.contains(&(MemoryId::new("mem_title"), 3)));
+
+        // Withdrawn, shown again, withdrawn again: each withdrawal counts.
+        sent.record(&prepared(false, &[("mem_core", 0, MemoryTier::Update)]));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+        assert!(!sent.full.contains(&(MemoryId::new("mem_core"), 1)));
+        sent.record(&prepared(false, &[("mem_core", 2, MemoryTier::Relevant)]));
+        assert!(!sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 2)));
+        sent.record(&prepared(false, &[("mem_core", 0, MemoryTier::Update)]));
+        assert!(sent.full.contains(&(MemoryId::new("mem_core"), 0)));
+    }
+
+    #[test]
+    fn a_block_without_the_bundle_does_not_mark_the_session_bundled() {
+        let mut sent = SessionSent::new("k1");
+        sent.record(&prepared(false, &[("mem_rel", 1, MemoryTier::Relevant)]));
+        assert!(!sent.bundled);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    /// A fork right after a delivery waits for its row: the count is taken
+    /// before the write is spawned and dropped when it ends (B7).
+    #[tokio::test]
+    async fn a_fork_waits_for_its_sources_delivery_rows() {
+        let recording = Arc::new(Recording::default());
+        let source = ThreadId::new("th_source");
+        let other = ThreadId::new("th_other");
+        let soon = || tokio::time::Instant::now() + Duration::from_millis(30);
+        assert!(
+            recording.settled(&source, soon()).await,
+            "nothing in flight"
+        );
+
+        let first = recording.start(&source);
+        let second = recording.start(&source);
+        let busy = recording.start(&other);
+        assert!(
+            !recording.settled(&source, soon()).await,
+            "a write still in flight is waited for, up to the deadline"
+        );
+        let waiting = {
+            let recording = Arc::clone(&recording);
+            let source = source.clone();
+            tokio::spawn(async move {
+                recording
+                    .settled(
+                        &source,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "one write of the source remains");
+        drop(second);
+        assert!(waiting.await.unwrap(), "settled once both rows are written");
+        // Another thread's write never holds the source's fork up.
+        assert!(recording.settled(&source, soon()).await);
+        drop(busy);
+        assert!(recording.lock().is_empty());
     }
 }

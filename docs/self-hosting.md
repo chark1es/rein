@@ -445,7 +445,23 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
   `0` keeps them while the account exists) and usage rows while the account exists unless
   `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your
-  privacy policy. Each sweep that deletes anything logs the counts per table.
+  privacy policy. Vault edit decisions (`vault_edits`) go after 30 days. Each sweep that deletes
+  anything logs the counts per table.
+- **Vault (memory, projects, instructions; ADR-248, [sync-vault.md](sync-vault.md)):** migration
+  `0022_vault.sql` adds `users.vault_sync` (off by default) and `vault_sync_revision`, and five
+  tables: `vault_keys` (one row per key epoch: a random key id, never the key), `vault_key_wraps`
+  (each epoch's key sealed by one daemon to another; the relay cannot open them), `vault_clock`
+  (the account's write sequence and live/deleted record counts), `vault_records` (the latest
+  revision of each record: kind, an opaque HMAC id, revision, sequence, epoch, edit id, author
+  device, a delete flag, nonce and padded ciphertext) and `vault_edits` (what the relay decided
+  for each accepted edit, kept 30 days, at most 500,000 per account). Nothing in them is readable
+  without a key only the account's daemons hold. Deleted records stay as tombstones (at most
+  250,000 per account at 1 KiB, beside 50,000 live ones at 16 KiB). The counts in `vault_clock`
+  are kept by the relay; if you change `vault_records` by hand, fix them too. Account deletion
+  removes all of it with the user row; revoking a device deletes the wraps to and from it. A
+  person can reset the account's vault from an app (`POST /v1/vault/reset`), which deletes its
+  keys, wraps, records and decisions. A relay without the migration answers 404 and daemons keep
+  everything local.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded, and so is a replayed refresh token that revoked
   its session family; a routine token refresh is not (it happens every ten minutes per device).

@@ -4,7 +4,8 @@
 @import "tailwindcss";
 @import "./tokens.css";
 @import "./quiet.css";
-@import "./memory.css";
+/* memory.css loads with the memory screens, not at startup: no phone.css
+   rule targets its .q-mem-* classes. */
 @import "./phone.css";
 
 #root {

@@ -339,6 +339,66 @@ pub struct ClaudeStreamParser {
     /// a "conversation not found" after that is not a dead `--resume`, so
     /// it never reads as [`HarnessEvent::ResumeGone`] (ADR-200).
     answered: bool,
+    /// A compaction whose boundary arrived and whose summary (the next
+    /// synthetic user line, VT-9) has not yet (ADR-245).
+    pending_compaction: Option<PendingCompaction>,
+}
+
+/// A `compact_boundary` waiting for the summary line behind it.
+#[derive(Clone, Debug)]
+struct PendingCompaction {
+    trigger: rein_protocol::CompactionTrigger,
+    pre_tokens: Option<u64>,
+    post_tokens: Option<u64>,
+    /// `compact_metadata.preserved_segment.anchor_uuid`: the summary line's
+    /// own uuid, when the CLI named it.
+    anchor: Option<String>,
+}
+
+/// How Claude Code's continuation summary opens (VT-9). A line that does not
+/// open this way is not read as one: a changed format leaves the record
+/// without a summary, never failed (ADR-245).
+const CONTINUATION_PREFIX: &str = "This session is being continued from a previous conversation";
+
+impl PendingCompaction {
+    fn completed(self, native_summary: Option<rein_protocol::NativeSummary>) -> HarnessEvent {
+        HarnessEvent::Compaction {
+            trigger: self.trigger,
+            phase: rein_protocol::CompactionStatus::Completed,
+            pre_tokens: self.pre_tokens,
+            post_tokens: self.post_tokens,
+            native_summary,
+            error: None,
+        }
+    }
+
+    /// The summary `frame` carries, when it is this compaction's
+    /// continuation line.
+    fn summary(&self, frame: &UserFrame) -> Option<rein_protocol::NativeSummary> {
+        if !frame.is_synthetic || frame.is_replay || frame.parent_tool_use_id.is_some() {
+            return None;
+        }
+        if let (Some(anchor), Some(uuid)) = (&self.anchor, &frame.uuid)
+            && anchor != uuid
+        {
+            return None;
+        }
+        let text = match &frame.message.content {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks.iter().filter_map(block_text).collect(),
+            _ => return None,
+        };
+        let text = text.trim();
+        text.starts_with(CONTINUATION_PREFIX)
+            .then(|| rein_protocol::NativeSummary {
+                source: rein_protocol::NativeSummarySource::ClaudeSynthetic,
+                text: rein_protocol::compaction::cut_to_bytes(
+                    text,
+                    rein_protocol::NATIVE_SUMMARY_MAX_BYTES,
+                )
+                .to_owned(),
+            })
+    }
 }
 
 /// The CLI may retry an assistant failure. Even an undated limit is
@@ -482,6 +542,7 @@ impl ClaudeStreamParser {
             cost: super::cost::CostLedger::fresh(),
             resumed: false,
             answered: false,
+            pending_compaction: None,
         }
     }
 
@@ -687,8 +748,17 @@ impl ClaudeStreamParser {
         } else {
             Vec::new()
         };
+        // A compaction ends with the line after its boundary: the summary
+        // when that line is one, without a summary otherwise (ADR-245).
+        if let Some(pending) = self.pending_compaction.take() {
+            let summary = match &frame {
+                Frame::User(user) => pending.summary(user),
+                _ => None,
+            };
+            events.push(pending.completed(summary));
+        }
         events.extend(match frame {
-            Frame::System(frame) => self.on_system(frame),
+            Frame::System(frame) => self.on_system(*frame),
             Frame::StreamEvent(frame) => self.on_stream_event(frame),
             Frame::Assistant(frame) => self.on_assistant(frame),
             Frame::User(frame) => self.on_user(frame),
@@ -888,8 +958,44 @@ impl ClaudeStreamParser {
                 // (ADR-201).
                 if frame.status.as_deref() == Some("compacting") {
                     events.extend(self.reasoning.open(COMPACTING));
+                    // Its trigger is on the boundary; the daemon knows a
+                    // `/compact` it sent (ADR-245).
+                    events.push(HarnessEvent::Compaction {
+                        trigger: rein_protocol::CompactionTrigger::Auto,
+                        phase: rein_protocol::CompactionStatus::Running,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        native_summary: None,
+                        error: None,
+                    });
                 } else {
                     events.extend(self.reasoning.close(COMPACTING));
+                }
+                if frame.compact_result.as_deref() == Some("failed") {
+                    events.push(HarnessEvent::Compaction {
+                        trigger: rein_protocol::CompactionTrigger::Auto,
+                        phase: rein_protocol::CompactionStatus::Failed,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        native_summary: None,
+                        error: Some(
+                            frame
+                                .compact_error
+                                .as_ref()
+                                .and_then(|error| match error {
+                                    Value::String(text) => Some(text.clone()),
+                                    Value::Null => None,
+                                    other => other
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                })
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    "Claude Code could not compact the conversation".into()
+                                }),
+                        ),
+                    });
                 }
             }
             "thinking_tokens" => {
@@ -1515,6 +1621,28 @@ impl ClaudeStreamParser {
     /// A compaction replaced the conversation with a summary of
     /// `post_tokens`; that is how full the context is now.
     fn on_compaction(&mut self, metadata: Option<&Value>) -> Vec<HarnessEvent> {
+        // The record waits for the summary line behind the boundary.
+        let counter_at = |key: &str| {
+            metadata
+                .and_then(|metadata| metadata.get(key))
+                .and_then(counter)
+                .filter(|tokens| *tokens > 0)
+        };
+        self.pending_compaction = Some(PendingCompaction {
+            trigger: match metadata
+                .and_then(|metadata| metadata.get("trigger"))
+                .and_then(Value::as_str)
+            {
+                Some("manual") => rein_protocol::CompactionTrigger::Manual,
+                _ => rein_protocol::CompactionTrigger::Auto,
+            },
+            pre_tokens: counter_at("pre_tokens"),
+            post_tokens: counter_at("post_tokens"),
+            anchor: metadata
+                .and_then(|metadata| metadata.pointer("/preserved_segment/anchor_uuid"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
         let Some(post) = metadata
             .and_then(|metadata| metadata.get("post_tokens"))
             .and_then(counter)
@@ -1946,7 +2074,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[serde(tag = "type")]
 enum Frame {
     #[serde(rename = "system")]
-    System(SystemFrame),
+    System(Box<SystemFrame>),
     #[serde(rename = "stream_event")]
     StreamEvent(StreamEventFrame),
     #[serde(rename = "assistant")]
@@ -2212,6 +2340,12 @@ struct SystemFrame {
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
+    /// On the `status` after a compaction: `success` or `failed`.
+    #[serde(default)]
+    compact_result: Option<String>,
+    /// On a failed compaction's `status`: why.
+    #[serde(default)]
+    compact_error: Option<Value>,
     /// On `api_retry`: which attempt, of how many, after what delay.
     #[serde(default, deserialize_with = "lenient_counter")]
     attempt: Option<u64>,
@@ -2313,6 +2447,10 @@ struct UserFrame {
     /// feedback.
     #[serde(default, rename = "isSynthetic", deserialize_with = "lenient_bool")]
     is_synthetic: bool,
+    /// Claude Code's uuid for the message (a compaction summary's is the
+    /// boundary's `anchor_uuid`).
+    #[serde(default)]
+    uuid: Option<String>,
 }
 
 /// Whether a replayed user frame is a control request's local command output
@@ -2729,6 +2867,125 @@ mod tests {
         format!(
             r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
         )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compactions(
+        events: &[HarnessEvent],
+    ) -> Vec<(
+        rein_protocol::CompactionTrigger,
+        rein_protocol::CompactionStatus,
+        Option<u64>,
+        Option<u64>,
+        Option<rein_protocol::NativeSummary>,
+        Option<String>,
+    )> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Compaction {
+                    trigger,
+                    phase,
+                    pre_tokens,
+                    post_tokens,
+                    native_summary,
+                    error,
+                } => Some((
+                    *trigger,
+                    *phase,
+                    *pre_tokens,
+                    *post_tokens,
+                    native_summary.clone(),
+                    error.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// VT-9/VT-10: `/compact <focus>` streams `status: compacting`, the
+    /// boundary with its counts, and the synthetic summary line whose uuid
+    /// is the boundary's anchor. One record comes of it, with the summary
+    /// kept (ADR-245).
+    #[test]
+    fn a_manual_compaction_keeps_its_counts_and_summary_from_the_live_fixture() {
+        let mut parser = ClaudeStreamParser::default();
+        let events: Vec<HarnessEvent> =
+            include_str!("../../tests/fixtures/claude/compact_manual.ndjson")
+                .lines()
+                .flat_map(|line| parser.push_line(line))
+                .collect();
+        let found = compactions(&events);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].1, rein_protocol::CompactionStatus::Running);
+        let (trigger, phase, pre, post, summary, error) = found[1].clone();
+        assert_eq!(trigger, rein_protocol::CompactionTrigger::Manual);
+        assert_eq!(phase, rein_protocol::CompactionStatus::Completed);
+        assert_eq!((pre, post), (Some(5_142), Some(1_445)));
+        assert_eq!(error, None);
+        let summary = summary.expect("the continuation summary");
+        assert_eq!(
+            summary.source,
+            rein_protocol::NativeSummarySource::ClaudeSynthetic
+        );
+        assert!(summary.text.starts_with(CONTINUATION_PREFIX));
+        assert!(summary.text.contains("Primary Request and Intent"));
+        // The meter's own reading still comes from the boundary.
+        assert!(contexts(&events).contains(&(1_445, None, crate::ContextSource::Compaction)));
+    }
+
+    #[test]
+    fn a_changed_summary_wording_records_no_summary_and_still_completes() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = parser.push_line(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":9000,"post_tokens":700,"preserved_segment":{"anchor_uuid":"a1"}}}"#,
+        );
+        events.extend(parser.push_line(
+            r#"{"type":"user","isSynthetic":true,"uuid":"a1","message":{"role":"user","content":"Earlier, in short: the user wanted a parser."},"parent_tool_use_id":null}"#,
+        ));
+        let found = compactions(&events);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, rein_protocol::CompactionTrigger::Auto);
+        assert_eq!(found[0].1, rein_protocol::CompactionStatus::Completed);
+        assert_eq!((found[0].2, found[0].3), (Some(9_000), Some(700)));
+        assert_eq!(found[0].4, None);
+    }
+
+    #[test]
+    fn a_boundary_followed_by_other_output_completes_without_a_summary() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = parser.push_line(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":9000}}"#,
+        );
+        assert!(
+            compactions(&events).is_empty(),
+            "it waits for the next line"
+        );
+        events.extend(parser.push_line(RESULT_WITH_WINDOW));
+        let found = compactions(&events);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].2, found[0].3, found[0].4.clone()),
+            (Some(9_000), None, None)
+        );
+    }
+
+    #[test]
+    fn a_failed_compaction_status_is_reported_with_its_reason() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = parser.push_line(
+            r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#,
+        );
+        events.extend(parser.push_line(
+            r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.","session_id":"s"}"#,
+        ));
+        let found = compactions(&events);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[1].1, rein_protocol::CompactionStatus::Failed);
+        assert_eq!(
+            found[1].5.as_deref(),
+            Some("Not enough messages to compact.")
+        );
     }
 
     fn contexts(events: &[HarnessEvent]) -> Vec<(u64, Option<u64>, crate::ContextSource)> {

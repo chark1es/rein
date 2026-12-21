@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MemoryPatch, MemoryRequest, ResponseBody } from "@/gen";
+import type { MemoryPatch, MemoryRequest, ResponseBody, ToolCall } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -37,9 +37,12 @@ vi.mock("@/lib/store/appStore", () => ({
 
 const screenSize = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }));
+// Not this desktop's own daemon: the Claude auto-memory question stays away.
+vi.mock("@/features/remote/ownDaemon", () => ({ useOwnDaemon: () => null }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { MemoryPage } from "./MemoryPage";
+import { type MemorySave, MemorySavedRow, memorySave } from "./MemorySavedRow";
 import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
 import {
   applyMemoryEvent,
@@ -121,7 +124,8 @@ describe("the Memory page", () => {
     const list = await screen.findByRole("list", { name: "In use" });
     const rows = within(list).getAllByRole("button");
     expect(rows[0]?.textContent).toContain("Prefers short answers with the command first");
-    expect(rows[0]?.textContent).toContain("Everywhere");
+    expect(rows[0]?.textContent).toContain("About you");
+    expect(rows[0]?.textContent).toContain("Preference");
     expect(
       within(list).getByText("Auth tests are flaky when the fixture clock is real"),
     ).toBeTruthy();
@@ -251,19 +255,21 @@ describe("a memory's detail", () => {
       }),
     ).toBeTruthy();
     expect(document.body.textContent).toContain("Saved by Claude Code");
-    expect(document.body.textContent).toContain("Experience");
+    expect(document.body.textContent).toContain("Lesson");
     expect(await screen.findByRole("heading", { name: "History" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Fix flaky auth test" }));
     expect(navigate).toHaveBeenCalledWith({ kind: "thread", threadId: "thr_a" });
   });
 
-  it("deletes after a confirmation that says thread history is untouched", async () => {
+  it("deletes after a confirmation that says threads keep what they were shown", async () => {
     await turnOn();
     render(<MemoryPage path="/memory/mem_04" />);
     await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     const confirm = await screen.findByRole("alertdialog");
-    expect(confirm.textContent).toContain("Thread history is not touched.");
+    expect(confirm.textContent).toContain(
+      "Threads that already received this note keep it in their history until they compact or start fresh.",
+    );
     fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(requests.some((request) => request.type === "delete")).toBe(true));
     expect(getMemoryState().missing.mem_04).toBe(true);
@@ -295,6 +301,187 @@ describe("a memory's detail", () => {
   });
 });
 
+describe("who holds a memory (ADR-243)", () => {
+  it("lists the live threads that were sent it and starts them fresh", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_01" />);
+    expect(await screen.findByRole("heading", { name: "Sent to 1 live thread" })).toBeTruthy();
+    const section = screen.getByRole("region", { name: "Sent to 1 live thread" });
+    expect(section.textContent).toContain("A thread");
+    expect(section.textContent).toContain(
+      "Threads that already received this note keep it in their history until they compact or start fresh.",
+    );
+    fireEvent.click(within(section).getByRole("button", { name: "Start 1 thread fresh" }));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "start_fresh")).toBe(true),
+    );
+    const started = requests.find((request) => request.type === "start_fresh");
+    expect(started).toEqual({ type: "start_fresh", thread_ids: ["thr_a"] });
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "Sent to 1 live thread" })).toBeNull(),
+    );
+  });
+
+  it("offers to start holders fresh from the delete and unpin dialogs", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_01" />);
+    await screen.findByRole("heading", { name: "Sent to 1 live thread" });
+    fireEvent.click(screen.getByRole("button", { name: "Unpin" }));
+    const unpin = await screen.findByRole("alertdialog");
+    expect(unpin.textContent).toContain("Unpin this memory?");
+    expect(unpin.textContent).toContain(
+      "keep it in their history until they compact or start fresh",
+    );
+    fireEvent.click(within(unpin).getByRole("button", { name: "Unpin and start 1 thread fresh" }));
+    await waitFor(() => expect(getMemoryState().items.mem_01?.pinned).toBe(false));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "start_fresh")).toBe(true),
+    );
+  });
+
+  it("deletes without a fresh-start offer when no live thread holds the note", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_04" />);
+    await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "deliveries")).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(within(confirm).queryByRole("button", { name: /start .* fresh/i })).toBeNull();
+  });
+});
+
+describe("model v2 labels and review (ADR-240)", () => {
+  it("labels kinds, who wrote a note and whether the person accepted it", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    const list = await screen.findByRole("list", { name: "In use" });
+    expect(list.textContent).toContain("Lesson");
+    expect(list.textContent).toContain("Written by you");
+    expect(list.textContent).toContain("Not accepted yet");
+    expect(list.textContent).toContain("Two versions");
+  });
+
+  it("accepts an agent's note from its detail", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_03" />);
+    await screen.findByRole("heading", {
+      name: "Auth tests are flaky when the fixture clock is real",
+    });
+    expect(document.body.textContent).toContain("An agent saved this note.");
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(getMemoryState().items.mem_03?.accepted).toBe(true));
+    expect(requests.some((request) => request.type === "accept")).toBe(true);
+  });
+
+  it("lists both sides of a conflict pair under Needs review and keeps one", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("radio", { name: /Needs review/ }));
+    const list = await screen.findByRole("list", { name: "Needs review" });
+    expect(list.textContent).toContain("Release builds use the nightly toolchain");
+    expect(list.textContent).toContain("Release builds use the stable toolchain");
+    cleanup();
+    render(<MemoryPage path="/memory/mem_12" />);
+    const pair = await screen.findByRole("region", { name: "Two versions" });
+    await waitFor(() => expect(pair.textContent).toContain("nightly"));
+    const keep = within(pair).getAllByRole("button", { name: "Keep this one" });
+    expect(keep).toHaveLength(2);
+    fireEvent.click(keep[0] as HTMLElement);
+    await waitFor(() => expect(getMemoryState().items.mem_12?.conflicts_with).toBeNull());
+    expect(requests).toContainEqual({ type: "resolve_conflict", keep: "mem_12" });
+    await waitFor(() => expect(getMemoryState().items.mem_11?.status).toBe("superseded"));
+  });
+
+  it("filters to notes that may be out of date", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("button", { name: "May be out of date" }));
+    await waitFor(() =>
+      expect(
+        requests.some((request) => request.type === "list" && request.filter?.out_of_date === true),
+      ).toBe(true),
+    );
+  });
+
+  it("never sends importance, priority or verification from the editor", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/Note/), { target: { value: "edited" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests.some((request) => request.type === "update")).toBe(true));
+    const update = requests.find((request) => request.type === "update");
+    const patch = update?.type === "update" ? update.patch : {};
+    for (const field of ["importance", "priority", "verification", "category"]) {
+      expect(Object.keys(patch)).not.toContain(field);
+    }
+  });
+});
+
+describe("the thread's saved-to-memory row", () => {
+  function remember(output: string): ToolCall {
+    return {
+      tool_call_id: "call_9",
+      name: "mcp__rein__memory_remember",
+      status: "completed",
+      summary: "",
+      input: { title: "Run the suite with make check", body: "b", kind: "convention" },
+      output,
+      started_at: new Date().toISOString(),
+      completed_at: new Date().toISOString(),
+    };
+  }
+
+  it("reads Saved to memory with the title, and Undo archives the note", async () => {
+    await turnOn();
+    const save = memorySave(
+      remember("Saved to memory: Run the suite with make check (m7k2q9a, mem_05)."),
+    );
+    expect(save).toEqual({
+      status: "active",
+      title: "Run the suite with make check",
+      id: "mem_05",
+    });
+    render(<MemorySavedRow save={save as MemorySave} />);
+    expect(screen.getByText("Saved to memory:")).toBeTruthy();
+    expect(screen.getByText("Run the suite with make check")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByText("Removed from memory:")).toBeTruthy();
+    expect(requests).toContainEqual({ type: "archive", id: "mem_05" });
+  });
+
+  it("reads the note's id from the end of the answer, not from its title", () => {
+    const save = memorySave(
+      remember("Saved to memory: Clear mem_cache before builds (m7k2q9a, mem_06)."),
+    );
+    expect(save?.id).toBe("mem_06");
+  });
+
+  it("leaves a suggestion, a duplicate or a running call to the plain row", () => {
+    const suggested = memorySave(
+      remember(
+        'Sent "Run the suite with make check" (m7k2q9a, mem_05) to the person for review; it is not used until they accept it.',
+      ),
+    );
+    expect(suggested?.status).toBe("suggested");
+    expect(
+      memorySave(remember("rein already has this note (m7k2q9a); nothing new was saved.")),
+    ).toBeNull();
+    expect(
+      memorySave({ ...remember("Saved to memory: x (m1, mem_05)."), status: "running" }),
+    ).toBeNull();
+    expect(
+      memorySave({ ...remember("Saved to memory: x (m1, mem_05)."), name: "Bash" }),
+    ).toBeNull();
+  });
+});
+
 describe("the thread's memory popover", () => {
   it("names what was sent, why and at what cost, and turns memory off for the thread", async () => {
     await turnOn();
@@ -309,6 +496,14 @@ describe("the thread's memory popover", () => {
     expect(document.body.textContent).toContain("Keywords: auth, flaky, fixture");
     expect(document.body.textContent).toContain("38 tokens");
     expect(document.body.textContent).toContain("Saved by this thread");
+    // Each note with its handle, and local feedback (ADR-243).
+    expect(document.body.textContent).toContain("mqqqq01");
+    const notRelevant = screen.getAllByRole("button", { name: "Not relevant" });
+    expect(notRelevant.length).toBeGreaterThan(0);
+    fireEvent.click(notRelevant[0] as HTMLElement);
+    await waitFor(() =>
+      expect(requests).toContainEqual({ type: "not_relevant", id: "mem_01", thread_id: "thr_a" }),
+    );
     fireEvent.click(screen.getByRole("switch", { name: "Use memory in this thread" }));
     expect(await screen.findByText(/This thread gets no memories/)).toBeTruthy();
   });
@@ -453,15 +648,9 @@ describe("reviewing a suggestion with edits", () => {
     );
   });
 
-  it("is refused with any field but the title and body, as the daemon refuses it", async () => {
+  it("is refused with a field a proposed change does not carry, as the daemon refuses it", async () => {
     await turnOn();
-    const patches: MemoryPatch[] = [
-      { category: "project" },
-      { tags: ["x"] },
-      { importance: 2 },
-      { priority: 1 },
-      { verification: "verified" },
-    ];
+    const patches: MemoryPatch[] = [{ local_only: true }];
     for (const patch of patches) {
       const reply = new Promise<ResponseBody>((resolve, reject) => {
         backend.handle(

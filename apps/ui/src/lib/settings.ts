@@ -14,6 +14,8 @@ import {
   LayersIcon,
   MessageSquareIcon,
   MicIcon,
+  RefreshCwIcon,
+  ScrollTextIcon,
   ServerIcon,
   SettingsIcon,
   Share2Icon,
@@ -48,7 +50,9 @@ export type SettingsSectionKey =
   | "providers"
   | "resume"
   | "forges"
+  | "instructions"
   | "memory"
+  | "sync"
   | "secrets"
   | "labs"
   | "account"
@@ -76,7 +80,9 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "providers", icon: LayersIcon, group: "Machines" },
   { key: "resume", icon: TimerIcon, group: "Machines" },
   { key: "forges", icon: GitPullRequestIcon, group: "Machines" },
+  { key: "instructions", icon: ScrollTextIcon, group: "Machines" },
   { key: "memory", icon: BookMarkedIcon, group: "Machines" },
+  { key: "sync", icon: RefreshCwIcon, group: "Machines" },
   { key: "secrets", icon: KeyRoundIcon, group: "Machines" },
   { key: "labs", icon: FlaskConicalIcon, group: "Machines" },
   { key: "account", icon: UserIcon, group: "Account" },

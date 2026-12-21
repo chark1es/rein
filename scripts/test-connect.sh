@@ -164,7 +164,12 @@ echo "--- starting postgres:17 on 127.0.0.1:${REIN_PG_PORT}"
 export REIN_TEST_DATABASE_URL="postgres://${REIN_PG_USER}:${REIN_PG_PASSWORD}@127.0.0.1:${REIN_PG_PORT}/${REIN_PG_DATABASE}"
 
 echo "--- running Postgres integration tests"
-cargo test -p rein-connect --test postgres --test skills --test mcp_sync -- --ignored --test-threads=1
+cargo test -p rein-connect --test postgres --test skills --test mcp_sync --test vault_sync -- --ignored --test-threads=1
+
+# The daemon's vault task against the real relay: seal, push, pull and open
+# every kind of record on a second daemon (final council C P0-1).
+echo "--- running the daemon <-> rein-connect vault end-to-end test"
+cargo test -p rein-daemon --lib vault::worker::relay_tests -- --ignored --test-threads=1
 
 if [[ "$ORBITID" == "1" ]]; then
   build_orbitid

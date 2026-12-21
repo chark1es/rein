@@ -4039,6 +4039,17 @@ dl.q-tool-io-in {
 }
 /* The fill is the track's full width, slid left so only --ctx-fill of it
    shows (at least 2 px): transform moves on the compositor, width did not. */
+/* Where the harness compacts by itself (ADR-245): a hairline across the
+   track at that share of the window. */
+.q-ctxbar .q-ctxtick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--ctx-tick, 100%);
+  width: 1px;
+  background: var(--fg-2);
+  opacity: 0.7;
+}
 .q-ctxbar i {
   display: block;
   height: 100%;

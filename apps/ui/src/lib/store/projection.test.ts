@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { ToolCall, Usage } from "@/gen";
+import type { CompactionRecord, ToolCall, Usage } from "@/gen";
 
 import {
   createThreadLog,
@@ -34,6 +34,88 @@ const TOOL: ToolCall = {
   started_at: "2026-01-01T00:00:00.000Z",
   completed_at: null,
 };
+
+const COMPACTION: CompactionRecord = {
+  id: "cp_1",
+  thread_id: "t1",
+  supersedes: null,
+  owner: "harness",
+  harness: "codex",
+  trigger: "auto",
+  status: "running",
+  turn_id: "turn_1",
+  pre_tokens: 69_000,
+  post_tokens: null,
+  covers: null,
+  native_summary: null,
+  checkpoint: null,
+  error: null,
+  started_at: "2026-01-01T00:00:01.000Z",
+  ended_at: null,
+};
+
+describe("compaction records (ADR-245)", () => {
+  it("puts a record in its turn's work log, and an update replaces it there", () => {
+    let log = createThreadLog();
+    log = foldEvent(log, {
+      type: "turn_started",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      started_at: "2026-01-01T00:00:00.000Z",
+    });
+    log = foldEvent(log, {
+      type: "compaction_recorded",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      record: COMPACTION,
+    });
+    log = foldEvent(log, {
+      type: "compaction_updated",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      record: { ...COMPACTION, status: "completed", post_tokens: 2_388 },
+    });
+    expect(log.turns).toHaveLength(1);
+    const items = log.turns[0]?.items ?? [];
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "compaction",
+      itemId: "compaction:cp_1",
+      record: { status: "completed", post_tokens: 2_388 },
+    });
+  });
+
+  it("gives a compaction between turns a quiet row of its own, once", () => {
+    let log = createThreadLog();
+    const rein = { ...COMPACTION, id: "cp_2", owner: "rein" as const, turn_id: null };
+    log = foldEvent(log, { type: "compaction_recorded", thread_id: "t1", record: rein });
+    log = foldEvent(log, { type: "compaction_recorded", thread_id: "t1", record: rein });
+    expect(log.turns).toHaveLength(1);
+    expect(log.turns[0]?.divider).toBe(true);
+    expect(log.turns[0]?.items[0]?.kind).toBe("compaction");
+  });
+
+  it("reads a turn id of null (as an older daemon wrote it) as no turn, on a full and a partial log", () => {
+    const rein = { ...COMPACTION, id: "cp_3", owner: "rein" as const, turn_id: null };
+    // What the wire carried before the field was left out: `null`.
+    const recorded = {
+      type: "compaction_recorded",
+      thread_id: "t1",
+      turn_id: null,
+      record: rein,
+    } as unknown as Parameters<typeof foldEvent>[1];
+    for (const start of [createThreadLog(), { ...createThreadLog(), earlier: 40 }]) {
+      const log = foldEvent(start, recorded);
+      expect(log.turns).toHaveLength(1);
+      expect(log.turns[0]?.divider).toBe(true);
+      expect(log.turns[0]?.status).toBe("completed");
+      expect(log.turns[0]?.items[0]?.kind).toBe("compaction");
+      // No running row with a null id for the stream to trip over.
+      expect(() => log.turns.filter(isRealTurn)).not.toThrow();
+      expect(log.turns.filter(isRealTurn)).toHaveLength(0);
+    }
+  });
+});
 
 describe("foldEvent", () => {
   it("keeps a guest message out of the transcript until the owner sends it", () => {

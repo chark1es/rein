@@ -35,6 +35,7 @@ mod blob;
 pub mod browser;
 mod client;
 mod common;
+pub mod compaction;
 pub mod computer_name;
 pub mod connect;
 pub mod devices;
@@ -49,6 +50,7 @@ mod host_load;
 mod host_update;
 mod ids;
 pub mod import;
+pub mod instructions;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
@@ -56,6 +58,8 @@ pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
+pub mod memory_identity;
+pub mod memory_text;
 mod notifications;
 pub mod project_config;
 pub mod projects;
@@ -71,6 +75,8 @@ mod terminal;
 mod text_generation;
 mod transport;
 mod usage;
+pub mod vault_status;
+pub mod vault_sync;
 pub mod workflows;
 mod worktrees;
 
@@ -106,6 +112,13 @@ pub use common::{
     ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
     ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnControls, TurnStatus,
     Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+};
+pub use compaction::{
+    CHECKPOINT_SCHEMA, Checkpoint, CheckpointError, CheckpointFile, CheckpointFileRole,
+    CheckpointPending, CheckpointPlan, CheckpointPr, CheckpointStep, CheckpointText,
+    CheckpointWorkflow, CompactionCovers, CompactionOwner, CompactionRecord, CompactionSettings,
+    CompactionStatus, CompactionTrigger, NATIVE_SUMMARY_MAX_BYTES, NativeSummary,
+    NativeSummarySource,
 };
 pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
@@ -162,6 +175,13 @@ pub use import::{
     migrated_claim_key, path_keyed_source_fingerprint, path_keyed_source_key,
     path_keyed_source_size, path_source_key, source_key,
 };
+pub use instructions::{
+    EffectiveInstructions, INSTRUCTION_LAYER_MAX_BYTES, INSTRUCTION_LAYERS_TOTAL_MAX_BYTES,
+    InstructionBlock, InstructionBlockState, InstructionChannel, InstructionLayer,
+    InstructionLayerRef, InstructionMergedLayer, InstructionProject, InstructionPutOutcome,
+    InstructionRefusal, InstructionRevision, InstructionSecretKind, InstructionSource,
+    InstructionsRequest, ThreadInstructionStatus, ThreadInstructions,
+};
 pub use issues::*;
 pub use local_servers::{
     LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
@@ -184,12 +204,22 @@ pub use mcp_sync::{
     McpSyncStatus,
 };
 pub use memory::{
-    Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,
-    MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection, MemoryOrigin,
-    MemoryPage, MemoryPatch, MemoryProject, MemoryProposal, MemoryRequest, MemoryReviewDecision,
-    MemoryRevision, MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings,
-    MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView,
+    Memory, MemoryAuthor, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDeliveries,
+    MemoryDelivery, MemoryDeliveryThread, MemoryDraft, MemoryExport, MemoryExportRevision,
+    MemoryFilter, MemoryId, MemoryInjection, MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch,
+    MemoryProject, MemoryProposal, MemoryRequest, MemoryReviewDecision, MemoryRevision,
+    MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings, MemorySettingsUpdate,
+    MemorySettingsView, MemoryStartedFresh, MemoryStats, MemoryStatus, MemoryThreadView,
     MemoryTier, MemoryVerification,
+};
+pub use memory_identity::{
+    MemoryProjectAction, MemoryProjectHint, MemoryProjectHintKind, MemoryProjectIdentity,
+    MemoryProjectOutcome,
+};
+pub use memory_text::{
+    MemoryExportFile, MemoryImportReport, MemoryImportSource, MemoryMarkdown, MemoryMarkdownApply,
+    MemoryMarkdownError, MemoryMarkdownErrorCode, MemoryPreview, MemoryPreviewItem,
+    MemoryPreviewSkip, MemoryTextAction, MemoryTextOutcome,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{

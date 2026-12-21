@@ -1,21 +1,56 @@
-//! FTS5 query building.
+//! FTS5 query building (ADR-241).
 //!
 //! The person's (or an agent's, or a prompt's) words never reach FTS5 as
 //! syntax. Each word becomes a double-quoted string term, so `NEAR`, `OR`,
 //! `*`, `:` column filters, `^` and parentheses are searched for as text or
 //! dropped, and an unbalanced quote cannot break the statement.
+//!
+//! Retrieval asks the word index twice: every term (AND) first, then any
+//! term (OR) for what the AND query missed. An identifier is one term with
+//! two spellings, its joined form or all its parts: `MemoryStore` searches
+//! `("memorystore" OR ("memory" AND "store"))`, so it finds a note that says
+//! "memory store" and one that names `memory_store`.
+
+use crate::tokens::Term;
+
+/// `value` as one FTS5 string.
+pub fn quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+/// One term as an FTS5 expression: a word, or an identifier's joined form
+/// or all of its parts.
+pub fn atom(term: &Term) -> String {
+    if term.parts.len() < 2 {
+        return quote(&term.joined);
+    }
+    let parts: Vec<String> = term.parts.iter().map(|part| quote(part)).collect();
+    format!("({} OR ({}))", quote(&term.joined), parts.join(" AND "))
+}
+
+/// Every term must match.
+pub fn and_expression(terms: &[Term]) -> Option<String> {
+    (!terms.is_empty()).then(|| terms.iter().map(atom).collect::<Vec<_>>().join(" AND "))
+}
+
+/// Any term may match.
+pub fn or_expression(terms: &[Term]) -> Option<String> {
+    (!terms.is_empty()).then(|| terms.iter().map(atom).collect::<Vec<_>>().join(" OR "))
+}
+
+/// The trigram list's query: any of the identifier-like terms, as
+/// substrings. Trigram terms need at least 3 characters.
+pub fn trigram_expression(terms: &[String]) -> Option<String> {
+    let quoted: Vec<String> = terms
+        .iter()
+        .filter(|term| term.chars().count() >= 3)
+        .map(|term| quote(term))
+        .collect();
+    (!quoted.is_empty()).then(|| quoted.join(" OR "))
+}
 
 /// Most terms one query uses.
 pub const MAX_TERMS: usize = 24;
-
-/// Words too common to tell memories apart.
-const STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from", "has",
-    "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "no", "not", "of", "on",
-    "or", "our", "please", "so", "that", "the", "their", "then", "there", "these", "this", "to",
-    "us", "was", "we", "what", "when", "where", "which", "who", "why", "will", "with", "you",
-    "your",
-];
 
 /// A query ready for `MATCH`, and the words it searches for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +69,7 @@ pub fn build_query(text: &str) -> Option<FtsQuery> {
     let mut terms: Vec<String> = Vec::new();
     for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
         let word = word.to_lowercase();
-        if word.chars().count() < 2 || STOP_WORDS.contains(&word.as_str()) {
+        if word.chars().count() < 2 || crate::tokens::is_stop_word(&word) {
             continue;
         }
         // Long runs (hashes, pasted blobs) only cost time.
@@ -97,6 +132,24 @@ fn stem_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifiers_search_either_spelling() {
+        let terms = crate::tokens::split("MemoryStore flaky");
+        assert_eq!(
+            and_expression(&terms).unwrap(),
+            "(\"memorystore\" OR (\"memory\" AND \"store\")) AND \"flaky\""
+        );
+        assert_eq!(
+            or_expression(&terms).unwrap(),
+            "(\"memorystore\" OR (\"memory\" AND \"store\")) OR \"flaky\""
+        );
+        assert_eq!(and_expression(&[]), None);
+        assert_eq!(
+            trigram_expression(&["store.rs".into(), "ab".into(), "a\"b\"c".into()]).unwrap(),
+            "\"store.rs\" OR \"a\"\"b\"\"c\""
+        );
+    }
 
     #[test]
     fn words_become_quoted_or_terms() {

@@ -1,7 +1,7 @@
 //! Memory requests and the transient change stream (ADR-085).
 //!
-//! While Settings → Labs → Memory is off, only the settings, stats, export and
-//! delete-all requests are answered; everything else is the "memory is off"
+//! While Settings → Labs → Memory is off, only the settings, stats, the
+//! exports and delete-all requests are answered; everything else is the "memory is off"
 //! error. Changes travel as transient `MemoryChanged` frames on
 //! [`Topic::Memory`]; a client that reconnects re-reads what it shows.
 
@@ -111,6 +111,14 @@ pub(super) async fn handle(
                     None => ResponseBody::MemoryDeleted { count: 1 },
                 })
         }
+        MemoryRequest::Accept { id } => memory
+            .accept(&id)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::ResolveConflict { keep } => memory
+            .resolve_conflict(&keep)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
         MemoryRequest::Thread { thread_id } => memory
             .thread_view(&thread_id)
             .await
@@ -155,6 +163,39 @@ pub(super) async fn handle(
             .delete_all(scope)
             .await
             .map(|count| ResponseBody::MemoryDeleted { count }),
+        // Delivery (ADR-243): who holds a note, and taking it back out.
+        MemoryRequest::Deliveries { id } => {
+            let shown = rein_memory::withdraw::deliveries(memory.store(), &id)
+                .await
+                .map_err(crate::memory::proto)?;
+            let threads = conn.state.manager.memory_holders(shown).await;
+            Ok(ResponseBody::MemoryDeliveries {
+                deliveries: rein_protocol::MemoryDeliveries { id, threads },
+            })
+        }
+        MemoryRequest::StartFresh { thread_ids } => Ok(ResponseBody::MemoryStartedFresh {
+            result: conn.state.manager.start_fresh(&thread_ids).await,
+        }),
+        MemoryRequest::NotRelevant { id, thread_id: _ } => {
+            rein_memory::withdraw::not_relevant(memory.store(), &id)
+                .await
+                .map_err(crate::memory::proto)?;
+            Ok(ResponseBody::MemoryFeedback { id })
+        }
+        MemoryRequest::Project { action } => {
+            let (editable, can_write) = reach(conn);
+            let outcome = memory.project_action(action, editable, can_write).await;
+            // A link, merge or split can change which project's
+            // instructions a folder gets.
+            conn.state.instructions.forget_projects();
+            outcome.map(|outcome| ResponseBody::MemoryProject { outcome })
+        }
+        // Memory as text (ADR-240): Markdown, export and import, Try a
+        // prompt. Export answers while memory is off, like the JSON one.
+        MemoryRequest::Text { action } => memory
+            .text(action)
+            .await
+            .map(|outcome| ResponseBody::MemoryText { outcome }),
     }
 }
 

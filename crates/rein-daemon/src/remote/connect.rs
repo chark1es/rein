@@ -2103,6 +2103,56 @@ impl rein_mcp::sync::McpSyncApi for ConnectClient {
     }
 }
 
+/// The vault's way out to rein-connect (ADR-249): one authorized request as
+/// one Connect session, and that session's account. Kept here because it
+/// needs the session-scoped token handling; the vault worker owns the rest.
+impl ConnectClient {
+    /// `(connect_url, user_id, device_id)` of `session`, while it is the one
+    /// signed in.
+    pub(crate) fn vault_account(&self, session: &str) -> Option<(String, String, String)> {
+        let credentials = self.credentials_of(session).ok()?;
+        Some((
+            credentials.connect_url.clone(),
+            credentials.user_id.clone(),
+            credentials.device_id.clone(),
+        ))
+    }
+
+    /// Sends one `/v1/vault/*` request as `session` and returns the answer
+    /// whatever its status; the vault client reads it.
+    pub(crate) async fn vault_send(
+        &self,
+        session: &str,
+        request: rein_vault::client::VaultRequest,
+    ) -> std::result::Result<rein_vault::client::VaultResponse, rein_vault::client::ClientError>
+    {
+        let method = match request.method {
+            rein_vault::client::Method::Get => Method::GET,
+            rein_vault::client::Method::Post => Method::POST,
+            rein_vault::client::Method::Put => Method::PUT,
+        };
+        let response = self
+            .authorized_as(
+                session,
+                method,
+                request.path,
+                request.body,
+                &request.headers,
+            )
+            .await
+            .map_err(|error| rein_vault::client::ClientError::Unreachable(error.to_string()))?;
+        let status = response.status().as_u16();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| rein_vault::client::ClientError::Unreachable(error.to_string()))?;
+        Ok(rein_vault::client::VaultResponse {
+            status,
+            body: body.to_vec(),
+        })
+    }
+}
+
 /// The name a computer signs in under when no `--name` was given (ADR-141):
 /// the one a person gave it, or else its host name, the Windows computer's
 /// inside WSL, as before computer names. A WSL distribution's name is the

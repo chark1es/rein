@@ -52,6 +52,8 @@ in the [root README](../README.md).
   across projects and computers (Labs).
 - [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
+- [compaction.md](compaction.md): compaction records, the checkpoint rein keeps of what a
+  compaction loses, and Compact now.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
 - [opencode.md](opencode.md): how rein runs OpenCode, catches up after a dropped event stream,
   and decides when an OpenCode turn has ended.
@@ -76,6 +78,8 @@ in the [root README](../README.md).
   file references that open in rein.
 - [notifications.md](notifications.md): desktop and browser notifications, and when they stay
   quiet.
+- [instructions.md](instructions.md): your own instructions for every harness, for all projects
+  and per project, and what each harness receives.
 - [memory.md](memory.md): cross-harness memory (Labs, off by default).
 
 ## Phone and connectivity
@@ -88,6 +92,8 @@ in the [root README](../README.md).
   without a store build, the fingerprint, publishing and rollback.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device
   and a daemon, and what the relay can see.
+- [sync-vault.md](sync-vault.md): the end-to-end-encrypted vault that memory, projects and
+  instructions sync over: the account vault key, how it reaches each computer, and the relay.
 
 ## Integrations
 

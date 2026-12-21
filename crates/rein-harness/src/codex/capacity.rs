@@ -305,15 +305,16 @@ pub(super) fn spawn(links: Links, retry: Retry) {
                 .await;
             return;
         }
-        match request(
-            &links,
-            "turn/start",
-            retry.params.clone(),
-            REQUEST_TIMEOUT,
-            true,
-        )
-        .await
-        {
+        // The retry repeats the failed turn's settings, a held instruction
+        // set included: checked against the live secrets now, at this
+        // write (council A2). A set that holds a value registered since is
+        // left out, and the next turn carries the clean block instead.
+        let mut params = retry.params.clone();
+        let guard = lock(&links.shared).instruction_guard.clone();
+        if super::instructions::withhold_held_context(&mut params, guard.as_ref()) {
+            lock(&links.shared).instructions_due = true;
+        }
+        match request(&links, "turn/start", params, REQUEST_TIMEOUT, true).await {
             Ok(Some(result)) => {
                 if let Some(turn_id) = result["turn"]["id"].as_str() {
                     adopt(&links, &retry, turn_id.to_owned()).await;

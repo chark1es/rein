@@ -76,6 +76,12 @@ only fail after the switch, so it is not listed.
    it and its countdown leaves the sidebar and the phone inbox. An armed
    auto-resume still refuses the switch, because it owns a prompt.
 
+Switching back to a harness the thread used before starts a fresh conversation there too: step 2
+cleared that harness's resume id, so rein never resumes a conversation another harness has moved
+past (DL-45; a regression test covers A→B→A). The fresh session is a rein compaction: it is recorded
+in the timeline (trigger *harness switch*), and with Settings → Labs → Compaction checkpoints on it
+carries the checkpoint ahead of the history ([compaction.md](compaction.md)).
+
 The thread's sidebar row keeps the providers it used before as a small stack behind its harness
 logo ([thread-extras.md](thread-extras.md#thread-rows)). Moving a thread to another project uses the
 same fresh-session handoff ([thread-extras.md](thread-extras.md#move-to-project)).

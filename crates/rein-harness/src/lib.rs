@@ -42,6 +42,7 @@ mod controls;
 mod fake;
 mod goals;
 mod homes;
+pub mod instruction_channel;
 pub mod models;
 pub mod native_transcript;
 mod opencode;
@@ -77,8 +78,9 @@ pub use attachments::{AttachmentClass, AttachmentDelivery, media_type, path_line
 pub use claude_code::{
     CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser,
     ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
-    ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_GATEWAY_MODEL_DISCOVERY, ENV_MCP_AUTH_TOKEN,
-    ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL, LimitSignal, TurnReport,
+    ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_DISABLE_AUTO_MEMORY, ENV_GATEWAY_MODEL_DISCOVERY,
+    ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL,
+    ENV_SYSTEM_PROMPT_SNAPSHOT_OFF, LimitSignal, MIN_SNAPSHOT_OFF_VERSION, TurnReport,
     build_user_frame, detect_claude, detect_limit, parse_reset_time, state_for_tool, tool_paths,
     tool_summary,
 };
@@ -91,11 +93,12 @@ pub use fake::{
     ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
     FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
     RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
-    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StartSpec,
-    SteerCount, SuggestionGates, test_spec,
+    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
+    StableInstructionsLog, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
+pub use instruction_channel::{InstructionChannelKind, instruction_channel_kind};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
@@ -104,6 +107,18 @@ pub use opencode::{
 };
 pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use registry::{HarnessRegistry, builtin_adapters};
+
+/// The focus of a `/compact` prompt (ADR-245): `Some("")` for a bare
+/// `/compact`, `Some(focus)` with one, and `None` for any other text. Codex
+/// and OpenCode answer it with their own compaction call instead of a turn;
+/// Claude Code takes it as a prompt.
+pub fn compact_command(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/compact")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some(rest.trim())
+}
 
 /// How a harness kind drops rewound turns from its own history.
 ///
@@ -219,16 +234,26 @@ pub struct SessionSpec {
     /// turns (Codex) restores that configuration on a resumed conversation
     /// only when this is set. A fresh session ignores it.
     pub effort_named: bool,
-    /// Text the harness should keep as session-level instructions, beside
-    /// its own system prompt, when it has such a channel
-    /// ([`HarnessCapabilities::session_instructions`]).
+    /// rein's memory block (ADR-087), kept beside the harness's own system
+    /// prompt when the harness has such a channel (Claude Code).
     ///
-    /// rein's memory block (ADR-087) is the only writer. It is untrusted data
-    /// framed as such, never a command, and an adapter must not put it in
-    /// argv: Claude Code reads it from a `0600` temp file. An adapter without
-    /// the channel ignores it; the daemon then sends the block with the first
-    /// prompt instead.
+    /// It is untrusted data framed as such, never a command, and an adapter
+    /// must not put it in argv: Claude Code reads it from a `0600` temp
+    /// file. An adapter without the channel ignores it; the daemon then
+    /// sends the block with the first prompt instead.
     pub session_instructions: Option<String>,
+    /// The person's instruction layers and rein core, composed by the daemon
+    /// (ADR-242), for the harness's own instruction channel.
+    ///
+    /// Claude Code always gets one and appends it to its system prompt. Any
+    /// other adapter gets one only when it carries content or its
+    /// conversation already holds one (DL-56), and hands it to its harness's
+    /// own channel when the live session has one ([`instruction_channel`],
+    /// ADR-244). With `None`, or without a channel, it changes nothing,
+    /// answers `false` from
+    /// [`HarnessSession::instruction_channel_applied`], and the daemon sends
+    /// the block in a user message instead. Never put it in argv.
+    pub stable_instructions: Option<StableInstructions>,
     /// The gate for suggested next prompts (ADR-143), when this session may
     /// make them.
     ///
@@ -237,6 +262,71 @@ pub struct SessionSpec {
     /// before, without suggestions. The adapter asks the gate before each
     /// request it would spend on one.
     pub prompt_suggestions: Option<PromptSuggestions>,
+}
+
+/// The composed instruction block for a session (ADR-242).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StableInstructions {
+    /// The block: the person's layers, then rein core.
+    pub text: String,
+    /// Its fingerprint, which [`HarnessEvent::InstructionsDelivered`] names.
+    pub fp: String,
+}
+
+/// The daemon's live-secret check for instruction text an adapter is about
+/// to send (ADR-244, council A2): answers whether `text` holds a value rein
+/// holds now (a secret card, an agent's 1Password value). A block is checked
+/// for patterns when it is composed, but a value can be registered after
+/// that; an adapter that keeps a block and sends it later (Codex's set due
+/// after a compaction, a refused set's re-send in the message, a capacity
+/// retry's repeat) asks this at each write and withholds a block it flags.
+#[derive(Clone)]
+pub struct InstructionGuard(std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl InstructionGuard {
+    /// A guard over the daemon's check.
+    pub fn new(holds_secret: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(holds_secret))
+    }
+
+    /// Whether `text` holds a live secret now.
+    pub fn holds_secret(&self, text: &str) -> bool {
+        (self.0)(text)
+    }
+}
+
+impl std::fmt::Debug for InstructionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InstructionGuard")
+    }
+}
+
+/// What a live channel did with a block handed to it mid-session
+/// ([`HarnessSession::refresh_instructions`], ADR-244).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstructionRefresh {
+    /// Nothing: the block is the one the channel holds, the channel cannot
+    /// change mid-session, or the change failed and the old block stands.
+    Unchanged,
+    /// The conversation holds the changed block now (OpenCode's entry was
+    /// put again), later than anything rein sent before.
+    Delivered,
+    /// The channel holds the changed block and sends it with the next turn
+    /// that carries a set (Codex). Nothing reached the conversation yet: the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] when it goes,
+    /// and a turn that never carries it (a `/compact`, a start that failed,
+    /// a cancelled write, a restart) leaves the earlier delivery standing.
+    Staged,
+}
+
+/// How a harness took the instruction block (ADR-242).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionsVia {
+    /// Through the harness's own instruction channel.
+    Channel,
+    /// In a user message.
+    Inband,
 }
 
 /// One message from the user or daemon to the harness.
@@ -533,6 +623,45 @@ pub enum HarnessEvent {
     NativeHistoryRejected {
         /// What the provider said.
         message: String,
+    },
+    /// The harness compacted, or is compacting, the conversation in place
+    /// (ADR-245).
+    ///
+    /// `Running` when it starts, then one end: `Completed`, `Failed` or
+    /// `Stopped`. An adapter that only sees the end sends the end alone. The
+    /// daemon journals a compaction record for it, builds rein's checkpoint
+    /// and, once it completes, treats every in-band block the conversation
+    /// held as possibly gone (DL-61). The context meter keeps its own
+    /// [`ContextSource::Compaction`] reading.
+    Compaction {
+        /// What started it, as far as the harness said; `Auto` when it did
+        /// not (the daemon knows a `/compact` it sent).
+        trigger: rein_protocol::CompactionTrigger,
+        /// Where it is.
+        phase: rein_protocol::CompactionStatus,
+        /// Tokens before, when the harness said.
+        #[serde(default)]
+        pre_tokens: Option<u64>,
+        /// Tokens after, when the harness said.
+        #[serde(default)]
+        post_tokens: Option<u64>,
+        /// The harness's own summary, when it showed one and it read as one
+        /// (a changed format gives `None`, never a failure).
+        #[serde(default)]
+        native_summary: Option<rein_protocol::NativeSummary>,
+        /// Why it failed, when it did.
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The adapter delivered an instruction block by itself (ADR-242): its
+    /// own channel took it, or it re-sent a refused turn with the block in
+    /// the message. The daemon records it for the conversation, so a later
+    /// change is sent as a replacement.
+    InstructionsDelivered {
+        /// The block's fingerprint ([`StableInstructions::fp`]).
+        fp: String,
+        /// How it went.
+        via: InstructionsVia,
     },
     /// A transport, protocol or harness failure.
     ///
@@ -1021,14 +1150,105 @@ pub trait HarnessSession: Send {
         self.send(input).await
     }
 
-    /// Whether this session's harness received
-    /// [`SessionSpec::session_instructions`].
+    /// Whether this live session's harness took its instructions
+    /// ([`SessionSpec::stable_instructions`], and the memory block beside
+    /// them) through its own channel (ADR-242).
     ///
-    /// An adapter that could not hand them over (Claude Code's instructions
-    /// file could not be written) starts anyway and answers `false`, so the
-    /// daemon counts a failed injection and sends the block with the first
-    /// prompt instead. Adapters without the channel keep the default.
-    fn session_instructions_applied(&self) -> bool {
+    /// Answered per session, never per harness kind: the daemon decides
+    /// from this alone whether the block must go in a user message. An
+    /// adapter that could not hand them over (Claude Code's instructions
+    /// file could not be written) starts anyway and answers `false`.
+    /// Adapters without a channel keep the default.
+    ///
+    /// A channel that carries the block with the session's next request
+    /// (Codex's `additionalContext` goes with the first turn) answers `true`
+    /// from the start, and `false` once the harness refused it (ADR-244).
+    fn instruction_channel_applied(&self) -> bool {
+        false
+    }
+
+    /// Whether the block this session's channel took replaced whatever its
+    /// provider conversation held before, so a resumed conversation holds the
+    /// launch block too (ADR-244).
+    ///
+    /// Codex's set says it supersedes the earlier one, OpenCode's entry is
+    /// put again and Antigravity's resume value replaces the old one. Claude
+    /// Code's resumed conversation replays the system prompt its first
+    /// request recorded, so it keeps the default; what replaces that record
+    /// for Claude is [`Self::system_prompt_snapshot_off`], and the daemon
+    /// reads the two together when it records a launch. Only meaningful
+    /// while [`Self::instruction_channel_applied`] is `true`.
+    fn instruction_channel_replaces(&self) -> bool {
+        false
+    }
+
+    /// Whether the launch block reaches the conversation only with the
+    /// session's first turn that carries a set, not at the launch itself
+    /// (Codex's `additionalContext`, council A5 round 3). The daemon then
+    /// records the launch as staged and counts it delivered only when the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] for the turn
+    /// Codex accepted: a `/compact` first, a turn that fails to start or a
+    /// restart leave the conversation on what it held before. Only
+    /// meaningful while [`Self::instruction_channel_applied`] is `true`.
+    fn instruction_channel_staged(&self) -> bool {
+        false
+    }
+
+    /// Hands the live session the instruction block as it stands now, before
+    /// a prompt (ADR-244). A channel that re-sends its block later (Codex's
+    /// set after a compaction, or a refused set's re-send in the message)
+    /// sends this one, never a block that was since edited, deleted or found
+    /// to hold a secret. A channel that can change mid-session puts a
+    /// changed block there itself: Codex sends a new set with the next turn,
+    /// OpenCode puts the entry again.
+    ///
+    /// Answers [`InstructionRefresh::Delivered`] when the channel put a
+    /// **changed** block in the conversation now, later than anything rein
+    /// sent before and saying it supersedes the earlier block; the daemon
+    /// then records the conversation as holding it.
+    /// [`InstructionRefresh::Staged`] says the channel holds the change but
+    /// sends it only with a later turn: the daemon records nothing until the
+    /// adapter reports [`HarnessEvent::InstructionsDelivered`] for it.
+    /// Adapters whose channel is fixed for the process (Claude Code's append,
+    /// an ACP agent's session field) keep the default, and the daemon's
+    /// in-message update carries the change.
+    async fn refresh_instructions(&mut self, block: &StableInstructions) -> InstructionRefresh {
+        let _ = block;
+        InstructionRefresh::Unchanged
+    }
+
+    /// Hands the session the daemon's live-secret check (council A2). An
+    /// adapter that keeps an instruction block and writes it later asks it at
+    /// every write of that block and withholds one it flags; the daemon's
+    /// next composition leaves the value out and hands over a clean block.
+    /// Adapters that send nothing on their own keep the default.
+    fn guard_instructions(&mut self, guard: InstructionGuard) {
+        let _ = guard;
+    }
+
+    /// Whether this session was asked to resume a provider conversation and
+    /// opened a new one instead (a generic ACP agent that can neither load
+    /// nor resume starts over). The daemon then treats the conversation as
+    /// fresh: nothing the old one was given reaches the new one.
+    fn opened_new_conversation(&self) -> bool {
+        false
+    }
+
+    /// Whether this session was started with Claude Code's
+    /// `--system-prompt-snapshot off` (ADR-243), so its conversation runs on
+    /// this launch's instructions instead of the ones it first recorded.
+    /// Only the Claude adapter answers `true`, and only when asked to
+    /// ([`ENV_SYSTEM_PROMPT_SNAPSHOT_OFF`]) on a CLI new enough for it.
+    fn system_prompt_snapshot_off(&self) -> bool {
+        false
+    }
+
+    /// Whether a `/compact` prompt makes this session compact its own
+    /// conversation in place, so a prompt the provider refused as too long
+    /// can go again on the same session after it (ADR-245, DESIGN §5.1).
+    /// Only Claude Code answers `true`; every other adapter recovers from a
+    /// full context with a fresh session (ADR-177).
+    fn compacts_on_overflow(&self) -> bool {
         false
     }
 
@@ -1248,9 +1468,6 @@ impl InstanceSnapshot {
 pub struct HarnessCapabilities {
     /// How the adapter takes a follow-up, refined by the live session.
     pub steer: rein_protocol::SteerMode,
-    /// The adapter delivers [`SessionSpec::session_instructions`] through the
-    /// harness's own session instructions (ADR-087).
-    pub session_instructions: bool,
 }
 
 /// What one harness adapter can do beyond the common trait.
@@ -1265,12 +1482,6 @@ pub fn capabilities(kind: HarnessKind) -> HarnessCapabilities {
             }
             HarnessKind::Acp | HarnessKind::Antigravity => SteerMode::Restart,
         },
-        // Claude Code appends a file to its system prompt
-        // (`--append-system-prompt-file`, checked against 2.1.333). Codex's
-        // `developer_instructions` and OpenCode's prompt `system` field are
-        // Phase 3; ACP has no such channel. Everyone else gets the memory
-        // block in front of the prompt.
-        session_instructions: matches!(kind, HarnessKind::ClaudeCode),
     }
 }
 
@@ -1474,6 +1685,17 @@ pub trait Harness: Send + Sync {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+
+    #[test]
+    fn a_compact_command_is_read_with_its_focus_and_nothing_else_is() {
+        assert_eq!(compact_command("/compact"), Some(""));
+        assert_eq!(
+            compact_command("  /compact  keep the plan "),
+            Some("keep the plan")
+        );
+        assert_eq!(compact_command("/compacted"), None);
+        assert_eq!(compact_command("please /compact"), None);
+    }
 
     #[test]
     fn steering_distinguishes_native_input_from_restarting() {

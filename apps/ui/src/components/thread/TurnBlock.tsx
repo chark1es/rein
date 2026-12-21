@@ -45,6 +45,7 @@ import { harnessUpdateWait, localizeThreadError } from "@/lib/threadErrors";
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
+import { CompactionRow } from "./CompactionRow";
 import { Markdown } from "./Markdown";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
 import { MessageThreadContext } from "./MessageMedia";
@@ -415,6 +416,8 @@ const Item = memo(function Item({
       return <ThreadMovedLine item={item} />;
     case "secret_request":
       return <SecretCard item={item} threadId={threadId} />;
+    case "compaction":
+      return <CompactionRow record={item.record} />;
   }
 });
 

@@ -516,7 +516,8 @@ pub enum RelayServerEvent {
 }
 
 /// What a [`RelayServerEvent::SyncChanged`] is about: one library the
-/// account's "Sync skills and MCP servers" switch covers (ADR-135).
+/// account's "Sync skills and MCP servers" switch covers (ADR-135), or the
+/// vault (ADR-248), which has its own switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum LibrarySyncKind {
@@ -524,10 +525,16 @@ pub enum LibrarySyncKind {
     Skills,
     /// MCP servers.
     Mcp,
+    /// The end-to-end-encrypted vault (memory, projects, instructions;
+    /// ADR-248). A notice with `library_sync` set is about the vault switch
+    /// (`users.vault_sync`), not the library switch. Older daemons cannot
+    /// read the kind and ignore the notice.
+    Vault,
 }
 
 impl LibrarySyncKind {
-    /// Every kind, for a change that touches all of them (the switch).
+    /// Every kind the library switch covers, for a change of that switch.
+    /// The vault is not one: it has its own switch.
     pub const ALL: [Self; 2] = [Self::Skills, Self::Mcp];
 }
 

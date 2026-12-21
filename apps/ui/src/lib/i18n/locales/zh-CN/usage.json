@@ -307,7 +307,8 @@
     "estimatedHint": "包含约 {{tokens}} 个按本轮流式回复估算的 token；智能体报告确切数值后会替换",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "上下文已用 {{percent}} · {{window}} 个 token 中的 {{used}} 个",
-    "contextTokensHint": "上下文：已用 {{used}} 个 token"
+    "contextTokensHint": "上下文：已用 {{used}} 个 token",
+    "compactsAt": "约 {{tokens}} 个 token 时压缩"
   },
   "resume": {
     "limitReached": "已达到用量上限",

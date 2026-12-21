@@ -10,7 +10,8 @@
 //! by default (ADR-127, zero keeps them for good). Rotated refresh-token rows
 //! are slimmed to a tombstone after the refresh grace and go, like every
 //! session row, a day after their own token expires; push de-duplication rows
-//! go after a month untouched.
+//! go after a month untouched, and vault edit decisions after 30 days
+//! (ADR-248).
 //!
 //! Removed (revoked) devices, and computers none of whose devices is left,
 //! are deleted 30 days after removal by default; push registrations no live
@@ -48,6 +49,8 @@ pub struct Cutoffs {
     /// Push registrations not renewed since this are deleted; `None` keeps
     /// them (registrations of removed devices go regardless).
     pub push_devices_before: Option<DateTime<Utc>>,
+    /// Vault edit decisions made before this are deleted.
+    pub vault_edits_before: DateTime<Utc>,
 }
 
 impl Cutoffs {
@@ -65,6 +68,7 @@ impl Cutoffs {
             push_states_before: now - PUSH_STATE_RETENTION,
             revoked_devices_before: window(config.revoked_device_retention_days),
             push_devices_before: window(config.push_device_retention_days),
+            vault_edits_before: now - crate::vault_sync::EDIT_DECISIONS_KEPT,
         }
     }
 }
@@ -99,6 +103,7 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
         (counts.devices, counts.machines) = store.sweep_revoked_devices(before).await?;
     }
     counts.push_devices = store.sweep_push_devices(cut.push_devices_before).await?;
+    counts.vault_edits = crate::vault_sync::sweep_edits(store, cut.vault_edits_before).await?;
     Ok(counts)
 }
 
@@ -179,6 +184,7 @@ mod tests {
         let cut = Cutoffs::at(now, &Config::default());
         assert_eq!(cut.tombstone_before, now - chrono::Duration::seconds(30));
         assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
+        assert_eq!(cut.vault_edits_before, now - chrono::Duration::days(30));
     }
 
     #[test]

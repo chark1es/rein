@@ -1,119 +1,102 @@
-//! The one ranking formula (PLAN §1.6, without the semantic term until
-//! Phase 3).
+//! The ranking formula (ADR-241, DESIGN §3.5).
 //!
-//! A retrieval list (BM25 today, BM25 and cosine fused later) gives each
-//! candidate a reciprocal-rank base. A bounded multiplicative prior then
-//! nudges it by what the person and the evidence say about the memory.
+//! Three candidate lists (anchors, words, trigrams) are fused by reciprocal
+//! rank, `Σ wᵢ / (k + rankᵢ)` with k = 20. A bounded **multiplicative**
+//! prior then scales the fused relevance: an additive prior lets a pinned,
+//! unrelated note outrank the right answer (council B's worked example),
+//! a multiplicative one only reorders notes that are about equally relevant.
 //!
-//! **How often a memory was injected or read never raises its rank**: an
-//! irrelevant note that keeps getting injected must not feed on itself. Only
-//! explicit usefulness feedback counts, through a Wilson lower bound so one
-//! vote does not swing it.
+//! The prior reads what the person decided (pinned, accepted or written by
+//! them), the scope, recency, and two cautions (an agent note nobody ever
+//! used, a note written after reading outside content). Importance,
+//! priority, verification and usefulness votes are frozen (ADR-240) and not
+//! read. **How often a memory was injected or read never raises its rank**:
+//! an irrelevant note that keeps getting injected must not feed on itself.
 
 use chrono::{DateTime, Utc};
-use rein_protocol::{MemoryScopeKind, MemoryVerification};
+use rein_protocol::MemoryScopeKind;
 
 /// Reciprocal-rank fusion constant.
-pub const RRF_K: f64 = 60.0;
+pub const RRF_K: f64 = 20.0;
+/// Weight of the anchor list.
+pub const W_ANCHORS: f64 = 1.5;
+/// Weight of the word list.
+pub const W_WORDS: f64 = 1.0;
+/// Weight of the trigram list.
+pub const W_TRIGRAMS: f64 = 0.6;
+
 /// Boost for a pinned memory.
-pub const W_PINNED: f64 = 0.25;
-/// Per step of importance away from 3.
-pub const W_IMPORTANCE: f64 = 0.10;
-/// Boost for a verified or person-stated memory.
-pub const W_VERIFIED: f64 = 0.15;
-/// Penalty for a disputed memory.
-pub const W_DISPUTED: f64 = 0.20;
-/// For the person's priority, normalised to 0..1.
-pub const W_PRIORITY: f64 = 0.10;
-/// For a narrower scope (thread over project over global).
-pub const W_SCOPE: f64 = 0.10;
-/// For recency.
-pub const W_RECENCY: f64 = 0.15;
+pub const P_PINNED: f64 = 0.25;
+/// Boost for a note the person wrote or accepted.
+pub const P_PERSON: f64 = 0.15;
+/// Boost for a project note.
+pub const P_PROJECT: f64 = 0.15;
+/// Boost for recency, at most.
+pub const P_RECENCY: f64 = 0.15;
 /// Recency half-life in days.
-pub const RECENCY_HALF_LIFE_DAYS: f64 = 45.0;
-/// For usefulness feedback.
-pub const W_USEFULNESS: f64 = 0.10;
+pub const RECENCY_HALF_LIFE_DAYS: f64 = 60.0;
+/// Penalty for an agent note nobody accepted or used.
+pub const P_UNUSED_AGENT: f64 = 0.15;
+/// Penalty for a note written after the agent read outside content.
+pub const P_EXTERNAL: f64 = 0.10;
+/// The prior never goes below this.
+pub const PRIOR_FLOOR: f64 = 0.1;
 
 /// What the prior reads about one memory.
 #[derive(Clone, Debug)]
 pub struct Signals {
     /// Pinned.
     pub pinned: bool,
-    /// 1 to 5.
-    pub importance: u8,
-    /// 0 to 10.
-    pub priority: u8,
-    /// Verification state.
-    pub verification: MemoryVerification,
+    /// Written by the person (`user_authored`, `user_requested`).
+    pub by_person: bool,
+    /// The person accepted or edited it.
+    pub accepted: bool,
     /// Scope kind.
     pub scope: MemoryScopeKind,
     /// Last change.
     pub updated_at: DateTime<Utc>,
-    /// Useful votes.
-    pub useful: u32,
-    /// Not-useful votes.
-    pub not_useful: u32,
+    /// Last day it was used (synced).
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// Written in a turn that saw external content.
+    pub external_ctx: bool,
     /// Injection count: carried only so a test can prove it is ignored.
     pub injected: u32,
 }
 
-/// The reciprocal-rank base for a 0-based position in one ranked list.
-pub fn rrf(position: usize) -> f64 {
-    1.0 / (RRF_K + position as f64 + 1.0)
+/// One list's contribution for a 1-based `rank` at weight `weight`.
+pub fn rrf(weight: f64, rank: usize) -> f64 {
+    weight / (RRF_K + rank as f64)
 }
 
-/// How specific a scope is, 0..1.
-pub fn scope_specificity(scope: MemoryScopeKind) -> f64 {
-    match scope {
-        MemoryScopeKind::Thread => 1.0,
-        MemoryScopeKind::Project => 0.66,
-        MemoryScopeKind::Machine => 0.5,
-        MemoryScopeKind::Global => 0.0,
-    }
-}
-
-/// Exponential recency, 1 for now, 0.5 one half-life ago.
-pub fn recency(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
-    let days = (now - updated_at).num_seconds().max(0) as f64 / 86_400.0;
+/// Exponential recency of `at`: 1 now, 0.5 one half-life ago.
+pub fn recency(at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
+    let days = (now - at).num_seconds().max(0) as f64 / 86_400.0;
     0.5_f64.powf(days / RECENCY_HALF_LIFE_DAYS)
 }
 
-/// The Wilson score lower bound of useful / (useful + not useful), z = 1.96.
-pub fn usefulness(useful: u32, not_useful: u32) -> f64 {
-    let n = f64::from(useful) + f64::from(not_useful);
-    if n == 0.0 {
-        return 0.0;
-    }
-    let z = 1.96_f64;
-    let p = f64::from(useful) / n;
-    let denominator = 1.0 + z * z / n;
-    let centre = p + z * z / (2.0 * n);
-    let margin = z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt();
-    ((centre - margin) / denominator).max(0.0)
-}
-
-/// The multiplicative prior, `1 + Σ wᵢ·xᵢ`, never below 0.1.
+/// The multiplicative prior, never below [`PRIOR_FLOOR`].
 pub fn prior(signals: &Signals, now: DateTime<Utc>) -> f64 {
-    let verified = matches!(
-        signals.verification,
-        MemoryVerification::Verified | MemoryVerification::UserStated
-    );
-    let disputed = signals.verification == MemoryVerification::Disputed;
+    let flag = |value: bool| f64::from(u8::from(value));
+    let latest = signals
+        .last_used_at
+        .map_or(signals.updated_at, |used| used.max(signals.updated_at));
+    let unused_agent = !signals.by_person && !signals.accepted && signals.last_used_at.is_none();
     let value = 1.0
-        + W_PINNED * f64::from(u8::from(signals.pinned))
-        + W_IMPORTANCE * (f64::from(signals.importance) - 3.0)
-        + W_VERIFIED * f64::from(u8::from(verified))
-        - W_DISPUTED * f64::from(u8::from(disputed))
-        + W_PRIORITY * (f64::from(signals.priority.min(10)) / 10.0)
-        + W_SCOPE * scope_specificity(signals.scope)
-        + W_RECENCY * recency(signals.updated_at, now)
-        + W_USEFULNESS * usefulness(signals.useful, signals.not_useful);
-    value.max(0.1)
+        + P_PINNED * flag(signals.pinned)
+        + P_PERSON * flag(signals.by_person || signals.accepted)
+        + P_PROJECT * flag(signals.scope == MemoryScopeKind::Project)
+        + P_RECENCY * recency(latest, now)
+        - P_UNUSED_AGENT * flag(unused_agent)
+        - P_EXTERNAL * flag(signals.external_ctx);
+    value.max(PRIOR_FLOOR)
 }
 
-/// The final score of a candidate at `position` in the keyword list.
-pub fn score(position: usize, signals: &Signals, now: DateTime<Utc>) -> f64 {
-    rrf(position) * prior(signals, now)
+/// Inverse document frequency, BM25's form: `ln(1 + (N − df + 0.5)/(df + 0.5))`.
+/// Always positive, even for a term in every note.
+pub fn idf(n: u32, df: u32) -> f64 {
+    let n = f64::from(n);
+    let df = f64::from(df.min(n as u32));
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 #[cfg(test)]
@@ -123,85 +106,95 @@ mod tests {
     fn base(now: DateTime<Utc>) -> Signals {
         Signals {
             pinned: false,
-            importance: 3,
-            priority: 0,
-            verification: MemoryVerification::Unverified,
+            by_person: false,
+            accepted: false,
             scope: MemoryScopeKind::Project,
             updated_at: now,
-            useful: 0,
-            not_useful: 0,
+            last_used_at: Some(now),
+            external_ctx: false,
             injected: 0,
         }
     }
 
     #[test]
-    fn a_better_keyword_match_wins_between_equal_memories() {
-        let now = Utc::now();
-        assert!(score(0, &base(now), now) > score(1, &base(now), now));
+    fn a_better_rank_wins_between_equal_memories() {
+        assert!(rrf(W_WORDS, 1) > rrf(W_WORDS, 2));
+        assert!(rrf(W_ANCHORS, 1) > rrf(W_WORDS, 1));
     }
 
     #[test]
-    fn pinned_verified_and_important_rank_higher() {
+    fn the_person_pins_and_project_scope_raise_the_prior() {
         let now = Utc::now();
-        let plain = score(0, &base(now), now);
-        let pinned = score(
-            0,
+        let plain = prior(&base(now), now);
+        let pinned = prior(
             &Signals {
                 pinned: true,
                 ..base(now)
             },
             now,
         );
-        let verified = score(
-            0,
+        let accepted = prior(
             &Signals {
-                verification: MemoryVerification::Verified,
+                accepted: true,
                 ..base(now)
             },
             now,
         );
-        let important = score(
-            0,
+        let global = prior(
             &Signals {
-                importance: 5,
+                scope: MemoryScopeKind::Global,
                 ..base(now)
             },
             now,
         );
-        assert!(pinned > plain && verified > plain && important > plain);
-        assert!(pinned > verified, "pinning outweighs verification");
+        assert!(pinned > accepted && accepted > plain && plain > global);
     }
 
     #[test]
-    fn disputed_and_stale_rank_lower() {
+    fn unused_agent_notes_external_ones_and_stale_ones_rank_lower() {
         let now = Utc::now();
-        let plain = score(0, &base(now), now);
-        let disputed = score(
-            0,
+        let plain = prior(&base(now), now);
+        let unused = prior(
             &Signals {
-                verification: MemoryVerification::Disputed,
+                last_used_at: None,
                 ..base(now)
             },
             now,
         );
-        let stale = score(
-            0,
+        let external = prior(
             &Signals {
-                updated_at: now - chrono::TimeDelta::days(180),
+                external_ctx: true,
                 ..base(now)
             },
             now,
         );
-        assert!(disputed < plain);
-        assert!(stale < plain);
+        let old = now - chrono::TimeDelta::days(180);
+        let stale = prior(
+            &Signals {
+                updated_at: old,
+                last_used_at: Some(old),
+                ..base(now)
+            },
+            now,
+        );
+        assert!(unused < plain && external < plain && stale < plain);
+        // Used yesterday counts as recent even if written long ago.
+        let used = prior(
+            &Signals {
+                updated_at: old,
+                last_used_at: Some(now),
+                ..base(now)
+            },
+            now,
+        );
+        assert!((used - plain).abs() < 1e-9);
     }
 
     #[test]
     fn injection_count_never_raises_rank() {
         let now = Utc::now();
-        let quiet = score(0, &base(now), now);
-        let loud = score(
-            0,
+        let quiet = prior(&base(now), now);
+        let loud = prior(
             &Signals {
                 injected: 10_000,
                 ..base(now)
@@ -212,47 +205,34 @@ mod tests {
     }
 
     #[test]
-    fn the_prior_is_bounded_so_a_much_better_match_still_wins() {
+    fn the_prior_is_bounded_so_a_note_in_more_lists_wins() {
         let now = Utc::now();
-        let best_prior = Signals {
+        let best = Signals {
             pinned: true,
-            importance: 5,
-            priority: 10,
-            verification: MemoryVerification::Verified,
-            scope: MemoryScopeKind::Thread,
-            useful: 50,
+            by_person: true,
             ..base(now)
         };
-        // A maxed-out memory far down the list does not beat the top hit.
-        assert!(score(0, &base(now), now) > score(60, &best_prior, now));
+        let worst = Signals {
+            scope: MemoryScopeKind::Global,
+            last_used_at: None,
+            external_ctx: true,
+            updated_at: now - chrono::TimeDelta::days(400),
+            ..base(now)
+        };
+        // A plain note hit by the anchor and word lists beats a maxed-out one
+        // the word list found lower down.
+        let strong = (rrf(W_ANCHORS, 1) + rrf(W_WORDS, 1)) * prior(&worst, now);
+        let weak = rrf(W_WORDS, 2) * prior(&best, now);
+        assert!(strong > weak, "{strong} vs {weak}");
+        assert!(prior(&worst, now) >= PRIOR_FLOOR);
     }
 
     #[test]
-    fn usefulness_needs_more_than_one_vote() {
-        assert_eq!(usefulness(0, 0), 0.0);
-        assert!(usefulness(1, 0) < usefulness(20, 0));
-        assert!(usefulness(10, 10) < usefulness(18, 2));
-    }
-
-    #[test]
-    fn narrower_scopes_rank_higher() {
-        let now = Utc::now();
-        let global = score(
-            0,
-            &Signals {
-                scope: MemoryScopeKind::Global,
-                ..base(now)
-            },
-            now,
-        );
-        let thread = score(
-            0,
-            &Signals {
-                scope: MemoryScopeKind::Thread,
-                ..base(now)
-            },
-            now,
-        );
-        assert!(thread > global);
+    fn idf_follows_bm25() {
+        // N = 5, df = 1: ln(1 + 4.5 / 1.5) = ln 4.
+        assert!((idf(5, 1) - 4.0_f64.ln()).abs() < 1e-12);
+        assert!(idf(5, 5) > 0.0);
+        assert!(idf(100, 1) > idf(100, 10));
+        assert!(idf(0, 0) >= 0.0);
     }
 }

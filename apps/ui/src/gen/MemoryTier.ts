@@ -3,4 +3,4 @@
 /**
  * Why a memory reached a turn.
  */
-export type MemoryTier = "core" | "relevant";
+export type MemoryTier = "core" | "relevant" | "index" | "update";

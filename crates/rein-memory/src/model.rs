@@ -1,4 +1,5 @@
-//! Validation and normalisation of memory content.
+//! Validation and normalisation of memory content, and the near-duplicate
+//! similarity of the write path (ADR-240).
 
 use rein_protocol::memory::{
     MEMORY_BODY_MAX_BYTES, MEMORY_MAX_TAGS, MEMORY_TAG_MAX_CHARS, MEMORY_TITLE_MAX_CHARS,
@@ -127,6 +128,55 @@ pub fn check_priority(priority: u8) -> Result<u8, MemoryError> {
     }
 }
 
+/// At or above this similarity a new agent note is refused as `similar`:
+/// the agent updates or supersedes one of the candidates instead.
+pub const SIMILAR_REFUSE: f64 = 0.8;
+/// At or above this (and below [`SIMILAR_REFUSE`]) the note is saved and the
+/// answer lists the candidates as advice.
+pub const SIMILAR_ADVISE: f64 = 0.55;
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn jaccard<T: Eq + std::hash::Hash>(
+    a: &std::collections::HashSet<T>,
+    b: &std::collections::HashSet<T>,
+) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let shared = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    shared / union
+}
+
+fn shingles(words: &[String]) -> std::collections::HashSet<String> {
+    if words.len() < 3 {
+        return std::iter::once(words.join(" "))
+            .filter(|shingle| !shingle.is_empty())
+            .collect();
+    }
+    words.windows(3).map(|window| window.join(" ")).collect()
+}
+
+/// How alike two notes are, 0 to 1: `max(J, 0.6·T + 0.4·A)`, where J is the
+/// Jaccard of word 3-shingles over the normalised title and body, T the
+/// Jaccard of title words, and A the Jaccard of their anchors (`anchors`,
+/// from `anchors::jaccard`).
+pub fn similarity(a: (&str, &str), b: (&str, &str), anchors: f64) -> f64 {
+    let a_all = words(&format!("{} {}", a.0, a.1));
+    let b_all = words(&format!("{} {}", b.0, b.1));
+    let j = jaccard(&shingles(&a_all), &shingles(&b_all));
+    let a_title: std::collections::HashSet<String> = words(a.0).into_iter().collect();
+    let b_title: std::collections::HashSet<String> = words(b.0).into_iter().collect();
+    let t = jaccard(&a_title, &b_title);
+    j.max(0.6 * t + 0.4 * anchors.clamp(0.0, 1.0))
+}
+
 /// The hash two memories share when they say the same thing.
 ///
 /// Case, punctuation spacing and runs of whitespace do not count, so an agent
@@ -186,6 +236,33 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("API key"), "{message}");
         assert!(!message.contains(&secret), "the error echoed the secret");
+    }
+
+    #[test]
+    fn similarity_separates_restatements_from_related_notes() {
+        let base = (
+            "Run the integration suite with make check",
+            "make check runs the database migrations first and then the tests",
+        );
+        let restated = (
+            "Run the integration suite with make check",
+            "Make check runs the database migrations first and then the tests, too.",
+        );
+        let related = (
+            "Run the integration suite with make check",
+            "it needs docker running",
+        );
+        let other = (
+            "Commit titles use Conventional Commits",
+            "feat: fix: chore:",
+        );
+        assert!(similarity(base, restated, 0.0) >= SIMILAR_REFUSE);
+        let middle = similarity(base, related, 0.0);
+        assert!(
+            (SIMILAR_ADVISE..SIMILAR_REFUSE).contains(&middle),
+            "{middle}"
+        );
+        assert!(similarity(base, other, 0.0) < SIMILAR_ADVISE);
     }
 
     #[test]

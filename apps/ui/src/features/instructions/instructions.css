@@ -1,0 +1,208 @@
+/* Settings → Instructions and the thread's instructions chip (ADR-242).
+   Tokens only; see DESIGN.md. */
+
+.q-ins-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.q-ins-editor textarea {
+  min-height: 132px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-ins-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+.q-ins-meta .count {
+  font-size: 12px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.q-ins-meta .count.over {
+  color: var(--danger);
+}
+.q-ins-meta .grow {
+  flex: 1;
+}
+.q-ins-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-ins-note.err {
+  color: var(--danger);
+}
+.q-ins-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-ins-callout .ttl {
+  font-weight: 600;
+  color: var(--warn);
+}
+.q-ins-callout .acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.q-ins-history {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.q-ins-history li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.q-ins-history .txt {
+  flex: 1;
+  min-width: 0;
+}
+.q-ins-history .when {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-ins-history .first {
+  font-size: 12px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-ins-tabs {
+  margin: 0 0 24px;
+}
+.q-ins-picks {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.q-ins-block {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.q-ins-block:first-of-type {
+  border-top: 1px solid var(--line);
+}
+.q-ins-block .hd {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+.q-ins-block .hd .t {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.q-ins-block .hd .st {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-ins-block .hd .st.off {
+  color: var(--fg-3);
+}
+.q-ins-block .s {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.q-ins-block.ro .hd .t {
+  color: var(--fg-2);
+}
+.q-ins-text {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  max-height: 320px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--fill);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The thread's chip under the composer, beside memory's (same shape). */
+.q-ins-ind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-inline-end: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+  flex: none;
+  white-space: nowrap;
+}
+.q-ins-ind[data-popup-open] {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-ins-ind:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+.q-ins-ind:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-ins-ind.pending {
+  color: var(--accent-tx);
+}
+.q-ins-pop {
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  padding: 12px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-ins-pop .ttl {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--fg);
+}
+.q-ins-pop .acts {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}

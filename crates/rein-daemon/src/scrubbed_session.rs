@@ -169,8 +169,39 @@ impl HarnessSession for ScrubbedSession {
         self.scrub(result)
     }
 
-    fn session_instructions_applied(&self) -> bool {
-        self.inner.session_instructions_applied()
+    fn instruction_channel_applied(&self) -> bool {
+        self.inner.instruction_channel_applied()
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        self.inner.instruction_channel_replaces()
+    }
+
+    fn instruction_channel_staged(&self) -> bool {
+        self.inner.instruction_channel_staged()
+    }
+
+    fn system_prompt_snapshot_off(&self) -> bool {
+        self.inner.system_prompt_snapshot_off()
+    }
+
+    async fn refresh_instructions(
+        &mut self,
+        block: &rein_harness::StableInstructions,
+    ) -> rein_harness::InstructionRefresh {
+        self.inner.refresh_instructions(block).await
+    }
+
+    fn guard_instructions(&mut self, guard: rein_harness::InstructionGuard) {
+        self.inner.guard_instructions(guard);
+    }
+
+    fn opened_new_conversation(&self) -> bool {
+        self.inner.opened_new_conversation()
+    }
+
+    fn compacts_on_overflow(&self) -> bool {
+        self.inner.compacts_on_overflow()
     }
 
     fn provider_turn(&self) -> ProviderTurn {

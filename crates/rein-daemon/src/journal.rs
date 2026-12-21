@@ -329,6 +329,9 @@ pub struct ThreadMeta {
     pub goal_controls: Vec<StoredQueuedMessage>,
     /// Move state (ADR-176).
     pub moves: ThreadMoves,
+    /// What the thread's provider conversation was given of the person's
+    /// instructions (ADR-242). Empty for a row from before it: unknown.
+    pub instructions: crate::instructions::InstructionDelivery,
 }
 
 /// What restarts of rein left on a thread (ADR-117).
@@ -462,6 +465,7 @@ impl ThreadMeta {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         }
     }
@@ -1336,6 +1340,25 @@ pub enum JournalError {
     Migration(String),
 }
 
+/// The ids of the compaction records `events` (oldest first) last show
+/// running: each record's latest version decides.
+pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, rein_protocol::CompactionStatus> = HashMap::new();
+    for event in events {
+        if let Event::CompactionRecorded { record, .. } | Event::CompactionUpdated { record, .. } =
+            event
+            && latest.insert(record.id.clone(), record.status).is_none()
+        {
+            order.push(record.id.clone());
+        }
+    }
+    order
+        .into_iter()
+        .filter(|id| latest.get(id) == Some(&rein_protocol::CompactionStatus::Running))
+        .collect()
+}
+
 /// Durable log of domain and projected events.
 #[async_trait]
 pub trait Journal: Send + Sync {
@@ -1466,6 +1489,22 @@ pub trait Journal: Send + Sync {
             .into_iter()
             .filter(|wire| matches!(wire.event, Event::NativeSubagentUpdated { .. }))
             .collect())
+    }
+
+    /// Every thread that journaled a harness compaction whose latest record
+    /// still says running (ADR-245): a record is open only in the daemon that
+    /// saw it start, so a restart closes each of them, an idle thread's
+    /// included. The SQLite journal answers from one indexed read of the
+    /// compaction records, never by reading each thread's log.
+    async fn threads_with_running_compaction(&self) -> Result<HashSet<ThreadId>, JournalError> {
+        let mut out = HashSet::new();
+        for meta in self.list_threads().await? {
+            let events = self.read_wire_since(&meta.thread_id, 0).await?;
+            if !running_compactions(events.iter().map(|wire| &wire.event)).is_empty() {
+                out.insert(meta.thread_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Projected events across every thread with `seq > after`, in order.
@@ -2365,7 +2404,8 @@ impl SqliteJournal {
                 moves_json TEXT,
                 group_json     TEXT,
                 goal_json      TEXT,
-                goal_controls_json TEXT
+                goal_controls_json TEXT,
+                instructions_json TEXT
             )",
         )
         .execute(&self.pool)
@@ -2410,6 +2450,7 @@ impl SqliteJournal {
                 ("group_json", "TEXT"),
                 ("goal_json", "TEXT"),
                 ("goal_controls_json", "TEXT"),
+                ("instructions_json", "TEXT"),
             ],
         )
         .await?;
@@ -2510,6 +2551,18 @@ impl SqliteJournal {
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_native_subagents
              ON daemon_wire_events (thread_id, seq)
              WHERE json_extract(event_json, '$.type') = 'native_subagent_updated'",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A restart closes every harness compaction a lost daemon left
+        // running (ADR-245), an idle thread's too, so the compaction records
+        // of every thread are read from this index, not from each log.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_compactions
+             ON daemon_wire_events (seq)
+             WHERE json_extract(event_json, '$.type')
+               IN ('compaction_recorded', 'compaction_updated')",
         )
         .execute(&self.pool)
         .await?;
@@ -3140,6 +3193,7 @@ struct ThreadRowValues {
     moves_json: Option<String>,
     goal_json: Option<String>,
     goal_controls_json: Option<String>,
+    instructions_json: Option<String>,
 }
 
 impl ThreadRowValues {
@@ -3203,6 +3257,10 @@ impl ThreadRowValues {
             goal_controls_json: (!meta.goal_controls.is_empty())
                 .then(|| serde_json::to_string(&meta.goal_controls))
                 .transpose()?,
+            // Nothing delivered stays NULL, as every row before ADR-242 is.
+            instructions_json: (!meta.instructions.is_empty())
+                .then(|| serde_json::to_string(&meta.instructions))
+                .transpose()?,
         })
     }
 
@@ -3214,8 +3272,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -3256,7 +3314,8 @@ impl ThreadRowValues {
             moves_json = excluded.moves_json,
             group_json = excluded.group_json,
             goal_json = excluded.goal_json,
-            goal_controls_json = excluded.goal_controls_json",
+            goal_controls_json = excluded.goal_controls_json,
+            instructions_json = excluded.instructions_json",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -3300,6 +3359,7 @@ impl ThreadRowValues {
         .bind(&self.group_json)
         .bind(&self.goal_json)
         .bind(&self.goal_controls_json)
+        .bind(&self.instructions_json)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -3996,7 +4056,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4138,6 +4198,13 @@ impl Journal for SqliteJournal {
                 // An older daemon's row has no column, so none waiting.
                 goal_controls: row
                     .try_get::<Option<String>, _>("goal_controls_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
+                // An older daemon's row has no column: nothing known.
+                instructions: row
+                    .try_get::<Option<String>, _>("instructions_json")
                     .ok()
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok())
@@ -4327,6 +4394,33 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn threads_with_running_compaction(&self) -> Result<HashSet<ThreadId>, JournalError> {
+        // The same expression as the partial index, so it is the one read:
+        // only compaction records are decoded, across every thread at once.
+        let rows = sqlx::query(
+            "SELECT thread_id, event_json FROM daemon_wire_events
+             WHERE json_extract(event_json, '$.type')
+               IN ('compaction_recorded', 'compaction_updated')
+             ORDER BY seq ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        let mut by_thread: HashMap<String, Vec<Event>> = HashMap::new();
+        for row in rows {
+            let thread_id: String = row.try_get("thread_id")?;
+            let event_json: String = row.try_get("event_json")?;
+            by_thread
+                .entry(thread_id)
+                .or_default()
+                .push(serde_json::from_str(&event_json)?);
+        }
+        Ok(by_thread
+            .into_iter()
+            .filter(|(_, events)| !running_compactions(events).is_empty())
+            .map(|(thread_id, _)| ThreadId::new(thread_id))
+            .collect())
     }
 
     async fn read_native_subagent_updates(
@@ -6728,6 +6822,7 @@ mod tests {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         }
     }

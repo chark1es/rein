@@ -675,6 +675,9 @@ impl Drop for WorktreeRollback {
 }
 
 pub(crate) mod action_ledger;
+mod bundle;
+mod checkpoints;
+pub use checkpoints::CheckpointView;
 mod context;
 mod extras;
 mod goals;
@@ -683,6 +686,8 @@ mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
+mod nudge;
+mod recall;
 mod resolved_approvals;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -1225,6 +1230,10 @@ struct Inner {
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
     /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// The person's instruction layers (ADR-242), installed once by daemon
+    /// assembly. Without them sessions get rein's display rules alone and no
+    /// prompt carries an instruction block.
+    instructions: std::sync::OnceLock<Arc<crate::instructions::InstructionService>>,
     /// Answers approvals a subagent on another computer asked (ADR-157).
     remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
     /// Asks the computer that vouched for a peer grant whether it still
@@ -1340,6 +1349,15 @@ struct Inner {
     peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
+    compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
+    /// How long a native `/compact` after a context refusal may take before
+    /// the turn falls back to a fresh session (ADR-245), in milliseconds.
+    overflow_compact_deadline_ms: AtomicU64,
+    /// The in-thread recall index behind `rein__thread_search` (ADR-246),
+    /// installed with the compaction settings when the journal has a
+    /// database.
+    recall: std::sync::OnceLock<Arc<crate::thread_recall::ThreadRecall>>,
     /// Where an ACP agent's `op://` environment values are read (ADR-151):
     /// the daemon-wide 1Password CLI unless a test names another.
     one_password: std::sync::OnceLock<Arc<rein_mcp::references::OnePassword>>,
@@ -1959,19 +1977,20 @@ struct ThreadRecord {
     force_stopping: Option<u64>,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
-    /// keys change and the core tier is sent again (ADR-087).
+    /// keys change and the core tier is sent again (ADR-087, ADR-243).
     memory_epoch: u64,
-    /// The memory block the live session took as native session
-    /// instructions (ADR-087), until its first prompt is written. It is
-    /// re-checked right before that write: memory turned off, or anything it
-    /// was read under changed, means the session is replaced by one started
-    /// without it before any request reaches the provider. It is recorded as
-    /// delivered only once that first write succeeded.
-    native_memory: Option<crate::memory::PreparedMemory>,
-    /// The next session start goes without native memory: the last one's
-    /// went stale before its first prompt, and its prompt carries memory
-    /// instead (re-read, under the same checks as every prompt).
-    skip_native_memory: bool,
+    /// What the next message owes after a compaction, and the compaction
+    /// running now (ADR-245).
+    compaction: crate::compaction::ThreadCompaction,
+    /// The memory nudge owed in this compaction epoch (ADR-246).
+    nudge: nudge::NudgeState,
+    /// The live session's own answer to `instruction_channel_applied()`
+    /// (ADR-242): whether its harness took the instruction block through its
+    /// channel. Only meaningful while a session is live.
+    instruction_channel: Option<bool>,
+    /// The fingerprint whose left-out layers the thread was last told about,
+    /// so the notice is said once per block.
+    instruction_notice_fp: Option<String>,
     /// The generation whose session reported `SessionStarted`.
     ///
     /// A death of a generation that never reached that point is an agent that
@@ -2857,14 +2876,24 @@ struct TurnDispatch {
     recovered: AtomicBool,
     /// A transport restart after recovery still belongs to the same notice.
     recovery_noted: AtomicBool,
-    /// The one memory deadline this turn has (ADR-087), set by whichever
-    /// retrieval runs first: a fresh session's native instructions or the
-    /// prompt's block. The other uses what is left of it, never a new one.
+    /// A context refusal already asked the harness to compact in place
+    /// (ADR-245): a second refusal of this turn goes straight to the fresh
+    /// session (ADR-177).
+    native_compact_tried: AtomicBool,
+    /// The harness compacted in place for this turn and its prompt goes
+    /// again on the same session: like a recovered retry, it keeps the
+    /// original pre-turn checkpoint.
+    native_compacted: AtomicBool,
+    /// The memory deadline this turn has (ADR-087) for one memory session
+    /// key, set by whichever retrieval runs first: a fresh session's native
+    /// instructions or the prompt's block. The other uses what is left of
+    /// it, never a new one. A retry under a new key (a compaction cut the
+    /// context, so core and the index go again) starts its own.
     ///
     /// The block itself is never stored on the dispatch: it is composed onto
     /// the text the adapter receives, at the write, so a retried or parked
     /// prompt is never sent with a stale block.
-    memory_deadline: std::sync::OnceLock<tokio::time::Instant>,
+    memory_deadline: std::sync::Mutex<Option<(String, tokio::time::Instant)>>,
     /// The journaled id of the user message this turn's prompt was recorded as.
     ///
     /// A message promoted from the queue was journaled under the turn that was
@@ -3411,7 +3440,9 @@ impl TurnDispatch {
             handoff_applied: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
             recovery_noted: AtomicBool::new(false),
-            memory_deadline: std::sync::OnceLock::new(),
+            native_compact_tried: AtomicBool::new(false),
+            native_compacted: AtomicBool::new(false),
+            memory_deadline: std::sync::Mutex::new(None),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
             recover_pause: std::sync::Mutex::new(None),
@@ -3462,12 +3493,22 @@ impl TurnDispatch {
         self.handoff_applied.store(true, Ordering::SeqCst);
     }
 
-    /// The instant this turn's memory retrieval must be done by: started by
-    /// the first retrieval (`budget` from then), shared by every later one.
-    fn memory_deadline(&self, budget: std::time::Duration) -> tokio::time::Instant {
-        *self
+    /// The instant this turn's memory retrieval for session key `key` must
+    /// be done by: started by the first retrieval under that key (`budget`
+    /// from then), shared by every later one under it.
+    fn memory_deadline(&self, budget: std::time::Duration, key: &str) -> tokio::time::Instant {
+        let mut slot = self
             .memory_deadline
-            .get_or_init(|| tokio::time::Instant::now() + budget)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((held, deadline)) if held == key => *deadline,
+            _ => {
+                let deadline = tokio::time::Instant::now() + budget;
+                *slot = Some((key.to_owned(), deadline));
+                deadline
+            }
+        }
     }
 
     /// The most autonomy this turn may run with, when its sender named one.
@@ -4235,6 +4276,241 @@ impl Drop for RestoreReservation {
 }
 
 impl Inner {
+    /// Completes a native fork's copy of its source's memory deliveries
+    /// (ADR-243, council B7): the marker the fork was written with names
+    /// the source, its conversation start and the copied turns. The copy is
+    /// idempotent, so it runs right after the fork, again at startup and
+    /// before every prompt that reads memory while the marker stands, and
+    /// the marker clears only once a copy completed (every delivery of the
+    /// source settled and written). A restart, a stalled recording or a
+    /// failed copy therefore never leaves a fork that misses a withdrawal.
+    ///
+    /// A fork of a fork copies from its source's rows, so the copies its
+    /// lineage still owes run first, oldest first, and this one waits while
+    /// any of them stands.
+    async fn inherit_memory(&self, handle: &ThreadHandle) {
+        /// Forks are rarely nested deeper; a longer chain finishes on a
+        /// later attempt.
+        const LINEAGE: usize = 16;
+        if self.memory.get().is_none() {
+            return;
+        }
+        let mut chain = vec![Arc::clone(handle)];
+        while chain.len() < LINEAGE {
+            let source = {
+                let record = chain[chain.len() - 1].lock().await;
+                match &record.meta.instructions.memory_inherit {
+                    Some(pending) => pending.source.clone(),
+                    None => break,
+                }
+            };
+            let Some(source) = self.threads.lock().await.get(source.as_str()).cloned() else {
+                break;
+            };
+            let owes = source
+                .lock()
+                .await
+                .meta
+                .instructions
+                .memory_inherit
+                .is_some();
+            if !owes {
+                break;
+            }
+            chain.push(source);
+        }
+        for fork in chain.iter().rev() {
+            if !self.inherit_memory_once(fork).await {
+                return;
+            }
+        }
+    }
+
+    /// The updates that stop every harness compaction `thread_id` still shows
+    /// running, for a restart (ADR-245). Only threads the journal's index
+    /// named are read in full: whether a record still shows depends on the
+    /// thread's rewinds.
+    async fn stopped_compactions(&self, thread_id: &ThreadId, now: DateTime<Utc>) -> Vec<Event> {
+        match self.journal.read_wire_since(thread_id, 0).await {
+            Ok(events) => checkpoints::stopped_by_restart(&events, now),
+            Err(error) => {
+                tracing::warn!(%error, "could not close a compaction a restart cut short");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Runs [`Self::inherit_memory`] for every restored fork that still
+    /// owes its copy.
+    async fn inherit_pending_forks(&self) {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let owes = handle
+                .lock()
+                .await
+                .meta
+                .instructions
+                .memory_inherit
+                .is_some();
+            if owes {
+                self.inherit_memory(&handle).await;
+            }
+        }
+    }
+
+    /// One fork's copy ([`Self::inherit_memory`]): `true` once it holds no
+    /// marker any more.
+    async fn inherit_memory_once(&self, handle: &ThreadHandle) -> bool {
+        let (thread_id, pending) = {
+            let record = handle.lock().await;
+            match &record.meta.instructions.memory_inherit {
+                Some(pending) => (record.meta.thread_id.clone(), pending.clone()),
+                None => return true,
+            }
+        };
+        let Some(memory) = self.memory.get() else {
+            return false;
+        };
+        let complete = memory
+            .inherit_deliveries(
+                &pending.source,
+                &thread_id,
+                pending.since,
+                &pending.turns,
+                pending.untagged_until,
+            )
+            .await;
+        if !complete {
+            return false;
+        }
+        let mut record = handle.lock().await;
+        // A conversation replaced meanwhile owes nothing inherited; a marker
+        // set again since is another copy's.
+        if record.meta.instructions.memory_inherit.as_ref() != Some(&pending) {
+            return record.meta.instructions.memory_inherit.is_none();
+        }
+        record.meta.instructions.memory_inherit = None;
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+            // Still set on disk: the next startup copies again, adding
+            // nothing twice.
+            tracing::warn!(
+                %error,
+                thread = %record.meta.thread_id,
+                "could not record a fork's finished memory copy"
+            );
+        }
+        true
+    }
+
+    /// Records a prompt's instruction slot once the harness took it, and
+    /// tells the thread once when a layer had to be left out.
+    async fn instructions_delivered(
+        self: &Arc<Self>,
+        handle: &ThreadHandle,
+        current: &crate::instructions::SessionInstructions,
+        slot_key: Option<&str>,
+        channel_applied: bool,
+    ) {
+        let composed = &current.composed;
+        let notice = crate::instructions::dropped_notice(&composed.dropped);
+        let mut record = handle.lock().await;
+        if let Some(key) = slot_key {
+            record
+                .meta
+                .instructions
+                .delivered(&composed.fp, key, channel_applied);
+            if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                tracing::warn!(
+                    %error,
+                    thread = %record.meta.thread_id,
+                    "could not record the instructions a prompt carried"
+                );
+            }
+            if let Some(service) = self.instructions.get() {
+                service.remember_sent(composed);
+            }
+        }
+        let Some(message) = notice else {
+            return;
+        };
+        if record.instruction_notice_fp.as_deref() == Some(composed.fp.as_str()) {
+            return;
+        }
+        record.instruction_notice_fp = Some(composed.fp.clone());
+        let thread_id = record.meta.thread_id.clone();
+        drop(record);
+        // Said after the prompt's own bookkeeping, never inside it.
+        let this = Arc::clone(self);
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let mut record = handle.lock().await;
+            let notice = Event::Error {
+                thread_id: Some(thread_id),
+                message,
+                hint: None,
+                retryable: false,
+            };
+            if let Err(error) = this.emit(&mut record, Vec::new(), vec![notice]).await {
+                tracing::debug!(%error, "could not say that instructions were left out");
+            }
+        });
+    }
+
+    /// Composes the instruction block for a session about to start, and puts
+    /// it in `spec` for the harness's channel when it should go there:
+    /// always for Claude Code (its append carries rein core, as before), and
+    /// for any other harness only when the block has content or the
+    /// conversation already holds one (DL-56). A spec without a resume id
+    /// opens a new conversation, whose delivery record starts over.
+    async fn session_instructions(
+        &self,
+        handle: &ThreadHandle,
+        spec: &mut SessionSpec,
+        window_hint: Option<u64>,
+    ) -> Option<crate::instructions::SessionInstructions> {
+        let service = self.instructions.get()?;
+        let (workspace, window, harness, delivery) = {
+            let mut record = handle.lock().await;
+            if spec.resume_id.is_none() {
+                record.meta.instructions.conversation_replaced();
+            } else if spec.rewind.is_some() {
+                // A native rewind cuts the conversation, perhaps before the
+                // message that carried the block.
+                record.meta.instructions.history_cut();
+            }
+            (
+                record.meta.workspace_path.clone(),
+                // The window the meter fills for this thread's model (a
+                // reading for another model is not this one's), else the one
+                // known for the model before its first report.
+                record.resolved_context_window().or(window_hint),
+                record.meta.harness,
+                record.meta.instructions.clone(),
+            )
+        };
+        let session = service.for_workspace(&workspace, window).await;
+        if harness == HarnessKind::ClaudeCode || delivery.wants_channel(&session.composed) {
+            spec.stable_instructions = Some(rein_harness::StableInstructions {
+                text: session.composed.block.clone(),
+                fp: session.composed.fp.clone(),
+            });
+        }
+        // A resumed Claude conversation whose record holds another block
+        // runs on this launch's block instead, and keeps doing so on every
+        // later spawn (ADR-243). The adapter drops the ask on a CLI too old
+        // for it and says so; the next message then carries the update.
+        if harness == HarnessKind::ClaudeCode
+            && spec.resume_id.is_some()
+            && bundle::wants_snapshot_off(&delivery, &session.composed)
+        {
+            spec.env_overrides.insert(
+                rein_harness::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF.to_owned(),
+                "1".to_owned(),
+            );
+        }
+        Some(session)
+    }
+
     /// The memory session key for a thread's live session generation.
     fn memory_session_key(&self, record: &ThreadRecord, generation: u64) -> String {
         format!(
@@ -4259,20 +4535,7 @@ impl Inner {
             generation,
             session_key: self.memory_session_key(record, generation),
             prompt,
-            // What the session's own instructions already carry, while that
-            // delivery waits for the first prompt to confirm it.
-            exclude: record
-                .native_memory
-                .as_ref()
-                .filter(|native| native.generation == generation)
-                .map(|native| {
-                    native
-                        .entries
-                        .iter()
-                        .map(|entry| (entry.memory_id.clone(), entry.revision))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            since: record.meta.instructions.conversation_since,
             context_window: record
                 .meta
                 .context
@@ -4962,7 +5225,10 @@ impl ThreadRecord {
             input.attachments.iter().map(|a| &a.media_type),
         )
         .ok()?;
-        let budget = crate::handoff::budget_from_env();
+        // The checkpoint of a rein compaction goes ahead of the history
+        // (ADR-245): the verbatim tail gets what is left.
+        let budget =
+            crate::handoff::budget_from_env().saturating_sub(self.compaction.handoff_reserve());
         // Recovery's allowance is for history alone. room already charged
         // the intact request and its attachments against the model window.
         let budget = if recovery {
@@ -6055,6 +6321,17 @@ impl ThreadRecord {
         // A fresh session mints a fresh tool token, so whatever this one had
         // is no longer owed.
         self.mcp_token_revoked = false;
+        // A `/compact` asked of this session after a refusal ends with it: a
+        // later session's compaction is not an overflow, and a later refusal
+        // may ask again (ADR-245).
+        if self
+            .compaction
+            .overflow
+            .as_ref()
+            .is_some_and(|armed| armed.generation == generation)
+        {
+            self.compaction.overflow = None;
+        }
         if self.handoff_satisfied_by == Some(generation) {
             // The session that held a native fork's copy is gone. The durable
             // `handoff_pending` now belongs to the next startup.
@@ -6157,7 +6434,6 @@ impl ThreadRecord {
             || !self.meta.queued.is_empty()
             || self.meta.parked.is_some()
             || !self.meta.claimed.is_empty()
-            || self.native_memory.is_some()
             || working_children > 0
             || self.waits.holds_session(generation);
         let resumable = self.resumes_natively()
@@ -7273,6 +7549,7 @@ impl ThreadManager {
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
+            instructions: std::sync::OnceLock::new(),
             remote_approvals: std::sync::OnceLock::new(),
             peer_confirmer: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
@@ -7315,6 +7592,12 @@ impl ThreadManager {
             grant_authority: std::sync::OnceLock::new(),
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
+            compaction_settings: std::sync::OnceLock::new(),
+            overflow_compact_deadline_ms: AtomicU64::new(
+                u64::try_from(crate::compaction::OVERFLOW_COMPACT_DEADLINE.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+            recall: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
             title_places: tokio::sync::Semaphore::new(MAX_TITLE_JOBS),
@@ -7467,6 +7750,42 @@ impl ThreadManager {
     /// exactly as they were sent.
     pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
         let _ = self.inner.memory.set(source);
+        // A native fork whose copy of its source's deliveries a restart cut
+        // short finishes it now, before anyone prompts it (council B7).
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(&self.inner);
+            runtime.spawn(async move { inner.inherit_pending_forks().await });
+        }
+    }
+
+    /// Attaches the person's instruction layers (ADR-242).
+    ///
+    /// Called once during daemon assembly. Without them sessions get rein's
+    /// display rules alone, as before.
+    pub fn set_instructions(&self, service: Arc<crate::instructions::InstructionService>) {
+        let _ = self.inner.instructions.set(service);
+    }
+
+    /// What a thread's conversation was given of the person's instructions,
+    /// for the effective-prompt view (ADR-242).
+    pub async fn thread_instruction_facts(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<crate::instructions::ThreadInstructionFacts, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let record = handle.lock().await;
+        Ok(crate::instructions::ThreadInstructionFacts {
+            harness: record.meta.harness,
+            workspace_path: record.meta.workspace_path.clone(),
+            context_window: record.resolved_context_window(),
+            delivery: record.meta.instructions.clone(),
+            channel_applied: record.session.generation().and(record.instruction_channel),
+            session_key: record
+                .session
+                .generation()
+                .map(|generation| self.inner.memory_session_key(&record, generation)),
+            resumes: record.meta.resume_id.is_some(),
+        })
     }
 
     /// Attaches the link that answers approvals a subagent on another
@@ -9497,6 +9816,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         };
         meta.worktree_identity =
@@ -9519,8 +9839,10 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
+            compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -9797,6 +10119,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         };
         self.commit_history(
@@ -9894,8 +10217,10 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
+            compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -10169,6 +10494,13 @@ impl ThreadManager {
             .iter()
             .filter(|turn| turn.forkable())
             .collect();
+        // Every source turn up to and including the chosen one: what a
+        // native fork's provider conversation holds, and so which memory
+        // deliveries it inherits (B7).
+        let conversation_turns: Vec<TurnId> = turns[..=position]
+            .iter()
+            .map(|turn| turn.turn_id.clone())
+            .collect();
 
         // The transcript is copied exactly: every visible record of every turn
         // up to and including the chosen one, in order, with its own time.
@@ -10279,6 +10611,26 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            // A native fork continues the source's provider conversation, so
+            // it starts with what that conversation was given (ADR-243); a
+            // handoff fork starts a new one.
+            instructions: if native_fork {
+                let mut delivery = bundle::forked_delivery(&meta.instructions);
+                // Written with the fork's own row (council B7): until the copy
+                // of the source's deliveries completes, the marker stands, and
+                // a restart or a stalled copy is retried, never forgotten.
+                if self.inner.memory.get().is_some() {
+                    delivery.memory_inherit = Some(crate::instructions::MemoryInheritance {
+                        source: meta.thread_id.clone(),
+                        since: meta.instructions.conversation_since,
+                        turns: conversation_turns,
+                        untagged_until: last_active,
+                    });
+                }
+                delivery
+            } else {
+                Default::default()
+            },
             moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
@@ -10507,8 +10859,10 @@ impl ThreadManager {
             retiring: None,
             force_stopping: None,
             memory_epoch: 0,
-            native_memory: None,
-            skip_native_memory: false,
+            compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -10638,6 +10992,19 @@ impl ThreadManager {
                 std::slice::from_ref(&wire[wire.len() - 1]),
                 &[summary_seq],
             );
+        }
+        // A native fork continues the source's provider conversation, notes
+        // it was shown included: it inherits the deliveries of the turns
+        // through the fork point, so a later withdrawal reaches it and Start
+        // them fresh lists it (ADR-243). A handoff fork starts a new
+        // conversation. Membership is each delivery's turn, never the last
+        // copied item's time: a turn interrupted right after the harness
+        // took its prompt ends on that prompt, and its delivery is recorded
+        // later (final council B7). The fork's row carries the copy's
+        // marker, so a copy this cannot finish is completed later
+        // ([`Inner::inherit_memory`]).
+        if native_fork {
+            self.inner.inherit_memory(&handle).await;
         }
         Ok(ForkedThread { thread_id, summary })
     }
@@ -11026,6 +11393,10 @@ impl ThreadManager {
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
         record.suggested_prompt = None;
+        // A checkpoint still owed, or still being built, describes the cut
+        // conversation (ADR-245).
+        record.compaction.rewound();
+        record.meta.instructions.checkpoint_owed = None;
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -13515,6 +13886,9 @@ impl ThreadManager {
             };
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
+            // Start them fresh replaces the provider conversation: nothing it
+            // was given of the person's instructions carries over (ADR-242).
+            record.meta.instructions.conversation_replaced();
             generation.and_then(|generation| record.detach_session(generation))
         };
         if let Some(session) = detached
@@ -15705,6 +16079,8 @@ impl ThreadManager {
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
             record.meta.handoff_pending = true;
+            // The new provider holds none of the old one's instructions.
+            record.meta.instructions.conversation_replaced();
             // A native rewind boundary names a conversation in the old
             // provider's session, which the new harness can neither resume nor
             // apply. The handoff already carries the kept history, so the
@@ -17420,6 +17796,15 @@ impl ThreadManager {
                         record.meta.restart.interrupted = before;
                     }
                 }
+                // A compaction its session reported between turns has no
+                // turn to settle it: it ends with the session, here.
+                self.inner
+                    .close_running_compaction_now(
+                        &mut record,
+                        rein_protocol::CompactionStatus::Stopped,
+                        Some(checkpoints::SESSION_ENDED),
+                    )
+                    .await;
                 let thread_id = record.meta.thread_id.clone();
                 // `detach_session` is the one place that stops the pump.
                 let mut sessions = Vec::new();
@@ -18838,6 +19223,8 @@ impl Inner {
             return Err(error);
         }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
+        // A completed turn's entries go to the recall index (ADR-246).
+        self.recall_after_commit(&record.meta.thread_id, &wire);
         record.dropped_approvals.drain(..flushed_approvals);
         record.last_signature = Some(SummarySignature::of(&summary));
         // Anything an event changed (a snooze, say) is looked at again by the
@@ -19852,6 +20239,23 @@ impl Inner {
         // and off the async workers (ADR-125).
         let workspace_facts =
             probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
+        // Every harness compaction the old daemon left running, found for
+        // all threads in one indexed read (ADR-245): a record is open only
+        // in the daemon that saw it start, so each one is closed below,
+        // whatever phase its thread is in.
+        // Without the read every thread's own log is checked, as before.
+        let running = match self.journal.threads_with_running_compaction().await {
+            Ok(threads) => Some(threads),
+            Err(error) => {
+                tracing::warn!(%error, "could not find compactions a restart cut short");
+                None
+            }
+        };
+        let compacting = |thread_id: &ThreadId| {
+            running
+                .as_ref()
+                .is_none_or(|threads| threads.contains(thread_id))
+        };
 
         for mut meta in metas {
             if let Some(reading) = &meta.context
@@ -19926,8 +20330,10 @@ impl Inner {
                 retiring: None,
                 force_stopping: None,
                 memory_epoch: 0,
-                native_memory: None,
-                skip_native_memory: false,
+                compaction: crate::compaction::ThreadCompaction::default(),
+                nudge: nudge::NudgeState::default(),
+                instruction_channel: None,
+                instruction_notice_fp: None,
                 started_generation: None,
                 resumed_with: None,
                 handoff_satisfied_by: None,
@@ -20115,6 +20521,20 @@ impl Inner {
                 }
             }
 
+            if !record.state.phase.is_active() && compacting(&record.meta.thread_id) {
+                // A compaction the harness reported between turns ran in a
+                // session that died with the old daemon: only its record is
+                // closed, and no turn is interrupted (there was none).
+                let stopped = self
+                    .stopped_compactions(&record.meta.thread_id, self.now())
+                    .await;
+                if !stopped.is_empty()
+                    && let Err(error) = self.emit(&mut record, Vec::new(), stopped).await
+                {
+                    tracing::warn!(%error, "could not close a compaction a restart cut short");
+                }
+            }
+
             if record.state.phase.is_active() {
                 // A daemon restart cannot resume an in-flight harness turn.
                 // Surface that instead of leaving a phantom Working row. The
@@ -20194,6 +20614,13 @@ impl Inner {
                         goal_continues: false,
                     });
                     record.last_turn_id = Some(turn_id);
+                }
+                // Every harness compaction still running ended with the old
+                // daemon's agents. This daemon never saw it start, so nothing
+                // else would close it: it is stopped with the turn, in the
+                // same append (ADR-245).
+                if compacting(&record.meta.thread_id) {
+                    wire.extend(self.stopped_compactions(&record.meta.thread_id, now).await);
                 }
                 domain.push(ThreadEvent::HostLost { at: now });
                 self.emit(&mut record, domain, wire).await?;
@@ -20366,6 +20793,10 @@ impl Inner {
             refuse_dropped_approvals(record.meta.thread_id.clone(), session, refused);
         }
         wire.extend(record.close_open_tools(now));
+        // Nor a compaction (ADR-245): one still running in the turn ends
+        // with it, and an ACP agent's advertised `/compact` turn is recorded.
+        let failure = error.as_ref().map(|error| error.message.clone());
+        wire.extend(self.end_turn_compaction(record, turn_id, status, failure.as_deref(), now));
         let mut domain = Vec::new();
         // A transport death noted while the turn ran is part of the turn's one
         // row: merged into the settlement's own transport failure, published on
@@ -21183,16 +21614,7 @@ impl Inner {
         // an agent for nobody would leave a session no turn asked for, and a
         // failure would be blamed on whichever turn arrived next. The slot
         // returns to `None`, so a Send that arrives now starts its own session.
-        let (
-            harness,
-            snapshot,
-            mut spec,
-            generation,
-            turn,
-            started_settings,
-            launch_revision,
-            session_memory_request,
-        ) = {
+        let (harness, snapshot, mut spec, generation, turn, started_settings, launch_revision) = {
             let mut record = handle.lock().await;
             if record.closed || self.closed.load(Ordering::Relaxed) {
                 drop(record);
@@ -21273,6 +21695,19 @@ impl Inner {
             let mcp_endpoint = injection.as_ref().map(|session| session.endpoint.clone());
             if let Some(session) = injection {
                 env_overrides.insert(rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(), session.token);
+            }
+            // rein memory instead of Claude Code's own auto-memory (DESIGN
+            // DL-20, VT-11), while memory is on and the person chose it.
+            if harness_kind == HarnessKind::ClaudeCode
+                && self
+                    .memory
+                    .get()
+                    .is_some_and(|source| source.replaces_claude_auto_memory())
+            {
+                env_overrides.insert(
+                    rein_harness::ENV_DISABLE_AUTO_MEMORY.to_owned(),
+                    "1".to_owned(),
+                );
             }
             // A configured ACP command is editable. Its fingerprint is stored
             // beside the resume id, so a thread that outlives a command-line
@@ -21363,6 +21798,7 @@ impl Inner {
             let spec = SessionSpec {
                 prompt_suggestions: self.prompt_suggestion_gate(&record),
                 session_instructions: None,
+                stable_instructions: None,
                 effort_named,
                 workspace,
                 model: record.meta.model.clone(),
@@ -21381,23 +21817,13 @@ impl Inner {
                     _ => None,
                 },
             };
-            // A fresh conversation on a harness with its own session
-            // instructions takes the core memories there (ADR-087). A resumed
-            // one does not: Claude Code keeps the system prompt its
-            // conversation started with (`--system-prompt-snapshot`), so the
-            // block goes with the prompt instead.
-            // The project behind this workspace is resolved while the harness
-            // starts, so the first prompt finds it cached.
+            // Memory never rides a session's own instructions: every harness
+            // gets it with the prompt (ADR-243). The project behind this
+            // workspace is resolved while the harness starts, so the first
+            // prompt finds it cached.
             if let Some(source) = self.memory.get() {
                 source.warm(&record.meta.workspace_path);
             }
-            let skip_native_memory = std::mem::take(&mut record.skip_native_memory);
-            let session_memory_request = (self.memory.get().is_some()
-                && rein_harness::capabilities(harness_kind).session_instructions
-                && spec.resume_id.is_none()
-                && !spec.native_fork
-                && !skip_native_memory)
-                .then(|| self.memory_request(&record, generation, String::new()));
             (
                 harness,
                 snapshot,
@@ -21406,9 +21832,10 @@ impl Inner {
                 turn,
                 started_settings,
                 launch_revision,
-                session_memory_request,
             )
         };
+
+        let harness_kind_started = harness.kind();
 
         // `op://` values in an ACP agent's environment are read now, for this
         // one start, after the command was fingerprinted: the stored
@@ -21471,37 +21898,28 @@ impl Inner {
             merge_proxy_env(&mut spec.env_overrides, applied.env);
         }
 
-        // Memory never delays a start past the turn's one deadline: a late
-        // or failed answer starts the session without it, and the prompt's
-        // own retrieval gets only what is left of the same deadline.
-        let session_memory = match (session_memory_request, self.memory.get()) {
-            (Some(request), Some(source)) => {
-                match tokio::time::timeout_at(
-                    turn.memory_deadline(source.budget()),
-                    source.session_context(request),
-                )
-                .await
-                {
-                    // Re-checked as the block is handed over: memory turned
-                    // off (or a thread or project excluded, or the checkout
-                    // changed) while it was read means it is not sent.
-                    Ok(Some(prepared)) => {
-                        if source.still_valid(&prepared).await {
-                            spec.session_instructions = Some(prepared.block.clone());
-                            Some(prepared)
-                        } else {
-                            None
-                        }
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        source.note_timeout();
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
+        // The person's instructions and rein core (ADR-242), composed for
+        // this session's project. A session that opens a new provider
+        // conversation starts its delivery record over. Composed only now:
+        // an agent's `op://` values above are held from here on, so a layer
+        // holding one is left out of the block, of its channel and of the
+        // kept snapshot (ADR-243); and the 5% budget reads the window known
+        // for this model (learned, else the proxy catalogue's) on a first
+        // spawn too.
+        let window_hint = {
+            let record = handle.lock().await;
+            self.learned_context_window(record.meta.harness, &record.meta.model)
+        }
+        .or(context_window);
+        let instructions = self
+            .session_instructions(&handle, &mut spec, window_hint)
+            .await;
+        let instruction_fp = spec
+            .stable_instructions
+            .as_ref()
+            .map(|stable| stable.fp.clone());
+        let fresh_conversation = spec.resume_id.is_none();
+
         let native_attempt = spec.native_fork;
         // Set only for a native fork: the pump reports the copy's confirmation
         // here, and the startup waits for it after writing the prompt.
@@ -21531,25 +21949,31 @@ impl Inner {
             drop(launch);
             started
         };
-        let mut native_memory = None;
+        let channel_applied = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_applied());
+        // How this launch's block relates to what a resumed conversation
+        // held (ADR-243, ADR-244): `bundle::record_launch` decides.
+        let channel_replaces = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_replaces());
+        // A channel that carries the launch block only with its first turn
+        // (Codex) is counted when that turn is accepted (council A5).
+        let channel_staged = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_staged());
+        let snapshot_off = started
+            .as_ref()
+            .is_ok_and(|started| started.system_prompt_snapshot_off());
+        // Asked to resume, the session opened a new provider conversation
+        // instead (an ACP agent that can neither load nor resume): nothing
+        // the old one was given carries over (council A6).
+        let opened_new = !fresh_conversation
+            && started
+                .as_ref()
+                .is_ok_and(|started| started.opened_new_conversation());
         let session = match started {
-            Ok(started) => {
-                if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
-                    // An adapter that could not hand the block to its
-                    // harness (Claude's prompt file could not be written)
-                    // started without it: that is a failed injection, and
-                    // the first prompt carries the core tier instead. One
-                    // that took it holds it until the first prompt: nothing
-                    // has reached the provider yet, so the block is checked
-                    // again right before that write and recorded after it.
-                    if started.session_instructions_applied() {
-                        native_memory = Some(prepared);
-                    } else {
-                        source.note_failure("the harness started without its memory instructions");
-                    }
-                }
-                started
-            }
+            Ok(started) => started,
             Err(StartFailure::Failed(error)) => {
                 // An imported conversation prefers its harness-native resume.
                 // A resume the harness cannot honour falls back to a bounded
@@ -21675,7 +22099,32 @@ impl Inner {
                         ),
                     );
             }
-            record.native_memory = native_memory.take();
+            // The live session's own answer decides how instructions reach
+            // it from here on (DL-49).
+            record.instruction_channel = Some(channel_applied);
+            if opened_new {
+                record.meta.instructions.conversation_replaced();
+            }
+            if let Some(composed) = instructions.as_ref() {
+                bundle::record_launch(
+                    &mut record.meta.instructions,
+                    harness_kind_started == HarnessKind::ClaudeCode,
+                    bundle::Launch {
+                        fp: instruction_fp.as_deref(),
+                        applied: channel_applied,
+                        fresh: fresh_conversation || opened_new,
+                        replaces: channel_replaces,
+                        staged: channel_staged,
+                        snapshot_off,
+                    },
+                );
+                if channel_applied
+                    && instruction_fp.is_some()
+                    && let Some(service) = self.instructions.get()
+                {
+                    service.remember_sent(&composed.composed);
+                }
+            }
             // A new session that names a catalogue replaces the last one; a
             // session that names none leaves it alone, because the harness and
             // agent have not changed and the last list still describes them.
@@ -22883,7 +23332,7 @@ impl Inner {
         // and whether its prompt owes the thread's history. The journal is read
         // only when it does, before the session lock and before the claim's
         // record lock: a long thread must not stall either.
-        let (handoff, memory_request) = {
+        let (handoff, memory_request, instruction_request) = {
             let mut record = handle.lock().await;
             if record.force_stop_holds() && record.session.is_live(&session) {
                 // A force stop is retiring this session (ADR-140); it moves
@@ -22900,9 +23349,24 @@ impl Inner {
             if let Some(mcp) = self.mcp.get() {
                 mcp.touch_thread(&record.meta.thread_id);
             }
+            // The bundle (ADR-243) goes only with a plain prompt: a `/`
+            // command is the harness's, never the model's, and the bundle
+            // waits for the next plain one. Steers never come here.
+            let plain = bundle::is_plain(&dispatch.original_text());
+            // The block is composed for every prompt: a live channel is
+            // handed it before each one (a `/` command too, since a set due
+            // after a compaction may ride it), and only a plain prompt can
+            // carry the instruction slot.
+            let instruction_request = self.instructions.get().is_some().then(|| {
+                (
+                    record.meta.workspace_path.clone(),
+                    record.resolved_context_window(),
+                    record.meta.harness == HarnessKind::ClaudeCode,
+                )
+            });
             // Memory reads its own store, after this lock is released; the
             // request is built here so it names the session it was read for.
-            let memory_request = if self.memory.get().is_none() {
+            let memory_request = if self.memory.get().is_none() || !plain {
                 None
             } else {
                 record.session.generation().map(|generation| {
@@ -22922,13 +23386,26 @@ impl Inner {
             {
                 active.model = model;
             }
-            if dispatch.handoff_applied() || !record.needs_history_handoff() {
-                (None, memory_request)
+            // A `/` command is the harness's: the history a fresh session
+            // owes (and the checkpoint ahead of it) waits for the next plain
+            // prompt, which also keeps the command at the start of what the
+            // harness reads.
+            if dispatch.handoff_applied() || !record.needs_history_handoff() || !plain {
+                (None, memory_request, instruction_request)
             } else {
                 let thread_id = record.meta.thread_id.clone();
                 drop(record);
+                // A fresh session that owes the history is a rein compaction
+                // (ADR-245): its checkpoint is built first, so the history
+                // leaves room for it.
+                self.prepare_fresh_compaction(
+                    &handle,
+                    Some((&dispatch.turn_id, dispatch.recovered.load(Ordering::SeqCst))),
+                    false,
+                )
+                .await;
                 match self.journaled_history(&thread_id).await {
-                    Ok(history) => (Some(history), memory_request),
+                    Ok(history) => (Some(history), memory_request, instruction_request),
                     Err(error) => {
                         // The history could not be read, so this turn must not
                         // reach the harness without it. The durable flag stays
@@ -22939,13 +23416,23 @@ impl Inner {
                 }
             }
         };
+        // A native fork whose copy of its source's deliveries is unfinished
+        // completes it first (council B7), so the withdrawals this prompt
+        // owes include what the copied turns were shown. A copy that still
+        // cannot finish keeps its marker and is tried again; it never holds
+        // the prompt longer than the copy's own wait.
+        if memory_request.is_some() {
+            self.inherit_memory(&handle).await;
+        }
         // Keyword retrieval only, under the turn's one deadline: a slow or
         // failing memory store leaves the prompt exactly as the person sent
-        // it. A deadline a fresh session's native retrieval already spent
-        // is not started again.
+        // it.
         let memory = match (memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                let deadline = dispatch.memory_deadline(source.budget());
+                // Keyed by the session key the request was read for: a retry
+                // after a compaction cut the context (a new key) gets its own
+                // budget, a retry in the same one shares the first.
+                let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
                 if tokio::time::Instant::now() >= deadline {
                     None
                 } else {
@@ -22960,6 +23447,38 @@ impl Inner {
             }
             _ => None,
         };
+        // The block as it stands now, composed outside every lock: the
+        // project lookup may ask git (bounded, and cached).
+        let instruction_claude = instruction_request
+            .as_ref()
+            .is_some_and(|(_, _, claude)| *claude);
+        let instruction_session = match (instruction_request, self.instructions.get()) {
+            (Some((workspace, window, _)), Some(service)) => {
+                Some(service.for_workspace(&workspace, window).await)
+            }
+            _ => None,
+        };
+        // A checkpoint a daemon restart left owed (ADR-245) is read back
+        // from the journal before the bundle's slots are filled.
+        // One still being built in the background is waited for (bounded),
+        // or built now, so a queued prompt or an overflow retry never goes
+        // out ahead of it.
+        if self.checkpoints_on() && bundle::is_plain(&dispatch.original_text()) {
+            self.restore_owed_checkpoint(&handle).await;
+            self.ensure_owed_checkpoint(&handle).await;
+        }
+        // An owed memory nudge goes only where memory reaches this thread's
+        // agent (ADR-246): the check its tools and retrieval make.
+        let nudge_thread = {
+            let record = handle.lock().await;
+            (bundle::is_plain(&dispatch.original_text())
+                && bundle::note_slot(&record, self.memory_nudge_on()).is_some())
+            .then(|| record.meta.thread_id.clone())
+        };
+        let nudge_reaches = match &nudge_thread {
+            Some(thread_id) => self.nudge_reaches(thread_id).await,
+            None => false,
+        };
         // A complete pre-turn checkpoint covers every tracked file, including
         // ones a shell command changes without a tool call naming them. It is
         // captured before the prompt reaches the agent, so "revert files too"
@@ -22973,6 +23492,7 @@ impl Inner {
         // before the prompt leaves, so a later first observation of a file
         // whose mtime predates it can be written back by Revert (ADR-222).
         if !dispatch.recovered.load(Ordering::SeqCst)
+            && !dispatch.native_compacted.load(Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
             let (workspace, thread, linked) = {
@@ -23085,50 +23605,127 @@ impl Inner {
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
         };
-        // A fresh session that took memory as its native instructions sends
-        // them with this first request, together with the prompt's own
-        // block: the two are one decision, made here, right before the
-        // write. Memory turned off (or the thread or project excluded, or
-        // anything either block was read under changed) while either was
-        // checked means this session must not make a request at all: it is
-        // replaced by one started without instructions, and the prompt goes
-        // there, re-claimed from the start, with no block. Without native
-        // instructions a stale prompt block is simply not sent.
-        let native = {
+        // The instruction slot (ADR-242), decided from this live session's
+        // own answer: a session whose channel took the block gets a full
+        // replacement when its conversation holds another one; a session
+        // without a channel gets the block in the message, and every change
+        // after it, an emptied block included.
+        let channel_applied = guard.instruction_channel_applied();
+        // The block was composed before the waits above (a checkpoint, a
+        // file snapshot, a grant): a value rein came to hold meanwhile is
+        // caught here (council A2). Such a block is neither handed to the
+        // channel nor put in the message; the next prompt composes without
+        // it. The session also gets the check itself, for what it writes
+        // later on its own (a set due after a compaction, a refused set's
+        // re-send, a capacity retry), each asked at that write.
+        let instruction_session = instruction_session.filter(|current| {
+            self.instructions
+                .get()
+                .is_none_or(|service| !service.holds_live_secret(&current.composed.block))
+        });
+        if let Some(service) = self.instructions.get() {
+            guard.guard_instructions(service.guard());
+        }
+        // The live channel is handed the block as it stands now (ADR-244):
+        // a set due after a compaction, or a refused set's re-send, never
+        // carries one that was since edited, deleted or found to hold a
+        // secret, and a channel that can change mid-session (Codex's set,
+        // OpenCode's entry) carries an edit itself, later in the conversation
+        // than anything before it.
+        if channel_applied && let Some(current) = &instruction_session {
+            let block = rein_harness::StableInstructions {
+                text: current.composed.block.clone(),
+                fp: current.composed.fp.clone(),
+            };
+            match guard.refresh_instructions(&block).await {
+                rein_harness::InstructionRefresh::Unchanged => {}
+                // Only staged (Codex): the conversation holds nothing new
+                // until the adapter reports the turn that carried it, so a
+                // `/compact`, a failed start or a cancelled write leaves the
+                // earlier delivery standing (council A5).
+                rein_harness::InstructionRefresh::Staged => {
+                    handle.lock().await.meta.instructions.staged(&block.fp);
+                    // Kept for "View instructions sent" under its fp; the
+                    // text is checked against the live values at that write.
+                    if let Some(service) = self.instructions.get() {
+                        service.remember_sent(&current.composed);
+                    }
+                }
+                rein_harness::InstructionRefresh::Delivered => {
+                    let mut record = handle.lock().await;
+                    record.meta.instructions.refreshed(&block.fp);
+                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                        tracing::warn!(
+                            %error,
+                            thread = %record.meta.thread_id,
+                            "could not record the instructions a channel took"
+                        );
+                    }
+                    drop(record);
+                    if let Some(service) = self.instructions.get() {
+                        service.remember_sent(&current.composed);
+                    }
+                }
+            }
+        }
+        let plain = bundle::is_plain(&dispatch.original_text());
+        let (instruction_slot, (checkpoint, checkpoint_mark), note) = {
             let record = handle.lock().await;
-            record
-                .native_memory
-                .clone()
-                .filter(|native| native.generation == generation)
+            let key = self.memory_session_key(&record, generation);
+            let slot = instruction_session
+                .as_ref()
+                .filter(|_| plain)
+                .and_then(|current| {
+                    bundle::instruction_slot_for(
+                        &record.meta.instructions,
+                        channel_applied,
+                        &current.composed,
+                        &key,
+                        instruction_claude,
+                    )
+                    .map(|text| (text, key))
+                });
+            (
+                slot,
+                bundle::checkpoint_slot(
+                    &record,
+                    plain,
+                    self.checkpoints_on(),
+                    self.redactor.get().map(Arc::as_ref),
+                ),
+                plain
+                    .then(|| bundle::note_slot(&record, self.memory_nudge_on() && nudge_reaches))
+                    .flatten(),
+            )
         };
+        // Every memory slot of the bundle (withdrawals, core, index) and
+        // the relevant tier are one prepared unit, checked once more right
+        // before the write (DESIGN DL-50): memory turned off, a thread or
+        // project excluded, a note deleted or edited, or the checkout
+        // replaced since it was read means none of them is sent. The
+        // instruction, checkpoint and note slots still go.
         // A block read for another session is not this prompt's to send.
         let prompt_memory = memory.filter(|prepared| prepared.generation == generation);
         let source = self.memory.get();
-        let mut native_ok = match (&native, source) {
-            (Some(native), Some(source)) => source.still_valid(native).await,
+        let mut prompt_ok = match (&prompt_memory, source) {
+            (Some(prepared), Some(source)) => source.still_valid(prepared).await,
             (Some(_), None) => false,
             (None, _) => true,
         };
-        let mut prompt_ok = native_ok
-            && match (&prompt_memory, source) {
-                (Some(prepared), Some(source)) => source.still_valid(prepared).await,
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
-        // The checks above awaited git; settings and memory are read again
-        // now, in memory, with no await between this and the write.
-        let fresh = |prepared: &crate::memory::PreparedMemory| {
-            source.is_some_and(|source| source.still_fresh(prepared))
-        };
-        native_ok = native_ok && native.as_ref().is_none_or(fresh);
-        prompt_ok = prompt_ok && prompt_memory.as_ref().is_none_or(fresh);
-        if native.is_some() && !(native_ok && prompt_ok) {
-            drop(write_ticket);
-            self.replace_stale_native_session(handle, dispatch, generation, guard)
-                .await;
-            return;
-        }
+        // The check above awaited git; settings and memory are read again
+        // now, in memory, with no await between this and the write (the
+        // instruction slot above already took the record lock it needs).
+        prompt_ok = prompt_ok
+            && prompt_memory
+                .as_ref()
+                .is_none_or(|prepared| source.is_some_and(|source| source.still_fresh(prepared)));
         let memory = prompt_memory.filter(|_| prompt_ok);
+        let mut turn_bundle = bundle::Bundle {
+            instructions: instruction_slot.as_ref().map(|(text, _)| text.clone()),
+            memory: memory.as_ref().map(|prepared| prepared.slots.clone()),
+            checkpoint,
+            note: note.as_ref().map(|(text, _)| text.clone()),
+        };
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
         // as the finished turn's late output. A promoted turn's pump holds them
@@ -23141,10 +23738,8 @@ impl Inner {
         // `provider_turn()` reports the boundary. Adapters that record no
         // prompt id ignore the tag.
         let prompt_tag = turn_suffix(&turn_id).to_owned();
-        // The memory block goes in front of everything (the handoff, then
-        // the request as written), composed here, at the write, and only
-        // when it was read for the session this prompt is about to reach
-        // and passed the check above.
+        // The bundle goes in front of the request as written, composed
+        // here, at the write (ADR-243).
         let mut input = dispatch.input();
         let attachments = input.attachments.len();
         let history = dispatch
@@ -23153,19 +23748,44 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut native_history = false;
+        let mut memory_went_stale = false;
+        let mut instructions_withheld = false;
         let sent = async {
+            let mut inline = None;
             if let Some(history) = history {
                 // Only a definite method-not-found response rules out a
                 // provider-side change. Keep the fence through turn/start.
                 native_history = true;
                 if !guard.inject_history(&history.0).await? {
                     native_history = false;
-                    input.text = crate::handoff::with_request(&history.inline(), &input.text);
+                    inline = Some(history.inline());
+                }
+                // That was a provider round trip: memory is checked once
+                // more, in memory, so nothing awaits between the check and
+                // the write (DL-50).
+                if let Some(prepared) = &memory
+                    && !source.is_some_and(|source| source.still_fresh(prepared))
+                {
+                    turn_bundle.memory = None;
+                    memory_went_stale = true;
                 }
             }
-            if let Some(prepared) = &memory {
-                input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+            // The instruction slot is checked against the live values at
+            // the write, after the last await that could precede it (the
+            // history round trip above, the memory check before it): a
+            // value registered since the block was composed never goes out
+            // in the message (council A2), and the slot is not recorded as
+            // delivered, so the next prompt carries a clean block.
+            if let Some(text) = &turn_bundle.instructions
+                && self
+                    .instructions
+                    .get()
+                    .is_some_and(|service| service.holds_live_secret(text))
+            {
+                turn_bundle.instructions = None;
+                instructions_withheld = true;
             }
+            input.text = turn_bundle.apply(&input.text, inline.as_deref());
             let fence = session.cancel.lock().await;
             if dispatch.state() == DispatchState::ClaimedStopped {
                 return Err(rein_harness::HarnessError::NotSent {
@@ -23187,6 +23807,16 @@ impl Inner {
         drop(guard);
         match sent {
             Ok(()) => {
+                // Only a prompt the harness took counts as an injection: the
+                // audit rows and the session's dedupe set are written now,
+                // never for a write that failed. First, with nothing awaited
+                // since the write: a fork made right after an interrupt
+                // waits for these rows (B7).
+                if let (Some(prepared), Some(source)) =
+                    (memory.filter(|_| !memory_went_stale), self.memory.get())
+                {
+                    source.delivered(prepared, Some(turn_id.clone()));
+                }
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
                 handle.lock().await.attachment_prompt =
@@ -23194,26 +23824,29 @@ impl Inner {
                         &dispatch.original_text(),
                         attachments,
                     );
-                // Only a prompt the harness took counts as an injection: the
-                // audit rows and the session's dedupe set are written now,
-                // never for a write that failed. The session's native block
-                // went with this first request, so it counts now too.
-                if let Some(native) = native {
-                    let mut record = handle.lock().await;
-                    if record
-                        .native_memory
-                        .as_ref()
-                        .is_some_and(|pending| pending.generation == generation)
-                    {
-                        record.native_memory = None;
-                    }
-                    drop(record);
-                    if let Some(source) = self.memory.get() {
-                        source.delivered(native, None);
-                    }
+                // The checkpoint went with it (ADR-245): a rein compaction is
+                // journaled now, a native one's is no longer owed.
+                if let Some(mark) = checkpoint_mark {
+                    self.checkpoint_delivered(&handle, mark).await;
                 }
-                if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
-                    source.delivered(prepared, Some(turn_id.clone()));
+                // The memory nudge went with it: not again this epoch.
+                if let Some((_, epoch)) = &note {
+                    self.nudge_delivered(&handle, *epoch).await;
+                }
+                // The conversation now holds this block: recorded on the
+                // row, so a restart that resumes it does not send it again
+                // and a later change is sent as a replacement.
+                if let Some(current) = instruction_session.as_ref().filter(|_| plain) {
+                    self.instructions_delivered(
+                        &handle,
+                        current,
+                        instruction_slot
+                            .as_ref()
+                            .filter(|_| !instructions_withheld)
+                            .map(|(_, key)| key.as_str()),
+                        channel_applied,
+                    )
+                    .await;
                 }
                 // Record which provider message or turn this prompt really
                 // became, so a rewind names the provider's boundary instead of
@@ -23743,56 +24376,6 @@ impl Inner {
                 false
             }
         }
-    }
-
-    /// Replaces a fresh session whose native memory instructions went stale
-    /// before its first prompt (ADR-087).
-    ///
-    /// Nothing has reached the provider: the session was started with the
-    /// instructions and has not been sent a request. It is detached and shut
-    /// down, the thread forgets any conversation id it reported (there is no
-    /// conversation yet, and resuming one would bring the instructions
-    /// back), the next start goes without native memory, and the claimed
-    /// prompt goes back to be delivered on that session. A promoted prompt
-    /// already marked `sending` is put back to `claimed` first.
-    async fn replace_stale_native_session(
-        self: &Arc<Self>,
-        handle: ThreadHandle,
-        dispatch: Arc<TurnDispatch>,
-        generation: u64,
-        guard: tokio::sync::MutexGuard<'_, Box<dyn HarnessSession>>,
-    ) {
-        let detached = {
-            let mut record = handle.lock().await;
-            record.native_memory = None;
-            record.skip_native_memory = true;
-            if record.mark_promoted_claim(&dispatch.turn_id, QueuedClaimState::Claimed) {
-                let _ = self
-                    .save_claim_change(&mut record, "a prompt held back from a stale session")
-                    .await;
-            }
-            let detached = record.detach_session(generation);
-            if detached.is_some() && record.meta.resume_id.take().is_some() {
-                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                    tracing::warn!(
-                        %error,
-                        "could not save a thread after dropping a session that never got a prompt"
-                    );
-                }
-            }
-            detached
-        };
-        drop(guard);
-        if let Some(source) = self.memory.get() {
-            source.note_failure(
-                "memory changed before the first prompt; the session was restarted without its \
-                 memory instructions",
-            );
-        }
-        if let Some(detached) = detached {
-            let _ = detached.lock().await.shutdown().await;
-        }
-        self.requeue_claim(handle, dispatch).await;
     }
 
     /// Gives a claimed prompt back when its session disappeared before the
@@ -25296,8 +25879,20 @@ impl Inner {
                     // the harness names is learned for its model, so other
                     // threads on it have one before their first report.
                     if source == rein_harness::ContextSource::Compaction {
-                        record.memory_epoch += 1;
+                        // Core and the title index go again, Claude's record
+                        // is its launch text now, and an in-band block may
+                        // be gone (ADR-243, DL-61, DL-62).
+                        let live = record.session.is_live(&session);
+                        bundle::compacted(&mut record, live);
+                        // The compaction's own end need not say it again
+                        // (ADR-245).
+                        if live && record.compaction.running.is_some() {
+                            record.compaction.cut = true;
+                        }
                     }
+                    // The memory nudge (ADR-246): the epoch's first crossing
+                    // of the soft threshold, read before the reading moves.
+                    self.observe_nudge(&mut record, used_tokens, window, source);
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(
                             || record.meta.model.clone(),
@@ -25351,6 +25946,27 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    // The completion of a `/compact` rein sent for a refused
+                    // prompt (ADR-245): the prompt goes again on this session,
+                    // or the turn falls back to a fresh one.
+                    let status = match self
+                        .overflow_compact_ended(&handle, &mut record, generation, &session, status)
+                        .await
+                    {
+                        None => status,
+                        Some(context::OverflowEnd::Consumed) => {
+                            overflow = None;
+                            continue;
+                        }
+                        Some(context::OverflowEnd::Stopped) => {
+                            overflow = None;
+                            TurnStatus::Interrupted
+                        }
+                        Some(context::OverflowEnd::Fallback(dispatch, message)) => {
+                            overflow = Some((dispatch, message, false));
+                            TurnStatus::Failed
+                        }
+                    };
                     if let Some((dispatch, message, retryable)) = overflow.take()
                         && status == TurnStatus::Failed
                         && record
@@ -25358,6 +25974,18 @@ impl Inner {
                             .as_ref()
                             .is_some_and(|active| Arc::ptr_eq(&active.dispatch, &dispatch))
                     {
+                        // A session that compacts in place is asked to first;
+                        // the turn waits on it.
+                        if self.try_overflow_compact(
+                            &handle,
+                            &mut record,
+                            generation,
+                            &dispatch,
+                            &session,
+                            &message,
+                        ) {
+                            continue;
+                        }
                         let (message, retryable) = match self
                             .recover_context(&mut record, generation, &dispatch)
                             .await
@@ -25709,6 +26337,63 @@ impl Inner {
                 HarnessEvent::Progress
                 | HarnessEvent::ProviderRetry { .. }
                 | HarnessEvent::Reasoning { .. } => {}
+                HarnessEvent::Compaction {
+                    trigger,
+                    phase,
+                    pre_tokens,
+                    post_tokens,
+                    native_summary,
+                    error,
+                } => {
+                    // The harness compacted in place (ADR-245): a journaled
+                    // record, a checkpoint, and what the next message owes.
+                    // Only the live session speaks for the conversation.
+                    if record.session.is_live(&session) {
+                        // A refused prompt waiting on this compaction goes
+                        // again once its turn completes.
+                        if phase == rein_protocol::CompactionStatus::Completed
+                            && let Some(armed) = record.compaction.overflow.as_mut()
+                            && armed.generation == generation
+                        {
+                            armed.compacted = true;
+                        }
+                        self.note_harness_compaction(
+                            &handle,
+                            &mut record,
+                            checkpoints::HarnessCompaction {
+                                trigger,
+                                phase,
+                                pre_tokens,
+                                post_tokens,
+                                native_summary,
+                                error,
+                            },
+                            now,
+                            &mut wire,
+                        );
+                    }
+                }
+                HarnessEvent::InstructionsDelivered { fp, via } => {
+                    // The adapter delivered a block by itself (its channel,
+                    // or a refused turn it re-sent with the block in it).
+                    if record.session.is_live(&session) {
+                        record.meta.instructions.reported(&fp, via);
+                        // A refused channel is off for the rest of the
+                        // session: the effective view says so from now on.
+                        if via == rein_harness::InstructionsVia::Inband {
+                            record.instruction_channel = Some(false);
+                        }
+                        // Durable at once: a restart before the next prompt
+                        // must still know the conversation holds a block.
+                        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                            tracing::warn!(
+                                %error,
+                                thread = %record.meta.thread_id,
+                                "could not record an instruction delivery"
+                            );
+                        }
+                    }
+                }
                 HarnessEvent::Notice { message } => {
                     // A notice describes the session, not a failure: it is its
                     // own row, and the turn keeps its outcome.
@@ -25795,6 +26480,14 @@ impl Inner {
                         // reading this session's stream for the exit report.
                         record.mark_session_dying(generation);
                         record.hold_idle_transport_report(generation, &turn_id, message, retryable);
+                        // A compaction it reported between turns ends with it:
+                        // no turn settles to close it.
+                        wire.extend(self.close_running_compaction(
+                            &mut record,
+                            rein_protocol::CompactionStatus::Failed,
+                            Some(checkpoints::SESSION_ENDED),
+                            now,
+                        ));
                         dying = true;
                         match kind {
                             // The process-exit report is the specific account
@@ -26056,6 +26749,15 @@ impl Inner {
                 false
             }
         };
+        // A compaction the session left open ends with it: one it reported
+        // between turns, which no settlement closes, or any the settlement
+        // above did not own.
+        self.close_running_compaction_now(
+            record,
+            rein_protocol::CompactionStatus::Failed,
+            Some(checkpoints::SESSION_ENDED),
+        )
+        .await;
         if !has_turn && let Some(report) = idle {
             // The session's stream ended with no turn to blame, so this is
             // the row for the idle transport death: the generic close
@@ -26177,6 +26879,12 @@ impl Inner {
                 fell_back = true;
             }
             record.meta.handoff_pending = true;
+            // The harness lost the conversation: the fresh session's record
+            // says so, unless a native origin or rewind explains it
+            // (ADR-245).
+            if !rewinding && !matches!(reason, HandoffReason::NativeOrigin) {
+                record.compaction.pending_trigger = Some(rein_protocol::CompactionTrigger::Lost);
+            }
             if let Some(imported) = record.meta.imported.as_mut() {
                 imported.native_resume = false;
             }
@@ -29314,14 +30022,17 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
     mod context;
     mod extras;
+    mod fork_memory;
     mod goals;
     mod groups;
     mod idempotent_actions;
     mod lifecycle;
     mod moves;
     mod peer_grants;
+    mod recall;
     mod restart_resume;
     mod secrets;
     mod session_cleanup;
@@ -38093,6 +38804,7 @@ mod tests {
         let reset_at = chrono::Utc::now() + chrono::Duration::minutes(5);
         let (harness, harness_events) = FakeHarness::new().with_event_injector();
         let (harness, completion) = harness.with_later_completion_gate();
+        let (harness, sends) = harness.with_send_count();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
         let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
@@ -38112,6 +38824,11 @@ mod tests {
             .send_message(&created.thread_id, "third".into(), Vec::new())
             .await
             .expect("queue third");
+        // The second prompt is on the session before its transport dies: the
+        // prompt is written after `send_message` returns.
+        tokio::time::timeout(Duration::from_secs(5), sends.wait_for(2))
+            .await
+            .expect("the second prompt reached the session");
 
         // The transport dies under the running turn; its pump is taken so the
         // test can await the end the completion causes.
@@ -67055,7 +67772,10 @@ mod tests {
             .await
             .expect("switch to Codex");
 
-        journal.fail_next_reads(1);
+        // The fresh session's compaction checkpoint reads the journal first
+        // (ADR-245) and goes without one when it cannot; the second failure
+        // is the history read itself.
+        journal.fail_next_reads(2);
         let failed = manager
             .send_message(&created.thread_id, "after switch".into(), Vec::new())
             .await

@@ -316,7 +316,8 @@
     "estimatedHint": "Includes about {{tokens}} tokens estimated from the running turn's streamed reply; the agent's exact counts replace them",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "Context {{percent}} used · {{used}} of {{window}} tokens",
-    "contextTokensHint": "Context: {{used}} tokens used"
+    "contextTokensHint": "Context: {{used}} tokens used",
+    "compactsAt": "compacts at about {{tokens}} tokens"
   },
   "resume": {
     "limitReached": "Usage limit reached",

@@ -121,6 +121,25 @@ pub struct OpenCodeParser {
     progress: crate::progress::ProgressThrottle,
     /// Context windows from OpenCode's model catalogue, by `provider/model`.
     windows: HashMap<String, u64>,
+    /// The compaction running now and the summary text its deltas carried
+    /// so far (ADR-245).
+    compaction: Option<CompactionCapture>,
+}
+
+/// A compaction OpenCode is running.
+#[derive(Clone, Debug)]
+struct CompactionCapture {
+    trigger: rein_protocol::CompactionTrigger,
+    text: String,
+}
+
+/// The trigger OpenCode names in `reason`.
+fn compaction_trigger(data: &Value) -> rein_protocol::CompactionTrigger {
+    match data["reason"].as_str() {
+        Some("manual") => rein_protocol::CompactionTrigger::Manual,
+        Some("overflow") => rein_protocol::CompactionTrigger::Overflow,
+        _ => rein_protocol::CompactionTrigger::Auto,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +188,7 @@ impl OpenCodeParser {
             limit_seen: false,
             progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
+            compaction: None,
         }
     }
 
@@ -500,16 +520,69 @@ impl OpenCodeParser {
             }
             "session.text.delta" => self.on_text_delta(data),
             "session.text.ended" => self.on_text_ended(data),
-            "session.reasoning.delta" | "session.compaction.delta" => {
+            "session.reasoning.delta" => {
                 self.state = AgentState::Thinking;
                 self.progress.tick().into_iter().collect()
             }
-            "session.reasoning.started"
-            | "session.reasoning.ended"
-            | "session.compaction.started"
-            | "session.compaction.ended" => {
+            "session.compaction.delta" => {
+                // The summary streams here; `ended` carries it whole, and
+                // the deltas stand in when it does not (ADR-245).
+                if let (Some(capture), Some(text)) =
+                    (self.compaction.as_mut(), data["text"].as_str())
+                    && capture.text.len() < rein_protocol::NATIVE_SUMMARY_MAX_BYTES
+                {
+                    capture.text.push_str(text);
+                }
+                self.state = AgentState::Thinking;
+                self.progress.tick().into_iter().collect()
+            }
+            "session.reasoning.started" | "session.reasoning.ended" => {
                 self.state = AgentState::Thinking;
                 Vec::new()
+            }
+            "session.compaction.started" => {
+                self.state = AgentState::Thinking;
+                let trigger = compaction_trigger(data);
+                self.compaction = Some(CompactionCapture {
+                    trigger,
+                    text: String::new(),
+                });
+                vec![HarnessEvent::Compaction {
+                    trigger,
+                    phase: rein_protocol::CompactionStatus::Running,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    native_summary: None,
+                    error: None,
+                }]
+            }
+            "session.compaction.ended" => {
+                self.state = AgentState::Thinking;
+                let capture = self.compaction.take();
+                let trigger = capture
+                    .as_ref()
+                    .map_or_else(|| compaction_trigger(data), |capture| capture.trigger);
+                let text = data["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| capture.map(|capture| capture.text))
+                    .filter(|text| !text.trim().is_empty());
+                vec![HarnessEvent::Compaction {
+                    trigger,
+                    phase: rein_protocol::CompactionStatus::Completed,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    native_summary: text.map(|text| rein_protocol::NativeSummary {
+                        source: rein_protocol::NativeSummarySource::OpencodeDelta,
+                        text: rein_protocol::compaction::cut_to_bytes(
+                            text.trim(),
+                            rein_protocol::NATIVE_SUMMARY_MAX_BYTES,
+                        )
+                        .to_owned(),
+                    }),
+                    error: None,
+                }]
             }
             "session.compaction.failed" => {
                 // Not the end of the execution: OpenCode continues or fails
@@ -521,7 +594,23 @@ impl OpenCodeParser {
                 );
                 self.remember_error(data);
                 self.state = AgentState::Thinking;
-                Vec::new()
+                let trigger = self
+                    .compaction
+                    .take()
+                    .map_or_else(|| compaction_trigger(data), |capture| capture.trigger);
+                let error = data["error"]["message"]
+                    .as_str()
+                    .or_else(|| data["error"].as_str())
+                    .unwrap_or("OpenCode could not compact the conversation")
+                    .to_owned();
+                vec![HarnessEvent::Compaction {
+                    trigger,
+                    phase: rein_protocol::CompactionStatus::Failed,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    native_summary: None,
+                    error: Some(truncate_chars(&error, DIAGNOSTIC_CHARS)),
+                }]
             }
             "session.tool.input.started" => self.on_tool_input_started(data),
             "session.tool.input.ended" => self.on_tool_input_ended(data),
@@ -1640,6 +1729,100 @@ mod tests {
             ("session.execution.interrupted", s),
         ]);
         assert_eq!(ends(&events), [TurnStatus::Interrupted]);
+    }
+
+    /// VT-8: `POST /api/session/{id}/compact` runs as an execution of its
+    /// own; its start, its summary and its end are reported (ADR-245).
+    #[test]
+    fn a_compaction_reports_its_summary_from_the_live_fixture() {
+        let mut parser = OpenCodeParser::new();
+        let events: Vec<HarnessEvent> =
+            include_str!("../../tests/fixtures/opencode/compact_events.ndjson")
+                .lines()
+                .flat_map(|line| parser.push_line(line))
+                .collect();
+        let compactions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Compaction {
+                    trigger,
+                    phase,
+                    native_summary,
+                    ..
+                } => Some((*trigger, *phase, native_summary.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compactions.len(), 2, "{compactions:?}");
+        assert_eq!(compactions[0].0, rein_protocol::CompactionTrigger::Manual);
+        assert_eq!(compactions[0].1, rein_protocol::CompactionStatus::Running);
+        assert_eq!(compactions[1].1, rein_protocol::CompactionStatus::Completed);
+        let summary = compactions[1].2.as_ref().expect("the summary");
+        assert_eq!(
+            summary.source,
+            rein_protocol::NativeSummarySource::OpencodeDelta
+        );
+        assert!(summary.text.starts_with("## Objective"), "{}", summary.text);
+        assert_eq!(ends(&events), [TurnStatus::Completed]);
+    }
+
+    /// Without the text on `ended`, the deltas are the summary.
+    #[test]
+    fn a_compaction_without_text_on_its_end_keeps_the_deltas() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            (
+                "session.compaction.started",
+                serde_json::json!({ "sessionID": "ses_1", "reason": "auto" }),
+            ),
+            (
+                "session.compaction.delta",
+                serde_json::json!({ "sessionID": "ses_1", "text": "## Objective\n" }),
+            ),
+            (
+                "session.compaction.delta",
+                serde_json::json!({ "sessionID": "ses_1", "text": "- ship it" }),
+            ),
+            ("session.compaction.ended", s.clone()),
+            ("session.execution.succeeded", s),
+        ]);
+        let summary = events.iter().find_map(|event| match event {
+            HarnessEvent::Compaction {
+                phase: rein_protocol::CompactionStatus::Completed,
+                trigger,
+                native_summary,
+                ..
+            } => Some((*trigger, native_summary.clone())),
+            _ => None,
+        });
+        let (trigger, summary) = summary.expect("a completed compaction");
+        assert_eq!(trigger, rein_protocol::CompactionTrigger::Auto);
+        assert_eq!(summary.unwrap().text, "## Objective\n- ship it");
+    }
+
+    #[test]
+    fn a_failed_compaction_is_reported_with_its_reason() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            ("session.compaction.started", s.clone()),
+            (
+                "session.compaction.failed",
+                serde_json::json!({ "sessionID": "ses_1", "error": { "message": "too long" } }),
+            ),
+        ]);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                HarnessEvent::Compaction {
+                    phase: rein_protocol::CompactionStatus::Failed,
+                    error: Some(error),
+                    ..
+                } if error == "too long"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]

@@ -31,4 +31,9 @@ archive_unused_after_days?: number | null,
 /**
  * Review agent project memories.
  */
-review_agent_project_memories?: boolean | null, };
+review_agent_project_memories?: boolean | null, 
+/**
+ * Answers the Claude auto-memory question (DL-20): `true` uses rein
+ * memory instead in rein's Claude threads, `false` keeps both.
+ */
+replace_claude_auto_memory?: boolean | null, };

@@ -1582,7 +1582,20 @@
     "deviceAgents": "Los agentes pueden usar dispositivos",
     "deviceAgentsHint": "Los agentes que rein ejecuta en este ordenador obtienen herramientas para listar dispositivos, hacer capturas, tocar, deslizar y escribir.",
     "devicesOffNote": "Desactivado detiene todas las pantallas de dispositivos y no ejecuta herramientas de dispositivos. Los dispositivos siguen en marcha.",
-    "devicesNotAdmin": "Solo un dispositivo con acceso de administrador puede cambiar esto."
+    "devicesNotAdmin": "Solo un dispositivo con acceso de administrador puede cambiar esto.",
+    "vaultGroup": "Sincronización",
+    "vaultSync": "Sincronizar la memoria y las instrucciones (cifrado de extremo a extremo)",
+    "vaultSyncHint": "Mantén la memoria, los proyectos y tus instrucciones iguales en cada ordenador en el que confías. rein-connect solo guarda texto cifrado. Las notas se sincronizan en los ordenadores con la memoria activada; las instrucciones, siempre.",
+    "vaultOpen": "Abrir",
+    "vaultOffNote": "Desactivado por defecto. Mientras lo esté, todo se queda en cada ordenador.",
+    "vaultOnNote": "Al desactivarlo se deja de sincronizar. Cada ordenador conserva lo que tiene.",
+    "vaultSignedOut": "Inicia sesión en rein-connect para sincronizar entre ordenadores.",
+    "vaultNeedsRelay": "El rein-connect que usas necesita una actualización para sincronizar la memoria.",
+    "compaction": "Compactación",
+    "compactionCheckpoints": "Puntos de control de compactación",
+    "compactionCheckpointsHint": "Tras una compactación, el siguiente mensaje lleva lo que el resumen pudo perder: tus reglas, el plan abierto, los archivos y los comandos que fallan. Los agentes pueden leerlo con rein__checkpoint_get y buscar en el historial del hilo (guardado solo en este ordenador) con rein__thread_search.",
+    "compactionCheckpointsOffNote": "Mientras esté desactivado, cada compactación se sigue registrando y mostrando en el hilo, y Compactar ahora sigue funcionando; no se añade nada a tus mensajes, y el índice de búsqueda del historial se borra la próxima vez que rein se inicie.",
+    "compactionCheckpointsFailed": "No se pudo cambiar el interruptor de puntos de control de compactación"
   },
   "access": {
     "title": "Compartir y acceso",

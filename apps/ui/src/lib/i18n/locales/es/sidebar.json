@@ -484,11 +484,13 @@
       "labs": "Labs",
       "account": "Cuenta y relay",
       "access": "Compartir y acceso",
+      "instructions": "Instrucciones",
       "memory": "Memoria",
       "voice": "Voz",
       "secrets": "Secretos",
       "projects": "Proyectos",
-      "capture": "Captura de ventanas"
+      "capture": "Captura de ventanas",
+      "sync": "Sincronización"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",

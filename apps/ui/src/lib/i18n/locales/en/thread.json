@@ -708,5 +708,49 @@
     "title_one": "{{count, number}} file was not attached",
     "title_other": "{{count, number}} files were not attached",
     "description": "A message can carry {{max}} attachments. Remove one to add more."
+  },
+  "compaction": {
+    "running": "Compacting the conversation…",
+    "completed": "Context compacted · {{trigger}}",
+    "completedTokens": "Context compacted · {{before}} → {{after}} · {{trigger}}",
+    "fresh": "Started a fresh session with a checkpoint · {{trigger}}",
+    "failed": "Compaction failed",
+    "failedWith": "Compaction failed: {{reason}}",
+    "stopped": "Compaction stopped",
+    "tabs": "What was kept",
+    "checkpointTab": "rein checkpoint",
+    "summaryTab": "Harness summary",
+    "emptyCheckpoint": "Nothing to carry over: no rules, open plan, files or failing commands.",
+    "workflow": "On {{branch}} at {{head}}",
+    "dirty": "uncommitted changes",
+    "sections": {
+      "rules": "Your rules",
+      "errors": "Still failing",
+      "plan": "Plan",
+      "pending": "Waiting on you",
+      "requests": "Your last requests",
+      "files": "Files"
+    },
+    "trigger": {
+      "auto": "automatic",
+      "manual": "asked for",
+      "overflow": "context full",
+      "switch": "harness switch",
+      "fork": "fork",
+      "rewind": "edit",
+      "move": "moved computer",
+      "import": "import",
+      "lost": "session lost"
+    },
+    "role": {
+      "edited": "edited",
+      "created": "created",
+      "read": "read"
+    },
+    "stepStatus": {
+      "pending": "pending",
+      "in_progress": "in progress",
+      "completed": "done"
+    }
   }
 }

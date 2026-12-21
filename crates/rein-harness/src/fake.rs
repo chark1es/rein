@@ -441,11 +441,28 @@ pub struct FakeHarness {
     session_starts: Option<SessionStarts>,
     /// Every startup's session instructions, when a test asked for them.
     session_instructions: Option<SessionInstructions>,
+    /// Every startup's instruction block (ADR-242), when a test asked.
+    stable_instructions: Option<StableInstructionsLog>,
     /// Every startup's suggested-prompt gate, when a test asked for them.
     suggestion_gates: Option<SuggestionGates>,
     /// Sessions start without their instructions, as Claude Code does when
     /// its instructions file cannot be written.
     drop_session_instructions: bool,
+    /// A non-Claude kind whose sessions take a handed block through a
+    /// native channel that replaces the conversation's (ADR-244).
+    native_instruction_channel: bool,
+    /// The native channel carries the launch block only with the first
+    /// turn, as Codex's `additionalContext` does (council A5): sessions
+    /// answer `true` from `instruction_channel_staged` and report the
+    /// delivery when the first prompt that is not `/compact` is accepted.
+    staged_instruction_channel: bool,
+    /// Act as a Claude Code new enough for `--system-prompt-snapshot off`
+    /// (ADR-243): a start asked for it reports it applied. Off by default,
+    /// like an older CLI.
+    snapshot_off_supported: bool,
+    /// Sessions answer `true` from `compacts_on_overflow`, as Claude Code's
+    /// do (ADR-245). Off by default, so a refusal goes to a fresh session.
+    compacts_on_overflow: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     native_history: Option<NativeHistory>,
@@ -823,6 +840,21 @@ impl SessionInstructions {
     }
 }
 
+/// The instruction block (ADR-242) each startup of one fake harness
+/// carried, in order (`None` for a startup without one).
+#[derive(Clone, Debug, Default)]
+pub struct StableInstructionsLog(Arc<Mutex<Vec<Option<crate::StableInstructions>>>>);
+
+impl StableInstructionsLog {
+    /// Every startup so far, oldest first.
+    pub fn get(&self) -> Vec<Option<crate::StableInstructions>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Failure to simulate on the first native handoff only.
 #[derive(Clone, Copy, Debug)]
 pub enum HistoryFailure {
@@ -1074,8 +1106,13 @@ impl Default for FakeHarness {
             session_models: None,
             session_starts: None,
             session_instructions: None,
+            stable_instructions: None,
             suggestion_gates: None,
             drop_session_instructions: false,
+            native_instruction_channel: false,
+            staged_instruction_channel: false,
+            snapshot_off_supported: false,
+            compacts_on_overflow: false,
             sent_prompts: None,
             native_history: None,
             session_settings: None,
@@ -1616,10 +1653,50 @@ impl FakeHarness {
         (self, log)
     }
 
+    /// Records each startup's instruction block (ADR-242).
+    pub fn with_stable_instructions(mut self) -> (Self, StableInstructionsLog) {
+        let log = StableInstructionsLog::default();
+        self.stable_instructions = Some(log.clone());
+        (self, log)
+    }
+
     /// Starts every session without its session instructions, reporting
     /// that it did not receive them.
     pub fn with_session_instructions_dropped(mut self) -> Self {
         self.drop_session_instructions = true;
+        self
+    }
+
+    /// Takes a handed instruction block through a native channel, as the
+    /// Codex, OpenCode and Antigravity adapters do (ADR-244): the session
+    /// answers `true` from `instruction_channel_applied` and
+    /// `instruction_channel_replaces` whenever it was given one.
+    pub fn with_native_instruction_channel(mut self) -> Self {
+        self.native_instruction_channel = true;
+        self
+    }
+
+    /// [`Self::with_native_instruction_channel`] whose launch block goes
+    /// only with the first turn, as Codex's set does (council A5): each
+    /// session reports [`HarnessEvent::InstructionsDelivered`] for it when
+    /// its first prompt that is not `/compact` is accepted.
+    pub fn with_staged_instruction_channel(mut self) -> Self {
+        self.native_instruction_channel = true;
+        self.staged_instruction_channel = true;
+        self
+    }
+
+    /// Acts as a Claude Code that knows `--system-prompt-snapshot off`
+    /// (ADR-243), or (`false`) one too old for it.
+    pub fn with_snapshot_off_support(mut self, supported: bool) -> Self {
+        self.snapshot_off_supported = supported;
+        self
+    }
+
+    /// Sessions compact in place on a `/compact` prompt, as Claude Code's
+    /// do (ADR-245): a context refusal asks for that before a fresh session.
+    pub fn with_overflow_compaction(mut self) -> Self {
+        self.compacts_on_overflow = true;
         self
     }
 
@@ -2354,6 +2431,16 @@ impl Harness for FakeHarness {
                     spec.session_instructions.clone()
                 });
         }
+        if let Some(log) = &self.stable_instructions {
+            log.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(if self.drop_session_instructions {
+                    None
+                } else {
+                    spec.stable_instructions.clone()
+                });
+        }
         if let Some(gates) = &self.suggestion_gates {
             gates
                 .0
@@ -2572,13 +2659,21 @@ impl Harness for FakeHarness {
 
         let session_scripts = self.session_scripts.clone();
         let primed = session_scripts.is_some();
-        let initial = match &session_scripts {
-            Some(scripts) => scripts.next_script(),
-            None => self.script.clone().unwrap_or_default(),
+        // A per-session script answers the turn the daemon's first `send`
+        // starts, so it plays from that send, never before it: a real
+        // harness does not finish a turn it was not yet given (a turn that
+        // ended before its prompt was written is not written at all, and the
+        // next send would then take this script's place). A fixed script is
+        // a complete fixture and plays at once.
+        let primed_script = match &session_scripts {
+            Some(scripts) if dies_on_start.is_none() => scripts.next_script(),
+            _ => Vec::new(),
         };
-        let script = session_scripts.is_some() || self.script.is_some();
-        if script && dies_on_start.is_none() {
-            for event in &initial {
+        if session_scripts.is_none()
+            && dies_on_start.is_none()
+            && let Some(script) = &self.script
+        {
+            for event in script {
                 sender.send(event.clone()).await;
             }
         }
@@ -2593,10 +2688,36 @@ impl Harness for FakeHarness {
         let delay = self.send_delay.unwrap_or(env_delay);
 
         let names_session = !(self.text_without_session_started && spec.native_fork);
-        let instructions_applied =
-            spec.session_instructions.is_some() && !self.drop_session_instructions;
+        // Like the real adapters: only a Claude Code session has a channel
+        // for instructions (ADR-242); every other kind answers `false` and
+        // gets them in a user message.
+        let native_channel = self.native_instruction_channel
+            && self.kind != HarnessKind::ClaudeCode
+            && spec.stable_instructions.is_some();
+        let instructions_applied = native_channel
+            || (self.kind == HarnessKind::ClaudeCode
+                && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
+                && !self.drop_session_instructions);
+        let snapshot_off = self.kind == HarnessKind::ClaudeCode
+            && self.snapshot_off_supported
+            && !self.drop_session_instructions
+            && spec
+                .env_overrides
+                .contains_key(crate::ENV_SYSTEM_PROMPT_SNAPSHOT_OFF);
+        let staged_set = (native_channel && self.staged_instruction_channel)
+            .then(|| {
+                spec.stable_instructions
+                    .as_ref()
+                    .map(|block| block.fp.clone())
+            })
+            .flatten();
         Ok(Box::new(FakeSession {
             instructions_applied,
+            channel_replaces: native_channel,
+            channel_staged: staged_set.is_some(),
+            staged_set,
+            snapshot_off,
+            compacts_on_overflow: self.compacts_on_overflow,
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
@@ -2620,6 +2741,7 @@ impl Harness for FakeHarness {
             switchable: self.switchable,
             resumable: self.resumable,
             primed,
+            primed_script,
             delay,
             send_gate: self
                 .send_gate
@@ -2689,6 +2811,14 @@ pub struct FakeSession {
     reject_after_history: bool,
     /// Whether the session received its session instructions.
     instructions_applied: bool,
+    /// Whether its channel replaced what the conversation held.
+    channel_replaces: bool,
+    /// Whether its channel carries the launch block with the first turn.
+    channel_staged: bool,
+    /// The launch block's fingerprint until a turn carried it.
+    staged_set: Option<String>,
+    snapshot_off: bool,
+    compacts_on_overflow: bool,
     kind: HarnessKind,
     workspace: PathBuf,
     /// The id this session reported, so the daemon can tag provider boundaries
@@ -2724,8 +2854,10 @@ pub struct FakeSession {
     switchable: bool,
     /// Whether this session reports that a later start resumes it.
     resumable: bool,
-    /// The daemon's first `send` is the input that started the scripted turn.
+    /// The daemon's first `send` is the input that starts the scripted turn.
     primed: bool,
+    /// The first per-session script, played by that first `send`.
+    primed_script: Vec<HarnessEvent>,
     /// Env-gated pause before an echo turn, for cancel-flow e2e tests.
     delay: Duration,
     /// A test-controlled latch on a turn's input, from this send on.
@@ -2884,8 +3016,24 @@ impl HarnessSession for FakeSession {
         self.process_id
     }
 
-    fn session_instructions_applied(&self) -> bool {
+    fn instruction_channel_applied(&self) -> bool {
         self.instructions_applied
+    }
+
+    fn instruction_channel_replaces(&self) -> bool {
+        self.channel_replaces
+    }
+
+    fn instruction_channel_staged(&self) -> bool {
+        self.channel_staged
+    }
+
+    fn system_prompt_snapshot_off(&self) -> bool {
+        self.snapshot_off
+    }
+
+    fn compacts_on_overflow(&self) -> bool {
+        self.compacts_on_overflow
     }
 
     fn session_id(&self) -> Option<String> {
@@ -3192,6 +3340,21 @@ impl HarnessSession for FakeSession {
             });
         }
 
+        // The turn was accepted: a staged launch set went with it, unless it
+        // is a `/compact`, which carries none (Codex's compaction turn). A
+        // write that kills the transport below was not accepted.
+        if crate::compact_command(&input.text).is_none()
+            && self
+                .dead_sends_after
+                .is_none_or(|limit| self.sends <= limit)
+            && let Some(fp) = self.staged_set.take()
+        {
+            self.emit(HarnessEvent::InstructionsDelivered {
+                fp,
+                via: crate::InstructionsVia::Channel,
+            });
+        }
+
         if let Some(limit) = self.dead_sends_after
             && self.sends > limit
         {
@@ -3251,8 +3414,8 @@ impl HarnessSession for FakeSession {
             });
         }
 
-        // The priming send only announces the first script; it is not a turn
-        // whose latency a test is modelling.
+        // The priming send plays the first script; it is not a turn whose
+        // latency a test is modelling.
         if !self.primed && !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -3260,6 +3423,9 @@ impl HarnessSession for FakeSession {
         if let Some(scripts) = &self.session_scripts {
             if self.primed {
                 self.primed = false;
+                for event in std::mem::take(&mut self.primed_script) {
+                    self.emit(event);
+                }
                 return Ok(());
             }
             for event in scripts.next_script() {
@@ -3724,6 +3890,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        stable_instructions: None,
         prompt_suggestions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
