@@ -1353,14 +1353,20 @@ impl HarnessSession for AcpSession {
         let session_id = self.session_id.clone();
         let prompt_running = self.prompt_running.clone();
         let interrupt_requested = self.interrupt_requested.clone();
+        let shared = self.shared.clone();
         Some(crate::InterruptHandle::new(move || {
             let client = client.clone();
             let session_id = session_id.clone();
             let prompt_running = prompt_running.clone();
             let interrupt_requested = interrupt_requested.clone();
+            let shared = shared.clone();
             async move {
                 if prompt_running.load(Ordering::SeqCst) {
                     interrupt_requested.store(true, Ordering::SeqCst);
+                    // An agent blocked on a permission answer may never reach
+                    // its cancel point: the ACP spec has the client answer
+                    // every open request `cancelled` when it cancels.
+                    cancel_pending_permissions(&client, &shared).await;
                     client
                         .cancel(&session_id)
                         .await
@@ -1448,6 +1454,8 @@ impl HarnessSession for AcpSession {
         }
         self.closed = true;
         self.shutting_down.store(true, Ordering::SeqCst);
+        // No one answers these after the session closes: tell the agent now.
+        cancel_pending_permissions(&self.client, &self.shared).await;
 
         if self.close_session
             && let Err(error) = self.client.close_session(&self.session_id).await
@@ -2075,6 +2083,34 @@ fn register_approval(
         options,
         native_subagent: None,
         questions: Vec::new(),
+    }
+}
+
+/// Answers every permission request the agent still waits on with ACP's
+/// `cancelled` outcome, for a Stop or a shutdown. Each one leaves the pending
+/// map first, so a late answer from the person finds it gone instead of
+/// letting a stopped turn run the tool. A failed write is only logged: the
+/// transport is going away, and the cancel or shutdown that follows reports
+/// that.
+async fn cancel_pending_permissions(client: &AcpClient, shared: &Mutex<AcpShared>) {
+    let pending: Vec<PendingApproval> = {
+        let mut shared = lock(shared);
+        if shared.pending.is_empty() {
+            return;
+        }
+        if shared.state == AgentState::AwaitingApproval {
+            shared.state = AgentState::Thinking;
+        }
+        shared.pending.drain().map(|(_, pending)| pending).collect()
+    };
+    for pending in pending {
+        if let Err(error) = client.respond_permission(&pending.request_id, None).await {
+            tracing::debug!(
+                target: "rein_harness::acp",
+                %error,
+                "could not answer an open permission request `cancelled`"
+            );
+        }
     }
 }
 
@@ -2871,6 +2907,131 @@ mod tests {
         );
         agent.await.expect("agent");
         session.shutdown().await.expect("shutdown");
+    }
+
+    fn permission_request(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {"sessionId": "s-1",
+                "toolCall": {"toolCallId": "t-1", "title": "Edit main.rs", "kind": "edit"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]}})
+    }
+
+    async fn next_approval(events: &mut BoxStream<'static, HarnessEvent>) -> String {
+        while let Some(event) = events.next().await {
+            if let HarnessEvent::ApprovalRequested { approval_id, .. } = event {
+                return approval_id;
+            }
+        }
+        panic!("the event stream ended before the agent asked for permission");
+    }
+
+    /// An agent blocked on a permission answer may never reach its cancel
+    /// point: Stop answers the open request `cancelled` before
+    /// `session/cancel`, and a late answer from the person runs nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_answers_open_permission_requests_cancelled_before_cancelling() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(&mut writer, permission_request(900)).await;
+            let answer = next_frame(&mut reader).await;
+            assert_eq!(answer["id"], 900, "{answer}");
+            assert_eq!(
+                answer["result"]["outcome"]["outcome"], "cancelled",
+                "{answer}"
+            );
+            let cancel = next_frame(&mut reader).await;
+            assert_eq!(cancel["method"], "session/cancel", "{cancel}");
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}),
+            )
+            .await;
+            (reader, writer)
+        });
+
+        let mut session = AcpSession::start(
+            &client,
+            &acp_spec(workspace.path()),
+            policy(),
+            workspace.path(),
+        )
+        .await
+        .expect("start session")
+        .into_session();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "edit main.rs".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        let approval_id = next_approval(&mut events).await;
+        session.interrupt().await.expect("stop");
+
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let _pipes = agent.await.expect("agent");
+        assert!(
+            session
+                .respond_approval(&approval_id, ApprovalDecision::Approve, None)
+                .await
+                .is_err(),
+            "a request Stop answered is no longer open"
+        );
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A session shut down while the agent waits on a permission answer
+    /// tells the agent `cancelled` instead of leaving the request open.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_answers_open_permission_requests_cancelled() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_frame(&mut writer, permission_request(901)).await;
+            let answer = next_frame(&mut reader).await;
+            assert_eq!(answer["id"], 901, "{answer}");
+            assert_eq!(
+                answer["result"]["outcome"]["outcome"], "cancelled",
+                "{answer}"
+            );
+        });
+
+        let mut session = AcpSession::start(
+            &client,
+            &acp_spec(workspace.path()),
+            policy(),
+            workspace.path(),
+        )
+        .await
+        .expect("start session")
+        .into_session();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "edit main.rs".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        next_approval(&mut events).await;
+        session.shutdown().await.expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(10), agent)
+            .await
+            .expect("the agent heard the answer")
+            .expect("agent");
     }
 
     #[test]
