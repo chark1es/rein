@@ -1392,7 +1392,7 @@ async fn a_steer_after_a_compaction_carries_nothing_and_the_next_plain_prompt_do
     );
 
     // A second turn runs (its completion is held).
-    client
+    let second = client
         .request(ClientRequest::SendMessage {
             thread_id: thread.clone(),
             text: "second".into(),
@@ -1403,6 +1403,14 @@ async fn a_steer_after_a_compaction_carries_nothing_and_the_next_plain_prompt_do
         })
         .await
         .expect("send");
+    // A steer names the turn the person saw running; one without waits in
+    // the queue instead.
+    let ResponseBody::MessageAccepted {
+        turn_id: running, ..
+    } = second
+    else {
+        panic!("{second:?}");
+    };
     let started = std::time::Instant::now();
     while daemon.codex_prompts.get().len() < 2 {
         assert!(started.elapsed() < WAIT, "the second prompt never went");
@@ -1420,7 +1428,7 @@ async fn a_steer_after_a_compaction_carries_nothing_and_the_next_plain_prompt_do
             text: "steered words".into(),
             attachments: Vec::new(),
             steer: true,
-            turn_id: None,
+            turn_id: Some(running),
             client_message_id: None,
         })
         .await

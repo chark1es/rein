@@ -542,6 +542,18 @@ async fn agent_written(daemon: &TestDaemon, title: &str) {
         .expect("an agent's note");
 }
 
+/// Unrelated agent notes, so a prompt's words are rare enough to be
+/// evidence: term IDF is counted over the accessible notes (DESIGN §3.5),
+/// and in a store of three notes no two words reach the gate's 4.0.
+async fn unrelated_notes(daemon: &TestDaemon) {
+    for word in [
+        "copper", "violin", "glacier", "pepper", "lantern", "harbor", "orchid", "basalt",
+        "saffron", "compass", "walnut", "meteor",
+    ] {
+        agent_written(daemon, &format!("The {word} shelf holds spare parts")).await;
+    }
+}
+
 // ----- tests -------------------------------------------------------------------
 
 #[tokio::test]
@@ -2681,6 +2693,7 @@ async fn accepting_a_delivered_agent_note_sends_no_update() {
     let mut client = Client::connect(&daemon).await;
     client.enable().await;
     agent_written(&daemon, "Zebra deploys run on Fridays").await;
+    unrelated_notes(&daemon).await;
     let work = tempfile::tempdir().unwrap();
     let thread = client
         .thread(
@@ -2900,6 +2913,7 @@ async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
         .await;
     agent_written(&daemon, "Zebra deploys run on Fridays").await;
     agent_written(&daemon, "Llamas graze in the north field").await;
+    unrelated_notes(&daemon).await;
     let work = tempfile::tempdir().unwrap();
     let prompt = "When do zebra deploys run";
     let MemoryTextOutcome::Preview { preview } = text(
