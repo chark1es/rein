@@ -16948,26 +16948,12 @@ impl ThreadManager {
     /// because the ledger is the source of truth for usage (ADR-024); the
     /// projection only caches what the harness last reported.
     pub async fn metered_tokens(&self, thread_id: &ThreadId) -> Option<u64> {
-        let meter = self.meter()?;
-        let report = meter
-            .report(rein_meter::ReportQuery {
-                scope: rein_protocol::UsageScope::Thread,
-                scope_id: Some(thread_id.as_str().to_owned()),
-                include_children: false,
-                range: Default::default(),
-                group_by: rein_protocol::UsageGroupBy::None,
-                bucket: None,
-                series_group_by: None,
-                merge_models: false,
-            })
+        // Summed in the ledger: a subagent budget check never loads the
+        // thread's usage rows.
+        self.meter()?
+            .thread_tokens(thread_id.as_str())
             .await
-            .ok()?;
-        Some(
-            report
-                .totals
-                .input_tokens
-                .saturating_add(report.totals.output_tokens),
-        )
+            .ok()
     }
 
     /// Known limits plus the auto-resume policy.

@@ -326,7 +326,8 @@ impl MeterHub {
 
     /// Wraps an existing store.
     pub async fn with_store(store: MeterStore) -> Result<Self, StoreError> {
-        let _ = store.all_rows().await?;
+        // The schema is made by `connect`; nothing here needs the usage rows,
+        // which grow with every turn ever metered.
         let overrides = store.price_overrides().await?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Self {
@@ -860,6 +861,12 @@ impl MeterHub {
             .fold(0_u64, |sum, row| sum.saturating_add(row.cost_micros)))
     }
 
+    /// Input plus output tokens of one thread's own counted turns, the
+    /// same figure a thread-scoped report's totals give, summed in SQLite.
+    pub async fn thread_tokens(&self, thread_id: &str) -> Result<u64, StoreError> {
+        self.inner.store.thread_tokens(thread_id).await
+    }
+
     /// Builds a usage report from the local ledger.
     pub async fn report(&self, query: ReportQuery) -> Result<UsageReport, StoreError> {
         let filter = UsageFilter {
@@ -976,6 +983,95 @@ mod tests {
 
     fn at(seconds: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 13, 12, 0, 0).unwrap() + Duration::seconds(seconds)
+    }
+
+    #[tokio::test]
+    async fn opening_reads_no_usage_rows_and_thread_tokens_match_the_report() {
+        let store = MeterStore::in_memory().await.expect("store");
+        let row = |row_id: &str, source: UsageProvenance, at_seconds: i64| UsageRow {
+            row_id: row_id.into(),
+            thread_id: Some("th_budget".into()),
+            parent_thread_id: None,
+            run_id: Some(format!("run_{row_id}")),
+            workspace: None,
+            machine: None,
+            account: None,
+            harness: None,
+            model: Some("claude-sonnet-4-5".into()),
+            provider: Some("anthropic".into()),
+            credential: None,
+            source,
+            correlation_id: None,
+            tokens_in: 100,
+            tokens_out: 7,
+            tokens_cached_read: 0,
+            tokens_cached_creation: 0,
+            cost_micros: 1,
+            cost_source: rein_protocol::CostSource::PriceTable,
+            price_table: None,
+            ttft_ms: None,
+            tps: None,
+            generation_ms: 0,
+            wall_ms: 0,
+            started_at: at(at_seconds),
+            completed_at: at(at_seconds),
+            ts: at(at_seconds),
+            raw: Some(serde_json::json!({ "big": "payload" })),
+            deduped: false,
+            synced: false,
+        };
+        store
+            .insert_row(&row("self", UsageProvenance::SelfMetered, 0))
+            .await
+            .expect("self row");
+        // Covered by the self-metered turn: deduped, not counted.
+        store
+            .insert_row(&row("proxy_dup", UsageProvenance::ProxyReported, 30))
+            .await
+            .expect("deduped proxy row");
+        // Hours later: a turn of its own, counted.
+        store
+            .insert_row(&row("proxy_own", UsageProvenance::ProxyReported, 4 * 3600))
+            .await
+            .expect("proxy row");
+        let mut other = row("other", UsageProvenance::SelfMetered, 60);
+        other.thread_id = Some("th_other".into());
+        store.insert_row(&other).await.expect("other thread");
+
+        let before = store.usage_rows_read_for_tests();
+        let hub = MeterHub::with_store(store.clone()).await.expect("hub");
+        assert_eq!(
+            store.usage_rows_read_for_tests(),
+            before,
+            "opening the hub reads no usage rows"
+        );
+
+        let report = hub
+            .report(ReportQuery {
+                scope: UsageScope::Thread,
+                scope_id: Some("th_budget".into()),
+                range: Default::default(),
+                group_by: UsageGroupBy::None,
+                bucket: None,
+                series_group_by: None,
+                merge_models: false,
+                include_children: false,
+            })
+            .await
+            .expect("report");
+        let from_report = report
+            .totals
+            .input_tokens
+            .saturating_add(report.totals.output_tokens);
+        assert_eq!(from_report, 2 * 107, "the deduped proxy row is not counted");
+        let before = store.usage_rows_read_for_tests();
+        assert_eq!(hub.thread_tokens("th_budget").await.expect("tokens"), from_report);
+        assert_eq!(
+            store.usage_rows_read_for_tests(),
+            before,
+            "the token sum reads no rows"
+        );
+        assert_eq!(hub.thread_tokens("th_none").await.expect("tokens"), 0);
     }
 
     #[tokio::test]
