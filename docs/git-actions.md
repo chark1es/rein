@@ -259,9 +259,13 @@ progress (that is named first, even though a rebase also leaves a detached
 Hooks run for the real commit and the real push: rein never passes
 `--no-verify` to them. A hook that fails stops the commit, and its last lines are
 shown in the panel. A slow hook (a test suite, lint-staged) or an LFS clean filter
-is never cut off at a deadline: staging and committing are bounded only by a
-30-minute guard against a process that never ends, and the panel waits that long
-for the answer (ADR-208).
+is never cut off at a short deadline: one 30-minute guard against a process that
+never ends covers the whole commit request (staging, hooks and any wait for a
+lock), and the panel waits that long, plus two minutes for the result. A
+post-commit hook that leaves a process running (a watcher started with `&`) no
+longer makes a commit that landed look failed (ADR-208). An app from before this
+change still gives up after 200 seconds; a commit can still land after that, and
+the next refresh shows it.
 
 A request that names `paths` commits only those paths: rein stages nothing else,
 uses `git commit --only`, and leaves work staged for other paths in the index. Its

@@ -129,7 +129,12 @@ All notable changes to rein are recorded here. The format follows
   Removing a worktree from Settings now moves the whole checkout aside first and deletes it in the
   background, so a file open in another program, a read-only folder or a running dev server either
   stops the removal with nothing touched or doesn't matter, instead of leaving a half-deleted
-  checkout whose ignored files are gone (ADR-208).
+  checkout whose ignored files are gone. rein first proves the folder is that worktree's checkout,
+  records and locks it while it is away, refuses a checkout a program still works in, and keeps
+  anything written into it after its last check instead of deleting it. A commit's staging, hooks
+  and retries share one 30-minute budget the app waits out, and a hook that leaves a process
+  running no longer makes a commit that landed look failed. Settings keeps a long clear running
+  until the daemon has finished instead of offering a retry too early (ADR-208).
 - **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
   `reind update` or an update started from another device: rein retries it up to three times and
   resumes a broken or very slow download where it left off. An agent-tool update that takes longer

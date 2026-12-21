@@ -78,11 +78,17 @@ LFS, and the submodule update clones and checks out every submodule. On a big
 repository, with LFS, under Windows Defender or on WSL's mounted drives these
 take many minutes, so neither has a deadline any more: only a 30-minute guard
 against a process that never ends (ADR-208). The network part of the submodule
-update keeps the stall limit above. A daemon that stops, or a start request
-nobody waits for any more, cancels a checkout or submodule update that is still
-running: git, its hook and everything they started are ended, and the new
-worktree and its branch are rolled back. The app shows the start as still
-starting meanwhile; there is no Cancel button for one yet.
+update keeps the stall limit above. A daemon that stops cancels a checkout or
+submodule update that is still running: git, its hook and everything they
+started are ended, and the new worktree and its branch are rolled back. The
+same happens when the create itself is dropped, which is only when nothing will
+ever use it: a start sent with a start id (as the app sends it) keeps running
+while its client is away, so a reconnect picks up its outcome. A long write
+that exits while a process its hook started still holds git's output (a
+watcher started with `&`) finishes 30 seconds after git did, with git's own
+result, and that process is left running. The app shows the start as still
+starting meanwhile, with no separate text for the hook step and no Cancel
+button yet.
 
 When rein has to stop a git command at its deadline on Linux or macOS, it
 sends it SIGTERM first and SIGKILL only after a second, so git can usually
@@ -274,19 +280,37 @@ as for every tracked worktree:
 
 A checkout inside rein's worktree folder (or its data folder) is removed by
 moving it whole into a `.rein-trash` folder beside the others first, and only
-then dropping git's registration; the folder is deleted in the background, with
-no time limit (ADR-208). A removal therefore either takes everything or leaves
-every file and the registration as they were: a file another program has open
-on Windows, a read-only folder or a dev server still writing no longer leaves a
-half-deleted checkout whose ignored files (`.env.local`) are gone and whose
-tracked files look like edits. A checkout that is in use is reported as such
-and nothing is touched. Without **Remove anyway**, git's own checks (uncommitted
-or untracked files, a populated submodule) run again on the moved folder, and a
-refusal puts it back. What a stopped daemon left in `.rein-trash` is finished at
-the next start: deleted when its registration is gone, put back otherwise. File
-watching and search skip `.rein-trash`. A checkout outside rein's folders (one
-you made yourself) is removed in place with `git worktree remove`, as is one
-whose trash would be on another drive.
+then dropping git's registration (ADR-208). A removal therefore either takes
+everything or leaves every file and the registration as they were: a file
+another program has open on Windows, a read-only folder or a dev server still
+writing no longer leaves a half-deleted checkout whose ignored files
+(`.env.local`) are gone and whose tracked files look like edits.
+
+Before anything moves, the folder must prove it is that worktree's checkout:
+its `.git` file and git's own record of the worktree must point at each other.
+A different repository put at the same path, a link or a junction is never
+moved or deleted, even with **Remove anyway**. rein then writes a small record
+of the move and locks the worktree ("rein: clearing") until the registration is
+dropped, so nothing else can drop it meanwhile. A checkout a program is still
+working in (a terminal, an agent, a dev server) is reported as in use and
+nothing is touched. Without **Remove anyway**, git's own checks (uncommitted or
+untracked files, a populated submodule) run again on the moved folder, and a
+refusal puts it back.
+
+The moved folder is deleted in the background five minutes later, with no
+time limit. If anything was written into it after its last check, rein keeps it
+in `.rein-trash` instead; look there before you delete it yourself. What a
+stopped daemon left in `.rein-trash` is finished at the next start, from rein's
+records only: put back when it still matches its worktree, deleted only when
+its registration was already dropped, and kept in every other case (an offline
+drive, a worktree name git has since reused). Only the data folder and the
+worktree location set now are swept; trash under a location you used before
+stays where it is. File watching and search skip `.rein-trash`.
+
+A checkout outside rein's folders (one you made yourself) is removed in place
+with `git worktree remove`, as is one whose trash would be on another drive.
+That can take a long time for a big checkout; Settings then keeps the clear
+running until the daemon has finished, and shows what is left.
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
 Settings so you can clear it there afterwards. Clear it when its work is done.
