@@ -21,9 +21,11 @@
 //! machines (`localhost` in the answer says the view may load it so).
 //!
 //! The desktop's browser tabs also use SOCKS listeners made here
-//! (`browser_socks.rs`, ADR-216). They share these commands, and
-//! `forward_stop_all` keeps them listening on their port (a webview's proxy
-//! is fixed when it is made) and only ends their connections.
+//! (`browser_socks.rs`, ADR-216). They share these commands. A computer's
+//! listener (`computer:<key>`) outlives a page load on its port, since a
+//! webview's proxy is fixed when it is made: `forward_stop_all` only ends
+//! its connections. An agent's tab's (`agent:<tab>`) belongs to the page,
+//! whose tabs close with it, so `forward_stop_all` stops it like a forward.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,10 +48,17 @@ const POLL_WAIT: Duration = Duration::from_secs(20);
 pub struct Forwards {
     open: Mutex<HashMap<u32, Arc<Forward>>>,
     next: AtomicU32,
-    /// SOCKS listeners kept across page loads, by the view's key (ADR-216).
-    /// Never locked while `open` is held.
+    /// SOCKS listeners by the view's key (ADR-216). Never locked while
+    /// `open` is held.
     kept: Mutex<HashMap<String, u32>>,
+    /// The port each computer's listener last had, so one whose listener
+    /// was lost is made again on it. Never locked while `open` is held.
+    ports: Mutex<HashMap<String, u16>>,
 }
+
+/// The key prefix of a SOCKS listener kept for the app's life: a computer's,
+/// shared by the person's tabs of it. Any other key is an agent's tab's.
+const APP_LIFE: &str = "computer:";
 
 impl Forwards {
     pub(crate) fn get(&self, forward: u32) -> Result<Arc<Forward>, String> {
@@ -72,23 +81,71 @@ impl Forwards {
         Ok(id)
     }
 
-    /// The listener kept under `key`, made by `make` the first time: its id
-    /// and the listener.
+    /// The listener kept under `key`, made by `make` the first time, or
+    /// again once its listener is gone: its id and the listener. `make`
+    /// hears the port a computer's listener had before, if any.
     #[allow(dead_code)] // The desktop's browser tabs only; the phone includes this file too.
     pub(crate) fn kept_or(
         &self,
         key: &str,
-        make: impl FnOnce() -> std::io::Result<Forward>,
+        make: impl FnOnce(Option<u16>) -> std::io::Result<Forward>,
     ) -> Result<(u32, Arc<Forward>), String> {
         let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(&id) = kept.get(key)
-            && let Ok(forward) = self.get(id)
-        {
-            return Ok((id, forward));
+        let mut stale = None;
+        if let Some(&id) = kept.get(key) {
+            match self.get(id) {
+                Ok(forward) if forward.is_listening() => return Ok((id, forward)),
+                // Its listener was lost, and the view has not stopped it yet.
+                Ok(_) => {
+                    stale = self
+                        .open
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+                Err(_) => {}
+            }
+            kept.remove(key);
         }
-        let id = self.add(make().map_err(|error| error.to_string())?)?;
+        if let Some(stale) = stale {
+            stale.stop();
+        }
+        let last = self
+            .ports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .copied();
+        let forward = make(last).map_err(|error| error.to_string())?;
+        let port = forward.port();
+        let id = self.add(forward)?;
         kept.insert(key.to_owned(), id);
+        if key.starts_with(APP_LIFE) {
+            self.ports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.to_owned(), port);
+        }
         Ok((id, self.get(id)?))
+    }
+
+    /// Takes what a page load ends: every forward and agent's tab's
+    /// listener, to stop, and keeps each computer's listener, to reset.
+    /// Returns `(reset, stopped)`.
+    fn take_page_listeners(&self) -> (Vec<Arc<Forward>>, Vec<Arc<Forward>>) {
+        let keep: Vec<u32> = {
+            let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            kept.retain(|key, _| key.starts_with(APP_LIFE));
+            kept.values().copied().collect()
+        };
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let (reset, stopped): (Vec<_>, Vec<_>) =
+            open.drain().partition(|(id, _)| keep.contains(id));
+        open.extend(reset.iter().map(|(id, forward)| (*id, Arc::clone(forward))));
+        (
+            reset.into_iter().map(|(_, forward)| forward).collect(),
+            stopped.into_iter().map(|(_, forward)| forward).collect(),
+        )
     }
 
     /// The listener kept under `key`, if there is one.
@@ -271,36 +328,82 @@ pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Re
 
 /// Stops every forward. The app calls it once when its page loads: forwards
 /// a page started belong to that page, and a reload or an interface update
-/// leaves the old ones with nothing to serve them. A kept SOCKS listener
+/// leaves the old ones with nothing to serve them. So does an agent's tab's
+/// SOCKS listener: the new page's tabs are new. A computer's SOCKS listener
 /// only ends its connections and starts a new event channel: the next page
 /// finds it on the same port.
 #[tauri::command]
 pub async fn forward_stop_all(state: tauri::State<'_, Forwards>) -> Result<(), String> {
-    let kept: Vec<u32> = state
-        .kept
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .copied()
-        .collect();
-    type Listeners = Vec<(u32, Arc<Forward>)>;
-    let (reset, stopped): (Listeners, Listeners) = {
-        let mut open = state.open.lock().unwrap_or_else(|p| p.into_inner());
-        let (reset, stopped): (Listeners, Listeners) =
-            open.drain().partition(|(id, _)| kept.contains(id));
-        open.extend(reset.iter().map(|(id, forward)| (*id, Arc::clone(forward))));
-        (reset, stopped)
-    };
+    let (reset, stopped) = state.take_page_listeners();
     if reset.is_empty() && stopped.is_empty() {
         return Ok(());
     }
     blocking(move || {
-        for (_, forward) in reset {
+        for forward in reset {
             forward.reset();
         }
-        for (_, forward) in stopped {
+        for forward in stopped {
             forward.stop();
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_load_keeps_only_each_computer_s_socks_listener() {
+        let forwards = Forwards::default();
+        let (person, _) = forwards.kept_or("computer:a", |_| Forward::socks()).unwrap();
+        let (agent, _) = forwards.kept_or("agent:t1", |_| Forward::socks()).unwrap();
+        let plain = forwards.add(Forward::listen().unwrap()).unwrap();
+
+        let (reset, stopped) = forwards.take_page_listeners();
+        assert_eq!(reset.len(), 1);
+        assert_eq!(stopped.len(), 2);
+        // The agent's listener is gone from both maps, its slot free.
+        assert!(forwards.get(person).is_ok());
+        assert!(forwards.get(agent).is_err());
+        assert!(forwards.get(plain).is_err());
+        assert!(forwards.kept("computer:a").is_some());
+        assert!(forwards.kept("agent:t1").is_none());
+        assert_eq!(forwards.open.lock().unwrap().len(), 1);
+        for forward in stopped {
+            forward.stop();
+        }
+        // The next page finds the computer's listener as it was.
+        let (again, _) = forwards
+            .kept_or("computer:a", |_| panic!("kept, not made again"))
+            .unwrap();
+        assert_eq!(again, person);
+    }
+
+    #[test]
+    fn a_lost_socks_listener_is_made_again_on_its_port() {
+        let forwards = Forwards::default();
+        let (first, forward) = forwards.kept_or("computer:a", |_| Forward::socks()).unwrap();
+        let port = forward.port();
+        // Its listener is gone (as a lost one is) before the view stopped it.
+        forward.stop();
+        let (second, _) = forwards
+            .kept_or("computer:a", |last| {
+                assert_eq!(last, Some(port));
+                Forward::socks()
+            })
+            .unwrap();
+        assert_ne!(second, first);
+        assert!(forwards.get(first).is_err());
+        assert_eq!(forwards.open.lock().unwrap().len(), 1);
+        // An agent's listener remembers no port.
+        let (_, agent) = forwards.kept_or("agent:t1", |_| Forward::socks()).unwrap();
+        agent.stop();
+        forwards
+            .kept_or("agent:t1", |last| {
+                assert_eq!(last, None);
+                Forward::socks()
+            })
+            .unwrap();
+    }
 }

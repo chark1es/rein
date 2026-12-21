@@ -234,7 +234,8 @@ pub struct Policy {
     /// The tab's loopback names go to the shell's SOCKS listener (ADR-216).
     /// `0.0.0.0` and `::` are then refused as not forwarded, so the view
     /// sends them to `localhost`: WebView2's bypass list cannot route them,
-    /// and they would reach this desktop.
+    /// and they would reach this desktop. On a Mac so is every loopback name
+    /// but [`PROBED_HOSTS`] (see [`PROXY_NAMES_ONLY`]).
     #[serde(default)]
     pub proxied: bool,
 }
@@ -260,7 +261,9 @@ impl Policy {
             HostKind::Public => Ok(()),
             HostKind::Private if self.private => Ok(()),
             HostKind::Private => Err(Refused::Private),
-            HostKind::Loopback if self.proxied && unspecified(url) => Err(Refused::NotForwarded),
+            HostKind::Loopback if self.proxied && skips_proxy(url, PROXY_NAMES_ONLY) => {
+                Err(Refused::NotForwarded)
+            }
             HostKind::Loopback if self.any_loopback => Ok(()),
             HostKind::Loopback => match url.port_or_known_default() {
                 Some(port) if self.loopback_ports.contains(&port) => Ok(()),
@@ -268,6 +271,37 @@ impl Policy {
             },
         }
     }
+}
+
+/// The loopback names a Mac's proxied tab proves go through its proxy
+/// (`browser.rs` probes each), in probe order.
+pub const PROBED_HOSTS: &[&str] = &["localhost", "127.0.0.1"];
+
+/// Whether a proxied tab may load only [`PROBED_HOSTS`]: on a Mac, where
+/// Network.framework's match domains are not proved to cover `*.localhost`,
+/// other 127/8 addresses or `[::1]`. A failed match there would load this
+/// Mac's own server, so such a host comes back to the view as not
+/// forwarded, and the view loads it as `localhost`. WebView2's `<-loopback>`
+/// rule covers every loopback name.
+pub const PROXY_NAMES_ONLY: bool = cfg!(target_os = "macos");
+
+/// Whether a proxied tab's load of loopback `url` would skip its proxy: the
+/// unspecified address always, and with `names_only` any host but
+/// [`PROBED_HOSTS`].
+fn skips_proxy(url: &Url, names_only: bool) -> bool {
+    if unspecified(url) {
+        return true;
+    }
+    if !names_only {
+        return false;
+    }
+    let host = match url.host() {
+        Some(url::Host::Domain(name)) => name.trim_end_matches('.').to_ascii_lowercase(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => return true,
+    };
+    !PROBED_HOSTS.contains(&host.as_str())
 }
 
 /// Whether `url`'s host is the unspecified address (`0.0.0.0`, `::`, or the
@@ -578,7 +612,10 @@ mod tests {
         assert!(nav("http://localhost:5173/", &proxied).is_ok());
         assert!(nav("http://127.0.0.1:8000/api", &proxied).is_ok());
         assert!(nav("https://localhost:5173/", &proxied).is_ok());
-        assert!(nav("http://app.localhost:5173/", &proxied).is_ok());
+        assert_eq!(
+            nav("http://app.localhost:5173/", &proxied).is_ok(),
+            !PROXY_NAMES_ONLY
+        );
         // `0.0.0.0` and `::` would bypass the proxy: the view rewrites them.
         for raw in [
             "http://0.0.0.0:5173/",
@@ -594,11 +631,50 @@ mod tests {
             Err(Refused::NotForwarded)
         );
         assert_eq!(nav("http://10.0.0.2/", &proxied), Err(Refused::Private));
+        // A Mac proves only `localhost` and `127.0.0.1` go through its proxy.
+        if PROXY_NAMES_ONLY {
+            for raw in [
+                "http://app.localhost:5173/",
+                "http://[::1]:5173/",
+                "http://127.0.0.2:5173/",
+            ] {
+                assert_eq!(nav(raw, &proxied), Err(Refused::NotForwarded), "{raw}");
+            }
+        }
         // An older view's policy has no `proxied`.
         let old: Policy =
             serde_json::from_str(r#"{"any_loopback":false,"loopback_ports":[1],"private":false}"#)
                 .unwrap();
         assert!(!old.proxied);
+    }
+
+    #[test]
+    fn a_mac_s_proxied_tab_loads_only_the_names_its_probe_proved() {
+        let url = |raw: &str| Url::parse(raw).unwrap();
+        for raw in [
+            "http://localhost:5173/",
+            "http://LOCALHOST.:5173/",
+            "http://127.0.0.1:8000/",
+        ] {
+            assert!(!skips_proxy(&url(raw), true), "{raw}");
+            assert!(!skips_proxy(&url(raw), false), "{raw}");
+        }
+        for raw in [
+            "http://app.localhost:5173/",
+            "http://[::1]:5173/",
+            "http://127.0.0.2:5173/",
+            "http://[::ffff:127.0.0.1]:5173/",
+        ] {
+            assert!(skips_proxy(&url(raw), true), "{raw}");
+            // WebView2's `<-loopback>` covers each of them.
+            assert!(!skips_proxy(&url(raw), false), "{raw}");
+        }
+        for raw in ["http://0.0.0.0:5173/", "http://[::]:5173/"] {
+            assert!(skips_proxy(&url(raw), true), "{raw}");
+            assert!(skips_proxy(&url(raw), false), "{raw}");
+        }
+        assert_eq!(PROXY_NAMES_ONLY, cfg!(target_os = "macos"));
+        assert_eq!(PROBED_HOSTS, ["localhost", "127.0.0.1"]);
     }
 
     #[test]

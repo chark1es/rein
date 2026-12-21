@@ -37,8 +37,12 @@
 //!   arguments; a Mac (14 and later) sets it on the tab's data store before
 //!   the tab loads anything, then proves with two probe loads that WebKit
 //!   really sends `localhost` and `127.0.0.1` through it, else the tab is
-//!   refused (`refused:proxy`) and the view uses a plain forward. Such a tab
-//!   keeps cookies in a profile of its computer's own.
+//!   refused (`refused:proxy`) and the view uses a plain forward. A Mac's
+//!   proxied tab loads only those two loopback names; the policy sends any
+//!   other back to the view as not forwarded, for it to load as `localhost`.
+//!   A listener that is gone refuses the tab with `refused:proxy_gone`, which
+//!   the view answers by asking for a new one. Such a tab keeps cookies in a
+//!   profile of its computer's own.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -191,6 +195,11 @@ pub struct Capabilities {
     /// (`browser_open`'s `proxy`, ADR-216): WebView2 always, macOS 14 and
     /// later.
     pub socks: bool,
+    /// The only loopback names a proxied tab's pages may load, when not all
+    /// of them: on a Mac, the two its probe proves. The view loads any other
+    /// as `localhost`. Left out where every loopback name goes through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks_hosts: Option<Vec<&'static str>>,
 }
 
 /// News about a tab, sent to the main view only.
@@ -248,6 +257,8 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
         screenshots: cfg!(any(target_os = "macos", windows)),
         private_tabs,
         socks,
+        socks_hosts: (socks && browser_url::PROXY_NAMES_ONLY)
+            .then(|| browser_url::PROBED_HOSTS.to_vec()),
     }
 }
 
@@ -402,14 +413,16 @@ pub async fn browser_open<R: Runtime>(
         }
         let url = checked(&app, &url, &policy)?;
         let label = browser_url::label(&tab);
-        // The listener this tab's loopback names go to: one the shell made.
+        // The listener this tab's loopback names go to: one the shell made
+        // and still listening. A gone one is not a failed proxy: the view
+        // asks for a new listener.
         let socks = match &proxy {
             Some(key) => Some((
                 key.clone(),
                 forwards
                     .kept(key)
-                    .filter(|forward| forward.is_socks())
-                    .ok_or_else(|| "refused:proxy".to_owned())?,
+                    .filter(|forward| forward.is_socks() && forward.is_listening())
+                    .ok_or_else(|| "refused:proxy_gone".to_owned())?,
             )),
             None => None,
         };
@@ -644,8 +657,11 @@ async fn prepare_proxy<R: Runtime>(
         return Ok(());
     }
     state.set_probing(tab, true);
+    // Only while the probe runs is a request for the listener's own port a
+    // probe; a listed server on that port number is routed at any other time.
+    forward.probing(true);
     let mut result = Ok(());
-    for host in ["localhost", "127.0.0.1"] {
+    for &host in browser_url::PROBED_HOSTS {
         forward.clear_probes();
         let probe = format!("http://{host}:{}/", forward.port());
         let Ok(probe) = tauri::Url::parse(&probe) else {
@@ -666,6 +682,7 @@ async fn prepare_proxy<R: Runtime>(
             break;
         }
     }
+    forward.probing(false);
     state.set_probing(tab, false);
     if result.is_ok() && persistent {
         state

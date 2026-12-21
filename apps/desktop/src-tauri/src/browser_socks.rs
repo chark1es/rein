@@ -34,7 +34,13 @@
 //! the app's life with its port, because a webview's proxy is fixed when it
 //! is made and WebView2 starts one browser per data folder with one set of
 //! arguments. An agent's tab gets one of its own (`agent:<tab>`), so its
-//! pages reach only its own thread's servers; it stops when the tab closes.
+//! pages reach only its own thread's servers; it stops when the tab closes
+//! or the page reloads.
+//!
+//! A listener the OS took away (`lost`) is made again when a tab next asks
+//! for it, on its old port when it can. A WebView2 browser keeps the proxy it
+//! started with, so on Windows only that port will do, and a computer whose
+//! port is taken gets an error: its tabs use plain forwards instead.
 
 use rein_port_forward::Forward;
 
@@ -58,8 +64,25 @@ pub async fn forward_socks(
     if !valid_key(&key) {
         return Err("that is not a listener key".into());
     }
-    let (id, forward) = state.kept_or(&key, Forward::socks)?;
+    let (id, forward) = state.kept_or(&key, listener)?;
     Ok(Listening::new(id, forward.port()))
+}
+
+/// A new SOCKS listener for a key whose listener had port `last`: that port
+/// again when it is free. WebView2 fixes the proxy per data folder, so a
+/// Windows listener must keep its port; a Mac sets the proxy per tab, so any
+/// free port will do there.
+fn listener(last: Option<u16>) -> std::io::Result<Forward> {
+    match last {
+        Some(port) => Forward::socks_on(port).or_else(|error| {
+            if cfg!(windows) {
+                Err(error)
+            } else {
+                Forward::socks()
+            }
+        }),
+        None => Forward::socks(),
+    }
 }
 
 /// Answers a SOCKS request: `granted` once its tunnel is open.
@@ -80,6 +103,24 @@ pub async fn forward_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listener_is_made_again_on_its_old_port() {
+        let first = listener(None).unwrap();
+        let port = first.port();
+        // Taken: Windows needs that port, anywhere else a free one does.
+        let again = listener(Some(port));
+        if cfg!(windows) {
+            assert!(again.is_err());
+        } else {
+            assert_ne!(again.unwrap().port(), port);
+        }
+        // Free (a lost listener's port): the same one again.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let free = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(listener(Some(free)).unwrap().port(), free);
+    }
 
     #[test]
     fn listener_keys_are_short_printable_ascii() {
