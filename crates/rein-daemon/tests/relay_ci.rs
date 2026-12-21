@@ -188,15 +188,23 @@ async fn mint_login(
     .expect("connect client")
 }
 
-/// A relay connector that speaks rein-connect's JSON framing for one device.
+/// A relay connector that speaks rein-connect's framing for one device.
 ///
 /// A connection attempt mints a fresh DPoP-authenticated URL: proofs are
 /// single-use, so the connector cannot cache the first one across retries.
+///
+/// With `binary` off it is a JSON-only client, like a relay peer from before
+/// ADR-211: it never asks for binary data frames and skips any binary
+/// message, so every test that uses it also proves the relay transcodes for
+/// it while the daemon's own link reads and writes binary. With `binary` on
+/// it asks for binary data frames, reads them, and sends its own that way
+/// once the relay has.
 struct ConnectRelayConnector {
     client: Arc<ConnectClient>,
     machine_id: String,
     device_id: String,
     service: RelayService,
+    binary: bool,
 }
 
 #[async_trait::async_trait]
@@ -205,11 +213,12 @@ impl RelayConnector for ConnectRelayConnector {
         &self,
         request: RelayRequest,
     ) -> Result<Box<dyn rein_transport::relay::RelayLink>, RelayError> {
-        let url = self
-            .client
-            .relay_websocket_url()
-            .await
-            .map_err(|error| RelayError::Rejected(error.to_string()))?;
+        let url = if self.binary {
+            self.client.binary_relay_websocket_url().await
+        } else {
+            self.client.relay_websocket_url().await
+        }
+        .map_err(|error| RelayError::Rejected(error.to_string()))?;
         let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
             .await
             .map_err(|error| RelayError::Unreachable(describe_handshake_error(error)))?;
@@ -233,6 +242,8 @@ impl RelayConnector for ConnectRelayConnector {
             stream,
             conn_id,
             session_id: request.session_id,
+            binary: self.binary,
+            relay_sent_binary: false,
         };
         link.write(&frame).await?;
         Ok(Box::new(link))
@@ -269,10 +280,24 @@ struct ConnectRelayLink {
     >,
     conn_id: String,
     session_id: [u8; SESSION_ID_LEN],
+    /// This link asked for binary data frames.
+    binary: bool,
+    /// The relay has sent a binary data frame, so it reads them too.
+    relay_sent_binary: bool,
 }
 
 impl ConnectRelayLink {
     async fn write(&mut self, frame: &rein_protocol::RelayFrame) -> Result<(), RelayError> {
+        if self.binary
+            && self.relay_sent_binary
+            && let Some(bytes) = frame.encode_binary()
+        {
+            return self
+                .sink
+                .send(Message::Binary(bytes.into()))
+                .await
+                .map_err(|error| RelayError::Unreachable(error.to_string()));
+        }
         let text = serde_json::to_string(frame).map_err(|error| {
             RelayError::Malformed(Box::leak(error.to_string().into_boxed_str()))
         })?;
@@ -299,15 +324,25 @@ impl rein_transport::relay::RelayLink for ConnectRelayLink {
     async fn recv(&mut self) -> Result<Option<WireRelayFrame>, RelayError> {
         loop {
             let message = self.stream.next().await.ok_or(RelayError::Closed)?;
-            let text = match message.map_err(|error| RelayError::Unreachable(error.to_string()))? {
-                Message::Text(text) => text,
-                Message::Close(_) => return Ok(None),
-                _ => continue,
-            };
-            let event: rein_protocol::RelayServerEvent = match serde_json::from_str(&text) {
-                Ok(event) => event,
-                Err(_) => continue,
-            };
+            let event: rein_protocol::RelayServerEvent =
+                match message.map_err(|error| RelayError::Unreachable(error.to_string()))? {
+                    Message::Text(text) => match serde_json::from_str(&text) {
+                        Ok(event) => event,
+                        Err(_) => continue,
+                    },
+                    // Only a link that asked reads binary data frames; a
+                    // JSON-only client skips them, as one from before
+                    // ADR-211 would.
+                    Message::Binary(bytes) if self.binary => {
+                        let Ok(frame) = rein_protocol::RelayFrame::decode_binary(&bytes) else {
+                            continue;
+                        };
+                        self.relay_sent_binary = true;
+                        rein_protocol::RelayServerEvent::Frame { frame }
+                    }
+                    Message::Close(_) => return Ok(None),
+                    _ => continue,
+                };
             match event {
                 rein_protocol::RelayServerEvent::Frame { frame }
                     if frame.conn_id != self.conn_id =>
@@ -858,6 +893,7 @@ async fn relay_only_mcp_sharing_and_revocation() {
         machine_id: a_machine.clone(),
         device_id: c_device,
         service: RelayService::SecureMcp,
+        binary: false,
     };
     let mut link = user_device
         .connect(RelayRequest {
@@ -969,9 +1005,23 @@ async fn relay_only_mcp_sharing_and_revocation() {
 }
 
 /// Pairing over the relay is only admitted after the host confirms the SAS.
+/// The phone is a JSON-only relay client (one from before ADR-211): the relay
+/// transcodes the daemon's binary data frames for it.
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
 async fn relay_pairing_waits_for_host_sas_confirmation() {
+    relay_pairing_case(false).await;
+}
+
+/// The same pairing with a phone that asks for binary data frames, so both
+/// ends of the relay carry them (ADR-211).
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
+async fn relay_pairing_over_binary_data_frames() {
+    relay_pairing_case(true).await;
+}
+
+async fn relay_pairing_case(binary: bool) {
     let relay = RelayServer::start().await;
     // The daemon and the phone must belong to the same account.
     let subject = format!("relay-ci-pair-{}", uuid::Uuid::now_v7());
@@ -1080,6 +1130,7 @@ async fn relay_pairing_waits_for_host_sas_confirmation() {
         machine_id: machine_id.clone(),
         device_id: client_device_id.clone(),
         service: RelayService::Secure,
+        binary,
     });
     let mut remote = RemoteClient::start(
         client_identity.clone(),

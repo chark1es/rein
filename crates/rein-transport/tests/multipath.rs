@@ -114,6 +114,7 @@ impl Peer {
                         let incoming = Incoming {
                             kind: IncomingKind::Data,
                             binary: record.binary,
+                            compressed: record.compressed,
                             msg_id: record.msg_id,
                             frag_index: record.frag_index,
                             frag_last: record.frag_last,
@@ -134,6 +135,7 @@ impl Peer {
                         let incoming = Incoming {
                             kind: IncomingKind::Ack,
                             binary: false,
+                            compressed: false,
                             msg_id: 0,
                             frag_index: 0,
                             frag_last: true,
@@ -234,6 +236,8 @@ fn seal_outgoing(
     let record = Record {
         kind: RecordKind::Data,
         binary: outgoing.binary,
+        compressed: outgoing.compressed,
+        inflates: false,
         msg_id: outgoing.msg_id,
         frag_index: outgoing.frag_index,
         frag_last: outgoing.frag_last,
@@ -462,6 +466,7 @@ fn reordered_and_duplicated_records_deliver_once_in_order() {
                 Incoming {
                     kind: IncomingKind::Data,
                     binary: record.binary,
+                    compressed: record.compressed,
                     msg_id: record.msg_id,
                     frag_index: record.frag_index,
                     frag_last: record.frag_last,

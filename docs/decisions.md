@@ -15916,6 +15916,104 @@ change.
 - Queue actions (send now, steer, queue edits) keep their own delivery claim (ADR-182/183) and are
   not part of this.
 
+## ADR-211: Bulk frames are compressed inside the Noise channel, and relay data goes binary
+
+**Status:** Accepted (2026-12-20). Ports the technique of t3code #32288 (with #4705 and #32287)
+and #48440 (with #56437, #58409 and #4622).
+
+### Context
+
+Opening a long thread over the relay or a phone's cellular link sent everything at full size.
+WebSocket compression cannot help: what crosses the socket is Noise ciphertext. A `get_thread`
+page (up to 256 KiB of events), `list_threads` (up to 1,000 summaries) and a `subscribe` replay
+went as plain JSON, padded to 256-byte buckets, and on the relay each packet was then base64'd
+(a third larger) and wrapped in a JSON `RelayFrame` that the phone, the relay and the daemon each
+parsed and serialised again. t3code saw a snapshot reach iOS as 1.37 MB that gzip makes 88 KB,
+and moved its sockets to negotiated compression and leaner frames.
+
+### Decision
+
+1. **Compression lives in the session layer, before sealing.** Record flag bit 1 marks a frame
+   that was raw-deflated before it was fragmented; every fragment carries it, and the receiver
+   inflates the reassembled frame (refusing anything that would grow past the 512 KiB frame
+   limit) before delivery, so the application sees exactly the frame that was sent.
+2. **The client says it inflates on every record; the daemon takes it when a path attaches.**
+   Byte 3 of the record header was reserved and is ignored by older decoders; bit 0 now means
+   "this sender inflates compressed frames". Every record a current engine sends sets it. The
+   daemon reads it from the record that opens each path (the `Open` of a two-round-trip handshake,
+   or the proof record of a one-round-trip one) and sets the session's capability under the
+   session lock as the path attaches; later records do not change it. No new control message is
+   needed: an older daemon refuses unknown controls, and an `Open` cannot grow without breaking
+   current decoders.
+3. **An engine that does not inflate never receives a compressed record.** An older engine can
+   take over a session (a rolled-back app restoring a saved ticket, or a 2.7 resume over two
+   round trips) while compressed frames are on their way:
+   - A takeover by a different engine (`Fresh`) resets the window and drops queued output, as
+     before.
+   - A resume that keeps the window (a 2.7 `Legacy` resume, or `Continuing`) by an engine that
+     does not inflate is refused as `SessionExpired` when any unacknowledged record from its
+     receive position on is compressed, and the session ends. The client starts a fresh session
+     and asks again, as it does after any refused resume. A resume past every compressed record
+     is accepted.
+   - A frame compressed while an engine that inflates was attached, but still in the daemon's
+     command queue or overflow when one that does not takes over, is inflated again before it
+     enters the window. Compression is decided when the frame is queued; this check runs under
+     the same lock as the attach.
+   - The daemon never inflates anything a client sends: a compressed record from a client is a
+     protocol error.
+4. **Inflating is bounded per drain.** The receive window and reassembly budgets count bytes as
+   they arrived, so compressed frames held behind a sequence gap could inflate to many times the
+   window when it closes. One drain now hands the application at most 4 MiB of decoded frames
+   (plus one frame of at most 512 KiB); the rest stays queued, still counted against the receive
+   window, and the engine asks for a tick at once to deliver the next drain. A compressed frame
+   whose reassembly would grow past the 512 KiB frame limit is refused before its buffer grows.
+5. **Only server-generated bulk is compressed.** The daemon queues `get_thread` and
+   `list_threads` replies and each replayed event as `Outbound::Bulk`; on a paired session its
+   writer hands them to `SessionSender::send_bulk`, which deflates (level 1) a frame of at least
+   8 KiB that shrinks by at least an eighth. Live events, terminal output, file reads and every
+   reply that can carry a credential go through `send` as before and are never compressed. Each
+   frame is compressed on its own. The local `/ws` socket is never compressed.
+6. **Relay data frames go binary when both ends of a socket can.** A peer adds `binary=1` to its
+   `/relay` URL; the relay then writes that socket's `data` frames as one binary message,
+   `[kind = 1][conn_id length][conn_id][payload]`, and reads binary `data` frames from any socket.
+   A peer sends binary only after the relay has sent it a binary frame, since an older relay
+   refuses binary messages and never sends any. Every other frame stays JSON. The relay decodes
+   each frame into one queue item and each socket's writer encodes it in that socket's form, so a
+   current daemon and an older phone (or the reverse) keep working, transcoded at the relay. Only
+   a client that decodes binary messages asks: the daemon's own relay link uses
+   `ConnectClient::binary_relay_websocket_url`, while the shared `relay_websocket_url` stays
+   JSON-only for JSON clients (the relay CI client, the remote and timing test clients and the
+   Node wasm test client). A binary socket's queue budget charges each data frame its binary size
+   (`payload + conn_id + 2`), not its base64 JSON size.
+7. **Codec.** Raw deflate through `miniz_oxide`: pure Rust, so the same session layer builds for
+   the browser's wasm transport, which only links the inflate half.
+
+### Consequences
+
+- A long thread's first page (258 KiB of transcript JSON, split into two wire chunks) costs the
+  relay 73 KB instead of 373 KB and a direct socket 73 KB instead of 279 KB, in two Noise packets
+  instead of six (`cargo test -p rein-transport --test wire_size -- --ignored --nocapture`). The
+  page is a synthetic corpus (docs prose, source and test output cycled into transcript events),
+  not a recorded thread, so a real transcript may shrink somewhat less. On a 5 Mbit/s, 150 ms
+  cellular link the model puts the page on screen after about 270 ms instead of 750 ms. That
+  figure is modelled (transfer time on that link plus the measured deflate and inflate time), not
+  measured over a real relay; a device test should confirm it.
+- After a rollback that lands while a compressed reply is unacknowledged, the older app starts a
+  fresh session instead of resuming, and asks for the thread again.
+- Compress-then-encrypt lets a frame's length depend on its content (the CRIME/BREACH class).
+  Transcript text, including text a person pasted or a tool returned, can share a compressed page
+  with text an attacker got into the thread; only credential-bearing replies are kept out. What
+  keeps that from being a usable oracle is that each frame is compressed alone, deflate looks back
+  only 32 KiB, sizes are seen in 256-byte buckets, and an observer cannot change the chosen text
+  between fetches: the relay can force a re-fetch by dropping sockets, but every new guess needs a
+  new event in the transcript next to the secret. `docs/transport.md` has the threat-model note.
+- The daemon spends about 1 ms of CPU deflating a 256 KiB page (release build), and the client
+  under 1 ms inflating it natively; the wasm transport takes somewhat longer.
+- A subscribe replay is still one frame per event, so only large replayed events shrink. Batching
+  a replay into page-sized frames would let it compress like a thread page; that needs a client
+  capability and is left for later.
+- The wasm transport grows by the inflate code.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,

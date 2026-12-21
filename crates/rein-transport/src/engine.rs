@@ -877,6 +877,10 @@ impl TransportEngine {
         if self.closed {
             return effects;
         }
+        self.drain_received(&mut effects);
+        if self.closed {
+            return effects;
+        }
         self.evaluate_active(now_ms, &mut effects);
         self.flush(now_ms, false, &mut effects);
         self.probe(now_ms, &mut effects);
@@ -886,6 +890,24 @@ impl TransportEngine {
         }
         self.maybe_emit_status(&mut effects, false, None, false);
         effects
+    }
+
+    /// Hands on received frames a drain left queued at its byte budget
+    /// (ADR-211), one budget per tick, so a burst of compressed frames is
+    /// inflated a few megabytes at a time rather than all at once.
+    fn drain_received(&mut self, effects: &mut Vec<Effect>) {
+        if !self.session.has_ready() {
+            return;
+        }
+        if self.session.drain_ready().is_err() {
+            // Only an authenticated daemon can have sent the record, and it
+            // broke the record grammar: nothing after it can be trusted.
+            self.end(effects, "the daemon sent a frame that could not be read");
+            return;
+        }
+        for frame in self.session.take_deliveries() {
+            effects.push(Effect::Frame(frame));
+        }
     }
 
     /// Checks every path now and re-dials the failed ones without waiting for
@@ -1167,6 +1189,7 @@ impl TransportEngine {
                         IncomingKind::Data
                     },
                     binary: record.binary,
+                    compressed: record.compressed,
                     msg_id: record.msg_id,
                     frag_index: record.frag_index,
                     frag_last: record.frag_last,
@@ -1322,6 +1345,8 @@ impl TransportEngine {
             let record = Record {
                 kind: RecordKind::Data,
                 binary: outgoing.binary,
+                compressed: outgoing.compressed,
+                inflates: true,
                 msg_id: outgoing.msg_id,
                 frag_index: outgoing.frag_index,
                 frag_last: outgoing.frag_last,
@@ -1342,6 +1367,8 @@ impl TransportEngine {
                         let record = Record {
                             kind: RecordKind::Data,
                             binary: outgoing.binary,
+                            compressed: outgoing.compressed,
+                            inflates: true,
                             msg_id: outgoing.msg_id,
                             frag_index: outgoing.frag_index,
                             frag_last: outgoing.frag_last,
@@ -1365,9 +1392,13 @@ impl TransportEngine {
     fn send_record(
         &mut self,
         path: PathId,
-        record: Record,
+        mut record: Record,
         effects: &mut Vec<Effect>,
     ) -> Result<(), EngineError> {
+        // Every record says this engine inflates compressed frames, so the
+        // daemon may compress bulk frames for it (ADR-211). An older daemon
+        // ignores the byte.
+        record.inflates = true;
         let plaintext = record.encode_plaintext()?;
         let runtime = self
             .paths
@@ -1513,6 +1544,10 @@ impl TransportEngine {
         }
         let mut next: Option<u64> = None;
         let mut consider = |at: u64| next = Some(next.map_or(at, |next: u64| next.min(at)));
+        // Received frames a drain left queued go on at the next tick.
+        if self.session.has_ready() {
+            consider(now_ms);
+        }
         for (id, runtime) in &self.paths {
             // Strictly past the limit, as `check_liveness` compares.
             if let Some(at) = self.liveness_deadline(*id, runtime) {
@@ -2365,6 +2400,8 @@ mod tests {
             let rec = Record {
                 kind: RecordKind::Data,
                 binary: false,
+                compressed: false,
+                inflates: false,
                 msg_id: seq,
                 frag_index: 0,
                 frag_last: true,
@@ -2401,6 +2438,130 @@ mod tests {
             3,
             "slow Welcome on an established session must not rewind client recv_next"
         );
+    }
+
+    #[test]
+    fn a_burst_of_compressed_frames_behind_a_gap_is_inflated_a_budget_per_tick() {
+        use crate::session::MAX_DRAIN_BYTES;
+        use crate::wire::encode_handshake_welcome;
+        let daemon = DeviceIdentity::generate().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let session = [12u8; SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            identity,
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let mut responder = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let msg1 = engine
+            .on_path_open(path, 0)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(Packet::decode(&packet).unwrap().body),
+                _ => None,
+            })
+            .unwrap();
+        responder.read_payload(&msg1).unwrap();
+        let welcome = encode_handshake_welcome(
+            &Control::Welcome {
+                token: [4u8; TOKEN_LEN],
+                recv_next: 1,
+                send_next: 1,
+            },
+            0,
+            0,
+        );
+        let msg2 = responder.write_reply(&welcome).unwrap().unwrap();
+        let mut channel = responder.into_channel(RekeyLimits::default()).unwrap();
+        engine
+            .on_packet(
+                path,
+                &Packet {
+                    kind: PacketKind::Handshake,
+                    session_id: session,
+                    body: msg2,
+                }
+                .encode(),
+                10,
+            )
+            .unwrap();
+
+        // Twenty frames that each inflate to just under the frame limit,
+        // sealed so that seq 1 arrives last: the rest wait behind the gap.
+        const FRAMES: u64 = 20;
+        let len = crate::DEFAULT_MAX_FRAME_BYTES - 64;
+        let frames_of = |effects: Vec<Effect>| -> Vec<AppFrame> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Frame(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut delivered = Vec::new();
+        for seq in (2..=FRAMES).chain([1]) {
+            let mut plain = format!("{seq:06}").into_bytes();
+            plain.resize(len, b'x');
+            let record = Record {
+                kind: RecordKind::Data,
+                binary: false,
+                compressed: true,
+                inflates: false,
+                msg_id: seq,
+                frag_index: 0,
+                frag_last: true,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+                payload: miniz_oxide::deflate::compress_to_vec(&plain, 1),
+            };
+            let packet = Packet {
+                kind: PacketKind::Record,
+                session_id: session,
+                body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
+            }
+            .encode();
+            delivered.extend(frames_of(engine.on_packet(path, &packet, 20).unwrap()));
+        }
+        let bound = MAX_DRAIN_BYTES + crate::DEFAULT_MAX_FRAME_BYTES;
+        let bytes = |frames: &[AppFrame]| frames.iter().map(|f| f.payload.len()).sum::<usize>();
+        assert!(bytes(&delivered) <= bound, "{}", bytes(&delivered));
+        assert!((delivered.len() as u64) < FRAMES);
+
+        // The rest go on at the next ticks, which are due at once.
+        let mut now = 30;
+        let mut ticks = 0;
+        while (delivered.len() as u64) < FRAMES {
+            assert!(
+                engine.next_deadline(now).is_some_and(|at| at <= now),
+                "a tick is due now"
+            );
+            let frames = frames_of(engine.tick(now));
+            assert!(!frames.is_empty());
+            assert!(bytes(&frames) <= bound, "{}", bytes(&frames));
+            delivered.extend(frames);
+            ticks += 1;
+            now += 1;
+        }
+        assert!(ticks >= 1);
+        assert!(!engine.session.has_ready());
+        for (index, frame) in delivered.iter().enumerate() {
+            assert_eq!(frame.payload.len(), len);
+            assert_eq!(&frame.payload[..6], format!("{:06}", index + 1).as_bytes());
+        }
     }
 
     #[test]
@@ -2465,6 +2626,8 @@ mod tests {
             let rec = Record {
                 kind: RecordKind::Data,
                 binary: false,
+                compressed: false,
+                inflates: false,
                 msg_id: seq,
                 frag_index: 0,
                 frag_last: true,

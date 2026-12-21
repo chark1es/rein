@@ -18,6 +18,7 @@ import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
+import { decodeBinaryRelayData, encodeBinaryRelayData, withBinaryRelayFrames } from "./relayFrames";
 import { emitRelayMachineRenamed, emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
@@ -468,6 +469,11 @@ export class SecureTransport implements Transport {
   private stopWatching: (() => void) | null = null;
   /** Relay connection id per path; a new one for every relay socket. */
   private relayConnIds: Array<string | null> = [];
+  /**
+   * Per path: its relay socket has sent a binary data frame, so it takes
+   * ours in binary too (ADR-211). Every new socket starts in JSON.
+   */
+  private relayBinary: boolean[] = [];
   /** Per-machine resume-ticket key; the local pairing uses the default. */
   private sessionKey: string = SESSION_KEY;
   /** Packets received per path, so a resume can tell whether a path answered. */
@@ -942,6 +948,7 @@ export class SecureTransport implements Transport {
     this.socketIds = this.paths.map(() => 0);
     this.outbound = this.paths.map(() => []);
     this.relayConnIds = this.paths.map(() => null);
+    this.relayBinary = this.paths.map(() => false);
     this.pathFailures = this.paths.map(() => null);
     this.inbound = this.paths.map(() => 0);
     for (let index = 0; index < this.paths.length; index += 1) this.dial(index);
@@ -1029,7 +1036,10 @@ export class SecureTransport implements Transport {
   private openPath(index: number, id: number, url: string): void {
     const current = () => !this.closedByUs && this.socketIds[index] === id;
     const relay = this.isRelay(index);
-    if (relay) this.relayConnIds[index] = randomHex(16);
+    if (relay) {
+      this.relayConnIds[index] = randomHex(16);
+      this.relayBinary[index] = false;
+    }
 
     // On direct WebSocket paths, piggyback plain `Noise_IK` message 1 in
     // `/secure?hs=<hex>` so the daemon processes it during the HTTP upgrade
@@ -1037,7 +1047,9 @@ export class SecureTransport implements Transport {
     // (−1 full RTT across desktop, phone, and web, ADR-178). On `onopen` we
     // still send the exact same binary frame as a 2.7.0 fallback; newer
     // daemons drop the single byte-identical duplicate.
-    let dialUrl = url;
+    // A relay socket asks for binary data frames; an older relay ignores
+    // the parameter and keeps JSON (ADR-211).
+    let dialUrl = relay ? withBinaryRelayFrames(url) : url;
     let upgradeHandshake: Uint8Array | null = null;
     if (!relay && this.wasm && typeof this.wasm.prepare_upgrade_handshake === "function") {
       try {
@@ -1119,11 +1131,17 @@ export class SecureTransport implements Transport {
     socket.onmessage = (message) => {
       if (!current()) return;
       if (this.isRelay(index)) {
-        if (typeof message.data !== "string") {
+        if (typeof message.data === "string") {
+          this.handleRelayEvent(index, id, socket, message.data);
+        } else if (message.data instanceof ArrayBuffer) {
+          this.handleRelayBinary(index, new Uint8Array(message.data));
+        } else if (message.data instanceof Blob) {
+          void message.data.arrayBuffer().then((data) => {
+            if (current()) this.handleRelayBinary(index, new Uint8Array(data));
+          });
+        } else {
           this.reportPathError(index, { kind: "relayBinary" });
-          return;
         }
-        this.handleRelayEvent(index, id, socket, message.data);
         return;
       }
       if (typeof message.data === "string") {
@@ -1307,6 +1325,7 @@ export class SecureTransport implements Transport {
     this.socketIds[index] = 0;
     this.outbound[index] = [];
     this.relayConnIds[index] = null;
+    this.relayBinary[index] = false;
     this.pathFailures[index] = null;
     this.inbound[index] = 0;
   }
@@ -1346,17 +1365,37 @@ export class SecureTransport implements Transport {
       sendSocket(socket, bytes);
       return;
     }
+    const connId = this.relayConnIds[index] ?? "";
+    // Binary once the relay has sent us binary, which says it reads it
+    // (ADR-211); JSON with a base64 payload otherwise.
+    const binary = this.relayBinary[index] ? encodeBinaryRelayData(connId, bytes) : null;
     try {
       socket.send(
-        JSON.stringify({
-          conn_id: this.relayConnIds[index] ?? "",
-          kind: "data",
-          payload: encodeBase64Url(bytes),
-        }),
+        binary ??
+          JSON.stringify({
+            conn_id: connId,
+            kind: "data",
+            payload: encodeBase64Url(bytes),
+          }),
       );
     } catch {
       // A racing close is handled by `onclose`.
     }
+  }
+
+  /**
+   * One binary message from a relay socket: a `data` frame in binary form
+   * (ADR-211). Anything else is reported like any frame the relay garbled.
+   */
+  private handleRelayBinary(index: number, bytes: Uint8Array): void {
+    const frame = decodeBinaryRelayData(bytes);
+    if (!frame) {
+      this.reportPathError(index, { kind: "relayBinary" });
+      return;
+    }
+    if (frame.connId !== this.relayConnIds[index]) return;
+    this.relayBinary[index] = true;
+    this.receive(index, frame.payload);
   }
 
   private sendRelayOpen(index: number, socket: WebSocket): void {

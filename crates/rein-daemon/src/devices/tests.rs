@@ -293,7 +293,7 @@ async fn watch_on(
             .expect("the watch's reply")
             .parse()
             .unwrap(),
-        Outbound::Binary(_) | Outbound::TunnelAck(_) => {
+        Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => {
             panic!("a still arrived before the reply that names its stream")
         }
     }
@@ -307,7 +307,7 @@ fn still(outbound: Outbound) -> BinaryFrame {
             assert_eq!(&frame.payload[..2], &[0xff, 0xd8], "a JPEG");
             frame
         }
-        Outbound::Text(text) => panic!("expected a still, got {text}"),
+        Outbound::Text(text) | Outbound::Bulk(text) => panic!("expected a still, got {text}"),
         Outbound::TunnelAck(_) => panic!("expected a still, got a tunnel ack"),
     }
 }
@@ -580,7 +580,7 @@ async fn turning_devices_off_ends_every_stream() {
     let ended = loop {
         match next_outbound(&mut rx).await {
             Outbound::Text(text) => break serde_json::from_str::<ServerFrame>(&text).unwrap(),
-            Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
         }
     };
     assert!(matches!(
@@ -609,7 +609,7 @@ async fn a_device_that_goes_away_ends_its_stream() {
     let ended = loop {
         match next_outbound(&mut rx).await {
             Outbound::Text(text) => break serde_json::from_str::<ServerFrame>(&text).unwrap(),
-            Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
         }
     };
     assert!(matches!(
@@ -1047,7 +1047,7 @@ async fn a_watch_the_client_never_claims_ends_and_frees_the_device() {
     let ended = loop {
         match next_outbound(&mut rx).await {
             Outbound::Text(text) => break serde_json::from_str::<ServerFrame>(&text).unwrap(),
-            Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
+            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
         }
     };
     assert!(matches!(

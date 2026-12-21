@@ -23,8 +23,9 @@
 //! offset  size  field
 //! 0       1     version
 //! 1       1     kind     1 = data, 2 = control, 3 = ack
-//! 2       1     flags    bit 0 = binary application frame
-//! 3       1     reserved
+//! 2       1     flags    bit 0 = binary application frame,
+//!                          bit 1 = the frame is deflate-compressed (ADR-211)
+//! 3       1     sender capabilities: bit 0 = inflates compressed frames
 //! 4       8     message id (groups fragments of one application frame)
 //! 12      2     fragment index
 //! 14      1     last fragment
@@ -67,6 +68,18 @@ pub const RECORD_HEADER_LEN: usize = 40;
 
 /// Length of a resume token / PSK.
 pub const TOKEN_LEN: usize = 32;
+
+/// Record flag: the application frame is binary rather than UTF-8 JSON.
+const FLAG_BINARY: u8 = 1;
+
+/// Record flag: the application frame was raw-deflate compressed before it
+/// was fragmented and sealed (ADR-211). Set on every fragment of the frame.
+const FLAG_COMPRESSED: u8 = 1 << 1;
+
+/// Sender capability: this side inflates compressed frames, so its peer may
+/// send it some (ADR-211). Byte 3 was reserved and is ignored by older
+/// decoders, which is what keeps the bit harmless in both directions.
+const CAP_INFLATES: u8 = 1;
 
 /// What a [`Packet`] body contains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +244,12 @@ pub struct Record {
     pub kind: RecordKind,
     /// Application frame is binary rather than UTF-8 JSON.
     pub binary: bool,
+    /// The application frame is raw-deflate compressed (ADR-211).
+    pub compressed: bool,
+    /// The sender inflates compressed frames (ADR-211). Every record a
+    /// current client engine sends says so; a daemon compresses bulk frames
+    /// only for a peer whose record opening its path did.
+    pub inflates: bool,
     /// Groups the fragments of one application frame.
     pub msg_id: u64,
     /// Zero-based fragment index.
@@ -253,6 +272,8 @@ impl Record {
         Self {
             kind: RecordKind::Data,
             binary,
+            compressed: false,
+            inflates: false,
             msg_id: 0,
             frag_index: 0,
             frag_last: true,
@@ -268,6 +289,8 @@ impl Record {
         Self {
             kind: RecordKind::Control,
             binary: false,
+            compressed: false,
+            inflates: false,
             msg_id: 0,
             frag_index: 0,
             frag_last: true,
@@ -283,6 +306,8 @@ impl Record {
         Self {
             kind: RecordKind::Ack,
             binary: false,
+            compressed: false,
+            inflates: false,
             msg_id: 0,
             frag_index: 0,
             frag_last: true,
@@ -311,8 +336,15 @@ impl Record {
         let mut out = Vec::with_capacity(padded);
         out.push(PACKET_VERSION);
         out.push(self.kind as u8);
-        out.push(u8::from(self.binary));
-        out.push(0);
+        let mut flags = 0;
+        if self.binary {
+            flags |= FLAG_BINARY;
+        }
+        if self.compressed {
+            flags |= FLAG_COMPRESSED;
+        }
+        out.push(flags);
+        out.push(if self.inflates { CAP_INFLATES } else { 0 });
         out.extend_from_slice(&self.msg_id.to_le_bytes());
         out.extend_from_slice(&self.frag_index.to_le_bytes());
         out.push(u8::from(self.frag_last));
@@ -339,7 +371,9 @@ impl Record {
         }
         let kind =
             RecordKind::from_u8(bytes[1]).ok_or(WireError::UnknownRecordKind { got: bytes[1] })?;
-        let binary = bytes[2] & 1 == 1;
+        let binary = bytes[2] & FLAG_BINARY != 0;
+        let compressed = bytes[2] & FLAG_COMPRESSED != 0;
+        let inflates = bytes[3] & CAP_INFLATES != 0;
         let msg_id = u64::from_le_bytes(bytes[4..12].try_into().expect("slice length"));
         let frag_index = u16::from_le_bytes(bytes[12..14].try_into().expect("slice length"));
         let frag_last = bytes[14] != 0;
@@ -357,6 +391,8 @@ impl Record {
         Ok(Self {
             kind,
             binary,
+            compressed,
+            inflates,
             msg_id,
             frag_index,
             frag_last,
@@ -758,6 +794,28 @@ mod tests {
         let bytes = record.encode_plaintext().unwrap();
         assert_eq!(bytes.len() % PADDING_BUCKET, 0);
         assert_eq!(Record::decode_plaintext(&bytes).unwrap(), record);
+    }
+
+    #[test]
+    fn compression_flag_and_inflate_capability_round_trip() {
+        let mut record = Record::data(true, vec![7; 10]);
+        record.compressed = true;
+        record.inflates = true;
+        let bytes = record.encode_plaintext().unwrap();
+        assert_eq!(bytes[2], FLAG_BINARY | FLAG_COMPRESSED);
+        assert_eq!(bytes[3], CAP_INFLATES);
+        assert_eq!(Record::decode_plaintext(&bytes).unwrap(), record);
+    }
+
+    #[test]
+    fn an_older_record_reads_as_uncompressed_from_a_peer_that_inflates_nothing() {
+        // A 2.7-era encoder wrote 0/1 in byte 2 and 0 in byte 3.
+        let bytes = Record::data(true, b"x".to_vec())
+            .encode_plaintext()
+            .unwrap();
+        assert_eq!(&bytes[2..4], &[1, 0]);
+        let record = Record::decode_plaintext(&bytes).unwrap();
+        assert!(record.binary && !record.compressed && !record.inflates);
     }
 
     #[test]
