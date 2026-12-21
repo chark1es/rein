@@ -21,7 +21,15 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 
-import { downloadBase64, exportZip, fileToBase64, IMPORT_MAX_BYTES, importMemory } from "./textStore";
+import { sendMemoryTo } from "./store";
+import {
+  downloadBase64,
+  downloadBlob,
+  exportZip,
+  fileToBase64,
+  IMPORT_MAX_BYTES,
+  importMemory,
+} from "./textStore";
 
 /** What an import did, in one or two lines. */
 export function importSummary(t: TFunction<"memory">, report: MemoryImportReport): string {
@@ -40,9 +48,25 @@ export function importSummary(t: TFunction<"memory">, report: MemoryImportReport
   return rest.length === 0 ? head : `${head} ${t("import.rest", { list: formatList(rest) })}`;
 }
 
-/** Downloads every memory of one computer as a zip. */
+/**
+ * Downloads every memory of one computer as a zip. A computer on an older
+ * rein that cannot make one answers the JSON export instead.
+ */
 export async function downloadMemoryZip(client: ReinClient): Promise<void> {
-  const file = await exportZip(client);
+  let file: Awaited<ReturnType<typeof exportZip>>;
+  try {
+    file = await exportZip(client);
+  } catch (error) {
+    if (toProtoError(error).code !== "invalid_request") throw error;
+    const body = await sendMemoryTo(client, { type: "export" });
+    // i18n-ignore-next-line: a reply of the wrong type is a daemon bug
+    if (body.type !== "memory_export") throw new Error(body.type);
+    downloadBlob(
+      `rein-memory-${body.export.exported_at.slice(0, 10)}.json`,
+      new Blob([JSON.stringify(body.export, null, 2)], { type: "application/json" }),
+    );
+    return;
+  }
   downloadBase64(file.name, file.data_base64, "application/zip");
 }
 

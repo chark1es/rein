@@ -38,12 +38,30 @@ function scopeInput(where: string): MemoryScopeInput {
   return { kind: "project", key: where.slice("project:".length) };
 }
 
+/** The credential kinds the daemon names (`SecretKind::code`). */
+const SECRET_KINDS = [
+  "api_key",
+  "authorization_header",
+  "private_key",
+  "jwt",
+  "secret_assignment",
+  "url_credentials",
+  "random_token",
+  "live_value",
+] as const;
+type SecretKindCode = (typeof SECRET_KINDS)[number];
+
+function isSecretKind(value: string): value is SecretKindCode {
+  return (SECRET_KINDS as readonly string[]).includes(value);
+}
+
 /** A problem's words: the daemon's code in the active language. */
 export function markdownErrorText(t: TFunction<"memory">, error: MemoryMarkdownError): string {
   const detail = error.detail ?? "";
   if (error.code === "invalid") return detail || error.message;
   if (error.code === "secret") {
-    return t("text.errors.secret", { kind: t(`text.secretKind.${detail}`, { defaultValue: detail }) });
+    const kind = isSecretKind(detail) ? t(`text.secretKind.${detail}`) : detail;
+    return t("text.errors.secret", { kind });
   }
   return t(`text.errors.${error.code}`, { detail });
 }
