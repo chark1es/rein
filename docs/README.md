@@ -52,6 +52,8 @@ in the [root README](../README.md).
   across projects and computers (Labs).
 - [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
+- [compaction.md](compaction.md): compaction records, the checkpoint rein keeps of what a
+  compaction loses, and Compact now.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
 - [opencode.md](opencode.md): how rein runs OpenCode, catches up after a dropped event stream,
   and decides when an OpenCode turn has ended.
