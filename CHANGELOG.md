@@ -5,6 +5,8 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+## 2.8.0 — 2026-12-21
+
 ### Added
 
 - **Another computer's pages keep their `localhost` address in the desktop browser.** On Windows,
