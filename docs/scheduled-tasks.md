@@ -110,6 +110,13 @@ once; a start still going after two minutes gives its place to the next run and
 is left to finish rather than being cut off half way. The slot such a run is
 starting is not due again while it starts, and the slots it misses meanwhile
 become at most one late run, as after downtime, never one run per slot.
+A run takes its place before it is admitted, so when all four places are busy
+the next due run waits unadmitted and spends nothing (a once task keeps its
+slot). A run admitted but not yet starting starts nothing if its task was
+deleted or paused meanwhile, and gives a spent once slot back. When the daemon
+stops, a run that is already starting gets two seconds to finish and record
+itself, so a restart never starts the same slot twice; a run admitted but not
+yet starting gives its once slot back, so it runs after the restart.
 
 A task whose previous run is still working, or whose slot is already being
 started, skips its slot and records the skip in the history. Admission is

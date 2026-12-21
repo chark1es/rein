@@ -3625,7 +3625,7 @@ async fn one_scheduled_run_stuck_starting_never_holds_back_the_others() {
         fixture.clock.advance(chrono::Duration::seconds(61));
         tokio::time::timeout(Duration::from_secs(5), fixture.service.run_due())
             .await
-            .expect("the runner never waits for a run to start");
+            .expect("the runner waits for a start place at most until a stuck start's deadline");
         let runs = wait_runs(&fixture.service, &other, minute).await;
         assert_eq!(
             runs[0].outcome,
@@ -3664,4 +3664,309 @@ async fn one_scheduled_run_stuck_starting_never_holds_back_the_others() {
         let runs = fixture.service.runs(task).await.expect("runs");
         assert!(runs.len() <= 2, "{runs:?}");
     }
+}
+
+/// Four clock tasks whose starts hang (holding every start place) and a fifth
+/// due task waiting for a place, with the runner waiting on it in the
+/// background.
+struct PlacesFull {
+    fixture: Fixture,
+    gate: Arc<Semaphore>,
+    stuck: Vec<ScheduleTaskId>,
+    fifth: ScheduleTaskId,
+    fifth_slot: DateTime<Utc>,
+    runner: tokio::task::JoinHandle<()>,
+    _fifth_workspace: tempfile::TempDir,
+}
+
+async fn every_place_taken_and_a_fifth_waiting(fifth: ScheduleSpec) -> PlacesFull {
+    let clock = Arc::new(ManualClock::at(
+        "2026-10-24T12:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("clock"),
+    ));
+    let free = FakeHarness::new().with_kind(HarnessKind::Codex);
+    let fixture = fixture_with_harnesses(vec![FakeHarness::new(), free], clock, None).await;
+    let gate = fixture.service.stall_starts(HarnessKind::ClaudeCode);
+    let mut stuck = Vec::new();
+    for _ in 0..MAX_STARTING_RUNS {
+        stuck.push(
+            fixture
+                .service
+                .create(draft(
+                    &fixture.workspace_path,
+                    every_minute(),
+                    ScheduleDestination::NewThread,
+                ))
+                .await
+                .expect("create a stuck task")
+                .task_id,
+        );
+    }
+    let fifth_workspace = tempfile::tempdir().expect("workspace");
+    let mut fifth_draft = draft(
+        fifth_workspace.path(),
+        fifth,
+        ScheduleDestination::NewThread,
+    );
+    fifth_draft.harness = HarnessKind::Codex;
+    let fifth = fixture.service.create(fifth_draft).await.expect("create");
+    let fifth_slot = fifth.next_run_at.expect("the fifth task is armed");
+    // Every slot is due.
+    fixture
+        .clock
+        .advance(chrono::Duration::minutes(12 * 60 + 31));
+    // The stuck runs go first, so they hold every place when the fifth's
+    // turn comes.
+    let service = fixture.service.clone();
+    let stuck_first = stuck.clone();
+    let runner = tokio::spawn(async move {
+        // Admit the stuck tasks by their own slots, then the rest.
+        for task_id in &stuck_first {
+            let slot = service
+                .task(task_id)
+                .await
+                .and_then(|task| task.next_run_at)
+                .expect("slot");
+            let place = Arc::clone(&service.inner.start_places)
+                .acquire_owned()
+                .await
+                .expect("place");
+            let (task, reservation) = service
+                .admit(task_id, Trigger::Scheduled, Some(slot))
+                .await
+                .map_err(|_| "admission refused")
+                .expect("admit");
+            lock(&service.inner.starting).insert(task_id.clone(), slot);
+            let runner = service.clone();
+            lock(&service.inner.runs).spawn(async move {
+                runner.run_admitted(reservation, task, slot, place).await;
+            });
+        }
+        service.run_due().await;
+    });
+    let fifth = fifth.task_id;
+    // The fifth is still waiting for a place: nothing of it is spent.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!runner.is_finished(), "the runner waits for a start place");
+    let waiting = fixture.service.task(&fifth).await.expect("task");
+    assert!(!waiting.once_consumed, "a run waiting for a place spends nothing");
+    assert_eq!(waiting.next_run_at, Some(fifth_slot));
+    PlacesFull {
+        fixture,
+        gate,
+        stuck,
+        fifth,
+        fifth_slot,
+        runner,
+        _fifth_workspace: fifth_workspace,
+    }
+}
+
+fn once_at_half_past_two() -> ScheduleSpec {
+    ScheduleSpec::Once {
+        date: "2026-10-25".into(),
+        time: "02:30".into(),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_with_a_fifth_run_waiting_for_a_place_keeps_its_once_slot() {
+    let full = every_place_taken_and_a_fifth_waiting(once_at_half_past_two()).await;
+    let fixture = &full.fixture;
+    fixture
+        .service
+        .set_shutdown_grace(Duration::from_millis(50));
+    tokio::time::timeout(Duration::from_secs(5), fixture.service.shutdown())
+        .await
+        .expect("shutdown is bounded even with starts stuck");
+    tokio::time::timeout(Duration::from_secs(5), full.runner)
+        .await
+        .expect("the waiting runner stops at shutdown")
+        .expect("runner");
+
+    let kept = fixture.service.task(&full.fifth).await.expect("task");
+    assert!(!kept.once_consumed, "{kept:?}");
+    assert!(kept.once_consumed_slot.is_none());
+    assert_eq!(kept.next_run_at, Some(full.fifth_slot));
+    assert!(fixture.service.runs(&full.fifth).await.unwrap().is_empty());
+
+    // After a restart the slot is still armed, and runs once.
+    let restarted = ScheduleService::open(
+        Arc::clone(&fixture.journal),
+        Arc::clone(&fixture.manager),
+        HostId::new("host_schedule_test"),
+        fixture.clock.clone(),
+    )
+    .await
+    .expect("restart");
+    let reopened = restarted.task(&full.fifth).await.expect("task");
+    assert!(!reopened.once_consumed);
+    assert_eq!(reopened.next_run_at, Some(full.fifth_slot));
+    full.gate.add_permits(1_000);
+    restarted.run_due_settled().await;
+    let runs = wait_runs(&restarted, &full.fifth, 1).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    assert!(restarted.task(&full.fifth).await.unwrap().once_consumed);
+}
+
+#[tokio::test]
+async fn a_task_deleted_while_waiting_for_a_place_starts_no_thread() {
+    let full = every_place_taken_and_a_fifth_waiting(every_minute()).await;
+    let fixture = &full.fixture;
+    fixture.service.delete(&full.fifth).await.expect("delete");
+    // The stuck starts finish and hand their places on.
+    full.gate.add_permits(1_000);
+    tokio::time::timeout(Duration::from_secs(5), full.runner)
+        .await
+        .expect("the runner goes on once a place frees")
+        .expect("runner");
+    for task in &full.stuck {
+        let runs = wait_runs(&fixture.service, task, 1).await;
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    }
+    let mut runs = std::mem::take(&mut *lock(&fixture.service.inner.runs));
+    while runs.join_next().await.is_some() {}
+    assert_eq!(
+        fixture
+            .manager
+            .list_threads(&Default::default())
+            .await
+            .len(),
+        MAX_STARTING_RUNS,
+        "only the stuck tasks started threads; the deleted one started none"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_run_paused_before_it_starts_gives_its_once_slot_back() {
+    let clock = Arc::new(ManualClock::at(
+        "2026-10-24T12:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("clock"),
+    ));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .expect("create");
+    let slot = task.next_run_at.expect("slot");
+    fixture
+        .clock
+        .advance(chrono::Duration::minutes(12 * 60 + 31));
+    let place = Arc::clone(&fixture.service.inner.start_places)
+        .acquire_owned()
+        .await
+        .expect("place");
+    let (admitted, reservation) = fixture
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, Some(slot))
+        .await
+        .map_err(|_| "admission refused")
+        .expect("admit");
+    assert!(
+        fixture
+            .service
+            .task(&task.task_id)
+            .await
+            .unwrap()
+            .once_consumed,
+        "admission spends the once slot"
+    );
+    // The person pauses the task before its run gets to start.
+    fixture
+        .service
+        .set_enabled(&task.task_id, false)
+        .await
+        .expect("pause");
+    fixture
+        .service
+        .run_admitted(reservation, admitted, slot, place)
+        .await;
+
+    assert!(
+        fixture
+            .manager
+            .list_threads(&Default::default())
+            .await
+            .is_empty(),
+        "a paused task starts nothing"
+    );
+    assert!(fixture.service.runs(&task.task_id).await.unwrap().is_empty());
+    let given_back = fixture.service.task(&task.task_id).await.unwrap();
+    assert!(!given_back.once_consumed);
+    assert!(given_back.once_consumed_slot.is_none());
+    let stored = fixture
+        .journal
+        .list_schedules()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|stored| stored.task_id == task.task_id)
+        .expect("stored task");
+    assert!(!stored.once_consumed, "the give-back is durable");
+    assert!(
+        lock(&fixture.service.inner.in_flight).is_empty(),
+        "the reservation is released"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_run_that_is_starting_record_itself() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let gate = fixture.service.stall_starts(HarnessKind::ClaudeCode);
+    fixture
+        .service
+        .set_shutdown_grace(Duration::from_secs(5));
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .expect("create");
+    let slot = task.next_run_at.expect("slot");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due().await;
+    assert_eq!(
+        lock(&fixture.service.inner.starting).get(&task.task_id),
+        Some(&slot),
+        "the run is starting"
+    );
+    // Let the run get into its start before the stop.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The daemon stops while the start is still going; the start finishes
+    // within the grace.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(1_000);
+    });
+    fixture.service.shutdown().await;
+    release.await.expect("release");
+
+    let runs = fixture.service.runs(&task.task_id).await.expect("runs");
+    assert_eq!(runs.len(), 1, "the started run is recorded: {runs:?}");
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    assert_eq!(runs[0].scheduled_for, Some(slot));
+    let stored = fixture
+        .journal
+        .list_schedules()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|stored| stored.task_id == task.task_id)
+        .expect("stored task");
+    assert!(
+        stored.next_run_at > Some(slot),
+        "a restart does not start the same slot again"
+    );
 }
