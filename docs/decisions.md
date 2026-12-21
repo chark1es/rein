@@ -18401,16 +18401,41 @@ channel-less session could also lose the `<rein_instructions>` it got in a user 
   (`InstructionDelivery::checkpoint_owed`, cleared with the conversation), so after a daemon restart
   the next plain message reads the record back from the journal and still carries it, once. A record
   that is no longer the thread's latest visible one is forgotten.
+- **Final-council fixes (2026-12-21).**
+  - *Path 9, one mask.* Every text the checkpoint, a record's summary or error, the recall index,
+    `thread_search`, `thread_read {entries}` and `checkpoint_get`'s structured result hold passes one
+    helper (`compaction::mask::mask_all`: the redactor, `detect` and the live-secret check) on the
+    whole field before it is cut; a private key block goes whole, a line still holding a credential
+    goes whole, and text that still fails is withheld.
+  - *No running row for good.* A harness compaction left running ends with its turn (`stopped` on a
+    Stop, else `failed`), when the overflow `/compact` runs out of time or fails, and when the
+    conversation is replaced. An advertised `/compact` on an ACP agent that reports nothing is
+    recorded by rein at the turn's end (completed when the turn completed: a new epoch, DL-61).
+  - *The owed checkpoint is never outrun.* The next plain message waits (up to 3 s) for the
+    background build, then builds the checkpoint itself; a failed build is retried by the next
+    message, and the two record it once. A rewind fences a build in flight, and a late update of a
+    record a rewind removed never brings it back.
+  - *`/` commands neither carry nor use up* a fresh session's checkpoint or history, or an owed one.
+    A debt with nothing to say, or left from before the switch was turned off, is paid silently.
+  - *Only cuts move epochs.* A failed or stopped attempt keeps the nudge's epoch, and an owed
+    checkpoint is checked against the latest completed record.
+  - *Forks see what they inherited.* `supersedes` and `checkpoint_get` take from a fork's source only
+    records written for the copied turn or before the source's next turn, minus those reaching a
+    message the fork rewound to.
+  - *Bounded overflow.* The 120 s include the lock waits and the `/compact` write, and the retry after
+    a successful cut gets its own memory budget (keyed by the new session key). Git's three questions
+    share one 2 s deadline.
 
 **Consequences.** The timeline shows every compaction with its counts and, on demand, the summary
 and the checkpoint. A Codex conversation, whose summary is opaque, gets back the rules and failing
 commands its summary may have lost. A typed `/compact` on Codex and OpenCode now compacts instead of
 reaching the model as text. A checkpoint owed after a harness compaction survives a daemon restart;
 rein fresh sessions rebuild theirs from the journal. Every fresh-session handoff now reads the
-journal once more and asks git three short questions (bounded at 2 s each). A full Claude Code
-context usually keeps its session (and the conversation's prompt cache) instead of starting a fresh
-one; a refused prompt can wait up to 120 s for the compaction before the fresh session, and its
-retry gets memory only if the turn's memory deadline has not passed. The journal search behind
+journal once more and asks git three short questions (at once, bounded at 2 s in all). A full Claude
+Code context usually keeps its session (and the conversation's prompt cache) instead of starting a
+fresh one; a refused prompt can wait up to 120 s for the compaction before the fresh session, and its
+retry after a successful cut gets its own memory budget. The first plain message after a compaction
+can wait up to 3 s for its checkpoint. The journal search behind
 `rein__thread_search` and `rein__thread_read {entries}` is ADR-246. `docs/compaction.md`.
 
 ## ADR-246: In-thread recall: a per-thread journal index behind thread_search and thread_read entries, and a one-time memory nudge
@@ -18441,17 +18466,24 @@ learned before the compaction either.
   seeks inside, not a filter over every thread's matches. The slot row keeps how far the thread is
   indexed.
 - **Filled after each turn completes** (the committed `turn_completed` queues the thread for a
-  background worker; one `BEGIN IMMEDIATE` transaction per 500 journal rows; an error is logged and
+  background worker; one `BEGIN IMMEDIATE` transaction per batch of journal rows, read and masked
+  before the transaction opens; an error is logged and
   skipped, so the journal never waits on the index), and caught up (bounded) before a thread is
   searched, which also covers a fork's copied history. Turning the switch on backfills every thread,
-  resumably (a cursor plus each thread's indexed sequence). Turning it off stops indexing at once; the
-  next start drops the tables; turning it on again rebuilds them. A changed table shape rebuilds them.
+  resumably (a cursor plus each thread's indexed sequence). Turning it off stops indexing at once (a
+  switch generation, taken when the switch changes, keeps an earlier turn-on still making the tables
+  from turning it back on); the next start drops the tables; turning it on again rebuilds them. A
+  changed table shape, or a change to what is indexed (version 2: masked with `detect` and the live
+  check too), rebuilds them. Entries are masked whole (path 9, ADR-245's `mask_all`) before they are
+  cut and indexed, and again on the way out, messages included.
 - **`rein__thread_search {query, kind?, limit?}`** (Labs on, DESIGN §5.4 schema): the calling thread
   and its fork sources (up to 8; a fork's copy keeps its source's turn and item ids). The query never
   reaches FTS5 as syntax (`rein_memory::search`); every word is asked first, then any word; stop
   words are dropped unless nothing else is left. Every hit is placed in the calling thread's readable
   history, the numbering `thread_read`, the ADR-177 handoff and checkpoint items share, and dropped
-  when it is not there (past a rewind, after a fork point, an undelivered message). Answers
+  when it is not there (past a rewind, after a fork point, an undelivered message); candidates are
+  asked for in growing pages until enough land in the history, so removed entries never crowd the
+  answer out. Answers
   `{hits: [{entry, role, kind, snippet (240 chars), why}]}`.
 - **`rein__thread_read` gains `entries`** (Labs on; at most 20; not combined with paging): exactly
   those entries, a tool call with its output tail, unknown numbers under `missing`, 6,000 characters
@@ -18461,7 +18493,8 @@ learned before the compaction either.
   previous reading was below it, arms the DESIGN §5.5 note ("A note from rein, not from the user…
   save it now with rein__memory_remember…"). The next plain message carries it in the bundle's note
   slot, once; it counts as sent when the harness takes the message. The epoch is the thread's memory
-  epoch, which every compaction moves on. Never on a steer or a `/` command. It goes only where
+  epoch with its latest compaction that cut the conversation: a failed or stopped one moves nothing.
+  Never on a steer or a `/` command. It goes only where
   memory reaches the thread's agent (`MemoryContextSource::reaches_thread`: the check the memory
   tools and retrieval make, so an excluded thread or project, a merged project's aliases and the
   checkout's folder key included, is never nudged), asked within memory's own deadline; an owed note

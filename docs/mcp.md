@@ -528,8 +528,8 @@ of their context ([compaction.md](compaction.md), ADR-245, ADR-246). All act on 
 
 | Tool | What it does |
 | --- | --- |
-| `checkpoint_get {id?}` | rein's checkpoint of a compaction: the latest when `id` is omitted. |
-| `thread_search {query, kind?, limit?}` | Searches the thread's own history: messages and finished tool calls (name, summary, path, the last 4 KB of output), redacted. `kind` is `message`, `tool`, `error` or `file`; `limit` 1–20 (default 10). Returns `{hits: [{entry, role, kind, snippet, why}]}`, ranked by BM25 with hits matching every word first. |
+| `checkpoint_get {id?}` | rein's checkpoint of a compaction: the latest when `id` is omitted. Of a fork's source, only what the fork inherited. Every string is masked for credentials. |
+| `thread_search {query, kind?, limit?}` | Searches the thread's own history: messages and finished tool calls (name, summary, path, the last 4 KB of output), masked for credentials (the redactor, `detect` and the live-secret check) before it is indexed and again in every snippet. `kind` is `message`, `tool`, `error` or `file`; `limit` 1–20 (default 10). Returns `{hits: [{entry, role, kind, snippet, why}]}`, ranked by BM25 with hits matching every word first. |
 | `thread_read {entries: [N…]}` | Exactly those entries (at most 20), numbered as `thread_read` pages and checkpoint items `[#N]` number them; a tool call comes back with its output tail. Not combined with `start`, `count` or `offset`; numbers the history does not have are listed under `missing`. The `entries` argument is only in the schema while the switch is on. |
 
 ### Waiting tools
