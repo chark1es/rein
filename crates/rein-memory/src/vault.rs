@@ -771,6 +771,66 @@ impl MemoryStore {
         Ok(seeded)
     }
 
+    /// Records the vault's epoch-1 key id for `account`. When it differs
+    /// from the one recorded, the vault was reset on rein-connect (ADR-248):
+    /// every row of the account becomes never-synced again, the cursor starts
+    /// over, and everything is seeded. Returns whether it was reset.
+    pub async fn vault_key_seen(
+        &self,
+        account: &str,
+        key_id: &str,
+        seed: Seed,
+    ) -> Result<bool, MemoryError> {
+        let key = format!("vault_key {account}");
+        let mut tx = self.begin_write().await?;
+        let known: Option<String> =
+            sqlx::query_scalar("SELECT value FROM memory_meta WHERE key = ?")
+                .bind(&key)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(store_error)?;
+        let reset = known.as_deref().is_some_and(|known| known != key_id);
+        if reset {
+            for statement in [
+                "UPDATE memories SET sync_rev = 0, sync_json = NULL, sync_state = 'local' \
+                 WHERE vault_account = ?1",
+                "UPDATE prompt_layers SET sync_rev = 0, sync_base_json = NULL, \
+                 sync_state = 'local' WHERE vault_account = ?1",
+                "UPDATE memory_project_registry SET sync_rev = 0, sync_base_json = NULL, \
+                 sync_state = 'local' WHERE vault_account = ?1",
+                "UPDATE memory_tombstones SET sync_rev = 0, rid = NULL, sync_base_json = NULL \
+                 WHERE vault_account = ?1",
+                "UPDATE vault_cursor SET last_seq = 0, max_seen_seq = 0 WHERE account = ?1",
+            ] {
+                sqlx::query(statement)
+                    .bind(account)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(store_error)?;
+            }
+            for statement in ["DELETE FROM vault_quarantine", "DELETE FROM vault_bad"] {
+                sqlx::query(statement)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(store_error)?;
+            }
+            seed_in(&mut tx, account, seed).await?;
+        }
+        if known.as_deref() != Some(key_id) {
+            sqlx::query(
+                "INSERT INTO memory_meta (key, value) VALUES (?, ?) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(&key)
+            .bind(key_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?;
+        }
+        tx.commit_bookkeeping().await?;
+        Ok(reset)
+    }
+
     /// The next records to push for `account`, sealed by the caller. Rows
     /// that no longer sync, or belong to another account, leave the outbox;
     /// rows holding a secret (detect and the live values, every kind) or too

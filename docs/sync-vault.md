@@ -1,10 +1,10 @@
 # The vault: end-to-end-encrypted sync of memory, projects and instructions
 
-The vault is how memory notes, project records and instruction layers will sync between the
-computers of one rein account (ADR-248). rein-connect carries them as ciphertext under a key it
-never holds, and orders writes per record. This page describes the key and the relay. The daemon
-worker, outbox, merge rules and the UI arrive with the next work package (ADR-249); until then
-nothing in the daemon uses the vault, and the account switch is off.
+The vault is how memory notes, project records and instruction layers sync between the
+computers of one rein account (ADR-248, ADR-249). rein-connect carries them as ciphertext under a
+key it never holds, and orders writes per record. This page describes the key, the relay and the
+daemon's sync task. It runs behind Settings → Labs → **Sync memory and instructions (end-to-end
+encrypted)**, the account's switch, off by default.
 
 ## What the relay sees
 
@@ -136,15 +136,133 @@ the epoch claim wraps the new key to the computers its person trusts.
 - A revoked device: its wraps go in the revoke transaction, new writes use a new epoch, and what
   it already saw cannot be recalled (F6).
 - Withholding or rolling back records is possible for a relay; daemons never apply a revision at
-  or below one they hold (ADR-249).
+  or below one they hold, and their cursor never goes back (ADR-249).
 - Epoch 1's only holder is lost: a person resets the vault and the daemons start over from their
   replicas.
 
-## Handoff to the daemon (ADR-249)
+## The daemon (ADR-249)
 
-- Run one vault sync task per daemon; key changes go through `VaultKeyStore::update`.
-- A daemon that cannot get the current epoch (no confirmed computer has shared it) cannot push,
-  because the relay refuses older epochs. It rotates again only after a timeout and only if no
-  computer its person confirmed holds the current epoch.
-- A new epoch-1 key id in the relay's key list means the vault was reset: detach, reset the
-  cursor, claim or wait for the new key, and seed again.
+`crates/rein-daemon/src/vault/` runs one sync task per daemon; `crates/rein-memory/src/vault.rs`
+keeps its state in `memory.db` (migration `0007_vault.sql`).
+
+### What syncs
+
+| Kind | Logical id | Payload | Never synced |
+|---|---|---|---|
+| `memory` | the note id | the frozen record v1 (`vault_codec.rs`, golden-tested): id, scope, `git:` project, kind, title, body, sorted tags, status, pinned, origin (person, agent, outside), accepted, superseded by, conflicts with, valid to, source (harness, model, device; no thread id), created, updated and last-used times, content hash | `local_only` notes, legacy thread notes, `path:` projects, proposals (this computer's review items), anchors, search text, counters, injections, revisions, evidence, the missing-file flag |
+| `memory`, deleted | the note id | `{id, content_hash, scope, project_id, deleted_by}` | the note itself |
+| `project` | the project id | roots, remotes, display name, `merged_into`, `split_by_remote`, created and updated times | `path:` projects, bindings, hints, the per-computer project rows |
+| `prompt` | `prompt:global`, `prompt:project:<git:…>` | body, `inherit_global`, updated time | `local_only` layers, layers of `path:` projects, drafts, history, snapshots |
+
+The encoders refuse every never-synced class, so a bug elsewhere cannot seal one. Memory settings
+are not synced (ADR-159's fan-out as before).
+
+### Outbox and seeding
+
+Triggers in `0007_vault.sql` enqueue a row in `vault_outbox(kind, logical_id, gen)` in the same
+transaction as every change of a note, layer or project record: inserts, updates of a synced field,
+a hard delete (the delete trigger keeps the note's sync state, and the tombstone trigger moves it
+onto the tombstone, DL-59), a conflict link (WP01 writes both sides without a revision bump; both
+enqueue), a registry revision bump, and a row becoming syncable (`local_only` cleared, a note moved
+onto a `git:` project, a fork split). A crash between a write and its push loses nothing. The
+outbox is keyed by logical id because a computer without the key cannot compute record ids yet;
+the base revision is read from the row when it is pushed.
+
+**Seeding** enqueues, in one transaction, every row that syncs and is not synced for the account
+(`sync_state` not `synced` or `quarantined`): notes, their synced deletes, layers and project
+records. It runs when the vault is first attached to an account, when memory is turned on (notes
+skipped while it was off are pulled again from the start), after "Copy my memory into this
+account", and after a vault reset. It is idempotent; a never-synced row goes as a create
+(`base_rev 0`), and a create of a record the relay already holds comes back stale and merges.
+
+### A round
+
+1. Read the account's switch (`GET /v1/vault/switch`); off ends the round. A pull answered under
+   another switch revision, or a refused push, ends it too.
+2. Attach `memory.db` to the signed-in `(relay, user)`. The first account seeds every eligible
+   row. **Another account detaches every row**: rows keep the account they belonged to and are
+   never pushed to the new one, until the person chooses "Copy my memory into this account"
+   (Settings → Sync), which makes them never-synced rows of the new account and seeds them.
+3. Keys, through `rein-vault`: open wraps from computers the person confirmed (`TrustedPeers` reads
+   MCP sync's trust decisions: a computer counts only while rein-connect lists it with the key the
+   person compared); claim the account's first key when the relay lists none; rotate after a
+   computer left the account's device list; wrap every held epoch for confirmed computers that lack
+   it. A new epoch-1 key id means the vault was reset: every row of the account becomes
+   never-synced again, the cursor starts over, and everything is seeded. Without epoch 1's key
+   nothing syncs: the computer shows **Waiting for a trusted computer to share the key** and its
+   changes wait.
+4. Pull pages of 500 after the cursor. Each page is applied in one `BEGIN IMMEDIATE` transaction
+   with the outbox triggers off: open (a record that does not open goes to `vault_bad`; the cursor
+   moves past it, and it is pulled again when a key arrives) → never apply `rev ≤ sync_rev` (of the
+   row or its tombstone) → the secret check → merge with a pending local edit → write the row, its
+   base (`sync_json` / `sync_base_json`, the canonical payload of that revision) and a revision row
+   whose actor is another computer and names no thread → advance the cursor. A note's
+   `updated_at` is stored **as sent**, never the apply time, so WP01's 7-day rule reads the time of
+   the edit; a pulled change counts as another thread lineage's. The cursor never goes back, even
+   if rein-connect does.
+5. Prepare the outbox (≤256 rows), seal each (`rid` from epoch 1's index key, a new UUIDv7 edit
+   id, the current epoch) and push in chunks under 4 MiB. Accepted: the row is synced at that
+   revision with the pushed payload as its base, and leaves the outbox unless it changed again
+   meanwhile (`gen`). Stale: pull and merge, then push again (up to 6 passes a round). `old_epoch`:
+   take the newer key and push again.
+
+Triggers: a local change (the outbox's row count and generations, checked every 2 s while sync
+runs, 2 s debounce), `SyncChanged{kind: vault}`, a sign-in, and every 5 minutes. Offline, the task
+backs off from 30 s to 10 minutes.
+
+### Secrets on push and pull
+
+- **Push** (DESIGN §4.6 path 6): every kind, instruction layers included, goes through `detect`
+  plus the live secret values (secret-card values, 1Password values, rein's tokens). A hit is
+  `held_secret`: never sealed, listed in Settings → Sync by kind (never value), and checked again
+  every round, so removing the value lets it go. A record too large to seal is held the same way.
+- **Pull** (path 7): a record that matches is **quarantined** in `vault_quarantine` with its
+  revision (so the revision is never applied again and a local edit pushes on top of it). It is
+  never written as a note or layer, so it is never injected or returned by a tool; Settings → Sync
+  lists it for review. A title that is itself the secret is not shown.
+
+### Merge (`vault_merge.rs`, pure)
+
+| Field | Rule |
+|---|---|
+| title + body + kind (one unit) | One side changed: take it. Both changed differently: theirs stays, ours becomes a **proposed change** of the head under Needs review on the computer that lost (a person's edit beats an agent's, and then theirs is the proposal). Agent-vs-agent siblings with word Jaccard ≥ 0.9 are dropped as duplicates |
+| tags | 3-way set merge |
+| status, pinned, accepted, superseded by, conflicts with | per field; both changed: person over agent, then theirs |
+| `last_used_at` | the later |
+| `valid_to` | the earlier |
+| scope or project | theirs; a move of ours becomes the proposal |
+| delete vs edit (one record id) | an agent's edit stays deleted; a person's edit restores the note; when the person had deleted it, the deleting computer says "“…” came back because it was edited on <computer>" |
+| identical creates (different ids, one text, one scope) | the lower id survives; the other is superseded by it, on every computer |
+| instruction layer | prose is never merged: theirs is in use and ours is kept as a **conflicted draft** (`prompt_layer_drafts`), shown in the Instructions editor beside the text in use with **Use mine** (saved through the editor's checks; it syncs as the next revision) and **Keep theirs**. `inherit_global` merges per field |
+| project record | roots and remotes are unions, the rest per field; two alias targets keep the lower id. On apply, WP08's winner function (`min(created_at, project_id)`) runs over every project sharing a root with the record **before** its roots are inserted (`memory_project_roots.root` is a primary key), for every incoming record; a project that becomes another's alias goes out as one edit |
+
+A merged head that only repeats theirs keeps their `updated_at`, so losing a race never makes a
+note look recently edited and never pushes again. A property test runs random interleavings of
+edits, deletes, pushes and pulls on three computers and checks they all end with the relay's
+records.
+
+### Settings
+
+- **Labs → Sync memory and instructions (end-to-end encrypted)**: the account's switch (only an
+  app a person signed in to may turn it). Notes sync on computers where memory is on; layers and
+  project records sync either way.
+- **Settings → Sync** (each computer under All computers): the state, "N changes waiting to sync",
+  this computer's key fingerprint, the computers to trust ("Trust <name> with end-to-end data (MCP
+  secrets, memory, instructions)?", one decision with MCP sync's, answered in the app on the
+  computer itself), held and quarantined records with reasons, records that did not open, rows of
+  another account with "Copy my memory into this account", and restore notices.
+- While sync is on, Settings → Instructions edits the layers once instead of per computer
+  (DL-40): they are the same everywhere.
+
+### Tests
+
+`crates/rein-memory/src/vault/tests.rs` runs the engine against an in-process compare-and-swap
+relay: E1–E7, delete vs edit in both push orders, a crash between push and answer, the delete
+replay guard and undelete base, `updated_at` kept as sent, seeding (phase-1 rows, a `local_only`
+flip, a folder moved onto a repository), a layer holding a live secret, a pulled secret, account
+switch and copy-in, an unopenable record, 1,200 records in pages, and a vault reset.
+`vault_codec.rs` holds the golden record and the refusal of every never-synced class;
+`vault_merge.rs` the merge rules and the three-computer property test;
+`crates/rein-daemon/src/vault/worker/tests.rs` the task with real sealing and key wraps against a
+fake rein-connect (two trusted computers; a new computer that waits for the key until trusted;
+the switch off).

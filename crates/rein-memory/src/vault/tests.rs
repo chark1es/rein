@@ -818,3 +818,23 @@ async fn a_large_pull_pages_and_replays_idempotently() {
     assert_eq!(count(&b, "SELECT COUNT(*) FROM memory_revisions").await, 1200);
     assert_eq!(waiting(&b).await, 0);
 }
+
+/// A vault reset on rein-connect (another epoch-1 key id): everything here
+/// is unsynced again and goes out as creates.
+#[tokio::test]
+async fn a_vault_reset_seeds_everything_again() {
+    let a = machine().await;
+    let relay = &mut Relay::default();
+    a.insert(note(MemoryScopeKind::Global, "global", "A", "one", true), &Actor::User, "t")
+        .await
+        .unwrap();
+    assert!(!a.vault_key_seen(ACCOUNT, "key-1", Seed::All).await.unwrap());
+    sync(&a, relay, "dev_a").await;
+    assert_eq!(waiting(&a).await, 0);
+    assert!(!a.vault_key_seen(ACCOUNT, "key-1", Seed::All).await.unwrap());
+    assert!(a.vault_key_seen(ACCOUNT, "key-2", Seed::All).await.unwrap());
+    assert_eq!(waiting(&a).await, 1);
+    assert_eq!(a.vault_cursor(ACCOUNT).await.unwrap(), 0);
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    assert_eq!(out[0].base_rev, 0);
+}

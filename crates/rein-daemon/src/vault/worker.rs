@@ -495,7 +495,25 @@ impl VaultService {
                 .keys,
         );
         // Record ids use epoch 1's index key: without it nothing can sync.
-        Ok(ring.get(1).is_some().then_some(ring))
+        let Some(first) = ring.get(1) else {
+            return Ok(None);
+        };
+        // Another epoch-1 key than before: the vault was reset on
+        // rein-connect. Everything here is unsynced again and seeded.
+        let seed = if (self.memory_on)() {
+            Seed::All
+        } else {
+            Seed::Layers
+        };
+        if self
+            .store
+            .vault_key_seen(label, &first.key_id_b64(), seed)
+            .await
+            .map_err(local)?
+        {
+            tracing::info!("the vault was reset on rein-connect: syncing everything again");
+        }
+        Ok(Some(ring))
     }
 
     async fn pull(

@@ -27,8 +27,35 @@ Memories saved before it was turned off stay until you delete them.
 ## Where memory lives
 
 Everything is in `memory.db` in the daemon's data directory (SQLite, WAL), separate from the
-thread journal, plus `memory-settings.json` for the settings. Nothing is uploaded: a memory leaves
-the machine only inside a turn, as part of what the harness sends its model provider.
+thread journal, plus `memory-settings.json` for the settings. Without vault sync nothing is
+uploaded: a memory leaves the machine only inside a turn, as part of what the harness sends its
+model provider.
+
+### Sync between computers (ADR-249)
+
+With Settings → Labs → **Sync memory and instructions (end-to-end encrypted)** on for the account,
+notes, the project records they are filed under and the instruction layers sync between the
+computers the person trusts, sealed under a key rein-connect never holds (`docs/sync-vault.md`).
+Notes sync only on computers where memory is on. What changes:
+
+- Every write of a note enqueues it in `vault_outbox` in its own transaction (triggers in
+  `0007_vault.sql`), deletes included; nothing is lost offline.
+- A delete travels as the same record marked deleted. A pulled delete removes the note and writes
+  a tombstone, so an agent that remembers the same text later is refused on every computer. The
+  tombstone keeps the record's sync state, so an older revision replayed later never brings the
+  note back.
+- A pulled note keeps the `updated_at` it was sent with, and its revision row names no thread, so
+  the 7-day lineage rule treats a change from another computer as another lineage's, dated when it
+  was made.
+- Two prose edits of one note on two computers: the one rein-connect took first stays, and the
+  other becomes a proposed change of it under **Needs review** on the computer that lost. An
+  agent's edit never brings back a note the person deleted; a person's edit does.
+- Two computers that wrote the same note apart keep the one with the lower id.
+- A pulled note that looks like it holds a credential is never written as a note; Settings → Sync
+  lists it for review. A note that holds one is never sent.
+- `local_only` notes, legacy thread notes, notes of `path:` projects and proposals never sync, and
+  neither do anchors, search text, counters, injections, revisions or evidence. Turning
+  `local_only` off, or moving notes onto a repository project, sends them.
 
 Writes go one at a time. Each one takes SQLite's write lock as it starts (`BEGIN IMMEDIATE`), so
 a write that finds the lock held, by a write that just failed and is still being rolled back or by
