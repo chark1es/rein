@@ -103,6 +103,10 @@ pub enum PutOutcome {
     /// The layer moved on since the editor read it; nothing was written.
     /// `None` when the editor expected a row that is gone.
     Stale(Option<LayerRow>),
+    /// "Use mine" on a draft whose stored text the secret check flags now
+    /// (a value registered after it was kept): nothing was written and the
+    /// draft is kept (final council round 3, N2).
+    Held(rein_core::secrets::SecretKind),
 }
 
 /// The layer store, over a [`MemoryStore`]'s database.
@@ -277,9 +281,22 @@ impl LayerStore {
             return Ok(PutOutcome::Stale(current));
         }
         if let Some(draft) = draft {
-            if !crate::vault::draft_is(&mut tx, &id.as_key(), draft).await? {
+            // The draft the person chose, as stored, while it and the layer
+            // it competes with are the signed-in account's (round 3, N1).
+            let kept = crate::vault::attached_draft(&mut tx, &id.as_key(), Some(draft)).await?;
+            let Some(kept) = kept else {
                 tx.commit_bookkeeping().await?;
                 return Ok(PutOutcome::Stale(current));
+            };
+            // The stored text passes the secret check in this transaction
+            // (round 3, N2): a value registered after the draft was shown
+            // masked the text the caller sends, and saving that would drop
+            // the real draft for a text the person never chose. Refused,
+            // nothing written, the draft kept.
+            let live = tx.live.clone();
+            if let Some(kind) = rein_core::secrets::check(&kept.body, live.as_ref()) {
+                tx.commit_bookkeeping().await?;
+                return Ok(PutOutcome::Held(kind));
             }
             crate::vault::drop_draft_in(&mut tx, &id.as_key(), draft).await?;
         }

@@ -1855,7 +1855,10 @@ async fn a_held_layer_edit_stays_in_place_and_is_never_copied() {
     );
     assert_eq!(notes_titled(&a, "Editor").await, 1, "the page applied");
     assert_eq!(a.vault_cursor(ACCOUNT).await.unwrap(), relay.seq);
-    // The secret removed: the edit goes out on the peer's revision.
+    // The secret removed (round 3, N4 / opus P2-3): the edit is merged with
+    // the peer's on the base it was made on, like any pending edit. Both
+    // changed the prose, so the peer's text stays in use, this computer's
+    // is the draft, and nothing goes out over the peer's edit.
     let revision = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
     la.put(
         &LayerId::Global,
@@ -1871,9 +1874,98 @@ async fn a_held_layer_edit_stays_in_place_and_is_never_copied() {
     sync(&a, relay, "dev_a").await;
     assert_eq!(relay.stale, stale);
     let slot = &relay.slots[&("prompt".to_owned(), codec::prompt_logical_id("global"))];
-    assert_eq!(slot.rev, peer_rev + 1);
-    let pushed = codec::decode_prompt(&slot.plaintext).unwrap();
-    assert_eq!(pushed.body, "Use pnpm. Ask for staging access.");
+    assert_eq!(slot.rev, peer_rev, "nothing went over the peer's edit");
+    assert_eq!(
+        codec::decode_prompt(&slot.plaintext).unwrap().body,
+        "Use bun."
+    );
+    assert_eq!(
+        la.get(&LayerId::Global).await.unwrap().unwrap().body,
+        "Use bun."
+    );
+    assert_eq!(
+        a.vault_draft("global").await.unwrap().unwrap().body,
+        "Use pnpm. Ask for staging access."
+    );
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_unmerged").await, 0);
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_held").await, 0);
+    assert_eq!(waiting(&a).await, 0);
+}
+
+/// Round 3 N4: an edit held for a secret is saved again without it, and the
+/// other computer's edit arrives before the push. The hold is obsolete: the
+/// clean edit merges like any pending edit, so the other computer's text
+/// stays in use and this computer's is offered as the draft; nothing is
+/// pushed over it.
+#[tokio::test]
+async fn a_cleaned_held_layer_edit_goes_through_conflict_review() {
+    let (a, b) = (machine().await, machine().await);
+    let relay = &mut Relay::default();
+    let (la, lb) = (LayerStore::new(a.clone()), LayerStore::new(b.clone()));
+    la.put(&LayerId::Global, "Use pnpm.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    sync(&b, relay, "dev_b").await;
+    let value = ["correct", "horse", "battery", "45"].join("-");
+    a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
+    let revision = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    la.put(
+        &LayerId::Global,
+        &format!("Use pnpm. Staging uses {value}."),
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_held").await, 1);
+    // The person removes the value; the hold is now obsolete.
+    let revision = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    la.put(
+        &LayerId::Global,
+        "Use pnpm. Ask ops for staging.",
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let revision = lb.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    lb.put(
+        &LayerId::Global,
+        "Use bun.",
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    sync(&b, relay, "dev_b").await;
+    let key = ("prompt".to_owned(), codec::prompt_logical_id("global"));
+    let peer_rev = relay.slots[&key].rev;
+    // Pull before push, as the worker runs a round.
+    sync(&a, relay, "dev_a").await;
+    assert_eq!(relay.slots[&key].rev, peer_rev, "never pushed over Y");
+    assert_eq!(
+        codec::decode_prompt(&relay.slots[&key].plaintext)
+            .unwrap()
+            .body,
+        "Use bun."
+    );
+    assert_eq!(
+        la.get(&LayerId::Global).await.unwrap().unwrap().body,
+        "Use bun."
+    );
+    assert_eq!(
+        a.vault_draft("global").await.unwrap().unwrap().body,
+        "Use pnpm. Ask ops for staging."
+    );
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_held").await, 0);
 }
 
 async fn notes_titled(store: &MemoryStore, title: &str) -> i64 {
@@ -2597,4 +2689,266 @@ async fn replay_requests_are_consumed_with_the_cursor_reset() {
     assert!(a.vault_keys_seen(ACCOUNT, &two).await.unwrap());
     assert_eq!(a.vault_cursor(ACCOUNT).await.unwrap(), 0);
     assert!(!a.vault_keys_seen(OTHER, &[]).await.unwrap());
+}
+
+async fn set_layer_owner(store: &MemoryStore, owner: Option<&str>) {
+    sqlx::query("UPDATE prompt_layers SET vault_account = ? WHERE layer_id = 'global'")
+        .bind(owner)
+        .execute(store.pool())
+        .await
+        .unwrap();
+}
+
+/// Round 3 N1: a draft is decided on only while the layer it competes with
+/// is the signed-in account's. While another account's row occupies the
+/// slot (its pull replaced the shared row and this account's first pull has
+/// not come back yet), the draft is not shown, "Use mine" saves nothing over
+/// that row (it would be queued for the other account's vault), and "Keep
+/// theirs" forgets nothing; once the row is this account's again, it is.
+#[tokio::test]
+async fn a_draft_is_never_decided_over_another_accounts_layer() {
+    let a = machine().await;
+    let la = LayerStore::new(a.clone());
+    la.put(&LayerId::Global, "Theirs.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    keep_test_draft(&a, "Mine.", 3).await;
+    let shown = a.vault_draft("global").await.unwrap().unwrap();
+    set_layer_owner(&a, Some(OTHER)).await;
+    assert!(a.vault_draft("global").await.unwrap().is_none());
+    let outcome = la
+        .put_draft(
+            &LayerId::Global,
+            &shown.body,
+            true,
+            1,
+            "person",
+            Utc::now(),
+            shown.draft_id,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PutOutcome::Stale(_)));
+    assert_eq!(
+        la.get(&LayerId::Global).await.unwrap().unwrap().body,
+        "Theirs."
+    );
+    assert!(
+        !a.vault_discard_draft("global", shown.draft_id, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM prompt_layer_drafts").await,
+        1
+    );
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_parked").await, 0);
+    // This account's row again: the same draft is decided on.
+    set_layer_owner(&a, Some(ACCOUNT)).await;
+    let again = a.vault_draft("global").await.unwrap().unwrap();
+    assert_eq!(again.draft_id, shown.draft_id);
+    let outcome = la
+        .put_draft(
+            &LayerId::Global,
+            &again.body,
+            true,
+            1,
+            "person",
+            Utc::now(),
+            again.draft_id,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PutOutcome::Saved(_)));
+    assert_eq!(
+        la.get(&LayerId::Global).await.unwrap().unwrap().body,
+        "Mine."
+    );
+}
+
+/// Round 3 N2: a value registered after a draft was shown masks the text the
+/// draft read returns, under the same draft id. "Use mine" checks the stored
+/// draft in its write transaction: refused by kind, nothing saved, the real
+/// draft kept (never replaced by its masked display text).
+#[tokio::test]
+async fn use_mine_never_saves_a_draft_masked_after_it_was_shown() {
+    let a = machine().await;
+    let la = LayerStore::new(a.clone());
+    la.put(&LayerId::Global, "Theirs.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    let value = ["correct", "horse", "battery", "46"].join("-");
+    let mine_text = format!("Mine: staging uses {value}.");
+    keep_test_draft(&a, &mine_text, 3).await;
+    let shown = a.vault_draft("global").await.unwrap().unwrap();
+    assert_eq!(shown.body, mine_text);
+    a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
+    let masked = a.vault_draft("global").await.unwrap().unwrap();
+    assert_eq!(masked.draft_id, shown.draft_id);
+    assert!(!masked.body.contains(&value));
+    let history = "SELECT COUNT(*) FROM prompt_layer_revisions WHERE layer_id = 'global'";
+    let revisions = count(&a, history).await;
+    // What the handler sends: the display text it read again.
+    let outcome = la
+        .put_draft(
+            &LayerId::Global,
+            &masked.body,
+            true,
+            1,
+            "person",
+            Utc::now(),
+            masked.draft_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, PutOutcome::Held(SecretKind::LiveValue));
+    assert_eq!(
+        la.get(&LayerId::Global).await.unwrap().unwrap().body,
+        "Theirs."
+    );
+    assert_eq!(count(&a, history).await, revisions);
+    let kept: String = sqlx::query_scalar("SELECT body FROM prompt_layer_drafts")
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, mine_text, "the real draft is kept");
+}
+
+/// Round 3 N3: a layer edit parked clean under A, a value in it registered
+/// while B is signed in. Signing in to A again writes nothing of it (no
+/// layer row, revision or draft gains the value) and lists it as held; A's
+/// own record still arrives. Once the value is no longer secret, the parked
+/// edit comes back as A's pending edit and goes out on A's revision.
+#[tokio::test]
+async fn a_parked_layer_holding_a_new_secret_stays_parked() {
+    let a = machine().await;
+    let la = LayerStore::new(a.clone());
+    let (relay_a, relay_b) = (&mut Relay::default(), &mut Relay::default());
+    la.put(&LayerId::Global, "A0.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
+    relay_b.put(
+        VaultKind::Prompt,
+        &codec::prompt_logical_id("global"),
+        false,
+        layer_record("B0."),
+    );
+    let value = ["correct", "horse", "battery", "47"].join("-");
+    let parked_text = format!("A0. Staging uses {value}.");
+    let revision = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    la.put(
+        &LayerId::Global,
+        &parked_text,
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    a.vault_attach(OTHER, Seed::All).await.unwrap();
+    sync_as(&a, relay_b, "dev_a", OTHER).await;
+    assert_eq!(la.get(&LayerId::Global).await.unwrap().unwrap().body, "B0.");
+    let parked = format!("SELECT COUNT(*) FROM vault_parked WHERE payload_json LIKE '%{value}%'");
+    assert_eq!(count(&a, &parked).await, 1);
+    a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
+    let copies = format!(
+        "SELECT (SELECT COUNT(*) FROM prompt_layers WHERE body LIKE '%{value}%') \
+         + (SELECT COUNT(*) FROM prompt_layer_revisions WHERE body LIKE '%{value}%') \
+         + (SELECT COUNT(*) FROM prompt_layer_drafts WHERE body LIKE '%{value}%')"
+    );
+    // The one revision the person saved before it was parked.
+    let before = count(&a, &copies).await;
+    a.vault_attach(ACCOUNT, Seed::All).await.unwrap();
+    sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
+    assert_eq!(count(&a, &copies).await, before, "no new copy");
+    assert_eq!(count(&a, &parked).await, 1, "kept parked");
+    assert_eq!(la.get(&LayerId::Global).await.unwrap().unwrap().body, "A0.");
+    let key = ("prompt".to_owned(), codec::prompt_logical_id("global"));
+    assert_eq!(relay_a.slots[&key].rev, 1, "nothing pushed");
+    let held = a.vault_counts(Some(ACCOUNT), true).await.unwrap().held;
+    assert!(
+        held.iter()
+            .any(|item| item.kind == VaultKind::Prompt && item.logical_id == "global")
+    );
+    // The value is no longer secret: the next round brings the edit back on
+    // A's revision.
+    a.set_live_secrets(Arc::new(Values(Vec::new())));
+    let stale = relay_a.stale;
+    sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
+    assert_eq!(relay_a.stale, stale);
+    assert_eq!(relay_a.slots[&key].rev, 2);
+    assert_eq!(
+        codec::decode_prompt(&relay_a.slots[&key].plaintext)
+            .unwrap()
+            .body,
+        parked_text
+    );
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_parked").await, 0);
+}
+
+async fn project_row(store: &MemoryStore, id: &str) -> (String, i64) {
+    sqlx::query_as(
+        "SELECT remotes_json, revision FROM memory_project_registry WHERE project_id = ?",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// Round 3 C6: a checkout of A's repository opened while B is signed in,
+/// with B's own private remote and a second root: the resolver plans over
+/// B's projects only, so A's row gains no remote, root or revision, nothing
+/// is queued, and signing in to A again sends nothing of B's to A's vault.
+#[tokio::test]
+async fn a_checkout_seen_on_another_account_never_writes_the_first_accounts_project() {
+    use crate::project::Sighting;
+    let a = machine().await;
+    let (relay_a, relay_b) = (&mut Relay::default(), &mut Relay::default());
+    let roots = [root('a')];
+    let key = a
+        .assign_project(&Sighting {
+            anchor: "anchor-a",
+            roots: &roots,
+            remote: Some("github.com/acme/private"),
+            display_name: "rein",
+        })
+        .await
+        .unwrap();
+    assert_eq!(key, git('a'));
+    sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
+    let project = ("project".to_owned(), git('a'));
+    let pushed = relay_a.slots[&project].rev;
+    let before = project_row(&a, &git('a')).await;
+    a.vault_attach(OTHER, Seed::All).await.unwrap();
+    let roots = [root('a'), root('b')];
+    let seen = a
+        .assign_project(&Sighting {
+            anchor: "anchor-b",
+            roots: &roots,
+            remote: Some("github.com/bee/secret-fork"),
+            display_name: "rein",
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, git('a'), "the same repository");
+    assert_eq!(project_row(&a, &git('a')).await, before, "A's row untouched");
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM memory_project_roots").await,
+        1
+    );
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM vault_outbox WHERE kind = 'project'").await,
+        0
+    );
+    sync_as(&a, relay_b, "dev_a", OTHER).await;
+    assert!(relay_b.slots.is_empty(), "nothing of A's reached B");
+    a.vault_attach(ACCOUNT, Seed::All).await.unwrap();
+    sync_as(&a, relay_a, "dev_a", ACCOUNT).await;
+    assert_eq!(relay_a.slots[&project].rev, pushed, "nothing of B's reached A");
+    let record = codec::decode_project(&relay_a.slots[&project].plaintext).unwrap();
+    assert!(!record.remotes.iter().any(|remote| remote.contains("bee")));
+    assert_eq!(project_row(&a, &git('a')).await, before);
 }

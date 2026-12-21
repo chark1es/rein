@@ -1071,9 +1071,29 @@ async fn load_hints(conn: &mut SqliteConnection) -> Result<Vec<(HintKey, bool)>,
 }
 
 /// What the resolver read, for [`plan`].
+///
+/// **One ownership rule** (final council round 3, C6): the resolver plans
+/// over the signed-in vault account's projects only (its rows and the rows
+/// never synced with any account), exactly as a pull does
+/// ([`load_registry_of`], [`roots_owned_elsewhere`]). A project row of
+/// another account is never written by a local sighting: no root, remote,
+/// alias or revision of it changes here, so nothing of this account's
+/// checkout is queued under the other account (or sent to it later). A
+/// checkout whose roots only another account's projects own resolves to
+/// that project's key and records nothing until the person copies the
+/// memory into this account.
 struct Snapshot {
+    /// This account's projects.
     registry: Registry,
+    /// Every project (another account's too): only for the key a checkout
+    /// that this account does not own resolves to.
+    all: Registry,
+    /// The sighting's roots this account's projects own.
     owners: HashMap<String, String>,
+    /// The sighting's roots another account's projects own.
+    foreign_owners: HashMap<String, String>,
+    /// The project ids another account owns.
+    foreign: BTreeSet<String>,
     /// The projects this checkout was bound to, newest binding first.
     bindings: Vec<String>,
     hints: BTreeSet<HintKey>,
@@ -1084,8 +1104,39 @@ impl Snapshot {
         conn: &mut SqliteConnection,
         sighting: &Sighting<'_>,
     ) -> Result<Self, MemoryError> {
-        let registry = load_registry(conn).await?;
-        let owners = root_owners(conn, sighting.roots).await?;
+        let account: Option<String> =
+            sqlx::query_scalar("SELECT value FROM memory_meta WHERE key = ?")
+                .bind(crate::vault::ACCOUNT_KEY)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(store_error)?;
+        let all = load_registry(conn).await?;
+        let foreign: BTreeSet<String> = match &account {
+            Some(account) => sqlx::query_scalar(
+                "SELECT project_id FROM memory_project_registry \
+                 WHERE vault_account IS NOT NULL AND vault_account <> ?",
+            )
+            .bind(account)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .collect(),
+            None => BTreeSet::new(),
+        };
+        let registry = Registry {
+            rows: all
+                .rows
+                .iter()
+                .filter(|(id, _)| !foreign.contains(*id))
+                .map(|(id, row)| (id.clone(), row.clone()))
+                .collect(),
+        };
+        let (foreign_owners, owners): (HashMap<String, String>, HashMap<String, String>) =
+            root_owners(conn, sighting.roots)
+                .await?
+                .into_iter()
+                .partition(|(_, project)| foreign.contains(project));
         let bindings: Vec<String> = sqlx::query_scalar(
             "SELECT project_id FROM memory_bindings WHERE anchor = ? \
              ORDER BY bound_at DESC, rowid DESC",
@@ -1101,7 +1152,10 @@ impl Snapshot {
             .collect();
         Ok(Self {
             registry,
+            all,
             owners,
+            foreign_owners,
+            foreign,
             bindings,
             hints,
         })
@@ -1174,12 +1228,36 @@ fn plan(snap: &Snapshot, sighting: &Sighting<'_>) -> (String, Vec<Write>) {
         .filter_map(|root| snap.owners.get(root))
         .map(|owner| registry.head(owner))
         .collect();
+    // Roots another account's projects own are neither this account's nor
+    // free to record (C6).
     let unowned: Vec<String> = sighting
         .roots
         .iter()
-        .filter(|root| !snap.owners.contains_key(*root))
+        .filter(|root| {
+            !snap.owners.contains_key(*root) && !snap.foreign_owners.contains_key(*root)
+        })
         .cloned()
         .collect();
+    // Only another account's projects know this checkout (or its first
+    // key is another account's row): it is that project, and nothing is
+    // recorded here until the memory is copied into this account (C6).
+    if heads.is_empty() {
+        let first_key = format!("git:{}", sighting.roots[0]);
+        let foreign_head = sighting
+            .roots
+            .iter()
+            .filter_map(|root| snap.foreign_owners.get(root))
+            .map(|owner| snap.all.head(owner))
+            .min_by(|a, b| snap.all.rank(a).cmp(&snap.all.rank(b)))
+            .or_else(|| {
+                snap.foreign
+                    .contains(&first_key)
+                    .then(|| snap.all.head(&first_key))
+            });
+        if let Some(key) = foreign_head {
+            return (key, Vec::new());
+        }
+    }
     // The newest binding whose project is still among the checkout's: a
     // binding to another root set (an orphan branch) never replaces it.
     let sticky = snap
