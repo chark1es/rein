@@ -511,6 +511,9 @@ struct SharedState {
     /// The next turn carries the instruction set: the first after a spawn,
     /// and the first after the conversation compacted (ADR-244).
     instructions_due: bool,
+    /// The daemon's live-secret check, which a capacity retry asks before
+    /// it repeats a held set (council A2).
+    instruction_guard: Option<crate::InstructionGuard>,
 }
 
 impl SharedState {
@@ -532,6 +535,7 @@ impl SharedState {
             held_steers: capacity::HeldSteers::default(),
             sent_turn: None,
             instructions_due: false,
+            instruction_guard: None,
         }
     }
 }
@@ -907,9 +911,14 @@ impl CodexSession {
                     target: "rein_harness::codex",
                     "codex refused additionalContext; the instructions go in the message"
                 );
-                if let Some(channel) = self.channel.as_mut() {
-                    channel.refuse(&mut params);
-                }
+                // The block is checked once more before it goes in the
+                // message (council A2): one that holds a value registered
+                // since the refused request was built stays out, and nothing
+                // is reported as delivered.
+                let inband = self
+                    .channel
+                    .as_mut()
+                    .is_some_and(|channel| channel.refuse(&mut params));
                 // A capacity retry (ADR-212) repeats these settings: never
                 // with the field this Codex just refused.
                 {
@@ -919,7 +928,7 @@ impl CodexSession {
                     }
                 }
                 let result = self.request("turn/start", params).await?;
-                (result, Some(InstructionsVia::Inband))
+                (result, inband.then_some(InstructionsVia::Inband))
             }
             Err(error) => return Err(error),
         };
@@ -1213,11 +1222,20 @@ impl HarnessSession for CodexSession {
         // compaction reported while the turn runs makes the next one due.
         let due =
             self.channel.is_some() && std::mem::take(&mut lock(&self.shared).instructions_due);
+        // Built here, at the write: a block that holds a value rein holds
+        // now is withheld (council A2), and the set stays due for the clean
+        // block the daemon hands over before the next prompt.
         let entries = self
             .channel
             .as_ref()
             .filter(|_| due)
             .and_then(CodexChannel::entries);
+        if due
+            && entries.is_none()
+            && self.channel.as_ref().is_some_and(CodexChannel::applied)
+        {
+            lock(&self.shared).instructions_due = true;
+        }
         if let Some(entries) = &entries {
             params["additionalContext"] = Value::Object(entries.clone());
         }
@@ -1242,7 +1260,8 @@ impl HarnessSession for CodexSession {
                 if shared.state == AgentState::Thinking {
                     shared.state = before;
                 }
-                // The set did not reach a started turn; the next one carries it.
+                // The set did not reach a started turn; the next one carries
+                // it, and nothing was reported as delivered (council A5).
                 if due {
                     shared.instructions_due = true;
                 }
@@ -1285,17 +1304,30 @@ impl HarnessSession for CodexSession {
         self.instruction_channel_applied()
     }
 
-    async fn refresh_instructions(&mut self, block: &crate::StableInstructions) -> bool {
+    async fn refresh_instructions(
+        &mut self,
+        block: &crate::StableInstructions,
+    ) -> crate::InstructionRefresh {
         let Some(channel) = self.channel.as_mut() else {
-            return false;
+            return crate::InstructionRefresh::Unchanged;
         };
         if !channel.refresh(block) {
-            return false;
+            return crate::InstructionRefresh::Unchanged;
         }
         // A changed set goes with the next turn (WP05), and is restored as
-        // due when that turn does not start.
+        // due when that turn does not start. It is only staged: a `/compact`
+        // carries no set, a turn can fail to start or its write be
+        // cancelled, so the delivery is reported by `start_turn` once a
+        // turn that carries it is accepted (council A5).
         lock(&self.shared).instructions_due = true;
-        true
+        crate::InstructionRefresh::Staged
+    }
+
+    fn guard_instructions(&mut self, guard: crate::InstructionGuard) {
+        if let Some(channel) = self.channel.as_mut() {
+            channel.guard(guard.clone());
+        }
+        lock(&self.shared).instruction_guard = Some(guard);
     }
 
     /// The native turn holding the last message rein sent: the one a rewind

@@ -130,7 +130,13 @@ once, an unchanged OpenCode entry adds nothing, Antigravity's resume value is a 
 next plain message then carries one `<rein_instructions_update>`. Before every prompt the daemon
 hands the live session the current block (`refresh_instructions`), so a set re-sent after a
 compaction or in a refusal's re-send is never one that was since edited, deleted or found to hold a
-secret; a channel that took a changed block that way puts the conversation on it. A generic ACP
+secret. OpenCode's entry puts the conversation on a changed block at once; Codex only stages it, and
+the conversation is recorded on it when the turn that carried it is accepted (a `/compact`, a failed
+start or a restart in between changes nothing). Every write of a block is checked against the values
+rein holds at that moment: the daemon checks again under the session lock and at the message write,
+and Codex asks the same check (`guard_instructions`) when it builds a due set, before a refusal's
+re-send and before a capacity retry; a flagged block is withheld and the next prompt carries a clean
+one. A generic ACP
 agent that can neither load nor resume opens a new conversation on every restart
 (`opened_new_conversation()`), so its delivery record starts over and its first plain message
 carries the block again. Each adapter reports what it delivered by itself with

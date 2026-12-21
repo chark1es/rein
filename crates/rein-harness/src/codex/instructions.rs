@@ -15,10 +15,11 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
-use crate::StableInstructions;
 use crate::instruction_channel::{
-    CODEX_MIN_VERSION, codex_entries, codex_refused_context, inband, inband_update, with_prompt,
+    CODEX_ENTRY_PREFIX, CODEX_MIN_VERSION, codex_entries, codex_refused_context, inband,
+    inband_update, with_prompt,
 };
+use crate::{InstructionGuard, StableInstructions};
 
 /// The Codex installs (path and version) that refused `additionalContext`
 /// in this process. Their later sessions use no channel, so the daemon's
@@ -47,6 +48,9 @@ pub(super) struct CodexChannel {
     resumed: bool,
     /// Codex refused the field; the block went in a message instead.
     refused: bool,
+    /// The daemon's live-secret check, asked at every write of the block
+    /// (council A2). `None` until the daemon hands one over (tests).
+    guard: Option<InstructionGuard>,
 }
 
 impl CodexChannel {
@@ -68,7 +72,25 @@ impl CodexChannel {
             install: (path.to_path_buf(), version.to_owned()),
             resumed,
             refused: false,
+            guard: None,
         })
+    }
+
+    /// Takes the daemon's live-secret check (council A2).
+    pub(super) fn guard(&mut self, guard: InstructionGuard) {
+        self.guard = Some(guard);
+    }
+
+    /// Whether the block may be written now: it holds no value rein holds
+    /// at this moment. Asked at the write itself, so a value registered
+    /// after the block was composed or handed over (while the turn waited
+    /// for a checkpoint, a snapshot or a grant) never goes out; the
+    /// daemon's next composition leaves it out and hands over a clean block.
+    pub(super) fn sendable(&self) -> bool {
+        !self
+            .guard
+            .as_ref()
+            .is_some_and(|guard| guard.holds_secret(&self.block.text))
     }
 
     /// Whether the channel still carries the block.
@@ -99,9 +121,11 @@ impl CodexChannel {
         true
     }
 
-    /// The `additionalContext` map for a turn that is due one.
+    /// The `additionalContext` map for a turn that is due one, or `None`
+    /// when the channel is off or the block holds a live secret now
+    /// ([`Self::sendable`]): the field is withheld and the set stays due.
     pub(super) fn entries(&self) -> Option<Map<String, Value>> {
-        (!self.refused).then(|| codex_entries(&self.block.text))
+        (!self.refused && self.sendable()).then(|| codex_entries(&self.block.text))
     }
 
     /// Whether `message` (a failed `turn/start`) is Codex refusing the field.
@@ -115,7 +139,12 @@ impl CodexChannel {
     /// `additionalContext`, and the block in front of the first text input.
     /// A resumed conversation may hold an earlier rein block, so it gets the
     /// update form, which says it replaces it.
-    pub(super) fn refuse(&mut self, params: &mut Value) {
+    ///
+    /// The block is checked against the live secrets once more first (council
+    /// A2): one that holds a value registered since the refused request was
+    /// built is not put in the message, and the turn goes without it.
+    /// Answers whether the block went in.
+    pub(super) fn refuse(&mut self, params: &mut Value) -> bool {
         self.refused = true;
         refusing_installs()
             .lock()
@@ -124,13 +153,49 @@ impl CodexChannel {
         if let Some(fields) = params.as_object_mut() {
             fields.remove("additionalContext");
         }
+        if !self.sendable() {
+            return false;
+        }
         let block = if self.resumed {
             inband_update(&self.block.text, &self.block.fp)
         } else {
             inband(&self.block.text)
         };
         prepend_text(params, &block);
+        true
     }
+}
+
+/// The instruction text a `turn/start`'s `additionalContext` carries, its
+/// entries joined in order, or `None` when it carries none.
+fn context_text(params: &Value) -> Option<String> {
+    let entries = params.get("additionalContext")?.as_object()?;
+    let mut ordered: Vec<(usize, &str)> = entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let index = key.strip_prefix(CODEX_ENTRY_PREFIX)?.parse().ok()?;
+            Some((index, entry["value"].as_str()?))
+        })
+        .collect();
+    ordered.sort_by_key(|(index, _)| *index);
+    Some(ordered.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Takes a held set out of a `turn/start` that repeats one (a capacity
+/// retry's, ADR-212) when its text holds a live secret now (council A2).
+/// Answers whether it did; the caller then marks the set due again, so the
+/// next turn carries the clean block the daemon hands over.
+pub(super) fn withhold_held_context(params: &mut Value, guard: Option<&InstructionGuard>) -> bool {
+    let Some(guard) = guard else {
+        return false;
+    };
+    if !context_text(params).is_some_and(|text| guard.holds_secret(&text)) {
+        return false;
+    }
+    if let Some(fields) = params.as_object_mut() {
+        fields.remove("additionalContext");
+    }
+    true
 }
 
 /// Puts `prefix` in front of the first text input of a `turn/start`, or adds
@@ -231,6 +296,89 @@ mod tests {
         assert!(text.starts_with("<rein_instructions_update"), "{text}");
         // Once refused, nothing more is taken.
         assert!(!channel.refresh(&block()));
+    }
+
+    /// A value built at run time, never a literal (RULES 5).
+    fn live_value() -> String {
+        format!("{}-{}", "harbor", "lantern-42")
+    }
+
+    /// Council A A2: the channel asks the live check at each write of its
+    /// block. A value registered after the block was handed over withholds
+    /// the set and keeps it out of a refusal's re-send.
+    #[test]
+    fn a_block_that_holds_a_live_value_now_is_never_written() {
+        let value = live_value();
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut channel = CodexChannel::new(
+            Some(&StableInstructions {
+                text: format!("<rein_instructions>The password is {value}.</rein_instructions>"),
+                fp: "fp-held".into(),
+            }),
+            Path::new("/c/guarded"),
+            "0.179.0",
+            false,
+        )
+        .unwrap();
+        let flag = std::sync::Arc::clone(&held);
+        let probe = value.clone();
+        channel.guard(InstructionGuard::new(move |text| {
+            flag.load(std::sync::atomic::Ordering::SeqCst) && text.contains(&probe)
+        }));
+        // Clean when it was handed over: the set goes.
+        assert!(channel.sendable());
+        assert!(channel.entries().is_some());
+        // Registered meanwhile: withheld at the write.
+        held.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!channel.sendable());
+        assert!(channel.entries().is_none());
+        assert!(channel.applied(), "the channel itself stays on");
+        // A refusal's re-send leaves the block out of the message.
+        let mut params = json!({
+            "input": [{"type": "text", "text": "hi"}],
+            "additionalContext": codex_entries("x"),
+        });
+        assert!(!channel.refuse(&mut params));
+        assert!(params.get("additionalContext").is_none());
+        assert_eq!(params["input"][0]["text"], "hi");
+        assert!(!params.to_string().contains(&value));
+    }
+
+    /// Council A A2: a capacity retry repeats the failed turn's settings; a
+    /// held set whose text holds a live value now is taken out, wherever the
+    /// value falls among its entries.
+    #[test]
+    fn a_retry_withholds_a_held_set_that_holds_a_live_value_now() {
+        let value = live_value();
+        // Long enough for many entries, the value near the end (entry 10 and
+        // later sort before 2 as text; the join orders them by number).
+        let text = format!(
+            "{}The password is {value}.\n",
+            "Prefer small diffs and say what you ran.\n".repeat(1_200)
+        );
+        let entries = codex_entries(&text);
+        assert!(entries.len() > 10, "{}", entries.len());
+        let params = json!({"threadId": "t", "input": [], "additionalContext": entries});
+        let joined = context_text(&params).unwrap();
+        assert!(joined.ends_with(&text));
+        let probe = value.clone();
+        let flags = InstructionGuard::new(move |text| text.contains(&probe));
+        let clean = InstructionGuard::new(|_| false);
+
+        let mut untouched = params.clone();
+        assert!(!withhold_held_context(&mut untouched, None));
+        assert!(!withhold_held_context(&mut untouched, Some(&clean)));
+        assert_eq!(untouched, params);
+
+        let mut held = params.clone();
+        assert!(withhold_held_context(&mut held, Some(&flags)));
+        assert!(held.get("additionalContext").is_none());
+        assert_eq!(held["threadId"], "t");
+        assert!(!held.to_string().contains(&value));
+
+        // A retry that carries no set is left alone.
+        let mut bare = json!({"threadId": "t", "input": []});
+        assert!(!withhold_held_context(&mut bare, Some(&flags)));
     }
 
     #[test]

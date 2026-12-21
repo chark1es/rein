@@ -493,12 +493,15 @@ impl HarnessSession for OpenCodeSession {
         self.channel_applied
     }
 
-    async fn refresh_instructions(&mut self, block: &crate::StableInstructions) -> bool {
+    async fn refresh_instructions(
+        &mut self,
+        block: &crate::StableInstructions,
+    ) -> crate::InstructionRefresh {
         if !self.channel_applied || self.entry_refresh_off {
-            return false;
+            return crate::InstructionRefresh::Unchanged;
         }
         let Some(session_id) = self.current_session_id() else {
-            return false;
+            return crate::InstructionRefresh::Unchanged;
         };
         match refresh_entry(
             &self.http,
@@ -510,10 +513,12 @@ impl HarnessSession for OpenCodeSession {
         )
         .await
         {
-            Some(taken) => taken,
+            // The PUT returned: the entry holds the changed block now.
+            Some(true) => crate::InstructionRefresh::Delivered,
+            Some(false) => crate::InstructionRefresh::Unchanged,
             None => {
                 self.entry_refresh_off = true;
-                false
+                crate::InstructionRefresh::Unchanged
             }
         }
     }

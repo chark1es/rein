@@ -103,6 +103,15 @@ pub struct InstructionDelivery {
     /// or a replaced conversation drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudge_owed: Option<u8>,
+    /// A changed block the live channel holds but has not sent yet
+    /// ([`rein_harness::InstructionRefresh::Staged`], council A5): Codex
+    /// sends it with the next turn that carries a set. Kept apart from what
+    /// the conversation was given, which changes only when the adapter
+    /// reports the delivery; a `/compact`, a turn that failed to start, a
+    /// cancelled write or a restart leave the earlier delivery standing.
+    /// Bound to the running process, so never stored.
+    #[serde(skip)]
+    pub staged_fp: Option<String>,
 }
 
 /// An update sent within one session.
@@ -147,6 +156,8 @@ impl InstructionDelivery {
     /// new provider conversation, or a channel that replaces what the
     /// conversation held (ADR-244).
     pub fn launched(&mut self, fp: Option<&str>, applied: bool, fresh: bool) {
+        // What an earlier process held unsent went with it.
+        self.staged_fp = None;
         match fp.filter(|_| applied) {
             Some(fp) => {
                 self.launch_fp = Some(fp.to_owned());
@@ -228,8 +239,17 @@ impl InstructionDelivery {
         self.last_sent_fp = Some(fp.to_owned());
     }
 
-    /// An adapter reported a delivery of its own.
+    /// An adapter reported a delivery of its own. A channel delivery of the
+    /// staged block is the refresh landing (council A5): the conversation
+    /// holds it now, as [`Self::refreshed`] records.
     pub fn reported(&mut self, fp: &str, via: InstructionsVia) {
+        if self.staged_fp.as_deref() == Some(fp) {
+            self.staged_fp = None;
+            if via == InstructionsVia::Channel {
+                self.refreshed(fp);
+                return;
+            }
+        }
         match via {
             InstructionsVia::Channel => self.channel_sent_fp = Some(fp.to_owned()),
             InstructionsVia::Inband => {
@@ -247,12 +267,21 @@ impl InstructionDelivery {
     /// supersedes the earlier block. The conversation now holds `fp`, and
     /// the running process carries it from here on (a compaction keeps it).
     pub fn refreshed(&mut self, fp: &str) {
+        self.staged_fp = None;
         self.launch_fp = Some(fp.to_owned());
         self.channel_sent_fp = Some(fp.to_owned());
         self.effective_fp = Some(fp.to_owned());
         self.last_sent_fp = Some(fp.to_owned());
         self.update_sent = None;
         self.fallback_sent_fp = None;
+    }
+
+    /// The live session's channel took a changed block it sends only with a
+    /// later turn ([`rein_harness::InstructionRefresh::Staged`], council
+    /// A5). Nothing the conversation holds changes until the adapter reports
+    /// it delivered ([`Self::reported`]).
+    pub fn staged(&mut self, fp: &str) {
+        self.staged_fp = Some(fp.to_owned());
     }
 
     /// Whether a non-Claude session should be handed the block for its
@@ -288,6 +317,11 @@ pub fn decide_for(
     core_has_no_other_route: bool,
 ) -> Option<Prefix> {
     if applied {
+        // The live channel carries this very block with the turn that is
+        // due it (a staged refresh): no message repeats it.
+        if state.staged_fp.as_deref() == Some(current.fp.as_str()) {
+            return None;
+        }
         // (a) The conversation's record holds another block (unknown counts
         // only when there is something to say), or a block it was given in a
         // message since is another one (a revert, or a layer deleted after an
@@ -761,6 +795,22 @@ impl InstructionService {
         });
     }
 
+    /// Whether `text` holds a value rein holds now (council A2). A block is
+    /// composed before the waits ahead of a write (a checkpoint, a file
+    /// snapshot, a grant, a provider round trip); a value registered during
+    /// them is caught by asking this at the write.
+    pub fn holds_live_secret(&self, text: &str) -> bool {
+        !storable(text, self.layers.live_secrets().as_ref())
+    }
+
+    /// The same check for an adapter that writes a block later by itself
+    /// (Codex's set after a compaction, a refused set's re-send, a capacity
+    /// retry): it asks the values held at that write, never a copy taken now.
+    pub fn guard(self: &Arc<Self>) -> rein_harness::InstructionGuard {
+        let this = Arc::clone(self);
+        rein_harness::InstructionGuard::new(move |text| this.holds_live_secret(text))
+    }
+
     async fn resolve_ref(
         &self,
         layer: &InstructionLayerRef,
@@ -1178,6 +1228,108 @@ mod tests {
         state.conversation_replaced();
         assert_eq!(state.fallback_sent_fp, None);
         assert!(state.conversation_since.is_some());
+    }
+
+    /// Council A A5: a changed block a Codex channel only staged is not
+    /// delivered. After native X, the layer is cleared and `/compact` goes
+    /// first (no set rides it); a restart then brings up a Codex without a
+    /// channel, and the next plain message still withdraws X.
+    #[test]
+    fn a_staged_block_is_not_delivered_until_the_adapter_reports_it() {
+        let x = composed(Some("Use pnpm."));
+        let empty = composed(None);
+        let mut state = InstructionDelivery::default();
+        state.launched(Some(&x.fp), true, true);
+        state.reported(&x.fp, InstructionsVia::Channel);
+        // The daemon hands the live channel the emptied block before the
+        // `/compact`: staged only.
+        state.staged(&empty.fp);
+        assert_eq!(state.effective_fp.as_deref(), Some(x.fp.as_str()));
+        assert_eq!(state.channel_sent_fp.as_deref(), Some(x.fp.as_str()));
+        assert_eq!(state.last_sent_fp.as_deref(), Some(x.fp.as_str()));
+        // While it is staged, the live channel carries it with its next
+        // set: no message repeats it.
+        assert_eq!(decide(&state, true, &empty, "k1"), None);
+        // Staged state is the process's: never stored.
+        let stored = serde_json::to_value(&state).unwrap();
+        assert!(stored.get("staged_fp").is_none(), "{stored}");
+        let mut restarted: InstructionDelivery = serde_json::from_value(stored).unwrap();
+        assert_eq!(restarted.staged_fp, None);
+        // A restart before any plain turn, on a Codex without a channel.
+        restarted.launched(None, false, false);
+        assert_eq!(
+            decide(&restarted, false, &empty, "k2"),
+            Some(Prefix::Update),
+            "X is withdrawn: the emptied block never arrived"
+        );
+        // A respawn in the same daemon drops what the old process staged.
+        state.launched(None, false, false);
+        assert_eq!(state.staged_fp, None);
+        assert_eq!(decide(&state, false, &empty, "k2"), Some(Prefix::Update));
+    }
+
+    /// Council A A5: the turn that carries the staged block reports it, and
+    /// only then does the conversation hold it, superseding what it was
+    /// given before. A report of another block is an ordinary delivery.
+    #[test]
+    fn the_reported_staged_block_is_what_the_conversation_holds() {
+        let x = composed(Some("Use pnpm."));
+        let edited = composed(Some("Use npm."));
+        let mut state = InstructionDelivery::default();
+        state.launched(Some(&x.fp), true, true);
+        // An earlier session's message gave it another block.
+        state.fallback_sent_fp = Some("older".into());
+        state.staged(&edited.fp);
+        // The set due after a compaction re-sends the launch block first:
+        // not the staged one, so nothing it replaced is settled.
+        state.reported(&x.fp, InstructionsVia::Channel);
+        assert_eq!(state.staged_fp.as_deref(), Some(edited.fp.as_str()));
+        assert_eq!(state.fallback_sent_fp.as_deref(), Some("older"));
+        // The staged block goes with a turn Codex accepted.
+        state.reported(&edited.fp, InstructionsVia::Channel);
+        assert_eq!(state.staged_fp, None);
+        assert_eq!(state.effective_fp.as_deref(), Some(edited.fp.as_str()));
+        assert_eq!(state.launch_fp.as_deref(), Some(edited.fp.as_str()));
+        assert_eq!(state.fallback_sent_fp, None);
+        assert_eq!(decide(&state, true, &edited, "k1"), None);
+        // After a restart on a channel-less Codex the conversation is
+        // current.
+        state.launched(None, false, false);
+        assert_eq!(decide(&state, false, &edited, "k2"), None);
+
+        // A staged block whose refused turn went in the message instead.
+        let mut refused = InstructionDelivery::default();
+        refused.launched(Some(&x.fp), true, true);
+        refused.staged(&edited.fp);
+        refused.reported(&edited.fp, InstructionsVia::Inband);
+        assert_eq!(refused.staged_fp, None);
+        assert_eq!(refused.fallback_sent_fp.as_deref(), Some(edited.fp.as_str()));
+        assert_eq!(decide(&refused, false, &edited, "k"), None);
+    }
+
+    /// Council A A2: the check an adapter is handed asks the values rein
+    /// holds at each write, not those held when it was handed over.
+    #[tokio::test]
+    async fn the_guard_asks_the_values_held_at_each_write() {
+        struct Card(String);
+        impl rein_core::secrets::LiveSecrets for Card {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+        }
+        let (_dir, service) = service().await;
+        let value = format!("{}-{}", "harbor", "lantern-42");
+        let text = format!("The staging password is {value}.");
+        let guard = service.guard();
+        assert!(!guard.holds_secret(&text));
+        assert!(!service.holds_live_secret(&text));
+        service
+            .layers
+            .store()
+            .set_live_secrets(Arc::new(Card(value.clone())));
+        assert!(guard.holds_secret(&text), "registered after the hand-over");
+        assert!(service.holds_live_secret(&text));
+        assert!(!guard.holds_secret("Use pnpm."));
     }
 
     #[test]
