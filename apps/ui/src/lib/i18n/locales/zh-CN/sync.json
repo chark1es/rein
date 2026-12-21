@@ -16,6 +16,7 @@
     "waitingForKeyHint": "记忆和指令在这台电脑上照常可用。等持有密钥的电脑与这台电脑互相信任后，更改就会发出。",
     "offline": "无法连接 rein-connect，正在重试。",
     "failed": "同步失败，正在重试。",
+    "limited": "部分更改正在等待：你的账户已达到同步上限。",
     "signed_out": "这台电脑尚未登录 rein-connect。",
     "needs_update": "这台电脑使用的 rein-connect 需要更新才能同步记忆。",
     "off": "你的账户已关闭同步。"

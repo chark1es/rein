@@ -3,4 +3,4 @@
 /**
  * Where vault sync stands on a computer.
  */
-export type VaultSyncState = "off" | "signed_out" | "needs_update" | "waiting_for_key" | "syncing" | "synced" | "offline" | "failed";
+export type VaultSyncState = "off" | "signed_out" | "needs_update" | "waiting_for_key" | "syncing" | "synced" | "offline" | "failed" | "limited";

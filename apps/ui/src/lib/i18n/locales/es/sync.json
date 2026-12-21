@@ -16,6 +16,7 @@
     "waitingForKeyHint": "La memoria y las instrucciones siguen funcionando aquí. Los cambios salen cuando un ordenador que tiene la clave y este confían el uno en el otro.",
     "offline": "No se puede conectar con rein-connect. Reintentando.",
     "failed": "La sincronización falló. Reintentando.",
+    "limited": "Algunos cambios esperan: tu cuenta alcanzó un límite de sincronización.",
     "signed_out": "Este ordenador no ha iniciado sesión en rein-connect.",
     "needs_update": "El rein-connect que usa este ordenador necesita una actualización para sincronizar la memoria.",
     "off": "La sincronización está desactivada en tu cuenta."

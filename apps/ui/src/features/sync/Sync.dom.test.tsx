@@ -35,7 +35,7 @@ import { LayerDraft } from "@/features/instructions/LayerDraft";
 import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { ReinClient } from "@/lib/client/client";
 import { SyncLabsGroup } from "./SyncLabsGroup";
-import { ComputerSync } from "./SyncSettings";
+import { ComputerSync, STATUS_REFRESH_MS } from "./SyncSettings";
 import {
   setTrustConfirmerForTests,
   setVaultRequesterForTests,
@@ -203,17 +203,47 @@ describe("Settings → Sync (ADR-249)", () => {
     await waitFor(() => expect(requests.map((r) => r.type)).toContain("copy_into_account"));
   });
 
-  it("speaks every language", async () => {
-    current = status({ state: "waiting_for_key", waiting: 2 });
-    for (const locale of LOCALES) {
-      await act(async () => {
-        await i18n.changeLanguage(locale);
-      });
-      await ensureNamespaces(["sync", "instructions"]);
+  // Final council C P1-16: a round finishes after the action that started
+  // it returned; the open page follows it without being left and reopened.
+  it("follows the status while the page is open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      current = status({ state: "syncing", waiting: 2 });
       render(<ComputerSync part={part} />);
-      await waitFor(() => expect(document.body.textContent).not.toContain("status.label"));
-      expect(document.body.textContent, locale).not.toMatch(/\bsync:|status\.|waiting_/);
-      cleanup();
+      await screen.findByText("2 changes waiting to sync");
+      current = status({ state: "synced", waiting: 0 });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(STATUS_REFRESH_MS + 10);
+      });
+      await waitFor(() => expect(screen.queryByText("2 changes waiting to sync")).toBeNull());
+      expect(screen.getByText("Up to date")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never calls records refused for a limit up to date", async () => {
+    current = status({ state: "limited", waiting: 1 });
+    render(<ComputerSync part={part} />);
+    await screen.findByText("Some changes wait: your account reached a sync limit.");
+    expect(screen.queryByText("Up to date")).toBeNull();
+  });
+
+  it("speaks every language", async () => {
+    for (const state of ["waiting_for_key", "limited"] as const) {
+      current = status({ state, waiting: 2 });
+      for (const locale of LOCALES) {
+        await act(async () => {
+          await i18n.changeLanguage(locale);
+        });
+        await ensureNamespaces(["sync", "instructions"]);
+        render(<ComputerSync part={part} />);
+        await waitFor(() => expect(document.body.textContent).not.toContain("status.label"));
+        expect(document.body.textContent, `${state} ${locale}`).not.toMatch(
+          /\bsync:|status\.|waiting_/,
+        );
+        cleanup();
+      }
     }
   });
 });
