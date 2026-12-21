@@ -1288,6 +1288,12 @@ export class ReinClient {
    */
   private idempotentActionsSupported = false;
   /**
+   * The daemon process this session's hello came from (`hello.daemon_boot_id`).
+   * Its once-ledger is in memory, so an action resent to another process
+   * could run twice (ADR-210).
+   */
+  private daemonBootIdNow: string | null = null;
+  /**
    * Whether the daemon answers `ping` ahead of running requests
    * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
    * waits behind whatever request the daemon is running.
@@ -1897,6 +1903,8 @@ export class ReinClient {
     // the resend is written) cannot say the action never arrived: the outcome
     // stays unknown and this error is what the caller gets.
     let written: ReinRequestError | null = null;
+    // The daemon process the cut-off copies went to.
+    let writtenTo: string | null = null;
     for (;;) {
       try {
         const wire =
@@ -1918,6 +1926,7 @@ export class ReinClient {
           resendable() &&
           deadline - Date.now() > 0
         ) {
+          if (written === null) writtenTo = this.daemonBootIdNow;
           written ??= error;
           try {
             await this.untilHandshaken(Math.max(1, deadline - Date.now()));
@@ -1929,6 +1938,10 @@ export class ReinClient {
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
           if (!resendable()) throw written;
+          // A daemon that restarted since forgot which actions it ran: the
+          // copy may have landed before the restart, so a resend could run it
+          // twice. The outcome stays unknown instead.
+          if (actionId !== undefined && this.daemonBootIdNow !== writtenTo) throw written;
           continue;
         }
         throw error;
@@ -2316,6 +2329,7 @@ export class ReinClient {
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
+      this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 
       const reconnected = this.everReady;
       this.everReady = true;

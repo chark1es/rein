@@ -136,6 +136,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A resent action never runs twice, and a card being answered still shows on another device.** A
+  Stop, approval or thread action still waiting on the agent is no longer forgotten when hundreds of
+  others finish meanwhile, so its resend waits instead of running a second copy, and the app no
+  longer resends one to a computer whose daemon restarted since. A device that opens a thread while
+  another one is answering an older approval card now still sees the card, and can answer it if
+  that answer could not be confirmed (ADR-210, ADR-229).
 - **A file you attach again is never swept before you send it.** Re-attaching a file rein had
   already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
   day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that
