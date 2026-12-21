@@ -3321,7 +3321,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rein-mobile"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "rein-port-forward"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
