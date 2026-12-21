@@ -2090,7 +2090,7 @@ async fn handles_are_the_same_on_two_stores_and_every_ref_form_resolves() {
     let b = saved(&store, "th_a", "Second note").await;
     store.close().await;
     // The pool's close returns before SQLite's own close has checkpointed
-    // the log into the file: wait for it before copying the file alone.
+    // the log into the file: wait for it, so the file alone holds the notes.
     let wal = dir.path().join("memory.db-wal");
     for _ in 0..200 {
         if !wal.exists() {
@@ -2100,11 +2100,15 @@ async fn handles_are_the_same_on_two_stores_and_every_ref_form_resolves() {
     }
     // A second computer holding the same ids.
     let copy = dir.path().join("copy.db");
-    // The log may still hold the last writes; a copy takes it too.
+    // A log still there after the wait holds the last writes: the copy
+    // takes it too. One that goes between the check and the copy was
+    // checkpointed into the file already.
     for suffix in ["", "-wal", "-shm"] {
         let from = dir.path().join(format!("memory.db{suffix}"));
-        if from.exists() {
-            std::fs::copy(&from, dir.path().join(format!("copy.db{suffix}"))).unwrap();
+        match std::fs::copy(&from, dir.path().join(format!("copy.db{suffix}"))) {
+            Ok(_) => {}
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("copy memory.db{suffix}: {error}"),
         }
     }
     let store = MemoryStore::open(dir.path().join("memory.db"))
