@@ -10,6 +10,7 @@ import {
   type ForwardBridge,
   type ForwardEvent,
   fromBase64,
+  type SocksBridge,
   toBase64,
 } from "@/lib/platform/portForward";
 import {
@@ -22,7 +23,7 @@ import {
   showForwardedPage,
 } from "./openServer";
 import { resetServersStore, watchedThreads } from "./serversStore";
-import { linkFor, startForward, type TunnelLink } from "./tunnelForward";
+import { linkFor, startForward, startSocks, type TunnelLink } from "./tunnelForward";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -171,6 +172,121 @@ describe("decodeForwardEvents", () => {
     expect(decodeForwardEvents(raw)).toEqual(expected);
     expect(decodeForwardEvents(toBase64(raw))).toEqual(expected);
     expect(fromBase64(toBase64(raw))).toEqual(raw);
+  });
+});
+
+describe("decodeForwardEvents for SOCKS (ADR-216)", () => {
+  it("reads a SOCKS request's port", () => {
+    const raw = Uint8Array.from([6, 3, 0, 0, 0, 2, 0, 0, 0, 0x35, 0x14]);
+    expect(decodeForwardEvents(raw)).toEqual([{ kind: "connect", conn: 3, port: 5173 }]);
+    // A request without its two port bytes is not read as one.
+    expect(decodeForwardEvents(Uint8Array.from([6, 3, 0, 0, 0, 1, 0, 0, 0, 0x35]))).toEqual([]);
+  });
+});
+
+describe("startSocks (ADR-216)", () => {
+  /** A SOCKS listener the test drives, logging answers among the link's frames. */
+  function socksShell(log: string[]) {
+    const shell = fakeBridge();
+    const keys: string[] = [];
+    const bridge: SocksBridge = {
+      ...shell.bridge,
+      socks: async (key) => {
+        keys.push(key);
+        return { forward: 9, port: 41000 };
+      },
+      answer: async (_forward, conn, granted) => {
+        log.push(`answer ${conn} ${granted}`);
+      },
+    };
+    return { ...shell, bridge, keys };
+  }
+
+  it("carries a page on one port and its API on another, and refuses an unlisted port", async () => {
+    const log: string[] = [];
+    const shell = socksShell(log);
+    const daemon = fakeLink();
+    const send = daemon.link.send;
+    daemon.link.send = (frame) => {
+      const decoded = decodeBinaryFrame(frame);
+      log.push(`frame ${decoded?.kind} ${decoded?.streamId} ${decoded?.seq}`);
+      send(frame);
+    };
+    const listed = new Set([5173, 8000]);
+    const routes: number[] = [];
+    await startSocks({
+      bridge: shell.bridge,
+      key: "computer:box",
+      route: (port) => {
+        routes.push(port);
+        return listed.has(port) ? { link: daemon.link, threadId: "t1", port } : null;
+      },
+    });
+    expect(shell.keys).toEqual(["computer:box"]);
+
+    // The page on 5173 (its request already written), its API on 8000, and
+    // a port nobody listed.
+    shell.push([
+      { kind: "connect", conn: 1, port: 5173 },
+      { kind: "data", conn: 1, bytes: bytes("GET /") },
+      { kind: "connect", conn: 2, port: 8000 },
+      { kind: "connect", conn: 3, port: 22 },
+    ]);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(routes).toEqual([5173, 8000, 22]);
+    expect(daemon.link.open).toHaveBeenCalledWith("t1", 5173);
+    expect(daemon.link.open).toHaveBeenCalledWith("t1", 8000);
+    expect(daemon.link.open).toHaveBeenCalledTimes(2);
+    // Each request is granted once its tunnel is open, and only then does
+    // the daemon hear its first ack; the page's held bytes follow it.
+    expect(log[0]).toBe("answer 3 false");
+    expect([...log].sort()).toEqual(
+      [
+        "answer 3 false",
+        "answer 1 true",
+        "answer 2 true",
+        `frame ${BinaryKind.TunnelAck} 41 0`,
+        `frame ${BinaryKind.TunnelData} 41 0`,
+        `frame ${BinaryKind.TunnelAck} 42 0`,
+      ].sort(),
+    );
+    const at = (entry: string) => log.indexOf(entry);
+    expect(at("answer 1 true")).toBeLessThan(at(`frame ${BinaryKind.TunnelAck} 41 0`));
+    expect(at(`frame ${BinaryKind.TunnelAck} 41 0`)).toBeLessThan(
+      at(`frame ${BinaryKind.TunnelData} 41 0`),
+    );
+    expect(at("answer 2 true")).toBeLessThan(at(`frame ${BinaryKind.TunnelAck} 42 0`));
+    const request = daemon.sent.find(
+      (frame) => frame?.kind === BinaryKind.TunnelData && frame.streamId === 41,
+    );
+    expect(new TextDecoder().decode(request?.payload)).toBe("GET /");
+
+    // Each server's answer reaches its own connection.
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 0, bytes("page"));
+    daemon.fromDaemon(BinaryKind.TunnelData, 42, 0, bytes("api"));
+    await flush();
+    expect(shell.writes).toEqual([
+      { conn: 1, bytes: bytes("page") },
+      { conn: 2, bytes: bytes("api") },
+    ]);
+  });
+
+  it("refuses a request whose tunnel the computer refuses", async () => {
+    const log: string[] = [];
+    const shell = socksShell(log);
+    const daemon = fakeLink();
+    daemon.link.open = vi.fn(async () => {
+      throw new ReinRequestError({ code: "forbidden", message: "not listed" });
+    });
+    await startSocks({
+      bridge: shell.bridge,
+      key: "agent:t9",
+      route: (port) => ({ link: daemon.link, threadId: "t1", port }),
+    });
+    shell.push([{ kind: "connect", conn: 4, port: 5173 }]);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(log).toEqual(["answer 4 false"]);
+    expect(daemon.sent).toEqual([]);
   });
 });
 

@@ -171,6 +171,22 @@ export function logicalUrl(raw: string, forwards: ReadonlyMap<string, number> = 
   return `${url.protocol}//localhost:${loopback}${url.pathname}${url.search}${url.hash}`;
 }
 
+/**
+ * What a tab whose loopback names go to the shell's SOCKS listener (ADR-216)
+ * loads for `raw`: the same address, except that `0.0.0.0` and `::`, which
+ * would bypass the proxy, become `localhost`.
+ */
+export function proxiedUrl(raw: string): string {
+  const url = parse(raw);
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return raw;
+  const host = bareHost(url.hostname);
+  if (host !== "0.0.0.0" && host !== "::" && host !== "::ffff:0.0.0.0" && host !== "::ffff:0:0") {
+    return raw;
+  }
+  url.hostname = "localhost";
+  return url.href;
+}
+
 /** One forwarded port: the server's port on its computer and the local origin. */
 export type Forwarded = { port: number; origin: string };
 

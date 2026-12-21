@@ -48,6 +48,37 @@ const servers = vi.hoisted(() => ({
   }),
 }));
 
+/** The shell's SOCKS listeners (ADR-216): none unless a test gives one. */
+const socks = vi.hoisted(() => ({
+  bridge: null as unknown,
+  keys: [] as string[],
+  stopped: [] as number[],
+  /** The listener id each key got. */
+  ids: new Map<string, number>(),
+}));
+
+function socksBridge() {
+  return {
+    socks: async (key: string) => {
+      socks.keys.push(key);
+      const id = socks.ids.get(key) ?? socks.ids.size + 20;
+      socks.ids.set(key, id);
+      return { forward: id, port: 41000 + id };
+    },
+    answer: async () => undefined,
+    // Nothing connects in these tests: the poll waits.
+    next: () => new Promise<never>(() => undefined),
+    listen: async () => ({ forward: 0, port: 0 }),
+    write: async () => undefined,
+    credit: async () => undefined,
+    eof: async () => undefined,
+    close: async () => undefined,
+    stop: async (forward: number) => {
+      socks.stopped.push(forward);
+    },
+  };
+}
+
 const drafts = vi.hoisted(() => ({
   added: [] as { tray: string; names: string[]; client: unknown }[],
   appended: [] as { threadId: string; text: string }[],
@@ -74,6 +105,9 @@ vi.mock("@/features/servers/serversStore", () => ({
   latestServers: () => servers.view,
   holdServers: () => () => undefined,
   serversStatus: () => ({ status: "loading", view: null, error: null }),
+}));
+vi.mock("@/lib/platform/portForward", () => ({
+  shellSocksBridge: () => socks.bridge,
 }));
 vi.mock("@/features/servers/openServer", () => ({
   planFor: () => servers.plan,
@@ -137,6 +171,10 @@ function fakeBridge(
     lands?: (url: string) => string;
     /** When set, the shell reports no new document until the test does. */
     quiet?: boolean;
+    /** The shell's tabs can take a SOCKS proxy (ADR-216). */
+    socks?: boolean;
+    /** The shell cannot prove a tab's proxy (a Mac's WebKit). */
+    refuseProxy?: boolean;
   } = {},
 ) {
   const listeners = new Set<(event: TabEvent) => void>();
@@ -172,9 +210,15 @@ function fakeBridge(
   };
   const bridge: BrowserBridge = {
     kind: "native",
-    capabilities: async () => ({ supported: true, screenshots: true, private_tabs: true }),
+    capabilities: async () => ({
+      supported: true,
+      screenshots: true,
+      private_tabs: true,
+      ...(options.socks ? { socks: true } : {}),
+    }),
     open: async (tab, url, layout, opened) => {
       if (options.refuse) throw new Error(options.refuse);
+      if (options.refuseProxy && opened.proxy) throw new Error("refused:proxy");
       if (options.holdOpen) await options.holdOpen;
       calls.open.push({ tab, url, layout, ...opened });
       policies.set(tab, opened.policy);
@@ -274,6 +318,10 @@ beforeEach(() => {
   world.front = "box";
   drafts.added = [];
   drafts.appended = [];
+  socks.bridge = null;
+  socks.keys = [];
+  socks.stopped = [];
+  socks.ids = new Map();
 });
 
 afterEach(() => {
@@ -448,6 +496,147 @@ describe("opening pages", () => {
     setBrowserBridgeForTests(bridge);
     expect(openTab("t1", "file:///etc/hosts")).toEqual({ ok: false, reason: "address" });
     expect(calls.open).toEqual([]);
+  });
+});
+
+describe("a remote thread's tab through the shell's SOCKS listener (ADR-216)", () => {
+  const PROXIED = (ports: number[]): NavPolicy => ({
+    any_loopback: false,
+    loopback_ports: ports,
+    private: false,
+    proxied: true,
+  });
+
+  beforeEach(() => {
+    socks.bridge = socksBridge();
+  });
+
+  it("loads the page at its own localhost address, with no forward", async () => {
+    servers.view = view([5173, 8000]);
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173/settings");
+    await settle();
+    expect(socks.keys).toEqual(["computer:box"]);
+    expect(calls.open).toEqual([
+      expect.objectContaining({
+        url: "http://localhost:5173/settings",
+        proxy: "computer:box",
+        // Every listed port loads by its own name; the listener carries them.
+        policy: PROXIED([5173, 8000]),
+      }),
+    ]);
+    expect(servers.preview).not.toHaveBeenCalled();
+    const tab = getTabs().tabs[0];
+    expect(tab?.forwarded).toBeNull();
+    expect(tab?.url).toBe("http://localhost:5173/settings");
+    // A second tab of the computer shares its listener.
+    openTab("t2", "localhost:8000/");
+    await settle();
+    expect(calls.open[1]).toMatchObject({ proxy: "computer:box" });
+    expect(socks.ids.size).toBe(1);
+  });
+
+  it("keeps a page's own loopback name, and sends 0.0.0.0 to localhost", async () => {
+    const { bridge, calls, emit } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "127.0.0.1:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    expect(calls.open[0]?.url).toBe("http://127.0.0.1:5173/");
+    // A server started since: the page's link to it is sent again, by its name.
+    servers.view = view([5173, 8000]);
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://127.0.0.1:8000/api",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(calls.navigate.at(-1)?.url).toBe("http://127.0.0.1:8000/api");
+    expect(calls.policy.at(-1)?.policy).toEqual(PROXIED([5173, 8000]));
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://0.0.0.0:8000/x",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(calls.navigate.at(-1)?.url).toBe("http://localhost:8000/x");
+  });
+
+  it("opens another computer's HTTPS localhost, which the tunnel carries as it is", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "https://localhost:5173/");
+    await settle();
+    expect(calls.open[0]).toMatchObject({ url: "https://localhost:5173/", proxy: "computer:box" });
+  });
+
+  it("still refuses a port the thread did not start", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:9999");
+    await settle();
+    expect(calls.open).toEqual([]);
+    expect(getTabs().tabs[0]?.problem).toEqual({
+      kind: "unreachable",
+      reason: "notListed",
+      port: 9999,
+    });
+  });
+
+  it("gives an agent's tab a listener of its own, stopped when the tab closes", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173", { owner: "agent" });
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    const key = `agent:${opened.tabId}`;
+    expect(calls.open[0]).toMatchObject({ proxy: key, ephemeral: true });
+    closeTab(opened.tabId);
+    await settle();
+    expect(socks.stopped).toEqual([socks.ids.get(key)]);
+  });
+
+  it("falls back to a forward when the shell cannot prove the proxy", async () => {
+    const { bridge, calls } = fakeBridge({ socks: true, refuseProxy: true });
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173/");
+    await settle();
+    expect(calls.open).toEqual([
+      expect.objectContaining({ url: "http://127.0.0.1:54001/", proxy: null }),
+    ]);
+    expect(getTabs().tabs[0]?.problem).toBeNull();
+    // Later tabs do not try again this session.
+    openTab("t2", "localhost:5173/");
+    await settle();
+    expect(calls.open[1]).toMatchObject({ proxy: null });
+  });
+
+  it("is not used on this computer, in a WSL distro, or by a shell that cannot", async () => {
+    world.remote.sameComputer = true;
+    const local = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(local.bridge);
+    openTab("t1", "localhost:5173/");
+    await settle();
+    expect(local.calls.open[0]).toMatchObject({ url: "http://localhost:5173/", proxy: null });
+    world.remote.loopback = false;
+    const wsl = fakeBridge({ socks: true });
+    setBrowserBridgeForTests(wsl.bridge);
+    openTab("t1", "localhost:5173/");
+    await settle();
+    expect(wsl.calls.open[0]).toMatchObject({ proxy: null });
+    world.remote.sameComputer = false;
+    world.remote.loopback = undefined;
+    const older = fakeBridge();
+    setBrowserBridgeForTests(older.bridge);
+    openTab("t1", "localhost:5173/");
+    await settle();
+    expect(older.calls.open[0]).toMatchObject({ url: "http://127.0.0.1:54001/", proxy: null });
+    expect(socks.keys).toEqual([]);
   });
 });
 

@@ -17,6 +17,13 @@
 //! private network are refused except for the thread's forwards, and an
 //! agent reaches loopback only on the ports its thread's server list names.
 //!
+//! A tab of a thread on another computer may instead send its loopback
+//! traffic to a SOCKS listener in the shell (ADR-216): its pages keep their
+//! `localhost` origin and the listener carries each connection to the
+//! thread's computer. Such a tab's policy is `proxied`, and this module also
+//! holds what that needs from the webview: WebView2's proxy arguments and a
+//! profile of its own per computer.
+//!
 //! The module is pure (std plus `url`), so its rules are unit-tested without a
 //! webview.
 
@@ -224,6 +231,12 @@ pub struct Policy {
     /// on another computer, whose own network is not this desktop's).
     #[serde(default)]
     pub private: bool,
+    /// The tab's loopback names go to the shell's SOCKS listener (ADR-216).
+    /// `0.0.0.0` and `::` are then refused as not forwarded, so the view
+    /// sends them to `localhost`: WebView2's bypass list cannot route them,
+    /// and they would reach this desktop.
+    #[serde(default)]
+    pub proxied: bool,
 }
 
 impl Policy {
@@ -234,6 +247,7 @@ impl Policy {
             any_loopback: true,
             loopback_ports: Vec::new(),
             private: true,
+            proxied: false,
         }
     }
 
@@ -246,6 +260,7 @@ impl Policy {
             HostKind::Public => Ok(()),
             HostKind::Private if self.private => Ok(()),
             HostKind::Private => Err(Refused::Private),
+            HostKind::Loopback if self.proxied && unspecified(url) => Err(Refused::NotForwarded),
             HostKind::Loopback if self.any_loopback => Ok(()),
             HostKind::Loopback => match url.port_or_known_default() {
                 Some(port) if self.loopback_ports.contains(&port) => Ok(()),
@@ -253,6 +268,64 @@ impl Policy {
             },
         }
     }
+}
+
+/// Whether `url`'s host is the unspecified address (`0.0.0.0`, `::`, or the
+/// IPv4-mapped `::ffff:0.0.0.0`).
+fn unspecified(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+        _ => false,
+    }
+}
+
+/// WebView2's browser arguments for a tab whose loopback names go to the
+/// SOCKS listener on `port` (ADR-216): wry's own defaults, then a fixed
+/// proxy with t3code's bypass list. Chromium bypasses loopback by itself and
+/// lets the last matching rule win, so `*` sends everything direct,
+/// `<-loopback>` takes loopback back out of that bypass (with link-local,
+/// which the last two hand back to the direct route). A fixed proxy has no
+/// direct retry: a refused connection is an error page, never this
+/// desktop's own server. The rules match names, not resolved addresses.
+pub fn socks_browser_args(port: u16) -> String {
+    format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --proxy-server=socks5://127.0.0.1:{port} \
+         --proxy-bypass-list=*,<-loopback>,169.254.0.0/16,fe80::/10"
+    )
+}
+
+/// 64-bit FNV-1a of `bytes`, from `basis`: stable across releases, unlike
+/// the standard library's hasher.
+fn fnv1a(basis: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(basis, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// A stable 16-byte id for the profile of the SOCKS listener named `key`
+/// (one per computer): its macOS data store, and the name of its Windows data
+/// folder. Each computer's `localhost:5173` is its own site, so its cookies
+/// and storage stay apart from this desktop's and other computers', and a
+/// WebView2 data folder serves only browsers started with one proxy.
+pub fn profile_id(key: &str) -> [u8; 16] {
+    let input = format!("rein-browser-proxy:{key}");
+    let high = fnv1a(0xcbf2_9ce4_8422_2325, input.as_bytes());
+    let low = fnv1a(0x6c62_272e_07bb_0142, input.as_bytes());
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&high.to_be_bytes());
+    id[8..].copy_from_slice(&low.to_be_bytes());
+    id
+}
+
+/// The Windows data folder name for `key`'s profile.
+pub fn profile_folder(key: &str) -> String {
+    let id = profile_id(key);
+    let hex: String = id[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("remote-{hex}")
 }
 
 /// The prefix of every browser tab's webview label.
@@ -348,6 +421,7 @@ mod tests {
             any_loopback: false,
             loopback_ports: ports.to_vec(),
             private: false,
+            proxied: false,
         }
     }
 
@@ -445,6 +519,7 @@ mod tests {
             any_loopback: false,
             loopback_ports: vec![5173],
             private: true,
+            proxied: false,
         };
         assert!(nav("http://localhost:5173/", &agent).is_ok());
         assert_eq!(
@@ -489,6 +564,75 @@ mod tests {
         // The view never asks a tab to open one itself.
         assert_eq!(check("data:text/html,x", None), Err(Refused::Scheme));
         assert_eq!(check("about:srcdoc", None), Err(Refused::Scheme));
+    }
+
+    #[test]
+    fn a_proxied_tab_sends_the_unspecified_address_back_to_the_view() {
+        let proxied = Policy {
+            proxied: true,
+            ..remote(&[5173, 8000])
+        };
+        // Listed ports load by their own name, so the page keeps its origin.
+        assert!(nav("http://localhost:5173/", &proxied).is_ok());
+        assert!(nav("http://127.0.0.1:8000/api", &proxied).is_ok());
+        assert!(nav("https://localhost:5173/", &proxied).is_ok());
+        assert!(nav("http://app.localhost:5173/", &proxied).is_ok());
+        // `0.0.0.0` and `::` would bypass the proxy: the view rewrites them.
+        for raw in [
+            "http://0.0.0.0:5173/",
+            "http://[::]:5173/",
+            "http://[::ffff:0.0.0.0]:5173/",
+        ] {
+            assert_eq!(nav(raw, &proxied), Err(Refused::NotForwarded), "{raw}");
+            // Without the proxy they are loopback like any other name.
+            assert!(nav(raw, &remote(&[5173])).is_ok(), "{raw}");
+        }
+        assert_eq!(
+            nav("http://localhost:9999/", &proxied),
+            Err(Refused::NotForwarded)
+        );
+        assert_eq!(nav("http://10.0.0.2/", &proxied), Err(Refused::Private));
+        // An older view's policy has no `proxied`.
+        let old: Policy =
+            serde_json::from_str(r#"{"any_loopback":false,"loopback_ports":[1],"private":false}"#)
+                .unwrap();
+        assert!(!old.proxied);
+    }
+
+    #[test]
+    fn webview2_sends_only_loopback_to_the_listener() {
+        let args = socks_browser_args(40123);
+        assert!(args.contains("--proxy-server=socks5://127.0.0.1:40123"));
+        assert!(args.contains("--proxy-bypass-list=*,<-loopback>,169.254.0.0/16,fe80::/10"));
+        // wry's defaults stay, since these replace them.
+        assert!(args.starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection "));
+        assert!(!args.contains("  "));
+    }
+
+    #[test]
+    fn each_computer_gets_a_stable_profile_of_its_own() {
+        let a = profile_id("computer:machine:abc");
+        assert_eq!(a, profile_id("computer:machine:abc"));
+        assert_ne!(a, profile_id("computer:machine:abd"));
+        assert_ne!(a, [0u8; 16]);
+        let folder = profile_folder("computer:machine:abc");
+        assert_eq!(folder.len(), "remote-".len() + 16);
+        assert!(folder.starts_with("remote-"));
+        assert!(folder["remote-".len()..].bytes().all(|b| b.is_ascii_hexdigit()));
+        // Fixed across releases: a profile keeps its data after an update.
+        assert_eq!(profile_folder(""), profile_folder(""));
+        assert_eq!(
+            profile_id("x"),
+            {
+                let input = b"rein-browser-proxy:x";
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&fnv1a(0xcbf2_9ce4_8422_2325, input).to_be_bytes());
+                id[8..].copy_from_slice(&fnv1a(0x6c62_272e_07bb_0142, input).to_be_bytes());
+                id
+            }
+        );
+        // FNV-1a's published value for "a".
+        assert_eq!(fnv1a(0xcbf2_9ce4_8422_2325, b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]

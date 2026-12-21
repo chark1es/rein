@@ -19,6 +19,11 @@
 //! A forward takes the dev server's own port when nothing here serves it on
 //! any loopback name, so `localhost:<port>` is the same page on both
 //! machines (`localhost` in the answer says the view may load it so).
+//!
+//! The desktop's browser tabs also use SOCKS listeners made here
+//! (`browser_socks.rs`, ADR-216). They share these commands, and
+//! `forward_stop_all` keeps them listening on their port (a webview's proxy
+//! is fixed when it is made) and only ends their connections.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,16 +46,56 @@ const POLL_WAIT: Duration = Duration::from_secs(20);
 pub struct Forwards {
     open: Mutex<HashMap<u32, Arc<Forward>>>,
     next: AtomicU32,
+    /// SOCKS listeners kept across page loads, by the view's key (ADR-216).
+    /// Never locked while `open` is held.
+    kept: Mutex<HashMap<String, u32>>,
 }
 
 impl Forwards {
-    fn get(&self, forward: u32) -> Result<Arc<Forward>, String> {
+    pub(crate) fn get(&self, forward: u32) -> Result<Arc<Forward>, String> {
         self.open
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&forward)
             .cloned()
             .ok_or_else(|| "that forward is stopped".to_owned())
+    }
+
+    /// Registers a new forward; its id.
+    fn add(&self, forward: Forward) -> Result<u32, String> {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if open.len() >= MAX_FORWARDS {
+            return Err("too many forwards are open".into());
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        open.insert(id, Arc::new(forward));
+        Ok(id)
+    }
+
+    /// The listener kept under `key`, made by `make` the first time: its id
+    /// and the listener.
+    #[allow(dead_code)] // The desktop's browser tabs only; the phone includes this file too.
+    pub(crate) fn kept_or(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> std::io::Result<Forward>,
+    ) -> Result<(u32, Arc<Forward>), String> {
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&id) = kept.get(key)
+            && let Ok(forward) = self.get(id)
+        {
+            return Ok((id, forward));
+        }
+        let id = self.add(make().map_err(|error| error.to_string())?)?;
+        kept.insert(key.to_owned(), id);
+        Ok((id, self.get(id)?))
+    }
+
+    /// The listener kept under `key`, if there is one.
+    #[allow(dead_code)] // As above.
+    pub(crate) fn kept(&self, key: &str) -> Option<Arc<Forward>> {
+        let id = *self.kept.lock().unwrap_or_else(|p| p.into_inner()).get(key)?;
+        self.get(id).ok()
     }
 }
 
@@ -64,6 +109,17 @@ pub struct Listening {
     localhost: bool,
     /// This shell's IPC carries only JSON: bodies go as base64 text.
     text: bool,
+}
+
+impl Listening {
+    pub(crate) fn new(forward: u32, port: u16) -> Self {
+        Self {
+            forward,
+            port,
+            localhost: true,
+            text: TEXT_IPC,
+        }
+    }
 }
 
 /// Whether this platform's IPC carries only JSON.
@@ -116,18 +172,8 @@ pub async fn forward_listen(
         .await?
         .map_err(|error| error.to_string())?;
     let port = forward.port();
-    let id = state.next.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    state
-        .open
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(id, Arc::new(forward));
-    Ok(Listening {
-        forward: id,
-        port,
-        localhost: true,
-        text: TEXT_IPC,
-    })
+    let id = state.add(forward)?;
+    Ok(Listening::new(id, port))
 }
 
 /// The forward's next events, as raw bytes, or as base64 text when the view
@@ -199,7 +245,8 @@ pub async fn forward_close(
     blocking(move || forward.close(conn)).await
 }
 
-/// Stops a forward and ends its connections.
+/// Stops a forward and ends its connections (a kept SOCKS listener too:
+/// an agent's tab closed).
 #[tauri::command]
 pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Result<(), String> {
     let removed = state
@@ -207,6 +254,11 @@ pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Re
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&forward);
+    state
+        .kept
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|_, id| *id != forward);
     if let Some(forward) = removed {
         blocking(move || forward.stop()).await?;
     }
@@ -215,21 +267,34 @@ pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Re
 
 /// Stops every forward. The app calls it once when its page loads: forwards
 /// a page started belong to that page, and a reload or an interface update
-/// leaves the old ones with nothing to serve them.
+/// leaves the old ones with nothing to serve them. A kept SOCKS listener
+/// only ends its connections and starts a new event channel: the next page
+/// finds it on the same port.
 #[tauri::command]
 pub async fn forward_stop_all(state: tauri::State<'_, Forwards>) -> Result<(), String> {
-    let stopped: Vec<Arc<Forward>> = state
-        .open
+    let kept: Vec<u32> = state
+        .kept
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .drain()
-        .map(|(_, forward)| forward)
+        .values()
+        .copied()
         .collect();
-    if stopped.is_empty() {
+    let (reset, stopped): (Vec<(u32, Arc<Forward>)>, Vec<(u32, Arc<Forward>)>) = {
+        let mut open = state.open.lock().unwrap_or_else(|p| p.into_inner());
+        let all: Vec<(u32, Arc<Forward>)> = open.drain().collect();
+        let (reset, stopped): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|(id, _)| kept.contains(id));
+        open.extend(reset.iter().map(|(id, forward)| (*id, Arc::clone(forward))));
+        (reset, stopped)
+    };
+    if reset.is_empty() && stopped.is_empty() {
         return Ok(());
     }
     blocking(move || {
-        for forward in stopped {
+        for (_, forward) in reset {
+            forward.reset();
+        }
+        for (_, forward) in stopped {
             forward.stop();
         }
     })

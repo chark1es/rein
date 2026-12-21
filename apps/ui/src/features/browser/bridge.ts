@@ -43,6 +43,12 @@ export type NavPolicy = {
   loopback_ports: number[];
   /** Private and link-local addresses (never for a thread on another computer). */
   private: boolean;
+  /**
+   * The tab's loopback names go to the shell's SOCKS listener (ADR-216):
+   * `0.0.0.0` and `::` are then refused as not forwarded, for the view to send
+   * to `localhost`. Older shells ignore it, and never get such a tab.
+   */
+  proxied?: boolean;
 };
 
 export type BrowserCapabilities = {
@@ -50,6 +56,8 @@ export type BrowserCapabilities = {
   screenshots: boolean;
   /** Whether an agent's tab can be kept from storing anything; agents are hosted only then. */
   private_tabs?: boolean;
+  /** Whether a tab can send its loopback names to a SOCKS listener (ADR-216). */
+  socks?: boolean;
 };
 
 /** How a tab opens: whose it is, where its pages may go, and its document-start script. */
@@ -59,6 +67,8 @@ export type OpenOptions = {
   policy: NavPolicy;
   /** Runs at the start of every document in every frame (an agent's input lock). */
   initScript?: string | null;
+  /** The shell's SOCKS listener its loopback names go to (`socks.ts`), if any. */
+  proxy?: string | null;
 };
 
 export interface BrowserBridge {
@@ -120,6 +130,7 @@ export function nativeBrowserBridge(): BrowserBridge | null {
         ephemeral: options.ephemeral,
         policy: options.policy,
         initScript: options.initScript ?? null,
+        proxy: options.proxy ?? null,
       });
     },
     policy: async (tab, policy) => {

@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Another computer's pages keep their `localhost` address in the desktop browser.** On Windows,
+  and on macOS 14 and later, a Browser tab of a thread on another computer now sends every
+  `localhost` connection its page makes through the preview tunnel: the page itself, an API on
+  another port, a WebSocket and an OAuth callback all reach that computer's servers, and the page
+  keeps its own origin (and its cookies), even when the same port is busy on this computer. Only
+  ports the thread lists are reached, never this computer's own servers or a name that merely
+  points at loopback, and another user on this machine cannot use the connection. Each computer's
+  pages keep their own cookies. Older Macs, WSL threads, the Preview tab and the phone keep the
+  forward they used before (ADR-216).
 - **A Stop, an approval or a thread action survives a dropped connection.** When the link drops
   just as you press Stop, Approve, Pin, Settle or Rename, rein asks again on the next connection
   instead of saying it failed. The computer takes each action once, so a resend never undoes a

@@ -12,5 +12,19 @@ publish = false
 
 [dependencies]
 
+# The owner of a loopback connection (`owner` in lib.rs): macOS needs the
+# user id, Windows the TCP table and process tokens.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 rein-protocol = { path = "../rein-protocol" }

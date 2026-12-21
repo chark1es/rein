@@ -107,8 +107,8 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   outlives a dropped connection: the page's next request opens a new tunnel on the new
   connection, and a connection that is only degraded (same encrypted session, path coming back)
   keeps its open sockets. Any program of yours on your device can connect to a forward's port while
-  it is open, the same as with `ssh -L`. On Linux a connection from another user's process is
-  refused; on macOS and Windows it is not checked yet. The same-port check runs only when the
+  it is open, the same as with `ssh -L`. A connection from another user's process is refused on
+  Linux, macOS and Windows (ADR-216); the phone does not check. The same-port check runs only when the
   forward starts: on macOS a server on this device that starts later on that port (one that sets
   `SO_REUSEADDR`, or listens only on `::1`) can still take `localhost:<port>` from the forward.
 - If the operating system takes a forward's listener away (a phone app in the background) or the
@@ -156,8 +156,12 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
 
 The desktop app on macOS and Windows also opens a thread's `localhost` in its **Browser** tab, with
 an address bar, tabs and the element picker. The same rules apply: from another computer a tab
-reaches only the ports the thread's list names, through the same forward. See
-[browser.md](browser.md).
+reaches only the ports the thread's list names. On Windows and macOS 14+ it does so through a
+SOCKS listener of the app rather than one forward per page, so every `localhost` connection the
+page makes (an API on another port, a WebSocket) reaches the thread's computer and the page keeps
+its own address (ADR-216). The Preview tab and the phone keep their forwards: the Preview page
+lives inside the app's own window, which must keep reaching this computer's rein, and an iPhone's
+browser engine never hands `localhost` to a proxy. See [browser.md](browser.md).
 
 ## The phone
 

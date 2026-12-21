@@ -5,8 +5,8 @@
 //! when nothing here serves it (ADR-205), and the app
 //! carries each accepted connection's bytes through a preview tunnel to the
 //! computer that runs the server. This crate is the shell's half, with no
-//! async runtime and no dependency, so both shells and this workspace's tests
-//! use the same code.
+//! async runtime and no dependency beyond the OS bindings of the owner check,
+//! so both shells and this workspace's tests use the same code.
 //!
 //! The app reads [`Event`]s with [`Forward::next_events`] (a long poll), and
 //! answers with [`Forward::write`], [`Forward::credit`], [`Forward::eof`] and
@@ -16,13 +16,23 @@
 //!
 //! The accept loop backs off on errors instead of spinning, and reports
 //! [`Event::ListenerLost`] when its listener is gone (an OS that reclaims a
-//! suspended app's sockets), so the app can make a new one. On Linux a
-//! connection from another user's process is refused.
+//! suspended app's sockets), so the app can make a new one. A connection
+//! from another user's process is refused on Linux, macOS and Windows
+//! (see `owner`).
+//!
+//! [`Forward::socks`] is the same listener speaking SOCKS5 (ADR-216): the
+//! desktop's browser tabs of a thread on another computer use it as their
+//! proxy for loopback names, so a page keeps its `localhost:<port>` origin.
+//! Each connection first names where it goes. Only a loopback name or
+//! address is heard ([`Event::Connect`]); anything else is refused here,
+//! without a lookup, and the app answers each request with
+//! [`Forward::answer`] once its tunnel is open or refused.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -51,6 +61,9 @@ pub enum Event {
     Closed(u32, Option<String>),
     /// The listener is gone: nothing more is accepted on this forward.
     ListenerLost(Option<String>),
+    /// A SOCKS connection asks for this loopback port ([`Forward::socks`]);
+    /// it waits for [`Forward::answer`].
+    Connect(u32, u16),
 }
 
 impl Event {
@@ -61,43 +74,51 @@ impl Event {
             Self::Eof(_) => 3,
             Self::Closed(..) => 4,
             Self::ListenerLost(_) => 5,
+            Self::Connect(..) => 6,
         }
     }
 
     fn connection(&self) -> u32 {
         match self {
-            Self::Opened(id) | Self::Data(id, _) | Self::Eof(id) | Self::Closed(id, _) => *id,
+            Self::Opened(id)
+            | Self::Data(id, _)
+            | Self::Eof(id)
+            | Self::Closed(id, _)
+            | Self::Connect(id, _) => *id,
             Self::ListenerLost(_) => 0,
         }
     }
 
-    fn payload(&self) -> &[u8] {
+    fn payload(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Data(_, bytes) => bytes,
+            Self::Data(_, bytes) => Cow::Borrowed(bytes),
             Self::Closed(_, Some(message)) | Self::ListenerLost(Some(message)) => {
-                message.as_bytes()
+                Cow::Borrowed(message.as_bytes())
             }
+            Self::Connect(_, port) => Cow::Owned(port.to_le_bytes().to_vec()),
             Self::Opened(_) | Self::Eof(_) | Self::Closed(_, None) | Self::ListenerLost(None) => {
-                &[]
+                Cow::Borrowed(&[])
             }
         }
     }
 }
 
 /// Encodes events for the app: per event a kind byte (1 opened, 2 data,
-/// 3 eof, 4 closed, 5 listener lost), the connection id (0 for a lost
-/// listener) and the payload length as little-endian `u32`s, then the
-/// payload (data, or a closed or lost message). An app older than kind 5
-/// stops reading at it, which loses nothing: nothing follows it.
+/// 3 eof, 4 closed, 5 listener lost, 6 a SOCKS request), the connection id
+/// (0 for a lost listener) and the payload length as little-endian `u32`s,
+/// then the payload (data, a closed or lost message, or a requested port as
+/// a little-endian `u16`). An app older than kind 5 stops reading at it,
+/// which loses nothing: nothing follows it. Kind 6 comes only from a SOCKS
+/// listener, which only a newer app asks for.
 pub fn encode_events(events: &[Event]) -> Vec<u8> {
-    let size = events.iter().map(|event| 9 + event.payload().len()).sum();
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::new();
     for event in events {
+        let payload = event.payload();
+        out.reserve(9 + payload.len());
         out.push(event.tag());
         out.extend_from_slice(&event.connection().to_le_bytes());
-        let payload = event.payload();
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
+        out.extend_from_slice(&payload);
     }
     out
 }
@@ -197,18 +218,85 @@ struct Connection {
     credit: Arc<Credit>,
     /// Set when the app closed it, so its reader reports nothing more.
     closed: Arc<AtomicBool>,
+    /// A SOCKS request the app has not answered yet.
+    asking: AtomicBool,
 }
+
+/// What a listener speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Every connection is the one dev server's ([`Forward::listen_on`]).
+    Plain,
+    /// Every connection first names a loopback port ([`Forward::socks`]).
+    Socks,
+}
+
+/// What reached a SOCKS listener when it was asked for its own port, the
+/// shell's check that a webview really sends loopback traffic to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// A SOCKS request for the listener's own port, naming this host.
+    Proxied(String),
+    /// A connection that did not speak SOCKS at all: a page that reached the
+    /// listener directly, past its proxy.
+    Direct,
+}
+
+/// Probe results kept until read; older ones go first.
+const MAX_PROBES: usize = 8;
 
 struct Shared {
     connections: Mutex<HashMap<u32, Connection>>,
-    events: Sender<Event>,
+    /// Where events go: replaced by [`Forward::reset`], which ends a long
+    /// poll still waiting on the channel before.
+    events: Mutex<Sender<Event>>,
     stopped: AtomicBool,
     next: AtomicU32,
+    mode: Mode,
+    /// The listener's own port.
+    port: u16,
+    /// Connections accepted and not yet in `connections` (the owner check,
+    /// a SOCKS greeting), counted against [`MAX_CONNECTIONS`].
+    arriving: AtomicUsize,
+    probes: Mutex<VecDeque<Probe>>,
+    probed: Condvar,
 }
 
 impl Shared {
+    fn new(events: Sender<Event>, mode: Mode, port: u16) -> Self {
+        Self {
+            connections: Mutex::new(HashMap::new()),
+            events: Mutex::new(events),
+            stopped: AtomicBool::new(false),
+            next: AtomicU32::new(0),
+            mode,
+            port,
+            arriving: AtomicUsize::new(0),
+            probes: Mutex::new(VecDeque::new()),
+            probed: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<u32, Connection>> {
         self.connections.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Sends an event; false once nobody can hear it.
+    fn emit(&self, event: Event) -> bool {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(event)
+            .is_ok()
+    }
+
+    fn note_probe(&self, probe: Probe) {
+        let mut probes = self.probes.lock().unwrap_or_else(|p| p.into_inner());
+        if probes.len() >= MAX_PROBES {
+            probes.pop_front();
+        }
+        probes.push_back(probe);
+        self.probed.notify_all();
     }
 }
 
@@ -216,7 +304,8 @@ impl Shared {
 pub struct Forward {
     port: u16,
     shared: Arc<Shared>,
-    events: Mutex<Receiver<Event>>,
+    /// The receiving end of `shared.events`, swapped with it by a reset.
+    events: Mutex<Arc<Mutex<Receiver<Event>>>>,
 }
 
 impl std::fmt::Debug for Forward {
@@ -285,15 +374,26 @@ impl Forward {
     /// on a free port (see [`bind_forward`]). Either way `localhost` reaches
     /// only this forward on the port it gets.
     pub fn listen_on(prefer: Option<u16>) -> io::Result<Self> {
-        let listener = bind_forward(prefer)?;
+        Self::start(bind_forward(prefer)?, Mode::Plain)
+    }
+
+    /// A SOCKS5 listener on a free `127.0.0.1` port (ADR-216). A client
+    /// that offers no-authentication and asks to CONNECT to a loopback name
+    /// or address (`localhost`, `*.localhost`, 127/8, `::1`, and `0.0.0.0`
+    /// or `::`, which mean `localhost` here) is reported as
+    /// [`Event::Connect`] and waits for [`Forward::answer`]. Every other
+    /// request is refused at once: another command, another host (a DNS
+    /// name is never looked up, so one that resolves to loopback is refused
+    /// too), or port 0. A request for the listener's own port is the shell's
+    /// [`Probe`] and is refused after it is noted.
+    pub fn socks() -> io::Result<Self> {
+        Self::start(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?, Mode::Socks)
+    }
+
+    fn start(listener: TcpListener, mode: Mode) -> io::Result<Self> {
         let port = listener.local_addr()?.port();
         let (sender, receiver) = channel();
-        let shared = Arc::new(Shared {
-            connections: Mutex::new(HashMap::new()),
-            events: sender,
-            stopped: AtomicBool::new(false),
-            next: AtomicU32::new(0),
-        });
+        let shared = Arc::new(Shared::new(sender, mode, port));
         let accepting = Arc::clone(&shared);
         thread::Builder::new()
             .name(format!("forward-{port}"))
@@ -301,7 +401,7 @@ impl Forward {
         Ok(Self {
             port,
             shared,
-            events: Mutex::new(receiver),
+            events: Mutex::new(Arc::new(Mutex::new(receiver))),
         })
     }
 
@@ -310,10 +410,17 @@ impl Forward {
         self.port
     }
 
+    /// Whether it is a SOCKS listener ([`Forward::socks`]).
+    pub fn is_socks(&self) -> bool {
+        self.shared.mode == Mode::Socks
+    }
+
     /// Waits up to `wait` for something to happen, then returns everything
-    /// that has: empty when nothing did, or once the forward stopped.
+    /// that has: empty when nothing did, once the forward stopped, or once a
+    /// [`Forward::reset`] made a new channel.
     pub fn next_events(&self, wait: Duration) -> Vec<Event> {
-        let receiver = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        let current = Arc::clone(&self.events.lock().unwrap_or_else(|p| p.into_inner()));
+        let receiver = current.lock().unwrap_or_else(|p| p.into_inner());
         let mut events = Vec::new();
         match receiver.recv_timeout(wait) {
             Ok(event) => events.push(event),
@@ -325,10 +432,85 @@ impl Forward {
         events
     }
 
-    /// Writes the server's bytes to a connection.
+    /// Writes the server's bytes to a connection. A SOCKS request must be
+    /// answered first: the client reads the reply before any page bytes.
     pub fn write(&self, connection: u32, data: &[u8]) -> io::Result<()> {
-        let stream = self.stream(connection)?;
+        let stream = {
+            let table = self.shared.lock();
+            let entry = table.get(&connection).ok_or_else(closed_connection)?;
+            if entry.asking.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "that connection's request is not answered yet",
+                ));
+            }
+            Arc::clone(&entry.stream)
+        };
         (&*stream).write_all(data)
+    }
+
+    /// Answers a SOCKS request ([`Event::Connect`]): `granted` once the
+    /// tunnel to its port is open, so the page's bytes may flow; otherwise
+    /// the client hears the request is not allowed and the connection ends.
+    pub fn answer(&self, connection: u32, granted: bool) -> io::Result<()> {
+        let stream = {
+            let table = self.shared.lock();
+            let entry = table.get(&connection).ok_or_else(closed_connection)?;
+            if !entry.asking.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "that connection has no request to answer",
+                ));
+            }
+            Arc::clone(&entry.stream)
+        };
+        let code = if granted {
+            socks::SUCCEEDED
+        } else {
+            socks::NOT_ALLOWED
+        };
+        let written = (&*stream).write_all(&socks::reply(code));
+        if !granted || written.is_err() {
+            self.close(connection);
+        }
+        written
+    }
+
+    /// Ends every connection and starts a new event channel, keeping the
+    /// listener and its port: a SOCKS listener outlives the page that used
+    /// it, because a webview's proxy port is fixed when it is made. A long
+    /// poll still waiting on the old channel (a page that reloaded) returns
+    /// at once, so nothing meant for the next page is lost to it.
+    pub fn reset(&self) {
+        let connections: Vec<Connection> = self.shared.lock().drain().map(|(_, c)| c).collect();
+        for entry in &connections {
+            end(entry);
+        }
+        let (sender, receiver) = channel();
+        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(Mutex::new(receiver));
+        // The old sender is dropped here, which wakes a poll on the old channel.
+        *self.shared.events.lock().unwrap_or_else(|p| p.into_inner()) = sender;
+        self.clear_probes();
+    }
+
+    /// Forgets probe results heard so far.
+    pub fn clear_probes(&self) {
+        self.shared
+            .probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// The oldest probe result not read yet, waiting up to `wait` for one.
+    pub fn wait_probe(&self, wait: Duration) -> Option<Probe> {
+        let probes = self.shared.probes.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut probes, _) = self
+            .shared
+            .probed
+            .wait_timeout_while(probes, wait, |probes| probes.is_empty())
+            .unwrap_or_else(|p| p.into_inner());
+        probes.pop_front()
     }
 
     /// The app has taken `total` bytes from this connection so far; its
@@ -391,8 +573,12 @@ impl Forward {
             .lock()
             .get(&connection)
             .map(|entry| Arc::clone(&entry.stream))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "that connection is closed"))
+            .ok_or_else(closed_connection)
     }
+}
+
+fn closed_connection() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "that connection is closed")
 }
 
 impl Drop for Forward {
@@ -476,9 +662,7 @@ fn accept_with(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if listener_gone(&error) => {
-                let _ = shared
-                    .events
-                    .send(Event::ListenerLost(Some(error.to_string())));
+                shared.emit(Event::ListenerLost(Some(error.to_string())));
                 return;
             }
             Err(_) => {
@@ -487,43 +671,96 @@ fn accept_with(
                 continue;
             }
         };
-        if shared.lock().len() >= MAX_CONNECTIONS || !owner::same_user(&stream) {
+        let busy = shared.lock().len() + shared.arriving.load(Ordering::SeqCst);
+        if busy >= MAX_CONNECTIONS {
             let _ = stream.shutdown(Shutdown::Both);
             continue;
         }
-        let _ = stream.set_nodelay(true);
-        let stream = Arc::new(stream);
-        let reader = Arc::clone(&stream);
         let id = shared.next.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        let credit = Arc::new(Credit {
-            total: Mutex::new(0),
-            changed: Condvar::new(),
-        });
-        let closed = Arc::new(AtomicBool::new(false));
-        shared.lock().insert(
-            id,
-            Connection {
-                stream,
-                credit: Arc::clone(&credit),
-                closed: Arc::clone(&closed),
-            },
-        );
-        if shared.events.send(Event::Opened(id)).is_err() {
+        shared.arriving.fetch_add(1, Ordering::SeqCst);
+        let serving = Arc::clone(shared);
+        // A connection that gets no thread is dropped with the closure, which
+        // closes it; nothing was reported about it yet.
+        if thread::Builder::new()
+            .name(format!("forward-conn-{id}"))
+            .spawn(move || serve(id, stream, serving))
+            .is_err()
+        {
+            shared.arriving.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Counts a connection as arriving until it is in the table or turned away.
+struct Arriving<'a>(&'a Shared);
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.0.arriving.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One accepted connection, on its own thread: the owner check (a lookup
+/// that may take a moment on macOS, so never on the accept loop), a SOCKS
+/// listener's greeting and request, then its reader.
+fn serve(id: u32, stream: TcpStream, shared: Arc<Shared>) {
+    let arriving = Arriving(&shared);
+    if !owner::same_user(&stream) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    let _ = stream.set_nodelay(true);
+    let asked = match shared.mode {
+        Mode::Plain => None,
+        Mode::Socks => {
+            let _ = stream.set_read_timeout(Some(socks::GREETING_WAIT));
+            match socks::handshake(&mut &stream, shared.port) {
+                socks::Handshake::Connect(port) => {
+                    let _ = stream.set_read_timeout(None);
+                    Some(port)
+                }
+                socks::Handshake::Probe(probe) => {
+                    shared.note_probe(probe);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+                socks::Handshake::Refused => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+        }
+    };
+    let stream = Arc::new(stream);
+    let credit = Arc::new(Credit {
+        total: Mutex::new(0),
+        changed: Condvar::new(),
+    });
+    let closed = Arc::new(AtomicBool::new(false));
+    {
+        let mut table = shared.lock();
+        if shared.stopped.load(Ordering::SeqCst) {
+            drop(table);
+            let _ = stream.shutdown(Shutdown::Both);
             return;
         }
-        let reading = Arc::clone(shared);
-        let spawned = thread::Builder::new()
-            .name(format!("forward-conn-{id}"))
-            .spawn(move || read(id, reader, credit, closed, reading));
-        if spawned.is_err() {
-            if let Some(entry) = shared.lock().remove(&id) {
-                end(&entry);
-            }
-            let _ = shared.events.send(Event::Closed(
-                id,
-                Some("no thread for the connection".into()),
-            ));
-        }
+        table.insert(
+            id,
+            Connection {
+                stream: Arc::clone(&stream),
+                credit: Arc::clone(&credit),
+                closed: Arc::clone(&closed),
+                asking: AtomicBool::new(asked.is_some()),
+            },
+        );
+    }
+    drop(arriving);
+    let event = match asked {
+        None => Event::Opened(id),
+        Some(port) => Event::Connect(id, port),
+    };
+    if shared.emit(event) {
+        read(id, stream, credit, closed, shared);
     }
 }
 
@@ -554,17 +791,13 @@ fn read(
         match (&*stream).read(&mut buffer[..want]) {
             Ok(0) => {
                 if !closed.load(Ordering::SeqCst) {
-                    let _ = shared.events.send(Event::Eof(id));
+                    shared.emit(Event::Eof(id));
                 }
                 return;
             }
             Ok(read) => {
                 sent += read as u64;
-                if shared
-                    .events
-                    .send(Event::Data(id, buffer[..read].to_vec()))
-                    .is_err()
-                {
+                if !shared.emit(Event::Data(id, buffer[..read].to_vec())) {
                     return;
                 }
             }
@@ -572,9 +805,7 @@ fn read(
             Err(error) => {
                 if !closed.load(Ordering::SeqCst) {
                     shared.lock().remove(&id);
-                    let _ = shared
-                        .events
-                        .send(Event::Closed(id, Some(error.to_string())));
+                    shared.emit(Event::Closed(id, Some(error.to_string())));
                 }
                 return;
             }
@@ -582,9 +813,174 @@ fn read(
     }
 }
 
-/// Who a loopback connection comes from. Another user's process on this
-/// machine could otherwise reach the remote dev server with this user's
-/// access (t3code #41988).
+/// The SOCKS5 greeting and request (RFC 1928), as much of it as a webview's
+/// proxy client uses: no authentication, CONNECT only.
+mod socks {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
+
+    use super::Probe;
+
+    /// How long a client may take to greet and ask.
+    pub(crate) const GREETING_WAIT: Duration = Duration::from_secs(10);
+
+    pub(crate) const SUCCEEDED: u8 = 0;
+    /// "Connection not allowed by ruleset".
+    pub(crate) const NOT_ALLOWED: u8 = 2;
+    const COMMAND_NOT_SUPPORTED: u8 = 7;
+    const ADDRESS_NOT_SUPPORTED: u8 = 8;
+    const NO_AUTHENTICATION: u8 = 0;
+    const NO_ACCEPTABLE_METHOD: u8 = 0xff;
+    const CONNECT: u8 = 1;
+
+    /// A reply with no bound address (a page never reads one).
+    pub(crate) fn reply(code: u8) -> [u8; 10] {
+        [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// How a connection's greeting and request went.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Handshake {
+        /// It asks for this loopback port; the app answers.
+        Connect(u16),
+        /// The shell's own probe (see [`Probe`]); it was refused.
+        Probe(Probe),
+        /// Refused (and told why, when it got that far).
+        Refused,
+    }
+
+    /// Where a request goes, as the client named it.
+    enum Destination {
+        V4(Ipv4Addr),
+        V6(Ipv6Addr),
+        Name(Vec<u8>),
+    }
+
+    fn loopback_v4(ip: Ipv4Addr) -> bool {
+        // 0.0.0.0 means "this machine" in a URL: the thread's localhost.
+        ip.is_loopback() || ip.is_unspecified()
+    }
+
+    fn loopback_v6(ip: Ipv6Addr) -> bool {
+        ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(loopback_v4)
+    }
+
+    /// The destination's host when it is a loopback name or address, else
+    /// none. Webviews send IP literals as names too, sometimes with a
+    /// trailing dot. Names are never looked up: `localhost`, `*.localhost`
+    /// and loopback literals are the only names heard, so a DNS name that
+    /// resolves to loopback (or anywhere else) is refused.
+    fn loopback_host(destination: &Destination) -> Option<String> {
+        match destination {
+            Destination::V4(ip) => loopback_v4(*ip).then(|| ip.to_string()),
+            Destination::V6(ip) => loopback_v6(*ip).then(|| ip.to_string()),
+            Destination::Name(bytes) => {
+                let name = std::str::from_utf8(bytes).ok()?;
+                if !name.is_ascii() {
+                    return None;
+                }
+                let name = name.to_ascii_lowercase();
+                let name = name.trim_end_matches('.');
+                let bare = name
+                    .strip_prefix('[')
+                    .and_then(|inner| inner.strip_suffix(']'))
+                    .unwrap_or(name);
+                let loopback = bare == "localhost"
+                    || (bare.ends_with(".localhost") && !bare.starts_with('.'))
+                    || bare.parse::<Ipv4Addr>().is_ok_and(loopback_v4)
+                    || bare.parse::<Ipv6Addr>().is_ok_and(loopback_v6);
+                loopback.then(|| bare.to_owned())
+            }
+        }
+    }
+
+    fn read_bytes(stream: &mut impl Read, count: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; count];
+        stream.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// Reads the greeting and the request, answering everything but a
+    /// granted CONNECT. Reads exactly what the protocol says, so bytes a
+    /// client sends right after its request stay for the reader.
+    pub(crate) fn handshake(stream: &mut (impl Read + Write), own_port: u16) -> Handshake {
+        let Some(head) = read_bytes(stream, 2) else {
+            return Handshake::Refused;
+        };
+        if head[0] != 5 {
+            // Not SOCKS5 at all: a page that loaded the listener itself.
+            return Handshake::Probe(Probe::Direct);
+        }
+        let Some(methods) = read_bytes(stream, usize::from(head[1])) else {
+            return Handshake::Refused;
+        };
+        if !methods.contains(&NO_AUTHENTICATION) {
+            let _ = stream.write_all(&[5, NO_ACCEPTABLE_METHOD]);
+            return Handshake::Refused;
+        }
+        if stream.write_all(&[5, NO_AUTHENTICATION]).is_err() {
+            return Handshake::Refused;
+        }
+        let Some(request) = read_bytes(stream, 4) else {
+            return Handshake::Refused;
+        };
+        if request[0] != 5 {
+            return Handshake::Refused;
+        }
+        let destination = match request[3] {
+            1 => match read_bytes(stream, 4) {
+                Some(bytes) => Destination::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])),
+                None => return Handshake::Refused,
+            },
+            4 => match read_bytes(stream, 16).and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()) {
+                Some(bytes) => Destination::V6(Ipv6Addr::from(bytes)),
+                None => return Handshake::Refused,
+            },
+            3 => {
+                let Some(length) = read_bytes(stream, 1) else {
+                    return Handshake::Refused;
+                };
+                match read_bytes(stream, usize::from(length[0])) {
+                    Some(name) => Destination::Name(name),
+                    None => return Handshake::Refused,
+                }
+            }
+            _ => {
+                let _ = stream.write_all(&reply(ADDRESS_NOT_SUPPORTED));
+                return Handshake::Refused;
+            }
+        };
+        let Some(port) = read_bytes(stream, 2) else {
+            return Handshake::Refused;
+        };
+        let port = u16::from_be_bytes([port[0], port[1]]);
+        if request[1] != CONNECT {
+            let _ = stream.write_all(&reply(COMMAND_NOT_SUPPORTED));
+            return Handshake::Refused;
+        }
+        let Some(host) = loopback_host(&destination) else {
+            let _ = stream.write_all(&reply(NOT_ALLOWED));
+            return Handshake::Refused;
+        };
+        if port == 0 || port == own_port {
+            let _ = stream.write_all(&reply(NOT_ALLOWED));
+            return if port == own_port {
+                Handshake::Probe(Probe::Proxied(host))
+            } else {
+                Handshake::Refused
+            };
+        }
+        Handshake::Connect(port)
+    }
+}
+
+/// Who a loopback connection comes from. Neither a webview's SOCKS client
+/// nor a browser on a plain forward can authenticate, so another user's
+/// process on this machine could otherwise reach the remote dev server with
+/// this user's access (t3code #39393, #41988). Linux reads `/proc/net/tcp`,
+/// macOS asks `lsof`, and Windows reads the owning process from the TCP table
+/// and compares its user with ours.
 mod owner {
     use std::net::{IpAddr, SocketAddr, TcpStream};
 
@@ -659,8 +1055,257 @@ mod owner {
         uid_of(table, peer, ours).is_none_or(|uid| uid == me)
     }
 
-    /// Elsewhere the OS gives no cheap owner lookup; see ADR-205.
-    #[cfg(not(target_os = "linux"))]
+    /// The uid `lsof -F un` gives for the process holding the socket whose
+    /// local end is `peer` and whose remote end is `ours`. lsof prints a
+    /// process as `p<pid>` then `u<uid>`, then each socket as
+    /// `n<local>-><remote>`. Without root it lists this user's processes
+    /// only, so another user's client has no row at all.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn lsof_owner(output: &str, peer: SocketAddr, ours: SocketAddr) -> Option<u32> {
+        let socket = format!("n{peer}->{ours}");
+        let mut owner = None;
+        for line in output.lines().map(str::trim) {
+            if line.starts_with('p') {
+                owner = None;
+            } else if let Some(uid) = line.strip_prefix('u') {
+                owner = uid.parse().ok();
+            } else if line == socket {
+                return owner;
+            }
+        }
+        None
+    }
+
+    /// How long the macOS lookup may take before the connection is refused.
+    #[cfg(target_os = "macos")]
+    const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// What `lsof` says about the sockets at `peer`, or none when it could
+    /// not run or took too long.
+    #[cfg(target_os = "macos")]
+    fn lsof(peer: SocketAddr) -> Option<String> {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/usr/sbin/lsof")
+            .arg("-nP")
+            .arg(format!("-iTCP@{peer}"))
+            .args(["-F", "un"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            let _ = send.send(text);
+        });
+        let output = receive.recv_timeout(LOOKUP_WAIT).ok();
+        if output.is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        output
+    }
+
+    /// Whether the peer of an accepted connection runs as this user. A
+    /// connection whose owner `lsof` cannot name is refused.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn same_user(stream: &TcpStream) -> bool {
+        let (Ok(peer), Ok(ours)) = (stream.peer_addr(), stream.local_addr()) else {
+            return false;
+        };
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        lsof(peer).is_some_and(|output| lsof_owner(&output, peer, ours) == Some(me))
+    }
+
+    /// The owning process of the TCP table row whose local end is `peer`
+    /// and whose remote end is `ours` (rows as `(local, remote, pid)`).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn row_owner(
+        rows: impl IntoIterator<Item = (SocketAddr, SocketAddr, u32)>,
+        peer: SocketAddr,
+        ours: SocketAddr,
+    ) -> Option<u32> {
+        rows.into_iter()
+            .find(|(local, remote, _)| *local == peer && *remote == ours)
+            .map(|(_, _, pid)| pid)
+    }
+
+    /// Whether the peer of an accepted connection runs as this user: its
+    /// process, from the TCP table, has this process's user SID. A process
+    /// this user may not open (another user's) is refused, and so is a
+    /// connection the table does not list.
+    #[cfg(windows)]
+    pub(crate) fn same_user(stream: &TcpStream) -> bool {
+        let (Ok(peer), Ok(ours)) = (stream.peer_addr(), stream.local_addr()) else {
+            return false;
+        };
+        windows::connections(peer.is_ipv4())
+            .and_then(|rows| row_owner(rows, peer, ours))
+            .is_some_and(windows::runs_as_me)
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use std::ffi::c_void;
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR,
+        };
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+            MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        /// A table row's port: the low 16 bits of the field, in network order.
+        fn port_of(field: u32) -> u16 {
+            u16::from_be((field & 0xffff) as u16)
+        }
+
+        /// Reads one connection table into an aligned buffer, growing it
+        /// while the table grows between the size query and the read.
+        fn table(family: u32) -> Option<Vec<u64>> {
+            let mut size: u32 = 0;
+            for _ in 0..8 {
+                let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
+                // SAFETY: the buffer is `size` bytes or more and 8-byte
+                // aligned, which covers the table's alignment; `size` is in
+                // and out.
+                let status = unsafe {
+                    GetExtendedTcpTable(
+                        buffer.as_mut_ptr().cast::<c_void>(),
+                        &mut size,
+                        0,
+                        family,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                match status {
+                    NO_ERROR => return Some(buffer),
+                    ERROR_INSUFFICIENT_BUFFER => continue,
+                    _ => return None,
+                }
+            }
+            None
+        }
+
+        /// Every TCP connection of one family, as `(local, remote, pid)`.
+        pub(super) fn connections(v4: bool) -> Option<Vec<(SocketAddr, SocketAddr, u32)>> {
+            let mut rows = Vec::new();
+            if v4 {
+                let buffer = table(u32::from(AF_INET))?;
+                // SAFETY: a successful call wrote a MIB_TCPTABLE_OWNER_PID
+                // header followed by `dwNumEntries` rows into this buffer.
+                unsafe {
+                    let header = buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+                    let count = (*header).dwNumEntries as usize;
+                    let first = std::ptr::addr_of!((*header).table).cast::<MIB_TCPROW_OWNER_PID>();
+                    for index in 0..count {
+                        let row = &*first.add(index);
+                        let local = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                        let remote = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                        rows.push((
+                            SocketAddr::from((local, port_of(row.dwLocalPort))),
+                            SocketAddr::from((remote, port_of(row.dwRemotePort))),
+                            row.dwOwningPid,
+                        ));
+                    }
+                }
+            } else {
+                let buffer = table(u32::from(AF_INET6))?;
+                // SAFETY: as above, for the IPv6 table.
+                unsafe {
+                    let header = buffer.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+                    let count = (*header).dwNumEntries as usize;
+                    let first =
+                        std::ptr::addr_of!((*header).table).cast::<MIB_TCP6ROW_OWNER_PID>();
+                    for index in 0..count {
+                        let row = &*first.add(index);
+                        rows.push((
+                            SocketAddr::from((
+                                Ipv6Addr::from(row.ucLocalAddr),
+                                port_of(row.dwLocalPort),
+                            )),
+                            SocketAddr::from((
+                                Ipv6Addr::from(row.ucRemoteAddr),
+                                port_of(row.dwRemotePort),
+                            )),
+                            row.dwOwningPid,
+                        ));
+                    }
+                }
+            }
+            Some(rows)
+        }
+
+        /// The `TOKEN_USER` of a process's token, in an aligned buffer.
+        fn token_user(process: HANDLE) -> Option<Vec<u64>> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: `process` is a live handle with query rights; the
+            // token handle is closed below.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+                return None;
+            }
+            let mut size: u32 = 0;
+            // SAFETY: a size query with no buffer.
+            unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) };
+            let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
+            // SAFETY: the buffer holds `size` bytes, 8-byte aligned.
+            let read = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    size,
+                    &mut size,
+                )
+            };
+            // SAFETY: the token handle came from OpenProcessToken.
+            unsafe { CloseHandle(token) };
+            (read != 0 && size > 0).then_some(buffer)
+        }
+
+        /// Whether process `pid` runs as the same user as this one.
+        pub(super) fn runs_as_me(pid: u32) -> bool {
+            // SAFETY: plain handle calls; the handle is closed below.
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                return false;
+            }
+            let theirs = token_user(process);
+            // SAFETY: `process` came from OpenProcess.
+            unsafe { CloseHandle(process) };
+            // SAFETY: the pseudo handle needs no closing.
+            let mine = token_user(unsafe { GetCurrentProcess() });
+            let (Some(theirs), Some(mine)) = (theirs, mine) else {
+                return false;
+            };
+            // SAFETY: each buffer holds a TOKEN_USER whose SID points into it.
+            unsafe {
+                let theirs = (*theirs.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                let mine = (*mine.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                EqualSid(theirs, mine) != 0
+            }
+        }
+    }
+
+    /// Elsewhere (the phone) the OS gives no cheap owner lookup, so none is
+    /// made; see ADR-205. The phone has no SOCKS listener (ADR-216).
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) fn same_user(_stream: &TcpStream) -> bool {
         true
     }
@@ -901,13 +1546,7 @@ mod tests {
 
     fn shared() -> (Arc<Shared>, Receiver<Event>) {
         let (sender, receiver) = channel();
-        let shared = Arc::new(Shared {
-            connections: Mutex::new(HashMap::new()),
-            events: sender,
-            stopped: AtomicBool::new(false),
-            next: AtomicU32::new(0),
-        });
-        (shared, receiver)
+        (Arc::new(Shared::new(sender, Mode::Plain, 0)), receiver)
     }
 
     #[test]
@@ -1044,6 +1683,426 @@ mod tests {
         // The table names this process for both ends.
         assert!(owner::same_user(&browser));
         events_until(&forward, |events| events.contains(&Event::Opened(1)));
+    }
+
+    // SOCKS (ADR-216).
+
+    /// A connection's bytes in, what the listener wrote out.
+    struct Fake {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Fake {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for Fake {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn name(host: &str) -> Vec<u8> {
+        [vec![3, host.len() as u8], host.as_bytes().to_vec()].concat()
+    }
+
+    fn v4(ip: [u8; 4]) -> Vec<u8> {
+        [vec![1], ip.to_vec()].concat()
+    }
+
+    fn v6(ip: Ipv6Addr) -> Vec<u8> {
+        [vec![4], ip.octets().to_vec()].concat()
+    }
+
+    /// A no-authentication greeting and a request with `command`.
+    fn request(command: u8, destination: &[u8], port: u16) -> Vec<u8> {
+        [
+            vec![5, 1, 0, 5, command, 0],
+            destination.to_vec(),
+            port.to_be_bytes().to_vec(),
+        ]
+        .concat()
+    }
+
+    fn shake(input: Vec<u8>, own_port: u16) -> (socks::Handshake, Fake) {
+        let mut fake = Fake {
+            input: io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        let outcome = socks::handshake(&mut fake, own_port);
+        (outcome, fake)
+    }
+
+    #[test]
+    fn a_socks_request_for_a_loopback_name_is_heard() {
+        for destination in [
+            name("localhost"),
+            name("LOCALHOST."),
+            name("app.localhost"),
+            name("127.0.0.1"),
+            name("127.9.9.9"),
+            name("[::1]"),
+            name("::1"),
+            name("0.0.0.0"),
+            name("::"),
+            v4([127, 0, 0, 1]),
+            v4([127, 1, 2, 3]),
+            v4([0, 0, 0, 0]),
+            v6(Ipv6Addr::LOCALHOST),
+            v6(Ipv6Addr::UNSPECIFIED),
+            v6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        ] {
+            let (outcome, fake) = shake(request(1, &destination, 5173), 1080);
+            assert_eq!(outcome, socks::Handshake::Connect(5173), "{destination:?}");
+            // Only the method choice: the reply waits for the app.
+            assert_eq!(fake.output, [5, 0], "{destination:?}");
+        }
+    }
+
+    #[test]
+    fn a_socks_request_for_anything_else_is_refused_without_a_lookup() {
+        for destination in [
+            name("example.com"),
+            name("localhost.example.com"),
+            name("127.0.0.1.nip.io"),
+            name(".localhost"),
+            name("10.0.0.1"),
+            name("192.168.1.10"),
+            name("l\u{043e}calhost"),
+            name(""),
+            v4([192, 168, 1, 1]),
+            v4([10, 0, 0, 5]),
+            v4([8, 8, 8, 8]),
+            v4([169, 254, 169, 254]),
+            v6("2001:db8::1".parse().unwrap()),
+            v6("fe80::1".parse().unwrap()),
+            v6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+        ] {
+            let (outcome, fake) = shake(request(1, &destination, 5173), 1080);
+            assert_eq!(outcome, socks::Handshake::Refused, "{destination:?}");
+            assert_eq!(
+                fake.output,
+                [vec![5, 0], socks::reply(socks::NOT_ALLOWED).to_vec()].concat(),
+                "{destination:?}"
+            );
+        }
+        // Port 0.
+        let (outcome, _) = shake(request(1, &name("localhost"), 0), 1080);
+        assert_eq!(outcome, socks::Handshake::Refused);
+    }
+
+    #[test]
+    fn socks_refuses_other_commands_addresses_and_authentication() {
+        // BIND.
+        let (outcome, fake) = shake(request(2, &name("localhost"), 5173), 1080);
+        assert_eq!(outcome, socks::Handshake::Refused);
+        assert_eq!(fake.output[2..], socks::reply(7));
+        // An address type that does not exist.
+        let (outcome, fake) = shake(vec![5, 1, 0, 5, 1, 0, 9, 1, 2, 3, 4], 1080);
+        assert_eq!(outcome, socks::Handshake::Refused);
+        assert_eq!(fake.output[2..], socks::reply(8));
+        // Only username/password offered: no auth is ever bypassed.
+        let (outcome, fake) = shake(vec![5, 1, 2], 1080);
+        assert_eq!(outcome, socks::Handshake::Refused);
+        assert_eq!(fake.output, [5, 0xff]);
+        // A request cut short.
+        let (outcome, _) = shake(vec![5, 1, 0, 5, 1, 0, 3, 9, b'l'], 1080);
+        assert_eq!(outcome, socks::Handshake::Refused);
+    }
+
+    #[test]
+    fn socks_probes_are_told_apart() {
+        let (outcome, fake) = shake(request(1, &name("localhost"), 1080), 1080);
+        assert_eq!(
+            outcome,
+            socks::Handshake::Probe(Probe::Proxied("localhost".into()))
+        );
+        assert_eq!(fake.output[2..], socks::reply(socks::NOT_ALLOWED));
+        let (outcome, _) = shake(request(1, &v4([127, 0, 0, 1]), 1080), 1080);
+        assert_eq!(
+            outcome,
+            socks::Handshake::Probe(Probe::Proxied("127.0.0.1".into()))
+        );
+        // A page that loaded the listener itself.
+        let (outcome, fake) = shake(b"GET / HTTP/1.1\r\n\r\n".to_vec(), 1080);
+        assert_eq!(outcome, socks::Handshake::Probe(Probe::Direct));
+        assert!(fake.output.is_empty());
+    }
+
+    #[test]
+    fn bytes_sent_right_after_a_request_stay_for_the_reader() {
+        let input = [request(1, &name("localhost"), 5173), b"GET".to_vec()].concat();
+        let (outcome, mut fake) = shake(input, 1080);
+        assert_eq!(outcome, socks::Handshake::Connect(5173));
+        let mut rest = Vec::new();
+        fake.input.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"GET");
+    }
+
+    #[test]
+    fn connect_events_encode_their_port() {
+        assert_eq!(
+            encode_events(&[Event::Connect(3, 5173)]),
+            [6, 3, 0, 0, 0, 2, 0, 0, 0, 0x35, 0x14]
+        );
+    }
+
+    /// Greets a SOCKS listener and asks for `destination:port`; the reply code.
+    fn socks_connect(listener: u16, destination: &[u8], port: u16) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, listener)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.write_all(&request(1, destination, port)).unwrap();
+        let mut chosen = [0u8; 2];
+        stream.read_exact(&mut chosen).unwrap();
+        assert_eq!(chosen, [5, 0]);
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).unwrap();
+        (stream, reply[1])
+    }
+
+    /// A dev server that answers each request with `body` and closes.
+    fn server(body: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1];
+                while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    seen.push(byte[0]);
+                }
+                let _ = stream.write_all(body);
+            }
+        });
+        port
+    }
+
+    /// Stands in for the app and the daemon: a request for a listed port is
+    /// carried to it (the tunnel), anything else is refused. Returns the
+    /// ports it was asked for, once `stop` is set.
+    fn carry(
+        forward: Arc<Forward>,
+        listed: Vec<u16>,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<Vec<u16>> {
+        thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut upstream: HashMap<u32, (TcpStream, u64)> = HashMap::new();
+            while !stop.load(Ordering::SeqCst) {
+                for event in forward.next_events(Duration::from_millis(50)) {
+                    match event {
+                        Event::Connect(id, port) => {
+                            asked.push(port);
+                            if !listed.contains(&port) {
+                                forward.answer(id, false).unwrap();
+                                continue;
+                            }
+                            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                            let mut reading = stream.try_clone().unwrap();
+                            forward.answer(id, true).unwrap();
+                            let back = Arc::clone(&forward);
+                            thread::spawn(move || {
+                                let mut buffer = [0u8; 4096];
+                                while let Ok(read) = reading.read(&mut buffer) {
+                                    if read == 0 || back.write(id, &buffer[..read]).is_err() {
+                                        break;
+                                    }
+                                }
+                                back.eof(id);
+                            });
+                            upstream.insert(id, (stream, 0));
+                        }
+                        Event::Data(id, bytes) => {
+                            if let Some((stream, total)) = upstream.get_mut(&id) {
+                                stream.write_all(&bytes).unwrap();
+                                *total += bytes.len() as u64;
+                                forward.credit(id, *total);
+                            }
+                        }
+                        Event::Eof(id) => {
+                            if let Some((stream, _)) = upstream.get(&id) {
+                                let _ = stream.shutdown(Shutdown::Write);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            asked
+        })
+    }
+
+    /// The two-port fixture: a page on one port fetching an API on another,
+    /// both on the thread's computer, each by the name the page uses.
+    #[test]
+    fn a_page_on_one_port_reaches_another_through_socks() {
+        let page = server(b"HTTP/1.0 200 OK\r\n\r\npage");
+        let api = server(b"HTTP/1.0 200 OK\r\n\r\napi");
+        let unlisted = server(b"HTTP/1.0 200 OK\r\n\r\nsecret");
+        let forward = Arc::new(Forward::socks().unwrap());
+        assert!(forward.is_socks());
+        let stop = Arc::new(AtomicBool::new(false));
+        let app = carry(Arc::clone(&forward), vec![page, api], Arc::clone(&stop));
+
+        let fetch = |destination: Vec<u8>, port: u16| {
+            let (mut stream, code) = socks_connect(forward.port(), &destination, port);
+            assert_eq!(code, socks::SUCCEEDED, "{destination:?}:{port}");
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).unwrap();
+            String::from_utf8(answer).unwrap()
+        };
+        assert!(fetch(name("localhost"), page).ends_with("page"));
+        assert!(fetch(name("localhost"), api).ends_with("api"));
+        assert!(fetch(v4([127, 0, 0, 1]), api).ends_with("api"));
+        assert!(fetch(name("0.0.0.0"), page).ends_with("page"));
+
+        // A port the thread does not list is refused by the app.
+        let (_, code) = socks_connect(forward.port(), &name("localhost"), unlisted);
+        assert_eq!(code, socks::NOT_ALLOWED);
+        // Another host never reaches the app at all.
+        let (_, code) = socks_connect(forward.port(), &name("example.com"), page);
+        assert_eq!(code, socks::NOT_ALLOWED);
+        let (_, code) = socks_connect(forward.port(), &v4([192, 168, 1, 1]), page);
+        assert_eq!(code, socks::NOT_ALLOWED);
+
+        stop.store(true, Ordering::SeqCst);
+        let asked = app.join().unwrap();
+        assert_eq!(asked, [page, api, api, page, unlisted]);
+    }
+
+    #[test]
+    fn a_socks_listener_notes_its_probes() {
+        let forward = Forward::socks().unwrap();
+        let (_, code) = socks_connect(forward.port(), &name("localhost"), forward.port());
+        assert_eq!(code, socks::NOT_ALLOWED);
+        assert_eq!(
+            forward.wait_probe(WAIT),
+            Some(Probe::Proxied("localhost".into()))
+        );
+        let mut direct = TcpStream::connect((Ipv4Addr::LOCALHOST, forward.port())).unwrap();
+        direct.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(forward.wait_probe(WAIT), Some(Probe::Direct));
+        assert_eq!(forward.wait_probe(Duration::from_millis(50)), None);
+        // Neither reached the app.
+        assert!(forward.next_events(Duration::from_millis(100)).is_empty());
+        forward.clear_probes();
+    }
+
+    #[test]
+    fn a_request_is_answered_once_and_before_any_bytes() {
+        let forward = Forward::socks().unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, forward.port())).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client
+            .write_all(&request(1, &name("localhost"), 5173))
+            .unwrap();
+        let events = events_until(&forward, |events| !events.is_empty());
+        assert_eq!(events, [Event::Connect(1, 5173)]);
+        assert!(forward.write(1, b"too early").is_err());
+        forward.answer(1, true).unwrap();
+        assert!(forward.answer(1, true).is_err());
+        forward.write(1, b"hello").unwrap();
+        let mut seen = [0u8; 2 + 10 + 5];
+        client.read_exact(&mut seen).unwrap();
+        assert_eq!(&seen[..2], [5, 0]);
+        assert_eq!(seen[2..12], socks::reply(socks::SUCCEEDED));
+        assert_eq!(&seen[12..], b"hello");
+        // A plain forward's connection has no request to answer.
+        let plain = Forward::listen().unwrap();
+        let _browser = connect(&plain);
+        events_until(&plain, |events| events.contains(&Event::Opened(1)));
+        assert!(plain.answer(1, true).is_err());
+        assert!(!plain.is_socks());
+    }
+
+    #[test]
+    fn a_refused_request_ends_its_connection() {
+        let forward = Forward::socks().unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, forward.port())).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client
+            .write_all(&request(1, &name("localhost"), 5173))
+            .unwrap();
+        events_until(&forward, |events| !events.is_empty());
+        forward.answer(1, false).unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).unwrap();
+        assert_eq!(
+            answer,
+            [vec![5, 0], socks::reply(socks::NOT_ALLOWED).to_vec()].concat()
+        );
+        assert_eq!(forward.connection_count(), 0);
+    }
+
+    #[test]
+    fn a_reset_ends_a_waiting_poll_and_keeps_the_listener() {
+        let forward = Arc::new(Forward::socks().unwrap());
+        let port = forward.port();
+        let mut before = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        before.set_read_timeout(Some(WAIT)).unwrap();
+        before
+            .write_all(&request(1, &name("localhost"), 5173))
+            .unwrap();
+        events_until(&forward, |events| !events.is_empty());
+        // A page's long poll that outlived the page.
+        let waiting = Arc::clone(&forward);
+        let stale = thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let events = waiting.next_events(Duration::from_secs(20));
+            (events, started.elapsed())
+        });
+        thread::sleep(Duration::from_millis(100));
+        forward.reset();
+        let (events, waited) = stale.join().unwrap();
+        assert!(events.is_empty(), "{events:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        // Its connections ended; the listener and its port stay.
+        let mut rest = Vec::new();
+        let _ = before.read_to_end(&mut rest);
+        assert_eq!(forward.connection_count(), 0);
+        assert_eq!(forward.port(), port);
+        let mut after = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        after
+            .write_all(&request(1, &name("localhost"), 8000))
+            .unwrap();
+        let events = events_until(&forward, |events| !events.is_empty());
+        assert!(matches!(events[..], [Event::Connect(_, 8000)]), "{events:?}");
+    }
+
+    #[test]
+    fn lsof_rows_name_the_peer_s_user() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 54321));
+        let ours = SocketAddr::from(([127, 0, 0, 1], 8080));
+        // Our own process holds the other end of the same connection.
+        let output = "p100\nu501\nf5\nn127.0.0.1:8080->127.0.0.1:54321\np200\nu502\nf7\nn127.0.0.1:54321->127.0.0.1:8080\n";
+        assert_eq!(owner::lsof_owner(output, peer, ours), Some(502));
+        // Another user's client has no row (lsof cannot see it).
+        let output = "p100\nu501\nf5\nn127.0.0.1:8080->127.0.0.1:54321\n";
+        assert_eq!(owner::lsof_owner(output, peer, ours), None);
+        assert_eq!(owner::lsof_owner("", peer, ours), None);
+    }
+
+    #[test]
+    fn tcp_table_rows_name_the_peer_s_process() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 54321));
+        let ours = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let rows = [
+            (ours, peer, 10),
+            (peer, ours, 20),
+            (peer, SocketAddr::from(([127, 0, 0, 1], 9090)), 30),
+        ];
+        assert_eq!(owner::row_owner(rows, peer, ours), Some(20));
+        assert_eq!(owner::row_owner(rows[..1].to_vec(), peer, ours), None);
     }
 
     #[test]

@@ -13,6 +13,12 @@
  * then the payload. A shell whose IPC carries only JSON (Android) says `text`
  * when it listens; then bodies go both ways as base64 text rather than arrays
  * of numbers (ADR-205).
+ *
+ * The desktop shell also makes SOCKS listeners for the browser's tabs of a
+ * thread on another computer (ADR-216, `features/browser/socks.ts`). Each of
+ * their connections first asks for a loopback port (kind 6, the port as a
+ * little-endian u16) and waits for `forward_answer`; the other commands serve
+ * them as they serve a forward.
  */
 
 import { tauriInternals } from "./tauri";
@@ -23,7 +29,9 @@ export type ForwardEvent =
   | { kind: "eof"; conn: number }
   | { kind: "closed"; conn: number; message: string | null }
   /** The shell's listener is gone (the OS reclaimed it): nothing more is accepted. */
-  | { kind: "lost"; message: string | null };
+  | { kind: "lost"; message: string | null }
+  /** A SOCKS connection asks for this loopback port; it waits for an answer. */
+  | { kind: "connect"; conn: number; port: number };
 
 /** A forward the shell started. */
 export type Listening = {
@@ -51,7 +59,22 @@ export interface ForwardBridge {
   stop(forward: number): Promise<void>;
 }
 
-const KINDS = { 1: "opened", 2: "data", 3: "eof", 4: "closed", 5: "lost" } as const;
+/** What the desktop shell adds for the browser's SOCKS listeners (ADR-216). */
+export interface SocksBridge extends ForwardBridge {
+  /** The SOCKS listener named `key`: the same one, on the same port, every time. */
+  socks(key: string): Promise<Listening>;
+  /** Answers a `connect`: `granted` once its tunnel is open; otherwise it ends. */
+  answer(forward: number, conn: number, granted: boolean): Promise<void>;
+}
+
+const KINDS = {
+  1: "opened",
+  2: "data",
+  3: "eof",
+  4: "closed",
+  5: "lost",
+  6: "connect",
+} as const;
 
 /** Standard base64 of `bytes`, in pieces small enough for `fromCharCode`. */
 export function toBase64(bytes: Uint8Array): string {
@@ -116,6 +139,9 @@ export function decodeForwardEvents(
           message: payload.length > 0 ? new TextDecoder().decode(payload) : null,
         });
         break;
+      case "connect":
+        if (payload.length === 2) events.push({ kind, conn, port: payload[0]! | (payload[1]! << 8) });
+        break;
     }
   }
   return events;
@@ -155,12 +181,32 @@ export function forgetShellForwardsReset(): void {
 
 /** The shell's forward commands, or null without a shell. */
 export function shellForwardBridge(): ForwardBridge | null {
+  return shellBridge();
+}
+
+/**
+ * The shell's forward commands with its SOCKS listeners, or null without a
+ * shell. Only the desktop shell has them; the browser asks for them only
+ * when its tabs can use them (the browser's capability `socks`).
+ */
+export function shellSocksBridge(): SocksBridge | null {
+  return shellBridge();
+}
+
+function shellBridge(): SocksBridge | null {
   const shell = tauriInternals();
   if (!shell) return null;
   const invoke = shell.invoke.bind(shell) as unknown as RawInvoke;
   /** Forwards whose shell carries only JSON. */
   const text = new Set<number>();
   return {
+    socks: async (key) => {
+      await resetShellForwards();
+      const listening = await invoke<Listening>("forward_socks", { key });
+      if (listening.text) text.add(listening.forward);
+      return listening;
+    },
+    answer: (forward, conn, granted) => invoke<void>("forward_answer", { forward, conn, granted }),
     listen: async (prefer) => {
       await resetShellForwards();
       // An older shell ignores `prefer` and listens on a free port.
