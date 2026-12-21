@@ -43,6 +43,7 @@ COPY crates/rein-skills/Cargo.toml crates/rein-skills/Cargo.toml
 COPY crates/rein-test-fixtures/Cargo.toml crates/rein-test-fixtures/Cargo.toml
 COPY crates/rein-transport/Cargo.toml crates/rein-transport/Cargo.toml
 COPY crates/rein-transport-wasm/Cargo.toml crates/rein-transport-wasm/Cargo.toml
+COPY crates/rein-vault/Cargo.toml crates/rein-vault/Cargo.toml
 COPY crates/rein-vt/Cargo.toml crates/rein-vt/Cargo.toml
 
 # Pre-build rein-connect's third-party dependencies against empty stubs.

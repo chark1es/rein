@@ -36,6 +36,7 @@ where you sign in with your rein-connect account and use your computers as on th
 | `crates/rein-mcp`, `rein-skills` | The in-tree MCP hub with cross-machine sharing, and skill bundles with registry sync. |
 | `crates/rein-proxy`, `rein-meter` | CLIProxyAPI routing and failover, and the durable usage ledger. |
 | `crates/rein-memory` | Cross-harness memory: the `memory.db` store with FTS5 search, ranking, budgets, the `<rein_memory>` renderer and secret refusal. |
+| `crates/rein-vault` | The account vault key and the end-to-end-encrypted vault records synced through `rein-connect` (ADR-248). |
 | `crates/rein-forge` | Forge integration (branches, pull requests, issues). |
 | `crates/rein-test-fixtures` | Test-only harness peers for the integration tests. |
 | `apps/ui` | React 19 + Vite + Tailwind v4 view; UI SDK components behind shadcn-style wrappers, design tokens from `DESIGN.md`. |
