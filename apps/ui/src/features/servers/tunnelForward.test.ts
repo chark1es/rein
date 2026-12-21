@@ -276,7 +276,7 @@ describe("startSocks (ADR-216)", () => {
     const shell = socksShell(log);
     const daemon = fakeLink();
     daemon.link.open = vi.fn(async () => {
-      throw new ReinRequestError({ code: "forbidden", message: "not listed" });
+      throw new ReinRequestError({ code: "forbidden", message: "not listed", hint: null });
     });
     await startSocks({
       bridge: shell.bridge,

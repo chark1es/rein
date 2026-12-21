@@ -499,14 +499,15 @@ describe("opening pages", () => {
   });
 });
 
-describe("a remote thread's tab through the shell's SOCKS listener (ADR-216)", () => {
-  const PROXIED = (ports: number[]): NavPolicy => ({
-    any_loopback: false,
-    loopback_ports: ports,
-    private: false,
-    proxied: true,
-  });
+/** A tab whose loopback names go to the shell's SOCKS listener (ADR-216). */
+const PROXIED = (ports: number[]): NavPolicy => ({
+  any_loopback: false,
+  loopback_ports: ports,
+  private: false,
+  proxied: true,
+});
 
+describe("a remote thread's tab through the shell's SOCKS listener (ADR-216)", () => {
   beforeEach(() => {
     socks.bridge = socksBridge();
   });

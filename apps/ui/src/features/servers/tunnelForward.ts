@@ -189,8 +189,8 @@ function serve({
   /** A SOCKS listener's route for each `connect`. */
   route?: (port: number) => Route | null;
   answer?: (forward: number, conn: number, granted: boolean) => Promise<void>;
-  onRefused?: () => void;
-  onLost?: () => void;
+  onRefused?: (() => void) | undefined;
+  onLost?: (() => void) | undefined;
 }): ActiveForward {
   const { forward, port: localPort } = listening;
   const origin = `http://${listening.localhost ? "localhost" : "127.0.0.1"}:${localPort}`;
@@ -386,8 +386,7 @@ function serve({
 
   const handle = (event: ForwardEvent) => {
     if (event.kind === "opened" || event.kind === "connect") {
-      const to =
-        event.kind === "opened" ? plain : route?.(event.port) ?? null;
+      const to = event.kind === "opened" ? plain : (route?.(event.port) ?? null);
       if (!to) {
         // Not listed (or a plain forward's connect, or a SOCKS opened).
         if (event.kind === "connect" && answer) {

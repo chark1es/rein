@@ -140,7 +140,7 @@ export function decodeForwardEvents(
         });
         break;
       case "connect":
-        if (payload.length === 2) events.push({ kind, conn, port: payload[0]! | (payload[1]! << 8) });
+        if (payload.length === 2) events.push({ kind, conn, port: view.getUint16(start, true) });
         break;
     }
   }

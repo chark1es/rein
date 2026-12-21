@@ -58,7 +58,6 @@ import {
 } from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
 import { FORM_WATCH_SCRIPT, lockScript } from "./pageRuntime";
-import { closeSocks, holdSocks, openSocks, resetSocksForTests, socksKey } from "./socks";
 import {
   captureName,
   cropImage,
@@ -67,6 +66,7 @@ import {
   pickedText,
   readPicked,
 } from "./pick";
+import { closeSocks, holdSocks, openSocks, resetSocksForTests, socksKey } from "./socks";
 import {
   addTab,
   type BrowserTab,
