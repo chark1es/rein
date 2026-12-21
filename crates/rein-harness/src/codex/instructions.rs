@@ -81,6 +81,24 @@ impl CodexChannel {
         &self.block.fp
     }
 
+    /// Takes the daemon's current block (ADR-244): whatever this channel
+    /// sends from now on (the set due after a compaction, a refused set's
+    /// re-send in the message) is this block, never the launch block once it
+    /// was edited, deleted or found to hold a secret. Answers whether it
+    /// changed, so the next turn carries the new set: Codex records a changed
+    /// set as a new developer message, later than everything before it, and
+    /// its first entry says it supersedes the earlier one (VT-2).
+    pub(super) fn refresh(&mut self, block: &StableInstructions) -> bool {
+        if self.refused || self.block.fp == block.fp {
+            return false;
+        }
+        self.block = block.clone();
+        // The conversation holds an earlier block now: a refusal re-sends
+        // this one as an update that replaces it.
+        self.resumed = true;
+        true
+    }
+
     /// The `additionalContext` map for a turn that is due one.
     pub(super) fn entries(&self) -> Option<Map<String, Value>> {
         (!self.refused).then(|| codex_entries(&self.block.text))
@@ -183,6 +201,33 @@ mod tests {
             fresh.entries().unwrap()["rein_instructions_1"]["value"],
             "From rein: this supersedes any rein instructions given earlier in this conversation.\n<rein_core>x</rein_core>"
         );
+    }
+
+    /// Council A A2: an edited block replaces the cached launch block, so a
+    /// set due after a compaction or a refusal's re-send never carries the
+    /// old text.
+    #[test]
+    fn a_refreshed_block_replaces_the_launch_block_everywhere_it_is_sent() {
+        let mut channel = channel("/c/refresh", "0.179.0", false).unwrap();
+        assert!(!channel.refresh(&block()), "an unchanged block is not news");
+        let edited = StableInstructions {
+            text: "<rein_core>edited</rein_core>".into(),
+            fp: "fp2".into(),
+        };
+        assert!(channel.refresh(&edited));
+        assert_eq!(channel.fp(), "fp2");
+        let entries = channel.entries().unwrap();
+        let sent = entries["rein_instructions_1"]["value"].as_str().unwrap();
+        assert!(sent.contains("edited") && !sent.contains("<rein_core>x<"), "{sent}");
+        // A refusal after the edit re-sends the edited block, as an update.
+        let mut params = json!({"input": [{"type": "text", "text": "hi"}]});
+        channel.refuse(&mut params);
+        let text = params["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("edited"), "{text}");
+        assert!(!text.contains("<rein_core>x<"), "{text}");
+        assert!(text.starts_with("<rein_instructions_update"), "{text}");
+        // Once refused, nothing more is taken.
+        assert!(!channel.refresh(&block()));
     }
 
     #[test]

@@ -154,15 +154,36 @@ impl InstructionDelivery {
                 self.last_sent_fp = Some(fp.to_owned());
                 if fresh {
                     self.effective_fp = Some(fp.to_owned());
-                    // The launch block supersedes any block an earlier
-                    // session put in a message, so an update sent for an
-                    // older block no longer says the conversation differs.
-                    self.update_sent = None;
-                    self.fallback_sent_fp = None;
+                    // A block an earlier session put in a message stays in
+                    // the conversation's history after the channel replaced
+                    // the launch block: a resumed channel leaves no marker
+                    // later than it (Antigravity's resume value, Codex's
+                    // deduplicated identical set, OpenCode's unchanged
+                    // entry). Only a record of this very block is settled;
+                    // one of another block keeps rule (a) firing, so the
+                    // next plain message says which block is current.
+                    if self.update_sent.as_ref().is_some_and(|sent| sent.fp == fp) {
+                        self.update_sent = None;
+                    }
+                    if self.fallback_sent_fp.as_deref() == Some(fp) {
+                        self.fallback_sent_fp = None;
+                    }
                 }
             }
             None => self.launch_fp = None,
         }
+    }
+
+    /// The block the conversation follows now, as far as rein knows: the
+    /// newest of what a message gave it, an update sent within a session,
+    /// and its own record (a channel's launch block, Claude's snapshot).
+    /// `None` when nothing is known to have reached it.
+    fn held(&self) -> Option<&str> {
+        self.fallback_sent_fp
+            .as_deref()
+            .or(self.update_sent.as_ref().map(|sent| sent.fp.as_str()))
+            .or(self.effective_fp.as_deref())
+            .or(self.channel_sent_fp.as_deref())
     }
 
     /// The harness compacted the conversation: Claude re-records its prompt
@@ -200,6 +221,9 @@ impl InstructionDelivery {
             }
         } else {
             self.fallback_sent_fp = Some(fp.to_owned());
+            // This message is now the newest block in the conversation: an
+            // update an earlier session sent is behind it.
+            self.update_sent = None;
         }
         self.last_sent_fp = Some(fp.to_owned());
     }
@@ -208,9 +232,27 @@ impl InstructionDelivery {
     pub fn reported(&mut self, fp: &str, via: InstructionsVia) {
         match via {
             InstructionsVia::Channel => self.channel_sent_fp = Some(fp.to_owned()),
-            InstructionsVia::Inband => self.fallback_sent_fp = Some(fp.to_owned()),
+            InstructionsVia::Inband => {
+                self.fallback_sent_fp = Some(fp.to_owned());
+                self.update_sent = None;
+            }
         }
         self.last_sent_fp = Some(fp.to_owned());
+    }
+
+    /// The live session's channel took a changed block mid-session
+    /// ([`rein_harness::HarnessSession::refresh_instructions`], ADR-244):
+    /// Codex records a new set and OpenCode a changed entry, each later in
+    /// the conversation than anything rein sent before, and each saying it
+    /// supersedes the earlier block. The conversation now holds `fp`, and
+    /// the running process carries it from here on (a compaction keeps it).
+    pub fn refreshed(&mut self, fp: &str) {
+        self.launch_fp = Some(fp.to_owned());
+        self.channel_sent_fp = Some(fp.to_owned());
+        self.effective_fp = Some(fp.to_owned());
+        self.last_sent_fp = Some(fp.to_owned());
+        self.update_sent = None;
+        self.fallback_sent_fp = None;
     }
 
     /// Whether a non-Claude session should be handed the block for its
@@ -229,6 +271,21 @@ pub fn decide(
     applied: bool,
     current: &Composed,
     session_key: &str,
+) -> Option<Prefix> {
+    decide_for(state, applied, current, session_key, false)
+}
+
+/// [`decide`], where `core_has_no_other_route` says rein core reaches the
+/// session no other way when its channel failed: Claude Code gets its
+/// display guidance only from its append (its MCP hub sends the intro alone),
+/// so a Claude session whose instructions file could not be written gets the
+/// block in its first message even when it carries rein core alone.
+pub fn decide_for(
+    state: &InstructionDelivery,
+    applied: bool,
+    current: &Composed,
+    session_key: &str,
+    core_has_no_other_route: bool,
 ) -> Option<Prefix> {
     if applied {
         // (a) The conversation's record holds another block (unknown counts
@@ -252,13 +309,17 @@ pub fn decide(
             .is_some_and(|sent| sent.session_key == session_key && sent.fp == current.fp);
         return (differs && !sent).then_some(Prefix::Update);
     }
-    match &state.fallback_sent_fp {
-        // (b) A changed block replaces the delivered one, even when it is
-        // empty now: that is how a deleted layer is withdrawn.
-        Some(sent) if *sent != current.fp => Some(Prefix::Update),
+    // (b) A changed block replaces the one the conversation follows, even
+    // when it is empty now: that is how a deleted layer is withdrawn. What it
+    // follows is the last block any route gave it: a message, an update, or
+    // a channel this session no longer has (an entry whose replacement
+    // failed, a Codex that lost its channel, a Claude append that failed on
+    // a resumed conversation replaying its snapshot).
+    match state.held() {
+        Some(held) if held != current.fp => Some(Prefix::Update),
         Some(_) => None,
         // (c) Nothing delivered yet: only a block with content is sent.
-        None => current.meaningful.then_some(Prefix::Initial),
+        None => (current.meaningful || core_has_no_other_route).then_some(Prefix::Initial),
     }
 }
 
@@ -268,6 +329,15 @@ pub fn prefix_text(prefix: Prefix, composed: &Composed) -> String {
         Prefix::Update => composed.update(),
         Prefix::Initial => composed.fallback(),
     }
+}
+
+/// Whether composed text may be kept on disk: it holds no value rein holds
+/// now (a secret card, a 1Password value an agent was started with). The
+/// credential patterns already ran on every layer at composition and do not
+/// change; live values do, so they are checked again at the write. rein
+/// core is rein's own text and is not pattern-checked.
+fn storable(text: &str, live: &dyn rein_core::secrets::LiveSecrets) -> bool {
+    !live.contains_live_secret(text)
 }
 
 /// A thread notice for layers left out of a composition.
@@ -286,6 +356,12 @@ pub fn dropped_notice(dropped: &[Dropped]) -> Option<String> {
             }
             Dropped::ProjectSecret => {
                 "your project instructions were left out: they look like they contain a credential"
+            }
+            Dropped::GlobalInvalid => {
+                "your all-projects instructions were left out: they are longer than a layer may be or hold hidden characters"
+            }
+            Dropped::ProjectInvalid => {
+                "your project instructions were left out: they are longer than a layer may be or hold hidden characters"
             }
         });
     }
@@ -368,7 +444,10 @@ fn view(row: Option<&LayerRow>, project: Option<InstructionProject>) -> Instruct
 }
 
 /// The project layer that applies in an alias set (ADR-247): the head's,
-/// else the newest alias layer. An empty layer is no layer.
+/// else the newest alias layer. A layer counts when it has text or turns the
+/// all-projects layer off: "Don't use my all-projects instructions here" on
+/// a project with no text of its own is still the person's choice. A row
+/// with neither is no layer.
 fn alias_layer(
     rows: &BTreeMap<LayerId, LayerRow>,
     head: &str,
@@ -376,7 +455,7 @@ fn alias_layer(
 ) -> Option<LayerRow> {
     let used = |id: &str| {
         rows.get(&LayerId::Project(id.to_owned()))
-            .filter(|row| !row.body.is_empty())
+            .filter(|row| !row.body.is_empty() || !row.inherit_global)
     };
     used(head).cloned().or_else(|| {
         aliases
@@ -490,9 +569,12 @@ impl InstructionService {
             .clear();
     }
 
-    /// Resolves a folder's project by the same rule memory uses, cached for
-    /// a minute. A git that does not answer in time gives the last known
-    /// answer for the folder, or none.
+    /// Resolves a folder's project by the same rule memory uses. A cached
+    /// answer is used only while git still describes the same checkout (the
+    /// check memory makes before every send): a folder replaced by another
+    /// repository at the same path is resolved again. A git that does not
+    /// answer in time gives the answer confirmed within the last minute, or
+    /// none: an unknown project gets no project layer.
     pub async fn project_for(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
         self.known_project(workspace)
             .await
@@ -506,12 +588,33 @@ impl InstructionService {
             .unwrap_or_else(|e| e.into_inner())
             .get(workspace)
             .cloned();
-        if let Some((at, known)) = &cached
-            && at.elapsed() < PROJECT_TTL
-        {
-            return Some(known.clone());
-        }
         let deadline = tokio::time::Instant::now() + PROJECT_WAIT;
+        // The cached answer, when it may stand in for one git could not give.
+        let mut fallback = None;
+        if let Some((at, known)) = &cached {
+            let recent = at.elapsed() < PROJECT_TTL;
+            match self.resolver.still_current(&known.identity, deadline).await {
+                Ok(true) if recent => return Some(known.clone()),
+                // Still the same checkout, but the cached alias set may be
+                // a minute old: read it again below.
+                Ok(true) => fallback = Some(known.clone()),
+                // Another checkout at this path: never its layer.
+                Ok(false) => {
+                    self.projects
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(workspace);
+                }
+                // Git did not answer: an answer confirmed within the last
+                // minute stands; an older one is not trusted any more.
+                Err(why) => {
+                    tracing::debug!(%why, "instructions could not recheck a workspace's project");
+                    if recent {
+                        return Some(known.clone());
+                    }
+                }
+            }
+        }
         match self.resolver.resolve(workspace, deadline).await {
             Ok(identity) => {
                 let aliases = self
@@ -530,7 +633,7 @@ impl InstructionService {
             }
             Err(why) => {
                 tracing::debug!(%why, "instructions could not establish a workspace's project");
-                cached.map(|(_, known)| known)
+                fallback
             }
         }
     }
@@ -636,12 +739,19 @@ impl InstructionService {
     }
 
     /// Keeps the text sent under `fp` for "View instructions sent", in the
-    /// background.
+    /// background. Composition already left out a layer holding a
+    /// credential; the text is checked once more against the values rein
+    /// holds now (one registered since the composition, ADR-243), and is not
+    /// kept when one matches.
     pub fn remember_sent(self: &Arc<Self>, composed: &Composed) {
         let this = Arc::clone(self);
         let fp = composed.fp.clone();
         let text = composed.block.clone();
         tokio::spawn(async move {
+            if !storable(&text, this.layers.live_secrets().as_ref()) {
+                tracing::debug!("the instructions sent hold a secret now; not kept");
+                return;
+            }
             if let Err(error) = this.layers.put_snapshot(&fp, &text, Utc::now()).await {
                 tracing::debug!(%error, "could not keep the instructions sent");
             }
@@ -877,14 +987,25 @@ impl InstructionService {
         let channel = view_channel(harness, thread.and_then(|facts| facts.channel_applied));
         let thread = match thread {
             Some(facts) => {
-                let applied = facts.channel_applied.unwrap_or(claude);
                 let key = facts.session_key.as_deref().unwrap_or("");
-                // A Claude thread whose next start opens a fresh conversation
-                // gets the block in its append: nothing goes with a message.
-                let fresh_claude = claude && facts.channel_applied.is_none() && !facts.resumes;
-                let status = match decide(&facts.delivery, applied, composed, key) {
-                    Some(_) if !fresh_claude => ThreadInstructionStatus::UpdatePending,
-                    _ => ThreadInstructionStatus::Current,
+                let pending = match facts.channel_applied {
+                    Some(applied) => {
+                        decide_for(&facts.delivery, applied, composed, key, claude && !applied)
+                            .is_some()
+                    }
+                    // A Claude thread whose next start opens a fresh
+                    // conversation gets the block in its append: nothing goes
+                    // with a message.
+                    None if claude && !facts.resumes => false,
+                    None if claude => decide(&facts.delivery, true, composed, key).is_some(),
+                    // No live session: the next start decides, the way
+                    // `bundle::record_launch` will record it.
+                    None => next_start_pending(harness, &facts.delivery, facts.resumes, composed),
+                };
+                let status = if pending {
+                    ThreadInstructionStatus::UpdatePending
+                } else {
+                    ThreadInstructionStatus::Current
                 };
                 let sent_fp = facts.delivery.last_sent_fp.clone();
                 let sent_text = match &sent_fp {
@@ -931,6 +1052,30 @@ impl InstructionService {
             thread,
         })
     }
+}
+
+/// Whether the first plain message after the next start of a non-Claude
+/// thread would carry an instruction update, predicted on a copy of its
+/// record: a harness that offers a channel is handed the block when it
+/// carries content or the conversation already holds one (DL-56), and its
+/// channel replaces the launch block (ADR-244); an in-band record of another
+/// block still makes the message carry one.
+fn next_start_pending(
+    harness: HarnessKind,
+    delivery: &InstructionDelivery,
+    resumes: bool,
+    composed: &Composed,
+) -> bool {
+    let mut next = delivery.clone();
+    if !resumes {
+        next.conversation_replaced();
+    }
+    let channel =
+        rein_harness::instruction_channel_kind(harness).is_some() && next.wants_channel(composed);
+    if channel {
+        next.launched(Some(&composed.fp), true, true);
+    }
+    decide(&next, channel, composed, "").is_some()
 }
 
 /// How a session of `harness` takes the block (ADR-244): a live session's
@@ -1188,10 +1333,16 @@ mod tests {
 
     fn git_repo(file: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        git_init(dir.path(), file);
+        dir
+    }
+
+    /// A one-commit repository holding `file`, made in `dir`.
+    fn git_init(dir: &Path, file: &str) {
         let run = |args: &[&str]| {
             let status = std::process::Command::new("git")
                 .args(args)
-                .current_dir(dir.path())
+                .current_dir(dir)
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@rein.invalid")
                 .env("GIT_COMMITTER_NAME", "t")
@@ -1201,10 +1352,9 @@ mod tests {
             assert!(status.success(), "git {args:?}");
         };
         run(&["init", "-q"]);
-        std::fs::write(dir.path().join(file), file).unwrap();
+        std::fs::write(dir.join(file), file).unwrap();
         run(&["add", file]);
         run(&["commit", "-q", "-m", file]);
-        dir
     }
 
     /// ADR-247: a project merged into another keeps applying its layer
@@ -1504,6 +1654,170 @@ mod tests {
             .unwrap();
         assert_eq!(
             resumed.thread.unwrap().status,
+            ThreadInstructionStatus::UpdatePending
+        );
+    }
+
+    /// Council A A9: "Don't use my all-projects instructions here" on a
+    /// project with no text of its own still turns the global layer off,
+    /// in the effective view and in what a session is given.
+    #[tokio::test]
+    async fn a_blank_project_layer_that_turns_the_global_one_off_is_honoured() {
+        let (_dir, service) = service().await;
+        service
+            .put(&InstructionLayerRef::Global, "Answer briefly.", None, 0, "p")
+            .await
+            .unwrap();
+        let project = InstructionLayerRef::Project {
+            project_id: "git:abc".into(),
+        };
+        let saved = service.put(&project, "", Some(false), 0, "p").await.unwrap();
+        assert!(
+            matches!(&saved, InstructionPutOutcome::Saved { layer } if !layer.inherit_global),
+            "{saved:?}"
+        );
+        let view = service
+            .effective(HarnessKind::ClaudeCode, None, Some("git:abc"), None, None)
+            .await
+            .unwrap();
+        assert!(!view.text.contains("Answer briefly."), "{}", view.text);
+        assert_eq!(
+            view.blocks[0].state,
+            rein_protocol::InstructionBlockState::NotInherited
+        );
+        let session = service.compose_for(
+            Some(InstructionProject {
+                project_id: "git:abc".into(),
+                name: "abc".into(),
+            }),
+            &[],
+            None,
+        );
+        assert!(!session.composed.block.contains("Answer briefly."));
+        assert!(!session.composed.meaningful);
+    }
+
+    /// Council A A10: another repository checked out at the same path within
+    /// the cache's minute is resolved again, never given the old project's
+    /// layer; and an answer older than a minute is not trusted when git does
+    /// not answer.
+    #[tokio::test]
+    async fn a_checkout_replaced_at_the_same_path_is_resolved_again() {
+        let (_dir, service) = service().await;
+        let repo = git_repo("a");
+        let path = repo.path().display().to_string();
+        let first = service.project_for(&path).await.unwrap();
+        std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::remove_file(repo.path().join("a")).unwrap();
+        git_init(repo.path(), "b");
+        // Asked again at once: git is asked too, and sees another history.
+        let second = service.project_for(&path).await.unwrap();
+        assert_ne!(
+            first.roots, second.roots,
+            "the replaced checkout is resolved again, not served from the cache"
+        );
+        // A minute later git stops answering: no project, not the last one.
+        if let Some((at, _)) = service
+            .projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&path)
+            && let Some(old) = Instant::now().checked_sub(PROJECT_TTL * 2)
+        {
+            *at = old;
+        }
+        service.use_git_for_tests(PathBuf::from("/nonexistent/rein-test-git"));
+        assert!(service.project_for(&path).await.is_none());
+    }
+
+    /// Council A A1: a value rein holds only after the block was composed
+    /// (an agent's 1Password value, a new secret card) never reaches the
+    /// kept snapshot, and the next composition leaves the layer out.
+    #[tokio::test]
+    async fn a_value_held_after_composition_is_never_kept_or_sent_again() {
+        struct Card(String);
+        impl rein_core::secrets::LiveSecrets for Card {
+            fn contains_live_secret(&self, text: &str) -> bool {
+                text.contains(&self.0)
+            }
+        }
+        let (_dir, service) = service().await;
+        let value = format!("{}-{}", "harbor", "lantern-42");
+        service
+            .put(
+                &InstructionLayerRef::Global,
+                &format!("The staging password is {value}."),
+                None,
+                0,
+                "p",
+            )
+            .await
+            .unwrap();
+        let before = service.compose_for(None, &[], None);
+        assert!(before.composed.block.contains(&value));
+        service
+            .layers
+            .store()
+            .set_live_secrets(Arc::new(Card(value.clone())));
+        service.remember_sent(&before.composed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(service.layers.snapshot(&before.composed.fp).await.unwrap(), None);
+        let after = service.compose_for(None, &[], None);
+        assert!(!after.composed.block.contains(&value));
+        assert_eq!(after.composed.dropped, [Dropped::GlobalSecret]);
+        // A block without it is kept as before.
+        service.remember_sent(&after.composed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            service
+                .layers
+                .snapshot(&after.composed.fp)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// Council A P2-2: an idle Codex thread whose next start's channel
+    /// carries the current block says it is current; an in-band update of
+    /// another block still owes a correction.
+    #[tokio::test]
+    async fn an_idle_channel_thread_is_current_when_its_next_start_carries_the_block() {
+        let (_dir, service) = service().await;
+        service
+            .put(&InstructionLayerRef::Global, "Be brief.", None, 0, "p")
+            .await
+            .unwrap();
+        let current = service.compose_for(None, &[], None).composed.fp;
+        let mut delivery = InstructionDelivery::default();
+        delivery.launched(Some(&current), true, true);
+        let facts = ThreadInstructionFacts {
+            harness: HarnessKind::Codex,
+            workspace_path: String::new(),
+            context_window: None,
+            delivery: delivery.clone(),
+            channel_applied: None,
+            session_key: None,
+            resumes: true,
+        };
+        let idle = service
+            .effective(HarnessKind::Codex, None, None, None, Some(&facts))
+            .await
+            .unwrap();
+        assert_eq!(idle.thread.unwrap().status, ThreadInstructionStatus::Current);
+        delivery.delivered("another-block", "k1", true);
+        let owed = service
+            .effective(
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                Some(&ThreadInstructionFacts { delivery, ..facts }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            owed.thread.unwrap().status,
             ThreadInstructionStatus::UpdatePending
         );
     }

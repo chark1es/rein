@@ -20,4 +20,10 @@ from_computer: string,
 /**
  * When it was kept.
  */
-at: string, };
+at: string, 
+/**
+ * Which kept draft this is: a later pull that keeps another one gives
+ * it another number. "Use mine" and "Keep theirs" name it. Older
+ * daemons did not send it.
+ */
+draft_rev?: number, };

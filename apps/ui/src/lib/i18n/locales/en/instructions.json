@@ -90,6 +90,7 @@
       "not_inherited": "Turned off for this project",
       "dropped_for_budget": "Left out: over 5% of the model's context",
       "dropped_secret": "Left out: looks like a credential",
+      "dropped_invalid": "Left out: too long, or holds hidden characters",
       "not_sent": "Not sent"
     },
     "channel": {

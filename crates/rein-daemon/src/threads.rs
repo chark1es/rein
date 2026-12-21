@@ -4328,6 +4328,7 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         spec: &mut SessionSpec,
+        window_hint: Option<u64>,
     ) -> Option<crate::instructions::SessionInstructions> {
         let service = self.instructions.get()?;
         let (workspace, window, harness, delivery) = {
@@ -4341,11 +4342,10 @@ impl Inner {
             }
             (
                 record.meta.workspace_path.clone(),
-                record
-                    .meta
-                    .context
-                    .as_ref()
-                    .and_then(|reading| reading.window),
+                // The window the meter fills for this thread's model (a
+                // reading for another model is not this one's), else the one
+                // known for the model before its first report.
+                record.resolved_context_window().or(window_hint),
                 record.meta.harness,
                 record.meta.instructions.clone(),
             )
@@ -7622,11 +7622,7 @@ impl ThreadManager {
         Ok(crate::instructions::ThreadInstructionFacts {
             harness: record.meta.harness,
             workspace_path: record.meta.workspace_path.clone(),
-            context_window: record
-                .meta
-                .context
-                .as_ref()
-                .and_then(|reading| reading.window),
+            context_window: record.resolved_context_window(),
             delivery: record.meta.instructions.clone(),
             channel_applied: record.session.generation().and(record.instruction_channel),
             session_key: record
@@ -21615,15 +21611,6 @@ impl Inner {
             )
         };
 
-        // The person's instructions and rein core (ADR-242), composed for
-        // this session's project. A session that opens a new provider
-        // conversation starts its delivery record over.
-        let instructions = self.session_instructions(&handle, &mut spec).await;
-        let instruction_fp = spec
-            .stable_instructions
-            .as_ref()
-            .map(|stable| stable.fp.clone());
-        let fresh_conversation = spec.resume_id.is_none();
         let harness_kind_started = harness.kind();
 
         // `op://` values in an ACP agent's environment are read now, for this
@@ -21687,6 +21674,28 @@ impl Inner {
             merge_proxy_env(&mut spec.env_overrides, applied.env);
         }
 
+        // The person's instructions and rein core (ADR-242), composed for
+        // this session's project. A session that opens a new provider
+        // conversation starts its delivery record over. Composed only now:
+        // an agent's `op://` values above are held from here on, so a layer
+        // holding one is left out of the block, of its channel and of the
+        // kept snapshot (ADR-243); and the 5% budget reads the window known
+        // for this model (learned, else the proxy catalogue's) on a first
+        // spawn too.
+        let window_hint = {
+            let record = handle.lock().await;
+            self.learned_context_window(record.meta.harness, &record.meta.model)
+        }
+        .or(context_window);
+        let instructions = self
+            .session_instructions(&handle, &mut spec, window_hint)
+            .await;
+        let instruction_fp = spec
+            .stable_instructions
+            .as_ref()
+            .map(|stable| stable.fp.clone());
+        let fresh_conversation = spec.resume_id.is_none();
+
         let native_attempt = spec.native_fork;
         // Set only for a native fork: the pump reports the copy's confirmation
         // here, and the startup waits for it after writing the prompt.
@@ -21727,6 +21736,13 @@ impl Inner {
         let snapshot_off = started
             .as_ref()
             .is_ok_and(|started| started.system_prompt_snapshot_off());
+        // Asked to resume, the session opened a new provider conversation
+        // instead (an ACP agent that can neither load nor resume): nothing
+        // the old one was given carries over (council A6).
+        let opened_new = !fresh_conversation
+            && started
+                .as_ref()
+                .is_ok_and(|started| started.opened_new_conversation());
         let session = match started {
             Ok(started) => started,
             Err(StartFailure::Failed(error)) => {
@@ -21857,6 +21873,9 @@ impl Inner {
             // The live session's own answer decides how instructions reach
             // it from here on (DL-49).
             record.instruction_channel = Some(channel_applied);
+            if opened_new {
+                record.meta.instructions.conversation_replaced();
+            }
             if let Some(composed) = instructions.as_ref() {
                 bundle::record_launch(
                     &mut record.meta.instructions,
@@ -21864,7 +21883,7 @@ impl Inner {
                     bundle::Launch {
                         fp: instruction_fp.as_deref(),
                         applied: channel_applied,
-                        fresh: fresh_conversation,
+                        fresh: fresh_conversation || opened_new,
                         replaces: channel_replaces,
                         snapshot_off,
                     },
@@ -23104,14 +23123,15 @@ impl Inner {
             // command is the harness's, never the model's, and the bundle
             // waits for the next plain one. Steers never come here.
             let plain = bundle::is_plain(&dispatch.original_text());
-            let instruction_request = (self.instructions.get().is_some() && plain).then(|| {
+            // The block is composed for every prompt: a live channel is
+            // handed it before each one (a `/` command too, since a set due
+            // after a compaction may ride it), and only a plain prompt can
+            // carry the instruction slot.
+            let instruction_request = self.instructions.get().is_some().then(|| {
                 (
                     record.meta.workspace_path.clone(),
-                    record
-                        .meta
-                        .context
-                        .as_ref()
-                        .and_then(|reading| reading.window),
+                    record.resolved_context_window(),
+                    record.meta.harness == HarnessKind::ClaudeCode,
                 )
             });
             // Memory reads its own store, after this lock is released; the
@@ -23184,8 +23204,11 @@ impl Inner {
         };
         // The block as it stands now, composed outside every lock: the
         // project lookup may ask git (bounded, and cached).
+        let instruction_claude = instruction_request
+            .as_ref()
+            .is_some_and(|(_, _, claude)| *claude);
         let instruction_session = match (instruction_request, self.instructions.get()) {
-            (Some((workspace, window)), Some(service)) => {
+            (Some((workspace, window, _)), Some(service)) => {
                 Some(service.for_workspace(&workspace, window).await)
             }
             _ => None,
@@ -23339,19 +23362,50 @@ impl Inner {
         // without a channel gets the block in the message, and every change
         // after it, an emptied block included.
         let channel_applied = guard.instruction_channel_applied();
+        // The live channel is handed the block as it stands now (ADR-244):
+        // a set due after a compaction, or a refused set's re-send, never
+        // carries one that was since edited, deleted or found to hold a
+        // secret, and a channel that can change mid-session (Codex's set,
+        // OpenCode's entry) carries an edit itself, later in the conversation
+        // than anything before it.
+        if channel_applied && let Some(current) = &instruction_session {
+            let block = rein_harness::StableInstructions {
+                text: current.composed.block.clone(),
+                fp: current.composed.fp.clone(),
+            };
+            if guard.refresh_instructions(&block).await {
+                let mut record = handle.lock().await;
+                record.meta.instructions.refreshed(&block.fp);
+                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(
+                        %error,
+                        thread = %record.meta.thread_id,
+                        "could not record the instructions a channel took"
+                    );
+                }
+                drop(record);
+                if let Some(service) = self.instructions.get() {
+                    service.remember_sent(&current.composed);
+                }
+            }
+        }
+        let plain = bundle::is_plain(&dispatch.original_text());
         let (instruction_slot, (checkpoint, checkpoint_mark), note) = {
             let record = handle.lock().await;
             let key = self.memory_session_key(&record, generation);
-            let slot = instruction_session.as_ref().and_then(|current| {
-                bundle::instruction_slot(
-                    &record.meta.instructions,
-                    channel_applied,
-                    &current.composed,
-                    &key,
-                )
-                .map(|text| (text, key))
-            });
-            let plain = bundle::is_plain(&dispatch.original_text());
+            let slot = instruction_session
+                .as_ref()
+                .filter(|_| plain)
+                .and_then(|current| {
+                    bundle::instruction_slot_for(
+                        &record.meta.instructions,
+                        channel_applied,
+                        &current.composed,
+                        &key,
+                        instruction_claude,
+                    )
+                    .map(|text| (text, key))
+                });
             (
                 slot,
                 bundle::checkpoint_slot(
@@ -23485,7 +23539,7 @@ impl Inner {
                 // The conversation now holds this block: recorded on the
                 // row, so a restart that resumes it does not send it again
                 // and a later change is sent as a replacement.
-                if let Some(current) = &instruction_session {
+                if let Some(current) = instruction_session.as_ref().filter(|_| plain) {
                     self.instructions_delivered(
                         &handle,
                         current,
@@ -26024,6 +26078,11 @@ impl Inner {
                     // or a refused turn it re-sent with the block in it).
                     if record.session.is_live(&session) {
                         record.meta.instructions.reported(&fp, via);
+                        // A refused channel is off for the rest of the
+                        // session: the effective view says so from now on.
+                        if via == rein_harness::InstructionsVia::Inband {
+                            record.instruction_channel = Some(false);
+                        }
                         // Durable at once: a restart before the next prompt
                         // must still know the conversation holds a block.
                         if let Err(error) = self.journal.upsert_thread(&record.meta).await {

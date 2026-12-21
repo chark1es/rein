@@ -354,6 +354,10 @@ impl Harness for OpenCodeHarness {
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
+            entry_fp: channel
+                .filter(|_| channel_applied)
+                .map(|block| block.fp.clone()),
+            entry_refresh_off: false,
             channel_applied,
         }))
     }
@@ -382,6 +386,11 @@ pub struct OpenCodeSession {
     closed: bool,
     /// Whether the session's instruction entry holds the block (ADR-244).
     channel_applied: bool,
+    /// The fingerprint of the block the entry holds now.
+    entry_fp: Option<String>,
+    /// A mid-session PUT failed: the entry is not tried again in this
+    /// session, and the daemon's in-message update carries later changes.
+    entry_refresh_off: bool,
 }
 
 impl OpenCodeSession {
@@ -482,6 +491,31 @@ impl HarnessSession for OpenCodeSession {
     fn instruction_channel_replaces(&self) -> bool {
         // The entry is put again on every session open.
         self.channel_applied
+    }
+
+    async fn refresh_instructions(&mut self, block: &crate::StableInstructions) -> bool {
+        if !self.channel_applied || self.entry_refresh_off {
+            return false;
+        }
+        let Some(session_id) = self.current_session_id() else {
+            return false;
+        };
+        match refresh_entry(
+            &self.http,
+            &self.base_url,
+            &self.password,
+            &session_id,
+            &mut self.entry_fp,
+            block,
+        )
+        .await
+        {
+            Some(taken) => taken,
+            None => {
+                self.entry_refresh_off = true;
+                false
+            }
+        }
     }
 
     fn steer_mode(&self) -> rein_protocol::SteerMode {
@@ -1436,6 +1470,29 @@ async fn handshake(
             .await;
     }
     Ok(applied)
+}
+
+/// Puts a changed block in the session's entry mid-session (WP05: "on every
+/// fp change"). OpenCode records the change as superseding the previous
+/// value, later in the conversation than anything before it (VT-3).
+/// `Some(true)`: the entry took it; `Some(false)`: it already holds this
+/// block; `None`: the PUT failed, and the entry still holds the old one.
+async fn refresh_entry(
+    http: &reqwest::Client,
+    base_url: &str,
+    password: &str,
+    session_id: &str,
+    entry_fp: &mut Option<String>,
+    block: &crate::StableInstructions,
+) -> Option<bool> {
+    if entry_fp.as_deref() == Some(block.fp.as_str()) {
+        return Some(false);
+    }
+    if !put_instructions(http, base_url, password, session_id, &block.text).await {
+        return None;
+    }
+    *entry_fp = Some(block.fp.clone());
+    Some(true)
 }
 
 /// How long the instruction entry PUT may take before the session starts

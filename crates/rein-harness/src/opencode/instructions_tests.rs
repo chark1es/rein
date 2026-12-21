@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::{OpenCodeParser, handshake, instruction_channel};
+use super::{OpenCodeParser, handshake, instruction_channel, refresh_entry};
 use crate::{HarnessEvent, InstructionsVia, StableInstructions};
 
 const ENTRY: &str = "/api/experimental/session/ses_new/instructions/entries/rein";
@@ -208,4 +208,47 @@ async fn an_older_opencode_is_not_asked() {
     let opened = open(&server, Some(block("B")), None, "2.6.3").await;
     assert!(!opened.applied);
     assert!(puts(&opened).is_empty());
+}
+
+/// Council A A8: an edit mid-session puts the entry again (WP05), once per
+/// change; a failed PUT leaves the entry's record alone.
+#[tokio::test]
+async fn an_edit_mid_session_puts_the_entry_again_once() {
+    let server = server(204).await;
+    let http = reqwest::Client::new();
+    let mut entry = Some("fp-oc".to_owned());
+    let same = refresh_entry(
+        &http,
+        &server.uri(),
+        "test-password",
+        "ses_new",
+        &mut entry,
+        &block("B"),
+    )
+    .await;
+    assert_eq!(same, Some(false), "the entry already holds this block");
+    let edited = StableInstructions {
+        text: "<rein_core>edited</rein_core>".into(),
+        fp: "fp-edited".into(),
+    };
+    let taken = refresh_entry(&http, &server.uri(), "test-password", "ses_new", &mut entry, &edited)
+        .await;
+    assert_eq!(taken, Some(true));
+    assert_eq!(entry.as_deref(), Some("fp-edited"));
+    let requests = server.received_requests().await.unwrap_or_default();
+    let puts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.to_string() == "PUT")
+        .collect();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].url.path(), ENTRY);
+    let body: Value = serde_json::from_slice(&puts[0].body).unwrap();
+    assert_eq!(body, json!({"value": "<rein_core>edited</rein_core>"}));
+
+    let refusing = server(404).await;
+    let mut kept = Some("fp-oc".to_owned());
+    let failed = refresh_entry(&http, &refusing.uri(), "test-password", "ses_new", &mut kept, &edited)
+        .await;
+    assert_eq!(failed, None);
+    assert_eq!(kept.as_deref(), Some("fp-oc"));
 }

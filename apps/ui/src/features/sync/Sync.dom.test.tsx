@@ -88,6 +88,7 @@ function answer(request: VaultRequest): ResponseBody {
               inherit_global: true,
               from_computer: "orion",
               at: "2026-12-21T10:00:00Z",
+              draft_rev: 5,
             }
           : null,
       };
@@ -277,5 +278,34 @@ describe("a layer edited on two computers", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Keep theirs" }));
     await waitFor(() => expect(screen.queryByText("Edited on two computers at once")).toBeNull());
     expect(requests.map((r) => r.type)).toEqual(["draft", "discard_draft"]);
+    expect(requests[1]).toMatchObject({ draft_rev: 5 });
+  });
+
+  // Council A A4: a pull between showing the dialog and pressing "Use mine"
+  // moved the layer on; nothing is saved, the editor hears of the newer
+  // layer, and the dialog compares again.
+  it("names what it showed and compares again when a pull moved the layer", async () => {
+    draftBody = "Mine.";
+    nextPut = { outcome: "stale", current: layer("Theirs, newer.", 4) };
+    const stale: InstructionLayer[] = [];
+    const changed: InstructionLayer[] = [];
+    render(
+      <LayerDraft
+        client={reinClient}
+        layer={{ kind: "global" }}
+        current={layer("Theirs.", 3)}
+        onChanged={(next) => changed.push(next)}
+        onStale={(next) => stale.push(next)}
+        refusalText={() => "refused"}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Use mine" }));
+    expect(
+      await screen.findByText("These instructions changed again. Look at them and try once more."),
+    ).toBeTruthy();
+    expect(requests[1]).toMatchObject({ type: "use_draft", base_revision: 3, draft_rev: 5 });
+    expect(stale.map((next) => next.revision)).toEqual([4]);
+    expect(changed).toEqual([]);
+    expect(requests.map((r) => r.type)).toEqual(["draft", "use_draft", "draft"]);
   });
 });

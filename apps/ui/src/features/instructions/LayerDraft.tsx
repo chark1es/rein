@@ -15,12 +15,18 @@ import { pushToast } from "@/lib/toast";
  * text is in use and this computer's is kept. Both side by side, a line only
  * one has tinted, with "Use mine" (saves it, and it syncs as the next
  * revision) and "Keep theirs". Prose is never merged.
+ *
+ * Both actions name the revision in use and the draft that were shown: a
+ * pull in between (a newer draft, or the layer moved on) answers stale, the
+ * dialog compares again, and nothing the person did not see is saved or
+ * thrown away.
  */
 export function LayerDraft({
   client,
   layer,
   current,
   onChanged,
+  onStale,
   refusalText,
 }: {
   client: ReinClient;
@@ -29,6 +35,8 @@ export function LayerDraft({
   current: InstructionLayer | null;
   /** The layer as stored after "Use mine". */
   onChanged: (next: InstructionLayer) => void;
+  /** The layer moved on since the editor read it (the editor shows its stale callout). */
+  onStale?: (current: InstructionLayer) => void;
   /** Why a save was refused, in the editor's words. */
   refusalText: (refusal: InstructionRefusal) => ReactNode;
 }) {
@@ -56,12 +64,18 @@ export function LayerDraft({
     setBusy(true);
     setProblem(null);
     try {
-      const outcome = await applyDraft(client, layer);
+      const outcome = await applyDraft(client, layer, {
+        baseRevision: current.revision,
+        draftRev: draft.draft_rev,
+      });
       if (outcome.outcome === "saved") {
         setDraft(null);
         onChanged(outcome.layer);
         pushToast({ title: t("draft.used"), variant: "success" });
       } else if (outcome.outcome === "stale") {
+        // Compare again: the draft kept now, and the layer in use now.
+        setDraft(await readDraft(client, layer));
+        if (outcome.current.revision !== current.revision) onStale?.(outcome.current);
         setProblem(t("draft.stale"));
       } else {
         setProblem(refusalText(outcome.refusal));
@@ -79,9 +93,13 @@ export function LayerDraft({
 
   const keepTheirs = async () => {
     setBusy(true);
+    setProblem(null);
     try {
-      await discardDraft(client, layer);
-      setDraft(null);
+      // Only the draft shown is forgotten; one a pull kept meanwhile comes
+      // back to be compared.
+      const kept = await discardDraft(client, layer, draft.draft_rev);
+      setDraft(kept);
+      if (kept) setProblem(t("draft.stale"));
     } catch (error) {
       pushToast({
         title: t("draft.failed"),

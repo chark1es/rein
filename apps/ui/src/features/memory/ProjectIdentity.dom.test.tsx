@@ -321,6 +321,63 @@ describe("a merged project's instruction layers", () => {
     });
     await waitFor(() => expect(screen.queryByText(/two instruction layers/)).toBeNull());
   });
+
+  // Council A A3: the other project saved new text after the editor read it.
+  // That text was not merged, so it is kept and named, never cleared at its
+  // newer revision.
+  it("keeps an alias layer that changed after it was read", async () => {
+    const puts: InstructionsRequest[] = [];
+    let head: InstructionLayer = {
+      project: { project_id: REIN, name: "rein" },
+      body: "Use pnpm.",
+      inherit_global: true,
+      revision: 2,
+      updated_at: "2026-12-19T10:00:00Z",
+      merged_layers: [
+        { project: { project_id: CONNECT, name: "rein-connect" }, body: "Use bun.", revision: 1 },
+      ],
+    };
+    const alias: InstructionLayer = {
+      project: { project_id: CONNECT, name: "rein-connect" },
+      body: "Use bun 2.",
+      inherit_global: true,
+      revision: 2,
+      updated_at: "2026-12-19T11:00:00Z",
+    };
+    setInstructionsRequesterForTests(async (request) => {
+      if (request.type === "get") return { type: "instruction_layer", layer: head };
+      if (request.type !== "put") throw new Error(`unexpected ${request.type}`);
+      puts.push(request);
+      if (request.layer.kind === "project" && request.layer.project_id === REIN) {
+        head = { ...head, body: request.body, revision: head.revision + 1 };
+        return { type: "instruction_put", outcome: { outcome: "saved", layer: head } };
+      }
+      return { type: "instruction_put", outcome: { outcome: "stale", current: alias } };
+    });
+    render(
+      <LayerEditor
+        client={client as unknown as ReinClient}
+        layer={{ kind: "project", project_id: REIN }}
+        project
+        label="This project"
+        placeholder=""
+        editable
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Merge them here" }));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    // Give a retry the chance to happen: there must be none.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(puts).toHaveLength(2);
+    expect(puts[1]).toMatchObject({
+      layer: { kind: "project", project_id: CONNECT },
+      body: "",
+      base_revision: 1,
+    });
+  });
+
   it("tells an alias editor whose instructions apply, and names the one used when the head has none", async () => {
     const answer = (layer: InstructionLayer) => {
       setInstructionsRequesterForTests(async (request) => {

@@ -206,6 +206,10 @@ pub enum InstructionBlockState {
     DroppedForBudget,
     /// Left out because it now looks like it holds a credential.
     DroppedSecret,
+    /// Left out whole because the stored text breaks a layer's rules (longer
+    /// than a layer may be, or holding hidden control characters): one that
+    /// reached the store some other way than a save, such as a sync.
+    DroppedInvalid,
     /// rein core, not sent to a harness without an instruction channel while
     /// the block has nothing to add; rein's display guidance reaches it
     /// through rein's MCP tools.

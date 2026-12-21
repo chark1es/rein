@@ -109,7 +109,19 @@ fn main() {
             "initialize" => reply(
                 &mut stdout,
                 id,
-                if std::env::var_os("REIN_FIXTURE_RESUME_ONLY").is_some() {
+                if std::env::var_os("REIN_FIXTURE_NO_RESUME").is_some() {
+                    // An agent that can neither load nor resume: every start
+                    // is a new conversation.
+                    json!({
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": "agy fixture", "version": env!("CARGO_PKG_VERSION")},
+                        "agentCapabilities": {
+                            "promptCapabilities": {"image": false, "embeddedContext": false},
+                            "mcpCapabilities": {},
+                            "sessionCapabilities": {},
+                        }
+                    })
+                } else if std::env::var_os("REIN_FIXTURE_RESUME_ONLY").is_some() {
                     // A resume-only agent: it can continue a conversation but
                     // has no `session/load`.
                     json!({

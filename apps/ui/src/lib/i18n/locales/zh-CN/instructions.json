@@ -90,6 +90,7 @@
       "not_inherited": "此项目中已关闭",
       "dropped_for_budget": "已省略：超过模型上下文的 5%",
       "dropped_secret": "已省略：看起来像凭据",
+      "dropped_invalid": "已省略：过长或包含隐藏字符",
       "not_sent": "未发送"
     },
     "channel": {

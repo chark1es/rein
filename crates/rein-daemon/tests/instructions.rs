@@ -1123,6 +1123,98 @@ async fn a_native_channel_carries_the_block_and_a_resume_needs_no_update_in_the_
     daemon.stop().await;
 }
 
+/// Council A P1-1: an update sent in a message is later in the
+/// conversation than the resumed channel's block, and Codex records an
+/// identical set once (VT-2). A revert before a restart is therefore still
+/// said in the next message, once.
+#[tokio::test]
+async fn a_revert_before_a_restart_is_still_said_in_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be thorough.", None)
+            .await,
+    );
+    client.send(&thread, "second").await;
+    let update = last(&daemon.codex_prompts);
+    assert!(update.starts_with(UPDATE) && update.contains("Be thorough."), "{update}");
+    // Back to the launch text, then a restart before any other turn.
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    daemon.stop().await;
+
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.send(&thread, "resumed").await;
+    let update = last(&daemon.codex_prompts);
+    assert!(
+        update.starts_with(UPDATE) && update.contains("Be brief."),
+        "the revert reaches the conversation: {update}"
+    );
+    assert!(!update.contains("Be thorough."), "{update}");
+    client.send(&thread, "again").await;
+    assert_eq!(last(&daemon.codex_prompts), "again");
+    daemon.stop().await;
+}
+
+/// Council A P2: once a session's channel was refused (its adapter re-sent
+/// the block in the message), the effective view says the message carries
+/// it, and a later edit is pending for the next message.
+#[tokio::test]
+async fn a_refused_channel_reads_as_the_first_message_in_the_effective_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot_native(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be brief.", None)
+            .await,
+    );
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    let fp = client.effective(HarnessKind::Codex, None).await.fp;
+    daemon
+        .codex_injector
+        .emit(HarnessEvent::InstructionsDelivered {
+            fp,
+            via: InstructionsVia::Inband,
+        });
+    settle().await;
+    let view = client.effective(HarnessKind::Codex, Some(&thread)).await;
+    assert_eq!(view.channel, InstructionChannel::FirstMessage);
+    assert_eq!(
+        view.thread.unwrap().status,
+        ThreadInstructionStatus::Current
+    );
+    saved(
+        client
+            .put(InstructionLayerRef::Global, "Be thorough.", None)
+            .await,
+    );
+    let view = client.effective(HarnessKind::Codex, Some(&thread)).await;
+    assert_eq!(
+        view.thread.unwrap().status,
+        ThreadInstructionStatus::UpdatePending
+    );
+    daemon.stop().await;
+}
+
 // ----- ADR-243: memory section, snapshot-off, compaction ---------------------
 
 async fn memory_on(client: &mut Client) {

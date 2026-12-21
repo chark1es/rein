@@ -90,6 +90,7 @@
       "not_inherited": "このプロジェクトではオフ",
       "dropped_for_budget": "省略：モデルのコンテキストの 5% を超えています",
       "dropped_secret": "省略：認証情報のように見えます",
+      "dropped_invalid": "省略：長すぎるか、隠し文字が含まれています",
       "not_sent": "送信なし"
     },
     "channel": {

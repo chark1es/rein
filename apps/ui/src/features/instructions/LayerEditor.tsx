@@ -82,6 +82,13 @@ export function LayerEditor({
     };
   }, [client, layerKey, adopt]);
 
+  // Writes go to the project the editor read, never to whatever the folder
+  // resolves to by the time Save is pressed (a checkout replaced at the same
+  // path is another project).
+  const target: InstructionLayerRef = stored?.project
+    ? { kind: "project", project_id: stored.project.project_id }
+    : layer;
+
   const bytes = layerBytes(draft);
   const over = bytes > LAYER_MAX_BYTES;
   const changed =
@@ -92,7 +99,7 @@ export function LayerEditor({
     setSaving(true);
     setRefusal(null);
     try {
-      const outcome = await saveLayer(client, layer, draft, project ? inherit : null, baseRevision);
+      const outcome = await saveLayer(client, target, draft, project ? inherit : null, baseRevision);
       if (outcome.outcome === "saved") {
         adopt(outcome.layer);
         setEditingPath(null);
@@ -126,7 +133,7 @@ export function LayerEditor({
         .join("\n\n");
       const outcome = await saveLayer(
         client,
-        layer,
+        target,
         text,
         project ? inherit : null,
         stored.revision,
@@ -136,18 +143,16 @@ export function LayerEditor({
         else setRefusal(outcome.refusal);
         return;
       }
-      // Clear the others; one changed meanwhile is cleared at its current
-      // revision, and one that still cannot be is named.
+      // Clear the others, each at the revision whose text was merged. One
+      // that changed meanwhile holds text that was not merged: it is kept
+      // and named, never cleared at its newer revision.
       const kept: string[] = [];
       for (const other of merged) {
         const ref: InstructionLayerRef = { kind: "project", project_id: other.project.project_id };
-        let cleared = await saveLayer(client, ref, "", null, other.revision);
-        if (cleared.outcome === "stale") {
-          cleared = await saveLayer(client, ref, "", null, cleared.current.revision);
-        }
+        const cleared = await saveLayer(client, ref, "", null, other.revision);
         if (cleared.outcome !== "saved") kept.push(other.project.name);
       }
-      adopt(await readLayer(client, layer));
+      adopt(await readLayer(client, target));
       setHistory(null);
       pushToast(
         kept.length > 0
@@ -343,6 +348,7 @@ export function LayerEditor({
           adopt(next);
           setHistory(null);
         }}
+        onStale={(next) => setStale(next)}
         refusalText={(next) => <RefusalText refusal={next} />}
       />
       {stale ? (

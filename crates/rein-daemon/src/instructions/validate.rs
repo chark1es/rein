@@ -37,6 +37,14 @@ pub fn clean(body: &str) -> String {
     stripped.trim().to_owned()
 }
 
+/// Whether stored text keeps the rules a save enforces on one layer: at
+/// most [`INSTRUCTION_LAYER_MAX_BYTES`], and already clean (no hidden
+/// controls). Composition skips a layer that does not (F25): one that came
+/// from a sync or an older build is never sent cut or silently cleaned.
+pub fn stored_ok(body: &str) -> bool {
+    body.len() <= INSTRUCTION_LAYER_MAX_BYTES && clean(body) == body
+}
+
 fn bytes_u32(bytes: usize) -> u32 {
     u32::try_from(bytes).unwrap_or(u32::MAX)
 }
@@ -122,6 +130,15 @@ mod tests {
             check(&full, INSTRUCTION_LAYER_MAX_BYTES + 1),
             Err(InstructionRefusal::TotalTooLarge { limit: 16384, .. })
         ));
+    }
+
+    #[test]
+    fn stored_text_is_checked_by_the_save_rules() {
+        assert!(stored_ok("Use pnpm.\nNever npm."));
+        assert!(stored_ok(""));
+        assert!(!stored_ok(&"a".repeat(INSTRUCTION_LAYER_MAX_BYTES + 1)));
+        assert!(!stored_ok("Use\u{200B} pnpm."));
+        assert!(!stored_ok("Use pnpm.\r\nNever npm."));
     }
 
     /// A low-entropy secret-card value no pattern catches (ADR-243).

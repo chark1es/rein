@@ -8,8 +8,8 @@
 //! ```
 //!
 //! Composition never fails and never truncates: a layer that cannot be used
-//! (over the 5%-of-window budget, or now holding a credential) is left out
-//! whole and named in a notice.
+//! (over the 5%-of-window budget, now holding a credential, or breaking the
+//! rules a save enforces) is left out whole and named in a notice.
 
 use rein_core::secrets::LiveSecrets;
 use rein_memory::budget::estimate_tokens;
@@ -18,6 +18,7 @@ use rein_memory::secrets::detect;
 use rein_protocol::{InstructionBlock, InstructionBlockState, InstructionSource};
 
 use super::core_text::{FALLBACK_FRAMING, UPDATE_FRAMING, core};
+use super::validate;
 
 /// What one composition reads.
 #[derive(Clone, Default)]
@@ -58,6 +59,10 @@ pub enum Dropped {
     GlobalSecret,
     /// The project layer looks like it holds a credential.
     ProjectSecret,
+    /// The all-projects layer breaks a stored layer's rules.
+    GlobalInvalid,
+    /// The project layer breaks a stored layer's rules.
+    ProjectInvalid,
 }
 
 /// One composed block, ready for a session.
@@ -176,6 +181,19 @@ pub fn compose(input: &ComposeInput<'_>) -> Composed {
     } else {
         InstructionBlockState::Empty
     };
+    // A layer that reached the store some other way than a save (a sync, an
+    // older build) and breaks a save's rules is skipped whole, never cut or
+    // cleaned into something the person did not write (F25).
+    if global.is_some_and(|body| !validate::stored_ok(body)) {
+        global = None;
+        global_state = InstructionBlockState::DroppedInvalid;
+        dropped.push(Dropped::GlobalInvalid);
+    }
+    if project.is_some_and(|body| !validate::stored_ok(body)) {
+        project = None;
+        project_state = InstructionBlockState::DroppedInvalid;
+        dropped.push(Dropped::ProjectInvalid);
+    }
     // A layer the store took before a credential rule caught it (or one
     // restored from history, or one holding a value that became a secret
     // card since) is skipped, not sent.
@@ -476,6 +494,48 @@ mod tests {
         assert!(!composed.block.contains(&value));
         assert!(!composed.update().contains(&value));
         assert!(composed.block.contains("Use pnpm."));
+    }
+
+    /// F25: a synced layer longer than a save allows, or one holding hidden
+    /// controls, is left out whole even with no window to budget against.
+    #[test]
+    fn a_stored_layer_that_breaks_the_save_rules_is_left_out_whole() {
+        let long = row(
+            LayerId::Global,
+            &"word ".repeat(rein_protocol::INSTRUCTION_LAYER_MAX_BYTES / 5 + 200),
+            true,
+        );
+        let hidden = row(
+            LayerId::Project("git:a".into()),
+            "Use pnpm.\u{202E}mpn esu\u{202C}",
+            true,
+        );
+        let composed = compose(&ComposeInput {
+            global: Some(&long),
+            project: Some(ProjectLayer {
+                name: "rein",
+                layer: Some(&hidden),
+            }),
+            context_window: None,
+            ..ComposeInput::default()
+        });
+        assert_eq!(
+            composed.dropped,
+            [Dropped::GlobalInvalid, Dropped::ProjectInvalid]
+        );
+        assert_eq!(composed.blocks[0].state, InstructionBlockState::DroppedInvalid);
+        assert_eq!(composed.blocks[1].state, InstructionBlockState::DroppedInvalid);
+        assert!(!composed.block.contains("word word"));
+        assert!(!composed.block.contains("Use pnpm."));
+        assert!(!composed.meaningful);
+        // A layer within the rules is untouched.
+        let fine = row(LayerId::Global, "Use pnpm.", true);
+        let ok = compose(&ComposeInput {
+            global: Some(&fine),
+            ..ComposeInput::default()
+        });
+        assert!(ok.dropped.is_empty());
+        assert!(ok.block.contains("Use pnpm."));
     }
 
     #[test]

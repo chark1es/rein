@@ -168,6 +168,33 @@ describe("the layer editor", () => {
     });
   });
 
+  // Council A A10: a folder's editor saves to the project it read, not to
+  // whatever the folder resolves to when Save is pressed.
+  it("saves a folder's layer to the project it read", async () => {
+    stored = { ...layer("Use pnpm.", 2), project: { project_id: "git:abc", name: "rein" } };
+    render(
+      <LayerEditor
+        client={reinClient}
+        layer={{ kind: "workspace", workspace_path: "/work/rein" }}
+        project
+        label="This project"
+        placeholder="For example"
+        editable
+      />,
+    );
+    const box = (await screen.findByRole("textbox", { name: "This project" })) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("Use pnpm."));
+    fireEvent.change(box, { target: { value: "Use pnpm. Run the tests." } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await waitFor(() =>
+      expect(requests.find((request) => request.type === "put")).toMatchObject({
+        layer: { kind: "project", project_id: "git:abc" },
+        body: "Use pnpm. Run the tests.",
+        base_revision: 2,
+      }),
+    );
+  });
+
   it("refuses to save text over the limit before asking the daemon", async () => {
     editor();
     const box = await textbox();

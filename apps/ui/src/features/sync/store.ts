@@ -85,17 +85,46 @@ export async function readDraft(
   }
 }
 
-/** "Use mine": saves the kept text as the layer, which then syncs. */
+/** What the conflict dialog showed: the layer's revision in use and the draft. */
+export interface ShownDraft {
+  baseRevision: number;
+  draftRev: number | null | undefined;
+}
+
+/**
+ * "Use mine": saves the kept text as the layer, which then syncs. Names the
+ * revision and the draft the person compared, so a pull in between answers
+ * stale instead of saving text they did not see.
+ */
 export async function applyDraft(
   client: ReinClient,
   layer: InstructionLayerRef,
+  shown?: ShownDraft,
 ): Promise<InstructionPutOutcome> {
-  return expect(await send(client, { type: "use_draft", layer }), "instruction_put").outcome;
+  const request: VaultRequest = {
+    type: "use_draft",
+    layer,
+    ...(shown ? { base_revision: shown.baseRevision } : {}),
+    ...(shown?.draftRev != null ? { draft_rev: shown.draftRev } : {}),
+  };
+  return expect(await send(client, request), "instruction_put").outcome;
 }
 
-/** "Keep theirs": forgets the kept text. */
-export async function discardDraft(client: ReinClient, layer: InstructionLayerRef): Promise<void> {
-  expect(await send(client, { type: "discard_draft", layer }), "vault_draft");
+/**
+ * "Keep theirs": forgets the kept text shown (`draftRev`), never one a later
+ * pull kept. Answers the draft kept now: `null`, or the newer one.
+ */
+export async function discardDraft(
+  client: ReinClient,
+  layer: InstructionLayerRef,
+  draftRev?: number | null,
+): Promise<VaultDraft | null> {
+  const request: VaultRequest = {
+    type: "discard_draft",
+    layer,
+    ...(draftRev != null ? { draft_rev: draftRev } : {}),
+  };
+  return expect(await send(client, request), "vault_draft").draft;
 }
 
 type Confirmer = (deviceId: string, fingerprint: string, trust: boolean) => Promise<void>;
