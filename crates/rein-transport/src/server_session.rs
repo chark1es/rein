@@ -782,7 +782,7 @@ mod tests {
         let len = 48 * 1024;
         let frames = (MAX_DRAIN_BYTES / len + 20) as u64;
         assert!(frames as usize * len > MAX_DRAIN_BYTES + crate::DEFAULT_MAX_FRAME_BYTES);
-        let record = |seq: u64| {
+        let record = move |seq: u64| {
             let mut payload = format!("{seq:06}").into_bytes();
             payload.resize(len, b'x');
             Incoming {
