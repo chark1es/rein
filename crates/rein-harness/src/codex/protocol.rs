@@ -2383,7 +2383,10 @@ mod capacity_tests {
         parser.set_capacity_retry(true);
         parser.push_value(&started("turn-1"));
         assert!(parser.push_value(&error_notice()).is_empty());
-        assert_eq!(errors(&parser.take_held_notice()), vec![AT_CAPACITY.to_string()]);
+        assert_eq!(
+            errors(&parser.take_held_notice()),
+            vec![AT_CAPACITY.to_string()]
+        );
         assert!(parser.take_held_notice().is_empty(), "once");
     }
 

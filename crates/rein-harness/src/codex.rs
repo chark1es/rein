@@ -1153,7 +1153,10 @@ impl HarnessSession for CodexSession {
     fn provider_turn(&self) -> crate::ProviderTurn {
         let state = lock(&self.shared);
         crate::ProviderTurn {
-            turn_id: state.sent_turn.clone().or_else(|| state.turns.last().cloned()),
+            turn_id: state
+                .sent_turn
+                .clone()
+                .or_else(|| state.turns.last().cloned()),
             ..crate::ProviderTurn::default()
         }
     }
@@ -1218,7 +1221,10 @@ impl HarnessSession for CodexSession {
             }
         }
         if let Some(input) = input {
-            return self.steer(input).await.map(|()| crate::SteerWrite::Delivered);
+            return self
+                .steer(input)
+                .await
+                .map(|()| crate::SteerWrite::Delivered);
         }
         // A replacement that started while this one was held takes it now.
         if let Some(stdin_tx) = self.stdin_tx.clone() {
@@ -4026,7 +4032,12 @@ done
     /// Five retries at most; then the turn fails with Codex's own words.
     #[tokio::test]
     async fn capacity_retries_end_after_five_with_the_failure() {
-        let mut fake = Fake::start(r#"ok "turn-$n"; fail "turn-$n""#, ":", Duration::from_millis(5)).await;
+        let mut fake = Fake::start(
+            r#"ok "turn-$n"; fail "turn-$n""#,
+            ":",
+            Duration::from_millis(5),
+        )
+        .await;
         let events = fake.until_completed().await;
         assert_eq!(
             retries(&events),
@@ -4074,7 +4085,11 @@ done
         )
         .await;
         let events = fake.until_completed().await;
-        assert_eq!(completions(&events), vec![TurnStatus::Completed], "{events:?}");
+        assert_eq!(
+            completions(&events),
+            vec![TurnStatus::Completed],
+            "{events:?}"
+        );
         let _ = fake.session.shutdown().await;
     }
 
@@ -4146,7 +4161,10 @@ done
         assert_eq!(completions(&events), vec![TurnStatus::Completed]);
         assert_eq!(
             receipts(&events),
-            vec![("qm_1".to_owned(), true, true), ("qm_2".to_owned(), true, true)],
+            vec![
+                ("qm_1".to_owned(), true, true),
+                ("qm_2".to_owned(), true, true)
+            ],
             "{events:?}"
         );
         let steers = fake.frames("turn/steer");

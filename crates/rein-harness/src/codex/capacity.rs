@@ -143,7 +143,10 @@ impl HeldSteers {
     pub fn close(&mut self) -> Vec<HarnessEvent> {
         self.closed = true;
         self.sending = false;
-        self.queue.drain(..).map(|steer| declined(steer.tag)).collect()
+        self.queue
+            .drain(..)
+            .map(|steer| declined(steer.tag))
+            .collect()
     }
 
     /// Codex answered the steer being written. `Some` is its receipt; `None`
@@ -302,7 +305,15 @@ pub(super) fn spawn(links: Links, retry: Retry) {
                 .await;
             return;
         }
-        match request(&links, "turn/start", retry.params.clone(), REQUEST_TIMEOUT, true).await {
+        match request(
+            &links,
+            "turn/start",
+            retry.params.clone(),
+            REQUEST_TIMEOUT,
+            true,
+        )
+        .await
+        {
             Ok(Some(result)) => {
                 if let Some(turn_id) = result["turn"]["id"].as_str() {
                     adopt(&links, &retry, turn_id.to_owned()).await;
@@ -490,7 +501,10 @@ mod tests {
             vec![receipt("qm_2", false), receipt("qm_3", false)]
         );
         assert!(steers.sending());
-        assert_eq!(steers.answered("qm_1", true, false), Some(receipt("qm_1", true)));
+        assert_eq!(
+            steers.answered("qm_1", true, false),
+            Some(receipt("qm_1", true))
+        );
         assert!(steers.is_empty());
         assert!(!steers.sending());
     }
@@ -506,7 +520,10 @@ mod tests {
         assert!(!steers.sending());
         assert!(!steers.is_empty());
         steers.sending = true;
-        assert_eq!(steers.answered("qm_1", false, false), Some(receipt("qm_1", false)));
+        assert_eq!(
+            steers.answered("qm_1", false, false),
+            Some(receipt("qm_1", false))
+        );
         assert!(steers.is_empty());
     }
 
@@ -517,7 +534,11 @@ mod tests {
         let mut steers = HeldSteers::default();
         steers.push(held("qm_1"));
         steers.push(held("qm_2"));
-        assert_eq!(steers.answered("qm_1", true, false), None, "not being written");
+        assert_eq!(
+            steers.answered("qm_1", true, false),
+            None,
+            "not being written"
+        );
         steers.sending = true;
         assert_eq!(
             steers.close(),
