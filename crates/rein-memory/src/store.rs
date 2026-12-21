@@ -586,7 +586,11 @@ pub(crate) fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Acces
 /// head's copy is kept, else the lowest id. Only notes in the same status
 /// collapse, so an archived copy never hides an active one. No row is
 /// rewritten (ADR-247).
-fn push_alias_set(builder: &mut QueryBuilder<'_, Sqlite>, head: &str, aliases: &[String]) {
+pub(crate) fn push_alias_set(
+    builder: &mut QueryBuilder<'_, Sqlite>,
+    head: &str,
+    aliases: &[String],
+) {
     let members = |builder: &mut QueryBuilder<'_, Sqlite>| {
         builder.push("(");
         let mut separated = builder.separated(", ");

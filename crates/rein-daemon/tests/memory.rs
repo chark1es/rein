@@ -1707,11 +1707,13 @@ async fn a_subagent_fixes_its_parents_note_in_place_and_another_thread_makes_a_p
         read: rein_memory::Access::Scoped(rein_memory::ScopeSet {
             global: true,
             project: Some(key.clone()),
+            aliases: Vec::new(),
             threads: Vec::new(),
         }),
         write: rein_memory::ScopeSet {
             global: true,
             project: Some(key.clone()),
+            aliases: Vec::new(),
             threads: Vec::new(),
         },
         thread_id: Some(other_thread.clone()),

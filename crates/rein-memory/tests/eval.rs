@@ -89,6 +89,7 @@ fn access(query: &Query) -> Access {
     Access::Scoped(ScopeSet {
         global: query.access.as_deref() != Some("project"),
         project: Some(project_key(&query.project)),
+        aliases: Vec::new(),
         threads: Vec::new(),
     })
 }

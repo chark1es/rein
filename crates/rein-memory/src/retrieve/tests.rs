@@ -54,6 +54,7 @@ fn access() -> Access {
     Access::Scoped(ScopeSet {
         global: true,
         project: Some(PROJECT.into()),
+        aliases: Vec::new(),
         threads: Vec::new(),
     })
 }
@@ -555,6 +556,7 @@ async fn idf_follows_the_formula_in_a_five_note_project() {
     let only_project = Access::Scoped(ScopeSet {
         global: false,
         project: Some(PROJECT.into()),
+        aliases: Vec::new(),
         threads: Vec::new(),
     });
     let (notes, df) = term_stats(&store, &only_project, &["store".into(), "backfill".into()])
@@ -1009,6 +1011,7 @@ fn agent(thread: &str) -> WriteAuthority {
         write: ScopeSet {
             global: true,
             project: Some(PROJECT.into()),
+            aliases: Vec::new(),
             threads: Vec::new(),
         },
         thread_id: Some(ThreadId::new(thread)),

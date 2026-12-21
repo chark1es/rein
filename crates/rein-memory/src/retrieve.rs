@@ -370,6 +370,10 @@ fn scope_keys(access: &Access) -> Vec<ScopeKey> {
             if let Some(project) = &set.project {
                 keys.push(ScopeKey::Scope(MemoryScopeKind::Project, project.clone()));
             }
+            // Projects merged into it are read as it (ADR-247).
+            for alias in &set.aliases {
+                keys.push(ScopeKey::Scope(MemoryScopeKind::Project, alias.clone()));
+            }
             for thread in &set.threads {
                 keys.push(ScopeKey::Scope(MemoryScopeKind::Thread, thread.clone()));
             }

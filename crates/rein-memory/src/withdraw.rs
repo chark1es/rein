@@ -25,7 +25,7 @@ use rein_core::secrets::LiveSecrets;
 use rein_protocol::{Memory, MemoryId, MemoryScopeKind, MemoryStatus, MemoryTier, ThreadId};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
-use crate::store::{Access, COLUMNS, row_to_memory, store_error, ts};
+use crate::store::{Access, COLUMNS, push_alias_set, row_to_memory, store_error, ts};
 use crate::{MemoryError, MemoryStore};
 
 /// The reason stored on an `update` row whose line replaced a note.
@@ -315,10 +315,17 @@ pub async fn title_index(
         return Ok(Vec::new());
     };
     let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
-        "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' AND m.valid_to IS NULL \
-         AND m.scope_kind = 'project' AND m.scope_id = "
+        "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' AND m.valid_to IS NULL AND (0"
     ));
-    builder.push_bind(project);
+    if set.aliases.is_empty() {
+        builder.push(" OR (m.scope_kind = 'project' AND m.scope_id = ");
+        builder.push_bind(project);
+        builder.push(")");
+    } else {
+        // A project merged into this one reads as it (ADR-247).
+        push_alias_set(&mut builder, &project, &set.aliases);
+    }
+    builder.push(")");
     builder.push(" AND (m.expires_at IS NULL OR m.expires_at > ");
     builder.push_bind(ts(Utc::now()));
     builder.push(
@@ -728,6 +735,7 @@ mod tests {
         let access = Access::Scoped(ScopeSet {
             global: true,
             project: Some("git:abc".into()),
+            aliases: Vec::new(),
             threads: Vec::new(),
         });
         let exclude: HashSet<MemoryId> = [ids[2].clone()].into_iter().collect();
