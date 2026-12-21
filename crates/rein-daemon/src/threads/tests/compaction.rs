@@ -360,6 +360,9 @@ async fn the_next_prompt_waits_for_or_builds_the_owed_checkpoint() {
         .expect("handle");
     let gate = Arc::new(tokio::sync::Mutex::new(()));
     let held = Arc::clone(&gate).lock_owned().await;
+    // Counts who holds the gate: this probe, the held guard, the record,
+    // and (once the prompt waits on it) the send.
+    let probe = Arc::clone(&gate);
     {
         let mut record = handle.lock().await;
         let owed = record.compaction.owed.as_mut().expect("owed");
@@ -371,7 +374,15 @@ async fn the_next_prompt_waits_for_or_builds_the_owed_checkpoint() {
         .send_message(&created.thread_id, "what next?".into(), Vec::new())
         .await
         .expect("send");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The send took its own handle on the gate and is parked on it (it
+    // waits up to `BUILD_WAIT`, three seconds): nothing went out meanwhile.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&probe) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the prompt waits on the build's gate");
     assert_eq!(prompts.get().len(), 1, "the prompt waits for the build");
     drop(held);
     let carried = wait_for_prompts(&prompts, 2).await[1].clone();

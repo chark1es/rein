@@ -1369,14 +1369,19 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
     daemon.memory.use_git_for_project_tests(hung);
     // Warm-up ran with the wide budget; the deadline itself is production's.
     daemon.memory.set_budget_for_tests(MEMORY_DEADLINE);
-    // A new memory, so the prompt would otherwise carry a block.
-    client
-        .create_memory(global_draft("Hung git keyword note"))
-        .await;
+    // A note the prompt matches, so it would otherwise carry a relevant
+    // block (core goes with a session key's first prompt only, DESIGN §3.6).
+    unrelated_notes(&daemon).await;
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
     let started = Instant::now();
-    client.send_message(&thread, "Hung git keyword").await;
+    client
+        .send_message(&thread, "When do zebra deploys run")
+        .await;
     let took = started.elapsed();
-    assert_eq!(stripped(&daemon.fakes.codex_prompts)[1], "Hung git keyword");
+    assert_eq!(
+        stripped(&daemon.fakes.codex_prompts)[1],
+        "When do zebra deploys run"
+    );
     let stats = memory_stats(&mut client).await;
     // Measured on the memory path: exactly the retrieval was abandoned at
     // its deadline (the pre-send check never ran without a block). The wall
@@ -1393,8 +1398,14 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
         .memory
         .use_git_for_project_tests(PathBuf::from("git"));
     daemon.memory.set_budget_for_tests(FUNCTIONAL_BUDGET);
-    client.send_message(&thread, "Hung git keyword again").await;
-    assert!(stripped(&daemon.fakes.codex_prompts)[2].contains("<rein_memory tier="));
+    client
+        .send_message(&thread, "When do zebra deploys run again")
+        .await;
+    assert!(
+        stripped(&daemon.fakes.codex_prompts)[2].contains("<rein_memory tier=\"relevant\">"),
+        "{:?}",
+        stripped(&daemon.fakes.codex_prompts)
+    );
     daemon.stop().await;
 }
 
@@ -1417,9 +1428,10 @@ async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retriev
         .thread(&daemon.host, work.path(), HarnessKind::Codex, "warm")
         .await;
     assert!(stripped(&daemon.fakes.codex_prompts)[0].contains("<rein_memory tier="));
-    client
-        .create_memory(global_draft("Check deadline keyword note"))
-        .await;
+    // A note the prompt matches, so a relevant block is read (core goes
+    // with a session key's first prompt only, DESIGN §3.6).
+    unrelated_notes(&daemon).await;
+    agent_written(&daemon, "Zebra deploys run on Fridays").await;
     let before = memory_stats(&mut client).await;
 
     // The block is read with a working git; git hangs from then on, so
@@ -1433,10 +1445,12 @@ async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retriev
         memory.use_git_for_project_tests(hung);
         memory.set_budget_for_tests(MEMORY_DEADLINE);
     });
-    client.send_message(&thread, "Check deadline keyword").await;
+    client
+        .send_message(&thread, "When do zebra deploys run")
+        .await;
     assert_eq!(
         stripped(&daemon.fakes.codex_prompts)[1],
-        "Check deadline keyword"
+        "When do zebra deploys run"
     );
     let stats = memory_stats(&mut client).await;
     assert_eq!(stats.check_timeouts, before.check_timeouts + 1, "{stats:?}");

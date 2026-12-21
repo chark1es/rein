@@ -1044,9 +1044,12 @@ mod tests {
         assert_eq!(resolver.probes_under_lock_for_tests(), 0);
     }
 
-    /// A `git` that answers the probe at once but takes half a second for the
-    /// root walk and the remote: the first use of a `HEAD` misses the turn's
-    /// budget (and gets no memory), a warmed one answers well inside it.
+    /// A `git` that answers the probe and the remote at once but takes two
+    /// seconds for the root walk: the first use of a `HEAD` misses the turn's
+    /// budget (and gets no memory), a warmed one answers well inside it. The
+    /// remote is read fresh on every use (B11), so only the walk is slow, and
+    /// the walk is four times the budget so the cold miss never depends on
+    /// how loaded the machine is.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_cached_root_set_keeps_a_turn_inside_its_budget() {
@@ -1070,17 +1073,20 @@ mod tests {
         std::fs::write(
             &slow,
             format!(
-                "#!/bin/sh\ncase \"$*\" in *rev-list*|*config*|*merge-base*) sleep 0.5;; esac\nexec {real} \"$@\"\n"
+                "#!/bin/sh\ncase \"$*\" in *rev-list*|*merge-base*) sleep 2;; esac\nexec {real} \"$@\"\n"
             ),
         )
         .unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
         resolver.use_git_for_tests(slow);
-        let budget = Duration::from_millis(150);
+        let budget = Duration::from_millis(500);
         let cold = resolver.resolve(&path, Instant::now() + budget).await;
         assert_eq!(cold.err(), Some(Unresolved::TimedOut), "fails closed");
         // The walk went on in its own task; the next uses find it.
-        let warm = current(&resolver, &path).await;
+        let warm = resolver
+            .resolve(&path, Instant::now() + ROOT_WAIT)
+            .await
+            .expect("the walk finishes");
         for _ in 0..5 {
             let started = std::time::Instant::now();
             let again = resolver

@@ -783,7 +783,7 @@ async fn a_layer_deleted_while_the_daemon_was_down_is_withdrawn_from_the_resumed
 async fn a_provider_switch_starts_the_delivery_record_over() {
     let dir = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    let daemon = boot(dir.path()).await;
+    let daemon = boot_native(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
     saved(
         client
@@ -809,13 +809,23 @@ async fn a_provider_switch_starts_the_delivery_record_over() {
     let after = client.effective(HarnessKind::Codex, Some(&thread)).await;
     let after = after.thread.unwrap();
     assert_eq!(after.sent_fp, None);
-    assert_eq!(after.status, ThreadInstructionStatus::UpdatePending);
+    // Codex takes the block through its channel on the next start, as the
+    // real adapter does (ADR-244), so nothing waits on a message.
+    assert_eq!(after.status, ThreadInstructionStatus::Current);
     client.send(&thread, "on codex").await;
+    // The message carries the history handoff and the person's words, and
+    // no in-band block.
     let first = last(&daemon.codex_prompts);
-    assert!(
-        first.starts_with(FALLBACK),
-        "the new provider gets the block: {first}"
-    );
+    assert!(first.ends_with("on codex"), "{first}");
+    assert!(!first.contains("<rein_instructions"), "{first}");
+    let block = daemon
+        .codex_stable
+        .get()
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the new provider gets the block");
+    assert!(block.text.contains("Be brief."));
     daemon.stop().await;
 }
 
