@@ -151,11 +151,16 @@ function openThreadWith(ui: Partial<ReturnType<typeof getState>["ui"]>): void {
 }
 
 async function expectTerminalShown(): Promise<void> {
-  await waitFor(() => {
-    const panel = screen.getByRole("region", { name: "Terminal", hidden: true });
-    expect(panel.getAttribute("data-thread")).toBe("thread_1");
-    expect(panel.hidden).toBe(false);
-  });
+  // The terminal pane is lazy: its first import can outlast waitFor's 1 s
+  // default on a loaded machine.
+  await waitFor(
+    () => {
+      const panel = screen.getByRole("region", { name: "Terminal", hidden: true });
+      expect(panel.getAttribute("data-thread")).toBe("thread_1");
+      expect(panel.hidden).toBe(false);
+    },
+    { timeout: 15_000 },
+  );
   await waitFor(() =>
     expect(taken).toEqual([{ threadId: "thread_1", terminalId: "term_1", label: "Setup" }]),
   );

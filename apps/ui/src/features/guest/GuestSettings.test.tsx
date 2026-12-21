@@ -32,6 +32,10 @@ vi.mock("@/lib/store/appStore", () => ({
   // Labs → Memory names the computer in front only while more than one is
   // connected (ADR-159); this page has one.
   connectedMachines: () => ["atlas"],
+  // The auto-memory question asks only about this desktop's own daemon,
+  // which this page does not have.
+  sliceFor: () => undefined,
+  clientFor: () => null,
   useApp: (selector: (state: unknown) => unknown) =>
     selector({ connection: { status: "online" }, localHostId: "atlas" }),
 }));

@@ -741,6 +741,11 @@
       "move": "moved computer",
       "import": "import",
       "lost": "session lost"
+    },
+    "role": {
+      "edited": "edited",
+      "created": "created",
+      "read": "read"
     }
   }
 }

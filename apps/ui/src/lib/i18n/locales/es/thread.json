@@ -768,6 +768,11 @@
       "move": "cambio de equipo",
       "import": "importación",
       "lost": "sesión perdida"
+    },
+    "role": {
+      "edited": "editado",
+      "created": "creado",
+      "read": "leído"
     }
   }
 }

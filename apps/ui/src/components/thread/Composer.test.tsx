@@ -2866,11 +2866,11 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
         type: "harness_commands",
         commands: [
           {
-            name: "compact",
+            name: "doctor",
             kind: "command",
-            invocation: "/compact",
-            description: "Free up context",
-            argument_hint: "<instructions>",
+            invocation: "/doctor",
+            description: "Check the installation",
+            argument_hint: "<area>",
           },
           {
             name: "release-notes",
@@ -2885,21 +2885,20 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     renderComposer();
     const input = textarea();
     typeInto(input, "/");
-    await waitFor(() => expect(option(/\/compact/)).not.toBeNull());
+    await waitFor(() => expect(option(/\/doctor/)).not.toBeNull());
     expect(option(/\/release-notes/)).not.toBeNull();
     // rein's own actions stay, under their own heading.
     expect(option(/Open the terminal/)).not.toBeNull();
     expect(screen.getByText("Claude Code commands")).toBeTruthy();
     expect(screen.getByText("Skills")).toBeTruthy();
 
-    // The closest match leads, whichever group it is in.
-    typeInto(input, "/comp");
-    await waitFor(() =>
-      expect(screen.getAllByRole("option")[0]?.textContent).toContain("/compact"),
-    );
+    // The closest match leads, whichever group it is in. (`/compact` is
+    // rein's own Compact now, ADR-245, so a plain harness command stands in.)
+    typeInto(input, "/doc");
+    await waitFor(() => expect(screen.getAllByRole("option")[0]?.textContent).toContain("/doctor"));
     fireEvent.keyDown(input, { key: "Enter" });
     runAnimationFrames();
-    expect(input.value).toBe("/compact ");
+    expect(input.value).toBe("/doctor ");
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
