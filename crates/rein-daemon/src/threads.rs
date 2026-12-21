@@ -66,6 +66,15 @@ pub const BROADCAST_CAPACITY: usize = 512;
 /// 500 ms window a failed prompt waits for (`DEATH_DETAIL_WAIT`).
 const IDLE_DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
 
+/// Title jobs that may call a model at once on this machine. Each can be a
+/// whole agent CLI process, so a burst of new threads must not start one per
+/// thread next to the agents themselves.
+const MAX_TITLE_JOBS: usize = 3;
+
+/// Title jobs that may wait for a place. A thread past this keeps its
+/// first-prompt title.
+const MAX_TITLE_JOBS_WAITING: usize = 16;
+
 /// The most subagent start turns one thread remembers before starting over.
 const NATIVE_SUBAGENT_TURNS: usize = 512;
 
@@ -1335,6 +1344,8 @@ struct Inner {
     /// A blocking mutex: the insert happens before the task is spawned, so a
     /// test that waits for an idle set cannot miss the job it just started.
     title_jobs: std::sync::Mutex<HashSet<String>>,
+    /// Places for title jobs that call a model at once (t3code #26272).
+    title_places: tokio::sync::Semaphore,
     /// Signals that one title attempt finished (tests wait on it).
     title_settled: tokio::sync::Notify,
     /// Throttles the due-schedule scan to about once a second.
@@ -7300,6 +7311,7 @@ impl ThreadManager {
             redactor: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
+            title_places: tokio::sync::Semaphore::new(MAX_TITLE_JOBS),
             title_settled: tokio::sync::Notify::new(),
             last_schedule_check: std::sync::Mutex::new(None),
             resync_pending: AtomicBool::new(false),
@@ -17573,16 +17585,32 @@ impl Inner {
         if !service.titles_enabled().await {
             return;
         }
-        if !self
-            .title_jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(thread_id.as_str().to_owned())
         {
-            return;
+            let mut jobs = self
+                .title_jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if jobs.contains(thread_id.as_str()) {
+                return;
+            }
+            // A burst of new threads (a fan-out, many schedules due at once)
+            // queues only so many titles; the rest keep their first-prompt
+            // title rather than start a model call minutes late.
+            if jobs.len() >= MAX_TITLE_JOBS + MAX_TITLE_JOBS_WAITING {
+                tracing::debug!(
+                    thread_id = thread_id.as_str(),
+                    "too many titles waiting; kept the first-prompt thread title"
+                );
+                return;
+            }
+            jobs.insert(thread_id.as_str().to_owned());
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
+            // A title job takes a place before it starts its model call, so a
+            // burst runs a few at a time next to the agents themselves, and
+            // the call's own timeout starts only once it really runs.
+            let place = inner.title_places.acquire().await.ok();
             // Only top-level threads are eligible for a generated title.
             let result = rein_harness::agent_process::in_family(
                 thread_id.to_string(),
@@ -17590,7 +17618,10 @@ impl Inner {
             )
             .await;
             match result {
-                Ok(title) => inner.apply_generated_title(&thread_id, title).await,
+                Ok(title) => {
+                    drop(place);
+                    inner.apply_generated_title(&thread_id, title).await;
+                }
                 // Titles were turned off after the job started: still nothing
                 // to report, and nothing to attempt.
                 Err(TextGenerationError::Disabled) => {}
@@ -37129,6 +37160,92 @@ mod tests {
             }
             assert!(!self.panics, "the title backend panicked");
             self.result.clone()
+        }
+    }
+
+    /// A title backend that counts how many answers are being written at
+    /// once and holds each until the test lets it go.
+    struct CrowdedTitles {
+        running: Arc<std::sync::atomic::AtomicUsize>,
+        most: Arc<std::sync::atomic::AtomicUsize>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl TextGeneration for CrowdedTitles {
+        async fn titles_enabled(&self) -> bool {
+            true
+        }
+
+        async fn thread_title(
+            &self,
+            _first_prompt: &str,
+            _workspace: &str,
+            _harness: HarnessKind,
+        ) -> Result<String, TextGenerationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.calls.fetch_add(1, SeqCst);
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            self.gate.acquire().await.expect("gate").forget();
+            self.running.fetch_sub(1, SeqCst);
+            Ok("A generated title".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_new_threads_writes_a_few_titles_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let workspace = tempfile::tempdir().expect("workspace");
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_title")).await;
+        let backend = CrowdedTitles {
+            running: Arc::default(),
+            most: Arc::default(),
+            calls: Arc::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let (most, calls, gate) = (
+            Arc::clone(&backend.most),
+            Arc::clone(&backend.calls),
+            Arc::clone(&backend.gate),
+        );
+        manager.set_text_generation(Arc::new(backend));
+        let mut threads = Vec::new();
+        for index in 0..10 {
+            threads.push(
+                manager
+                    .create_thread(new_thread(
+                        HostId::new("host_title"),
+                        workspace.path(),
+                        &format!("Burst thread {index}"),
+                    ))
+                    .await
+                    .expect("create")
+                    .thread_id,
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while calls.load(SeqCst) < MAX_TITLE_JOBS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first titles start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(SeqCst),
+            MAX_TITLE_JOBS,
+            "the rest wait for a place instead of all starting"
+        );
+
+        gate.add_permits(100);
+        manager.inner.wait_for_titles().await;
+        assert_eq!(most.load(SeqCst), MAX_TITLE_JOBS);
+        assert_eq!(calls.load(SeqCst), 10, "every waiting title still ran");
+        for thread_id in &threads {
+            let meta = manager.thread_meta(thread_id).await.expect("thread");
+            assert_eq!(meta.title_source, TitleSource::Generated);
         }
     }
 
