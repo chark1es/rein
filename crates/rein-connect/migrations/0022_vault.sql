@@ -60,7 +60,13 @@ CREATE TABLE IF NOT EXISTS vault_clock (
     last_seq        BIGINT NOT NULL DEFAULT 0,
     live_records    BIGINT NOT NULL DEFAULT 0,
     deleted_records BIGINT NOT NULL DEFAULT 0,
-    edit_decisions  BIGINT NOT NULL DEFAULT 0
+    edit_decisions  BIGINT NOT NULL DEFAULT 0,
+    -- Set in the transaction that revokes a daemon: the epoch current then.
+    -- Until a daemon moves the account past it, every write sealed under an
+    -- epoch up to it is refused as an old epoch, and the wraps listing tells
+    -- each daemon to rotate. Durable, so a revoke while every other daemon
+    -- was offline still forces the rotation (final council C P1-8).
+    rekey_from      INTEGER
 );
 
 -- The latest revision of every record. A delete is the same row (same kind
@@ -74,7 +80,11 @@ CREATE TABLE IF NOT EXISTS vault_records (
     seq           BIGINT NOT NULL,
     epoch         INTEGER NOT NULL,
     edit_id       UUID NOT NULL,
-    author_device UUID REFERENCES devices (id) ON DELETE SET NULL,
+    -- Bound into the record's associated data, so it is kept as sent: no
+    -- foreign key, or the retention sweep deleting a revoked device's row
+    -- would null it and every record that device last wrote would stop
+    -- opening on a new computer (final council C P1-1, opus).
+    author_device UUID NOT NULL,
     deleted       BOOLEAN NOT NULL,
     nonce         BYTEA NOT NULL,
     ciphertext    BYTEA NOT NULL,

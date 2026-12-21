@@ -185,6 +185,14 @@ struct Decoded {
     ciphertext: Vec<u8>,
 }
 
+/// `value` as a UUID only when it is spelled exactly as [`Uuid`]'s
+/// `Display` (and so a pull) spells it.
+pub fn canonical_uuid(value: &str) -> Option<Uuid> {
+    Uuid::parse_str(value)
+        .ok()
+        .filter(|uuid| uuid.hyphenated().to_string() == value)
+}
+
 fn decode_record(record: &VaultRecord, device_id: Uuid) -> Result<Decoded> {
     if !valid_rid(&record.rid) {
         return Err(AppError::bad_request(
@@ -192,12 +200,21 @@ fn decode_record(record: &VaultRecord, device_id: Uuid) -> Result<Decoded> {
             "a record id is 22 base64url characters",
         ));
     }
-    let edit_id = Uuid::parse_str(&record.edit_id)
-        .map_err(|_| AppError::bad_request("vault_edit_invalid", "an edit id is a UUID"))?;
-    if Uuid::parse_str(&record.author_device).ok() != Some(device_id) {
+    // Both ids are bound into the record's associated data and served back
+    // in the canonical spelling Postgres stores (lowercase, hyphenated), so
+    // only that spelling is accepted: any other would be stored fine and
+    // never open on another computer (final council C P0-1).
+    let edit_id = canonical_uuid(&record.edit_id).ok_or_else(|| {
+        AppError::bad_request(
+            "vault_edit_invalid",
+            "an edit id is a UUID in its lowercase hyphenated form",
+        )
+    })?;
+    if canonical_uuid(&record.author_device) != Some(device_id) {
         return Err(AppError::bad_request(
             "vault_author_invalid",
-            "a record names the machine that pushes it as its author",
+            "a record names the machine that pushes it as its author, \
+             in its lowercase hyphenated form",
         ));
     }
     if record.epoch < 1 || record.base_rev > i64::MAX as u64 - 1 {
@@ -452,6 +469,15 @@ pub(crate) async fn epoch(
         .bind(authed.device.id)
         .execute(&mut *tx)
         .await?;
+        // The rotation a revoke asked for is done once the account is past
+        // the epoch the revoked machine could hold.
+        sqlx::query(
+            "UPDATE vault_clock SET rekey_from = NULL WHERE user_id = $1 AND rekey_from < $2",
+        )
+        .bind(user_id)
+        .bind(request.to as i32)
+        .execute(&mut *tx)
+        .await?;
     }
     let answer = answer_claim(&mut tx, user_id, request.to, &key_id).await?;
     tx.commit().await?;
@@ -496,6 +522,9 @@ pub(crate) async fn reset(
     }
     let user_id = authed.user.id;
     let mut tx = state.store.pool.begin().await?;
+    // Lock order: the user row, then the account's advisory lock. A push
+    // takes the user row FOR SHARE before the advisory lock too, so the two
+    // never wait on each other in opposite orders; keep it that way.
     let (vault_sync, revision) = sqlx::query_as::<_, (bool, i64)>(
         "UPDATE users SET vault_sync_revision = vault_sync_revision + 1, updated_at = now()
           WHERE id = $1
@@ -509,7 +538,8 @@ pub(crate) async fn reset(
         "DELETE FROM vault_keys WHERE user_id = $1",
         "DELETE FROM vault_records WHERE user_id = $1",
         "DELETE FROM vault_edits WHERE user_id = $1",
-        "UPDATE vault_clock SET live_records = 0, deleted_records = 0, edit_decisions = 0
+        "UPDATE vault_clock SET live_records = 0, deleted_records = 0, edit_decisions = 0,
+                rekey_from = NULL
           WHERE user_id = $1",
     ] {
         sqlx::query(statement)
@@ -656,9 +686,12 @@ struct WrapRow {
 }
 
 /// `GET /v1/vault/wraps`: every epoch, the wraps the caller can open (sealed
-/// to its current key by a machine with its current key), and which other
-/// daemons lack a wrap of which epochs. The epoch's creator holds its key
-/// already and never needs one.
+/// to its current key by a machine with its current key), which other
+/// daemons lack a wrap **from the caller** of which epochs, and whether a
+/// revoke asked for a rotation. The epoch's creator holds its key already
+/// and never needs one. Needs are per sender (final council C P1-10): a
+/// wrap from a machine the recipient does not trust gives it nothing, so it
+/// must not stop a machine it does trust from wrapping too.
 pub(crate) async fn get_wraps(
     State(state): State<AppState>,
     authed: Authed,
@@ -704,6 +737,7 @@ pub(crate) async fn get_wraps(
                   JOIN devices s ON s.id = w.sender_device_id
                  WHERE w.user_id = d.user_id AND w.epoch = k.epoch
                    AND w.recipient_device_id = d.id
+                   AND w.sender_device_id = $2
                    AND w.recipient_key = d.noise_static_public_key
                    AND w.sender_key = s.noise_static_public_key
                    AND s.revoked_at IS NULL)
@@ -713,6 +747,12 @@ pub(crate) async fn get_wraps(
     .bind(device_id)
     .fetch_all(&mut *tx)
     .await?;
+    let rekey_from: Option<i32> =
+        sqlx::query_scalar("SELECT rekey_from FROM vault_clock WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
     tx.commit().await?;
     let mut grouped: Vec<VaultWrapNeed> = Vec::new();
     for (device, epoch) in needs {
@@ -747,6 +787,7 @@ pub(crate) async fn get_wraps(
             })
             .collect(),
         needs: grouped,
+        rekey_from: rekey_from.map(|epoch| epoch.max(0) as u32),
     }))
 }
 
@@ -849,15 +890,21 @@ pub async fn push_as(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    let (mut last_seq, mut live, mut deleted, mut edits) =
-        sqlx::query_as::<_, (i64, i64, i64, i64)>(
-            "SELECT last_seq, live_records, deleted_records, edit_decisions FROM vault_clock
-              WHERE user_id = $1 FOR UPDATE",
+    let (mut last_seq, mut live, mut deleted, mut edits, rekey_from) =
+        sqlx::query_as::<_, (i64, i64, i64, i64, Option<i32>)>(
+            "SELECT last_seq, live_records, deleted_records, edit_decisions, rekey_from
+               FROM vault_clock WHERE user_id = $1 FOR UPDATE",
         )
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await?;
     let start_seq = last_seq;
+    // The oldest epoch a write may be sealed under: none up to the one a
+    // revoked machine could hold (final council C P1-8).
+    let oldest_allowed = match rekey_from {
+        Some(from) => (from.max(0) as u32).saturating_add(1),
+        None => 0,
+    };
     let mut acks = Vec::with_capacity(request.records.len());
     for (record, decoded) in request.records.iter().zip(&decoded) {
         let outcome = push_record(
@@ -865,6 +912,7 @@ pub async fn push_as(
             user_id,
             device_id,
             current_epoch,
+            oldest_allowed,
             record,
             decoded,
             Counters {
@@ -937,6 +985,7 @@ async fn push_record(
     user_id: Uuid,
     device_id: Uuid,
     current_epoch: u32,
+    oldest_allowed: u32,
     record: &VaultRecord,
     decoded: &Decoded,
     counters: Counters<'_>,
@@ -978,7 +1027,7 @@ async fn push_record(
     if stored_rev != record.base_rev {
         return Ok(VaultPushOutcome::Stale { stored_rev });
     }
-    if record.epoch < current_epoch {
+    if record.epoch < current_epoch || record.epoch < oldest_allowed {
         return Ok(VaultPushOutcome::Refused {
             reason: VaultRefusal::OldEpoch,
             epoch: Some(current_epoch),
@@ -1068,7 +1117,7 @@ struct RecordRow {
     seq: i64,
     epoch: i32,
     edit_id: Uuid,
-    author_device: Option<Uuid>,
+    author_device: Uuid,
     deleted: bool,
     nonce: Vec<u8>,
     ciphertext: Vec<u8>,
@@ -1147,11 +1196,8 @@ pub async fn pull_as(
             rev: row.rev as u64,
             seq: row.seq as u64,
             epoch: row.epoch as u32,
-            edit_id: row.edit_id.to_string(),
-            author_device: row
-                .author_device
-                .map(|device| device.to_string())
-                .unwrap_or_default(),
+            edit_id: row.edit_id.hyphenated().to_string(),
+            author_device: row.author_device.hyphenated().to_string(),
             deleted: row.deleted,
             nonce: URL_SAFE_NO_PAD.encode(row.nonce),
             ciphertext: URL_SAFE_NO_PAD.encode(row.ciphertext),
@@ -1174,11 +1220,27 @@ pub async fn pull_as(
 /// Inside a revocation's transaction: deletes every wrap sealed to or by the
 /// device. A revoked machine is never served a key again, and what it sealed
 /// stops counting as delivered, so a machine that still holds the key wraps
-/// it again.
+/// it again. A revoked daemon may hold the current epoch, so the account is
+/// marked for a rotation past it (`vault_clock.rekey_from`), durably: the
+/// rotation happens even when no other daemon was running to see the
+/// machine go (final council C P1-8). No advisory lock here: a push takes
+/// it before the pusher's device row, and this transaction holds that row.
 pub(crate) async fn revoke_device_wraps_in(
     tx: &mut Transaction<'_, Postgres>,
     device_id: Uuid,
 ) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO vault_clock (user_id, rekey_from)
+         SELECT d.user_id, k.epoch FROM devices d
+           JOIN LATERAL (SELECT max(epoch) AS epoch FROM vault_keys
+                          WHERE user_id = d.user_id) k ON k.epoch IS NOT NULL
+          WHERE d.id = $1 AND d.kind = 'daemon'
+         ON CONFLICT (user_id) DO UPDATE
+            SET rekey_from = GREATEST(vault_clock.rekey_from, excluded.rekey_from)",
+    )
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "DELETE FROM vault_key_wraps WHERE recipient_device_id = $1 OR sender_device_id = $1",
     )
@@ -1232,6 +1294,17 @@ mod tests {
         assert!(!padded_size_ok(
             VAULT_MAX_PADDED + VAULT_PAD + VAULT_TAG_LEN
         ));
+    }
+
+    /// Final council C P0-1: only the spelling a pull serves back is taken.
+    #[test]
+    fn uuids_are_taken_only_in_their_canonical_spelling() {
+        let uuid = Uuid::now_v7();
+        assert_eq!(canonical_uuid(&uuid.to_string()), Some(uuid));
+        assert_eq!(canonical_uuid(&uuid.simple().to_string()), None);
+        assert_eq!(canonical_uuid(&uuid.to_string().to_uppercase()), None);
+        assert_eq!(canonical_uuid(&uuid.braced().to_string()), None);
+        assert_eq!(canonical_uuid(&uuid.urn().to_string()), None);
     }
 
     #[test]

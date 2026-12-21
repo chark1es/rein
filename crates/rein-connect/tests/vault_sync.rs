@@ -526,7 +526,7 @@ async fn pushes_are_ordered_per_record_and_idempotent() {
     store_a
         .save(&rein_vault::StoredKeys {
             keys: ring.keys().cloned().collect(),
-            pending: Vec::new(),
+            ..rein_vault::StoredKeys::default()
         })
         .unwrap();
     assert_eq!(
@@ -1047,4 +1047,154 @@ async fn reset(device: &Device, confirm: &str) -> Result<VaultResponse, ClientEr
             headers: Vec::new(),
         })
         .await
+}
+
+// ----- final council round, area C ------------------------------------------
+
+/// P0-1: the edit id and author are bound into a record's associated data
+/// and served back in Postgres' spelling, so only that spelling is taken:
+/// anything else would be stored and never open on another computer.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn ids_are_taken_only_in_their_canonical_spelling() {
+    let state = test_state().await;
+    let subject = format!("vault-{}", Uuid::now_v7());
+    let a = daemon(&state, &subject, "desk").await;
+    let revision = switch_on(&state, &subject).await;
+    let (_store, ring) = genesis(&a).await;
+    let rid = ring.index_key().unwrap().rid(VaultKind::Memory, "mem_1");
+    let seal = |edit: String, author: String| {
+        ring.seal_record(
+            &a.user(),
+            &author,
+            VaultKind::Memory,
+            &rid,
+            0,
+            &edit,
+            false,
+            b"{}",
+        )
+        .unwrap()
+    };
+    for (edit, author) in [
+        (Uuid::now_v7().simple().to_string(), a.id()),
+        (Uuid::now_v7().to_string().to_uppercase(), a.id()),
+        (Uuid::now_v7().to_string(), a.device_id.simple().to_string()),
+        (Uuid::now_v7().to_string(), a.id().to_uppercase()),
+    ] {
+        assert!(
+            matches!(
+                client(&a).push(revision, vec![seal(edit.clone(), author.clone())]).await,
+                Err(ClientError::Refused { status: 400, .. })
+            ),
+            "{edit} {author}"
+        );
+    }
+    assert!(matches!(
+        push_one(&a, revision, &seal(Uuid::now_v7().to_string(), a.id())).await,
+        VaultPushOutcome::Accepted { rev: 1, .. }
+    ));
+}
+
+/// Opus P1-1: a record stays readable after its author's device row is
+/// deleted by the retention sweep (the author is AAD, not a relation).
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_record_opens_after_its_author_device_is_swept() {
+    let state = test_state().await;
+    let subject = format!("vault-{}", Uuid::now_v7());
+    let a = daemon(&state, &subject, "old laptop").await;
+    let b = daemon(&state, &subject, "new laptop").await;
+    let revision = switch_on(&state, &subject).await;
+    let (store_a, ring) = genesis(&a).await;
+    share_keys(&client(&a), &store_a, &a.me(), &Peers::of(&[&b]))
+        .await
+        .unwrap();
+    let store_b = MemoryVaultKeyStore::default();
+    receive_keys(&client(&b), &store_b, &b.me(), &Peers::of(&[&a]))
+        .await
+        .unwrap();
+    let ring_b = VaultKeyRing::new(store_b.load().unwrap().keys);
+    let note = record(&ring, &a, "mem_1", 0, false, "written on the old laptop");
+    push_one(&a, revision, &note).await;
+    state
+        .store
+        .revoke_device(a.user_id, a.device_id)
+        .await
+        .unwrap();
+    state
+        .store
+        .sweep_revoked_devices(Utc::now() + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    let gone: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE id = $1")
+        .bind(a.device_id)
+        .fetch_one(&pool().await)
+        .await
+        .unwrap();
+    assert_eq!(gone, 0, "the sweep deleted the device row");
+    let pulled = client(&b).pull(0, None).await.unwrap();
+    assert_eq!(pulled.records[0].author_device, a.id());
+    assert_eq!(
+        ring_b.open_record(&b.user(), &pulled.records[0]).unwrap(),
+        b"written on the old laptop"
+    );
+}
+
+/// P1-8: a revoke records that the account must move past the current
+/// epoch: writes under it are refused until a daemon rotates, and the
+/// rotation clears it. P1-10: needs are per sender.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_revoke_forces_a_rotation_and_needs_are_per_sender() {
+    let state = test_state().await;
+    let subject = format!("vault-{}", Uuid::now_v7());
+    let a = daemon(&state, &subject, "desk").await;
+    let b = daemon(&state, &subject, "laptop").await;
+    let c = daemon(&state, &subject, "tablet").await;
+    let gone = daemon(&state, &subject, "lost").await;
+    let revision = switch_on(&state, &subject).await;
+    let (store_a, ring) = genesis(&a).await;
+
+    // A wraps for B and C. B, holding the key, still lists C: no wrap from
+    // B reached it, and C may not trust A.
+    share_keys(&client(&a), &store_a, &a.me(), &Peers::of(&[&b, &c]))
+        .await
+        .unwrap();
+    let store_b = MemoryVaultKeyStore::default();
+    receive_keys(&client(&b), &store_b, &b.me(), &Peers::of(&[&a]))
+        .await
+        .unwrap();
+    let needs = client(&b).wraps().await.unwrap().needs;
+    assert!(needs.iter().any(|need| need.device_id == c.id()), "{needs:?}");
+    let needs = client(&a).wraps().await.unwrap().needs;
+    assert!(!needs.iter().any(|need| need.device_id == c.id()), "{needs:?}");
+
+    // Nothing to rotate before a revoke.
+    assert_eq!(client(&a).wraps().await.unwrap().rekey_from, None);
+    state
+        .store
+        .revoke_device(gone.user_id, gone.device_id)
+        .await
+        .unwrap();
+    assert_eq!(client(&a).wraps().await.unwrap().rekey_from, Some(1));
+    let note = record(&ring, &a, "mem_1", 0, false, "under the old key");
+    assert_eq!(
+        push_one(&a, revision, &note).await,
+        VaultPushOutcome::Refused {
+            reason: VaultRefusal::OldEpoch,
+            epoch: Some(1),
+        }
+    );
+    assert_eq!(
+        rotate(&client(&a), &store_a, 1).await.unwrap(),
+        ClaimOutcome::Won(2)
+    );
+    assert_eq!(client(&a).wraps().await.unwrap().rekey_from, None);
+    let ring = VaultKeyRing::new(store_a.load().unwrap().keys);
+    let note = record(&ring, &a, "mem_1", 0, false, "under the new key");
+    assert!(matches!(
+        push_one(&a, revision, &note).await,
+        VaultPushOutcome::Accepted { rev: 1, .. }
+    ));
 }
