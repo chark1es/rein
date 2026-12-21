@@ -1221,6 +1221,36 @@ async fn the_title_index_reads_merged_projects() {
     );
 }
 
+/// A project-scoped search (what `memory_search{scope: project}` sends:
+/// the scope kind, no exact key) finds a note only a merged project holds,
+/// and no global note (B10).
+#[tokio::test]
+async fn a_project_scoped_search_reads_merged_projects() {
+    let (_dir, store) = file_store().await;
+    let mut merged = project_note("Zeppelin builds use the hangar cache", "");
+    merged.scope_id = "git:merged".into();
+    add(&store, merged).await;
+    add(
+        &store,
+        note(MemoryScopeKind::Global, "Zeppelin trivia is global", ""),
+    )
+    .await;
+    let access = Access::Scoped(ScopeSet {
+        global: true,
+        project: Some(PROJECT.into()),
+        aliases: vec!["git:merged".into()],
+        threads: Vec::new(),
+    });
+    let filter = MemoryFilter {
+        scopes: vec![MemoryScopeKind::Project],
+        ..MemoryFilter::default()
+    };
+    let hits = search(&store, &access, "zeppelin", &filter, 10)
+        .await
+        .unwrap();
+    assert_eq!(titles(&hits), vec!["Zeppelin builds use the hangar cache"]);
+}
+
 fn titles_of(memories: &[Memory]) -> Vec<String> {
     memories.iter().map(|memory| memory.title.clone()).collect()
 }
