@@ -138,10 +138,20 @@ export function lazyPane<P>(
  * (docs/performance.md).
  */
 export const PANE_NAMESPACES = {
-  ide: ["ide", "dialogs", "composer", "memory", "pullRequests", "issues"],
+  ide: ["ide", "dialogs", "composer", "memory", "instructions", "pullRequests", "issues"],
   usage: ["usage", "dialogs"],
   terminal: ["commands"],
-  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage", "secrets"],
+  settings: [
+    "settings",
+    "commands",
+    "dialogs",
+    "library",
+    "memory",
+    "instructions",
+    "pairing",
+    "usage",
+    "secrets",
+  ],
   threadExtras: ["dialogs"],
   pullRequests: ["pullRequests", "dialogs"],
   issues: ["issues", "dialogs"],
@@ -164,6 +174,7 @@ export const PANE_NAMESPACES = {
     "dialogs",
     "commands",
     "memory",
+    "instructions",
     "usage",
     "pullRequests",
     "issues",

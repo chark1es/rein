@@ -2659,6 +2659,7 @@ fn idle_thread_meta(
         group: None,
         goal: None,
         goal_controls: Vec::new(),
+        instructions: Default::default(),
         moves: Default::default(),
     }
 }

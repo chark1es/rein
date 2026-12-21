@@ -89,6 +89,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::CommandsAdvertised { .. }
         | HarnessEvent::ControlsChanged
         | HarnessEvent::PromptSuggestion { .. }
+        | HarnessEvent::InstructionsDelivered { .. }
         | HarnessEvent::BackgroundWork { .. } => Touch::Nothing,
         HarnessEvent::SessionStarted { .. }
         | HarnessEvent::TextDelta { .. }

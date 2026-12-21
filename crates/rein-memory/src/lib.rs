@@ -12,6 +12,7 @@
 
 pub mod budget;
 pub mod handles;
+pub mod layers;
 pub mod model;
 pub mod project;
 pub mod prompt;

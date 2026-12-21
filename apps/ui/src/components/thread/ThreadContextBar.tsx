@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Tip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ThreadInstructions } from "@/features/instructions/ThreadInstructions";
 import { ThreadMemory } from "@/features/memory/ThreadMemory";
 import { ContextMeter, UsageStats, useThreadUsage } from "@/features/usage/UsageFooter";
 import type { HostSummary, ThreadSummary } from "@/gen";
@@ -67,6 +68,7 @@ export function ThreadContextBar({
       </span>
       {/* The stats grow into the free space; without them a spacer does. */}
       {usage ? <UsageStats usage={usage} /> : <span className="grow" />}
+      <ThreadInstructions summary={summary} />
       <ThreadMemory threadId={summary.thread_id} />
       {usage?.context ? <ContextMeter context={usage.context} /> : null}
       {summary.branch ? (

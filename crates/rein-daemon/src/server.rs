@@ -165,6 +165,8 @@ pub struct AppState {
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
     pub memory: Arc<crate::memory::MemoryService>,
+    /// The person's instruction layers (ADR-242).
+    pub instructions: Arc<crate::instructions::InstructionService>,
     /// Durable multi-stage workflows (ADR-152).
     pub workflows: Arc<crate::workflows::WorkflowService>,
     /// Whether this machine is usually on (ADR-115).
@@ -2600,6 +2602,7 @@ impl Connection {
                             usage_prices: true,
                             usage_hidden_models: true,
                             memory: true,
+                            instructions: true,
                             workflows: true,
                             usage_model_merges: true,
                             journal_id: self.state.manager.journal_id().await,

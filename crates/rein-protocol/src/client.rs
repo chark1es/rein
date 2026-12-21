@@ -1116,6 +1116,14 @@ pub enum ClientRequest {
         /// Operation to perform.
         request: crate::memory::MemoryRequest,
     },
+    /// One instructions operation (ADR-242): the person's own instruction
+    /// layers and what each harness receives. Answered while memory is off
+    /// too; a daemon that predates them does not set `instructions` in its
+    /// handshake.
+    Instructions {
+        /// Operation to perform.
+        request: crate::instructions::InstructionsRequest,
+    },
     /// One workflow operation (ADR-152).
     ///
     /// Like [`Self::Memory`], workflows ride one envelope instead of a
@@ -3315,6 +3323,7 @@ impl ClientRequest {
             Self::Memory { request } => request.required_scope(),
             // What it wraps decides (ADR-210).
             Self::Once { request, .. } => request.required_scope(),
+            Self::Instructions { request } => request.required_scope(),
             Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),

@@ -91,8 +91,8 @@ pub use fake::{
     ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
     FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
     RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
-    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StartSpec,
-    SteerCount, SuggestionGates, test_spec,
+    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange, StableInstructionsLog,
+    StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
@@ -219,16 +219,24 @@ pub struct SessionSpec {
     /// turns (Codex) restores that configuration on a resumed conversation
     /// only when this is set. A fresh session ignores it.
     pub effort_named: bool,
-    /// Text the harness should keep as session-level instructions, beside
-    /// its own system prompt, when it has such a channel
-    /// ([`HarnessCapabilities::session_instructions`]).
+    /// rein's memory block (ADR-087), kept beside the harness's own system
+    /// prompt when the harness has such a channel (Claude Code).
     ///
-    /// rein's memory block (ADR-087) is the only writer. It is untrusted data
-    /// framed as such, never a command, and an adapter must not put it in
-    /// argv: Claude Code reads it from a `0600` temp file. An adapter without
-    /// the channel ignores it; the daemon then sends the block with the first
-    /// prompt instead.
+    /// It is untrusted data framed as such, never a command, and an adapter
+    /// must not put it in argv: Claude Code reads it from a `0600` temp
+    /// file. An adapter without the channel ignores it; the daemon then
+    /// sends the block with the first prompt instead.
     pub session_instructions: Option<String>,
+    /// The person's instruction layers and rein core, composed by the daemon
+    /// (ADR-242), for the harness's own instruction channel.
+    ///
+    /// Claude Code always gets one and appends it to its system prompt. Any
+    /// other adapter gets one only when it carries content or its
+    /// conversation already holds one (DL-56); until it has a channel it
+    /// ignores it, answers `false` from
+    /// [`HarnessSession::instruction_channel_applied`], and the daemon sends
+    /// the block in a user message instead. Never put it in argv.
+    pub stable_instructions: Option<StableInstructions>,
     /// The gate for suggested next prompts (ADR-143), when this session may
     /// make them.
     ///
@@ -237,6 +245,25 @@ pub struct SessionSpec {
     /// before, without suggestions. The adapter asks the gate before each
     /// request it would spend on one.
     pub prompt_suggestions: Option<PromptSuggestions>,
+}
+
+/// The composed instruction block for a session (ADR-242).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StableInstructions {
+    /// The block: the person's layers, then rein core.
+    pub text: String,
+    /// Its fingerprint, which [`HarnessEvent::InstructionsDelivered`] names.
+    pub fp: String,
+}
+
+/// How a harness took the instruction block (ADR-242).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionsVia {
+    /// Through the harness's own instruction channel.
+    Channel,
+    /// In a user message.
+    Inband,
 }
 
 /// One message from the user or daemon to the harness.
@@ -533,6 +560,16 @@ pub enum HarnessEvent {
     NativeHistoryRejected {
         /// What the provider said.
         message: String,
+    },
+    /// The adapter delivered an instruction block by itself (ADR-242): its
+    /// own channel took it, or it re-sent a refused turn with the block in
+    /// the message. The daemon records it for the conversation, so a later
+    /// change is sent as a replacement.
+    InstructionsDelivered {
+        /// The block's fingerprint ([`StableInstructions::fp`]).
+        fp: String,
+        /// How it went.
+        via: InstructionsVia,
     },
     /// A transport, protocol or harness failure.
     ///
@@ -1021,14 +1058,16 @@ pub trait HarnessSession: Send {
         self.send(input).await
     }
 
-    /// Whether this session's harness received
-    /// [`SessionSpec::session_instructions`].
+    /// Whether this live session's harness took its instructions
+    /// ([`SessionSpec::stable_instructions`], and the memory block beside
+    /// them) through its own channel (ADR-242).
     ///
-    /// An adapter that could not hand them over (Claude Code's instructions
-    /// file could not be written) starts anyway and answers `false`, so the
-    /// daemon counts a failed injection and sends the block with the first
-    /// prompt instead. Adapters without the channel keep the default.
-    fn session_instructions_applied(&self) -> bool {
+    /// Answered per session, never per harness kind: the daemon decides
+    /// from this alone whether the block must go in a user message. An
+    /// adapter that could not hand them over (Claude Code's instructions
+    /// file could not be written) starts anyway and answers `false`.
+    /// Adapters without a channel keep the default.
+    fn instruction_channel_applied(&self) -> bool {
         false
     }
 
@@ -1248,9 +1287,6 @@ impl InstanceSnapshot {
 pub struct HarnessCapabilities {
     /// How the adapter takes a follow-up, refined by the live session.
     pub steer: rein_protocol::SteerMode,
-    /// The adapter delivers [`SessionSpec::session_instructions`] through the
-    /// harness's own session instructions (ADR-087).
-    pub session_instructions: bool,
 }
 
 /// What one harness adapter can do beyond the common trait.
@@ -1265,12 +1301,6 @@ pub fn capabilities(kind: HarnessKind) -> HarnessCapabilities {
             }
             HarnessKind::Acp | HarnessKind::Antigravity => SteerMode::Restart,
         },
-        // Claude Code appends a file to its system prompt
-        // (`--append-system-prompt-file`, checked against 2.1.333). Codex's
-        // `developer_instructions` and OpenCode's prompt `system` field are
-        // Phase 3; ACP has no such channel. Everyone else gets the memory
-        // block in front of the prompt.
-        session_instructions: matches!(kind, HarnessKind::ClaudeCode),
     }
 }
 

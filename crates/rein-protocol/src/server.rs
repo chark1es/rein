@@ -364,6 +364,11 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         memory: bool,
+        /// Whether the daemon answers `Instructions` requests (ADR-242),
+        /// whether or not memory is on. Omitted (`false`) by an older daemon.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        instructions: bool,
         /// Whether the daemon answers `Workflow` requests (ADR-152).
         ///
         /// This says the daemon speaks the workflow protocol, not that
@@ -1446,6 +1451,26 @@ pub enum ResponseBody {
     Subagent {
         /// Current view.
         subagent: SubagentView,
+    },
+    /// One instruction layer (ADR-242).
+    InstructionLayer {
+        /// The layer.
+        layer: crate::instructions::InstructionLayer,
+    },
+    /// What an instruction save did.
+    InstructionPut {
+        /// Saved, stale or refused.
+        outcome: crate::instructions::InstructionPutOutcome,
+    },
+    /// A layer's saved versions, newest first.
+    InstructionHistory {
+        /// The versions.
+        revisions: Vec<crate::instructions::InstructionRevision>,
+    },
+    /// What a harness receives in a project.
+    InstructionsEffective {
+        /// The blocks and how they are sent.
+        view: crate::instructions::EffectiveInstructions,
     },
     /// One memory after a read or a change.
     MemoryItem {

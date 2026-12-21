@@ -329,6 +329,9 @@ pub struct ThreadMeta {
     pub goal_controls: Vec<StoredQueuedMessage>,
     /// Move state (ADR-176).
     pub moves: ThreadMoves,
+    /// What the thread's provider conversation was given of the person's
+    /// instructions (ADR-242). Empty for a row from before it: unknown.
+    pub instructions: crate::instructions::InstructionDelivery,
 }
 
 /// What restarts of rein left on a thread (ADR-117).
@@ -462,6 +465,7 @@ impl ThreadMeta {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         }
     }
@@ -2365,7 +2369,8 @@ impl SqliteJournal {
                 moves_json TEXT,
                 group_json     TEXT,
                 goal_json      TEXT,
-                goal_controls_json TEXT
+                goal_controls_json TEXT,
+                instructions_json TEXT
             )",
         )
         .execute(&self.pool)
@@ -2410,6 +2415,7 @@ impl SqliteJournal {
                 ("group_json", "TEXT"),
                 ("goal_json", "TEXT"),
                 ("goal_controls_json", "TEXT"),
+                ("instructions_json", "TEXT"),
             ],
         )
         .await?;
@@ -3140,6 +3146,7 @@ struct ThreadRowValues {
     moves_json: Option<String>,
     goal_json: Option<String>,
     goal_controls_json: Option<String>,
+    instructions_json: Option<String>,
 }
 
 impl ThreadRowValues {
@@ -3203,6 +3210,10 @@ impl ThreadRowValues {
             goal_controls_json: (!meta.goal_controls.is_empty())
                 .then(|| serde_json::to_string(&meta.goal_controls))
                 .transpose()?,
+            // Nothing delivered stays NULL, as every row before ADR-242 is.
+            instructions_json: (!meta.instructions.is_empty())
+                .then(|| serde_json::to_string(&meta.instructions))
+                .transpose()?,
         })
     }
 
@@ -3214,8 +3225,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -3256,7 +3267,8 @@ impl ThreadRowValues {
             moves_json = excluded.moves_json,
             group_json = excluded.group_json,
             goal_json = excluded.goal_json,
-            goal_controls_json = excluded.goal_controls_json",
+            goal_controls_json = excluded.goal_controls_json,
+            instructions_json = excluded.instructions_json",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -3300,6 +3312,7 @@ impl ThreadRowValues {
         .bind(&self.group_json)
         .bind(&self.goal_json)
         .bind(&self.goal_controls_json)
+        .bind(&self.instructions_json)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -3996,7 +4009,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4138,6 +4151,13 @@ impl Journal for SqliteJournal {
                 // An older daemon's row has no column, so none waiting.
                 goal_controls: row
                     .try_get::<Option<String>, _>("goal_controls_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
+                // An older daemon's row has no column: nothing known.
+                instructions: row
+                    .try_get::<Option<String>, _>("instructions_json")
                     .ok()
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok())
@@ -6728,6 +6748,7 @@ mod tests {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         }
     }
