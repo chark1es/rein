@@ -295,7 +295,8 @@ What happens when a provider does not take an alert:
   copy, so it is not sent again. A relay that stopped in the middle of a send
   drops that alert for the same reason.
 - **The token is gone** (FCM `UNREGISTERED`, APNs 410): the registration is
-  deleted.
+  deleted, as it was when the alert was sent. If the phone registered again
+  while the answer was on its way, the newer registration stays.
 - **The token is refused for this app** (APNs `BadDeviceToken` or
   `DeviceTokenNotForTopic`, FCM `SENDER_ID_MISMATCH`): that counts as a strike.
   A relay pointed at the wrong APNs host or Firebase project gets the same
@@ -314,14 +315,22 @@ thread title and project name are not readable from the database alone. The
 relay holds that key, so it can read them, as it must to hand them to Apple or
 Google. A row is deleted as soon as the alert is delivered, given up or
 replaced. One whose time is up is deleted the next time a relay looks at the
-outbox, which is within 30 seconds while a relay runs; a relay that is down
-deletes it when it starts again.
+outbox, which is within 30 seconds while a relay runs, including one with no
+push credentials at all; a relay that is down deletes it when it starts again.
+
+Every alert is written for every registered phone, whichever senders the relay
+that received it has. A relay sends only the platforms it has credentials for
+and leaves the rest to another relay sharing the database, so a relay with only
+FCM never marks an iPhone's alert delivered with nothing written.
 
 If writing an alert to the database fails, nothing is sent and the transition
-stays undelivered, so the computer's next replay of it (on reconnect) delivers
-it. If recording a provider's answer fails, Connect keeps trying to record it
-while the send is still its own; after that the alert is treated like a
-request that never answered and is not sent again.
+stays undelivered. The computer has usually dropped its copy by then, so the
+relay tries the write again, backing off from a quarter of a second to five
+seconds, until the alert's time is up; the account's later alerts wait behind
+it. A replay of the transition on reconnect is delivered too. If recording a
+provider's answer fails, Connect keeps trying to record it while the send is
+still its own; after that the alert is treated like a request that never
+answered and is not sent again.
 
 A newer state for a thread replaces an older one that has not gone out yet:
 
@@ -335,7 +344,12 @@ A newer state for a thread replaces an older one that has not gone out yet:
   dropped once every thread in it has moved on, and still sent while one waits.
 - A finish is replaced only by a later finish. It is never dropped for the next
   turn's start: an iPhone, which gets no Live Update, still gets it, and on
-  Android the next turn's update is sent after it.
+  Android the next turn's update is sent after it. That holds when the next
+  turn reaches another relay while the first still collects the finish: the
+  finish is marked pending in the database the moment it arrives, the thread's
+  later alerts wait for it (for at most a minute, in case that relay stopped),
+  and it goes first. A finish and the next turn's start that reach a relay
+  while it is still busy with the computer's earlier frames are both kept.
 - A waiting Android Live Update is dropped by any newer state of its thread.
 
 ## Operator setup: Connect

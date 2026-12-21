@@ -439,7 +439,9 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   written to `push_outbox` (sealed with the KEK) just before it is sent and deleted once
   delivered, replaced or given up. It is tried for at most 10 minutes; a row whose time is up is
   deleted the next time a relay's outbox loop looks (within 30 s while one runs, or when one
-  starts), so rows can outlast 10 minutes only while no relay is running. Audit rows are
+  starts, with or without push credentials), so rows can outlast 10 minutes only while no relay
+  is running. A relay with push off still writes alerts for registered phones, for any relay that
+  has the credentials, and deletes them when their time is up. Audit rows are
   kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
   `0` keeps them while the account exists) and usage rows while the account exists unless
   `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your

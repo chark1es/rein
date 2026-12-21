@@ -61,6 +61,42 @@ const OUTBOX_LEASE_MARGIN: Duration = Duration::from_secs(30);
 /// The longest the outbox loop sleeps without looking.
 const OUTBOX_POLL: Duration = Duration::from_secs(30);
 
+/// The first wait before a store call an alert depends on is tried again.
+const STORE_RETRY_FIRST: Duration = Duration::from_millis(250);
+
+/// The longest wait between tries of a store call an alert depends on.
+const STORE_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// Backoff for a store call whose failure would lose an alert (ADR-219,
+/// amended 2026-12-21): the daemon already counted the alert as handed over
+/// and dropped its copy, so the relay keeps trying until the alert would no
+/// longer be sent anyway.
+struct StoreRetry {
+    wait: Duration,
+    until: DateTime<Utc>,
+}
+
+impl StoreRetry {
+    fn until(until: DateTime<Utc>) -> Self {
+        Self {
+            wait: STORE_RETRY_FIRST,
+            until,
+        }
+    }
+
+    /// Waits before the next try. Returns false, without waiting, once that
+    /// try would come too late.
+    async fn pause(&mut self) -> bool {
+        let wait = chrono::Duration::from_std(self.wait).unwrap_or(chrono::Duration::seconds(5));
+        if Utc::now() + wait >= self.until {
+            return false;
+        }
+        tokio::time::sleep(self.wait).await;
+        self.wait = (self.wait * 2).min(STORE_RETRY_MAX);
+        true
+    }
+}
+
 /// What an alert is about, for the outbox (ADR-219).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlertKind {
@@ -906,6 +942,9 @@ pub struct AlertService {
     outbox_wake: Notify,
     /// The most one attempt at one phone may take.
     device_deadline: Duration,
+    /// This relay process, as the store names the holder of a pending finish
+    /// (ADR-219, amended 2026-12-21).
+    relay_id: Uuid,
     /// How many transitions reached `ingest`, so a relay test can prove a
     /// gated frame never got this far.
     #[cfg(test)]
@@ -935,6 +974,7 @@ impl AlertService {
             envelope: None,
             outbox_wake: Notify::new(),
             device_deadline: DEVICE_DEADLINE,
+            relay_id: Uuid::now_v7(),
             #[cfg(test)]
             ingested: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -996,6 +1036,13 @@ impl AlertService {
         #[cfg(test)]
         self.ingested
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let durable = self.envelope.is_some();
+        let stale = completion_is_stale(&activity, Utc::now(), self.max_age);
+        // A finish this relay will write is marked pending as it is recorded,
+        // so the thread's later alerts wait for it even when they reach
+        // another relay first (ADR-219, amended 2026-12-21).
+        let hold_finish =
+            (durable && !stale && activity.state.is_terminal()).then_some(self.relay_id);
         // Recording the transition is also what replaces an older alert of
         // the thread waiting in the outbox (ADR-219): it happens here, before
         // the account's delivery worker, which may be behind a slow provider.
@@ -1006,7 +1053,8 @@ impl AlertService {
                 activity.thread_id.as_str(),
                 activity.state.as_str(),
                 &activity.transition_id(),
-                self.envelope.is_some(),
+                durable,
+                hold_finish,
             )
             .await
         {
@@ -1017,10 +1065,13 @@ impl AlertService {
                 return;
             }
         }
-        if completion_is_stale(&activity, Utc::now(), self.max_age) {
+        if stale {
             return;
         }
-        if !self.fcm.configured() && !self.apns.configured() {
+        // With an outbox every alert is written for every phone, whatever
+        // senders this relay has: another relay sharing the database sends
+        // the platforms this one cannot (ADR-219, amended 2026-12-21).
+        if !durable && !self.fcm.configured() && !self.apns.configured() {
             return;
         }
         // A turn that started is an ongoing Live Update for its own thread on
@@ -1237,19 +1288,42 @@ impl AlertService {
         if alerts.is_empty() {
             return;
         }
-        let devices = match self.store.push_devices(user_id).await {
-            Ok(devices) => devices,
-            Err(error) => {
-                tracing::warn!(%error, "could not list push devices");
-                return;
-            }
-        };
         let now = Utc::now();
         let outgoing: Vec<Outgoing> = alerts
             .iter()
             .map(|(alert, members)| Outgoing::new(alert, members, now, self.max_age))
             .collect();
+        let until = outgoing
+            .iter()
+            .map(|alert| alert.expires_at)
+            .max()
+            .unwrap_or(now);
+        let Some(devices) = self.push_devices_until(user_id, until).await else {
+            return;
+        };
         self.deliver(user_id, &devices, &outgoing).await;
+    }
+
+    /// The account's registrations, tried again on a store error until
+    /// `until`, the latest an alert waiting on them is still worth sending.
+    async fn push_devices_until(
+        &self,
+        user_id: Uuid,
+        until: DateTime<Utc>,
+    ) -> Option<Vec<PushDeviceRow>> {
+        let mut retry = StoreRetry::until(until);
+        loop {
+            match self.store.push_devices(user_id).await {
+                Ok(devices) => return Some(devices),
+                Err(error) => {
+                    if !retry.pause().await {
+                        tracing::warn!(%error, "could not list push devices; the alert is dropped");
+                        return None;
+                    }
+                    tracing::warn!(%error, "could not list push devices; trying again");
+                }
+            }
+        }
     }
 
     /// Sends one turn-start update to this account's Android phones.
@@ -1263,27 +1337,25 @@ impl AlertService {
     /// recorded; a waiting finish stays, and on Android this update is sent
     /// after it (ADR-219).
     async fn deliver_working(&self, user_id: Uuid, activity: &MachineActivity) {
-        if !self.fcm.configured() {
+        // With an outbox it is written even by a relay without FCM, for one
+        // that has it (ADR-219, amended 2026-12-21).
+        if self.envelope.is_none() && !self.fcm.configured() {
             return;
         }
         let alert = single(activity, &activity.project_name);
-        let devices = match self.store.push_devices(user_id).await {
-            Ok(devices) => devices,
-            Err(error) => {
-                tracing::warn!(%error, "could not list push devices");
-                return;
-            }
-        };
-        let eligible: Vec<PushDeviceRow> = devices
-            .into_iter()
-            .filter(device_shows_live_updates)
-            .collect();
         let outgoing = Outgoing::new(
             &alert,
             std::slice::from_ref(activity),
             Utc::now(),
             self.max_age,
         );
+        let Some(devices) = self.push_devices_until(user_id, outgoing.expires_at).await else {
+            return;
+        };
+        let eligible: Vec<PushDeviceRow> = devices
+            .into_iter()
+            .filter(device_shows_live_updates)
+            .collect();
         self.deliver(user_id, &eligible, &[outgoing]).await;
     }
 
@@ -1294,18 +1366,6 @@ impl AlertService {
     /// here is a credential: the device's name, its kind, and, when the
     /// account asks for approval, the code both screens show.
     pub async fn notify_new_sign_in(&self, sign_in: &crate::store::NewSignIn) {
-        let devices = match self.store.push_devices(sign_in.user_id).await {
-            Ok(devices) => devices,
-            Err(error) => {
-                tracing::warn!(%error, "could not list push devices");
-                return;
-            }
-        };
-        let own = sign_in.device_id.to_string();
-        let others: Vec<PushDeviceRow> = devices
-            .into_iter()
-            .filter(|device| device.device_id != own)
-            .collect();
         let alert = Outgoing {
             data: new_sign_in_data(sign_in),
             kind: AlertKind::Device,
@@ -1313,6 +1373,17 @@ impl AlertService {
             members: Vec::new(),
             expires_at: Utc::now() + AlertKind::Device.lifetime(),
         };
+        let Some(devices) = self
+            .push_devices_until(sign_in.user_id, alert.expires_at)
+            .await
+        else {
+            return;
+        };
+        let own = sign_in.device_id.to_string();
+        let others: Vec<PushDeviceRow> = devices
+            .into_iter()
+            .filter(|device| device.device_id != own)
+            .collect();
         self.deliver(sign_in.user_id, &others, &[alert]).await;
     }
 
@@ -1335,20 +1406,26 @@ impl AlertService {
     /// phone gets its alerts one at a time and in order, whether fresh or
     /// tried again, and up to [`MAX_CONCURRENT_SENDS`] phones are sent to at
     /// once, so one whose provider route hangs costs only its own delivery.
+    ///
+    /// The outbox gets a row for every phone, whatever senders this relay
+    /// has: the platform is chosen when a row is claimed, so a relay with only
+    /// FCM leaves an iPhone's row for one with APNs instead of marking the
+    /// alert delivered with nothing written (ADR-219, amended 2026-12-21).
     async fn deliver(&self, user_id: Uuid, devices: &[PushDeviceRow], alerts: &[Outgoing]) {
         if alerts.is_empty() {
             return;
         }
-        let fcm = self.fcm.configured();
-        let apns = self.apns.configured();
-        let targets: Vec<&PushDeviceRow> = devices
-            .iter()
-            .filter(|device| platform_has_sender(device_platform(device), fcm, apns))
-            .collect();
         let Some(envelope) = &self.envelope else {
+            let fcm = self.fcm.configured();
+            let apns = self.apns.configured();
+            let targets: Vec<&PushDeviceRow> = devices
+                .iter()
+                .filter(|device| platform_has_sender(device_platform(device), fcm, apns))
+                .collect();
             self.deliver_direct(&targets, alerts).await;
             return;
         };
+        let targets: Vec<&PushDeviceRow> = devices.iter().collect();
         for alert in alerts {
             self.persist(envelope, user_id, &targets, alert).await;
         }
@@ -1373,7 +1450,11 @@ impl AlertService {
     ///
     /// The write also marks the alert's transitions delivered, in one
     /// transaction. If it fails, nothing was sent and the transitions stay
-    /// undelivered, so the daemon's replay of them delivers the alert again.
+    /// undelivered. The daemon has usually dropped its copy by then (the
+    /// relay took the frame), so the write, which is safe to repeat, is tried
+    /// again with backoff until the alert expires (ADR-219, amended
+    /// 2026-12-21). The account's later deliveries wait behind it, which keeps
+    /// their order.
     async fn persist(
         &self,
         envelope: &Envelope,
@@ -1404,22 +1485,31 @@ impl AlertService {
                 }
             }
         }
-        let queued = self
-            .store
-            .queue_push_alert(NewPushAlert {
-                user_id,
-                thread_key: &alert.thread_key,
-                kind: alert.kind.as_str(),
-                members: &alert.members,
-                expires_at: alert.expires_at,
-                rows,
-            })
-            .await;
-        if let Err(error) = queued {
-            tracing::warn!(
-                %error,
-                "could not write a push alert to the outbox; it was not sent, and a replay of its transition delivers it"
-            );
+        let mut retry = StoreRetry::until(alert.expires_at);
+        loop {
+            let queued = self
+                .store
+                .queue_push_alert(NewPushAlert {
+                    user_id,
+                    thread_key: &alert.thread_key,
+                    kind: alert.kind.as_str(),
+                    members: &alert.members,
+                    expires_at: alert.expires_at,
+                    rows: rows.clone(),
+                    relay: Some(self.relay_id),
+                })
+                .await;
+            let Err(error) = queued else {
+                return;
+            };
+            if !retry.pause().await {
+                tracing::warn!(
+                    %error,
+                    "could not write a push alert to the outbox before it expired; it was not sent"
+                );
+                return;
+            }
+            tracing::warn!(%error, "could not write a push alert to the outbox; trying again");
         }
     }
 
@@ -1430,11 +1520,12 @@ impl AlertService {
     /// takes is sent at once and never waits out its claim unsent, and it
     /// looks again each time a send ends: that phone's next alert may be
     /// ready now. `scope` limits it to one account.
+    ///
+    /// A relay with no sender still runs the claim, which deletes expired and
+    /// replaced rows: it may be the only relay running, and alerts must not
+    /// stay in Postgres past their expiry (PRIVACY.md).
     async fn dispatch(&self, envelope: &Envelope, scope: Option<Uuid>) -> usize {
         let platforms = self.sender_platforms();
-        if platforms.is_empty() {
-            return 0;
-        }
         let lease = self.device_deadline + OUTBOX_LEASE_MARGIN;
         let mut sending = futures::stream::FuturesUnordered::new();
         let mut taken = 0;
@@ -1636,7 +1727,13 @@ impl AlertService {
                 None
             }
             Err(SendError::Unregistered) => {
-                if let Err(error) = self.store.delete_push_device_by_token(&device.token).await {
+                // Only the registration as it was sent: the phone may have
+                // registered again while the answer was on its way.
+                if let Err(error) = self
+                    .store
+                    .delete_push_device_version(device.id, device.updated_at)
+                    .await
+                {
                     tracing::warn!(%error, "could not delete an unregistered token");
                 }
                 None

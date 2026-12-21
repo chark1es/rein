@@ -16617,8 +16617,12 @@ findings-r4 §5).
   frames are handled in the order read; per-socket queues let a stale "needs approval" from the
   old socket land after the new socket's "working", and each reconnect added a queue. A socket
   whose sign-in ended or whose device was let go drops only the frames it left. The queue keeps
-  the latest state per thread, the daemon outbox's rule, and holds at most 256 threads and
-  128 KiB, replacements counted at their new size; past either the oldest goes. Each frame is
+  the latest state per thread, the daemon outbox's rule, and holds at most 256 frames and
+  128 KiB, replacements counted at their new size; past either the oldest goes. *Amended
+  2026-12-21:* a thread keeps its latest finish and, behind it, its latest other state. A finish
+  replaces everything the thread had waiting; another state replaces only a waiting non-finish.
+  A finish followed by the next turn's `working` while the worker was busy used to leave only
+  `working`, so an iPhone, which gets no `working`, heard nothing. Each frame is
   bounded before it waits: a payload over 64 KiB is refused unparsed, a thread or transition id
   over 128 bytes is refused, and the title and project are cut to 1 KiB (an alert shows 120
   characters).
@@ -16791,6 +16795,40 @@ device test; persisting the collecting window and account queue. Known and left 
 `400 INVALID_ARGUMENT` for a malformed or stale token is a plain failure, never a strike, and the
 baseline is keyed by account and thread id, not by computer, so two computers sharing a thread id
 share replay protection and supersession.
+
+**Amended 2026-12-21 (final council pass).**
+
+- *Rows for every phone.* The relay that ingests an alert writes a row for every registration,
+  whatever senders it has; the platform is chosen only when a row is claimed (`claim_push_sends`)
+  and on a relay without an outbox. Ingestion and `deliver_working` no longer stop at a missing
+  local sender on a relay with an outbox. An FCM-only relay used to write nothing for an iPhone
+  and still mark the transition delivered, so an APNs relay had nothing to claim.
+- *A failed write is tried again.* The daemon drops its copy once the relay takes the frame, so a
+  failed outbox write (and a failed device listing before it) is retried with backoff (250 ms
+  doubling to 5 s) until the alert expires, holding the account's worker so later alerts keep
+  their order. `queue_push_alert` is safe to repeat: a row id already written is skipped
+  (`ON CONFLICT (id) DO NOTHING`), and the delivered baseline stops a second copy.
+- *Finish order across relays.* Migration 0021 adds `finish_pending_at` and `finish_pending_by` to
+  `push_thread_states`. A relay that will write a finish marks it pending in the same statement
+  that claims it, naming its own process. A row of that thread that is not the finish
+  (`PUSH_OUTBOX_HELD`) is not claimed while the mark is under `PUSH_FINISH_HOLD` (60 s) old, and
+  the registration waits behind it as a whole; `next_push_send_at` wakes at the hold's end. The
+  holder clears the mark when it writes the finish or anything later of the thread (it went out,
+  or was replaced in that relay's memory). Writing the finish moves the thread's later rows
+  still unsent on the same registrations behind it (`seq = DEFAULT`, in their old order). So when
+  the next turn reaches relay B while relay A still collects the finish, B's `working` row waits
+  and Android gets the finish first. If A stops before writing, the wait ends after the hold.
+  Old relays neither set nor read the mark.
+- *Clean-up without senders.* `dispatch` runs the claim pass, which deletes expired and replaced
+  rows, even when the relay has no sender, so a relay restarted with both providers off still
+  keeps the PRIVACY.md promise.
+- *An unregistered token deletes only the version that was sent* (`delete_push_device_version`,
+  by id and `updated_at`), like strikes: a phone that registered again while the answer was on
+  its way keeps its registration.
+- The relay's activity queue keeps a waiting finish (ADR-218, amended the same day).
+
+Follow-ups: a finish written after its hold ran out still lands after rows already sent; a
+database error on the transition claim itself still drops that frame.
 
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
