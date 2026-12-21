@@ -147,8 +147,11 @@ While it is on:
   with a checkpoint when `id` is omitted, from the thread or the threads it was forked from. A record
   a rewind cut away is not found. Of a fork's source it finds only what the fork inherited: records
   written for the turn it copied or before the source's next turn, without those reaching a message
-  the fork rewound to. Every string of the structured result is masked again (records journaled
-  before masking moved into the builder).
+  the fork rewound to. A fork of a fork keeps the narrowest boundary on every ancestor: a fork that
+  copied less than its own source ends at its own copied turn on each ancestor holding that turn, not
+  at the wider fork point between them. One lineage walk serves this and a fork's `supersedes`. Every
+  string of the structured result is masked again (records journaled before masking moved into the
+  builder).
 
 The checkpoint goes in the bundle's checkpoint slot (ADR-243): after the instruction slot and the
 memory slots, before the note and the handoff history.
@@ -240,8 +243,8 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
 
 ## Fork, rewind, switch, restart
 
-- A fork's first record names in `supersedes` the latest record it inherited from its source (not
-  one the source wrote after the fork).
+- A fork's first record names in `supersedes` the latest record it inherited from its sources (not
+  one a source wrote after the fork), through the same lineage walk as `rein__checkpoint_get`.
 - A rewind hides records whose checkpoint reaches past the rewound message, and drops a checkpoint
   still owed. A checkpoint being built when the rewind lands is not published, and a late update of
   a removed record never brings it back.
@@ -254,6 +257,12 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
   longer the thread's latest visible completed one (a later compaction that cut the conversation, a
   rewind) is forgotten instead; a failed or stopped attempt after it changes nothing. A rein
   fresh session builds its checkpoint from the journal whenever it is owed.
+- A harness compaction has one open record at a time: Claude's repeated Running reports for one
+  compaction keep it, and one still open for another turn is closed (failed) before a new one opens.
+  Whatever ends it ends every start: the harness's end, its turn's settlement, the session's death or
+  stream end (a start reported between turns has no settlement), a daemon shutdown, and after a crash
+  the next start's recovery of an interrupted turn, which stops every record the journal still shows
+  running in the same append.
 
 ## Timeline
 
