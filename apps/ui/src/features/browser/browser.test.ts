@@ -7,6 +7,7 @@ import {
   logicalUrl,
   loopbackPort,
   normaliseAddress,
+  proxiedUrl,
   shownUrl,
 } from "./address";
 import { parseEvalResult, refusalCode } from "./bridge";
@@ -257,5 +258,30 @@ describe("the shell bridge", () => {
     expect(parseEvalResult('{"ok":true}')).toEqual({ ok: true });
     expect(parseEvalResult("")).toBeNull();
     expect(parseEvalResult("not json")).toBeNull();
+  });
+});
+
+describe("proxiedUrl (ADR-216)", () => {
+  it("keeps a page's own loopback name and sends the unspecified address to localhost", () => {
+    expect(proxiedUrl("http://127.0.0.1:8000/api?x=1#h")).toBe("http://127.0.0.1:8000/api?x=1#h");
+    expect(proxiedUrl("http://app.localhost:5173/")).toBe("http://app.localhost:5173/");
+    expect(proxiedUrl("http://0.0.0.0:5173/a?b#c")).toBe("http://localhost:5173/a?b#c");
+    expect(proxiedUrl("https://[::]:5173/")).toBe("https://localhost:5173/");
+    expect(proxiedUrl("http://[::ffff:0.0.0.0]:5173/")).toBe("http://localhost:5173/");
+    expect(proxiedUrl("https://example.com/")).toBe("https://example.com/");
+    expect(proxiedUrl("not a url")).toBe("not a url");
+  });
+
+  it("sends a loopback name the shell did not prove to localhost (a Mac)", () => {
+    const names = ["localhost", "127.0.0.1"];
+    expect(proxiedUrl("http://app.localhost:5173/a", names)).toBe("http://localhost:5173/a");
+    expect(proxiedUrl("http://[::1]:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://127.0.0.2:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://0.0.0.0:5173/", names)).toBe("http://localhost:5173/");
+    expect(proxiedUrl("http://localhost:5173/a", names)).toBe("http://localhost:5173/a");
+    expect(proxiedUrl("http://127.0.0.1:8000/", names)).toBe("http://127.0.0.1:8000/");
+    expect(proxiedUrl("https://example.com/", names)).toBe("https://example.com/");
+    // Without names (WebView2), every loopback name goes through.
+    expect(proxiedUrl("http://app.localhost:5173/a", null)).toBe("http://app.localhost:5173/a");
   });
 });

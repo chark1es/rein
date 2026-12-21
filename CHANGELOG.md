@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Another computer's pages keep their `localhost` address in the desktop browser.** On Windows,
+  and on macOS 14 and later, a Browser tab of a thread on another computer now sends every
+  `localhost` connection its page makes through the preview tunnel: the page itself, an API on
+  another port, a WebSocket and an OAuth callback all reach that computer's servers, and the page
+  keeps its own origin (and its cookies), even when the same port is busy on this computer. Only
+  ports the thread lists are reached, never this computer's own servers or a name that merely
+  points at loopback, and another user on this machine cannot use the connection. Each computer's
+  pages keep their own cookies. Older Macs, WSL threads, the Preview tab and the phone keep the
+  forward they used before (ADR-216).
 - **A Stop, an approval or a thread action survives a dropped connection.** When the link drops
   just as you press Stop, Approve, Pin, Settle or Rename, rein asks again on the next connection
   instead of saying it failed. The computer takes each action once, so a resend never undoes a
@@ -137,6 +146,11 @@ All notable changes to rein are recorded here. The format follows
   stopping a subagent now gives up after 10 seconds, like Stop, so the thread's Stop, approvals and
   messages stay usable. An approval answer whose reply timed out is shown as "may not have been
   sent" instead of failed, and its card closes once OpenCode confirms it.
+- **Another user on the same Linux machine can no longer use your preview forward through IPv6.**
+  A program that connected to a forward's port with an IPv6 socket was let in without its owner
+  being checked. Now every desktop finds the owner of such a connection, and refuses one it cannot
+  find, so programs like PowerShell 7 and Java that use those sockets work on Windows and macOS too
+  (ADR-216).
 - **Slow checkouts, submodules and commit hooks finish, and removing a worktree never loses half of
   it.** A new worktree's checkout (the project's post-checkout hook, Git LFS) and submodule update,
   and a commit's hooks, are no longer cut off after two or three minutes; only a 30-minute guard

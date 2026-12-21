@@ -22,13 +22,24 @@
  * connection. A `degraded` path that keeps the same encrypted session is not
  * an end, so its sockets and tunnels carry on once the path is back. The
  * forward itself outlives reconnects.
+ *
+ * The same machinery serves the desktop browser's SOCKS listeners (ADR-216,
+ * [`startSocks`]): each connection there first names a loopback port, a
+ * route picks the thread (and the computer's link) that lists it, and the
+ * shell is told to let the page's bytes flow only once the tunnel is open.
+ * One listener may carry connections to several threads of a computer.
  */
 
 import type { ResponseBody, TunnelCloseReason } from "@/gen";
 import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
-import type { ForwardBridge, ForwardEvent } from "@/lib/platform/portForward";
+import type {
+  ForwardBridge,
+  ForwardEvent,
+  Listening,
+  SocksBridge,
+} from "@/lib/platform/portForward";
 
 /** The parts of a client a forward uses. */
 export type TunnelLink = {
@@ -68,6 +79,8 @@ export function linkFor(client: ReinClient): TunnelLink {
 
 type Connection = {
   conn: number;
+  /** The computer's tunnels this connection rides, once routed. */
+  link: TunnelLink | null;
   streamId: number | null;
   /** Page bytes read before the tunnel opened, and whether the page ended. */
   pending: Uint8Array[];
@@ -99,6 +112,9 @@ export type ActiveForward = {
   connections(): number;
 };
 
+/** Where one connection's tunnel goes: a thread's server on its computer. */
+export type Route = { link: TunnelLink; threadId: string; port: number };
+
 /**
  * Starts a forward of `threadId`'s server on `port`. Resolves once the shell
  * listens; the page can be opened at its `origin`.
@@ -129,15 +145,65 @@ export async function startForward({
   onRefused?: () => void;
 }): Promise<ActiveForward> {
   const listening = await bridge.listen(prefer);
+  const route: Route = { link, threadId, port };
+  return serve({ bridge, listening, links: [link], plain: route, onRefused, onLost });
+}
+
+/**
+ * Serves a SOCKS listener of the desktop shell (ADR-216): each connection's
+ * port goes to `route`, which names the thread whose list has it, or null to
+ * refuse it. Resolves once the shell listens; the same listener (and port)
+ * comes back for the same `key` for as long as the app runs.
+ */
+export async function startSocks({
+  bridge,
+  key,
+  route,
+  onLost,
+}: {
+  bridge: SocksBridge;
+  key: string;
+  route: (port: number) => Route | null;
+  /** The shell's listener is gone; the listener has stopped itself. */
+  onLost?: () => void;
+}): Promise<ActiveForward> {
+  const listening = await bridge.socks(key);
+  return serve({ bridge, listening, links: [], route, answer: bridge.answer, onLost });
+}
+
+type LinkState = { byStream: Map<number, Connection>; off: () => void };
+
+function serve({
+  bridge,
+  listening,
+  links: initial,
+  plain,
+  route,
+  answer,
+  onRefused,
+  onLost,
+}: {
+  bridge: ForwardBridge;
+  listening: Listening;
+  /** Links heard from the start (a plain forward's one computer). */
+  links: TunnelLink[];
+  /** A plain forward's one route, for every `opened` connection. */
+  plain?: Route;
+  /** A SOCKS listener's route for each `connect`. */
+  route?: (port: number) => Route | null;
+  answer?: (forward: number, conn: number, granted: boolean) => Promise<void>;
+  onRefused?: (() => void) | undefined;
+  onLost?: (() => void) | undefined;
+}): ActiveForward {
   const { forward, port: localPort } = listening;
   const origin = `http://${listening.localhost ? "localhost" : "127.0.0.1"}:${localPort}`;
   const byConn = new Map<number, Connection>();
-  const byStream = new Map<number, Connection>();
+  const links = new Map<TunnelLink, LinkState>();
   let stopped = false;
 
   const sendData = (connection: Connection, payload: Uint8Array) => {
-    if (connection.streamId === null) return;
-    link.send(
+    if (connection.streamId === null || !connection.link) return;
+    connection.link.send(
       encodeBinaryFrame({
         kind: BinaryKind.TunnelData,
         streamId: connection.streamId,
@@ -151,9 +217,9 @@ export async function startForward({
     if (connection.closed) return;
     connection.closed = true;
     byConn.delete(connection.conn);
-    if (connection.streamId !== null) {
-      byStream.delete(connection.streamId);
-      if (tellDaemon) link.close(connection.streamId);
+    if (connection.streamId !== null && connection.link) {
+      links.get(connection.link)?.byStream.delete(connection.streamId);
+      if (tellDaemon) connection.link.close(connection.streamId);
     }
     void bridge.close(forward, connection.conn).catch(() => undefined);
   };
@@ -183,7 +249,8 @@ export async function startForward({
 
   const ack = (connection: Connection) => {
     const streamId = connection.streamId;
-    if (streamId === null || connection.written === connection.acked) return;
+    const link = connection.link;
+    if (streamId === null || !link || connection.written === connection.acked) return;
     connection.acked = connection.written;
     guard(connection, () =>
       link.send(
@@ -197,51 +264,145 @@ export async function startForward({
     );
   };
 
-  const opened = async (connection: Connection) => {
-    try {
-      const streamId = await link.open(threadId, port);
-      if (connection.closed || stopped) {
-        link.close(streamId);
+  /** Hears one computer's tunnels; once per link. */
+  const hear = (link: TunnelLink): LinkState => {
+    const known = links.get(link);
+    if (known) return known;
+    const byStream = new Map<number, Connection>();
+    const offBinary = link.onBinary((data) => {
+      const frame = decodeBinaryFrame(data);
+      if (!frame) return;
+      if (frame.kind !== BinaryKind.TunnelData && frame.kind !== BinaryKind.TunnelAck) return;
+      const connection = byStream.get(frame.streamId);
+      if (!connection || connection.closed) return;
+      if (frame.kind === BinaryKind.TunnelAck) {
+        connection.credit = Math.max(connection.credit, frame.seq);
+        credit(connection);
         return;
       }
-      connection.streamId = streamId;
-      byStream.set(streamId, connection);
-      guard(connection, () => {
-        link.send(
-          encodeBinaryFrame({
-            kind: BinaryKind.TunnelAck,
-            streamId,
-            seq: 0,
-            payload: new Uint8Array(),
-          }),
-        );
-        for (const bytes of connection.pending) sendData(connection, bytes);
-        connection.pending = [];
-        if (connection.pendingEof) sendData(connection, new Uint8Array());
+      const payload = frame.payload;
+      connection.queued += 1;
+      connection.writes = connection.writes.then(async () => {
+        connection.queued -= 1;
+        if (connection.closed) return;
+        try {
+          if (payload.length === 0) {
+            ack(connection);
+            await bridge.eof(forward, connection.conn);
+            return;
+          }
+          await bridge.write(forward, connection.conn, payload);
+          connection.written += payload.length;
+          // The last write of a burst, or a long burst's every ACK_EVERY bytes.
+          if (connection.queued === 0 || connection.written - connection.acked >= ACK_EVERY) {
+            ack(connection);
+          }
+        } catch {
+          drop(connection, { tellDaemon: true });
+        }
       });
+    });
+    const offClosed = link.onClosed((streamId) => {
+      const connection = byStream.get(streamId);
+      if (!connection) return;
+      // Whatever the server sent reaches the page before its socket closes.
+      void connection.writes.then(() => drop(connection, { tellDaemon: false }));
+    });
+    const offDown = link.onDown(() => {
+      for (const connection of [...byConn.values()]) {
+        if (connection.link === link) drop(connection, { tellDaemon: false });
+      }
+    });
+    const state: LinkState = {
+      byStream,
+      off: () => {
+        offBinary();
+        offClosed();
+        offDown();
+      },
+    };
+    links.set(link, state);
+    return state;
+  };
+  for (const link of initial) hear(link);
+
+  /** Opens the connection's tunnel, then lets its bytes flow both ways. */
+  const opened = async (connection: Connection, to: Route) => {
+    connection.link = to.link;
+    const state = hear(to.link);
+    let streamId: number;
+    try {
+      streamId = await to.link.open(to.threadId, to.port);
     } catch (error) {
+      // A SOCKS client hears the refusal before its socket closes: closed
+      // first, the browser would read an end instead of a reply.
+      if (answer) await answer(forward, connection.conn, false).catch(() => undefined);
       drop(connection, { tellDaemon: false });
       if (!stopped && toProtoError(error).code === "forbidden") onRefused?.();
+      return;
     }
+    if (connection.closed || stopped) {
+      to.link.close(streamId);
+      return;
+    }
+    connection.streamId = streamId;
+    state.byStream.set(streamId, connection);
+    if (answer) {
+      // The page's bytes flow once the shell has told it the tunnel is open,
+      // and the daemon's only after the ack below.
+      try {
+        await answer(forward, connection.conn, true);
+      } catch {
+        drop(connection, { tellDaemon: true });
+        return;
+      }
+      if (connection.closed) return;
+    }
+    guard(connection, () => {
+      to.link.send(
+        encodeBinaryFrame({
+          kind: BinaryKind.TunnelAck,
+          streamId,
+          seq: 0,
+          payload: new Uint8Array(),
+        }),
+      );
+      for (const bytes of connection.pending) sendData(connection, bytes);
+      connection.pending = [];
+      if (connection.pendingEof) sendData(connection, new Uint8Array());
+    });
   };
 
+  const fresh = (conn: number): Connection => ({
+    conn,
+    link: null,
+    streamId: null,
+    pending: [],
+    pendingEof: false,
+    written: 0,
+    acked: 0,
+    queued: 0,
+    writes: Promise.resolve(),
+    credit: 0,
+    crediting: false,
+    closed: false,
+  });
+
   const handle = (event: ForwardEvent) => {
-    if (event.kind === "opened") {
-      const connection: Connection = {
-        conn: event.conn,
-        streamId: null,
-        pending: [],
-        pendingEof: false,
-        written: 0,
-        acked: 0,
-        queued: 0,
-        writes: Promise.resolve(),
-        credit: 0,
-        crediting: false,
-        closed: false,
-      };
+    if (event.kind === "opened" || event.kind === "connect") {
+      const to = event.kind === "opened" ? plain : (route?.(event.port) ?? null);
+      if (!to) {
+        // Not listed (or a plain forward's connect, or a SOCKS opened).
+        if (event.kind === "connect" && answer) {
+          void answer(forward, event.conn, false).catch(() => undefined);
+        } else {
+          void bridge.close(forward, event.conn).catch(() => undefined);
+        }
+        return;
+      }
+      const connection = fresh(event.conn);
       byConn.set(event.conn, connection);
-      void opened(connection);
+      void opened(connection, to);
       return;
     }
     if (event.kind === "lost") {
@@ -267,51 +428,6 @@ export async function startForward({
     }
   };
 
-  const offBinary = link.onBinary((data) => {
-    const frame = decodeBinaryFrame(data);
-    if (!frame) return;
-    if (frame.kind !== BinaryKind.TunnelData && frame.kind !== BinaryKind.TunnelAck) return;
-    const connection = byStream.get(frame.streamId);
-    if (!connection || connection.closed) return;
-    if (frame.kind === BinaryKind.TunnelAck) {
-      connection.credit = Math.max(connection.credit, frame.seq);
-      credit(connection);
-      return;
-    }
-    const payload = frame.payload;
-    connection.queued += 1;
-    connection.writes = connection.writes.then(async () => {
-      connection.queued -= 1;
-      if (connection.closed) return;
-      try {
-        if (payload.length === 0) {
-          ack(connection);
-          await bridge.eof(forward, connection.conn);
-          return;
-        }
-        await bridge.write(forward, connection.conn, payload);
-        connection.written += payload.length;
-        // The last write of a burst, or a long burst's every ACK_EVERY bytes.
-        if (connection.queued === 0 || connection.written - connection.acked >= ACK_EVERY) {
-          ack(connection);
-        }
-      } catch {
-        drop(connection, { tellDaemon: true });
-      }
-    });
-  });
-
-  const offClosed = link.onClosed((streamId) => {
-    const connection = byStream.get(streamId);
-    if (!connection) return;
-    // Whatever the server sent reaches the page before its socket closes.
-    void connection.writes.then(() => drop(connection, { tellDaemon: false }));
-  });
-
-  const offDown = link.onDown(() => {
-    for (const connection of [...byConn.values()]) drop(connection, { tellDaemon: false });
-  });
-
   const poll = async () => {
     while (!stopped) {
       let events: ForwardEvent[];
@@ -330,9 +446,7 @@ export async function startForward({
     stop() {
       if (stopped) return;
       stopped = true;
-      offBinary();
-      offClosed();
-      offDown();
+      for (const state of links.values()) state.off();
       for (const connection of [...byConn.values()]) drop(connection, { tellDaemon: true });
       void bridge.stop(forward).catch(() => undefined);
     },

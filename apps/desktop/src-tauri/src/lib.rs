@@ -23,6 +23,9 @@
 mod browser;
 #[cfg(any(target_os = "macos", windows))]
 mod browser_capture;
+#[cfg(target_os = "macos")]
+mod browser_proxy;
+mod browser_socks;
 mod browser_url;
 mod capture;
 mod commands;
@@ -281,6 +284,8 @@ pub fn run() {
             port_forward::forward_close,
             port_forward::forward_stop,
             port_forward::forward_stop_all,
+            browser_socks::forward_socks,
+            browser_socks::forward_answer,
             commands::keychain_get,
             commands::keychain_set,
             commands::keychain_delete,
