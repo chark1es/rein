@@ -18007,6 +18007,19 @@ WP10 must enqueue both rows when it adds the outbox.
   byte-for-byte a new session's first message (no withdrawals owed) and nothing is recorded; the
   missing-file guard may still mark `files_missing_at`, as a turn would.
 
+**Amended (final council, area B).** One masking rule for text that leaves rein:
+`rein_core::secrets::mask_all` runs the daemon's redactor (`LiveSecrets::mask`), the live values
+and `detect`, and withholds the whole text if anything is still recognised; `check` stays the
+refusing form for stores. Memory tool answers leave out every note `memory_holds_secret` holds
+(search, list, history versions, write candidates; `memory_get` refuses without quoting), then
+take a last `mask_all` pass. The external-context gate counts a native subagent launch and a tool
+the hub forwards under rein's namespace as external, and only rein's own write calls move its
+wait. An in-place agent fix from an external turn keeps `external_ctx`. A Markdown archive
+confirmation carries a token over the planned archives and the text, and each archive is checked
+against the revision the text was read at (`read_revisions`). Restore clears `valid_to` and
+`superseded_by`. A pair whose sides sit in two scopes is not open: no write follows it and Keep
+this one refuses it.
+
 ## ADR-241: Memory retrieval: identifier-aware lexical lists, a multiplicative prior, an injection gate that can return nothing, and an eval set
 
 **Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (ranking) and ADR-087
@@ -18243,6 +18256,18 @@ the conversation on its next message, and "Start them fresh" is the only way to 
 bytes from a provider conversation (F30, stated in the dialogs). Claude's first message of each
 session key is larger by the core and index blocks, and its append file smaller by the notes.
 Claude's own subagents still see none of it.
+
+**Amended (final council, area B).** Session bookkeeping tracks the initial bundle apart from
+notes sent in full: core and the title index go once per session key (a core note that did not
+fit waits for the next key), a title shown in the index can still go in full as a relevant match,
+and a withdrawal stops counting once the note is shown again. The title index is the one
+alias-aware `retrieve::title_index` the eval measures, behind `TITLE_INDEX_DEFAULT_ON`; core and
+the index skip the older side of an open pair and quarantined rows. Withdrawals take the
+thread's current access: a note it can no longer read (moved away), the older side of an open
+pair and a quarantined note are withdrawn, never replaced with text from elsewhere. A native fork
+copies its source's injection rows since the conversation started and up to the fork point, so
+withdrawals and Start them fresh reach it; a fallback to a fresh conversation counts from then. A
+`/` prompt's Try a prompt preview is empty.
 
 ## ADR-244: Native instruction channels for Codex, OpenCode, Antigravity and ACP agents
 
@@ -18572,6 +18597,12 @@ unchanged. Registry edits (new roots, remotes, merges, splits) bump the record's
 to sync; bindings and hints never sync. Deviation from DESIGN §4.1's pseudocode: the fork check
 runs before the sticky binding, because a binding written before a split names the upstream and
 would otherwise hold the fork's checkouts there forever.
+
+**Amended (final council, area B).** Only the root walk is cached per repository and `HEAD`;
+the normalised remote is read on every resolve and again in the pre-send check, and a remote git
+cannot read fails that use instead of counting as no remote. `move_notes` refuses a move inside
+one alias set, never supersedes a note with itself, records term-statistics deltas for the scope
+change, and unlinks a conflict pair whose other side stays behind.
 
 ## ADR-248: Account vault key, mutual-trust key distribution, and a relay that orders records by compare-and-swap
 
