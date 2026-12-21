@@ -68,8 +68,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// stall a Stop.
 const PROMPT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(2);
-/// How long a Stop or a shutdown waits for its `cancelled` permission answers
-/// to be written before it carries on.
+/// The one deadline a Stop's or a shutdown's `cancelled` permission answers
+/// share: to be queued, and for a shutdown also to be written. Well inside the
+/// desktop's quit budget.
 const CANCEL_ANSWER_GRACE: Duration = Duration::from_secs(2);
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// How long the supervisor waits for the stderr reader to drain after exit.
@@ -245,6 +246,10 @@ pub enum AcpEvent {
         request_id: Value,
         /// Parsed permission request.
         request: AcpPermissionRequest,
+        /// The prompt generation the reader saw when it read the request
+        /// (`0` while no prompt runs). A Stop cancels every request of the
+        /// generation it stopped, including one still queued here.
+        generation: u64,
     },
     /// A notification this client does not normalize.
     Notification {
@@ -342,6 +347,8 @@ pub struct AcpConfigSnapshot {
 }
 
 struct OutgoingFrame {
+    /// The frame to write. `Null` is a flush barrier: the writer writes
+    /// nothing and only acknowledges it, once every earlier frame is written.
     frame: Value,
     /// Signalled once the writer has tried to write the frame to the agent.
     ///
@@ -935,6 +942,11 @@ impl AcpClient {
         self.shared.prompt_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// The prompt generation the reader tags frames with now.
+    pub(crate) fn prompt_generation(&self) -> u64 {
+        self.shared.prompt_generation.load(Ordering::SeqCst)
+    }
+
     /// Opens a new session and returns its models, modes and id.
     pub async fn new_session(
         &self,
@@ -1208,50 +1220,81 @@ impl AcpClient {
     }
 
     /// Answers each of `request_ids` (open `session/request_permission`
-    /// requests) with the `cancelled` outcome, and returns once they are
-    /// written, or after a short grace. A shutdown closes the agent's stdin
-    /// right after, which would drop an answer still queued. The first
-    /// failure is returned after every answer had its chance.
-    pub async fn cancel_permissions(&self, request_ids: &[Value]) -> Result<(), AcpError> {
+    /// requests) with the `cancelled` outcome. `request_ids` may be empty: a
+    /// shutdown still flushes what was queued before.
+    ///
+    /// Queuing all of them shares one deadline ([`CANCEL_ANSWER_GRACE`]): a
+    /// writer queue that stays full that long means the agent stopped reading,
+    /// so the transport is torn down (as any frame that cannot be queued does)
+    /// rather than holding a Stop or a shutdown for a write timeout per
+    /// answer. With `flush`, it also waits, within the same deadline, until
+    /// the writer has written them and every frame queued before them: a
+    /// shutdown closes the agent's stdin right after, which would lose an
+    /// answer still queued. A Stop does not wait: the `session/cancel` it
+    /// sends next goes through the same writer, so it cannot overtake them.
+    pub async fn cancel_permissions(
+        &self,
+        request_ids: &[Value],
+        flush: bool,
+    ) -> Result<(), AcpError> {
         const METHOD: &str = "session/request_permission";
         let deadline = tokio::time::Instant::now() + CANCEL_ANSWER_GRACE;
-        let mut first_error = None;
-        let mut written = Vec::with_capacity(request_ids.len());
         for request_id in request_ids {
-            let (written_tx, written_rx) = oneshot::channel();
             let frame = json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "id": request_id,
                 "result": {"outcome": {"outcome": "cancelled"}},
             });
-            match self.send_frame_tracked(frame, written_tx, METHOD).await {
-                Ok(()) => written.push(written_rx),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
+            let outgoing = OutgoingFrame {
+                frame,
+                written: None,
+            };
+            // A closed or torn-down writer takes no later frame either.
+            self.send_outgoing_by(outgoing, METHOD, deadline, CANCEL_ANSWER_GRACE)
+                .await?;
         }
-        for written_rx in written {
-            let error = match tokio::time::timeout_at(deadline, written_rx).await {
-                Ok(Ok(Ok(()))) => continue,
-                Ok(Ok(Err(detail))) => AcpError::Closed {
-                    message: format!(
-                        "the ACP writer failed before the answer was written: {detail}"
-                    ),
-                    kind: TransportCloseKind::Write,
-                },
-                Ok(Err(_)) => AcpError::Closed {
-                    message: "the ACP writer exited before the answer was written".into(),
-                    kind: TransportCloseKind::Write,
-                },
-                Err(_) => AcpError::Timeout {
+        if flush {
+            self.flush_writes_by(deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Waits until the writer has written every frame queued so far, or until
+    /// `deadline`; a writer still stuck then is torn down, so nothing it held
+    /// is written to the agent later.
+    ///
+    /// A shutdown needs this before it closes the agent's stdin: an answer a
+    /// settled turn queued just before (a `cancelled` permission answer the
+    /// daemon sent when the turn ended) must reach the agent first.
+    async fn flush_writes_by(&self, deadline: tokio::time::Instant) -> Result<(), AcpError> {
+        const METHOD: &str = "write flush";
+        let (written_tx, written_rx) = oneshot::channel();
+        // A barrier: the writer acknowledges it without writing anything, and
+        // it only reaches it after every frame queued before it.
+        let barrier = OutgoingFrame {
+            frame: Value::Null,
+            written: Some(written_tx),
+        };
+        self.send_outgoing_by(barrier, METHOD, deadline, CANCEL_ANSWER_GRACE)
+            .await?;
+        match tokio::time::timeout_at(deadline, written_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(detail))) => Err(AcpError::Closed {
+                message: format!("the ACP writer failed before it caught up: {detail}"),
+                kind: TransportCloseKind::Write,
+            }),
+            Ok(Err(_)) => Err(AcpError::Closed {
+                message: "the ACP writer exited before it caught up".into(),
+                kind: TransportCloseKind::Write,
+            }),
+            Err(_) => {
+                teardown_transport(&self.shared, "the ACP agent stopped reading frames".into());
+                Err(AcpError::Timeout {
                     method: METHOD.to_owned(),
                     seconds: CANCEL_ANSWER_GRACE.as_secs(),
-                },
-            };
-            first_error.get_or_insert(error);
+                })
+            }
         }
-        first_error.map_or(Ok(()), Err)
     }
 
     /// The child's process id, when this client owns a process.
@@ -1592,6 +1635,20 @@ impl AcpClient {
     }
 
     async fn send_outgoing(&self, outgoing: OutgoingFrame, method: &str) -> Result<(), AcpError> {
+        let deadline = tokio::time::Instant::now() + PROMPT_WRITE_TIMEOUT;
+        self.send_outgoing_by(outgoing, method, deadline, PROMPT_WRITE_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::send_outgoing`] against a deadline the caller shares with
+    /// other frames; `budget` is what a timeout reports.
+    async fn send_outgoing_by(
+        &self,
+        outgoing: OutgoingFrame,
+        method: &str,
+        deadline: tokio::time::Instant,
+        budget: Duration,
+    ) -> Result<(), AcpError> {
         let sender = lock(&self.shared.stdin_tx).clone();
         let Some(sender) = sender else {
             return Err(AcpError::Closed {
@@ -1599,7 +1656,7 @@ impl AcpClient {
                 kind: TransportCloseKind::Write,
             });
         };
-        match tokio::time::timeout(PROMPT_WRITE_TIMEOUT, sender.send(outgoing)).await {
+        match tokio::time::timeout_at(deadline, sender.send(outgoing)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(AcpError::Closed {
                 message: "the ACP writer task has exited".into(),
@@ -1609,7 +1666,7 @@ impl AcpClient {
                 teardown_transport(&self.shared, "the ACP agent stopped reading frames".into());
                 Err(AcpError::Timeout {
                     method: method.to_string(),
-                    seconds: PROMPT_WRITE_TIMEOUT.as_secs(),
+                    seconds: budget.as_secs(),
                 })
             }
         }
@@ -1773,6 +1830,13 @@ where
     tokio::spawn(async move {
         while let Some(outgoing) = frames.recv().await {
             let OutgoingFrame { frame, written } = outgoing;
+            if frame.is_null() {
+                // A flush barrier: every frame queued before it is written.
+                if let Some(written) = written {
+                    let _ = written.send(Ok(()));
+                }
+                continue;
+            }
             let mut bytes = match serde_json::to_vec(&frame) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -2099,11 +2163,13 @@ async fn handle_inbound(shared: &Arc<Shared>, id: Value, method: &str, params: V
         }
         "session/request_permission" => {
             let request = AcpPermissionRequest::from_value(&params);
+            let generation = shared.prompt_generation.load(Ordering::SeqCst);
             let published = publish(
                 shared,
                 AcpEvent::PermissionRequest {
                     request_id: id.clone(),
                     request,
+                    generation,
                 },
             );
             if !published {
@@ -2952,6 +3018,100 @@ mod tests {
         );
     }
 
+    /// A Stop's or a shutdown's `cancelled` answers share one short deadline
+    /// for being queued and written. A writer queue that stays full (the agent
+    /// stopped reading) gives up within it, not a write timeout per answer,
+    /// and the stuck transport is torn down so nothing is written late.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_answers_under_a_full_writer_queue_share_one_deadline() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client_write, _agent_read) = tokio::io::duplex(64);
+        let (_agent_write, client_read) = tokio::io::duplex(4_096);
+        let client = AcpClient::start(
+            config(workspace.path()),
+            std::env::temp_dir(),
+            client_read,
+            client_write,
+            None,
+            StderrRing::new(),
+        );
+
+        let sender = lock(&client.shared.stdin_tx).clone().expect("writer");
+        sender
+            .try_send(OutgoingFrame {
+                frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "test/noop",
+                    "params": {"pad": "x".repeat(4_096)},
+                }),
+                written: None,
+            })
+            .expect("the first frame fits");
+        for _ in 0..1_000 {
+            if sender.capacity() == FRAME_CHANNEL_CAPACITY {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        while sender
+            .try_send(OutgoingFrame {
+                frame: json!({"jsonrpc": "2.0", "method": "test/noop"}),
+                written: None,
+            })
+            .is_ok()
+        {}
+        assert_eq!(sender.capacity(), 0, "the writer queue is full");
+        drop(sender);
+
+        let started = tokio::time::Instant::now();
+        let outcome = client
+            .cancel_permissions(&[json!(1), json!(2), json!(3)], true)
+            .await;
+        assert!(
+            started.elapsed() <= CANCEL_ANSWER_GRACE + Duration::from_millis(100),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(outcome, Err(AcpError::Timeout { .. })),
+            "{outcome:?}"
+        );
+        assert!(client.is_closed(), "the stuck transport is torn down");
+        assert!(
+            lock(&client.shared.writer).is_none(),
+            "the blocked writer is aborted so the answers cannot slip out later"
+        );
+    }
+
+    /// A shutdown's flush gives up on a writer that is stuck writing (its
+    /// queue has room, but the agent reads nothing) at the same deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_behind_a_stuck_write_gives_up_at_the_deadline() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client_write, _agent_read) = tokio::io::duplex(64);
+        let (_agent_write, client_read) = tokio::io::duplex(4_096);
+        let client = AcpClient::start(
+            config(workspace.path()),
+            std::env::temp_dir(),
+            client_read,
+            client_write,
+            None,
+            StderrRing::new(),
+        );
+        let started = tokio::time::Instant::now();
+        let outcome = client.cancel_permissions(&[json!(7)], true).await;
+        assert!(
+            started.elapsed() <= CANCEL_ANSWER_GRACE + Duration::from_millis(100),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(outcome, Err(AcpError::Timeout { .. })),
+            "{outcome:?}"
+        );
+        assert!(client.is_closed(), "the stuck transport is torn down");
+    }
+
     /// A writer whose stdin refuses every frame, like a pipe whose reader died.
     struct BrokenWriter;
     impl AsyncWrite for BrokenWriter {
@@ -3514,6 +3674,7 @@ mod tests {
             AcpEvent::PermissionRequest {
                 request_id,
                 request,
+                ..
             } => (request_id, request),
             other => panic!("unexpected event {other:?}"),
         };
