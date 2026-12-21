@@ -1585,8 +1585,8 @@
     "devicesNotAdmin": "Solo un dispositivo con acceso de administrador puede cambiar esto.",
     "compaction": "Compactación",
     "compactionCheckpoints": "Puntos de control de compactación",
-    "compactionCheckpointsHint": "Tras una compactación, el siguiente mensaje lleva lo que el resumen pudo perder: tus reglas, el plan abierto, los archivos y los comandos que fallan. Los agentes pueden leerlo con rein__checkpoint_get.",
-    "compactionCheckpointsOffNote": "Mientras esté desactivado, cada compactación se sigue registrando y mostrando en el hilo, y Compactar ahora sigue funcionando; no se añade nada a tus mensajes.",
+    "compactionCheckpointsHint": "Tras una compactación, el siguiente mensaje lleva lo que el resumen pudo perder: tus reglas, el plan abierto, los archivos y los comandos que fallan. Los agentes pueden leerlo con rein__checkpoint_get y buscar en el historial del hilo (guardado solo en este ordenador) con rein__thread_search.",
+    "compactionCheckpointsOffNote": "Mientras esté desactivado, cada compactación se sigue registrando y mostrando en el hilo, y Compactar ahora sigue funcionando; no se añade nada a tus mensajes, y el índice de búsqueda del historial se borra la próxima vez que rein se inicie.",
     "compactionCheckpointsFailed": "No se pudo cambiar el interruptor de puntos de control de compactación"
   },
   "access": {

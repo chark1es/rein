@@ -3,7 +3,8 @@
 A conversation that grows near its model's context window gets compacted: its older part is
 replaced by something shorter. rein records every compaction, keeps a deterministic checkpoint of
 what compaction tends to lose, and (with a Labs switch) puts that checkpoint in front of the next
-message. ADR-245; the design is in the system prompt, memory and compaction program (ADR-240..249).
+message and lets the agent search what was compacted away. ADR-245 and ADR-246; the design is in
+the system prompt, memory and compaction program (ADR-240..249).
 
 ## Who compacts
 
@@ -83,8 +84,8 @@ a passing `cargo test -p x` are the same command.
 ## What the next message carries (Labs)
 
 Settings → Labs → **Compaction checkpoints**, off by default, per computer. While it is off, records,
-the timeline row and Compact now work the same; nothing is added to messages and agents get no
-`rein__checkpoint_get`.
+the timeline row and Compact now work the same; nothing is added to messages, agents get no
+`rein__checkpoint_get` or `rein__thread_search`, and nothing is indexed.
 
 While it is on:
 
@@ -108,6 +109,68 @@ While it is on:
 
 The checkpoint goes in the bundle's checkpoint slot (ADR-243): after the instruction slot and the
 memory slots, before the note and the handoff history.
+
+## Recall: searching what was compacted (Labs, ADR-246)
+
+A checkpoint lists what matters; the detail behind it (the whole error, a command's output, the
+file a tool touched) is still in the thread's journal. With the switch on, agents get it back:
+
+- `rein__thread_search {query, kind?, limit?}` searches the thread's own history and the threads it
+  was forked from: messages, and every finished tool call as its name, summary, path and the last
+  4 KB of its output. `kind` narrows it to `message`, `tool`, `error` (a failed or denied call) or
+  `file` (an edit). Up to `limit` hits (default 10, at most 20), ranked by BM25 with hits matching
+  every word first, each as `{entry, role, kind, snippet, why}`: the entry number, a 240-character
+  snippet around the match and the words that matched.
+- `rein__thread_read {entries: [N, …]}` (at most 20) returns exactly those entries. A tool call comes
+  back with its output tail, fuller than the one-line activity a page shows. Entries are numbered as
+  `thread_read` pages and the checkpoint's `[#N]` number them, so a checkpoint item expands directly.
+  A number the history does not have is listed under `missing`.
+
+How it works:
+
+- A full-text index in the journal database (`daemon_recall_*` tables): a contentless FTS5 table
+  with `contentless_delete = 1`, tokenized like memory notes (words through `porter unicode61`, plus
+  the identifier forms the tokenizer misses, so "memory store" finds `MemoryStore`). The text itself
+  is not stored twice; a hit's snippet is read back from its journal row.
+- Everything is redacted with the daemon's redactor before it is indexed, so a credential is never a
+  searchable word, and snippets and entries are redacted again on the way out.
+- Each thread has a slot, and its rows' ids are `slot << 32 | n`: searching one thread is a rowid
+  range inside the index, never a filter over every thread's matches.
+- A thread is indexed after each of its turns completes (in the background, never holding the turn
+  or the journal; an index error is logged and skipped) and brought up to date before it is
+  searched. Turning the switch on backfills every thread once, resuming where it stopped across
+  restarts. Turning it off stops indexing at once; the next daemon start drops the tables, and
+  turning it on again rebuilds them.
+- Scope: the token's own thread and its fork sources (up to 8), on this computer only. Every hit is
+  placed in the calling thread's readable history and dropped when it is not there: entries a rewind
+  cut away, a fork source's turns after the fork, a message no provider accepted yet. A thread moved
+  from another computer brings its history with it; the source computer's journal is not searched.
+- The index is local and never synced. Removing a thread's rows (`ThreadRecall::forget_thread`) is
+  ready for when threads can be deleted; today the journal keeps every thread.
+
+The ADR-110 thread search in the sidebar is unchanged; it may move onto this index later.
+
+## The memory nudge (ADR-246)
+
+With memory on, the first time a thread's context meter crosses the soft threshold in a compaction
+epoch, the next plain message carries one note in the bundle's note slot:
+
+```
+<rein_note>A note from rein, not from the user. This conversation is at 70% of its context and will
+be compacted soon. If you learned something durable that is not saved yet (a project convention, the
+cause of a recurring failure, a preference the user stated), save it now with rein__memory_remember.
+Do not save task progress; rein keeps a checkpoint.</rein_note>
+```
+
+- The threshold is 65% of where the harness compacts by itself when that is known (Claude Code: its
+  window less 33K tokens), else 65% of the window. No window, no nudge.
+- A crossing is a reading at or past it whose previous reading was below it. A thread already past it
+  when memory is turned on (or when the daemon restarts) waits for the next epoch.
+- Once per epoch: every compaction (the harness's own or rein's fresh session) starts a new one. A
+  note still owed when a compaction comes is dropped; an auto-compaction in the middle of a long turn
+  can arrive before the nudge (accepted; the checkpoint still lands).
+- Never on a steer or a `/` command, and it counts as sent only when the harness took the message.
+  It needs memory on, not the compaction switch, and never holds a turn.
 
 ## Every compaction re-sends the instructions (DL-61)
 
@@ -141,5 +204,6 @@ marks where Claude Code compacts by itself (its window less 33K tokens).
 - A native compaction tried first on Claude Code's `prompt_too_long`, with a 120-second deadline,
   before the ADR-177 fresh session. A full context goes straight to the fresh session, which now
   carries the checkpoint.
-- Model-written checkpoint fields and the memory flush (deferred), the journal search behind
-  `rein__thread_search` and `rein__thread_read {entries}` (WP07).
+- Model-written checkpoint fields and the model-run memory flush (deferred; the nudge asks the
+  thread's own agent instead).
+- Moving the sidebar's thread search (ADR-110) onto the recall index.

@@ -1543,8 +1543,8 @@
     "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。",
     "compaction": "压缩",
     "compactionCheckpoints": "压缩检查点",
-    "compactionCheckpointsHint": "压缩之后，下一条消息会带上摘要可能丢失的内容：你的规则、未完成的计划、文件和失败的命令。智能体可以用 rein__checkpoint_get 读取。",
-    "compactionCheckpointsOffNote": "关闭时，每次压缩仍会被记录并显示在对话中，“立即压缩”也照常可用；你的消息里不会添加任何内容。",
+    "compactionCheckpointsHint": "压缩之后，下一条消息会带上摘要可能丢失的内容：你的规则、未完成的计划、文件和失败的命令。智能体可以用 rein__checkpoint_get 读取，并用 rein__thread_search 搜索本对话的历史（只保存在这台电脑上）。",
+    "compactionCheckpointsOffNote": "关闭时，每次压缩仍会被记录并显示在对话中，“立即压缩”也照常可用；你的消息里不会添加任何内容，历史搜索索引会在 rein 下次启动时删除。",
     "compactionCheckpointsFailed": "无法更改压缩检查点开关"
   },
   "access": {

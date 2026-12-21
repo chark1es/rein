@@ -520,6 +520,18 @@ Labs → Agent browser access is on and the harness's rein-tools switch is on; e
 desktop app that hosts the browser ([browser.md](browser.md), ADR-148). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
+### Recall tools (Labs)
+
+While Settings → Labs → Compaction checkpoints is on, agents can get back what a compaction took out
+of their context ([compaction.md](compaction.md), ADR-245, ADR-246). All act on the calling thread
+(and, for search, the threads it was forked from), on this computer only.
+
+| Tool | What it does |
+| --- | --- |
+| `checkpoint_get {id?}` | rein's checkpoint of a compaction: the latest when `id` is omitted. |
+| `thread_search {query, kind?, limit?}` | Searches the thread's own history: messages and finished tool calls (name, summary, path, the last 4 KB of output), redacted. `kind` is `message`, `tool`, `error` or `file`; `limit` 1–20 (default 10). Returns `{hits: [{entry, role, kind, snippet, why}]}`, ranked by BM25 with hits matching every word first. |
+| `thread_read {entries: [N…]}` | Exactly those entries (at most 20), numbered as `thread_read` pages and checkpoint items `[#N]` number them; a tool call comes back with its output tail. Not combined with `start`, `count` or `offset`; numbers the history does not have are listed under `missing`. The `entries` argument is only in the schema while the switch is on. |
+
 ### Waiting tools
 
 An agent can end its turn without its thread reading as finished

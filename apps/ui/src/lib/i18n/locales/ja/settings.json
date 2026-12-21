@@ -1543,8 +1543,8 @@
     "devicesNotAdmin": "変更できるのは管理者権限のあるデバイスだけです。",
     "compaction": "圧縮",
     "compactionCheckpoints": "圧縮チェックポイント",
-    "compactionCheckpointsHint": "圧縮のあと、次のメッセージに要約から抜けたかもしれない内容を添えます: あなたのルール、未完了の計画、ファイル、失敗中のコマンド。エージェントは rein__checkpoint_get で読めます。",
-    "compactionCheckpointsOffNote": "オフの間も、圧縮はすべて記録されスレッドに表示され、「今すぐ圧縮」も使えます。メッセージには何も追加されません。",
+    "compactionCheckpointsHint": "圧縮のあと、次のメッセージに要約から抜けたかもしれない内容を添えます: あなたのルール、未完了の計画、ファイル、失敗中のコマンド。エージェントは rein__checkpoint_get で読め、rein__thread_search でこのスレッドの履歴 (このコンピューターにだけ保存) を検索できます。",
+    "compactionCheckpointsOffNote": "オフの間も、圧縮はすべて記録されスレッドに表示され、「今すぐ圧縮」も使えます。メッセージには何も追加されません。履歴の検索インデックスは rein の次回起動時に削除されます。",
     "compactionCheckpointsFailed": "圧縮チェックポイントのスイッチを変更できませんでした"
   },
   "access": {
