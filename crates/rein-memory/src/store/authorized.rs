@@ -309,7 +309,9 @@ impl MemoryStore {
     }
 
     /// The other side of `memory`'s conflict pair while the pair is open:
-    /// both exist, the other is active and points back.
+    /// both exist, the other is active, points back and sits in the same
+    /// scope. A link across scopes (a side moved to another project) is not
+    /// a pair a write may follow.
     async fn open_partner(
         tx: &mut WriteTx<'_>,
         memory: &Memory,
@@ -323,6 +325,8 @@ impl MemoryStore {
         Ok(Self::read_in(tx, other).await?.filter(|other| {
             other.status == MemoryStatus::Active
                 && other.conflicts_with.as_ref() == Some(&memory.id)
+                && other.scope.kind == memory.scope.kind
+                && other.scope.id == memory.scope.id
         }))
     }
 
@@ -710,6 +714,9 @@ impl MemoryStore {
             } else {
                 current.clone()
             };
+            // The note actually written must be one this caller may
+            // touch, not only the one it named.
+            authority.check(&newer)?;
             let allowed = !authority.suggests(kind)
                 && !is_protected(&newer)
                 && !Self::lineage_rule_fires(&mut tx, &newer, authority, now).await?;

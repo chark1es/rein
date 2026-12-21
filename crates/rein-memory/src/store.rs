@@ -1838,13 +1838,16 @@ impl MemoryStore {
         let not_paired =
             || MemoryError::Conflict("that memory is not in a conflict pair any more".into());
         let other_id = kept.conflicts_with.clone().ok_or_else(not_paired)?;
-        // Only an open pair: both in use, each naming the other.
+        // Only an open pair: both in use, each naming the other, in one
+        // scope (keeping one side never retires a note in another project).
         let other = Self::read_in(&mut tx, &other_id)
             .await?
             .filter(|other| {
                 kept.status == MemoryStatus::Active
                     && other.status == MemoryStatus::Active
                     && other.conflicts_with.as_ref() == Some(keep)
+                    && other.scope.kind == kept.scope.kind
+                    && other.scope.id == kept.scope.id
             })
             .ok_or_else(not_paired)?;
         let now = Utc::now();
