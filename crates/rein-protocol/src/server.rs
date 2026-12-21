@@ -800,6 +800,20 @@ pub enum ResponseBody {
         /// Current settings.
         settings: crate::RewindSettings,
     },
+    /// This machine's Labs switch for compaction checkpoints (ADR-245).
+    CompactionSettings {
+        /// Current settings.
+        settings: crate::CompactionSettings,
+    },
+    /// A compaction was asked for (ADR-245).
+    CompactStarted {
+        /// Thread.
+        thread_id: ThreadId,
+        /// `harness`: the harness compacts in place (queued like a message);
+        /// `rein`: the next message starts a fresh session with the
+        /// checkpoint.
+        owner: crate::CompactionOwner,
+    },
     /// A terminal was opened.
     TerminalOpened {
         /// The new terminal, including its effective size.
@@ -2510,6 +2524,35 @@ pub enum Event {
         turn_id: TurnId,
         /// Current view.
         subagent: crate::NativeSubagent,
+    },
+    /// The thread's conversation started compacting, or a compaction rein
+    /// had not seen start was found over (ADR-245).
+    ///
+    /// Durable: written to the thread's log, so the work-log row and
+    /// `rein__checkpoint_get` survive a restart. A record from a fork's first
+    /// compaction names its parent's latest in `supersedes`.
+    CompactionRecorded {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn it ran in, when it ran in one (the row's place).
+        #[serde(default)]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
+        /// The whole record.
+        record: Box<crate::CompactionRecord>,
+    },
+    /// A compaction changed: it finished, failed or stopped, its summary
+    /// arrived, or its checkpoint was built (ADR-245). Replaces the record
+    /// with the same id.
+    CompactionUpdated {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn it ran in, when it ran in one.
+        #[serde(default)]
+        #[ts(optional)]
+        turn_id: Option<TurnId>,
+        /// The whole record.
+        record: Box<crate::CompactionRecord>,
     },
     /// An agent asked for a secret in a private card (ADR-151).
     ///

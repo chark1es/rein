@@ -35,6 +35,7 @@ mod blob;
 pub mod browser;
 mod client;
 mod common;
+pub mod compaction;
 pub mod computer_name;
 pub mod connect;
 pub mod devices;
@@ -109,6 +110,13 @@ pub use common::{
     ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
     ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnControls, TurnStatus,
     Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+};
+pub use compaction::{
+    CHECKPOINT_SCHEMA, Checkpoint, CheckpointError, CheckpointFile, CheckpointFileRole,
+    CheckpointPending, CheckpointPlan, CheckpointPr, CheckpointStep, CheckpointText,
+    CheckpointWorkflow, CompactionCovers, CompactionOwner, CompactionRecord, CompactionSettings,
+    CompactionStatus, CompactionTrigger, NATIVE_SUMMARY_MAX_BYTES, NativeSummary,
+    NativeSummarySource,
 };
 pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
