@@ -37208,14 +37208,16 @@ mod tests {
             Arc::clone(&backend.gate),
         );
         manager.set_text_generation(Arc::new(backend));
+        // Three run, sixteen wait, and the rest keep their first-line title.
+        let total = MAX_TITLE_JOBS + MAX_TITLE_JOBS_WAITING + 6;
         let mut threads = Vec::new();
-        for index in 0..10 {
+        for index in 0..total {
             threads.push(
                 manager
                     .create_thread(new_thread(
                         HostId::new("host_title"),
                         workspace.path(),
-                        &format!("Burst thread {index}"),
+                        &format!("Burst thread {index}\nwith more detail below"),
                     ))
                     .await
                     .expect("create")
@@ -37230,19 +37232,40 @@ mod tests {
         .await
         .expect("the first titles start");
         tokio::time::sleep(Duration::from_millis(50)).await;
+        // The three running titles hold every place.
         assert_eq!(
             calls.load(SeqCst),
             MAX_TITLE_JOBS,
             "the rest wait for a place instead of all starting"
         );
+        assert_eq!(
+            manager
+                .inner
+                .title_jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            MAX_TITLE_JOBS + MAX_TITLE_JOBS_WAITING,
+            "sixteen wait behind the three, and no more"
+        );
 
-        gate.add_permits(100);
+        gate.add_permits(1_000);
         manager.inner.wait_for_titles().await;
         assert_eq!(most.load(SeqCst), MAX_TITLE_JOBS);
-        assert_eq!(calls.load(SeqCst), 10, "every waiting title still ran");
-        for thread_id in &threads {
+        assert_eq!(
+            calls.load(SeqCst),
+            MAX_TITLE_JOBS + MAX_TITLE_JOBS_WAITING,
+            "every waiting title still ran, and the overflow never did"
+        );
+        for (index, thread_id) in threads.iter().enumerate() {
             let meta = manager.thread_meta(thread_id).await.expect("thread");
-            assert_eq!(meta.title_source, TitleSource::Generated);
+            if index < MAX_TITLE_JOBS + MAX_TITLE_JOBS_WAITING {
+                assert_eq!(meta.title_source, TitleSource::Generated, "thread {index}");
+                assert_eq!(meta.title, "A generated title");
+            } else {
+                assert_eq!(meta.title_source, TitleSource::Prompt, "thread {index}");
+                assert_eq!(meta.title, format!("Burst thread {index}"));
+            }
         }
     }
 
