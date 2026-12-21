@@ -686,6 +686,8 @@ mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
+mod nudge;
+mod recall;
 mod resolved_approvals;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -1349,6 +1351,10 @@ struct Inner {
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
     /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
     compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
+    /// The in-thread recall index behind `rein__thread_search` (ADR-246),
+    /// installed with the compaction settings when the journal has a
+    /// database.
+    recall: std::sync::OnceLock<Arc<crate::thread_recall::ThreadRecall>>,
     /// Where an ACP agent's `op://` environment values are read (ADR-151):
     /// the daemon-wide 1Password CLI unless a test names another.
     one_password: std::sync::OnceLock<Arc<rein_mcp::references::OnePassword>>,
@@ -1973,6 +1979,8 @@ struct ThreadRecord {
     /// What the next message owes after a compaction, and the compaction
     /// running now (ADR-245).
     compaction: crate::compaction::ThreadCompaction,
+    /// The memory nudge owed in this compaction epoch (ADR-246).
+    nudge: nudge::NudgeState,
     /// The live session's own answer to `instruction_channel_applied()`
     /// (ADR-242): whether its harness took the instruction block through its
     /// channel. Only meaningful while a session is live.
@@ -7423,6 +7431,7 @@ impl ThreadManager {
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
             compaction_settings: std::sync::OnceLock::new(),
+            recall: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
             title_places: tokio::sync::Semaphore::new(MAX_TITLE_JOBS),
@@ -9663,6 +9672,7 @@ impl ThreadManager {
             force_stopping: None,
             memory_epoch: 0,
             compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -10040,6 +10050,7 @@ impl ThreadManager {
             force_stopping: None,
             memory_epoch: 0,
             compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -10662,6 +10673,7 @@ impl ThreadManager {
             force_stopping: None,
             memory_epoch: 0,
             compaction: crate::compaction::ThreadCompaction::default(),
+            nudge: nudge::NudgeState::default(),
             instruction_channel: None,
             instruction_notice_fp: None,
             started_generation: None,
@@ -19001,6 +19013,8 @@ impl Inner {
             return Err(error);
         }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
+        // A completed turn's entries go to the recall index (ADR-246).
+        self.recall_after_commit(&record.meta.thread_id, &wire);
         record.dropped_approvals.drain(..flushed_approvals);
         record.last_signature = Some(SummarySignature::of(&summary));
         // Anything an event changed (a snooze, say) is looked at again by the
@@ -20090,6 +20104,7 @@ impl Inner {
                 force_stopping: None,
                 memory_epoch: 0,
                 compaction: crate::compaction::ThreadCompaction::default(),
+                nudge: nudge::NudgeState::default(),
                 instruction_channel: None,
                 instruction_notice_fp: None,
                 started_generation: None,
@@ -23285,7 +23300,9 @@ impl Inner {
                     self.checkpoints_on(),
                     self.redactor.get().map(Arc::as_ref),
                 ),
-                plain.then(|| bundle::note_slot(&record)).flatten(),
+                plain
+                    .then(|| bundle::note_slot(&record, self.memory_nudge_on()))
+                    .flatten(),
             )
         };
         // Every memory slot of the bundle (withdrawals, core, index) and
@@ -23314,7 +23331,7 @@ impl Inner {
             instructions: instruction_slot.as_ref().map(|(text, _)| text.clone()),
             memory: memory.as_ref().map(|prepared| prepared.slots.clone()),
             checkpoint,
-            note,
+            note: note.as_ref().map(|(text, _)| text.clone()),
         };
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
@@ -23400,6 +23417,10 @@ impl Inner {
                 // journaled now, a native one's is no longer owed.
                 if let Some(mark) = checkpoint_mark {
                     self.checkpoint_delivered(&handle, mark).await;
+                }
+                // The memory nudge went with it: not again this epoch.
+                if let Some((_, epoch)) = &note {
+                    self.nudge_delivered(&handle, *epoch).await;
                 }
                 // The conversation now holds this block: recorded on the
                 // row, so a restart that resumes it does not send it again
@@ -25455,6 +25476,9 @@ impl Inner {
                             record.compaction.cut = true;
                         }
                     }
+                    // The memory nudge (ADR-246): the epoch's first crossing
+                    // of the soft threshold, read before the reading moves.
+                    self.observe_nudge(&mut record, used_tokens, window, source);
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(
                             || record.meta.model.clone(),
@@ -29530,6 +29554,7 @@ mod tests {
     mod lifecycle;
     mod moves;
     mod peer_grants;
+    mod recall;
     mod restart_resume;
     mod secrets;
     mod session_cleanup;

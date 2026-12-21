@@ -32,7 +32,8 @@ use crate::forge::{ForgeService, ForgeServiceError};
 use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant};
 use crate::schedules::ScheduleService;
 use crate::secret_requests::{Answered, Remembered, SecretRequests, Shared};
-use crate::threads::ThreadManager;
+use crate::thread_recall::{self, RecallEntries, RecallKind};
+use crate::threads::{ManagerError, ThreadManager};
 
 /// Tools every harness session can use against its own thread.
 pub const TOOL_NAMES: &[&str] = &[
@@ -52,6 +53,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "run_scheduled_task_now",
     "request_secret",
     "checkpoint_get",
+    "thread_search",
 ];
 
 /// The scheduler tools; listed only when the provider has the scheduler.
@@ -305,6 +307,96 @@ struct HistoryRange {
     start: Option<usize>,
     count: Option<usize>,
     offset: Option<usize>,
+    /// Exact entries by number (ADR-246), instead of a page.
+    entries: Option<Vec<u64>>,
+}
+
+/// The most characters one entry gets in `thread_read {entries}`: a tool
+/// call's recall text (name, summary, path, a 4 KB output tail) fits whole.
+const ENTRY_CHARS: usize = 6_000;
+/// The most characters one `thread_read {entries}` call returns.
+const ENTRIES_CHARS: usize = 12_000;
+
+/// `thread_read {entries}`'s answer: each entry redacted, then cut. An entry
+/// cut short says how to read the rest; entries past the call's budget are
+/// listed as `remaining`.
+fn entries_value(found: &RecallEntries, redactor: &Redactor) -> Value {
+    let mut budget = ENTRIES_CHARS;
+    let mut entries = Vec::new();
+    let mut remaining: Vec<u32> = Vec::new();
+    for entry in &found.entries {
+        if budget == 0 {
+            remaining.push(entry.entry);
+            continue;
+        }
+        let clean = redactor.redact(&entry.text);
+        let mut chars = clean.chars();
+        let text: String = chars.by_ref().take(ENTRY_CHARS.min(budget)).collect();
+        let used = text.chars().count();
+        let mut item = json!({"index": entry.entry, "role": entry.role, "text": text});
+        if let Some(kind) = entry.kind {
+            item["kind"] = json!(kind);
+        }
+        if chars.next().is_some() {
+            // A message continues with paging (the same text); a tool
+            // call's text fits whole when it is read alone.
+            item["more"] = if entry.role == "activity" {
+                json!({"entries": [entry.entry]})
+            } else {
+                json!({"start": entry.entry, "offset": used})
+            };
+        }
+        entries.push(item);
+        budget -= used;
+    }
+    json!({
+        "entries": entries,
+        "missing": found.missing,
+        "remaining": remaining,
+        "total": found.total,
+    })
+}
+
+/// `rein__thread_search` (ADR-246, DESIGN §5.4): only while Labs →
+/// Compaction checkpoints is on.
+fn thread_search_tool() -> ToolDefinition {
+    read_tool(
+        "thread_search",
+        "Search this conversation's own history, including what compaction removed from your context: messages, tool calls and their output, failed commands and edited files. Use exact error text, names or paths. Returns entry numbers with a snippet; read one whole with thread_read({\"entries\": [N]}). Also searches the thread this one was forked from.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": thread_recall::MAX_QUERY_CHARS},
+                "kind": {"type": "string", "enum": ["message", "tool", "error", "file"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": thread_recall::MAX_LIMIT, "default": thread_recall::DEFAULT_LIMIT}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+/// `thread_read`'s schema; `entries` only while thread search is on.
+fn thread_read_schema(entries: bool) -> Value {
+    let mut schema = json!({
+        "type":"object",
+        "properties":{
+            "start":{"type":"integer","minimum":1},
+            "count":{"type":"integer","minimum":1,"maximum":20},
+            "offset":{"type":"integer","minimum":0,"description":"Characters to skip in the first entry"}
+        },
+        "additionalProperties":false
+    });
+    if entries {
+        schema["properties"]["entries"] = json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": thread_recall::MAX_ENTRIES,
+            "items": {"type": "integer", "minimum": 1},
+            "description": "Exactly these entry numbers (from a checkpoint's [#N] or thread_search), instead of start/count/offset"
+        });
+    }
+    schema
 }
 
 impl HistoryRange {
@@ -395,6 +487,8 @@ impl ToolProvider for AgentToolsProvider {
         {
             return Vec::new();
         }
+        // Settings → Labs → Compaction checkpoints (ADR-245, ADR-246).
+        let recall = self.manager.compaction_checkpoints_enabled();
         let mut tools = vec![
             write_tool(
                 "link_pull_request",
@@ -455,16 +549,12 @@ impl ToolProvider for AgentToolsProvider {
             ),
             read_tool(
                 "thread_read",
-                "Read saved messages and activity in this thread, oldest first. Start at entry 1. Pass the returned next arguments to continue a long entry or page.",
-                json!({
-                    "type":"object",
-                    "properties":{
-                        "start":{"type":"integer","minimum":1},
-                        "count":{"type":"integer","minimum":1,"maximum":20},
-                        "offset":{"type":"integer","minimum":0,"description":"Characters to skip in the first entry"}
-                    },
-                    "additionalProperties":false
-                }),
+                if recall {
+                    "Read saved messages and activity in this thread, oldest first. Start at entry 1. Pass the returned next arguments to continue a long entry or page. Pass entries to read exactly those entries, with a tool call's output tail."
+                } else {
+                    "Read saved messages and activity in this thread, oldest first. Start at entry 1. Pass the returned next arguments to continue a long entry or page."
+                },
+                thread_read_schema(recall),
             ),
             read_tool(
                 "thread_status",
@@ -515,9 +605,9 @@ impl ToolProvider for AgentToolsProvider {
         if self.secret_requests.is_some() {
             tools.push(request_secret_tool());
         }
-        // Settings → Labs → Compaction checkpoints (ADR-245).
-        if self.manager.compaction_checkpoints_enabled() {
+        if recall {
             tools.push(checkpoint_get_tool());
+            tools.push(thread_search_tool());
         }
         tools
     }
@@ -627,8 +717,40 @@ impl ToolProvider for AgentToolsProvider {
                         "Only this computer's own sessions can read history",
                     ));
                 }
-                let range: HistoryRange = serde_json::from_value(arguments)
-                    .map_err(|_| ToolError::invalid("Expected only start, count and offset"))?;
+                let range: HistoryRange = serde_json::from_value(arguments).map_err(|_| {
+                    ToolError::invalid("Expected only start, count and offset, or entries")
+                })?;
+                if let Some(entries) = range.entries.as_ref() {
+                    if !self.manager.compaction_checkpoints_enabled() {
+                        return Err(ToolError::tool(
+                            "reading entries by number is off on this computer (Settings → Labs → Compaction checkpoints)",
+                        ));
+                    }
+                    if range.start.is_some() || range.count.is_some() || range.offset.is_some() {
+                        return Err(ToolError::invalid(
+                            "entries cannot be combined with start, count or offset",
+                        ));
+                    }
+                    if entries.is_empty()
+                        || entries.len() > thread_recall::MAX_ENTRIES
+                        || entries.contains(&0)
+                    {
+                        return Err(ToolError::invalid(
+                            "entries lists 1 to 20 entry numbers, each at least 1",
+                        ));
+                    }
+                    let wanted: Vec<u32> = entries
+                        .iter()
+                        .map(|entry| u32::try_from(*entry).unwrap_or(u32::MAX))
+                        .collect();
+                    let found = self
+                        .manager
+                        .thread_entries(&thread_id, &wanted)
+                        .await
+                        .map_err(|_| ToolError::tool("Could not read this thread's history"))?;
+                    let value = entries_value(&found, &self.redactor);
+                    return Ok(structured(value.to_string(), value));
+                }
                 if range.start == Some(0) || !(1..=20).contains(&range.count.unwrap_or(10)) {
                     return Err(ToolError::invalid(
                         "start is one-based and count must be 1 to 20",
@@ -641,6 +763,71 @@ impl ToolProvider for AgentToolsProvider {
                     .map_err(|_| ToolError::tool("Could not read this thread's history"))?;
                 let page = range.page(&history, &self.redactor);
                 Ok(structured(page.to_string(), page))
+            }
+            "thread_search" => {
+                if !self.manager.compaction_checkpoints_enabled() {
+                    return Err(ToolError::tool(
+                        "thread search is off on this computer (Settings → Labs → Compaction checkpoints)",
+                    ));
+                }
+                if context.scope.machine != self.host {
+                    return Err(ToolError::invalid(
+                        "Only this computer's own sessions can search history",
+                    ));
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    query: String,
+                    kind: Option<String>,
+                    limit: Option<u64>,
+                }
+                let args: Args = serde_json::from_value(arguments).map_err(|_| {
+                    ToolError::invalid("Expected query, and optionally kind and limit")
+                })?;
+                let query = args.query.trim();
+                if query.is_empty() || query.chars().count() > thread_recall::MAX_QUERY_CHARS {
+                    return Err(ToolError::invalid("query must be 1 to 500 characters"));
+                }
+                let kind = match args.kind.as_deref() {
+                    None => None,
+                    Some(kind) => Some(RecallKind::parse(kind).ok_or_else(|| {
+                        ToolError::invalid("kind is message, tool, error or file")
+                    })?),
+                };
+                let limit = args.limit.unwrap_or(thread_recall::DEFAULT_LIMIT as u64);
+                if !(1..=thread_recall::MAX_LIMIT as u64).contains(&limit) {
+                    return Err(ToolError::invalid("limit must be 1 to 20"));
+                }
+                let hits = self
+                    .manager
+                    .thread_search(&thread_id, query, kind, limit as usize)
+                    .await
+                    .map_err(|error| match error {
+                        ManagerError::Conflict(message) => ToolError::tool(message),
+                        _ => ToolError::tool("Could not search this thread's history"),
+                    })?;
+                let text = if hits.is_empty() {
+                    "No entry in this conversation matches. Try other words: names, paths or the exact error text.".to_owned()
+                } else {
+                    let mut lines: Vec<String> = hits
+                        .iter()
+                        .map(|hit| {
+                            format!(
+                                "[#{}] {} {}: {} ({})",
+                                hit.entry, hit.role, hit.kind, hit.snippet, hit.why
+                            )
+                        })
+                        .collect();
+                    lines.push(
+                        "Read an entry whole with rein__thread_read({\"entries\": [N]})."
+                            .to_owned(),
+                    );
+                    lines.join("\n")
+                };
+                let mut value = json!({ "hits": hits });
+                redact_strings(&mut value, &self.redactor);
+                Ok(structured(self.redactor.redact(&text), value))
             }
             "checkpoint_get" => {
                 if !self.manager.compaction_checkpoints_enabled() {
@@ -1792,8 +1979,11 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 16);
+        assert_eq!(TOOL_NAMES.len(), 17);
         assert_eq!(checkpoint_get_tool().name, "checkpoint_get");
+        assert_eq!(thread_search_tool().name, "thread_search");
+        assert!(thread_read_schema(true)["properties"]["entries"].is_object());
+        assert!(thread_read_schema(false)["properties"].get("entries").is_none());
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"

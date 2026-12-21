@@ -22,8 +22,8 @@ use rein_harness::{
 use rein_protocol::{
     ClientFrame, ClientRequest, CompactionOwner, CompactionRecord, CompactionStatus,
     CompactionTrigger, DeviceId, DeviceInfo, Event, HarnessKind, HostId, InstructionLayerRef,
-    InstructionPutOutcome, InstructionsRequest, MemoryRequest, NativeSummary, NativeSummarySource,
-    ProtoError, ResponseBody, ServerFrame, ThreadId,
+    InstructionPutOutcome, InstructionsRequest, MemoryRequest, MemorySettingsUpdate, NativeSummary,
+    NativeSummarySource, ProtoError, ResponseBody, ServerFrame, ThreadId,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -637,5 +637,76 @@ async fn switching_a_to_b_and_back_to_a_starts_a_fresh_session() {
         None,
         "back on A, the old conversation is not resumed"
     );
+    daemon.stop().await;
+}
+
+const NOTE: &str = "<rein_note>A note from rein, not from the user.";
+
+/// The memory nudge (ADR-246): with memory on, the first reading past 65% of
+/// the window in a compaction epoch puts the note in front of the next plain
+/// prompt, once; a compaction starts a new epoch. With memory off nothing is
+/// sent.
+#[tokio::test]
+async fn the_memory_nudge_goes_once_per_epoch_and_only_with_memory_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first")
+        .await;
+    let past = || HarnessEvent::ContextUsage {
+        used_tokens: 140_000,
+        window: Some(200_000),
+        source: ContextSource::Request,
+    };
+
+    // Memory off: a crossing arms nothing.
+    daemon.codex_injector.emit(past());
+    settle().await;
+    client.send(&thread, "second").await;
+    assert!(!last(&daemon.codex_prompts).contains(NOTE));
+
+    match client
+        .request(ClientRequest::Memory {
+            request: MemoryRequest::SetSettings {
+                update: MemorySettingsUpdate {
+                    enabled: Some(true),
+                    ..MemorySettingsUpdate::default()
+                },
+            },
+        })
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => panic!("turn memory on: {error:?}"),
+    }
+
+    // Memory on: the next crossing (the last reading was the small one of
+    // "second") puts the note in front of the next plain prompt.
+    daemon.codex_injector.emit(past());
+    settle().await;
+    client.send(&thread, "third").await;
+    let third = last(&daemon.codex_prompts);
+    assert!(third.contains(NOTE), "{third}");
+    assert!(third.contains("at 70% of its context"), "{third}");
+    assert!(third.ends_with("third"), "{third}");
+
+    // Once per epoch.
+    daemon.codex_injector.emit(past());
+    settle().await;
+    client.send(&thread, "fourth").await;
+    assert!(!last(&daemon.codex_prompts).contains(NOTE));
+
+    // A compaction starts the next epoch: the next crossing nudges again.
+    daemon.codex_injector.emit(completed(None));
+    client
+        .record(&thread, |record| record.status == CompactionStatus::Completed)
+        .await;
+    daemon.codex_injector.emit(past());
+    settle().await;
+    client.send(&thread, "fifth").await;
+    let fifth = last(&daemon.codex_prompts);
+    assert!(fifth.contains(NOTE), "{fifth}");
     daemon.stop().await;
 }

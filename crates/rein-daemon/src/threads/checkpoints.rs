@@ -485,7 +485,11 @@ const LINEAGE_DEPTH: usize = 8;
 impl ThreadManager {
     /// Applies the machine's Labs switch store for compaction checkpoints.
     pub fn set_compaction_settings(&self, store: Arc<CompactionSettingsStore>) {
-        let _ = self.inner.compaction_settings.set(store);
+        let enabled = store.get().checkpoints;
+        if self.inner.compaction_settings.set(store).is_ok() {
+            // The switch also runs the recall index (ADR-246).
+            self.install_recall(enabled);
+        }
     }
 
     /// The current compaction settings (off when no store is set).
@@ -507,7 +511,9 @@ impl ThreadManager {
             .compaction_settings
             .get()
             .ok_or_else(|| "compaction settings are not available".to_owned())?;
-        store.set_checkpoints(enabled)
+        let saved = store.set_checkpoints(enabled)?;
+        self.recall_switched(saved.checkpoints);
+        Ok(saved)
     }
 
     /// Whether compaction checkpoints are on.

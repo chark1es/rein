@@ -426,7 +426,8 @@ impl InstructionService {
             .is_some_and(|on| on())
     }
 
-    fn memory_on(&self) -> bool {
+    /// Whether memory is on now (the memory nudge reads it too, ADR-246).
+    pub(crate) fn memory_on(&self) -> bool {
         self.memory_on
             .read()
             .unwrap_or_else(|e| e.into_inner())

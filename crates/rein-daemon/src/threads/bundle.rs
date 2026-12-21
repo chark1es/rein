@@ -144,9 +144,10 @@ pub(super) fn checkpoint_slot(
     }
 }
 
-/// The note slot (the memory nudge fills it).
-pub(super) fn note_slot(_record: &ThreadRecord) -> Option<String> {
-    None
+/// The note slot: the memory nudge (ADR-246), with the compaction epoch its
+/// delivery marks. Only plain prompts ask.
+pub(super) fn note_slot(record: &ThreadRecord, memory_on: bool) -> Option<(String, u64)> {
+    super::nudge::note_slot(record, memory_on)
 }
 
 /// The harness compacted the conversation (any harness, auto or manual):
