@@ -407,23 +407,26 @@ impl BlobStore {
         let id = AttachmentId::from_content(&bytes);
         let blob_path = self.blob_path(&id);
         let raster = mime.starts_with("image/") && mime != "image/svg+xml";
-        let has_thumbnail = tokio::task::spawn_blocking(move || -> Result<bool, BlobError> {
-            if !blob_path.exists() {
-                if let Some(parent) = blob_path.parent() {
+        let written = blob_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), BlobError> {
+            if !written.exists() {
+                if let Some(parent) = written.parent() {
                     create_private_dir(parent)?;
                 }
-                std::fs::write(&blob_path, &bytes)?;
+                std::fs::write(&written, &bytes)?;
             }
-            Ok(raster && write_thumbnail(&blob_path, &bytes))
+            Ok(())
         })
         .await
         .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        let has_thumbnail = raster && make_thumbnail(blob_path).await;
 
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO blobs (id, name, mime, size, created_at, refcount, has_thumbnail)
              VALUES (?, ?, ?, ?, ?, 0, ?)
              ON CONFLICT(id) DO UPDATE SET
+                created_at = excluded.created_at,
                 has_thumbnail = MAX(blobs.has_thumbnail, excluded.has_thumbnail)",
         )
         .bind(id.as_str())
@@ -612,16 +615,18 @@ impl BlobStore {
         let blob_root = self.root.clone();
         let declared = declared_blake3.to_owned();
         let placing = snapshot.clone();
-        let (id, mime, has_thumbnail) =
+        let (id, mime) =
             tokio::task::spawn_blocking(move || place_upload(&blob_root, &placing, &declared))
                 .await
                 .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        let has_thumbnail = mime.starts_with("image/") && make_thumbnail(self.blob_path(&id)).await;
 
         let created_at = Utc::now();
         sqlx::query(
             "INSERT INTO blobs (id, name, mime, size, created_at, refcount, has_thumbnail)
              VALUES (?, ?, ?, ?, ?, 0, ?)
              ON CONFLICT(id) DO UPDATE SET
+                created_at = excluded.created_at,
                 has_thumbnail = MAX(blobs.has_thumbnail, excluded.has_thumbnail)",
         )
         .bind(id.as_str())
@@ -876,28 +881,11 @@ impl BlobStore {
             - chrono::Duration::from_std(self.grace).unwrap_or_else(|_| chrono::Duration::zero());
         let cutoff_text = cutoff.to_rfc3339();
 
-        let rows = sqlx::query(
-            "SELECT id FROM blobs WHERE refcount <= 0 AND created_at < ? ORDER BY created_at",
-        )
-        .bind(&cutoff_text)
-        .fetch_all(&self.pool)
-        .await?;
-
         let mut removed = 0;
-        for row in rows {
-            let id: String = row.try_get("id")?;
-            let id = AttachmentId::new(id);
-            let _ = std::fs::remove_file(self.blob_path(&id));
-            let _ = std::fs::remove_file(self.thumbnail_path(&id));
-            sqlx::query("DELETE FROM blobs WHERE id = ?")
-                .bind(id.as_str())
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
-                .bind(id.as_str())
-                .execute(&self.pool)
-                .await?;
-            removed += 1;
+        for id in self.gc_candidates(&cutoff_text).await? {
+            if self.sweep_blob(&id, &cutoff_text).await? {
+                removed += 1;
+            }
         }
 
         // In-memory uploads that lost their client before committing, and
@@ -937,6 +925,53 @@ impl BlobStore {
         }
 
         Ok(removed)
+    }
+
+    /// Blobs the sweep may delete: unreferenced and committed before
+    /// `cutoff`. Only a candidate list; [`Self::sweep_blob`] decides again.
+    async fn gc_candidates(&self, cutoff: &str) -> Result<Vec<AttachmentId>, BlobError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM blobs WHERE refcount <= 0 AND created_at < ? ORDER BY created_at",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().map(AttachmentId::new).collect())
+    }
+
+    /// Deletes one swept blob if it is still unused, and its file only when
+    /// the row went.
+    ///
+    /// The check and the delete are one statement in one transaction, so a
+    /// message that takes the blob after [`Self::gc_candidates`] listed it, or
+    /// a re-upload that refreshed its `created_at`, keeps it (t3code #7941).
+    async fn sweep_blob(&self, id: &AttachmentId, cutoff: &str) -> Result<bool, BlobError> {
+        let mut transaction = self.pool.begin().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM blobs WHERE id = ? AND refcount <= 0 AND created_at < ? \
+             AND NOT EXISTS (SELECT 1 FROM blob_holds WHERE blob_id = ?) \
+             AND NOT EXISTS (SELECT 1 FROM blob_thread_refs WHERE blob_id = ? AND refs > 0)",
+        )
+        .bind(id.as_str())
+        .bind(cutoff)
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        if deleted {
+            let _ = std::fs::remove_file(self.blob_path(id));
+            let _ = std::fs::remove_file(self.thumbnail_path(id));
+        }
+        Ok(deleted)
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, UploadBook> {
@@ -1395,7 +1430,7 @@ fn hash_with_head<R: Read>(reader: R, head: u64) -> std::io::Result<(String, Vec
 }
 
 /// Checks a finished upload against its declared hash and puts its bytes in
-/// the store, returning the blob's id, type and whether it has a thumbnail.
+/// the store, returning the blob's id and type.
 ///
 /// Runs on the blocking pool. The pending file stays until the commit is
 /// recorded, so a commit that fails after this can be retried; the copy is
@@ -1408,7 +1443,7 @@ fn place_upload(
     root: &Path,
     snapshot: &Snapshot,
     declared_blake3: &str,
-) -> Result<(AttachmentId, String, bool), BlobError> {
+) -> Result<(AttachmentId, String), BlobError> {
     let source = std::fs::File::open(&snapshot.path)?;
     let length = source.metadata()?.len();
     let (digest, head) = hash_with_head(source, SNIFF_BYTES)?;
@@ -1440,12 +1475,7 @@ fn place_upload(
         sync_dir(parent)?;
     }
 
-    // An image is decoded whole for its thumbnail anyway.
-    let has_thumbnail = mime.starts_with("image/")
-        && std::fs::read(&blob_path)
-            .map(|bytes| write_thumbnail(&blob_path, &bytes))
-            .unwrap_or(false);
-    Ok((id, mime, has_thumbnail))
+    Ok((id, mime))
 }
 
 /// Makes a folder's own entries durable (a rename into it).
@@ -1492,8 +1522,48 @@ fn image_mime_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
-fn write_thumbnail(blob_path: &Path, bytes: &[u8]) -> bool {
-    let Ok(image) = image::load_from_memory(bytes) else {
+/// The widest or tallest image a thumbnail is made from. Checked from the
+/// file's header before any pixel is decoded, so a small file that declares
+/// 30,000 x 30,000 pixels costs nothing.
+const THUMBNAIL_MAX_SIDE: u32 = 12_000;
+
+/// The most a thumbnail's decoder may allocate. Also checked before decoding.
+const THUMBNAIL_MAX_ALLOC: u64 = 128 << 20;
+
+/// Thumbnails decoded at once on this machine, whichever connection or guest
+/// asked: a burst of large images takes turns instead of all decoding at once.
+static THUMBNAIL_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Writes the 256 px thumbnail beside a stored image, on the blocking pool,
+/// and returns whether it did. An image over the size limits, or one the
+/// decoder can't read, gets none; the blob itself is unaffected.
+async fn make_thumbnail(blob_path: PathBuf) -> bool {
+    let Ok(_permit) = THUMBNAIL_PERMITS.acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || write_thumbnail(&blob_path))
+        .await
+        .unwrap_or(false)
+}
+
+fn thumbnail_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMBNAIL_MAX_SIDE);
+    limits.max_image_height = Some(THUMBNAIL_MAX_SIDE);
+    limits.max_alloc = Some(THUMBNAIL_MAX_ALLOC);
+    limits
+}
+
+fn write_thumbnail(blob_path: &Path) -> bool {
+    // Streamed from the file: the decoder reads what it needs, and the
+    // limits are checked against the header's dimensions first.
+    let Ok(mut reader) =
+        image::ImageReader::open(blob_path).and_then(|reader| reader.with_guessed_format())
+    else {
+        return false;
+    };
+    reader.limits(thumbnail_limits());
+    let Ok(image) = reader.decode() else {
         return false;
     };
     let thumbnail = image.thumbnail(256, 256);
@@ -1897,6 +1967,118 @@ mod tests {
             .unwrap();
         assert!(!store.discard_if_unused(&counted).await.unwrap());
         assert!(path.exists());
+    }
+
+    /// Uploads `bytes` as `name` and commits it.
+    async fn upload(store: &BlobStore, name: &str, bytes: &[u8]) -> BlobInfo {
+        let upload = store
+            .begin_upload(UploadOwner::Local, name, bytes.len() as u64, None)
+            .unwrap();
+        for (seq, chunk) in bytes.chunks(UPLOAD_CHUNK_SIZE as usize).enumerate() {
+            store
+                .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                .unwrap();
+        }
+        store
+            .commit_upload(
+                UploadOwner::Local,
+                &upload.upload_id,
+                blake3::hash(bytes).to_hex().as_str(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn store_with_grace(dir: &Path, grace: Duration) -> BlobStore {
+        BlobStore::open(dir.join("blobs"), dir.join("attachments"), 8 << 20, grace)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn re_uploading_old_bytes_gives_the_blob_a_fresh_grace_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(24 * 3600)).await;
+        let bytes = b"a file attached two days ago, in a thread since deleted";
+        let first = upload(&store, "notes.txt", bytes).await;
+        // Two days old and unreferenced: what the sweep would take.
+        let old = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        sqlx::query("UPDATE blobs SET created_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(first.id.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        // The person attaches the same file again today.
+        let again = upload(&store, "notes.txt", bytes).await;
+        assert_eq!(again.id, first.id);
+        assert_eq!(store.gc().await.unwrap(), 0, "a fresh commit is not swept");
+        assert!(store.blob_path(&again.id).is_file());
+        store.info(&again.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sweep_keeps_a_blob_a_message_takes_after_it_was_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::ZERO).await;
+        let thread = ThreadId::new("th_race");
+        let id = AttachmentId::new("ab".to_owned() + &"4".repeat(62));
+        let path = committed(&store, &id).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let cutoff = Utc::now().to_rfc3339();
+
+        let candidates = store.gc_candidates(&cutoff).await.unwrap();
+        assert_eq!(candidates, vec![id.clone()]);
+        // A message attaches it between the listing and the delete.
+        store.retain(&thread, &id).await.unwrap();
+        assert!(!store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(path.is_file(), "the file stays with its row");
+        assert_eq!(store.refcount(&id).await.unwrap(), 1);
+
+        // A send's hold keeps it the same way.
+        store.release(&thread, &id).await.unwrap();
+        sqlx::query("INSERT INTO blob_holds (holder, blob_id, thread_id) VALUES ('send-1', ?, ?)")
+            .bind(id.as_str())
+            .bind(thread.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(path.is_file());
+
+        sqlx::query("DELETE FROM blob_holds")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.sweep_blob(&id, &cutoff).await.unwrap());
+        assert!(!path.exists());
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(width, height)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[tokio::test]
+    async fn an_image_over_the_size_limits_gets_no_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+
+        let small = upload(&store, "small.png", &png(300, 200)).await;
+        assert!(small.has_thumbnail);
+        assert!(store.thumbnail_path(&small.id).is_file());
+
+        // A few kilobytes on disk, but wider than any thumbnail is made from:
+        // refused from the header, before its pixels are decoded.
+        let wide = upload(&store, "wide.png", &png(THUMBNAIL_MAX_SIDE + 1, 1)).await;
+        assert_eq!(wide.mime, "image/png");
+        assert!(!wide.has_thumbnail);
+        assert!(!store.thumbnail_path(&wide.id).exists());
+        assert!(store.blob_path(&wide.id).is_file(), "the image itself is kept");
     }
 
     #[tokio::test]
