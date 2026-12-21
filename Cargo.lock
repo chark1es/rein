@@ -3377,6 +3377,7 @@ dependencies = [
  "rein-mcp",
  "rein-protocol",
  "rein-skills",
+ "rein-vault",
  "reqwest 0.13.5",
  "rsa",
  "serde",
@@ -3755,6 +3756,32 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-test",
+]
+
+[[package]]
+name = "rein-vault"
+version = "2.7.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "getrandom 0.3.4",
+ "hkdf",
+ "hmac",
+ "keyring",
+ "rein-mcp",
+ "rein-protocol",
+ "rein-transport",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

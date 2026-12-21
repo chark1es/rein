@@ -2,6 +2,7 @@
 
 /**
  * What a [`RelayServerEvent::SyncChanged`] is about: one library the
- * account's "Sync skills and MCP servers" switch covers (ADR-135).
+ * account's "Sync skills and MCP servers" switch covers (ADR-135), or the
+ * vault (ADR-248), which has its own switch.
  */
-export type LibrarySyncKind = "skills" | "mcp";
+export type LibrarySyncKind = "skills" | "mcp" | "vault";

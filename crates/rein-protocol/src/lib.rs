@@ -72,6 +72,7 @@ mod terminal;
 mod text_generation;
 mod transport;
 mod usage;
+pub mod vault_sync;
 pub mod workflows;
 mod worktrees;
 

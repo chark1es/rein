@@ -803,6 +803,8 @@ pub struct SweepCounts {
     /// Push registrations no live device owns, or that were not renewed in
     /// the push-device window.
     pub push_devices: u64,
+    /// Vault edit decisions older than 30 days (ADR-248).
+    pub vault_edits: u64,
 }
 
 impl SweepCounts {
@@ -819,6 +821,7 @@ impl SweepCounts {
             + self.devices
             + self.machines
             + self.push_devices
+            + self.vault_edits
     }
 }
 
@@ -1147,6 +1150,7 @@ impl Store {
             devices: 0,
             machines: 0,
             push_devices: 0,
+            vault_edits: 0,
         };
         if let Some(before) = audit_before {
             // Batched: the first sweep after the 90-day default arrived may
@@ -5717,6 +5721,8 @@ async fn revoke_device_in(
         .bind(device_id)
         .execute(&mut **tx)
         .await?;
+    // Vault key wraps to and from it go in the same transaction (ADR-248).
+    crate::vault_sync::revoke_device_wraps_in(tx, device_id).await?;
     sqlx::query(
         "UPDATE sessions SET revoked_at = now(), revoke_reason = 'device_revoked'
          WHERE device_id = $1 AND revoked_at IS NULL",

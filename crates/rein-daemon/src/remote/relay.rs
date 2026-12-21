@@ -2160,6 +2160,9 @@ fn sync_notice(
                 tokio::spawn(async move { mcp.remote_changed(&session, seq.as_deref()).await });
             }
         }
+        // The vault worker arrives with WP10 (ADR-249); until then nothing
+        // here syncs the vault, so its notices change nothing.
+        rein_protocol::LibrarySyncKind::Vault => {}
     }
 }
 
