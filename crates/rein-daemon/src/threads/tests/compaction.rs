@@ -690,3 +690,334 @@ async fn a_forks_checkpoint_supersedes_what_it_inherited_not_the_sources_later_w
     assert_eq!(own.supersedes.as_deref(), Some(inherited.id.as_str()));
     manager.shutdown().await;
 }
+
+/// Polls the journal until `thread_id`'s latest record matches `done`.
+async fn wait_for_record(
+    journal: &Arc<dyn Journal>,
+    thread_id: &ThreadId,
+    done: impl Fn(&rein_protocol::CompactionRecord) -> bool,
+) -> rein_protocol::CompactionRecord {
+    let started = Instant::now();
+    loop {
+        if let Some(record) = latest_record(journal, thread_id).await
+            && done(&record)
+        {
+            return record;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the record never got there: {:?}",
+            latest_record(journal, thread_id).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Claude reports Running for each compacting status: two starts of one
+/// compaction are one record, and its end closes it, so no second record is
+/// left saying "Compacting…".
+#[tokio::test]
+async fn a_repeated_compaction_start_is_one_record_that_its_end_closes() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "go"))
+        .await
+        .expect("create");
+    wait_for_prompts(&prompts, 1).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    assert_eq!(
+        settled_turn(&mut events, &created.turn_id).await,
+        TurnStatus::Completed
+    );
+    let journaled = journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .expect("journal");
+    let started: std::collections::HashSet<String> = journaled
+        .iter()
+        .filter_map(|wire| match &wire.event {
+            Event::CompactionRecorded { record, .. } => Some(record.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one record for one compaction");
+    let records = checkpoints::visible_records(&journaled);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].status, rein_protocol::CompactionStatus::Completed);
+    assert!(records[0].ended_at.is_some());
+    manager.shutdown().await;
+}
+
+/// A compaction the agent reported between turns has no turn to settle it:
+/// when that session dies, the record ends failed with the reason.
+#[tokio::test]
+async fn a_compaction_started_between_turns_ends_when_the_session_dies() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "go"))
+        .await
+        .expect("create");
+    settled_turn(&mut events, &created.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+    let running = wait_for_record(&journal, &created.thread_id, |record| {
+        record.status == rein_protocol::CompactionStatus::Running
+    })
+    .await;
+    assert!(running.turn_id.is_none(), "{running:?}");
+    injector.emit(HarnessEvent::TransportClosed {
+        message: "the agent exited".into(),
+        retryable: false,
+        kind: rein_harness::TransportCloseKind::Exit,
+        reset_at: None,
+    });
+    let ended = wait_for_record(&journal, &created.thread_id, |record| {
+        record.status != rein_protocol::CompactionStatus::Running
+    })
+    .await;
+    assert_eq!(ended.id, running.id);
+    assert_eq!(ended.status, rein_protocol::CompactionStatus::Failed);
+    assert_eq!(ended.error.as_deref(), Some(checkpoints::SESSION_ENDED));
+    assert!(ended.ended_at.is_some());
+    manager.shutdown().await;
+}
+
+/// A daemon that stops (a crash, an update, a quit) while a harness
+/// compaction runs leaves it open in the journal; the next start stops it,
+/// so the replayed record never says "Compacting…" for good.
+#[tokio::test]
+async fn a_daemon_restart_stops_a_compaction_left_running() {
+    for crash in [false, true] {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_compaction");
+        let (harness, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let first =
+            open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+        let created = first
+            .create_thread(new_thread(host.clone(), workspace.path(), "go"))
+            .await
+            .expect("create");
+        wait_for_prompts(&prompts, 1).await;
+        injector.emit(compaction(rein_protocol::CompactionStatus::Running));
+        let running = wait_for_record(&journal, &created.thread_id, |record| {
+            record.status == rein_protocol::CompactionStatus::Running
+        })
+        .await;
+        if crash {
+            // Nothing settles the turn: the next start finds it still open.
+            drop(first);
+        } else {
+            first.shutdown().await;
+            drop(first);
+        }
+
+        let second =
+            open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        let ended = wait_for_record(&journal, &created.thread_id, |record| {
+            record.status != rein_protocol::CompactionStatus::Running
+        })
+        .await;
+        assert_eq!(ended.id, running.id, "crash {crash}");
+        assert!(ended.ended_at.is_some(), "crash {crash}: {ended:?}");
+        if crash {
+            assert_eq!(ended.status, rein_protocol::CompactionStatus::Stopped);
+            assert_eq!(ended.error.as_deref(), Some(checkpoints::DAEMON_RESTARTED));
+        }
+        let journaled = journal
+            .read_wire_since(&created.thread_id, 0)
+            .await
+            .expect("journal");
+        assert!(
+            checkpoints::visible_records(&journaled)
+                .iter()
+                .all(|record| record.status != rein_protocol::CompactionStatus::Running),
+            "crash {crash}"
+        );
+        second.shutdown().await;
+    }
+}
+
+/// A fork of a fork that copied less than its own source sees of the first
+/// source only what it copied: parent P compacts after A and after B, F forks
+/// P through B, G forks F's copied A. G's lookup ends at A on P too (not at
+/// F's wider fork point B), by default and by id, and G's own first record
+/// supersedes the one it inherited through A.
+#[tokio::test]
+async fn a_nested_fork_keeps_its_narrowest_boundary_on_every_ancestor() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    checkpoints_on(&manager);
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "never push to main"))
+        .await
+        .expect("create");
+    let a = created.turn_id.clone();
+    settled_turn(&mut events, &a).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let after_a = wait_for_checkpoint(&journal, &created.thread_id, None).await;
+    let b = manager
+        .send_message(&created.thread_id, "rename the parser".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &b.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let after_b = wait_for_checkpoint(&journal, &created.thread_id, Some(&after_a.id)).await;
+
+    let f = manager
+        .fork_thread(&created.thread_id, &b.turn_id)
+        .await
+        .expect("fork through B");
+    let g = manager
+        .fork_thread(&f.thread_id, &a)
+        .await
+        .expect("fork F's copied A");
+
+    // F copied through B: it sees the record after B.
+    let view = manager
+        .checkpoint_get(&f.thread_id, None)
+        .await
+        .expect("get")
+        .expect("F's inherited checkpoint");
+    assert_eq!(view.record.id, after_b.id);
+    // G copied only A: the record after B is not its, by default or by id.
+    let view = manager
+        .checkpoint_get(&g.thread_id, None)
+        .await
+        .expect("get")
+        .expect("G's inherited checkpoint");
+    assert_eq!(view.record.id, after_a.id);
+    assert!(
+        manager
+            .checkpoint_get(&g.thread_id, Some(&after_b.id))
+            .await
+            .expect("get")
+            .is_none(),
+        "the work after A is not G's"
+    );
+    assert!(
+        manager
+            .checkpoint_get(&g.thread_id, Some(&after_a.id))
+            .await
+            .expect("get")
+            .is_some()
+    );
+
+    // G's first message starts a fresh session: its record supersedes the
+    // one it inherited through A, not the one after B.
+    let count = prompts.get().len();
+    let first = manager
+        .send_message(&g.thread_id, "go on".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &first.turn_id).await;
+    wait_for_prompts(&prompts, count + 1).await;
+    let own = latest_record(&journal, &g.thread_id)
+        .await
+        .expect("G's own record");
+    assert_eq!(own.owner, rein_protocol::CompactionOwner::Rein);
+    assert_eq!(own.supersedes.as_deref(), Some(after_a.id.as_str()));
+    manager.shutdown().await;
+}
+
+/// A real rewind (the manager's, not a bumped counter) hides the record it
+/// cut away from `checkpoint_get`, by default and by id, before and after a
+/// daemon restart; the record before the rewound message stays.
+#[tokio::test]
+async fn a_rewind_hides_a_checkpoint_from_the_lookup_across_a_restart() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_compaction");
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let first = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    checkpoints_on(&first);
+    let mut events = first.subscribe();
+    let created = first
+        .create_thread(new_thread(
+            host.clone(),
+            workspace.path(),
+            "never push to main",
+        ))
+        .await
+        .expect("create");
+    let thread_id = created.thread_id.clone();
+    settled_turn(&mut events, &created.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let kept = wait_for_checkpoint(&journal, &thread_id, None).await;
+    let b = first
+        .send_message(&thread_id, "rename the parser".into(), Vec::new())
+        .await
+        .expect("send");
+    settled_turn(&mut events, &b.turn_id).await;
+    injector.emit(compaction(rein_protocol::CompactionStatus::Completed));
+    let cut = wait_for_checkpoint(&journal, &thread_id, Some(&kept.id)).await;
+    assert_eq!(
+        first
+            .checkpoint_get(&thread_id, None)
+            .await
+            .expect("get")
+            .expect("the latest")
+            .record
+            .id,
+        cut.id
+    );
+
+    first
+        .rewind_thread(&thread_id, &user_item_id(&b.turn_id), false)
+        .await
+        .expect("rewind");
+
+    async fn check(manager: &ThreadManager, thread_id: &ThreadId, kept: &str, cut: &str) {
+        let latest = manager
+            .checkpoint_get(thread_id, None)
+            .await
+            .expect("get")
+            .expect("the record before the rewound message");
+        assert_eq!(latest.record.id, kept);
+        assert!(
+            manager
+                .checkpoint_get(thread_id, Some(cut))
+                .await
+                .expect("get")
+                .is_none(),
+            "a rewound record is not found by id"
+        );
+        assert!(
+            manager
+                .checkpoint_get(thread_id, Some(kept))
+                .await
+                .expect("get")
+                .is_some()
+        );
+    }
+    check(&first, &thread_id, &kept.id, &cut.id).await;
+    first.shutdown().await;
+
+    let second = open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+    checkpoints_on(&second);
+    check(&second, &thread_id, &kept.id, &cut.id).await;
+    second.shutdown().await;
+}

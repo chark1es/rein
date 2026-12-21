@@ -25,14 +25,6 @@ use crate::thread_recall::{
 /// How far up its fork sources a thread's search reaches.
 const LINEAGE_DEPTH: usize = 8;
 
-/// Extra candidates a search asks the index for, beyond the limit, since
-/// some fall outside the calling thread's history.
-const CANDIDATE_FACTOR: usize = 4;
-
-/// The most candidates a search asks for per thread and pass, however many
-/// fall outside the history: it pages up to this before giving up.
-const MAX_CANDIDATES: usize = 2_000;
-
 impl Inner {
     /// The recall index while it is on.
     fn recall_on(&self) -> Option<&Arc<ThreadRecall>> {
@@ -175,23 +167,20 @@ impl ThreadManager {
                 )
             })
             .collect();
-        // The index ranks entries a rewind removed (or past a fork point)
-        // with the rest: candidates are asked for in growing pages until
-        // enough land in the history or the matches run out.
-        let mut candidates = limit * CANDIDATE_FACTOR + 10;
-        let placed = loop {
-            let (raw, capped) = recall
-                .search_page(&lineage, &query, kind, candidates)
-                .await
-                .map_err(|error| {
-                    ManagerError::Internal(format!("thread search failed: {error}"))
-                })?;
-            let placed = place(raw, &positions, limit);
-            if placed.len() >= limit || !capped || candidates >= MAX_CANDIDATES {
-                break placed;
-            }
-            candidates = (candidates * 4).min(MAX_CANDIDATES);
-        };
+        // The index also holds entries a rewind removed (or past a fork
+        // point), and they can outrank everything the history still holds:
+        // the history is applied inside the search, before the limit, so
+        // each pass reads past any number of them to `limit` visible
+        // entries or the end of its matches. Each thread's best `limit`
+        // visible entries hold the lineage's best `limit` (a copy kept from
+        // one thread only loses to a better copy of the same entry).
+        let raw = recall
+            .search_visible(&lineage, &query, kind, limit, |turn_id, item_id| {
+                positions.contains_key(&(turn_id.as_str(), item_id))
+            })
+            .await
+            .map_err(|error| ManagerError::Internal(format!("thread search failed: {error}")))?;
+        let placed = place(raw, &positions, limit);
         let mut hits = Vec::with_capacity(placed.len());
         for (entry, hit) in placed {
             let text = match recall.entry_at(hit.seq).await {

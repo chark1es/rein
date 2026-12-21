@@ -147,8 +147,11 @@ While it is on:
   with a checkpoint when `id` is omitted, from the thread or the threads it was forked from. A record
   a rewind cut away is not found. Of a fork's source it finds only what the fork inherited: records
   written for the turn it copied or before the source's next turn, without those reaching a message
-  the fork rewound to. Every string of the structured result is masked again (records journaled
-  before masking moved into the builder).
+  the fork rewound to. A fork of a fork keeps the narrowest boundary on every ancestor: a fork that
+  copied less than its own source ends at its own copied turn on each ancestor holding that turn, not
+  at the wider fork point between them. One lineage walk serves this and a fork's `supersedes`. Every
+  string of the structured result is masked again (records journaled before masking moved into the
+  builder).
 
 The checkpoint goes in the bundle's checkpoint slot (ADR-243): after the instruction slot and the
 memory slots, before the note and the handoff history.
@@ -186,12 +189,15 @@ How it works:
   or the journal; an index error is logged and skipped) and brought up to date before it is
   searched. Turning the switch on backfills every thread once, resuming where it stopped across
   restarts. Turning it off stops indexing at once, even while an earlier turn-on is still making the
-  tables; the next daemon start drops the tables, and turning it on again rebuilds them.
+  tables or is about to publish: the switch count and the on bit are one value, which a turn-on sets
+  with a compare-exchange on the count it was asked at and a turn-off bumps and clears in one step.
+  The next daemon start drops the tables, and turning it on again rebuilds them.
 - Scope: the token's own thread and its fork sources (up to 8), on this computer only. Every hit is
   placed in the calling thread's readable history and dropped when it is not there: entries a rewind
-  cut away, a fork source's turns after the fork, a message no provider accepted yet. Candidates are
-  asked for in growing pages (up to 2,000 per thread and pass), so removed entries that outrank
-  everything still in the history never leave a search empty. A thread moved
+  cut away, a fork source's turns after the fork, a message no provider accepted yet. The history is
+  applied inside the search, before the limit: each pass reads its matches in rank order (score, then
+  row) until it has enough visible entries or the matches end, so any number of removed entries that
+  outrank everything still in the history never leave a search short. A thread moved
   from another computer brings its history with it; the source computer's journal is not searched.
 - The index is local and never synced. Removing a thread's rows (`ThreadRecall::forget_thread`) is
   ready for when threads can be deleted; today the journal keeps every thread.
@@ -237,8 +243,8 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
 
 ## Fork, rewind, switch, restart
 
-- A fork's first record names in `supersedes` the latest record it inherited from its source (not
-  one the source wrote after the fork).
+- A fork's first record names in `supersedes` the latest record it inherited from its sources (not
+  one a source wrote after the fork), through the same lineage walk as `rein__checkpoint_get`.
 - A rewind hides records whose checkpoint reaches past the rewound message, and drops a checkpoint
   still owed. A checkpoint being built when the rewind lands is not published, and a late update of
   a removed record never brings it back.
@@ -251,6 +257,12 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
   longer the thread's latest visible completed one (a later compaction that cut the conversation, a
   rewind) is forgotten instead; a failed or stopped attempt after it changes nothing. A rein
   fresh session builds its checkpoint from the journal whenever it is owed.
+- A harness compaction has one open record at a time: Claude's repeated Running reports for one
+  compaction keep it, and one still open for another turn is closed (failed) before a new one opens.
+  Whatever ends it ends every start: the harness's end, its turn's settlement, the session's death or
+  stream end (a start reported between turns has no settlement), a daemon shutdown, and after a crash
+  the next start's recovery of an interrupted turn, which stops every record the journal still shows
+  running in the same append.
 
 ## Timeline
 

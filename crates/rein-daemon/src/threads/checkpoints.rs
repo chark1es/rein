@@ -49,6 +49,12 @@ pub(super) struct CheckpointMark {
     pub fresh: bool,
 }
 
+/// Why a harness compaction the agent's session left open ended.
+pub(super) const SESSION_ENDED: &str = "the agent's session ended before the compaction finished";
+
+/// Why a harness compaction a daemon restart cut short ended.
+pub(super) const DAEMON_RESTARTED: &str = "the daemon restarted while the compaction was running";
+
 /// How long the next plain message waits for a checkpoint still being built
 /// in the background before it builds one itself (git has its own bound
 /// inside the build).
@@ -218,6 +224,23 @@ fn rewind_cuts(events: &[WireEvent], bound: Option<&TurnId>) -> Vec<String> {
         .collect()
 }
 
+/// The events that end every harness compaction `events` still show
+/// running, for a daemon restart: each is stopped now, with the reason. A
+/// record is open only in the daemon that saw it start, so after a restart
+/// nothing else would ever close it.
+pub(super) fn stopped_by_restart(events: &[WireEvent], now: DateTime<Utc>) -> Vec<Event> {
+    visible_records(events)
+        .into_iter()
+        .filter(|record| record.status == CompactionStatus::Running)
+        .map(|mut record| {
+            record.status = CompactionStatus::Stopped;
+            record.error = Some(DAEMON_RESTARTED.to_owned());
+            record.ended_at = Some(now);
+            updated(&record)
+        })
+        .collect()
+}
+
 /// The latest record that cut the conversation (completed), of `records`.
 fn latest_cut(records: Vec<CompactionRecord>) -> Option<CompactionRecord> {
     records
@@ -345,6 +368,39 @@ impl Inner {
         if let Some((turn_id, _)) = &turn {
             record.compaction.reported_turn = Some(turn_id.clone());
         }
+        if report.phase == CompactionStatus::Running {
+            // One record is open at a time, so whatever ends it ends every
+            // start. A repeat start of the same turn's compaction (Claude
+            // reports Running for each compacting status) is the same
+            // operation: it keeps the open record. One open for another turn
+            // (or between turns, now inside one) never got its end: it is
+            // closed before the new one opens.
+            let this_turn = turn.as_ref().map(|(turn_id, _)| turn_id.clone());
+            let open_turn = record
+                .compaction
+                .running
+                .as_ref()
+                .map(|running| running.turn_id.clone());
+            match open_turn {
+                Some(open_turn) if open_turn == this_turn => {
+                    if let Some(running) = record.compaction.running.as_mut()
+                        && report.pre_tokens.is_some()
+                        && running.pre_tokens != report.pre_tokens
+                    {
+                        running.pre_tokens = report.pre_tokens;
+                        wire.push(updated(running));
+                    }
+                    return None;
+                }
+                Some(_) => wire.extend(self.close_running_compaction(
+                    record,
+                    CompactionStatus::Failed,
+                    Some("another compaction started before this one ended"),
+                    now,
+                )),
+                None => {}
+            }
+        }
         // A `/compact` rein sent because a prompt did not fit is an
         // overflow, whatever the harness calls it.
         let trigger = if record.compaction.overflow.is_some() {
@@ -374,8 +430,6 @@ impl Inner {
             ended_at: None,
         };
         if report.phase == CompactionStatus::Running {
-            // A second start without an end replaces the first: the harness
-            // never reports two at once.
             let started = fresh_record(CompactionStatus::Running);
             record.compaction.running = Some(started.clone());
             record.compaction.cut = false;
@@ -684,17 +738,12 @@ impl Inner {
         handle: &ThreadHandle,
         this: &str,
     ) -> Option<(rein_protocol::Checkpoint, CompactionCovers, Option<String>)> {
-        let (thread_id, workspace, pr, parent) = {
+        let (thread_id, workspace, pr) = {
             let record = handle.lock().await;
             (
                 record.meta.thread_id.clone(),
                 record.meta.workspace_path.clone(),
                 record.pull_request.as_deref().cloned(),
-                record
-                    .meta
-                    .forked_from
-                    .as_ref()
-                    .map(|forked| (forked.thread_id.clone(), forked.turn_id.clone())),
             )
         };
         let events = match self.journal.read_wire_since(&thread_id, 0).await {
@@ -725,26 +774,25 @@ impl Inner {
         checkpoint.workflow =
             crate::compaction::workflow(&workspace, crate::compaction::checkpoint_pr(pr.as_ref()))
                 .await;
-        let mut supersedes = visible_records(&events)
-            .into_iter()
-            .rev()
-            .find(|record| record.id != this)
-            .map(|record| record.id);
-        if supersedes.is_none()
-            && let Some((parent, bound)) = parent
-            && let Ok(parent_events) = self.journal.read_wire_since(&parent, 0).await
+        // The latest record the thread sees other than `this`: its own, or
+        // for a fork's first, what the nearest source holding one passed
+        // down (the lookup `checkpoint_get` walks).
+        let supersedes = match self
+            .lineage_find(&thread_id, Some(&events), |records| {
+                records
+                    .into_iter()
+                    .rev()
+                    .find(|record| record.id != this)
+                    .map(|record| record.id)
+            })
+            .await
         {
-            let cuts = rewind_cuts(&events, None);
-            supersedes = inherited_records(
-                &parent_events,
-                Inherited {
-                    bound: &bound,
-                    cuts: &cuts,
-                },
-            )
-            .pop()
-            .map(|record| record.id);
-        }
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(?error, thread = %thread_id, "could not read a fork source for a checkpoint");
+                None
+            }
+        };
         Some((checkpoint, covers, supersedes))
     }
 
@@ -943,6 +991,99 @@ pub struct CheckpointView {
 /// How far up its fork sources a thread's lineage reaches.
 const LINEAGE_DEPTH: usize = 8;
 
+/// Whether `events` hold any event of `turn`.
+fn holds_turn(events: &[WireEvent], turn: &TurnId) -> bool {
+    events
+        .iter()
+        .any(|wire| event_turn(&wire.event) == Some(turn))
+}
+
+impl Inner {
+    /// The one walk of a thread's lineage (ADR-245), for `checkpoint_get`
+    /// and a fork's supersedes: `thread_id`, then the threads it was forked
+    /// from, nearest first (at most [`LINEAGE_DEPTH`]), answering the first
+    /// thing `pick` finds in a thread's records as `thread_id` sees them.
+    ///
+    /// - The thread itself: every record still visible.
+    /// - A source: only what was inherited ([`inherited_records`]), up to the
+    ///   narrowest boundary the walk has met. A fork copies its source's turn
+    ///   ids, so a fork of a fork that copied less than its own source ends,
+    ///   on every ancestor that holds its boundary turn, at that turn and not
+    ///   at the wider fork point between them; an ancestor without that turn
+    ///   (it is a later turn of the fork in between) ends at that fork's own
+    ///   point.
+    /// - Every descendant's rewinds, up to its boundary, cut what it
+    ///   inherited.
+    ///
+    /// `first` is the starting thread's journal when the caller already
+    /// read it. A source that is gone ends the lineage.
+    pub(super) async fn lineage_find<T>(
+        &self,
+        thread_id: &ThreadId,
+        first: Option<&[WireEvent]>,
+        mut pick: impl FnMut(Vec<CompactionRecord>) -> Option<T> + Send,
+    ) -> Result<Option<T>, ManagerError> {
+        let mut first = first;
+        let mut current: Option<(ThreadId, Option<TurnId>)> = Some((thread_id.clone(), None));
+        // The narrowest boundary met so far, as a turn id the ancestors that
+        // copied it share.
+        let mut narrowest: Option<TurnId> = None;
+        let mut cuts: Vec<String> = Vec::new();
+        let mut seen: HashSet<ThreadId> = HashSet::new();
+        while let Some((thread, fork_turn)) = current.take() {
+            let depth = seen.len();
+            if !seen.insert(thread.clone()) {
+                break;
+            }
+            let handle = match self.handle(&thread).await {
+                Ok(handle) => handle,
+                Err(_) if depth > 0 => break,
+                Err(error) => return Err(error),
+            };
+            let parent = {
+                let record = handle.lock().await;
+                record
+                    .meta
+                    .forked_from
+                    .as_ref()
+                    .map(|forked| (forked.thread_id.clone(), forked.turn_id.clone()))
+            };
+            let read;
+            let events: &[WireEvent] = match first.take() {
+                Some(events) => events,
+                None => {
+                    read = self
+                        .journal
+                        .read_wire_since(&thread, 0)
+                        .await
+                        .map_err(|error| {
+                            ManagerError::Internal(format!("could not read the journal: {error}"))
+                        })?;
+                    &read
+                }
+            };
+            let bound = fork_turn.map(|fork_turn| match &narrowest {
+                Some(narrow) if holds_turn(events, narrow) => narrow.clone(),
+                _ => fork_turn,
+            });
+            let records = match &bound {
+                None => visible_records(events),
+                Some(bound) => inherited_records(events, Inherited { bound, cuts: &cuts }),
+            };
+            if let Some(found) = pick(records) {
+                return Ok(Some(found));
+            }
+            // This thread's own rewinds cut what it inherited too.
+            cuts.extend(rewind_cuts(events, bound.as_ref()));
+            narrowest = bound;
+            if seen.len() < LINEAGE_DEPTH {
+                current = parent.map(|(parent, turn)| (parent, Some(turn)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl ThreadManager {
     /// Applies the machine's Labs switch store for compaction checkpoints.
     pub fn set_compaction_settings(&self, store: Arc<CompactionSettingsStore>) {
@@ -1061,59 +1202,24 @@ impl ThreadManager {
         thread_id: &ThreadId,
         id: Option<&str>,
     ) -> Result<Option<CheckpointView>, ManagerError> {
-        let mut current = Some((thread_id.clone(), None::<TurnId>));
-        let mut cuts: Vec<String> = Vec::new();
-        let mut depth = 0;
-        while let Some((thread, bound)) = current.take() {
-            let handle = match self.inner.handle(&thread).await {
-                Ok(handle) => handle,
-                // A fork's source that is gone ends the lineage.
-                Err(_) if depth > 0 => break,
-                Err(error) => return Err(error),
-            };
-            let parent = {
-                let record = handle.lock().await;
-                record
-                    .meta
-                    .forked_from
-                    .as_ref()
-                    .map(|forked| (forked.thread_id.clone(), Some(forked.turn_id.clone())))
-            };
-            let events = self
-                .inner
-                .journal
-                .read_wire_since(&thread, 0)
-                .await
-                .map_err(|error| {
-                    ManagerError::Internal(format!("could not read the journal: {error}"))
-                })?;
-            let records = match &bound {
-                None => visible_records(&events),
-                Some(bound) => inherited_records(&events, Inherited { bound, cuts: &cuts }),
-            };
-            let found = match id {
+        let found = self
+            .inner
+            .lineage_find(thread_id, None, |records| match id {
                 Some(id) => records.into_iter().find(|record| record.id == id),
                 None => records
                     .into_iter()
                     .rev()
                     .find(|record| record.checkpoint.is_some()),
-            };
-            if let Some(record) = found {
-                let rendered = render::render(
-                    &record,
-                    render::Kind::Full,
-                    self.inner.compaction_redactor(),
-                );
-                return Ok(Some(CheckpointView { record, rendered }));
-            }
-            // This thread's own rewinds cut what it inherited too.
-            cuts.extend(rewind_cuts(&events, bound.as_ref()));
-            depth += 1;
-            if depth < LINEAGE_DEPTH {
-                current = parent;
-            }
-        }
-        Ok(None)
+            })
+            .await?;
+        Ok(found.map(|record| {
+            let rendered = render::render(
+                &record,
+                render::Kind::Full,
+                self.inner.compaction_redactor(),
+            );
+            CheckpointView { record, rendered }
+        }))
     }
 }
 

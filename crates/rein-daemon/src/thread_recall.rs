@@ -507,14 +507,20 @@ pub struct RecallEntries {
     pub total: usize,
 }
 
+/// The on bit of [`ThreadRecall::switch`].
+const SWITCH_ON: u64 = 1;
+
 /// The index over the journal database (see the module docs).
 pub struct ThreadRecall {
     pool: SqlitePool,
-    /// Indexing and searching are on (the Labs switch, with the tables made).
-    on: AtomicBool,
-    /// Bumped by every switch change, at once: an enable that finishes its
-    /// table setup after a later disable sees it moved and stays off.
-    switched: AtomicU64,
+    /// The switch as one value, so a check and a change of it are one atomic
+    /// step: the low bit says indexing and searching are on (the Labs switch,
+    /// with the tables made); the rest counts switch changes, bumped by every
+    /// one at once. An enable turns recall on only while the count is still
+    /// the one it was asked at ([`Self::turn_on_if`]), and a disable bumps the
+    /// count and clears the bit together, so neither can land between the
+    /// other's check and write.
+    switch: AtomicU64,
     /// One indexing transaction at a time.
     write: tokio::sync::Mutex<()>,
     /// Threads whose turns completed and wait for the worker.
@@ -533,8 +539,7 @@ impl ThreadRecall {
     pub fn new(pool: SqlitePool) -> Arc<Self> {
         Arc::new(Self {
             pool,
-            on: AtomicBool::new(false),
-            switched: AtomicU64::new(0),
+            switch: AtomicU64::new(0),
             write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashSet::new()),
             wake: Arc::new(Notify::new()),
@@ -562,7 +567,19 @@ impl ThreadRecall {
 
     /// Whether indexing and searching are on.
     pub fn is_on(&self) -> bool {
-        self.on.load(Ordering::SeqCst)
+        self.switch.load(Ordering::SeqCst) & SWITCH_ON != 0
+    }
+
+    /// Turns recall on if the switch has not changed since `switch` (from
+    /// [`Self::want_on`]): the comparison and the write are one
+    /// compare-exchange, so a disable is either seen (and recall stays off)
+    /// or comes after (and turns it off again).
+    fn turn_on_if(&self, switch: u64) -> bool {
+        self.switch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state >> 1 == switch).then_some(state | SWITCH_ON)
+            })
+            .is_ok()
     }
 
     /// At daemon start: with the switch on (`switch` from [`Self::want_on`],
@@ -589,7 +606,8 @@ impl ThreadRecall {
     /// change [`Self::enable_for`] finishes: a disable after this, even one
     /// that comes while the tables are still being made, wins.
     pub fn want_on(&self) -> u64 {
-        self.switched.fetch_add(1, Ordering::SeqCst) + 1
+        // One change counted, the on bit untouched (the enable sets it).
+        (self.switch.fetch_add(2, Ordering::SeqCst) >> 1) + 1
     }
 
     /// Finishes the switch change `switch` ([`Self::want_on`]): the tables are
@@ -608,8 +626,12 @@ impl ThreadRecall {
     /// Turns indexing off now. The tables stay until the next start. An
     /// enable still making the tables stays off.
     pub fn disable(&self) {
-        self.switched.fetch_add(1, Ordering::SeqCst);
-        self.on.store(false, Ordering::SeqCst);
+        // One step: the change is counted and the on bit cleared together.
+        let _ = self
+            .switch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                Some(((state >> 1).wrapping_add(1) << 1) & !SWITCH_ON)
+            });
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -646,10 +668,8 @@ impl ThreadRecall {
         .bind(SCHEMA_VERSION)
         .execute(&self.pool)
         .await?;
-        if let Some(switch) = turn_on
-            && self.switched.load(Ordering::SeqCst) == switch
-        {
-            self.on.store(true, Ordering::SeqCst);
+        if let Some(switch) = turn_on {
+            self.turn_on_if(switch);
         }
         Ok(())
     }
@@ -904,8 +924,9 @@ impl ThreadRecall {
     }
 
     /// The best matches for `query` in each of `threads`, at most
-    /// `candidates` per thread and pass: those matching every term first,
-    /// then (when they are fewer than `candidates`) those matching any.
+    /// `candidates` per thread: those matching every term first, then (when
+    /// they are fewer than `candidates`) those matching any. Every match
+    /// counts; a caller that keeps only some uses [`Self::search_visible`].
     pub async fn search(
         &self,
         threads: &[ThreadId],
@@ -913,63 +934,85 @@ impl ThreadRecall {
         kind: Option<RecallKind>,
         candidates: usize,
     ) -> Result<Vec<RawHit>, sqlx::Error> {
-        Ok(self.search_page(threads, query, kind, candidates).await?.0)
+        self.search_visible(threads, query, kind, candidates, |_, _| true)
+            .await
     }
 
-    /// [`Self::search`], also answering whether any pass stopped at
-    /// `candidates` (more matches may exist past it).
-    pub async fn search_page(
+    /// [`Self::search`] over only the entries `visible` keeps (the calling
+    /// thread's readable history): visibility is applied before the limit,
+    /// so matches a rewind removed or that lie past a fork point never take
+    /// a place. Each pass reads its matches in rank order (score, then row)
+    /// until it has `want` visible entries of its thread or the matches end,
+    /// however many hidden ones rank above them.
+    pub async fn search_visible<F>(
         &self,
         threads: &[ThreadId],
         query: &Query,
         kind: Option<RecallKind>,
-        candidates: usize,
-    ) -> Result<(Vec<RawHit>, bool), sqlx::Error> {
+        want: usize,
+        visible: F,
+    ) -> Result<Vec<RawHit>, sqlx::Error>
+    where
+        F: Fn(&TurnId, &str) -> bool + Sync,
+    {
+        let want = want.max(1);
         let mut hits: Vec<RawHit> = Vec::new();
-        let mut capped = false;
-        let candidates = i64::try_from(candidates.max(1)).unwrap_or(i64::MAX);
-        let full = |found: usize| i64::try_from(found).unwrap_or(i64::MAX) >= candidates;
         for thread_id in threads {
             let Some(slot) = slot_of(&self.pool, thread_id).await? else {
                 continue;
             };
+            // This thread's entries already taken, by turn and item.
+            let mut taken: HashSet<(TurnId, String)> = HashSet::new();
             let all = self
-                .search_slot(thread_id, slot, &query.all, kind, candidates, true)
+                .search_slot(
+                    thread_id, slot, &query.all, kind, true, want, &visible, &mut taken,
+                )
                 .await?;
             let found = all.len();
-            capped |= full(found);
             hits.extend(all);
             if let Some(any) = &query.any
-                && !full(found)
+                && found < want
             {
                 let some = self
-                    .search_slot(thread_id, slot, any, kind, candidates, false)
+                    .search_slot(
+                        thread_id,
+                        slot,
+                        any,
+                        kind,
+                        false,
+                        want - found,
+                        &visible,
+                        &mut taken,
+                    )
                     .await?;
-                capped |= full(some.len());
-                for hit in some {
-                    if !hits.iter().any(|seen| {
-                        seen.thread_id == hit.thread_id
-                            && seen.turn_id == hit.turn_id
-                            && seen.item_id == hit.item_id
-                    }) {
-                        hits.push(hit);
-                    }
-                }
+                hits.extend(some);
             }
         }
-        Ok((hits, capped))
+        Ok(hits)
     }
 
+    /// One pass over `thread_id`'s matches of `expression`, best first: up
+    /// to `want` entries `visible` keeps and `taken` does not hold yet
+    /// (each is added to it). The rows are read as a stream and the read
+    /// stops as soon as `want` are found, so hidden matches cost a scan, not
+    /// a place.
+    #[allow(clippy::too_many_arguments)]
     async fn search_slot(
         &self,
         thread_id: &ThreadId,
         slot: i64,
         expression: &str,
         kind: Option<RecallKind>,
-        limit: i64,
         all_terms: bool,
+        want: usize,
+        visible: &(dyn Fn(&TurnId, &str) -> bool + Sync),
+        taken: &mut HashSet<(TurnId, String)>,
     ) -> Result<Vec<RawHit>, sqlx::Error> {
+        use futures::TryStreamExt as _;
+
         let (low, high) = slot_range(slot);
+        // A stable order (score, then row), so equal scores rank the same
+        // way on every search.
         let sql = format!(
             "SELECT r.turn_id, r.item_id, r.seq, r.role, r.kind,
                     bm25(daemon_recall_fts, 1.0, 0.5) AS score
@@ -977,8 +1020,7 @@ impl ThreadRecall {
              JOIN daemon_recall_rows r ON r.id = daemon_recall_fts.rowid
              WHERE daemon_recall_fts MATCH ?
                AND daemon_recall_fts.rowid BETWEEN ? AND ?{}
-             ORDER BY score
-             LIMIT ?",
+             ORDER BY score, r.id",
             if kind.is_some() {
                 " AND r.kind = ?"
             } else {
@@ -989,19 +1031,30 @@ impl ThreadRecall {
         if let Some(kind) = kind {
             statement = statement.bind(kind.as_str());
         }
-        let rows = statement.bind(limit).fetch_all(&self.pool).await?;
-        let mut hits = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut rows = statement.fetch(&self.pool);
+        let mut hits = Vec::new();
+        while hits.len() < want {
+            let Some(row) = rows.try_next().await? else {
+                break;
+            };
+            let turn_id = TurnId::new(row.try_get::<String, _>("turn_id")?);
+            let item_id: String = row.try_get("item_id")?;
+            if !visible(&turn_id, &item_id) {
+                continue;
+            }
             let kind: String = row.try_get("kind")?;
             let Some(kind) = RecallKind::parse(&kind) else {
                 continue;
             };
+            if !taken.insert((turn_id.clone(), item_id.clone())) {
+                continue;
+            }
             let role: String = row.try_get("role")?;
             let seq: i64 = row.try_get("seq")?;
             hits.push(RawHit {
                 thread_id: thread_id.clone(),
-                turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?),
-                item_id: row.try_get("item_id")?,
+                turn_id,
+                item_id,
                 seq: u64::try_from(seq).unwrap_or(0),
                 role: RecallRole::parse(&role),
                 kind,
@@ -1809,6 +1862,116 @@ mod tests {
         assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 0);
         // A later switch-on works.
         recall.enable().await.unwrap();
+        assert!(recall.is_on());
+    }
+
+    /// Hidden matches (past a rewind or a fork point) never take a place,
+    /// however many rank above a visible one: more than any page size the
+    /// search ever used (2,000), each a short, strong match, and the one
+    /// weak visible match is still found; with every match hidden the search
+    /// reads to the end and finds nothing.
+    #[tokio::test]
+    async fn visibility_is_applied_before_the_limit() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_hidden");
+        let weak = format!(
+            "{} the wombat importer {}",
+            "alpha beta gamma ".repeat(40),
+            "delta epsilon ".repeat(40)
+        );
+        let mut events = vec![message("th_hidden", "t0", "m0", MessageRole::User, &weak)];
+        for n in 0..2_100 {
+            events.push(message(
+                "th_hidden",
+                &format!("t{}", n + 1),
+                &format!("m{}", n + 1),
+                MessageRole::User,
+                "wombat",
+            ));
+        }
+        journal.append_wire(&thread, &events).await.unwrap();
+        let recall = recall_over(&journal).await;
+        assert!(recall.catch_up(&thread, usize::MAX).await.unwrap());
+        assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 2_101);
+        let query = Query::parse("wombat").unwrap();
+        let threads = [thread.clone()];
+        let hits = recall
+            .search_visible(&threads, &query, None, 1, |turn, item| {
+                turn.as_str() == "t0" && item == "m0"
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].item_id, "m0");
+        assert!(
+            recall
+                .search_visible(&threads, &query, None, 5, |_, _| false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Unfiltered, the strong short matches rank first, in a stable order.
+        let first = recall.search(&threads, &query, None, 3).await.unwrap();
+        let again = recall.search(&threads, &query, None, 3).await.unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|hit| hit.item_id != "m0"));
+        let ids = |hits: &[RawHit]| hits.iter().map(|hit| hit.item_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&first), ids(&again));
+    }
+
+    /// An enable whose switch check passed and a disable on another runtime
+    /// thread can never leave recall on: the check and the publication are
+    /// one compare-exchange, so the disable either comes first (the enable
+    /// sees the count moved) or after (it clears the bit). Raced many times
+    /// on two OS threads released by one barrier; then a later append is
+    /// not indexed.
+    #[tokio::test]
+    async fn a_delayed_enable_never_wins_over_a_disable() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let recall = ThreadRecall::new(journal.sql_pool().unwrap().clone());
+        for _ in 0..2_000 {
+            let switch = recall.want_on();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let enabling = std::thread::spawn({
+                let recall = Arc::clone(&recall);
+                let barrier = Arc::clone(&barrier);
+                move || {
+                    barrier.wait();
+                    recall.turn_on_if(switch)
+                }
+            });
+            let disabling = std::thread::spawn({
+                let recall = Arc::clone(&recall);
+                let barrier = Arc::clone(&barrier);
+                move || {
+                    barrier.wait();
+                    recall.disable();
+                }
+            });
+            enabling.join().unwrap();
+            disabling.join().unwrap();
+            assert!(!recall.is_on(), "the disable came after the switch-on");
+        }
+        // An enable asked before a disable stays off however late it runs.
+        let switch = recall.want_on();
+        recall.disable();
+        assert!(!recall.turn_on_if(switch));
+        recall.ensure_schema(Some(switch)).await.unwrap();
+        assert!(!recall.is_on());
+        let thread = ThreadId::new("th_late");
+        journal
+            .append_wire(
+                &thread,
+                &[message("th_late", "t1", "m1", MessageRole::User, "quokka")],
+            )
+            .await
+            .unwrap();
+        recall.queue(&thread);
+        assert!(!recall.catch_up(&thread, usize::MAX).await.unwrap());
+        assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 0);
+        // The current switch still turns it on.
+        let switch = recall.want_on();
+        assert!(recall.turn_on_if(switch));
         assert!(recall.is_on());
     }
 }
