@@ -16014,6 +16014,68 @@ and moved its sockets to negotiated compression and leaner frames.
   capability and is left for later.
 - The wasm transport grows by the inflate code.
 
+## ADR-212: Codex turns that fail at capacity are retried in place with empty input
+
+**Status:** Accepted (2026-12-20). Ports t3code #25611. Builds on ADR-201 (the `ProviderRetry`
+event and the turn's request window), ADR-210 and Stop/Steer/Queue (ADR-182/183), which it leaves
+as they are. The late-websocket-interrupt recoveries (t3code #53834, #56289) are not ported.
+
+**Problem.** Codex can end a turn `failed` with `codexErrorInfo: "serverOverloaded"` ("Selected
+model is at capacity"), without retry advice of its own, although the conversation it saved is
+intact and the same request a few seconds later works. rein turned every such failure into an
+error row and a failed turn, so the person had to press Send again, and a scheduled task, workflow
+or parent thread waiting on the turn saw a failure.
+
+**Decision.**
+
+1. **The adapter retries, inside the person's turn.** The daemon still sees one turn. When the
+   root thread's `turn/completed` is `failed` with `serverOverloaded` (in `turn.error` or in the
+   `error` notice before it), the Codex parser reports neither the failure nor the completion. The
+   session shows a `ProviderRetry { attempt, max_attempts: 5, delay_ms }` and, after the backoff,
+   sends `turn/start` again on the same thread with **empty input** and the original turn's
+   settings (model, effort, policy, sandbox), so Codex continues from its own history and the
+   message is never sent twice. Backoff: 2 s doubling to a 30 s cap (2, 4, 8, 16, 30 s). After the
+   fifth retry fails, the turn fails as before, with Codex's message.
+2. **A capacity `error` notice waits for its turn's end.** Codex sends it just before
+   `turn/completed`; only the completion decides whether the turn is retried. Either signal alone
+   is enough. A notice whose turn then ends some other way is reported as before, and so is one
+   whose turn never ends because Codex exits first (shown before the close).
+3. **The replacement continues the turn.** Its usage and duration add to the failed attempt's, its
+   `NativeTurnId` replaces the failed one (a fork through the turn names the replacement, which
+   holds the whole exchange), and its id joins the session's provider turns. A rewind to the
+   person's message still names the first native turn, which holds the message (`provider_turn` is
+   the turn `send` started, not the newest), so a revert drops both. Its usage and duration add up
+   even when the turn's last end carries no timing (Stop during the backoff, a refused retry). Open
+   tools of the failed attempt are closed as failed, and its approvals are withdrawn; a subagent's
+   are kept, since its thread keeps working. Between attempts the session keeps only the turn's
+   settings with empty input, never the person's input, and drops them when the turn ends.
+4. **Stop and steer.** Between the attempts the turn is "starting", as while a `turn/start` is in
+   flight: Stop sets the interrupt flag and wakes the wait, the retry starts nothing, and the turn
+   ends interrupted at once. Stop pressed while the retry's `turn/start` is in flight reaches the
+   replacement when it starts. A steer sent during the backoff never waits for it: it is held in
+   order and `steer_tagged` returns `Pending` at once (ADR-183), so neither the daemon's session
+   lock nor a Stop sent after it on the same connection waits out a 30 s backoff. When the
+   replacement starts the held steers are written to it one at a time, naming it as
+   `expectedTurnId`, and each answer is a `SteerReceipt` ahead of the turn's end (an end read
+   while one is being written waits for its answer). A turn that ends without a replacement (Stop,
+   a refused retry, the fifth failure) or a transport that closes declines every steer still held,
+   so the daemon puts it back at the queue front. No retry is made after Stop or once the turn's
+   interrupt flag is set.
+5. **Only frames from Codex start a retry, once per failed native turn.** The reader drops a root
+   `turn/completed` that repeats a turn that already ended, or that names no new turn while a retry
+   waits, before the parser sees it (as t3code keys its continuation on the active turn), so a
+   repeated failure never schedules a second retry and a repeated completion never ends a turn
+   twice. A retry that cannot start (Codex refuses the `turn/start`) ends the turn with a
+   `turn/completed` the session raises itself, read like Codex's, carrying the original failure;
+   the log names only the method and JSON-RPC code of the refusal, never Codex's message. A
+   closed transport is the supervisor's to report.
+6. **The stdout reader stays cancel safe.** It now also waits for those frames, so
+   `Lines::next_line` keeps the bytes of a line a cancelled read had taken.
+
+**Consequences.** A capacity failure costs a few seconds instead of a resend. The hidden retries
+use provider quota like any request. Subagent threads and other failures (including a late
+websocket interrupt behind CLIProxyAPI) are not retried; the latter is a follow-up.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,

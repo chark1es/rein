@@ -64,6 +64,19 @@ pub struct CodexParser {
     /// Reasoning and compaction items started and not yet completed, which
     /// may stream nothing for a long time (ADR-201).
     reasoning: crate::progress::ReasoningGate,
+    /// Whether a turn that fails at capacity may continue on a retry instead
+    /// of completing (ADR-212). The session sets it before each frame.
+    capacity_retry: bool,
+    /// A capacity `error` notice, held until its turn ends: a turn that is
+    /// retried must not have raised a failure row first (ADR-212).
+    held_error: Option<Value>,
+    /// The failure a capacity retry stands in for, until the session takes it.
+    capacity_failure: Option<Value>,
+    /// A capacity retry is waiting for its replacement turn, which continues
+    /// this turn's usage and duration instead of starting its own.
+    continuing: bool,
+    /// The duration of the native turns a capacity retry replaced.
+    carried_duration_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +190,11 @@ impl CodexParser {
             error_seen: false,
             progress: crate::progress::ProgressThrottle::default(),
             reasoning: crate::progress::ReasoningGate::default(),
+            capacity_retry: false,
+            held_error: None,
+            capacity_failure: None,
+            continuing: false,
+            carried_duration_ms: 0,
         }
     }
 
@@ -274,6 +292,29 @@ impl CodexParser {
         self.last_turn.as_ref()
     }
 
+    /// Says whether a turn that fails at capacity may continue on a retry
+    /// (ADR-212). When it may, its `turn/completed` raises no failure and no
+    /// completion, and [`take_capacity_failure`](Self::take_capacity_failure)
+    /// returns what failed.
+    pub(super) fn set_capacity_retry(&mut self, allowed: bool) {
+        self.capacity_retry = allowed;
+    }
+
+    /// The capacity failure the last frame continued past, once.
+    pub(super) fn take_capacity_failure(&mut self) -> Option<Value> {
+        self.capacity_failure.take()
+    }
+
+    /// The failure row of a capacity notice whose turn never completed,
+    /// because Codex stopped first (ADR-212): shown as it would have been.
+    pub(super) fn take_held_notice(&mut self) -> Vec<HarnessEvent> {
+        let Some(held) = self.held_error.take() else {
+            return Vec::new();
+        };
+        let message = crate::context::provider_error(&held, "codex reported an error");
+        self.terminal_error(&held, &message, false)
+    }
+
     fn on_notification(&mut self, method: &str, params: &Value) -> Vec<HarnessEvent> {
         match method {
             "thread/started" => self.on_thread_started(params),
@@ -288,8 +329,14 @@ impl CodexParser {
             }
             "turn/started" => {
                 self.turn_id = params["turn"]["id"].as_str().map(str::to_string);
-                self.usage = Usage::default();
-                self.usage_emitted = false;
+                // A capacity retry's turn continues the person's turn: its
+                // usage adds to what the failed attempt already reported.
+                if !std::mem::take(&mut self.continuing) {
+                    self.usage = Usage::default();
+                    self.usage_emitted = false;
+                    self.carried_duration_ms = 0;
+                }
+                self.held_error = None;
                 self.limit_seen = false;
                 self.error_seen = false;
                 self.agent_deltas.clear();
@@ -454,6 +501,12 @@ impl CodexParser {
             return events;
         }
         let error = &params["error"];
+        // A capacity failure may yet be retried by the session (ADR-212), so
+        // its notice waits for the turn's end, which decides.
+        if is_capacity_failure(error) {
+            self.held_error = Some(error.clone());
+            return Vec::new();
+        }
         let message = crate::context::provider_error(error, "codex reported an error");
         self.terminal_error(error, &message, false)
     }
@@ -773,17 +826,39 @@ impl CodexParser {
         let closed = self.reasoning.close_all();
         let turn = &params["turn"];
         let status_text = turn["status"].as_str().unwrap_or("failed");
+        let held = self.held_error.take();
+        if status_text == "failed" && self.capacity_retry {
+            let failure = held
+                .iter()
+                .chain(std::iter::once(&turn["error"]))
+                .find(|error| is_capacity_failure(error))
+                .cloned();
+            if let Some(failure) = failure {
+                return self.continue_after_capacity_failure(closed, turn, failure);
+            }
+        }
         let error_message = turn
             .get("error")
             .filter(|error| !error.is_null())
             .map(|error| crate::context::provider_error(error, ""));
+        // The attempts a capacity retry replaced count too, also when this
+        // end carries no timing of its own (a Stop during the backoff, or a
+        // retry Codex refused).
         let duration_ms = turn["durationMs"]
             .as_u64()
             .or_else(|| duration_from_timestamps(turn))
-            .unwrap_or(self.usage.duration_ms);
+            .unwrap_or(self.usage.duration_ms)
+            .saturating_add(self.carried_duration_ms);
         self.usage.duration_ms = duration_ms;
+        self.carried_duration_ms = 0;
+        self.continuing = false;
 
         let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
+        // A held capacity notice is reported as it would have been, first.
+        if let Some(held) = held {
+            let message = crate::context::provider_error(&held, "codex reported an error");
+            events.extend(self.terminal_error(&held, &message, false));
+        }
         if status_text == "failed" {
             events.extend(self.terminal_error(
                 &turn["error"],
@@ -817,11 +892,52 @@ impl CodexParser {
                 usage: usage.clone(),
             });
         }
-        // Codex can omit item/completed, even on a successful turn. A
-        // missing result is never evidence that the command succeeded.
+        events.extend(self.close_open_tools(status));
+        events.push(HarnessEvent::TurnCompleted { status, usage });
+
+        self.limit_seen = false;
+        self.error_seen = false;
+        self.usage_emitted = false;
+        self.agent_deltas.clear();
+        self.turn_id = None;
+        events
+    }
+
+    /// Ends a native turn that failed at capacity without ending the
+    /// person's turn: the session retries it with empty input (ADR-212).
+    /// Its tools are closed, since the attempt that ran them is over, and its
+    /// usage and duration carry into the replacement.
+    fn continue_after_capacity_failure(
+        &mut self,
+        closed: Option<HarnessEvent>,
+        turn: &Value,
+        failure: Value,
+    ) -> Vec<HarnessEvent> {
+        self.carried_duration_ms += turn["durationMs"]
+            .as_u64()
+            .or_else(|| duration_from_timestamps(turn))
+            .unwrap_or(0);
+        let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
+        events.extend(self.close_open_tools(TurnStatus::Failed));
+        self.capacity_failure = Some(failure);
+        self.continuing = true;
+        self.state = AgentState::Thinking;
+        self.limit_seen = false;
+        self.error_seen = false;
+        self.agent_deltas.clear();
+        self.turn_id = None;
+        events
+    }
+
+    /// Fails every tool the turn left open.
+    ///
+    /// Codex can omit item/completed, even on a successful turn. A missing
+    /// result is never evidence that the command succeeded.
+    fn close_open_tools(&mut self, status: TurnStatus) -> Vec<HarnessEvent> {
         let completed_at = Utc::now();
-        for (tool_call_id, meta) in self.tool_calls.drain() {
-            events.push(HarnessEvent::ToolCall {
+        self.tool_calls
+            .drain()
+            .map(|(tool_call_id, meta)| HarnessEvent::ToolCall {
                 tool_call: ToolCall {
                     tool_call_id,
                     name: meta.name,
@@ -839,17 +955,19 @@ impl CodexParser {
                     is_command: None,
                     mcp_app: None,
                 },
-            });
-        }
-        events.push(HarnessEvent::TurnCompleted { status, usage });
-
-        self.limit_seen = false;
-        self.error_seen = false;
-        self.usage_emitted = false;
-        self.agent_deltas.clear();
-        self.turn_id = None;
-        events
+            })
+            .collect()
     }
+}
+
+/// Whether Codex failed because the selected model is at capacity
+/// (`serverOverloaded`), which a retry of the same turn can get past
+/// (ADR-212). Codex writes unit variants as strings; the object form is read
+/// too, so a variant that gains details is still recognised.
+pub(super) fn is_capacity_failure(error: &Value) -> bool {
+    const CODE: &str = "serverOverloaded";
+    let info = &error["codexErrorInfo"];
+    info.as_str() == Some(CODE) || info.get(CODE).is_some()
 }
 
 /// One server-initiated approval request, normalised for the session.
@@ -2084,5 +2202,205 @@ mod session_tests {
                 );
             }
         }
+    }
+}
+
+/// Turns that fail at capacity (ADR-212).
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    const AT_CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
+
+    fn overloaded() -> Value {
+        json!({ "message": AT_CAPACITY, "codexErrorInfo": "serverOverloaded" })
+    }
+
+    fn started(turn: &str) -> Value {
+        json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":turn}}})
+    }
+
+    fn error_notice() -> Value {
+        json!({"method":"error","params":{"threadId":"thread-1","willRetry":false,"error":overloaded()}})
+    }
+
+    fn failed(turn: &str) -> Value {
+        json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{
+            "id":turn,"status":"failed","durationMs":1_000,"error":overloaded()}}})
+    }
+
+    fn usage(total_output: u64) -> Value {
+        let breakdown = |output: u64| {
+            json!({"totalTokens": 100 + output, "inputTokens": 100, "cachedInputTokens": 0,
+                   "outputTokens": output, "reasoningOutputTokens": 0})
+        };
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","tokenUsage":{
+            "last": breakdown(10), "total": breakdown(total_output)}}})
+    }
+
+    fn completions(events: &[HarnessEvent]) -> Vec<(TurnStatus, Usage)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnCompleted { status, usage } => Some((*status, usage.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(events: &[HarnessEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_codex_s_capacity_code_counts_as_at_capacity() {
+        assert!(is_capacity_failure(&overloaded()));
+        assert!(is_capacity_failure(
+            &json!({"codexErrorInfo": {"serverOverloaded": {}}})
+        ));
+        assert!(!is_capacity_failure(
+            &json!({"message": AT_CAPACITY, "codexErrorInfo": null})
+        ));
+        assert!(!is_capacity_failure(
+            &json!({"codexErrorInfo": "usageLimitExceeded"})
+        ));
+    }
+
+    /// The failed attempt raises no failure row and no completion; the
+    /// replacement continues the same turn, whose usage and duration
+    /// include both attempts.
+    #[test]
+    fn a_retried_capacity_failure_continues_the_same_turn() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(true);
+        parser.push_value(&started("turn-1"));
+        parser.push_value(&usage(10));
+        assert!(
+            parser.push_value(&error_notice()).is_empty(),
+            "the notice waits for the turn's end"
+        );
+        let events = parser.push_value(&failed("turn-1"));
+        assert!(completions(&events).is_empty(), "{events:?}");
+        assert!(errors(&events).is_empty(), "{events:?}");
+        assert_eq!(parser.take_capacity_failure(), Some(overloaded()));
+        assert_eq!(parser.take_capacity_failure(), None, "taken once");
+        assert_eq!(parser.agent_state(), AgentState::Thinking);
+        assert_eq!(parser.turn_id(), None);
+
+        let events = parser.push_value(&started("turn-2"));
+        assert!(matches!(
+            &events[..],
+            [HarnessEvent::NativeTurnId { turn_id }] if turn_id == "turn-2"
+        ));
+        parser.push_value(&usage(20));
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-2","status":"completed","durationMs":500}}}));
+        let done = completions(&events);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, TurnStatus::Completed);
+        assert_eq!(done[0].1.output_tokens, 20, "both attempts' output");
+        assert_eq!(parser.last_turn().map(|turn| turn.duration_ms), Some(1_500));
+
+        // The next turn of the conversation starts from nothing again.
+        parser.push_value(&started("turn-3"));
+        parser.push_value(&usage(25));
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-3","status":"completed","durationMs":200}}}));
+        assert_eq!(completions(&events)[0].1.output_tokens, 5);
+        assert_eq!(parser.last_turn().map(|turn| turn.duration_ms), Some(200));
+    }
+
+    /// With no retry left (or after Stop), the failure reads as before:
+    /// one row with Codex's words, and a failed turn.
+    #[test]
+    fn a_capacity_failure_with_no_retry_left_fails_the_turn() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(false);
+        parser.push_value(&started("turn-1"));
+        assert!(parser.push_value(&error_notice()).is_empty());
+        let events = parser.push_value(&failed("turn-1"));
+        assert_eq!(errors(&events), vec![AT_CAPACITY.to_string()]);
+        let done = completions(&events);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, TurnStatus::Failed);
+        assert_eq!(parser.take_capacity_failure(), None);
+    }
+
+    /// Another failure is never retried, even while retries are allowed.
+    #[test]
+    fn other_failures_are_not_retried() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(true);
+        parser.push_value(&started("turn-1"));
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-1","status":"failed",
+            "error":{"message":"upstream failure","codexErrorInfo":null}}}}));
+        assert_eq!(errors(&events), vec!["upstream failure".to_string()]);
+        assert_eq!(completions(&events)[0].0, TurnStatus::Failed);
+        assert_eq!(parser.take_capacity_failure(), None);
+    }
+
+    /// A Stop during the backoff (or a retry Codex refused) ends the turn
+    /// with a completion that has no timing: the failed attempt's time still
+    /// counts.
+    #[test]
+    fn an_end_without_timing_keeps_the_failed_attempts_duration() {
+        for status in ["interrupted", "failed"] {
+            let mut parser = CodexParser::new();
+            parser.set_capacity_retry(true);
+            parser.push_value(&started("turn-1"));
+            parser.push_value(&failed("turn-1"));
+            assert!(parser.take_capacity_failure().is_some());
+            parser.set_capacity_retry(false);
+            let mut turn = json!({"id":"turn-1","status":status});
+            if status == "failed" {
+                turn["error"] = overloaded();
+            }
+            let events = parser.push_value(&json!({"method":"turn/completed","params":{
+                "threadId":"thread-1","turn":turn}}));
+            let done = completions(&events);
+            assert_eq!(done.len(), 1, "{status}: {events:?}");
+            assert_eq!(done[0].1.duration_ms, 1_000, "{status}");
+            assert_eq!(
+                parser.last_turn().map(|turn| turn.duration_ms),
+                Some(1_000),
+                "{status}"
+            );
+        }
+    }
+
+    /// A notice whose turn never completed (Codex exited first) is still
+    /// shown once, when the session asks for it.
+    #[test]
+    fn a_held_notice_is_shown_when_codex_stops_first() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(true);
+        parser.push_value(&started("turn-1"));
+        assert!(parser.push_value(&error_notice()).is_empty());
+        assert_eq!(
+            errors(&parser.take_held_notice()),
+            vec![AT_CAPACITY.to_string()]
+        );
+        assert!(parser.take_held_notice().is_empty(), "once");
+    }
+
+    /// A capacity notice the turn then survived is still reported, as it was
+    /// before notices were held.
+    #[test]
+    fn a_held_notice_is_reported_when_the_turn_ends_otherwise() {
+        let mut parser = CodexParser::new();
+        parser.set_capacity_retry(true);
+        parser.push_value(&started("turn-1"));
+        parser.push_value(&error_notice());
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted"}}}));
+        assert_eq!(errors(&events), vec![AT_CAPACITY.to_string()]);
+        assert_eq!(completions(&events)[0].0, TurnStatus::Interrupted);
     }
 }
