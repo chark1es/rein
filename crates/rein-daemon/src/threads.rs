@@ -38413,6 +38413,7 @@ mod tests {
         let reset_at = chrono::Utc::now() + chrono::Duration::minutes(5);
         let (harness, harness_events) = FakeHarness::new().with_event_injector();
         let (harness, completion) = harness.with_later_completion_gate();
+        let (harness, sends) = harness.with_send_count();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
         let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
@@ -38432,6 +38433,11 @@ mod tests {
             .send_message(&created.thread_id, "third".into(), Vec::new())
             .await
             .expect("queue third");
+        // The second prompt is on the session before its transport dies: the
+        // prompt is written after `send_message` returns.
+        tokio::time::timeout(Duration::from_secs(5), sends.wait_for(2))
+            .await
+            .expect("the second prompt reached the session");
 
         // The transport dies under the running turn; its pump is taken so the
         // test can await the end the completion causes.
@@ -67375,7 +67381,10 @@ mod tests {
             .await
             .expect("switch to Codex");
 
-        journal.fail_next_reads(1);
+        // The fresh session's compaction checkpoint reads the journal first
+        // (ADR-245) and goes without one when it cannot; the second failure
+        // is the history read itself.
+        journal.fail_next_reads(2);
         let failed = manager
             .send_message(&created.thread_id, "after switch".into(), Vec::new())
             .await
