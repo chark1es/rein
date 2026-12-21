@@ -36,8 +36,14 @@
 //! Interrupt writes a turn-scoped `turn/interrupt` request. Shutdown closes
 //! stdin, sends `SIGTERM` to the process group, waits five seconds, then
 //! `SIGKILL`s the group (ADR-021).
+//!
+//! # Capacity retries
+//!
+//! A turn Codex fails with `serverOverloaded` is retried on the same thread
+//! with empty input, up to five times with a 2–30 s backoff, inside the
+//! person's one turn (ADR-212, see `capacity`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,6 +65,7 @@ use crate::{
     SessionSpec, TransportCloseKind, TransportHealth, TurnReport, UserInput,
 };
 
+mod capacity;
 mod limit;
 mod protocol;
 mod subagents;
@@ -114,6 +121,7 @@ const REIN_ONLY_ENV: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct CodexHarness {
     install: Option<HarnessInstall>,
+    capacity: capacity::CapacityPolicy,
 }
 
 impl CodexHarness {
@@ -126,7 +134,16 @@ impl CodexHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
+            ..Self::default()
         }
+    }
+
+    /// The same adapter with another capacity retry policy, for the
+    /// fake-app-server tests, which run on Unix only.
+    #[cfg(all(test, unix))]
+    fn with_capacity_policy(mut self, policy: capacity::CapacityPolicy) -> Self {
+        self.capacity = policy;
+        self
     }
 }
 
@@ -269,6 +286,16 @@ impl Harness for CodexHarness {
         let approvals = Arc::new(Mutex::new(HashMap::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (raised_tx, raised_rx) = mpsc::channel(16);
+        let links = capacity::Links {
+            transport: transport.clone(),
+            stdin_tx: stdin_tx.clone(),
+            shared: shared.clone(),
+            interrupt_requested: interrupt_requested.clone(),
+            next_id: next_id.clone(),
+            raised: raised_tx.clone(),
+        };
         // `thread/sample` is Codex 0.165's (ADR-143); an older app-server
         // samples nothing and is never asked for its experimental API.
         let suggestions = spec.prompt_suggestions.clone().filter(|_| {
@@ -285,6 +312,11 @@ impl Harness for CodexHarness {
             stdin_tx.clone(),
             events_tx.clone(),
             suggestions.clone(),
+            Retries {
+                policy: self.capacity,
+                links,
+                raised: raised_rx,
+            },
         );
         let supervisor = transport::Supervisor {
             transport: transport.clone(),
@@ -308,7 +340,8 @@ impl Harness for CodexHarness {
             shared,
             transport,
             approvals,
-            next_id: AtomicU64::new(1),
+            next_id,
+            raised: raised_tx,
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
@@ -348,7 +381,11 @@ pub struct CodexSession {
     shared: Arc<Mutex<SharedState>>,
     transport: Transport,
     approvals: Approvals,
-    next_id: AtomicU64,
+    /// Request ids, shared with the reader's capacity retries.
+    next_id: Arc<AtomicU64>,
+    /// To the stdout reader, which writes a steer held for a capacity
+    /// retry's replacement turn (ADR-212).
+    raised: mpsc::Sender<capacity::Raised>,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -435,6 +472,19 @@ struct SharedState {
     /// Approvals rein answered since the stdout task last looked, so a
     /// subagent that asked reads as working again.
     answered_approvals: Vec<String>,
+    /// The running turn's `turn/start` settings with empty input, which a
+    /// capacity retry sends (ADR-212). Never the person's input itself;
+    /// cleared when the turn ends.
+    retry_params: Option<Value>,
+    /// Set while a capacity retry waits for its replacement turn; Stop wakes
+    /// it (ADR-212).
+    capacity_wake: Option<Arc<tokio::sync::Notify>>,
+    /// Steers sent while a capacity retry waited, for its replacement turn
+    /// (ADR-212).
+    held_steers: capacity::HeldSteers,
+    /// The native turn `send` started, which holds the person's message: the
+    /// rewind boundary, even after capacity retries added later turns.
+    sent_turn: Option<String>,
 }
 
 impl SharedState {
@@ -451,9 +501,32 @@ impl SharedState {
             turns: Vec::new(),
             child_turns: HashMap::new(),
             answered_approvals: Vec::new(),
+            retry_params: None,
+            capacity_wake: None,
+            held_steers: capacity::HeldSteers::default(),
+            sent_turn: None,
         }
     }
 }
+
+/// What the reader needs to retry a turn that failed at capacity.
+struct Retries {
+    policy: capacity::CapacityPolicy,
+    links: capacity::Links,
+    raised: mpsc::Receiver<capacity::Raised>,
+}
+
+/// One input to the stdout reader.
+enum Inbound<L> {
+    /// A line Codex printed.
+    Line(L),
+    /// What the session raised itself.
+    Raised(capacity::Raised),
+}
+
+/// How many ended root turns the reader remembers, to drop a repeat of one's
+/// `turn/completed` (ADR-212).
+const ENDED_TURNS: usize = 16;
 
 type RpcReply = Result<Value, (Option<i64>, String)>;
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<RpcReply>>>>;
@@ -1030,6 +1103,7 @@ impl HarnessSession for CodexSession {
             self.interrupt_requested.store(false, Ordering::SeqCst);
             shared.starting = true;
             shared.exit_limit = ExitLimit::Detect;
+            shared.retry_params = Some(capacity::retry_params(&params));
             std::mem::replace(&mut shared.state, AgentState::Thinking)
         };
         let result = match self.request("turn/start", params).await {
@@ -1038,6 +1112,7 @@ impl HarnessSession for CodexSession {
                 let mut shared = lock(&self.shared);
                 shared.starting = false;
                 shared.exit_limit = ExitLimit::Ignore;
+                shared.retry_params = None;
                 if shared.state == AgentState::Thinking {
                     shared.state = before;
                 }
@@ -1052,7 +1127,10 @@ impl HarnessSession for CodexSession {
             let owed = {
                 let mut shared = lock(&self.shared);
                 shared.turns.push(turn_id.to_string());
-                if shared.starting {
+                shared.sent_turn = Some(turn_id.to_string());
+                // A turn that already failed at capacity and waits for its
+                // retry is not running: the retry's turn will be (ADR-212).
+                if shared.starting && shared.capacity_wake.is_none() {
                     shared.starting = false;
                     shared.turn_id = Some(turn_id.to_string());
                     shared.state = AgentState::Thinking;
@@ -1068,9 +1146,17 @@ impl HarnessSession for CodexSession {
         Ok(())
     }
 
+    /// The native turn holding the last message rein sent: the one a rewind
+    /// to that message drops from. A capacity retry's replacement comes
+    /// later and is dropped with it (ADR-212). A resumed session that sent
+    /// nothing yet names its newest turn.
     fn provider_turn(&self) -> crate::ProviderTurn {
+        let state = lock(&self.shared);
         crate::ProviderTurn {
-            turn_id: lock(&self.shared).turns.last().cloned(),
+            turn_id: state
+                .sent_turn
+                .clone()
+                .or_else(|| state.turns.last().cloned()),
             ..crate::ProviderTurn::default()
         }
     }
@@ -1100,6 +1186,60 @@ impl HarnessSession for CodexSession {
         Ok(())
     }
 
+    /// A steer sent while a capacity retry waits for its replacement turn
+    /// (ADR-212) is held, in order, and pending at once (ADR-183): the wait
+    /// can be 30 s, and neither the session lock nor a Stop may wait on it.
+    /// It reaches the replacement when that starts, or is declined when the
+    /// turn ends without one. Any other steer goes to the running turn.
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: "session is shut down".into(),
+            });
+        }
+        let mut input = Some(input);
+        {
+            let mut state = lock(&self.shared);
+            if state.capacity_wake.is_some() || !state.held_steers.is_empty() {
+                if state.held_steers.is_closed() {
+                    return Err(HarnessError::NotSent {
+                        harness: self.kind,
+                        message: "codex app-server closed".into(),
+                    });
+                }
+                if let Some(input) = input.take() {
+                    state.held_steers.push(capacity::HeldSteer {
+                        tag: steer_id.to_owned(),
+                        input,
+                    });
+                }
+            }
+        }
+        if let Some(input) = input {
+            return self
+                .steer(input)
+                .await
+                .map(|()| crate::SteerWrite::Delivered);
+        }
+        // A replacement that started while this one was held takes it now.
+        if let Some(stdin_tx) = self.stdin_tx.clone() {
+            capacity::deliver_next(&capacity::Links {
+                transport: self.transport.clone(),
+                stdin_tx,
+                shared: self.shared.clone(),
+                interrupt_requested: self.interrupt_requested.clone(),
+                next_id: self.next_id.clone(),
+                raised: self.raised.clone(),
+            });
+        }
+        Ok(crate::SteerWrite::Pending)
+    }
+
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
         let sender = self.stdin_tx.as_ref()?.downgrade();
         let shared = self.shared.clone();
@@ -1114,9 +1254,13 @@ impl HarnessSession for CodexSession {
                     let state = lock(&shared);
                     let (Some(thread), Some(turn)) = (&state.session_id, &state.turn_id) else {
                         // A turn/start may still be in flight. Its response or started
-                        // notification will supply the target.
+                        // notification will supply the target. A capacity retry
+                        // still waiting is woken, and starts nothing (ADR-212).
                         if state.starting {
                             interrupt_requested.store(true, Ordering::SeqCst);
+                            if let Some(wake) = &state.capacity_wake {
+                                wake.notify_one();
+                            }
                         }
                         return Ok(());
                     };
@@ -1378,6 +1522,7 @@ fn spawn_stdout_reader(
     stdin_tx: mpsc::Sender<Vec<u8>>,
     events_tx: mpsc::Sender<HarnessEvent>,
     suggestions: Option<crate::PromptSuggestions>,
+    retries: Retries,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut subagents = subagents::CodexSubagentTracker::default();
@@ -1385,23 +1530,71 @@ fn spawn_stdout_reader(
         let mut stray = 0;
         let mut total_stray = 0_u64;
         let mut last_frame = tokio::time::Instant::now();
+        // Capacity retries of the running turn so far (ADR-212).
+        let mut capacity_attempts = 0_u32;
+        let Retries {
+            policy,
+            links,
+            raised: mut raised_rx,
+        } = retries;
+        // Root turns that ended, newest last: Codex repeating one's
+        // `turn/completed` must neither schedule a second retry nor end a
+        // later turn (ADR-212).
+        let mut ended_turns: VecDeque<String> = VecDeque::new();
+        // A root completion waiting for the answer to a steer being written
+        // to a capacity retry's replacement, which belongs to that turn.
+        let mut held_completion: Option<HarnessEvent> = None;
+        // Why stdout stopped, applied once what the turn still owes is out.
+        let mut close: Option<(TransportCloseKind, String)> = None;
         loop {
-            let read = tokio::select! {
+            let inbound = tokio::select! {
                 biased;
-                result = lines.next_line() => result,
+                result = lines.next_line() => Inbound::Line(result),
+                Some(raised) = raised_rx.recv() => Inbound::Raised(raised),
                 _ = transport.stdout_idle_after_exit(last_frame) => break,
+            };
+            let (read, synthetic) = match inbound {
+                Inbound::Line(read) => (read, false),
+                // Only a retry that ended without a replacement raises one:
+                // the root turn's own `turn/completed`, read like Codex's.
+                Inbound::Raised(capacity::Raised::Frame(frame)) => {
+                    (Ok(Some(frame.to_string())), true)
+                }
+                Inbound::Raised(capacity::Raised::SteerAnswered { tag, accepted }) => {
+                    let mut events: Vec<HarnessEvent> = {
+                        let mut state = lock(&shared);
+                        let retry_waits = state.capacity_wake.is_some();
+                        let mut events: Vec<HarnessEvent> = state
+                            .held_steers
+                            .answered(&tag, accepted, retry_waits)
+                            .into_iter()
+                            .collect();
+                        // The turn ended while this one was written: the
+                        // rest are declined, then its end goes out.
+                        if held_completion.is_some() && !state.held_steers.sending() {
+                            events.extend(state.held_steers.decline_unsent());
+                            events.extend(held_completion.take());
+                        }
+                        events
+                    };
+                    if publish(&events_tx, &interrupt_requested, &mut events).await {
+                        return;
+                    }
+                    capacity::deliver_next(&links);
+                    continue;
+                }
             };
             let line = match read {
                 Ok(Some(line)) => line,
                 Ok(None) => {
-                    transport.close(TransportCloseKind::Eof, "codex stdout closed".into());
+                    close = Some((TransportCloseKind::Eof, "codex stdout closed".into()));
                     break;
                 }
                 Err(error) => {
-                    transport.close(
+                    close = Some((
                         TransportCloseKind::Read,
                         format!("failed reading codex stdout: {error}"),
-                    );
+                    ));
                     break;
                 }
             };
@@ -1431,10 +1624,10 @@ fn spawn_stdout_reader(
                     );
                 }
                 if stray >= 100 {
-                    transport.close(
+                    close = Some((
                         TransportCloseKind::Read,
                         "Codex sent 100 consecutive lines without a JSON-RPC frame".into(),
-                    );
+                    ));
                     break;
                 }
                 continue;
@@ -1533,6 +1726,48 @@ fn spawn_stdout_reader(
                     .session_id()
                     .map(str::to_owned)
                     .or_else(|| lock(&shared).session_id.clone());
+                // The root turn's end, keyed on its native turn (ADR-212):
+                // a repeat of an ended turn's completion, or one that names
+                // no new turn while a retry waits, is dropped before the
+                // parser, so it schedules no second retry and never ends the
+                // replacement. A frame the session raised itself is the end.
+                let root_completion = (method == "turn/completed"
+                    && value["params"]["threadId"]
+                        .as_str()
+                        .is_none_or(|thread| Some(thread) == own.as_deref()))
+                .then(|| value["params"]["turn"]["id"].as_str().map(str::to_owned));
+                if let Some(turn) = &root_completion
+                    && !synthetic
+                {
+                    let stale = {
+                        let state = lock(&shared);
+                        match turn {
+                            Some(turn) => {
+                                ended_turns.contains(turn)
+                                    || (state.capacity_wake.is_some() && state.turns.contains(turn))
+                            }
+                            None => state.capacity_wake.is_some(),
+                        }
+                    };
+                    if stale {
+                        tracing::debug!(
+                            target: "rein_harness::codex",
+                            turn = turn.as_deref().unwrap_or_default(),
+                            "Ignoring a repeated turn/completed"
+                        );
+                        continue;
+                    }
+                }
+                // A root turn that fails at capacity continues on a retry
+                // while retries are left and nobody pressed Stop (ADR-212).
+                // A frame the session raised itself is a retry's end.
+                parser.set_capacity_retry(
+                    !synthetic
+                        && own.is_some()
+                        && capacity_attempts < policy.max_attempts
+                        && !interrupt_requested.load(Ordering::SeqCst)
+                        && lock(&shared).retry_params.is_some(),
+                );
                 let mut events = match subagents.route(own.as_deref(), &value, chrono::Utc::now()) {
                     subagents::Route::Child(mut events) => {
                         if let Some(thread) = value["params"]["threadId"].as_str() {
@@ -1555,10 +1790,53 @@ fn spawn_stdout_reader(
                     subagents::Route::Parent(views) => {
                         let mut events = parser.push_value(&value);
                         events.extend(views);
+                        if let Some(Some(turn)) = &root_completion
+                            && !ended_turns.contains(turn)
+                        {
+                            if ended_turns.len() == ENDED_TURNS {
+                                ended_turns.pop_front();
+                            }
+                            ended_turns.push_back(turn.clone());
+                        }
                         events
                     }
                 };
-                let owed = {
+                // The turn stays open: the failed attempt's own approvals
+                // are dead (a subagent's thread keeps working and asking),
+                // and the turn shows the retry it waits on.
+                let continuation = parser.take_capacity_failure().map(|failure| {
+                    capacity_attempts += 1;
+                    let delay = policy.delay(capacity_attempts);
+                    let mut withdrawn = Vec::new();
+                    lock(&approvals).retain(|id, pending| {
+                        let root = pending.params["threadId"]
+                            .as_str()
+                            .is_none_or(|thread| Some(thread) == own.as_deref());
+                        if root {
+                            withdrawn.push(id.clone());
+                        }
+                        !root
+                    });
+                    events.extend(
+                        withdrawn
+                            .into_iter()
+                            .map(|approval_id| HarnessEvent::ApprovalWithdrawn { approval_id }),
+                    );
+                    events.push(capacity::notice(
+                        &failure,
+                        capacity_attempts,
+                        &policy,
+                        delay,
+                    ));
+                    (failure, delay, Arc::new(tokio::sync::Notify::new()))
+                });
+                if events
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                {
+                    capacity_attempts = 0;
+                }
+                let (owed, declined, hold, replacement_started) = {
                     let mut state = lock(&shared);
                     if let Some(session_id) = parser.session_id() {
                         state.session_id = Some(session_id.to_string());
@@ -1567,12 +1845,29 @@ fn spawn_stdout_reader(
                         state.model = Some(model.to_string());
                     }
                     let mut owed = None;
-                    if events
+                    let mut declined = Vec::new();
+                    let mut hold = false;
+                    let mut replacement_started = false;
+                    if let Some((_, _, wake)) = &continuation {
+                        // Between the attempts the turn is starting, as in
+                        // `send`: a Stop now ends the wait, and the
+                        // replacement becomes the turn Stop and steer name.
+                        state.turn_id = None;
+                        state.starting = true;
+                        state.capacity_wake = Some(wake.clone());
+                    } else if events
                         .iter()
                         .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
                     {
                         state.turn_id = None;
                         state.starting = false;
+                        state.capacity_wake = None;
+                        state.retry_params = None;
+                        // Steers held for a replacement that never came are
+                        // declined; one being written holds the end until
+                        // Codex answers it (ADR-212).
+                        declined = state.held_steers.decline_unsent();
+                        hold = state.held_steers.sending();
                     } else if let Some(turn_id) = parser.turn_id() {
                         if state.starting && interrupt_requested.load(Ordering::SeqCst) {
                             owed = state
@@ -1582,6 +1877,15 @@ fn spawn_stdout_reader(
                         }
                         state.starting = false;
                         state.turn_id = Some(turn_id.to_owned());
+                        // A capacity retry's replacement started: it is one
+                        // of the conversation's provider turns, which a
+                        // revert can name.
+                        if state.capacity_wake.take().is_some() {
+                            if !state.turns.iter().any(|turn| turn == turn_id) {
+                                state.turns.push(turn_id.to_owned());
+                            }
+                            replacement_started = true;
+                        }
                     }
                     state.state = parser.agent_state();
                     for event in &events {
@@ -1603,15 +1907,49 @@ fn spawn_stdout_reader(
                     }
                     state.touched_paths = parser.touched_paths().to_vec();
                     state.last_turn = parser.last_turn().cloned();
-                    owed
+                    (owed, declined, hold, replacement_started)
                 };
                 if let Some((thread, turn)) = owed {
                     let _ = send_interrupt(&stdin_tx, &thread, &turn).await;
                 }
                 forget_finished_turn_approvals(&approvals, &events);
                 forget_withdrawn_approvals(&approvals, &events);
+                // A steer's receipt goes ahead of the completion it affects.
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                {
+                    if hold {
+                        held_completion = Some(events.remove(index));
+                    }
+                    events.splice(index..index, declined);
+                }
                 if publish(&events_tx, &interrupt_requested, &mut events).await {
                     return;
+                }
+                if replacement_started {
+                    capacity::deliver_next(&links);
+                }
+                if let Some((failure, delay, wake)) = continuation {
+                    let (thread_id, params) = {
+                        let state = lock(&shared);
+                        (state.session_id.clone(), state.retry_params.clone())
+                    };
+                    if let (Some(thread_id), Some(params)) = (thread_id.or(own), params) {
+                        capacity::spawn(
+                            links.clone(),
+                            capacity::Retry {
+                                delay,
+                                thread_id,
+                                failed_turn: value["params"]["turn"]["id"]
+                                    .as_str()
+                                    .map(str::to_owned),
+                                failure,
+                                params,
+                                wake,
+                            },
+                        );
+                    }
                 }
                 // A turn the person stopped is not one to predict from:
                 // `publish` marks it interrupted when a stop was asked for.
@@ -1646,6 +1984,17 @@ fn spawn_stdout_reader(
             if value.get("id").is_some() {
                 resolve_response(&transport.pending, &value);
             }
+        }
+        // Stdout ended: what the turn still owes goes out before the close
+        // is reported. A capacity notice whose turn never completed is shown
+        // as it would have been, and steers held for a replacement that can
+        // no longer start are declined (ADR-212).
+        let mut events = parser.take_held_notice();
+        events.extend(lock(&shared).held_steers.close());
+        events.extend(held_completion.take());
+        let _ = publish(&events_tx, &interrupt_requested, &mut events).await;
+        if let Some((kind, message)) = close {
+            transport.close(kind, message);
         }
     })
 }
@@ -2423,7 +2772,8 @@ mod tests {
             })),
             transport: Transport::default(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
+            raised: mpsc::channel(1).0,
             first_attachments: Vec::new(),
             first_send: false,
             closed: false,
@@ -3346,3 +3696,627 @@ done
 
 #[cfg(all(test, unix))]
 mod transport_tests;
+
+/// Capacity retries against a fake app-server (ADR-212).
+#[cfg(all(test, unix))]
+mod capacity_session_tests {
+    use super::*;
+    use crate::SteerWrite;
+    use std::time::Duration;
+
+    /// The fake's script. The person's turn (`turn-1`) runs `@FIRST@`, by
+    /// default a failure at capacity with both signals: the `error` notice
+    /// and the failed `turn/completed`. Each retry (a `turn/start` with empty
+    /// input) runs `@RETRY@` as `turn-<n>`, answering with `ok` or `refuse`.
+    /// A steer is answered, then runs `@STEER@`; `$s` counts steers.
+    const SCRIPT: &str = r#"#!/bin/sh
+cap='{"message":"Selected model is at capacity. Please try a different model.","codexErrorInfo":"serverOverloaded"}'
+plain='{"message":"upstream failure","codexErrorInfo":null}'
+start() {
+  printf '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"%s"}}}\n' "$1"
+}
+notice() {
+  printf '{"method":"error","params":{"threadId":"thread-1","turnId":"%s","willRetry":false,"error":%s}}\n' "$1" "$cap"
+}
+failed() {
+  printf '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"%s","status":"failed","durationMs":1000,"error":%s}}}\n' "$1" "$2"
+}
+fail() {
+  start "$1"; notice "$1"; failed "$1" "$cap"
+}
+completed() {
+  printf '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"%s","status":"completed"}}}\n' "$1"
+}
+finish() {
+  printf '{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"%s","itemId":"m-%s","delta":"done"}}\n' "$1" "$1"
+  completed "$1"
+}
+approvals() {
+  printf '{"id":"ap-root","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"%s","itemId":"cmd-root","command":"ls"}}\n' "$1"
+  printf '{"id":"ap-child","method":"item/commandExecution/requestApproval","params":{"threadId":"child-1","turnId":"child-turn","itemId":"cmd-child","command":"ls"}}\n'
+}
+ok() {
+  printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$1"
+}
+refuse() {
+  printf '{"id":%s,"error":{"code":-32603,"message":"rejected the request with detail"}}\n' "$id"
+}
+n=1
+s=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "@LOG@"
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"thread-1","model":"gpt-6.1"}}}\n' "$id" ;;
+    *'"method":"model/list"'*)
+      printf '{"id":%s,"result":{"data":[]}}\n' "$id" ;;
+    *'"method":"config/read"'*)
+      printf '{"id":%s,"result":{"config":{}}}\n' "$id" ;;
+    *'"method":"turn/interrupt"'*)
+      printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"turn/steer"'*)
+      s=$((s+1))
+      printf '{"id":%s,"result":{"turnId":"turn-%s"}}\n' "$id" "$n"
+      @STEER@ ;;
+    *'"method":"turn/start"'*'"input":[]'*)
+      n=$((n+1))
+      @RETRY@ ;;
+    *'"method":"turn/start"'*)
+      ok turn-1
+      @FIRST@ ;;
+  esac
+done
+"#;
+
+    /// A retry the replacement turn completes.
+    const RETRY_COMPLETES: &str = r#"ok "turn-$n"; start "turn-$n"; finish "turn-$n""#;
+    /// A retry whose replacement keeps running.
+    const RETRY_RUNS: &str = r#"ok "turn-$n"; start "turn-$n""#;
+
+    struct Fake {
+        _workspace: tempfile::TempDir,
+        log: PathBuf,
+        session: Box<dyn crate::HarnessSession>,
+        events: BoxStream<'static, HarnessEvent>,
+    }
+
+    impl Fake {
+        async fn start(retry: &str, steer: &str, base: Duration) -> Self {
+            Self::with_first("fail turn-1", retry, steer, base).await
+        }
+
+        async fn with_first(first: &str, retry: &str, steer: &str, base: Duration) -> Self {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let log = workspace.path().join("frames.log");
+            let path = workspace.path().join("codex");
+            let script = SCRIPT
+                .replace("@LOG@", &log.display().to_string())
+                .replace("@FIRST@", first)
+                .replace("@RETRY@", retry)
+                .replace("@STEER@", steer);
+            crate::test_scripts::write_script(&path, &script);
+            let harness = CodexHarness::with_install(HarnessInstall {
+                path,
+                version: "0.0.0-fake".into(),
+            })
+            .with_capacity_policy(capacity::CapacityPolicy {
+                max_attempts: 5,
+                base,
+                cap: base * 4,
+            });
+            let mut spec = crate::test_spec();
+            spec.workspace = workspace.path().to_path_buf();
+            spec.model = "gpt-6.1".into();
+            spec.mcp_endpoint = None;
+            let mut session = harness.start_session(spec).await.expect("start");
+            let events = session.events();
+            session
+                .send(UserInput {
+                    text: "hi".into(),
+                    attachments: Vec::new(),
+                })
+                .await
+                .expect("send");
+            Self {
+                _workspace: workspace,
+                log,
+                session,
+                events,
+            }
+        }
+
+        /// Events up to and including the turn's completion, then whatever
+        /// follows within a short grace.
+        async fn until_completed(&mut self) -> Vec<HarnessEvent> {
+            let mut seen = self
+                .until(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                .await;
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(300), self.events.next()).await
+            {
+                seen.push(event);
+            }
+            seen
+        }
+
+        async fn until_retry(&mut self) -> Vec<HarnessEvent> {
+            self.until(|event| matches!(event, HarnessEvent::ProviderRetry { .. }))
+                .await
+        }
+
+        /// Events up to and including the first that `done` accepts.
+        async fn until(&mut self, done: impl Fn(&HarnessEvent) -> bool) -> Vec<HarnessEvent> {
+            let mut seen = Vec::new();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(15), self.events.next())
+                    .await
+                    .unwrap_or_else(|_| panic!("the awaited event in time: {seen:?}"))
+                    .unwrap_or_else(|| panic!("the stream stays open: {seen:?}"));
+                let last = done(&event);
+                seen.push(event);
+                if last {
+                    return seen;
+                }
+            }
+        }
+
+        fn turn_starts(&self) -> Vec<Value> {
+            self.frames("turn/start")
+        }
+
+        fn frames(&self, method: &str) -> Vec<Value> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|frame| frame["method"] == method)
+                .collect()
+        }
+
+        /// A steer the daemon tags, as it does for every steer, which must
+        /// return at once.
+        async fn steer(&mut self, text: &str, tag: &str) -> SteerWrite {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                self.session.steer_tagged(
+                    UserInput {
+                        text: text.into(),
+                        attachments: Vec::new(),
+                    },
+                    tag,
+                ),
+            )
+            .await
+            .expect("a steer never waits for the retry")
+            .expect("the steer is taken")
+        }
+
+        async fn stop(&mut self) {
+            tokio::time::timeout(Duration::from_secs(1), self.session.interrupt())
+                .await
+                .expect("Stop returns at once")
+                .expect("Stop is accepted");
+        }
+    }
+
+    fn completions(events: &[HarnessEvent]) -> Vec<TurnStatus> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnCompleted { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completed_duration(events: &[HarnessEvent]) -> Option<u64> {
+        events.iter().find_map(|event| match event {
+            HarnessEvent::TurnCompleted { usage, .. } => Some(usage.duration_ms),
+            _ => None,
+        })
+    }
+
+    fn retries(events: &[HarnessEvent]) -> Vec<(Option<u32>, Option<u32>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ProviderRetry {
+                    attempt,
+                    max_attempts,
+                    ..
+                } => Some((*attempt, *max_attempts)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn error_messages(events: &[HarnessEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(events: &[HarnessEvent]) -> usize {
+        error_messages(events).len()
+    }
+
+    fn native_turns(events: &[HarnessEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::NativeTurnId { turn_id } => Some(turn_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Each steer receipt, in order, and whether it came before the turn's
+    /// completion.
+    fn receipts(events: &[HarnessEvent]) -> Vec<(String, bool, bool)> {
+        let end = events
+            .iter()
+            .position(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            .unwrap_or(usize::MAX);
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                HarnessEvent::SteerReceipt { steer_id, accepted } => {
+                    Some((steer_id.clone(), *accepted, index < end))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One failed attempt, one empty-input retry that works: the person
+    /// sees one completed turn and no failure, and the message is sent once.
+    #[tokio::test]
+    async fn a_turn_at_capacity_is_retried_with_empty_input_and_completes_once() {
+        let mut fake = Fake::start(RETRY_COMPLETES, ":", Duration::from_millis(10)).await;
+        let events = fake.until_completed().await;
+        assert_eq!(completions(&events), vec![TurnStatus::Completed]);
+        assert_eq!(errors(&events), 0, "{events:?}");
+        assert_eq!(retries(&events), vec![(Some(1), Some(5))]);
+        assert_eq!(native_turns(&events), vec!["turn-1", "turn-2"]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::TextDelta { text } if text == "done"))
+        );
+        assert_eq!(completed_duration(&events), Some(1_000), "both attempts");
+
+        let starts = fake.turn_starts();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_ne!(starts[0]["params"]["input"], json!([]));
+        assert_eq!(starts[1]["params"]["input"], json!([]));
+        assert_eq!(starts[1]["params"]["threadId"], "thread-1");
+        assert_eq!(starts[1]["params"]["model"], starts[0]["params"]["model"]);
+        // The rewind boundary is the turn that holds the person's message;
+        // a revert to it drops the replacement too. (A fork names the
+        // replacement through its `NativeTurnId`, checked above.)
+        assert_eq!(
+            fake.session.provider_turn().turn_id.as_deref(),
+            Some("turn-1")
+        );
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Either overload signal alone is enough: the `error` notice before a
+    /// failed completion that names some other error, or the failed
+    /// completion with no notice.
+    #[tokio::test]
+    async fn each_overload_signal_alone_starts_a_retry() {
+        for first in [
+            r#"start turn-1; notice turn-1; failed turn-1 "$plain""#,
+            r#"start turn-1; failed turn-1 "$cap""#,
+        ] {
+            let mut fake =
+                Fake::with_first(first, RETRY_COMPLETES, ":", Duration::from_millis(10)).await;
+            let events = fake.until_completed().await;
+            assert_eq!(retries(&events), vec![(Some(1), Some(5))], "{first}");
+            assert_eq!(completions(&events), vec![TurnStatus::Completed], "{first}");
+            assert_eq!(errors(&events), 0, "{first}: {events:?}");
+            assert_eq!(fake.turn_starts().len(), 2, "{first}");
+            let _ = fake.session.shutdown().await;
+        }
+    }
+
+    /// Five retries at most; then the turn fails with Codex's own words.
+    #[tokio::test]
+    async fn capacity_retries_end_after_five_with_the_failure() {
+        let mut fake = Fake::start(
+            r#"ok "turn-$n"; fail "turn-$n""#,
+            ":",
+            Duration::from_millis(5),
+        )
+        .await;
+        let events = fake.until_completed().await;
+        assert_eq!(
+            retries(&events),
+            (1..=5).map(|n| (Some(n), Some(5))).collect::<Vec<_>>()
+        );
+        assert_eq!(completions(&events), vec![TurnStatus::Failed]);
+        let messages = error_messages(&events);
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(messages[0].contains("at capacity"), "{messages:?}");
+        assert_eq!(fake.turn_starts().len(), 6);
+        assert_eq!(completed_duration(&events), Some(6_000), "every attempt");
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Codex repeating the failed completion while the retry waits schedules
+    /// no second retry and never ends the replacement (t3code #25611).
+    #[tokio::test]
+    async fn a_repeated_failed_completion_schedules_one_retry() {
+        let mut fake = Fake::with_first(
+            r#"fail turn-1; failed turn-1 "$cap""#,
+            RETRY_COMPLETES,
+            ":",
+            Duration::from_millis(200),
+        )
+        .await;
+        let events = fake.until_completed().await;
+        assert_eq!(retries(&events), vec![(Some(1), Some(5))], "{events:?}");
+        assert_eq!(completions(&events), vec![TurnStatus::Completed]);
+        assert_eq!(errors(&events), 0, "{events:?}");
+        // Let a second retry, if one had been scheduled, start.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(fake.turn_starts().len(), 2);
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// A repeated completion of a turn that already ended is not a second
+    /// end of the person's turn.
+    #[tokio::test]
+    async fn a_repeated_completion_ends_the_turn_once() {
+        let mut fake = Fake::with_first(
+            "start turn-1; finish turn-1; completed turn-1",
+            ":",
+            ":",
+            Duration::from_millis(10),
+        )
+        .await;
+        let events = fake.until_completed().await;
+        assert_eq!(
+            completions(&events),
+            vec![TurnStatus::Completed],
+            "{events:?}"
+        );
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Stop during the backoff ends the turn at once and starts nothing; the
+    /// failed attempt's time still counts.
+    #[tokio::test]
+    async fn stop_during_the_backoff_starts_no_retry() {
+        let mut fake = Fake::start(RETRY_COMPLETES, ":", Duration::from_secs(20)).await;
+        fake.until_retry().await;
+        fake.stop().await;
+        let started = tokio::time::Instant::now();
+        let events = fake.until_completed().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "Stop ended the wait"
+        );
+        assert_eq!(completions(&events), vec![TurnStatus::Interrupted]);
+        assert_eq!(errors(&events), 0, "{events:?}");
+        assert_eq!(completed_duration(&events), Some(1_000));
+        assert_eq!(
+            fake.session.last_turn().map(|turn| turn.duration_ms),
+            Some(1_000)
+        );
+        assert_eq!(fake.turn_starts().len(), 1, "no retry was started");
+        // Nothing is running, so a steer now is declined.
+        assert!(matches!(
+            fake.session
+                .steer(UserInput {
+                    text: "late".into(),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(HarnessError::Unsupported { .. })
+        ));
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// A retry Codex refuses fails the turn with the capacity failure, once,
+    /// never Codex's words about the refused request.
+    #[tokio::test]
+    async fn a_refused_retry_fails_the_turn_with_the_capacity_failure() {
+        let mut fake = Fake::start("refuse", ":", Duration::from_millis(10)).await;
+        let events = fake.until_completed().await;
+        assert_eq!(retries(&events), vec![(Some(1), Some(5))]);
+        assert_eq!(completions(&events), vec![TurnStatus::Failed]);
+        let messages = error_messages(&events);
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(messages[0].contains("at capacity"), "{messages:?}");
+        assert!(!messages[0].contains("rejected"), "{messages:?}");
+        assert_eq!(completed_duration(&events), Some(1_000));
+        assert_eq!(fake.turn_starts().len(), 2);
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Steers sent while the retry waits are pending at once, then reach the
+    /// replacement turn in order, each answered ahead of the turn's end.
+    #[tokio::test]
+    async fn steers_during_the_backoff_reach_the_replacement_in_order() {
+        let mut fake = Fake::start(
+            RETRY_RUNS,
+            r#"if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#,
+            Duration::from_millis(300),
+        )
+        .await;
+        fake.until_retry().await;
+        assert_eq!(fake.steer("first", "qm_1").await, SteerWrite::Pending);
+        assert_eq!(fake.steer("second", "qm_2").await, SteerWrite::Pending);
+        let events = fake.until_completed().await;
+        assert_eq!(completions(&events), vec![TurnStatus::Completed]);
+        assert_eq!(
+            receipts(&events),
+            vec![
+                ("qm_1".to_owned(), true, true),
+                ("qm_2".to_owned(), true, true)
+            ],
+            "{events:?}"
+        );
+        let steers = fake.frames("turn/steer");
+        assert_eq!(steers.len(), 2, "{steers:?}");
+        for (steer, text) in steers.iter().zip(["first", "second"]) {
+            assert_eq!(steer["params"]["expectedTurnId"], "turn-2");
+            assert_eq!(steer["params"]["input"][0]["text"], text, "{steer}");
+        }
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// A replacement that ends while a held steer is being written: the
+    /// steer's answer still goes out before the end.
+    #[tokio::test]
+    async fn a_steer_answered_after_the_replacement_ended_comes_first() {
+        let mut fake = Fake::start(
+            RETRY_RUNS,
+            r#"finish "turn-$n""#,
+            Duration::from_millis(300),
+        )
+        .await;
+        fake.until_retry().await;
+        assert_eq!(fake.steer("also this", "qm_1").await, SteerWrite::Pending);
+        let events = fake.until_completed().await;
+        assert_eq!(completions(&events), vec![TurnStatus::Completed]);
+        assert_eq!(receipts(&events), vec![("qm_1".to_owned(), true, true)]);
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Steer then Stop during a 30 s backoff, as one connection sends them:
+    /// the steer returns at once (the daemon's session lock is never held
+    /// for the wait), Stop ends the turn, no replacement starts, and the
+    /// steer is declined ahead of the turn's end.
+    #[tokio::test]
+    async fn steer_then_stop_during_a_long_backoff_declines_the_steer() {
+        let mut fake = Fake::start(RETRY_COMPLETES, ":", Duration::from_secs(30)).await;
+        fake.until_retry().await;
+        assert_eq!(fake.steer("also this", "qm_1").await, SteerWrite::Pending);
+        fake.stop().await;
+        let events = fake.until_completed().await;
+        assert_eq!(completions(&events), vec![TurnStatus::Interrupted]);
+        assert_eq!(receipts(&events), vec![("qm_1".to_owned(), false, true)]);
+        assert_eq!(fake.turn_starts().len(), 1, "no replacement started");
+        assert!(fake.frames("turn/steer").is_empty());
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Codex exiting during the backoff declines the held steer before the
+    /// close is reported.
+    #[tokio::test]
+    async fn a_steer_held_when_codex_exits_is_declined() {
+        let mut fake = Fake::with_first(
+            "fail turn-1; sleep 2; exit 0",
+            RETRY_COMPLETES,
+            ":",
+            Duration::from_secs(20),
+        )
+        .await;
+        fake.until_retry().await;
+        assert_eq!(fake.steer("also this", "qm_1").await, SteerWrite::Pending);
+        let events = fake
+            .until(|event| matches!(event, HarnessEvent::TransportClosed { .. }))
+            .await;
+        assert_eq!(receipts(&events), vec![("qm_1".to_owned(), false, true)]);
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Codex exiting between a capacity notice and its turn's end: the
+    /// notice is still shown.
+    #[tokio::test]
+    async fn a_capacity_notice_is_shown_when_codex_exits_before_the_end() {
+        let mut fake = Fake::with_first(
+            "start turn-1; notice turn-1; exit 0",
+            ":",
+            ":",
+            Duration::from_millis(10),
+        )
+        .await;
+        let events = fake
+            .until(|event| matches!(event, HarnessEvent::TransportClosed { .. }))
+            .await;
+        let messages = error_messages(&events);
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(messages[0].contains("at capacity"), "{messages:?}");
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// The failed attempt's own approval is withdrawn and can no longer be
+    /// answered; a subagent's keeps its card.
+    #[tokio::test]
+    async fn a_capacity_failure_withdraws_only_the_root_approvals() {
+        let mut fake = Fake::with_first(
+            "start turn-1; approvals turn-1; notice turn-1; failed turn-1 \"$cap\"",
+            RETRY_COMPLETES,
+            ":",
+            Duration::from_secs(20),
+        )
+        .await;
+        let events = fake.until_retry().await;
+        let requested: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requested, vec!["cmd-root", "cmd-child"], "{events:?}");
+        let withdrawn: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, vec!["cmd-root"]);
+        assert!(matches!(
+            fake.session
+                .respond_approval("cmd-root", ApprovalDecision::Approve, None)
+                .await,
+            Err(HarnessError::Unsupported { .. })
+        ));
+        fake.session
+            .respond_approval("cmd-child", ApprovalDecision::Approve, None)
+            .await
+            .expect("the subagent's approval is still answerable");
+        fake.stop().await;
+        let _ = fake.session.shutdown().await;
+    }
+
+    /// Once the retry started, Stop names the replacement, not the failed turn.
+    #[tokio::test]
+    async fn stop_after_the_retry_started_names_the_replacement() {
+        let mut fake = Fake::start(RETRY_RUNS, ":", Duration::from_millis(300)).await;
+        fake.until_retry().await;
+        // Wait for the replacement to be running, then stop it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while fake.turn_starts().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "the retry started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fake.session.interrupt().await.expect("Stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let interrupts = fake.frames("turn/interrupt");
+            if let Some(frame) = interrupts.last() {
+                assert_eq!(frame["params"]["turnId"], "turn-2");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "Stop was sent");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fake.session.shutdown().await;
+    }
+}
