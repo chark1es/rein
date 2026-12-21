@@ -264,6 +264,9 @@ impl Inner {
             }
             if self.checkpoints_on() {
                 record.compaction.owed = Some(ended.clone());
+                // Named on the row too (saved with this record's append), so
+                // a restart before the next plain message still owes it.
+                record.meta.instructions.checkpoint_owed = Some(ended.id.clone());
             }
             let inner = Arc::clone(self);
             let handle = handle.clone();
@@ -427,6 +430,7 @@ impl Inner {
         };
         record.compaction.pending_trigger = None;
         record.compaction.owed = None;
+        record.meta.instructions.checkpoint_owed = None;
         record.compaction.running = None;
         record.compaction.last_id = Some(fresh.id.clone());
         let mut announced = false;
@@ -462,6 +466,12 @@ impl Inner {
             {
                 record.compaction.owed = None;
             }
+            if record.meta.instructions.checkpoint_owed.as_deref() == Some(mark.id.as_str()) {
+                record.meta.instructions.checkpoint_owed = None;
+                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(%error, thread = %record.meta.thread_id, "could not record a delivered checkpoint");
+                }
+            }
             return;
         }
         let Some(fresh) = record
@@ -479,6 +489,63 @@ impl Inner {
             .await
         {
             tracing::warn!(%error, thread = %record.meta.thread_id, "could not record a compaction");
+        }
+    }
+}
+
+impl Inner {
+    /// A checkpoint the row says is owed but this daemon does not hold (it
+    /// restarted after the compaction): read back from the journal (ADR-245).
+    /// The record must still be this thread's latest visible one; anything
+    /// else (a later compaction, a rewind, a record that is gone) means the
+    /// debt is moot, and the row forgets it. A record whose checkpoint was
+    /// not built before the restart is built now.
+    pub(super) async fn restore_owed_checkpoint(&self, handle: &ThreadHandle) {
+        let (thread_id, id) = {
+            let record = handle.lock().await;
+            match (
+                record.compaction.owed.is_none(),
+                record.meta.instructions.checkpoint_owed.clone(),
+            ) {
+                (true, Some(id)) => (record.meta.thread_id.clone(), id),
+                _ => return,
+            }
+        };
+        let latest = match self.journal.read_wire_since(&thread_id, 0).await {
+            Ok(events) => visible_records(&events).pop(),
+            Err(error) => {
+                // Kept on the row for the next message to try again.
+                tracing::warn!(%error, thread = %thread_id, "could not read an owed checkpoint");
+                return;
+            }
+        };
+        let mut found = latest.filter(|record| {
+            record.id == id
+                && record.owner == CompactionOwner::Harness
+                && record.status == CompactionStatus::Completed
+        });
+        if let Some(owed) = found.as_mut()
+            && owed.checkpoint.is_none()
+            && let Some((checkpoint, covers, _)) = self.build_checkpoint(handle, &owed.id).await
+        {
+            owed.checkpoint = Some(checkpoint);
+            owed.covers = Some(covers);
+        }
+        let mut record = handle.lock().await;
+        if record.closed
+            || record.compaction.owed.is_some()
+            || record.meta.instructions.checkpoint_owed.as_deref() != Some(id.as_str())
+        {
+            return;
+        }
+        match found {
+            Some(owed) => record.compaction.owed = Some(owed),
+            None => {
+                record.meta.instructions.checkpoint_owed = None;
+                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(%error, thread = %thread_id, "could not forget a moot checkpoint");
+                }
+            }
         }
     }
 }

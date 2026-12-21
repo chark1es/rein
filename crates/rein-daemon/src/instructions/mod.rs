@@ -91,6 +91,12 @@ pub struct InstructionDelivery {
     /// only what it was shown (ADR-243). `None` for one from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_since: Option<chrono::DateTime<Utc>>,
+    /// The harness compaction whose checkpoint the next plain message still
+    /// owes this conversation (ADR-245), by record id. Kept on the row so a
+    /// daemon restart reads the record back from the journal instead of
+    /// forgetting it; cleared with the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_owed: Option<String>,
 }
 
 /// An update sent within one session.

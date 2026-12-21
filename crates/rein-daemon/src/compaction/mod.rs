@@ -46,10 +46,10 @@ pub fn new_id() -> String {
 /// What one thread knows about its compactions while it is loaded.
 ///
 /// Records themselves are journal events; this only holds what the next
-/// message needs. A daemon restart forgets a checkpoint still owed after a
-/// native compaction (the conversation keeps the harness's own summary); a
-/// rein fresh session rebuilds its checkpoint from the journal whenever it is
-/// owed, so it survives one.
+/// message needs. A checkpoint still owed after a native compaction is also
+/// named on the thread row (`InstructionDelivery::checkpoint_owed`), so a
+/// daemon restart reads it back from the journal; a rein fresh session
+/// rebuilds its checkpoint from the journal whenever it is owed.
 #[derive(Clone, Debug, Default)]
 pub struct ThreadCompaction {
     /// The harness compaction running now.

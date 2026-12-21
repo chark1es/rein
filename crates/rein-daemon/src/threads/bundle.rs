@@ -178,6 +178,9 @@ pub(super) fn forked_delivery(source: &InstructionDelivery) -> InstructionDelive
     InstructionDelivery {
         launch_fp: None,
         update_sent: None,
+        // The source's own journal holds the record, and the fork's first
+        // compaction supersedes it (ADR-245).
+        checkpoint_owed: None,
         ..source.clone()
     }
 }

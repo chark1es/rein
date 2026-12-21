@@ -206,8 +206,11 @@ Codex's native set is re-sent by its adapter on the first turn after any compact
 - A switch clears the stored resume id, so switching A→B→A starts a fresh conversation on A
   ([provider-switch.md](provider-switch.md)).
 - Records are journal events and survive a restart. A checkpoint still owed after a harness
-  compaction is held in memory and is not sent after a restart (the conversation keeps the harness's
-  own summary). A rein fresh session builds its checkpoint from the journal whenever it is owed.
+  compaction is also named on the thread row (`InstructionDelivery::checkpoint_owed`), so after a
+  restart the next plain message reads the record back from the journal and still carries it (once;
+  a record whose checkpoint was not built before the restart is built then). A record that is no
+  longer the thread's latest visible one (a later compaction, a rewind) is forgotten instead. A rein
+  fresh session builds its checkpoint from the journal whenever it is owed.
 
 ## Timeline
 

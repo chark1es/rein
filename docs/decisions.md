@@ -18390,17 +18390,28 @@ channel-less session could also lose the `<rein_instructions>` it got in a user 
   refused while the thread works.
 - Rewind hides records whose checkpoint reaches past the rewound message and drops a checkpoint still
   owed. A switch already clears the resume id (DL-45); a regression test covers A→B→A.
+- **Context full on Claude Code compacts in place first** (DESIGN §5.1): a `prompt_too_long` or
+  `blocking_limit` refusal sends `/compact` on the same session (trigger `overflow`), and once the
+  harness reports the compaction completed and its turn ends, the refused prompt goes again there,
+  on the same turn. A failed compaction, a turn that ends without one, 120 seconds without an end
+  (the hung session is shut down) or a second refusal of the same prompt falls back to the ADR-177
+  fresh session; a Stop ends the turn interrupted. Only sessions that answer
+  `HarnessSession::compacts_on_overflow` are asked (Claude Code's).
+- **A checkpoint owed after a harness compaction is named on the thread row**
+  (`InstructionDelivery::checkpoint_owed`, cleared with the conversation), so after a daemon restart
+  the next plain message reads the record back from the journal and still carries it, once. A record
+  that is no longer the thread's latest visible one is forgotten.
 
 **Consequences.** The timeline shows every compaction with its counts and, on demand, the summary
 and the checkpoint. A Codex conversation, whose summary is opaque, gets back the rules and failing
 commands its summary may have lost. A typed `/compact` on Codex and OpenCode now compacts instead of
-reaching the model as text. A checkpoint owed after a harness compaction is held in memory and is not
-sent after a daemon restart; rein fresh sessions rebuild theirs from the journal. Every fresh-session
-handoff now reads the journal once more and asks git three short questions (bounded at 2 s each).
-Not built: the native `/compact` tried first on Claude Code's `prompt_too_long` with a 120-second
-deadline (a full context goes straight to the fresh session, now with the checkpoint), and the journal
-search behind `rein__thread_search` and `rein__thread_read {entries}` that the recall hint names
-(WP07). `docs/compaction.md`.
+reaching the model as text. A checkpoint owed after a harness compaction survives a daemon restart;
+rein fresh sessions rebuild theirs from the journal. Every fresh-session handoff now reads the
+journal once more and asks git three short questions (bounded at 2 s each). A full Claude Code
+context usually keeps its session (and the conversation's prompt cache) instead of starting a fresh
+one; a refused prompt can wait up to 120 s for the compaction before the fresh session, and its
+retry gets memory only if the turn's memory deadline has not passed. The journal search behind
+`rein__thread_search` and `rein__thread_read {entries}` is ADR-246. `docs/compaction.md`.
 
 ## ADR-246: In-thread recall: a per-thread journal index behind thread_search and thread_read entries, and a one-time memory nudge
 

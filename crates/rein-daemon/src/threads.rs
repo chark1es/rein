@@ -11212,6 +11212,7 @@ impl ThreadManager {
         record.suggested_prompt = None;
         // A checkpoint still owed describes the cut conversation (ADR-245).
         record.compaction.owed = None;
+        record.meta.instructions.checkpoint_owed = None;
         record.compaction.fresh = None;
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
@@ -23175,6 +23176,11 @@ impl Inner {
             }
             _ => None,
         };
+        // A checkpoint a daemon restart left owed (ADR-245) is read back
+        // from the journal before the bundle's slots are filled.
+        if self.checkpoints_on() && bundle::is_plain(&dispatch.original_text()) {
+            self.restore_owed_checkpoint(&handle).await;
+        }
         // A complete pre-turn checkpoint covers every tracked file, including
         // ones a shell command changes without a tool call naming them. It is
         // captured before the prompt reaches the agent, so "revert files too"
@@ -29614,6 +29620,7 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
     mod context;
     mod extras;
     mod goals;
