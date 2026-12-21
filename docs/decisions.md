@@ -15683,6 +15683,96 @@ against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #3710
 - Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
   Terminal.app.
 
+## ADR-207: Reading Changes never takes git's index lock; daemon git never starts auto gc
+
+**Status:** Accepted. Amends ADR-099 (read-only git) and ADR-114 (git status reads).
+
+Porcelain `git diff` against the working tree refreshes stat-dirty entries and saves that refresh
+to `.git/index` under `index.lock`, even with `GIT_OPTIONAL_LOCKS=0` (checked against git 2.47:
+after `touch` on tracked files, `git diff --name-status` and `git diff HEAD --name-status` gave the
+index a new inode; `diff-files`, `diff-index`, `diff --cached` and `status` did not). The thread's
+Git status, the commit-message input and the review pane's branch diff all ran it, so opening them
+while an agent ran `git add` or `git commit` could make the agent's git fail with "Another git
+process seems to be running" after any touch-without-change (a formatter no-op, a stash and pop, a
+branch switch and back). t3code #35770, #14718, #49875, #21341, #41200, #49648.
+
+- **Working-tree reads are plumbing through a private index.** `diff-files` and
+  `diff-index <commit>` never write, but against a stat-stale index they list every touched file.
+  So each read hard-links the index beside it (`<index>.rein-read-<pid>-<n>`), runs
+  `update-index -q --ignore-submodules --refresh` on the link with `GIT_INDEX_FILE`, and reads
+  through it. Git replaces an index by rename, so the refresh lands on a new file and the real
+  index is untouched. The refresh runs with `core.untrackedCache=keep` (after the daemon's own
+  `=false`), `splitIndex.sharedIndexExpire=never`, since the real index keeps naming its shared
+  index, and `core.hooksPath=/dev/null` (`NUL` on Windows): `update-index` runs
+  `post-index-change` after it writes, with `GIT_INDEX_FILE` naming the copy, and porcelain reads
+  ran no hook. Exit 0 and exit 1 (an unmerged entry, after every other entry was refreshed and
+  written) are a refresh; any other exit, or running out of time, leaves the copy as it was, and
+  the read still goes through it unrefreshed. The refresh may use half the read's budget; the reads
+  through the copy get what is left, so together they take no longer than the one porcelain read
+  they replace. A filesystem without hard links gets a copy that keeps the index's mtime, taken
+  from the open file (git re-reads entries stamped in the index's second, so a copy stamped now
+  would hide an edit from that second); when that mtime cannot be kept exactly there is no copy.
+  Porcelain `git diff` is used only when no link or copy can be made (no index yet, a read-only git
+  directory). Porcelain applies `diff.renames` and `diff.ignoreSubmodules` by itself and plumbing
+  does not, so one `git config --get-regexp` per read passes them on: status gets `-M` (or `-C`,
+  or nothing), so a moved file staged with `add -N` is one rename, and every working-tree read gets
+  `--ignore-submodules=<value>` for `untracked`, `dirty` or `all`. Flags are otherwise unchanged
+  (`--relative` follows `-C`'s prefix, as in porcelain).
+- **Stat-only changes are dropped as porcelain drops them.** A refresh keeps a file whose size
+  changed but whose converted content did not (an LF blob rewritten with CRLF under `text=auto`);
+  porcelain re-reads it (`skip_stat_unmatch`) and hides it. Status and the commit's change list
+  read `--raw` and ask one `git hash-object --stdin-paths` for the content id of the listed files,
+  dropping those that match the index or commit side. After a refresh only a file git converts can
+  be listed with unchanged content, so only those are hashed: one `git check-attr --stdin -z` for
+  `text`, `eol`, `crlf`, `filter`, `ident` and `working-tree-encoding`, or every file when
+  `core.autocrlf` is on. Without a refresh every listed regular file is hashed, and each symbolic
+  link's target is compared with its blob (one `cat-file --batch`; Unix only). A file over 16 MiB,
+  past 128 MiB in one read, or a path `hash-object` cannot take literally (it reads paths from the
+  top of the work tree, so each is prefixed with `rev-parse --show-prefix`, C-unquotes a leading
+  `"` and drops a trailing CR, so those and names with a newline are left out) keeps its record.
+  The branch review drops a modified entry that its own `--numstat` (which compares content) left
+  out; a mode-only or binary change is still listed, and the numstat parser splits a record at its
+  first two tabs only, since a path may hold one. `diff --cached` and two-commit diffs stay
+  porcelain: they never refresh.
+- **The refresh is saved now and then.** Without a saved refresh every read re-hashes the touched
+  files. At most every 10 s per index, a refreshed link that git rewrote, at the same size and at
+  most 64 MiB, is swapped in only if it stages exactly what the index stages (`ls-files --stage -v
+  -z -- :/` of both, byte for byte: paths, modes, blobs, stages and tags; an empty or failed
+  listing refuses): create `index.lock` as a hard link of it (which fails if any git holds the
+  lock), check the index is still the version that was linked (size, mtime, inode), and rename the
+  lock over the index; otherwise remove the lock. The lock is held for one link and one rename. A
+  copy is never swapped in.
+- **A new worktree's index is refreshed once.** A checkout writes the index in the same second as
+  most files, so every file is "racily clean" and re-read on every later status and diff. After
+  `checkout --quiet` (and the submodule update) the create runs
+  `update-index -q --refresh --force-write-index`; if that finished within the checkout's second
+  it waits for the next second (unless the clock is 2 s or more off the file timestamps) and runs
+  again, before the agent or a setup script can run git there.
+- **Daemon git never starts Git's auto maintenance.** `git_command` (so the tracker, Git actions,
+  worktree creation and network git) passes `-c gc.auto=0 -c maintenance.auto=false`. A failing
+  `gc --auto` reruns after every fetch and leaves a full-size `tmp_pack_*` each time, and a gc
+  rein starts competes with the agent's own git for `gc.pid` and ref locks at the moment rein makes
+  its worktree. The editor's `read_command` reads never start gc and are unchanged.
+- **What rein's fetch adds is repacked, bounded in time.** After the worktree-creation fetch, on a
+  background thread (which also resolves the common dir), at most hourly per common dir and a day
+  after a failure, one at a time: the check and the reservation share one lock, so of callers
+  released by one fetch exactly one goes ahead. The repository's own `gc.auto` and
+  `gc.autoPackLimit` are the thresholds (git's defaults 6,700 and 50 when unset), read with
+  `read_command`, since daemon git forces `gc.auto=0`; either at 0 or below, or
+  `maintenance.auto=false`, means the owner turned automatic gc off and nothing runs. Past them,
+  run `git repack -d -l -q --geometric=2` (5 min limit). Skipped with a multi-pack-index
+  (`git maintenance`, Scalar), since `-d` drops it and its bitmap, before git 2.41, and, before
+  2.53, in a partial clone, where a geometric repack is known to break. Peak disk use is not
+  capped: with many packs of similar size the repack may rewrite all of them, and the old packs
+  stay until the new one is written.
+
+Not done here: a leftover `<index>.rein-read-*` from a daemon killed mid-read is not swept. A sweep
+keyed on a dead process id cannot tell a live read by another machine's daemon on a shared drive
+from a dead one, and removing a live copy would make that read see an empty index. A
+per-submodule `submodule.<name>.ignore` loses to a set `diff.ignoreSubmodules` in the plumbing
+reads (the option sets git's override flag; porcelain lets the per-submodule setting win). The
+memory crate's project probe keeps its own git setup.
+
 ## ADR-208: Long local git writes have no deadline, and a worktree removal moves the checkout aside first
 
 **Status:** accepted · 2026-12-20

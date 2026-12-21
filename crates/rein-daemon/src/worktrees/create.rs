@@ -276,6 +276,9 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
             crate::git_actions::redact_url_credentials(&error)
         )
     })?;
+    // Daemon git never starts Git's auto gc (ADR-207), so what fetches add is
+    // packed here now and then, in the background.
+    git::repack_fetched_objects_when_due(repo);
     let commit = git::run_with_timeout(
         repo,
         [
@@ -2078,6 +2081,14 @@ fn create_at(
         ));
     }
 
+    // The checkout wrote the index in the same second as most files, so git
+    // would re-read every file on each status and diff until the index is
+    // rewritten. Refresh it once, before the agent or a setup script can run
+    // git there (ADR-207, t3code #21341).
+    if !moving {
+        git::refresh_new_checkout(&dest, CREATE_TIMEOUT);
+    }
+
     drop(claim);
     Ok(CreatedWorktree {
         registration,
@@ -3171,6 +3182,52 @@ mod tests {
             git::toplevel(&created.path).as_deref(),
             Some(created.path.as_path())
         );
+    }
+
+    /// The checkout writes the index in the same second as its files, so
+    /// every later status or diff would re-hash the whole checkout ("racily
+    /// clean" entries). The create refreshes the index once, in a later
+    /// second (ADR-207, t3code #21341).
+    #[test]
+    fn a_new_worktree_has_no_racily_clean_index_entries() {
+        let repo = repo();
+        for n in 0..20 {
+            std::fs::write(repo.path().join(format!("f{n}.txt")), format!("{n}\n")).expect("write");
+        }
+        run(repo.path(), &["add", "."]);
+        run(repo.path(), &["commit", "-q", "-m", "files"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named("feature/racy".into()),
+            "anything",
+            &settings(None),
+            data.path(),
+            None,
+        )
+        .expect("create");
+        let second = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after epoch")
+                .as_secs()
+        };
+        let index = git::run_path_with_timeout(
+            &created.path,
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            CREATE_TIMEOUT,
+        )
+        .expect("index path");
+        let index_second = second(&index);
+        for n in 0..20 {
+            let file = created.path.join(format!("f{n}.txt"));
+            assert!(
+                index_second > second(&file),
+                "f{n}.txt is racily clean in the new worktree"
+            );
+        }
     }
 
     #[test]

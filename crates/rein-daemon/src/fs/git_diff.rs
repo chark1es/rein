@@ -99,8 +99,22 @@ fn git_in(dir: &Path) -> Command {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, FsError> {
+    run_git_through(dir, None, args)
+}
+
+/// [`run_git`] reading the working tree through a refreshed private index
+/// when there is one (ADR-207, see [`range_diff`]).
+fn run_git_through(
+    dir: &Path,
+    index: Option<&git::ReadIndex>,
+    args: &[&str],
+) -> Result<Vec<u8>, FsError> {
+    let mut command = git_in(dir);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index.path());
+    }
     let (status, stdout, stderr) =
-        git::run_raw_command_with_input(git_in(dir).args(args), None, review_timeout()).map_err(
+        git::run_raw_command_with_input(command.args(args), None, review_timeout()).map_err(
             |error| {
                 if git::timed_out(&error) {
                     FsError::Io(format!("git {} took too long: {error}", args.join(" ")))
@@ -363,14 +377,59 @@ struct RawChange {
     counts_omitted: bool,
 }
 
+/// A refreshed private index for a read of `range`, when it reads the
+/// working tree (one revision, the branch review). A commit review compares
+/// two commits and never looks at the index.
+fn read_index_for(repo: &Path, range: &[&str]) -> Option<git::ReadIndex> {
+    (range.len() == 1)
+        .then(|| git::refreshed_index(repo, review_timeout()))
+        .flatten()
+}
+
+/// The diff command for `range`. Against the working tree it is plumbing
+/// `diff-index` through `index`: porcelain `git diff` saves its stat refresh
+/// to the checkout's index under `index.lock`, even with optional locks off,
+/// and an agent's `git add` or `commit` then fails on that lock (ADR-207,
+/// t3code #35770). Without a private index, or between two commits, it is
+/// porcelain `diff`, which then writes nothing.
+fn range_diff(range: &[&str], index: Option<&git::ReadIndex>) -> &'static str {
+    if range.len() == 1 && index.is_some() {
+        "diff-index"
+    } else {
+        "diff"
+    }
+}
+
+/// The options a plumbing read of the working tree needs to list what
+/// porcelain lists (`diff.ignoreSubmodules`, which porcelain applies by
+/// itself); none for a porcelain read.
+fn worktree_args(range: &[&str], index: Option<&git::ReadIndex>) -> &'static [&'static str] {
+    match index {
+        Some(read) if range.len() == 1 => read.worktree_args(),
+        _ => &[],
+    }
+}
+
 fn name_status(
     repo: &Path,
     range: &[&str],
+    index: Option<&git::ReadIndex>,
 ) -> Result<Vec<(String, GitFileStatus, Option<String>)>, FsError> {
-    let mut args = vec!["diff", "--name-status", "-z", "--find-renames"];
+    let mut args = vec![
+        range_diff(range, index),
+        "--name-status",
+        "-z",
+        "--find-renames",
+    ];
+    args.extend_from_slice(worktree_args(range, index));
     args.extend_from_slice(range);
     args.push("--");
-    let out = run_git(repo, &args)?;
+    let out = run_git_through(repo, index, &args)?;
+    Ok(parse_name_status(&out))
+}
+
+/// `--name-status -z` output as (path, status, old path).
+fn parse_name_status(out: &[u8]) -> Vec<(String, GitFileStatus, Option<String>)> {
     let parts: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut parsed = Vec::new();
     let mut index = 0;
@@ -402,7 +461,7 @@ fn name_status(
             index += 2;
         }
     }
-    Ok(parsed)
+    parsed
 }
 
 /// `git diff --numstat`, as git counts (`ignore_cr: false`) or ignoring a CR
@@ -411,11 +470,12 @@ fn num_stat(
     repo: &Path,
     range: &[&str],
     ignore_cr: bool,
+    index: Option<&git::ReadIndex>,
 ) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
     // The pane counts a shortest diff; git's own algorithm (or one the user
     // configured, such as histogram) may not find one, so ask for it.
     let mut args = vec![
-        "diff",
+        range_diff(range, index),
         "--numstat",
         "-z",
         "--find-renames",
@@ -424,14 +484,17 @@ fn num_stat(
     if ignore_cr {
         args.push("--ignore-cr-at-eol");
     }
+    args.extend_from_slice(worktree_args(range, index));
     args.extend_from_slice(range);
     args.push("--");
-    let out = run_git(repo, &args)?;
+    let out = run_git_through(repo, index, &args)?;
     let parts: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut parsed = BTreeMap::new();
     let mut index = 0;
     while index < parts.len() {
-        let fields: Vec<&[u8]> = parts[index].split(|byte| *byte == b'\t').collect();
+        // `<added>\t<removed>\t<path>`: only the first two tabs separate
+        // fields, since a path may contain a tab itself.
+        let fields: Vec<&[u8]> = parts[index].splitn(3, |byte| *byte == b'\t').collect();
         if fields.len() < 3 {
             index += 1;
             continue;
@@ -498,9 +561,21 @@ enum Size {
 /// its two sides, read with one `git cat-file --batch` per listing, for at
 /// most `MAX_RECOUNTS` files; past that cap a file keeps git's count.
 fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawChange>, FsError> {
-    let statuses = name_status(repo, range)?;
-    let exact = num_stat(repo, range, false)?;
-    let loose = num_stat(repo, range, true)?;
+    let read_index = read_index_for(repo, range);
+    let mut statuses = name_status(repo, range, read_index.as_ref())?;
+    let exact = num_stat(repo, range, false, read_index.as_ref())?;
+    let loose = num_stat(repo, range, true, read_index.as_ref())?;
+    if range_diff(range, read_index.as_ref()) == "diff-index" {
+        // A refresh keeps a file whose size changed but whose content, once
+        // git's conversion is applied, did not (LF rewritten as CRLF under
+        // `text=auto`). Porcelain re-reads such a file and drops it; numstat
+        // compares content too and leaves it out (a mode change or a binary
+        // edit is still listed), so the same file is dropped here.
+        statuses.retain(|(path, status, old)| {
+            *status != GitFileStatus::Modified || old.is_some() || exact.contains_key(path)
+        });
+    }
+    drop(read_index);
     let base = range.first().copied().unwrap_or("HEAD");
     let commit = range.get(1).copied();
     let mut pending = Vec::new();
@@ -1259,10 +1334,17 @@ fn bounded_old_path(old_repo_path: &str, prefix: &str) -> Option<String> {
 /// The branch review passes one revision (working tree against the merge base);
 /// a commit review passes parent and commit.
 pub fn renamed_from_range(repo: &Path, range: &[&str], new_path: &str) -> Option<String> {
-    let mut args = vec!["diff", "--name-status", "-z", "--find-renames"];
+    let read_index = read_index_for(repo, range);
+    let mut args = vec![
+        range_diff(range, read_index.as_ref()),
+        "--name-status",
+        "-z",
+        "--find-renames",
+    ];
+    args.extend_from_slice(worktree_args(range, read_index.as_ref()));
     args.extend_from_slice(range);
     args.push("--");
-    let out = run_git_ok(repo, &args)?;
+    let out = run_git_through(repo, read_index.as_ref(), &args).ok()?;
     let parts: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut index = 0;
     while index + 2 < parts.len() {
@@ -1500,5 +1582,184 @@ mod tests {
         assert_eq!(status_for('M'), Some(GitFileStatus::Modified));
         assert_eq!(status_for('R'), Some(GitFileStatus::Renamed));
         assert_eq!(status_for('?'), None);
+    }
+
+    fn plain_git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// The branch review reads the working tree through plumbing and a
+    /// private index (ADR-207): it never writes the checkout's index, and it
+    /// lists what porcelain `git diff` listed (a staged rename with an edit,
+    /// a CRLF checkout of an LF blob, touched but unchanged files, deletions).
+    #[test]
+    fn the_branch_review_matches_porcelain_and_never_writes_the_index() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        plain_git(repo, &["config", "user.name", "rein test"]);
+        plain_git(repo, &["config", "user.email", "test@example.invalid"]);
+        plain_git(repo, &["config", "commit.gpgsign", "false"]);
+        let write = |name: &str, text: &str| {
+            let path = repo.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            std::fs::write(path, text).expect("write");
+        };
+        let touch = |name: &str| {
+            std::fs::File::options()
+                .write(true)
+                .open(repo.join(name))
+                .expect("open")
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                .expect("mtime");
+        };
+        write(".gitattributes", "*.txt text=auto\n");
+        let body: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        write("moved.txt", &body);
+        write("crlf.txt", "one\ntwo\n");
+        write("same.txt", "same\n");
+        write("docs/edit.txt", "before\n");
+        write("gone.txt", "gone\n");
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-q", "-m", "init"]);
+        let base = plain_git(repo, &["rev-parse", "HEAD"]);
+
+        plain_git(repo, &["mv", "moved.txt", "renamed.txt"]);
+        write("renamed.txt", &format!("{body}one more\n"));
+        write("crlf.txt", "one\r\ntwo\r\n");
+        touch("crlf.txt");
+        touch("same.txt");
+        write("docs/edit.txt", "after\n");
+        std::fs::remove_file(repo.join("gone.txt")).expect("remove");
+        git::hold_swaps(repo);
+        let index = repo.join(".git/index");
+        let before = std::fs::read(&index).expect("index");
+        let range = [base.as_str()];
+
+        let mut listed: Vec<(String, String, Option<String>)> = tracked_changes(repo, &range, "")
+            .expect("changes")
+            .into_iter()
+            .map(|change| (change.path, format!("{:?}", change.status), change.old_path))
+            .collect();
+        listed.sort();
+        let exact = {
+            let read = read_index_for(repo, &range);
+            assert!(read.is_some(), "no private index");
+            num_stat(repo, &range, false, read.as_ref()).expect("numstat")
+        };
+        let renamed = renamed_from_range(repo, &range, "renamed.txt");
+        assert_eq!(
+            std::fs::read(&index).expect("index"),
+            before,
+            "the branch review wrote the index"
+        );
+
+        // Porcelain last: it rewrites the index.
+        let mut porcelain: Vec<(String, String, Option<String>)> = name_status(repo, &range, None)
+            .expect("porcelain")
+            .into_iter()
+            .map(|(path, status, old)| (path, format!("{status:?}"), old))
+            .collect();
+        porcelain.sort();
+        assert_eq!(listed, porcelain);
+        assert_eq!(
+            exact,
+            num_stat(repo, &range, false, None).expect("porcelain numstat")
+        );
+        assert_eq!(renamed.as_deref(), Some("moved.txt"));
+        let paths: Vec<&str> = listed.iter().map(|(path, ..)| path.as_str()).collect();
+        assert_eq!(paths, ["docs/edit.txt", "gone.txt", "renamed.txt"]);
+    }
+
+    fn review_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        plain_git(repo, &["config", "user.name", "rein test"]);
+        plain_git(repo, &["config", "user.email", "test@example.invalid"]);
+        plain_git(repo, &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    fn listed_paths(repo: &Path, range: &[&str]) -> Vec<String> {
+        let mut paths: Vec<String> = tracked_changes(repo, range, "")
+            .expect("changes")
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Numstat separates its fields with tabs, and a path may hold one: a
+    /// modified `tab<TAB>file` is keyed by its whole name, so the branch
+    /// review keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn a_modified_file_with_a_tab_in_its_name_is_listed() {
+        let dir = review_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("tab\tfile"), "one\n").expect("write");
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-q", "-m", "init"]);
+        let base = plain_git(repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("tab\tfile"), "two\n").expect("write");
+        git::hold_swaps(repo);
+
+        assert_eq!(listed_paths(repo, &[base.as_str()]), ["tab\tfile"]);
+        let counts = num_stat(repo, &[base.as_str()], false, None).expect("numstat");
+        assert_eq!(counts.get("tab\tfile"), Some(&(1, 1, false)));
+    }
+
+    /// Porcelain `git diff` hides a submodule `diff.ignoreSubmodules` ignores;
+    /// the branch review's plumbing read does too.
+    #[test]
+    fn the_branch_review_follows_diff_ignore_submodules() {
+        let dir = review_repo();
+        let repo = dir.path();
+        let nested = repo.join("nested");
+        std::fs::create_dir(&nested).expect("nested");
+        plain_git(&nested, &["init", "-q"]);
+        plain_git(&nested, &["config", "user.name", "rein test"]);
+        plain_git(&nested, &["config", "user.email", "test@example.invalid"]);
+        plain_git(&nested, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(nested.join("n.txt"), "one\n").expect("write");
+        plain_git(&nested, &["add", "."]);
+        plain_git(&nested, &["commit", "-q", "-m", "one"]);
+        std::fs::write(repo.join("a.txt"), "a\n").expect("write");
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-q", "-m", "init"]);
+        let base = plain_git(repo, &["rev-parse", "HEAD"]);
+        std::fs::write(nested.join("n.txt"), "two\n").expect("write");
+        plain_git(&nested, &["commit", "-q", "-a", "-m", "two"]);
+        std::fs::write(repo.join("a.txt"), "changed\n").expect("write");
+        git::hold_swaps(repo);
+        let range = [base.as_str()];
+        let porcelain = |repo: &Path| {
+            let mut paths: Vec<String> = name_status(repo, &range, None)
+                .expect("porcelain")
+                .into_iter()
+                .map(|(path, ..)| path)
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        assert_eq!(listed_paths(repo, &range), ["a.txt", "nested"]);
+        plain_git(repo, &["config", "diff.ignoreSubmodules", "all"]);
+        let listed = listed_paths(repo, &range);
+        assert_eq!(listed, porcelain(repo));
+        assert_eq!(listed, ["a.txt"]);
     }
 }

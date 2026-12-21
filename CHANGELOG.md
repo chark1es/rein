@@ -135,6 +135,15 @@ All notable changes to rein are recorded here. The format follows
   and retries share one 30-minute budget the app waits out, and a hook that leaves a process
   running no longer makes a commit that landed look failed. Settings keeps a long clear running
   until the daemon has finished instead of offering a retry too early (ADR-208).
+- **Looking at Changes no longer makes an agent's `git commit` fail.** Opening the Git status, the
+  commit message or the review pane while an agent staged or committed could make the agent's git
+  fail with "Another git process seems to be running": git's own `git diff` saves its file checks
+  to the index under its lock. rein now reads through a private copy of the index and replaces the
+  real one only for an instant when no other git holds the lock. New worktrees refresh their index
+  once, so later reads stop re-reading every file, and rein's own git never starts Git's automatic
+  garbage collection in your repository; what rein fetches is repacked now and then instead, unless
+  you turned automatic gc off or the repository keeps a multi-pack-index. The reads run no
+  repository hooks and follow your `diff.renames` and `diff.ignoreSubmodules` settings (ADR-207).
 - **Updates of rein and of agent tools finish safely.** A brief GitHub error no longer fails
   `reind update` or an update started from another device: rein retries it up to three times and
   resumes a broken or very slow download where it left off. An agent-tool update that takes longer
