@@ -2799,20 +2799,29 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
             "## Prefers terse answers, command first",
         )
         + "\n## Reply in English\n<!-- kind=preference -->\n";
-    let apply = |confirm| MemoryTextAction::MarkdownApply {
+    assert_eq!(doc.revisions, vec![1, 1]);
+    let apply = |confirm: Option<u32>, token: Option<String>| MemoryTextAction::MarkdownApply {
         scope: MemoryScopeInput::Global,
         text: edited.clone(),
         confirm_archive: confirm,
         read_ids: Some(doc.ids.clone()),
+        confirm_token: token,
+        read_revisions: Some(doc.revisions.clone()),
     };
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(None)).await else {
+    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(None, None)).await else {
         panic!("not an apply");
     };
-    assert!(
-        matches!(&result, MemoryMarkdownApply::Confirm { archive: 1, titles } if titles == &["Uses tabs".to_owned()]),
-        "{result:?}"
-    );
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+    let token = match &result {
+        MemoryMarkdownApply::Confirm {
+            archive: 1,
+            titles,
+            token,
+        } if titles == &["Uses tabs".to_owned()] => token.clone(),
+        other => panic!("{other:?}"),
+    };
+    let MemoryTextOutcome::Applied { result } =
+        text(&mut client, apply(Some(1), Some(token.clone()))).await
+    else {
         panic!("not an apply");
     };
     assert!(
@@ -2851,7 +2860,9 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
         other => panic!("{other:?}"),
     }
     // Applied twice, the same text changes nothing more.
-    let MemoryTextOutcome::Applied { result } = text(&mut client, apply(Some(1))).await else {
+    let MemoryTextOutcome::Applied { result } =
+        text(&mut client, apply(Some(1), Some(token))).await
+    else {
         panic!("not an apply");
     };
     assert!(
@@ -2878,6 +2889,8 @@ async fn edit_as_markdown_asks_before_archiving_and_applies_everything_at_once()
             text: stale.clone(),
             confirm_archive: None,
             read_ids: Some(doc.ids.clone()),
+            confirm_token: None,
+            read_revisions: None,
         },
     )
     .await
@@ -3006,6 +3019,25 @@ async fn try_a_prompt_matches_a_real_first_message_and_records_nothing() {
             assert!(sent.contains(block), "{block}\nnot in\n{sent}");
         }
     }
+
+    // A `/` prompt carries no memory slot, so its preview shows none, even
+    // with core notes in place.
+    let MemoryTextOutcome::Preview { preview } = text(
+        &mut client,
+        MemoryTextAction::Preview {
+            workspace_path: Some(work.path().display().to_string()),
+            project_id: None,
+            prompt: "/compact zebra deploys".into(),
+        },
+    )
+    .await
+    else {
+        panic!("not a preview");
+    };
+    assert!(preview.slash_command);
+    assert_eq!(preview.skipped, None);
+    assert!(preview.core.is_empty() && preview.index.is_empty() && preview.relevant.is_empty());
+    assert!(preview.text.is_empty());
     daemon.stop().await;
 }
 
@@ -3358,5 +3390,193 @@ async fn the_memory_nudge_is_not_sent_to_a_thread_whose_project_is_excluded() {
     let sent = last_stripped(&daemon.fakes.codex_prompts);
     assert!(!sent.contains("<rein_note>"), "{sent}");
     assert!(sent.ends_with("fourth"), "{sent}");
+    daemon.stop().await;
+}
+
+// ----- final council fixes (area B) ------------------------------------------
+
+/// Core goes with a session key's initial bundle only: a core note that
+/// did not fit then waits for the next session key instead of riding on
+/// an unrelated later prompt (DESIGN §3.6).
+#[tokio::test]
+async fn core_that_did_not_fit_waits_for_the_next_session_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                core_budget_tokens: Some(100),
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .expect("a small core budget");
+    // Each entry is about 70 tokens: one fits in 100, two do not.
+    let body = "keep the release notes short and plain ".repeat(5);
+    for title in ["Alpha preference", "Beta preference"] {
+        client
+            .create_memory(MemoryDraft {
+                body: body.clone(),
+                ..global_draft(title)
+            })
+            .await;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    client.send_message(&thread, "second question").await;
+    let sent = stripped(&daemon.fakes.codex_prompts);
+    let packed = ["Alpha preference", "Beta preference"]
+        .iter()
+        .filter(|title| sent[0].contains(*title))
+        .count();
+    assert_eq!(packed, 1, "{}", sent[0]);
+    assert_eq!(sent[1], "second question", "no leftover core mid-session");
+    daemon.stop().await;
+}
+
+/// Restore puts a forgotten or superseded note back in use: `valid_to`
+/// and the replacement are cleared with the status, and the next session
+/// gets it in core (B6).
+#[tokio::test]
+async fn a_restored_forgotten_or_superseded_note_is_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let forgotten = client
+        .create_memory(global_draft("Prefers tabs over spaces"))
+        .await;
+    let replaced = client
+        .create_memory(global_draft("Prefers rebase over merge"))
+        .await;
+    let replacement = client
+        .create_memory(global_draft("Prefers squash merges"))
+        .await;
+    let store = daemon.memory.store();
+    let now = chrono::Utc::now();
+    store
+        .update(
+            &forgotten.id,
+            rein_memory::store::Change {
+                status: Some(MemoryStatus::Archived),
+                valid_to: Some(Some(now)),
+                ..rein_memory::store::Change::default()
+            },
+            &rein_memory::Actor::System("test"),
+            "outdated: forgotten",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .update(
+            &replaced.id,
+            rein_memory::store::Change {
+                status: Some(MemoryStatus::Superseded),
+                superseded_by: Some(Some(replacement.id.clone())),
+                valid_to: Some(Some(now)),
+                ..rein_memory::store::Change::default()
+            },
+            &rein_memory::Actor::System("test"),
+            "superseded",
+            None,
+        )
+        .await
+        .unwrap();
+    for id in [&forgotten.id, &replaced.id] {
+        client
+            .memory(MemoryRequest::Restore { id: id.clone() })
+            .await
+            .expect("restore");
+        let after = store
+            .get(id, &rein_memory::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, MemoryStatus::Active);
+        assert_eq!(after.valid_to, None, "{}", after.title);
+        assert_eq!(after.superseded_by, None, "{}", after.title);
+    }
+    let work = tempfile::tempdir().unwrap();
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    let sent = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(sent.contains("Prefers tabs over spaces"), "{sent}");
+    assert!(sent.contains("Prefers rebase over merge"), "{sent}");
+    daemon.stop().await;
+}
+
+/// A value saved before it became a live secret (a secret card) never
+/// reaches a model through the tools: search and list leave the note out,
+/// get refuses without quoting it, and history leaves out an older version
+/// that held it after it was edited out (B1).
+#[tokio::test]
+async fn a_value_that_became_a_live_secret_never_comes_back_out_of_a_tool() {
+    struct Card(String);
+    impl rein_core::secrets::LiveSecrets for Card {
+        fn contains_live_secret(&self, text: &str) -> bool {
+            text.contains(&self.0)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    // Low entropy: no pattern sees it, only the live check.
+    let value = format!("{}-{}-{}", "violet", "heron", "42");
+    let held = client
+        .create_memory(MemoryDraft {
+            body: format!("staging logs in with {value}"),
+            ..global_draft("Staging login")
+        })
+        .await;
+    let cleaned = client
+        .create_memory(MemoryDraft {
+            body: format!("staging deploys use {value}"),
+            ..global_draft("Staging deploy steps")
+        })
+        .await;
+    edit_body(&mut client, &cleaned.id, "staging deploys use the vault").await;
+    daemon
+        .memory
+        .set_live_secrets(Arc::new(Card(value.clone())));
+
+    let project = repo("held");
+    client
+        .thread(&daemon.host, project.path(), HarnessKind::ClaudeCode, "hi")
+        .await;
+    let token = last_token(&daemon.fakes.claude_mcp);
+    let url = daemon.mcp_url();
+    tool_names(&url, &token).await;
+
+    let searched = call(&url, &token, "memory_search", json!({"query": "staging"})).await;
+    let found = tool_ok(&searched).to_string();
+    assert!(!searched.to_string().contains(&value), "{searched}");
+    assert!(!found.contains(held.id.as_str()), "{found}");
+    assert!(found.contains(cleaned.id.as_str()), "{found}");
+
+    let got = call(&url, &token, "memory_get", json!({"ref": held.id.as_str()})).await;
+    assert!(!got.to_string().contains(&value), "{got}");
+    assert!(tool_failed(&got).contains("held back"), "{got}");
+
+    let history = call(
+        &url,
+        &token,
+        "memory_get",
+        json!({"ref": cleaned.id.as_str(), "history": true}),
+    )
+    .await;
+    assert!(!history.to_string().contains(&value), "{history}");
+    assert!(
+        tool_ok(&history)["history_on_this_computer"]
+            .as_array()
+            .is_some_and(|versions| !versions.is_empty()),
+        "{history}"
+    );
     daemon.stop().await;
 }

@@ -1111,7 +1111,9 @@ async fn the_title_index_lists_recent_non_core_project_notes() {
     for index in 0..30 {
         add(&store, project_note(&format!("Filler {index}"), "")).await;
     }
-    let index = title_index(&store, &access(), PROJECT).await.unwrap();
+    let index = title_index(&store, &access(), &HashSet::new())
+        .await
+        .unwrap();
     let listed = titles_of(&index);
     assert!(listed.len() <= crate::budget::INDEX_MAX_ITEMS);
     let cost: u32 = index.iter().map(index_line_tokens).sum();
@@ -1131,6 +1133,122 @@ async fn the_title_index_lists_recent_non_core_project_notes() {
         listed.iter().all(|title| title.starts_with("Filler"))
             || listed.contains(&"Fresh agent note".to_owned())
     );
+}
+
+/// Pinning or editing the older side of an open pair moves its
+/// `updated_at`; neither core nor the title index shows it then, only the
+/// newer side (B9).
+#[tokio::test]
+async fn an_edited_or_pinned_older_side_stays_out_of_core_and_the_index() {
+    let (_dir, store) = file_store().await;
+    let older = add(&store, project_note("Deploy from main", "older side")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let newer = add(&store, project_note("Deploy from release", "newer side")).await;
+    for (from, to) in [(&older, &newer), (&newer, &older)] {
+        sqlx::query("UPDATE memories SET conflicts_with = ? WHERE id = ?")
+            .bind(to.id.as_str())
+            .bind(from.id.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // An edit to the older side: now the most recently changed.
+    store
+        .update(
+            &older.id,
+            Change {
+                body: Some("older side, edited".into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    let index = title_index(&store, &access(), &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(titles_of(&index), vec!["Deploy from release"]);
+    // Pinned: core-eligible, but still the older side.
+    store
+        .update(
+            &older.id,
+            Change {
+                pinned: Some(true),
+                ..Change::default()
+            },
+            &Actor::User,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    let core = store.core_candidates(&access(), 50).await.unwrap();
+    assert!(
+        !core.iter().any(|memory| memory.id == older.id),
+        "{:?}",
+        titles_of(&core)
+    );
+}
+
+/// A project merged into this one reads as it in the index too (ADR-247).
+#[tokio::test]
+async fn the_title_index_reads_merged_projects() {
+    let (_dir, store) = file_store().await;
+    let mut merged = project_note("Merged project note", "");
+    merged.scope_id = "git:merged".into();
+    add(&store, merged).await;
+    add(&store, project_note("Head project note", "")).await;
+    let mut other = project_note("Unrelated project note", "");
+    other.scope_id = "git:other".into();
+    add(&store, other).await;
+    let access = Access::Scoped(ScopeSet {
+        global: true,
+        project: Some(PROJECT.into()),
+        aliases: vec!["git:merged".into()],
+        threads: Vec::new(),
+    });
+    let mut listed = titles_of(&title_index(&store, &access, &HashSet::new()).await.unwrap());
+    listed.sort();
+    assert_eq!(listed, vec!["Head project note", "Merged project note"]);
+    assert!(
+        title_index(&store, &Access::Everything, &HashSet::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A project-scoped search (what `memory_search{scope: project}` sends:
+/// the scope kind, no exact key) finds a note only a merged project holds,
+/// and no global note (B10).
+#[tokio::test]
+async fn a_project_scoped_search_reads_merged_projects() {
+    let (_dir, store) = file_store().await;
+    let mut merged = project_note("Zeppelin builds use the hangar cache", "");
+    merged.scope_id = "git:merged".into();
+    add(&store, merged).await;
+    add(
+        &store,
+        note(MemoryScopeKind::Global, "Zeppelin trivia is global", ""),
+    )
+    .await;
+    let access = Access::Scoped(ScopeSet {
+        global: true,
+        project: Some(PROJECT.into()),
+        aliases: vec!["git:merged".into()],
+        threads: Vec::new(),
+    });
+    let filter = MemoryFilter {
+        scopes: vec![MemoryScopeKind::Project],
+        ..MemoryFilter::default()
+    };
+    let hits = search(&store, &access, "zeppelin", &filter, 10)
+        .await
+        .unwrap();
+    assert_eq!(titles(&hits), vec!["Zeppelin builds use the hangar cache"]);
 }
 
 fn titles_of(memories: &[Memory]) -> Vec<String> {

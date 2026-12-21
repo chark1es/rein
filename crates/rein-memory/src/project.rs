@@ -1730,7 +1730,15 @@ impl MemoryStore {
     /// Moves notes from one project to another through the write path: a
     /// note the target (or one of its aliases) already holds is superseded
     /// by that copy instead of copied; one deleted from the target stays
-    /// deleted. `to` is resolved to its alias head.
+    /// deleted. `to` is resolved to its alias head; two projects of one
+    /// alias set are one project already, so a move between them is
+    /// refused (a note never supersedes itself).
+    ///
+    /// A conflict pair never spans two projects: when one side moves and
+    /// the other stays (not selected, skipped as deleted in the target,
+    /// merged into a copy there), both sides are unlinked in the same
+    /// transaction, so no later write in one project follows the link into
+    /// the other.
     pub async fn move_notes(
         &self,
         from: &str,
@@ -1749,12 +1757,17 @@ impl MemoryStore {
         } else {
             to.to_owned()
         };
-        if from == to {
-            return Err(refuse("those are one project already"));
-        }
+        let from_head = if registry.rows.contains_key(from) {
+            registry.head(from)
+        } else {
+            from.to_owned()
+        };
         let targets: Vec<String> = std::iter::once(to.clone())
             .chain(registry.aliases(&to))
             .collect();
+        if from == to || from_head == to || targets.iter().any(|target| target == from) {
+            return Err(refuse("those are one project already"));
+        }
         let found: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM memories WHERE scope_kind = 'project' AND scope_id = ? \
              AND status IN ('active', 'suggested', 'archived') ORDER BY created_at, id",
@@ -1768,6 +1781,7 @@ impl MemoryStore {
         let mut outcome = MoveOutcome::default();
         let now = Utc::now();
         let reason = format!("moved from project {from}");
+        let mut moved_ids: Vec<MemoryId> = Vec::new();
         for id in found {
             if wanted
                 .as_ref()
@@ -1786,8 +1800,9 @@ impl MemoryStore {
                 deleted |= tombstoned(&mut tx, &hash, MemoryScopeKind::Project, target).await?;
                 if duplicate.is_none() && memory.status != MemoryStatus::Archived {
                     duplicate =
-                        live_duplicate(&mut tx, &hash, MemoryScopeKind::Project, target, None)
-                            .await?;
+                        live_duplicate(&mut tx, &hash, MemoryScopeKind::Project, target, Some(&id))
+                            .await?
+                            .filter(|found| found.id != id);
                 }
             }
             if deleted {
@@ -1824,8 +1839,39 @@ impl MemoryStore {
             .map_err(store_error)?;
             if let Some(moved) = Self::read_in(&mut tx, &id).await? {
                 Self::write_revision(&mut tx, &moved, actor, &reason, now).await?;
+                // Both scopes' term statistics change (the raw update
+                // records no delta of its own).
+                tx.note_changed(Some(&memory), Some(&moved));
             }
+            moved_ids.push(id);
             outcome.moved += 1;
+        }
+        // No pair spans two projects: unlink a moved note from a partner
+        // that stayed behind, both sides, in this transaction.
+        for id in &moved_ids {
+            let Some(moved) = Self::read_in(&mut tx, id).await? else {
+                continue;
+            };
+            let Some(other_id) = moved.conflicts_with.clone() else {
+                continue;
+            };
+            let other = Self::read_in(&mut tx, &other_id).await?;
+            let same_scope = other.as_ref().is_some_and(|other| {
+                other.scope.kind == moved.scope.kind && other.scope.id == moved.scope.id
+            });
+            if same_scope {
+                continue;
+            }
+            let unlink = || Change {
+                conflicts_with: Some(None),
+                ..Change::default()
+            };
+            Self::update_in(&mut tx, id, unlink(), actor, &reason, None).await?;
+            if let Some(other) = other
+                && other.conflicts_with.as_ref() == Some(id)
+            {
+                Self::update_in(&mut tx, &other.id, unlink(), actor, &reason, None).await?;
+            }
         }
         tx.commit().await?;
         Ok(outcome)
@@ -3391,6 +3437,100 @@ mod registry_tests {
         assert!(
             store
                 .move_notes(&to, &to, None, &Actor::User)
+                .await
+                .is_err()
+        );
+    }
+
+    /// After a merge both keys stay selectable, but a move between them is
+    /// refused: the only copy is never superseded by itself (B4).
+    #[tokio::test]
+    async fn a_move_inside_one_alias_set_is_refused() {
+        let store = MemoryStore::in_memory().await.unwrap();
+        let p_roots: &'static [String] = Box::leak(Box::new(vec![sha('d')]));
+        let q_roots: &'static [String] = Box::leak(Box::new(vec![sha('e')]));
+        let p = store
+            .assign_project(&Sighting {
+                anchor: "path:p",
+                roots: p_roots,
+                remote: None,
+                display_name: "p",
+            })
+            .await
+            .unwrap();
+        let q = store
+            .assign_project(&Sighting {
+                anchor: "path:q",
+                roots: q_roots,
+                remote: None,
+                display_name: "q",
+            })
+            .await
+            .unwrap();
+        store.merge_projects(&q, &p).await.unwrap();
+        let only = store
+            .insert(note(&q, "Only copy", "lives in q"), &Actor::User, "t")
+            .await
+            .unwrap();
+        for (from, to) in [(&q, &p), (&p, &q)] {
+            assert!(
+                store
+                    .move_notes(from, to, Some(std::slice::from_ref(&only.id)), &Actor::User)
+                    .await
+                    .is_err(),
+                "{from} -> {to}"
+            );
+        }
+        let after = store
+            .get(&only.id, &Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, MemoryStatus::Active);
+        assert_eq!(after.superseded_by, None);
+    }
+
+    /// Moving one side of an open pair unlinks both sides in the same
+    /// transaction: no pair spans two projects (B5).
+    #[tokio::test]
+    async fn moving_one_side_of_a_pair_unlinks_both() {
+        let store = MemoryStore::in_memory().await.unwrap();
+        let (from, to) = ("path:pair".to_owned(), format!("git:{}", sha('f')));
+        let older = store
+            .insert(note(&from, "Deploy on Friday", "older"), &Actor::User, "t")
+            .await
+            .unwrap();
+        let newer = store
+            .insert(note(&from, "Deploy on Monday", "newer"), &Actor::User, "t")
+            .await
+            .unwrap();
+        for (a, b) in [(&older, &newer), (&newer, &older)] {
+            sqlx::query("UPDATE memories SET conflicts_with = ? WHERE id = ?")
+                .bind(b.id.as_str())
+                .bind(a.id.as_str())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        let outcome = store
+            .move_notes(
+                &from,
+                &to,
+                Some(std::slice::from_ref(&newer.id)),
+                &Actor::User,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.moved, 1);
+        for id in [&older.id, &newer.id] {
+            let memory = store.get(id, &Access::Everything).await.unwrap().unwrap();
+            assert_eq!(memory.conflicts_with, None, "{}", memory.title);
+            assert_eq!(memory.status, MemoryStatus::Active);
+        }
+        // Keeping one side is refused: there is no pair any more.
+        assert!(
+            store
+                .resolve_conflict(&older.id, &Actor::User)
                 .await
                 .is_err()
         );

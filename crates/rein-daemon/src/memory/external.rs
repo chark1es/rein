@@ -52,6 +52,48 @@ fn is_rein_namespace(server: &str) -> bool {
     server == rein_mcp::HUB_SERVER_NAME || server == rein_protocol::legacy::LEGACY_MCP_SERVER_NAME
 }
 
+/// Where a lowercased tool name says it lives: `Some((server, tool))` for an
+/// MCP spelling, `None` for a harness's built-in tool.
+///
+/// `mcp__server__tool` (Claude, Codex, OpenCode), `server__tool` (the hub's
+/// own names) and OpenCode's `rein_tool` for rein. The tool part keeps any
+/// further `__`: the hub publishes an upstream server's tool as
+/// `upstream__tool` inside its own namespace, so Codex reports
+/// `mcp__rein__github__list` for a GitHub tool behind rein.
+fn mcp_parts(lower: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = lower.strip_prefix("mcp__") {
+        return Some(rest.split_once("__").unwrap_or((rest, "")));
+    }
+    if let Some(parts) = lower.split_once("__") {
+        return Some(parts);
+    }
+    lower
+        .strip_prefix("rein_")
+        .filter(|rest| !rest.is_empty())
+        .map(|rest| (rein_mcp::HUB_SERVER_NAME, rest))
+}
+
+/// rein's own tool a name spells, without its namespace: `None` for another
+/// server's tool, an upstream tool the hub forwards (`rein__github__list`)
+/// or a built-in.
+///
+/// A harness connected to the hub sees the hub's qualified names under the
+/// hub's server name, so rein's own tool can arrive as
+/// `mcp__rein__rein__memory_remember`: the inner `server__tool` is unwrapped
+/// once and must name rein too.
+fn rein_tool(lower: &str) -> Option<&str> {
+    let (server, tool) = mcp_parts(lower)?;
+    if !is_rein_namespace(server) {
+        return None;
+    }
+    let tool = match tool.split_once("__") {
+        Some((inner, rest)) if is_rein_namespace(inner) && !rest.contains("__") => rest,
+        Some(_) => return None,
+        None => tool,
+    };
+    (!tool.is_empty()).then_some(tool)
+}
+
 /// Classifies a tool call by its name (every harness's spelling).
 pub fn classify(tool: &ToolCall) -> ToolOrigin {
     if tool.is_command == Some(true) {
@@ -59,24 +101,14 @@ pub fn classify(tool: &ToolCall) -> ToolOrigin {
     }
     let name = tool.name.trim();
     let lower = name.to_ascii_lowercase();
-    // `mcp__server__tool` (Claude, Codex, OpenCode) and `server__tool` (the
-    // hub's own names).
-    let mcp_server = lower
-        .strip_prefix("mcp__")
-        .map(|rest| rest.split("__").next().unwrap_or(""))
-        .or_else(|| lower.split_once("__").map(|(server, _)| server));
-    if let Some(server) = mcp_server {
-        return if is_rein_namespace(server) {
+    // An MCP tool is local only when it is rein's own: another server, and
+    // an upstream server the hub forwards under rein's name, are external.
+    if mcp_parts(&lower).is_some() {
+        return if rein_tool(&lower).is_some() {
             ToolOrigin::Local
         } else {
             ToolOrigin::External
         };
-    }
-    // OpenCode names MCP tools `server_tool`.
-    if let Some(rest) = lower.strip_prefix("rein_") {
-        if !rest.is_empty() {
-            return ToolOrigin::Local;
-        }
     }
     let compact: String = lower
         .chars()
@@ -109,8 +141,9 @@ pub fn classify(tool: &ToolCall) -> ToolOrigin {
         "list",
         "search",
         "find",
-        "task",
-        "agent",
+        // Not `task`/`agent`: a native subagent's own tool calls (its
+        // WebFetch) never reach the parent turn, so a launch is not known
+        // to be clean and counts as Unknown (DL-54, fail closed).
         "todowrite",
         "todoread",
         "todo",
@@ -152,15 +185,20 @@ impl GatedTool {
     }
 }
 
-/// rein's own memory write a harness reported, in any spelling.
+/// rein's own memory write a harness reported, in any of rein's spellings
+/// (or bare, as an ACP title). Another server's `memory_remember` is not
+/// rein's: it is classified like any other tool, and does not move the
+/// reader's catch-up.
 fn gated_call(tool: &ToolCall) -> Option<GatedTool> {
-    let name = tool.name.to_ascii_lowercase();
-    if name.ends_with("memory_remember") {
-        Some(GatedTool::Remember)
-    } else if name.ends_with("memory_update") {
-        Some(GatedTool::Update)
-    } else {
-        None
+    let lower = tool.name.trim().to_ascii_lowercase();
+    let own = match mcp_parts(&lower) {
+        Some(_) => rein_tool(&lower)?,
+        None => lower.as_str(),
+    };
+    match own {
+        "memory_remember" => Some(GatedTool::Remember),
+        "memory_update" => Some(GatedTool::Update),
+        _ => None,
     }
 }
 
@@ -461,8 +499,16 @@ mod tests {
             "mcp__github__create_issue",
             "github__list",
             "mcp__context7__docs",
+            // An upstream server the hub forwards under rein's namespace.
+            "mcp__rein__github__list",
+            "rein__github__list",
+            "rein_github__list",
         ] {
             assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
+        }
+        // A native subagent's tool calls never reach the parent turn.
+        for name in ["Task", "Agent", "task", "agent"] {
+            assert_ne!(classify(&tool("t", name)), ToolOrigin::Local, "{name}");
         }
         for name in [
             "Bash",
@@ -471,6 +517,7 @@ mod tests {
             "apply_patch",
             "command",
             "mcp__rein__memory_search",
+            "mcp__rein__rein__memory_search",
             "rein__thread_list",
             "rein_memory_get",
         ] {
@@ -604,6 +651,90 @@ mod tests {
         assert!(
             reader
                 .external(&thread, Some(&turn), GatedTool::Update, EXTERNAL_WAIT)
+                .await
+        );
+    }
+
+    /// A tool forwarded by the hub, or another server's `memory_remember`,
+    /// makes the turn external; only rein's own write moves the catch-up.
+    #[tokio::test]
+    async fn hub_upstream_tools_and_foreign_memory_tools_are_external() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_hub");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t1", "mcp__rein__github__list")),
+        );
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
+        );
+        assert!(
+            reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                .await,
+            "an upstream tool behind the hub is external"
+        );
+
+        let turn = TurnId::new("tu_2");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t3", "mcp__other__memory_remember")),
+        );
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t4", "mcp__rein__memory_remember")),
+        );
+        assert!(
+            reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
+                .await,
+            "another server's memory tool is external content"
+        );
+
+        let turn = TurnId::new("tu_3");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t5", "mcp__other__memory_remember")),
+        );
+        assert!(
+            reader
+                .external(
+                    &thread,
+                    Some(&turn),
+                    GatedTool::Remember,
+                    Duration::from_millis(30)
+                )
+                .await,
+            "a foreign call does not count as rein's: the wait runs out"
+        );
+    }
+
+    /// Claude delegates web research to a subagent whose WebFetch never
+    /// reaches the parent turn: a remember after the launch is external.
+    #[tokio::test]
+    async fn a_remember_after_a_subagent_launch_is_external() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_sub");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(&thread, &call(&thread, &turn, tool("t1", "Agent")));
+        assert_eq!(
+            gated_call(&tool("x", "mcp__rein__rein__memory_remember")),
+            Some(GatedTool::Remember)
+        );
+        assert_eq!(gated_call(&tool("x", "mcp__other__memory_remember")), None);
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
+        );
+        assert!(
+            reader
+                .external(&thread, Some(&turn), GatedTool::Remember, EXTERNAL_WAIT)
                 .await
         );
     }

@@ -67,6 +67,12 @@ pub const OLDER_SIDE_SQL: &str = "(m.conflicts_with IS NOT NULL AND EXISTS (SELE
     memories o WHERE o.id = m.conflicts_with AND o.status = 'active' AND (o.created_at > \
     m.created_at OR (o.created_at = m.created_at AND o.id > m.id))))";
 
+/// SQL (over `m.`) for a note whose newer version from another computer
+/// was quarantined: the local row keeps an old revision that is no longer
+/// current, so no injection tier sends it and earlier deliveries are
+/// withdrawn (B13). Tools still find it.
+pub const QUARANTINED_SQL: &str = "(m.sync_state = 'quarantined')";
+
 /// Which question retrieval answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -600,6 +606,8 @@ impl Lists<'_> {
                 builder.push_bind(ts(self.now));
                 builder.push(") AND NOT ");
                 builder.push(OLDER_SIDE_SQL);
+                builder.push(" AND NOT ");
+                builder.push(QUARANTINED_SQL);
             }
         }
     }
@@ -1141,25 +1149,50 @@ pub async fn search(
 
 // ----- the title index ---------------------------------------------------------
 
-/// The title index (DL-24): up to 20 project notes that are not core, most
-/// recently used or changed first, cut to [`crate::budget::INDEX_MAX_TOKENS`]
-/// by their `[handle] title` line. Prompt-independent; WP04 delivers it.
+/// The title index (DL-24): up to 20 project notes of the access set's
+/// project (and the projects merged into it) that are not core and not in
+/// `exclude` (the notes the same block sends in full), most recently used
+/// or changed first, cut to [`crate::budget::INDEX_MAX_TOKENS`] by their
+/// delivered line. Prompt-independent. The one selector the bundle, Try a
+/// prompt and the eval use; the bundle honours [`TITLE_INDEX_DEFAULT_ON`].
 pub async fn title_index(
     store: &MemoryStore,
     access: &Access,
-    project_key: &str,
+    exclude: &HashSet<MemoryId>,
 ) -> Result<Vec<Memory>, MemoryError> {
-    let notes = store
-        .title_index_candidates(access, project_key, crate::budget::INDEX_MAX_ITEMS as u32)
-        .await?;
+    // Only a checkout's own project has an index.
+    let Access::Scoped(set) = access else {
+        return Ok(Vec::new());
+    };
+    if set.project.is_none() {
+        return Ok(Vec::new());
+    }
+    let max = crate::budget::INDEX_MAX_ITEMS;
+    let wanted = u32::try_from(max.saturating_add(exclude.len())).unwrap_or(u32::MAX);
+    let notes: Vec<Memory> = store
+        .title_index_candidates(access, wanted)
+        .await?
+        .into_iter()
+        .filter(|memory| !exclude.contains(&memory.id))
+        .take(max)
+        .collect();
     Ok(pack(notes, crate::budget::INDEX_MAX_TOKENS, |memory| {
         index_line_tokens(memory)
     }))
 }
 
+/// One title-index line as the bundle renders it.
+pub fn index_line(memory: &Memory) -> String {
+    format!(
+        "[index {}] {}",
+        render::escape(&memory.handle),
+        render::escape(memory.title.trim())
+    )
+}
+
 /// What one title-index line costs.
 pub fn index_line_tokens(memory: &Memory) -> u32 {
-    estimate_tokens(&format!("[{}] {}\n", memory.handle, memory.title))
+    estimate_tokens(&format!("{}\n", index_line(memory)))
 }
 
 // ----- assembly ---------------------------------------------------------------

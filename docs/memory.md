@@ -152,7 +152,8 @@ project records sync, WP10).
 
 **Move notes…** moves all or some of one project's notes to another through the normal write
 path: a note the target already holds is superseded by its copy instead of copied, and one you
-deleted there stays deleted. A project is labelled by its first remote (`host/owner/repo`), else
+deleted there stays deleted. Two projects of one alias set are one project already, so a move
+between them is refused. A conflict pair never spans two projects: moving one side unlinks both. A project is labelled by its first remote (`host/owner/repo`), else
 by its folder. Sidebar grouping is unchanged (ADR-134).
 
 **rein asks git; it never reads git's files itself.** Every use (a prompt's block, a fresh
@@ -162,7 +163,10 @@ the repository is shallow and the commit `HEAD` names, through git's own discove
 (loose, packed, reftable). So a repository created between the workspace and the one it was in, a
 `.git` file pointed at another repository, or a new ref format is simply git's answer. The probe
 costs about 1.6 ms (measured on the development box) and is killed when the use's deadline
-passes. Only the root set and the remote are cached, per repository and `HEAD`; after a commit
+passes. Only the root set is cached, per repository and `HEAD`; the remote is read fresh on every
+use and again at the check right before a block goes out (an `origin` changed at the same `HEAD`
+can name another project, such as a fork kept apart), and a remote git cannot read leaves that use
+without memory rather than counting as no remote. After a commit
 only the new commits are walked, and a known checkout's registry answer is a few indexed reads. Git's answer is read byte for byte (a path ending in a space is that path),
 and a repository counts as having no commit yet only when git confirms `HEAD`'s branch does not
 exist (git 2.43 or newer; older git leaves such a repository without memory until its first
@@ -199,13 +203,17 @@ exact duplicate → near duplicate → trust and status → write.
 - **External content.** Before a remember is decided, rein waits up to 250 ms for its event reader
   to see the harness report the call itself, so a WebFetch made just before it counts. A wait that
   runs out, a turn the reader did not see start, a tool rein cannot classify, or a request outside
-  any turn (a background agent or `/loop` after the turn ended) counts as external: the note becomes
+  any turn (a background agent or `/loop` after the turn ended) counts as external, and so does a
+  native subagent launch (`Task`, `Agent`: its own WebFetch never reaches the parent turn) and a
+  tool another server publishes through rein's hub (`mcp__rein__github__list`): only rein's own
+  tools are local, and only rein's own `memory_remember` and `memory_update` move the wait. The note becomes
   a suggestion, and a supersede becomes a proposal that leaves the old note alone. An update runs
   the same check: one that would make a conflict sibling in an external turn is a proposal instead. The gate does not catch a README read with `Read` or `cat`; project
   scoping, "agent notes are not core until accepted" and Undo are the protection there.
 - **Fixing a note.** An agent's `memory_update` of an agent's note that nobody accepted or pinned is
   made in place, unless the note's synced update time is under 7 days old **and** its latest
-  revision came from another lineage: a thread outside the caller's own, its fork, side-chat and
+  revision came from another lineage (an in-place fix from an external turn keeps the note's
+  external mark): a thread outside the caller's own, its fork, side-chat and
   delegation ancestors and descendants, or another computer (a revision with no thread). Then the
   new version is saved beside it as a **conflict pair** (`conflicts_with` on both). Pairs never grow
   past two: a write to either side updates the newer side in place when the caller may, and is a
@@ -230,7 +238,12 @@ rein holds right now (`LiveSecrets`: secret-card values, 1Password values, the o
 rein's own tokens, answered by the daemon's redactor) guard every memory write, from you or an
 agent, including reasons and tags. A hit refuses the write and names only the kind
 (`refused{secret:<kind>}` to an agent); nothing is ever redacted and stored. Each note is checked
-once more right before it reaches a model; a hit is held back and noted in Settings → Memory.
+once more right before it reaches a model, by one predicate (title, body and tags) for core, the
+title index, withdrawals and every tool answer: a held note is left out of `memory_search`,
+`memory_list` and write candidates, `memory_get` refuses it without quoting it, and its history
+leaves out each older version (or reason) that holds a live value. Every tool answer then takes a
+last `rein_core::secrets::mask_all` pass (the redactor, the live values and `detect`), the one
+masking helper for text that leaves rein. A hit is held back and noted in Settings → Memory.
 
 ## What a turn receives
 
@@ -244,23 +257,32 @@ own token budget (a note that does not fit is skipped, never cut):
 - **Core** (default 800 tokens): pinned notes, notes you wrote and notes you accepted, about you
   and in the project; pinned first, then project before global, then the newest. Project notes get
   55 % of the budget and global notes 45 %, and whatever one side leaves unused goes to the other.
-  Sent on the first plain message of each session key. A core note is never dropped because a file
+  Sent with the session key's initial bundle only: a note that did not fit waits for the next
+  session key instead of riding on a later message. The older side of an open conflict pair and a
+  note whose newer version from another computer was quarantined are never core. A core note is
+  never dropped because a file
   it names is gone; it says "(may be out of date: a file it names is gone)" instead.
 - **Title index** (at most 20 titles, 300 tokens): other active project notes, by title and
   handle, most recently used or changed first, so the agent knows what exists and can fetch it.
-  Chosen without the prompt. Sent once per session key, recorded like any delivery, and
-  withdrawable.
+  Chosen without the prompt, by the one selector Try a prompt and the eval measure
+  (`retrieve::title_index`, `TITLE_INDEX_DEFAULT_ON`); a project merged into this one reads as it.
+  Sent once per session key, recorded like any delivery, and withdrawable. A title is not the note:
+  a later message can still get it in full as a relevant match.
 - **Relevant** (at most 5 notes and 1,000 tokens, or the Settings budget when that is lower):
   notes the prompt gives evidence for, sent with each plain message, and only ones the session has
   not had at the same revision. **Most prompts get none**: the tier is gated, and nothing is sent
   when nothing qualifies.
 - **Withdrawals**: a note this conversation was shown that has since been deleted, archived,
   superseded, turned back into a suggestion, dropped out of core (unpinned), or now looks like it
-  holds a credential is listed as `m7k2q9 withdrawn`; one whose title, body or kind changed since
+  holds a credential is listed as `m7k2q9 withdrawn`, and so is one the thread can no longer read
+  (moved to another project: its text there is never shown), the older side of an open pair and
+  one whose newer version was quarantined; one whose title, body or kind changed since
   is listed as `m3fq2a replaced: <title> — <body>` (pinning or accepting a note sends nothing). At most 20 lines go at a time, then "and N more; search to
   check a note", and the rest follow on the next message. Each line goes once per conversation:
   a restart or compaction of the same conversation does not repeat it. Rows P1 put in Claude's
-  appended prompt before this change count too.
+  appended prompt before this change count too. A native fork inherits what its source's
+  conversation was shown up to the fork point, so withdrawals and Start them fresh reach it; a
+  fork that falls back to a fresh conversation starts counting again.
 
 Budgets are capped at 5 % of the model's context window when the harness reports one. A session
 key is the thread, the daemon boot, the session generation and the compaction epoch, so a new
@@ -379,7 +401,9 @@ out of date** (a path the note names was found missing); search. Rows say the ki
 note, and *Accepted*, *Not accepted yet*, *Two versions*, *May be out of date* or *This computer
 only*. A memory's page shows where it is visible, who wrote it, whether you accepted it, the thread
 it came from, when it changed and was last relied on, how often it was sent and its full revision
-history, with Edit, Pin, Archive or Restore, Delete, and **Accept** for an agent's note. A note in a
+history, with Edit, Pin, Archive or Restore (a restored note is in use again: a forgotten note's
+end date and a superseded note's replacement are cleared with it), Delete, and **Accept** for an
+agent's note. A note in a
 conflict pair shows both versions with **Keep this one**: the kept side is accepted and the other is
 superseded by it. The editor sets title, note, kind, where it is visible and **This computer only**;
 it never sends importance, priority or verification. Deleting removes the memory and its history; thread history is
@@ -475,9 +499,13 @@ and provenance are not in the text and are kept as they are.
   unnamed note in use says is that note (a block retyped without its id, or a text applied twice),
   so it is neither created again nor is the note archived.
 - A note whose block is gone is archived, only after you confirm the count ("Archive 2 notes?"
-  with their titles; the apply is sent again with `confirm_archive`). Only notes the text held when
-  it was read (`read_ids`) can be archived this way: a note an agent or another device saved while
-  the text was open is left alone.
+  with their titles; the apply is sent again with `confirm_archive` and the answer's
+  `confirm_token`, which names exactly that plan: those notes at those revisions, and that text. A
+  different deletion of the same count, such as an external file changed under the question,
+  asks again). Only notes the text held when it was read (`read_ids`) can be archived this way: a
+  note an agent or another device saved while the text was open is left alone, and one edited
+  since the revision it was read at (`read_revisions`) is not archived; the apply stops and asks
+  for a reload.
 - Every title and note is checked for credentials (patterns and the values rein holds now) before
   anything is written. Any stale note, credential or parse error applies nothing; the editor keeps
   the text, marks the bad lines in its gutter and lists the problems, each a link to its line.
@@ -559,10 +587,11 @@ and dismissing need `approve`, the others `admin`), and for delivery (ADR-243)
 `deliveries {id}` (the live threads holding a note, answered by `MemoryDeliveries`),
 `start_fresh {thread_ids}` (`MemoryStartedFresh {started, skipped}`) and
 `not_relevant {id, thread_id}` (`MemoryFeedback`), and `text {action}` for memory as text
-(`markdown_get {scope}`, `markdown_apply {scope, text, confirm_archive?, read_ids?}`, `export`,
+(`markdown_get {scope}` with `ids` and `revisions`, `markdown_apply {scope, text,
+confirm_archive?, confirm_token?, read_ids?, read_revisions?}`, `export`,
 `import {source: file {name, data_base64} | claude_code, as_mine}`, `preview {workspace_path |
 project_id, prompt}`), answered with `MemoryText { outcome }` (`markdown`, `applied` with
-`applied | confirm | rejected {errors: [{line, code, detail, message}]}`, `export {name,
+`applied | confirm {archive, titles, token} | rejected {errors: [{line, code, detail, message}]}`, `export {name,
 data_base64}`, `imported` with counts, `preview`); reading and previewing need `view`, applying
 `approve`, export and import `admin`, and only the export answers while memory is off. A
 `MemoryProject` carries its `identity`

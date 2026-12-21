@@ -52,6 +52,18 @@ pub enum MemoryTextAction {
         #[serde(default)]
         #[ts(optional = nullable)]
         read_ids: Option<Vec<MemoryId>>,
+        /// The token of the [`MemoryMarkdownApply::Confirm`] answer the
+        /// person agreed to: the archive applies only to exactly the notes,
+        /// revisions and text that answer was for.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        confirm_token: Option<String>,
+        /// The revision of each of `read_ids` when the text was read
+        /// ([`MemoryMarkdown::revisions`]), in the same order: a note changed
+        /// since is never archived by a deleted block.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        read_revisions: Option<Vec<u32>>,
     },
     /// Every memory as a zip: `global.md`, `projects/<name>.md` and
     /// `memory.json`.
@@ -164,6 +176,10 @@ pub struct MemoryMarkdown {
     pub notes: u32,
     /// Their ids, in order: send them back as `read_ids` with the edit.
     pub ids: Vec<MemoryId>,
+    /// Their revisions, in the same order: send them back as
+    /// `read_revisions`.
+    #[serde(default)]
+    pub revisions: Vec<u32>,
 }
 
 /// What applying edited Markdown did.
@@ -185,12 +201,17 @@ pub enum MemoryMarkdownApply {
         ids: Vec<MemoryId>,
     },
     /// Nothing was applied: deleting blocks archives these notes. Send the
-    /// same text again with `confirm_archive` set to `archive`.
+    /// same text again with `confirm_archive` set to `archive` and
+    /// `confirm_token` set to `token`.
     Confirm {
         /// How many notes would be archived.
         archive: u32,
         /// Their titles, for the question.
         titles: Vec<String>,
+        /// Names exactly this plan (the notes, their revisions and the
+        /// text); echo it as `confirm_token`.
+        #[serde(default)]
+        token: String,
     },
     /// Nothing was applied.
     Rejected {
@@ -368,6 +389,8 @@ mod tests {
             text: "## a\n<!-- kind=fact -->\n".into(),
             confirm_archive: Some(2),
             read_ids: Some(vec![MemoryId::new("mem_1")]),
+            confirm_token: Some("t0".into()),
+            read_revisions: Some(vec![3]),
         };
         let value = serde_json::to_value(&action).unwrap();
         assert_eq!(value["action"], "markdown_apply");
@@ -410,7 +433,9 @@ mod tests {
                 scope: MemoryScopeInput::Global,
                 text: String::new(),
                 confirm_archive: None,
-                read_ids: None
+                read_ids: None,
+                confirm_token: None,
+                read_revisions: None,
             }
             .required_scope(),
             PairScope::Approve

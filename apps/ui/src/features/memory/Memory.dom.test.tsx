@@ -456,6 +456,13 @@ describe("the thread's saved-to-memory row", () => {
     expect(requests).toContainEqual({ type: "archive", id: "mem_05" });
   });
 
+  it("reads the note's id from the end of the answer, not from its title", () => {
+    const save = memorySave(
+      remember("Saved to memory: Clear mem_cache before builds (m7k2q9a, mem_06)."),
+    );
+    expect(save?.id).toBe("mem_06");
+  });
+
   it("leaves a suggestion, a duplicate or a running call to the plain row", () => {
     const suggested = memorySave(
       remember(

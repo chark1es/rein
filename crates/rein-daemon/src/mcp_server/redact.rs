@@ -349,7 +349,19 @@ impl rein_core::secrets::LiveSecrets for Redactor {
         {
             return true;
         }
-        redact_rein_tokens(text) != text
+        // A guest link is a bearer token in a URL.
+        redact_rein_tokens(text) != text || redact_guest_urls(text) != text
+    }
+
+    /// [`Redactor::redact`]: the same rule tool output goes through, so
+    /// `rein_core::secrets::mask_all` and `check` see what a tool would hide.
+    fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let redacted = self.redact(text);
+        if redacted == text {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(redacted)
+        }
     }
 }
 
@@ -1126,6 +1138,30 @@ mod tests {
         let (_data, redactor) = delivered(&thread, &[("password", true, &value)]);
         assert!(redactor.contains_live_secret(&format!("the password is {value}")));
         assert!(!redactor.contains_live_secret("the password is in the vault"));
+    }
+
+    /// `mask_all` runs the redactor first, so a guest link (which no
+    /// `detect` shape knows) and a delivered value are both masked, and
+    /// `check` refuses both; naming a vendor prefix is still not a secret.
+    #[test]
+    fn mask_all_goes_through_the_redactor() {
+        let thread = ThreadId::new("th_mask");
+        let value = format!("{}-{}", "violet", "heron-7");
+        let (_data, redactor) = delivered(&thread, &[("password", true, &value)]);
+        let token = "x".repeat(43);
+        let text = format!("log in with {value} at http://127.0.0.1:47800/guest/{token}");
+        let masked = rein_core::secrets::mask_all(&text, &redactor);
+        assert!(!masked.contains(&value), "{masked}");
+        assert!(!masked.contains(&token), "{masked}");
+        assert!(masked.starts_with("log in with "), "{masked}");
+        assert_eq!(
+            rein_core::secrets::check(&format!("see /guest/{token}"), &redactor),
+            Some(rein_core::secrets::SecretKind::LiveValue)
+        );
+        assert_eq!(
+            rein_core::secrets::check("GitHub tokens start with ghp_", &redactor),
+            None
+        );
     }
 
     #[test]

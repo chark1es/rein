@@ -51,15 +51,23 @@ export async function readMarkdown(
   return expectKind(await text(client, { action: "markdown_get", scope }), "markdown").doc;
 }
 
+/** What the text was read as: the notes it held and their revisions then. */
+export type MarkdownRead = { ids: MemoryId[]; revisions: number[] };
+
+/** An archive question the person agreed to: its count and the plan's token. */
+export type MarkdownConfirmation = { archive: number; token: string };
+
 /**
- * Applies edited Markdown, all or nothing. `readIds` are the notes the text
- * held when it was read: only those can be archived by a deleted block.
+ * Applies edited Markdown, all or nothing. `read` is what the text held when
+ * it was read: only those notes can be archived by a deleted block, and only
+ * at the revisions read. `confirm` echoes the archive question the person
+ * agreed to; a different plan asks again.
  */
 export async function applyMarkdown(
   scope: MemoryScopeInput,
   markdown: string,
-  readIds: MemoryId[],
-  confirmArchive: number | null,
+  read: MarkdownRead,
+  confirm: MarkdownConfirmation | null,
   client: ReinClient | null = null,
 ): Promise<MemoryMarkdownApply> {
   return expectKind(
@@ -67,8 +75,10 @@ export async function applyMarkdown(
       action: "markdown_apply",
       scope,
       text: markdown,
-      confirm_archive: confirmArchive,
-      read_ids: readIds,
+      confirm_archive: confirm?.archive ?? null,
+      confirm_token: confirm?.token ?? null,
+      read_ids: read.ids,
+      read_revisions: read.revisions,
     }),
     "applied",
   ).result;

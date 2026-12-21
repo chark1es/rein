@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use rein_memory::import::{ImportFrom, ImportItem, ItemState};
-use rein_memory::markdown::{Header, Target};
+use rein_memory::markdown::{ApplyAs, Header, Target};
 use rein_memory::retrieve::{QueryContext, assemble, retrieve};
 use rein_memory::{Access, Actor, MemoryError, ScopeSet};
 use rein_protocol::memory_text::{
@@ -84,8 +84,19 @@ impl MemoryService {
                 text,
                 confirm_archive,
                 read_ids,
+                confirm_token,
+                read_revisions,
             } => self
-                .markdown_apply(&scope, &text, confirm_archive, read_ids.as_deref())
+                .markdown_apply(
+                    &scope,
+                    &text,
+                    ApplyAs {
+                        confirm_archive,
+                        confirm_token: confirm_token.as_deref(),
+                        read_ids: read_ids.as_deref(),
+                        read_revisions: read_revisions.as_deref(),
+                    },
+                )
                 .await
                 .map(|result| MemoryTextOutcome::Applied { result }),
             MemoryTextAction::Export => self
@@ -152,7 +163,12 @@ impl MemoryService {
     ) -> Result<MemoryMarkdown, ProtoError> {
         self.require_on()?;
         let (header, access) = self.markdown_scope(scope).await.map_err(proto)?;
-        let (text, ids) = self.store.markdown(&header, &access).await.map_err(proto)?;
+        let (text, read) = self
+            .store
+            .markdown_read(&header, &access)
+            .await
+            .map_err(proto)?;
+        let (ids, revisions): (Vec<MemoryId>, Vec<u32>) = read.into_iter().unzip();
         Ok(MemoryMarkdown {
             scope: MemoryScope {
                 kind: header.scope_kind,
@@ -162,6 +178,7 @@ impl MemoryService {
             text,
             notes: count(ids.len()),
             ids,
+            revisions,
         })
     }
 
@@ -170,8 +187,7 @@ impl MemoryService {
         &self,
         scope: &MemoryScopeInput,
         text: &str,
-        confirm_archive: Option<u32>,
-        read_ids: Option<&[MemoryId]>,
+        client: ApplyAs<'_>,
     ) -> Result<MemoryMarkdownApply, ProtoError> {
         self.require_on()?;
         if text.len() > MEMORY_IMPORT_MAX_BYTES {
@@ -187,8 +203,7 @@ impl MemoryService {
                     scope_id: &header.scope_id,
                 },
                 text,
-                confirm_archive,
-                read_ids,
+                client,
                 &Actor::User,
             )
             .await
@@ -487,6 +502,15 @@ impl MemoryService {
         if !settings.enabled {
             return Ok(skipped(MemoryPreviewSkip::MemoryOff, None));
         }
+        // A `/` prompt carries no memory slot at all (the bundle defers to the
+        // next plain prompt), so the preview shows nothing rather than a
+        // bundle that could never be sent.
+        if slash_command {
+            return Ok(MemoryPreview {
+                skipped: None,
+                ..skipped(MemoryPreviewSkip::MemoryOff, None)
+            });
+        }
         let path = match (
             workspace_path.filter(|path| !path.trim().is_empty()),
             project_id,
@@ -596,6 +620,7 @@ impl MemoryService {
                 access: &access,
                 assembly,
                 already: &already,
+                bundle: true,
                 live: live.as_ref(),
             },
         )

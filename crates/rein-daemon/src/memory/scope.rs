@@ -63,8 +63,6 @@ const ROOT_CACHE_LIMIT: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootInfo {
     roots: Vec<String>,
-    /// The normalised `origin` remote (ADR-134), when it has one.
-    remote: Option<String>,
 }
 
 /// A root set: known, or being computed.
@@ -193,9 +191,16 @@ impl ProjectResolver {
         deadline: Instant,
     ) -> Result<Arc<ProjectIdentity>, Unresolved> {
         let probe = self.probe(path, deadline).await?;
-        let info = match probe.root_key() {
-            Some(key) => Some(self.root(key, deadline).await?),
-            None => None,
+        // The root walk is cached by commit; the remote is not part of that
+        // key (an `origin` can change at the same `HEAD`), so it is read
+        // fresh for every use (B11).
+        let (info, remote) = match probe.root_key() {
+            Some(key) => {
+                let common_dir = key.common_dir.clone();
+                let info = self.root(key, deadline).await?;
+                (Some(info), self.remote(&common_dir, deadline).await?)
+            }
+            None => (None, None),
         };
         let mut identity = identify(
             &self.host,
@@ -206,7 +211,7 @@ impl ProjectResolver {
         .ok_or(Unresolved::Failed(
             "git could not read the repository's history",
         ))?;
-        identity.remote = info.and_then(|info| info.remote);
+        identity.remote = remote;
         tokio::time::timeout_at(deadline, project::assign(&self.store, &mut identity))
             .await
             .map_err(|_| Unresolved::TimedOut)?
@@ -249,7 +254,30 @@ impl ProjectResolver {
         deadline: Instant,
     ) -> Result<bool, Unresolved> {
         let now = self.probe(&identity.path, deadline).await?;
-        Ok(identity.matches(&now))
+        if !identity.matches(&now) {
+            return Ok(false);
+        }
+        // The same `HEAD` with another `origin` can name another project
+        // (a fork kept apart, ADR-247): the remote is asked again too.
+        match now.root_key() {
+            Some(key) => Ok(self.remote(&key.common_dir, deadline).await? == identity.remote),
+            None => Ok(true),
+        }
+    }
+
+    /// The normalised `origin` remote of a repository now, by `deadline`.
+    /// `Ok(None)` is a repository with no remote; a git that cannot answer
+    /// is an error, never "no remote" (that could pick another project).
+    async fn remote(
+        &self,
+        common_dir: &Path,
+        deadline: Instant,
+    ) -> Result<Option<String>, Unresolved> {
+        let program = self.program();
+        tokio::time::timeout_at(deadline, project::remote_url(&program, common_dir))
+            .await
+            .unwrap_or(Err(Unresolved::TimedOut))
+            .map(|url| url.and_then(|url| crate::projects::repo::remote_key(&url)))
     }
 
     /// One hardened probe of `path`, killed at `deadline`.
@@ -303,14 +331,7 @@ impl ProjectResolver {
                     tokio::spawn(async move {
                         let walk = async {
                             let roots = project::root_set(&program, &key, since.as_ref()).await?;
-                            // A remote git cannot read is no remote: the
-                            // roots alone still name the project.
-                            let remote = project::remote_url(&program, &key.common_dir)
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|url| crate::projects::repo::remote_key(&url));
-                            Ok(RootInfo { roots, remote })
+                            Ok(RootInfo { roots })
                         };
                         let answer = tokio::time::timeout(ROOT_WAIT, walk)
                             .await
@@ -666,6 +687,44 @@ mod tests {
         let again = current(&resolver, &path).await;
         assert_ne!(again.key, folder.key);
         assert!(titles_in(&store, &again.key).await.is_empty());
+    }
+
+    /// The root walk is cached by commit, the remote is not: an `origin`
+    /// changed at the same `HEAD` fails the pre-send check and the next
+    /// use resolves with the new remote, in both directions (B11).
+    #[tokio::test]
+    async fn an_origin_changed_at_the_same_head_is_seen_at_once() {
+        let (resolver, _store) = setup().await;
+        let work = tempfile::tempdir().unwrap();
+        run(work.path(), &["init", "-q"]);
+        commit_in(work.path(), "a");
+        let upstream = "https://github.com/acme/widgets.git";
+        let fork = "https://github.com/someone/widgets.git";
+        run(work.path(), &["remote", "add", "origin", upstream]);
+        let path = work.path().display().to_string();
+        let key = |url: &str| crate::projects::repo::remote_key(url);
+        let first = current(&resolver, &path).await;
+        assert_eq!(first.remote, key(upstream));
+        assert_ne!(key(fork), key(upstream));
+        for url in [fork, upstream] {
+            let before = current(&resolver, &path).await;
+            run(work.path(), &["remote", "set-url", "origin", url]);
+            assert_eq!(
+                resolver
+                    .still_current(&before, Instant::now() + RESOLVE_WAIT)
+                    .await,
+                Ok(false),
+                "{url}"
+            );
+            let after = current(&resolver, &path).await;
+            assert_eq!(after.remote, key(url));
+            assert_eq!(
+                resolver
+                    .still_current(&after, Instant::now() + RESOLVE_WAIT)
+                    .await,
+                Ok(true)
+            );
+        }
     }
 
     #[tokio::test]

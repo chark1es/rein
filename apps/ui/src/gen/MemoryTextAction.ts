@@ -30,7 +30,19 @@ confirm_archive?: number | null,
  * (by an agent, another device) is not in the text and is left
  * alone. Absent: every note in use that the text does not name.
  */
-read_ids?: Array<MemoryId> | null, } | { "action": "export" } | { "action": "import", 
+read_ids?: Array<MemoryId> | null, 
+/**
+ * The token of the [`MemoryMarkdownApply::Confirm`] answer the
+ * person agreed to: the archive applies only to exactly the notes,
+ * revisions and text that answer was for.
+ */
+confirm_token?: string | null, 
+/**
+ * The revision of each of `read_ids` when the text was read
+ * ([`MemoryMarkdown::revisions`]), in the same order: a note changed
+ * since is never archived by a deleted block.
+ */
+read_revisions?: Array<number> | null, } | { "action": "export" } | { "action": "import", 
 /**
  * Where they come from.
  */

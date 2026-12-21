@@ -226,6 +226,9 @@ pub struct Change {
     pub conflicts_with: Option<Option<MemoryId>>,
     /// Set or clear when it stopped being true.
     pub valid_to: Option<Option<DateTime<Utc>>>,
+    /// Mark that its text now comes from a turn that read external content
+    /// (the rank prior's penalty and the tools' `external` flag).
+    pub external_ctx: Option<bool>,
 }
 
 impl Change {
@@ -241,6 +244,7 @@ impl Change {
             && self.superseded_by.is_none()
             && self.conflicts_with.is_none()
             && self.valid_to.is_none()
+            && self.external_ctx.is_none()
     }
 }
 
@@ -1102,6 +1106,10 @@ impl MemoryStore {
             set.push("accepted = ")
                 .push_bind_unseparated(i64::from(u8::from(accepted)));
         }
+        if let Some(external) = change.external_ctx {
+            set.push("external_ctx = ")
+                .push_bind_unseparated(i64::from(u8::from(external)));
+        }
         if let Some(local_only) = change.local_only {
             set.push("local_only = ")
                 .push_bind_unseparated(i64::from(u8::from(local_only)));
@@ -1406,21 +1414,22 @@ impl MemoryStore {
         Ok((memories, next))
     }
 
-    /// The title index's notes (DL-24): active project notes that are not
-    /// core (neither pinned nor the person's nor accepted), not superseded,
-    /// not expired and not the older side of an open conflict pair, most
-    /// recently used or changed first. Prompt-independent; WP04 delivers it.
+    /// The title index's notes (DL-24): active project notes inside
+    /// `access` (its project and every project merged into it, ADR-247)
+    /// that are not core (neither pinned nor the person's nor accepted), not
+    /// superseded, not expired and not the older side of an open conflict
+    /// pair, most recently used or changed first. Prompt-independent; the
+    /// one selector production, Try a prompt and the eval share
+    /// ([`crate::retrieve::title_index`]).
     pub async fn title_index_candidates(
         &self,
         access: &Access,
-        project_key: &str,
         limit: u32,
     ) -> Result<Vec<Memory>, MemoryError> {
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
             "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' \
-             AND m.scope_kind = 'project' AND m.scope_id = "
+             AND m.scope_kind = 'project'"
         ));
-        builder.push_bind(project_key.to_owned());
         builder.push(
             " AND m.pinned = 0 AND m.accepted = 0 \
              AND m.origin NOT IN ('user_authored', 'user_requested') \
@@ -1430,6 +1439,8 @@ impl MemoryStore {
         builder.push_bind(ts(Utc::now()));
         builder.push(") AND NOT ");
         builder.push(crate::retrieve::OLDER_SIDE_SQL);
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         push_access(&mut builder, access);
         builder.push(
             " ORDER BY MAX(m.updated_at, COALESCE(m.last_used_at, '')) DESC, m.id DESC LIMIT ",
@@ -1467,6 +1478,12 @@ impl MemoryStore {
         builder.push(" AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > ");
         builder.push_bind(ts(Utc::now()));
         builder.push(")");
+        // Only the newer side of an open pair is ever injected: pinning or
+        // editing the older side moves its `updated_at`, never its place.
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::OLDER_SIDE_SQL);
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         push_access(&mut builder, access);
         builder.push(
             " ORDER BY m.pinned DESC, (m.scope_kind = 'project') DESC, m.updated_at DESC, \
@@ -1629,6 +1646,48 @@ impl MemoryStore {
         }
         // Counts and read times never change what a block holds or ranks.
         tx.commit_bookkeeping().await
+    }
+
+    /// A native fork continues its source's provider conversation, so it
+    /// inherits what that conversation was shown (ADR-243): every injection
+    /// row of `from` recorded since its conversation started (`since`,
+    /// `None`: all) and up to the fork point (`until`), copied to `to` in
+    /// order with its own time. Withdrawals and Start them fresh then reach
+    /// the fork; a fork that falls back to a fresh conversation counts from
+    /// then and leaves the copies behind. Bookkeeping only.
+    pub async fn inherit_injections(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+    ) -> Result<u64, MemoryError> {
+        let mut tx = self.begin_write().await?;
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \
+             delivery, tokens, reason_json, turn_id, at) SELECT ",
+        );
+        builder.push_bind(to.as_str().to_owned());
+        builder.push(
+            ", session_key, memory_id, revision, tier, delivery, tokens, reason_json, turn_id, at \
+             FROM memory_injections WHERE thread_id = ",
+        );
+        builder.push_bind(from.as_str().to_owned());
+        builder.push(" AND at <= ");
+        builder.push_bind(ts(until));
+        if let Some(since) = since {
+            builder.push(" AND at >= ");
+            builder.push_bind(ts(since));
+        }
+        builder.push(" ORDER BY id");
+        let copied = builder
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?
+            .rows_affected();
+        tx.commit_bookkeeping().await?;
+        Ok(copied)
     }
 
     /// Injection rows of one thread, newest first, with the memory's current
@@ -1829,13 +1888,16 @@ impl MemoryStore {
         let not_paired =
             || MemoryError::Conflict("that memory is not in a conflict pair any more".into());
         let other_id = kept.conflicts_with.clone().ok_or_else(not_paired)?;
-        // Only an open pair: both in use, each naming the other.
+        // Only an open pair: both in use, each naming the other, in one
+        // scope (keeping one side never retires a note in another project).
         let other = Self::read_in(&mut tx, &other_id)
             .await?
             .filter(|other| {
                 kept.status == MemoryStatus::Active
                     && other.status == MemoryStatus::Active
                     && other.conflicts_with.as_ref() == Some(keep)
+                    && other.scope.kind == kept.scope.kind
+                    && other.scope.id == kept.scope.id
             })
             .ok_or_else(not_paired)?;
         let now = Utc::now();

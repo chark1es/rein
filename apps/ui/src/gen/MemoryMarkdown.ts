@@ -21,4 +21,9 @@ notes: number,
 /**
  * Their ids, in order: send them back as `read_ids` with the edit.
  */
-ids: Array<MemoryId>, };
+ids: Array<MemoryId>, 
+/**
+ * Their revisions, in the same order: send them back as
+ * `read_revisions`.
+ */
+revisions: Array<number>, };

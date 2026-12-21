@@ -10823,6 +10823,20 @@ impl ThreadManager {
                 &[summary_seq],
             );
         }
+        // A native fork continues the source's provider conversation, notes
+        // it was shown included: it inherits those deliveries through the
+        // fork point, so a later withdrawal reaches it and Start them fresh
+        // lists it (ADR-243). A handoff fork starts a new conversation.
+        if native_fork && let Some(memory) = self.inner.memory.get() {
+            memory
+                .inherit_deliveries(
+                    &meta.thread_id,
+                    &thread_id,
+                    meta.instructions.conversation_since,
+                    last_active,
+                )
+                .await;
+        }
         Ok(ForkedThread { thread_id, summary })
     }
 

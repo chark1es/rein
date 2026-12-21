@@ -490,7 +490,8 @@ pub struct Create {
 pub struct Archive {
     /// The note.
     pub id: MemoryId,
-    /// Its revision now.
+    /// The revision the text was read at (its revision now when the client
+    /// sent no baseline): the archive applies only at that revision.
     pub revision: u32,
     /// Its title, for the question.
     pub title: String,
@@ -558,6 +559,7 @@ pub fn plan(
     parsed: &Parsed,
     current: &[Memory],
     read: Option<&HashSet<MemoryId>>,
+    baseline: &HashMap<MemoryId, u32>,
 ) -> Result<ChangeSet, Vec<MemoryMarkdownError>> {
     let by_id: HashMap<&MemoryId, &Memory> = current.iter().map(|note| (&note.id, note)).collect();
     let mut errors = Vec::new();
@@ -651,9 +653,26 @@ pub fn plan(
     }
     for note in unnamed {
         if read.is_none_or(|read| read.contains(&note.id)) {
+            // A note changed since the text was read (on another device, by
+            // an agent) is never archived by a block the person deleted
+            // from the older text: the whole apply stops and asks for a
+            // reload.
+            let revision = baseline.get(&note.id).copied().unwrap_or(note.revision);
+            if revision != note.revision {
+                errors.push(error(
+                    1,
+                    MemoryMarkdownErrorCode::Invalid,
+                    Some(format!(
+                        "\"{}\" changed since you opened the text, so its deleted block was not \
+                         archived; copy your change, reload and edit again",
+                        note.title
+                    )),
+                ));
+                continue;
+            }
             set.archives.push(Archive {
                 id: note.id.clone(),
-                revision: note.revision,
+                revision,
                 title: note.title.clone(),
             });
         }
@@ -664,6 +683,37 @@ pub fn plan(
         errors.sort_by_key(|error| error.line);
         Err(errors)
     }
+}
+
+/// What the person's client read and agreed to, for one apply.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApplyAs<'a> {
+    /// The archive count the person agreed to, echoed from a `Confirm`.
+    pub confirm_archive: Option<u32>,
+    /// The token of that `Confirm`: the archive applies only to exactly the
+    /// notes, revisions and text it was asked for.
+    pub confirm_token: Option<&'a str>,
+    /// The notes the text held when it was read.
+    pub read_ids: Option<&'a [MemoryId]>,
+    /// Their revisions then, in the same order as `read_ids`.
+    pub read_revisions: Option<&'a [u32]>,
+}
+
+/// The token a `Confirm` answer carries: the text and every planned archive
+/// (id and revision), so a confirmation of one plan never applies another.
+pub fn confirm_token(text: &str, archives: &[Archive]) -> String {
+    let mut planned: Vec<(&str, u32)> = archives
+        .iter()
+        .map(|note| (note.id.as_str(), note.revision))
+        .collect();
+    planned.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(text.as_bytes());
+    hasher.update(b"\0");
+    for (id, revision) in planned {
+        hasher.update(format!("{id}:{revision}\n").as_bytes());
+    }
+    hasher.finalize().to_hex()[..32].to_owned()
 }
 
 /// Where an applied text goes.
@@ -711,9 +761,23 @@ impl MemoryStore {
         header: &Header,
         access: &Access,
     ) -> Result<(String, Vec<MemoryId>), MemoryError> {
+        let (text, read) = self.markdown_read(header, access).await?;
+        Ok((text, read.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// [`Self::markdown`] with each note's revision as rendered: the
+    /// baseline an apply's archives are checked against.
+    pub async fn markdown_read(
+        &self,
+        header: &Header,
+        access: &Access,
+    ) -> Result<(String, Vec<(MemoryId, u32)>), MemoryError> {
         let notes = self.markdown_notes(access).await?;
-        let ids = notes.iter().map(|note| note.id.clone()).collect();
-        Ok((render(header, &notes), ids))
+        let read = notes
+            .iter()
+            .map(|note| (note.id.clone(), note.revision))
+            .collect();
+        Ok((render(header, &notes), read))
     }
 
     /// Applies an edited text as the person, all or nothing.
@@ -723,8 +787,10 @@ impl MemoryStore {
     /// body is checked for credentials (patterns and live values), and only
     /// then written. Any problem rolls everything back and answers the
     /// problems by line. Archiving notes whose blocks were deleted needs
-    /// `confirm_archive` to equal their number; otherwise nothing is
-    /// written and the answer asks.
+    /// `confirm_archive` to equal their number and `confirm_token` to name
+    /// exactly this plan (the notes at the revisions read, and this text);
+    /// otherwise nothing is written and the answer asks again. A note
+    /// changed since `read_revisions` is never archived.
     ///
     /// Archives go first, so a deleted block written again as a new one is
     /// not taken for a duplicate of itself; a new block whose text the scope
@@ -733,18 +799,24 @@ impl MemoryStore {
         &self,
         target: Target<'_>,
         text: &str,
-        confirm_archive: Option<u32>,
-        read_ids: Option<&[MemoryId]>,
+        client: ApplyAs<'_>,
         actor: &Actor,
     ) -> Result<MemoryMarkdownApply, MemoryError> {
         let parsed = match parse(text) {
             Ok(parsed) => parsed,
             Err(errors) => return Ok(MemoryMarkdownApply::Rejected { errors }),
         };
-        let read: Option<HashSet<MemoryId>> = read_ids.map(|ids| ids.iter().cloned().collect());
+        let read: Option<HashSet<MemoryId>> =
+            client.read_ids.map(|ids| ids.iter().cloned().collect());
+        let baseline: HashMap<MemoryId, u32> = match (client.read_ids, client.read_revisions) {
+            (Some(ids), Some(revisions)) if ids.len() == revisions.len() => {
+                ids.iter().cloned().zip(revisions.iter().copied()).collect()
+            }
+            _ => HashMap::new(),
+        };
         let mut tx = self.begin_write().await?;
         let current = markdown_notes_in(&mut tx, target.access).await?;
-        let set = match plan(&parsed, &current, read.as_ref()) {
+        let set = match plan(&parsed, &current, read.as_ref(), &baseline) {
             Ok(set) => set,
             Err(errors) => return Ok(MemoryMarkdownApply::Rejected { errors }),
         };
@@ -782,10 +854,15 @@ impl MemoryStore {
             return Ok(MemoryMarkdownApply::Rejected { errors });
         }
         let archive = u32::try_from(set.archives.len()).unwrap_or(u32::MAX);
-        if archive > 0 && confirm_archive != Some(archive) {
+        let token = confirm_token(text, &set.archives);
+        if archive > 0
+            && (client.confirm_archive != Some(archive)
+                || client.confirm_token != Some(token.as_str()))
+        {
             return Ok(MemoryMarkdownApply::Confirm {
                 archive,
                 titles: set.archives.iter().map(|note| note.title.clone()).collect(),
+                token,
             });
         }
         if set.is_empty() {

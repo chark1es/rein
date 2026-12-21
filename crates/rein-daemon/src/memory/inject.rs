@@ -132,6 +132,10 @@ pub struct PreparedMemory {
     pub delivery: MemoryDelivery,
     /// What went into it.
     pub entries: Vec<PreparedEntry>,
+    /// It is the session key's initial bundle (core and the title index
+    /// were packed for it): once delivered, later prompts of the key carry
+    /// neither.
+    pub bundle: bool,
 }
 
 /// Hands memory to turns.
@@ -147,9 +151,8 @@ pub trait MemoryContextSource: Send + Sync {
     fn warm(&self, workspace_path: &str);
 
     /// The memory slots of one plain prompt: withdrawals the conversation is
-    /// owed, the core tier and title index on the first prompt of a session
-    /// key (core notes it has not had yet on a later one), then notes that
-    /// match the prompt.
+    /// owed, the core tier and title index on the session key's initial
+    /// bundle only, then notes that match the prompt.
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory>;
 
     /// Whether a prepared block may still be sent, checked at the moment
@@ -181,6 +184,20 @@ pub trait MemoryContextSource: Send + Sync {
     async fn reaches_thread(&self, thread_id: &ThreadId) -> bool {
         let _ = thread_id;
         false
+    }
+
+    /// A native fork of `from` was made as `to`, continuing `from`'s
+    /// provider conversation through `until`: `to` inherits what that
+    /// conversation was shown since `since`, so withdrawals and Start them
+    /// fresh reach it (ADR-243).
+    async fn inherit_deliveries(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+    ) {
+        let _ = (from, to, since, until);
     }
 
     /// Whether Claude Code sessions rein starts run without Claude's own
@@ -219,9 +236,13 @@ pub struct FinishInput<'a> {
     pub access: &'a Access,
     /// Core and relevant notes, picked and packed.
     pub assembly: Assembly,
-    /// The (memory, revision) pairs this session key already received
-    /// (revision 0: a withdrawal line).
+    /// The (memory, revision) pairs this session key already received in
+    /// full (revision 0: a withdrawal line); a title shown in the index is
+    /// not one.
     pub already: &'a HashSet<(MemoryId, u32)>,
+    /// This is the session key's initial bundle: the title index goes
+    /// (core is already in `assembly` only then).
+    pub bundle: bool,
     /// Live secret values: a note holding one is never repeated.
     pub live: &'a dyn LiveSecrets,
 }
@@ -230,8 +251,8 @@ pub struct FinishInput<'a> {
 pub type Finished = (MemorySlots, Vec<PreparedEntry>);
 
 /// Turns the picked notes into the memory slots of one prompt: the
-/// withdrawals the conversation is owed, the core tier, the title index on
-/// the first prompt of a session key, and the relevant tier.
+/// withdrawals the conversation is owed, the core tier and the title index
+/// on the session key's initial bundle, and the relevant tier.
 ///
 /// A note both owed a replacement and picked again goes as the replacement
 /// line only; a note owed a withdrawal but picked again (it is relevant
@@ -245,14 +266,16 @@ pub async fn finish(
         access,
         assembly,
         already,
+        bundle: first_of_session,
         live,
     } = input;
-    let first_of_session = already.is_empty();
-    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, live)
+    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, access, live)
             .await?
             .into_iter()
             // Already sent in this session key, before its row was written.
-            .filter(|line| !already.contains(&(line.memory_id.clone(), line.recorded_revision())))
+            .filter(|line| {
+                !already.contains(&(line.memory_id.clone(), line.recorded_revision()))
+            })
             .collect();
     let replaced: HashSet<MemoryId> = owed
         .iter()
@@ -306,20 +329,20 @@ pub async fn finish(
         });
     }
 
-    if first_of_session {
+    if first_of_session && rein_memory::retrieve::TITLE_INDEX_DEFAULT_ON {
         let mut exclude = picked.clone();
         exclude.extend(replaced.iter().cloned());
-        let titles: Vec<(MemoryId, u32, String)> =
-            withdraw::title_index(store, access, &exclude, TITLE_INDEX_MAX)
+        // The one selector Try a prompt and the eval measure (DL-24).
+        let titles: Vec<(MemoryId, u32, String)> = rein_memory::retrieve::title_index(store, access, &exclude)
                 .await?
                 .into_iter()
-                .filter(|memory| rein_core::secrets::check(&memory.title, live).is_none())
+                .take(TITLE_INDEX_MAX as usize)
+                // The whole note, not just the title: a handle and title
+                // of a note whose body holds a live value are not sent
+                // either (ADR-240).
+                .filter(|memory| !rein_memory::secrets::memory_holds_secret(memory, live))
                 .map(|memory| {
-                    let line = format!(
-                        "[index {}] {}",
-                        render::escape(&memory.handle),
-                        render::escape(memory.title.trim())
-                    );
+                    let line = rein_memory::retrieve::index_line(&memory);
                     (memory.id, memory.revision, line)
                 })
                 .collect();

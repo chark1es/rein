@@ -91,6 +91,7 @@ const DOC: MemoryMarkdown = {
   ].join("\n"),
   notes: 2,
   ids: ["mem_1", "mem_2"],
+  revisions: [1, 1],
 };
 
 beforeEach(() => {
@@ -184,6 +185,7 @@ describe("Edit as Markdown", () => {
       action: "markdown_apply",
       scope: { kind: "global" },
       read_ids: ["mem_1", "mem_2"],
+      read_revisions: [1, 1],
       confirm_archive: null,
     });
     // "Line 8" puts the caret on that line.
@@ -199,7 +201,10 @@ describe("Edit as Markdown", () => {
       if (action.action === "markdown_get") return { kind: "markdown", doc: DOC };
       applies += 1;
       return applies === 1
-        ? { kind: "applied", result: { status: "confirm", archive: 1, titles: ["Uses tabs"] } }
+        ? {
+            kind: "applied",
+            result: { status: "confirm", archive: 1, titles: ["Uses tabs"], token: "plan-1" },
+          }
         : {
             kind: "applied",
             result: {
@@ -233,6 +238,12 @@ describe("Edit as Markdown", () => {
     expect(
       applied.map((action) => action.action === "markdown_apply" && action.confirm_archive),
     ).toEqual([null, 1]);
+    // The confirmation names the plan it was asked for, and the archive is
+    // checked against the revisions the text was read at.
+    expect(
+      applied.map((action) => action.action === "markdown_apply" && action.confirm_token),
+    ).toEqual([null, "plan-1"]);
+    expect(applied[0]).toMatchObject({ read_revisions: [1, 1] });
     expect(toasts.push).toHaveBeenCalledWith({
       title: "Memory updated: 1 archived.",
       variant: "success",
