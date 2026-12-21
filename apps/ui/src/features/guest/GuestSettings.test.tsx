@@ -39,6 +39,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { resetAccessStore } from "../access/store";
+import { resetCompactionSettingsForTests } from "../compaction/compaction";
 import { resetGitLabsForTests } from "../git-actions/labs";
 import { resetRewindSettingsForTests } from "../rewind/settings";
 import { resetSkillsStore } from "../skills/store";
@@ -51,6 +52,7 @@ beforeEach(() => {
   resetGuestStoreForTests();
   resetAccessStore();
   resetRewindSettingsForTests();
+  resetCompactionSettingsForTests();
   resetGitLabsForTests();
   resetSkillsStore();
   request.mockReset();
@@ -69,6 +71,12 @@ beforeEach(() => {
         return Promise.resolve({
           type: "rewind_settings",
           settings: { files_enabled: body.enabled === true },
+        });
+      }
+      if (body.type === "get_compaction_settings" || body.type === "set_compaction_checkpoints") {
+        return Promise.resolve({
+          type: "compaction_settings",
+          settings: { checkpoints: body.enabled === true },
         });
       }
       if (body.type === "skills_list" || body.type === "skills_set_managed_labs") {
@@ -201,6 +209,19 @@ describe("Settings → Labs", () => {
       type: "set_rewind_settings_enabled",
       enabled: true,
     });
+  });
+
+  it("keeps compaction checkpoints off by default and turns them on from the switch", async () => {
+    render(<GuestSettingsForm />);
+    const name = "Compaction checkpoints";
+    const toggle = await screen.findByRole("switch", { name });
+    await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(request).toHaveBeenCalledWith({ type: "set_compaction_checkpoints", enabled: true });
   });
 
   it("keeps fork pull requests in the main project off by default and turns them on", async () => {

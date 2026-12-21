@@ -114,6 +114,10 @@
     "sideChat": {
       "label": "Hacer una pregunta aparte",
       "hint": "O envía /btw y tu pregunta"
+    },
+    "compact": {
+      "label": "Compactar ahora",
+      "hint": "Reduce el contexto; envía /compact y un foco para conservar algo"
     }
   },
   "controls": {
@@ -324,5 +328,10 @@
       "stopsTurn": "{{action}}: detiene el turno en curso (Enter)",
       "noQueue": "Un comando de objetivo no se puede poner en cola ni dirigir. Pulsa Enter para enviarlo ahora; detendrá el turno en curso."
     }
+  },
+  "compact": {
+    "started": "Compactando la conversación",
+    "startedFresh": "El próximo mensaje inicia una sesión nueva con un punto de control",
+    "failed": "No se pudo compactar la conversación"
   }
 }

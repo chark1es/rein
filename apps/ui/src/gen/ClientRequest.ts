@@ -330,7 +330,19 @@ enabled: boolean, } | { "type": "set_rewind_settings_enabled",
 /**
  * New value.
  */
-enabled: boolean, } | { "type": "interrupt", 
+enabled: boolean, } | { "type": "get_compaction_settings" } | { "type": "set_compaction_checkpoints", 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "compact_thread", 
+/**
+ * Thread to compact.
+ */
+thread_id: ThreadId, 
+/**
+ * What the summary should keep, when the harness takes a focus.
+ */
+focus?: string, } | { "type": "interrupt", 
 /**
  * Thread whose turn should stop.
  */

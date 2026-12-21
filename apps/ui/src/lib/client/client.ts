@@ -133,7 +133,11 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_op
           ? Extract<ResponseBody, { type: "secrets_status" }>
           : T extends "check_secret_reference"
             ? Extract<ResponseBody, { type: "secret_reference_checked" }>
-            : ResponseOfOthers<T>;
+            : T extends "get_compaction_settings" | "set_compaction_checkpoints"
+              ? Extract<ResponseBody, { type: "compaction_settings" }>
+              : T extends "compact_thread"
+                ? Extract<ResponseBody, { type: "compact_started" }>
+                : ResponseOfOthers<T>;
 
 /** Revert needs a daemon that verifies the turn and refuses redirected paths. */
 function isGuardedRevert(body: ClientRequest): boolean {

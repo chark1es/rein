@@ -5,6 +5,7 @@ import type {
   ApprovalOption,
   ApprovalQuestion,
   Attachment,
+  CompactionRecord,
   Event,
   FsTurnChanges,
   GuestRequest,
@@ -124,7 +125,19 @@ export type SecretRequestItem = {
   status: SecretRequestStatus;
 };
 
+/**
+ * One compaction of the conversation (ADR-245): the harness's own, or a
+ * fresh session rein started with the checkpoint. Each update replaces the
+ * record whole.
+ */
+export type CompactionItem = {
+  kind: "compaction";
+  itemId: string;
+  record: CompactionRecord;
+};
+
 export type TurnItem =
+  | CompactionItem
   | ThreadMovedItem
   | MessageItem
   | ToolItem
@@ -895,6 +908,51 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           agentState: subagent.agent_state,
         };
       }
+      return;
+    }
+
+    case "compaction_recorded":
+    case "compaction_updated": {
+      const record = event.record;
+      const itemId = `compaction:${record.id}`;
+      const item: CompactionItem = { kind: "compaction", itemId, record };
+      // An update replaces the row wherever it already is.
+      for (let index = draft.log.turns.length - 1; index >= 0; index -= 1) {
+        const found = (draft.log.turns[index] as StreamTurn).items.findIndex(
+          (candidate) => candidate.kind === "compaction" && candidate.itemId === itemId,
+        );
+        if (found >= 0) {
+          ownTurnAt(draft, index).items[found] = item;
+          return;
+        }
+      }
+      const turnId = event.turn_id;
+      if (turnId !== undefined) {
+        const index = turnIndex(draft.log, turnId);
+        if (index >= 0) {
+          ownTurnAt(draft, index).items.push(item);
+          return;
+        }
+        // Its turn may not be read yet (ADR-229).
+        if (isPartial(draft.log)) {
+          holdUnplaced(draft, itemId, event);
+          return;
+        }
+        ensureTurn(draft, turnId, record.started_at).items.push(item);
+        return;
+      }
+      // A compaction between turns (Compact now done by rein) is its own
+      // quiet row, like a harness switch.
+      if (turnIndex(draft.log, itemId) >= 0) return;
+      addTurn(draft, {
+        id: itemId,
+        startedAt: record.started_at,
+        status: "completed",
+        items: [item],
+        usage: null,
+        changes: null,
+        divider: true,
+      });
       return;
     }
 

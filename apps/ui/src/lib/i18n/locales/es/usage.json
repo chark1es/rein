@@ -325,7 +325,8 @@
     "estimatedHint": "Incluye unos {{tokens}} tokens estimados a partir de la respuesta transmitida del turno en curso; los recuentos exactos del agente los sustituyen",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "Contexto usado: {{percent}} · {{used}} de {{window}} tokens",
-    "contextTokensHint": "Contexto: {{used}} tokens usados"
+    "contextTokensHint": "Contexto: {{used}} tokens usados",
+    "compactsAt": "compacta hacia los {{tokens}} tokens"
   },
   "resume": {
     "limitReached": "Límite de uso alcanzado",

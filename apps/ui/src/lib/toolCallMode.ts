@@ -237,6 +237,7 @@ export function visibleTurnItems(
           case "harness_switch":
           case "thread_moved":
           case "secret_request":
+          case "compaction":
             return true;
           case "tool":
           case "plan":

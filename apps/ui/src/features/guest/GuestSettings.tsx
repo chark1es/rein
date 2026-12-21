@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
+import { CompactionLabsSetting } from "@/features/compaction/CompactionLabsSetting";
 import { DevicesLabsGroup } from "@/features/devices/DevicesLabsGroup";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
 import { GroupByProjectSetting, ThreadMovesSetting } from "@/features/threads/ThreadSettings";
@@ -92,6 +93,7 @@ export function GuestSettingsForm() {
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
       </div>
       <MemoryLabsGroup />
+      <CompactionLabsSetting />
       <WorkflowsLabsGroup />
       <BrowserAgentSetting />
       <DevicesLabsGroup />

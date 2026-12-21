@@ -112,6 +112,10 @@
     "sideChat": {
       "label": "Ask a side question",
       "hint": "Or send /btw and your question"
+    },
+    "compact": {
+      "label": "Compact now",
+      "hint": "Shrink the context; send /compact and a focus to keep something"
     }
   },
   "controls": {
@@ -322,5 +326,10 @@
       "stopsTurn": "{{action}}: stops the running turn (Enter)",
       "noQueue": "A goal command can't be queued or steered. Press Enter to send it now; it stops the running turn."
     }
+  },
+  "compact": {
+    "started": "Compacting the conversation",
+    "startedFresh": "The next message starts a fresh session with a checkpoint",
+    "failed": "The conversation could not be compacted"
   }
 }

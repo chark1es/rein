@@ -1540,7 +1540,12 @@
     "deviceAgents": "エージェントがデバイスを使えるようにする",
     "deviceAgentsHint": "このコンピュータで rein が実行するエージェントに、デバイスの一覧、スクリーンショット、タップ、スワイプ、入力のツールを渡します。",
     "devicesOffNote": "オフにすると、すべてのデバイス画面を止め、デバイスのツールは実行しません。デバイス自体は動き続けます。",
-    "devicesNotAdmin": "変更できるのは管理者権限のあるデバイスだけです。"
+    "devicesNotAdmin": "変更できるのは管理者権限のあるデバイスだけです。",
+    "compaction": "圧縮",
+    "compactionCheckpoints": "圧縮チェックポイント",
+    "compactionCheckpointsHint": "圧縮のあと、次のメッセージに要約から抜けたかもしれない内容を添えます: あなたのルール、未完了の計画、ファイル、失敗中のコマンド。エージェントは rein__checkpoint_get で読めます。",
+    "compactionCheckpointsOffNote": "オフの間も、圧縮はすべて記録されスレッドに表示され、「今すぐ圧縮」も使えます。メッセージには何も追加されません。",
+    "compactionCheckpointsFailed": "圧縮チェックポイントのスイッチを変更できませんでした"
   },
   "access": {
     "title": "共有とアクセス",

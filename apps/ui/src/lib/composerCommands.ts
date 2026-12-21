@@ -12,6 +12,7 @@
  * typing an English word still finds a command in any language.
  */
 
+import { compactThread } from "@/features/compaction/compaction";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import type { ThreadSummary } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
@@ -30,6 +31,7 @@ import { canStopWaiting, isWaiting } from "@/lib/waits";
 
 export type ComposerCommandIcon =
   | "changes"
+  | "compact"
   | "ide"
   | "new-thread"
   | "side-chat"
@@ -58,6 +60,12 @@ export function composerCommands(
     phone?: boolean;
     /** The daemon answers side chats (`hello.thread_extras`, ADR-112). */
     sideChats?: boolean;
+    /**
+     * Offer Compact now (ADR-245): the thread's computer compacts the
+     * conversation. Typing `/compact <focus>` and sending does the same with
+     * a focus.
+     */
+    compact?: boolean;
     openPhonePanel?: (tab: PhonePanelTab) => void;
     /**
      * The language the labels are read in. Unused here: the labels come from
@@ -99,6 +107,17 @@ export function composerCommands(
       icon: "side-chat",
       opensDialogOrSheet: true,
       run: () => openSideChatAsk(summary.thread_id),
+    });
+  }
+
+  if (options.compact) {
+    commands.push({
+      id: "thread.compact",
+      label: i18n.t("composer:commands.compact.label"),
+      hint: i18n.t("composer:commands.compact.hint"),
+      keywords: "compact summarize context checkpoint shrink",
+      icon: "compact",
+      run: () => void compactThread(summary.thread_id, null),
     });
   }
 
