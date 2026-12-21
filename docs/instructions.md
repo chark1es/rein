@@ -88,9 +88,9 @@ Composition never fails a turn and never truncates:
 - A project's layer counts when it has text or turns the all-projects layer off: **Don't use my
   all-projects instructions here** on a project with no text of its own still applies.
 - A folder's project is checked with git before a cached answer is used, so another repository
-  checked out at the same path never gets the old project's layer. When git does not answer, an
-  answer confirmed within the last minute stands; an older one is not used and the session gets no
-  project layer. The editor saves to the project it read.
+  checked out at the same path never gets the old project's layer. When git does not answer, no
+  cached answer is used, however recent: the session gets no project layer and a save aimed at the
+  folder is refused until git answers again. The editor saves to the project it read.
 - The text kept for "View instructions sent" is checked once more against the values rein holds
   at that moment (the patterns already ran on every layer), and is not kept when one matches. An ACP agent's
   1Password values are read before its block is composed, so a layer holding one is left out of

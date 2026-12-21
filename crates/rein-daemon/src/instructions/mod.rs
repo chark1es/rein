@@ -38,8 +38,8 @@ pub use compose::{ComposeInput, Composed, Dropped, ProjectLayer, compose};
 
 /// How long a workspace's project stays cached before git is asked again.
 const PROJECT_TTL: Duration = Duration::from_secs(60);
-/// How long one project lookup may take before the last known answer (or
-/// none) is used. A slow git never holds a turn.
+/// How long one project lookup may take before it gives no project (never a
+/// cached one it could not check). A slow git never holds a turn.
 const PROJECT_WAIT: Duration = Duration::from_secs(2);
 /// What `fallback_sent_fp` holds once the conversation may have lost the
 /// block it was given in a user message (a native rewind, later a
@@ -573,8 +573,9 @@ impl InstructionService {
     /// answer is used only while git still describes the same checkout (the
     /// check memory makes before every send): a folder replaced by another
     /// repository at the same path is resolved again. A git that does not
-    /// answer in time gives the answer confirmed within the last minute, or
-    /// none: an unknown project gets no project layer.
+    /// answer in time gives no project, never a cached one, however recent
+    /// (an unverified checkout may be another repository): an unknown
+    /// project gets no project layer, and a workspace save is refused.
     pub async fn project_for(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
         self.known_project(workspace)
             .await
@@ -605,13 +606,15 @@ impl InstructionService {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(workspace);
                 }
-                // Git did not answer: an answer confirmed within the last
-                // minute stands; an older one is not trusted any more.
+                // Git did not answer: nothing says the folder is still that
+                // checkout (another repository may sit at the path now), so
+                // no cached answer stands in, however recent (council A10).
+                // The lookup fails closed: no project layer, and a save
+                // aimed at the folder is refused as unresolved. The entry
+                // stays, so the next lookup whose check succeeds uses it.
                 Err(why) => {
                     tracing::debug!(%why, "instructions could not recheck a workspace's project");
-                    if recent {
-                        return Some(known.clone());
-                    }
+                    return None;
                 }
             }
         }
@@ -1737,6 +1740,90 @@ mod tests {
         }
         service.use_git_for_tests(PathBuf::from("/nonexistent/rein-test-git"));
         assert!(service.project_for(&path).await.is_none());
+    }
+
+    /// Council A A10 (round 2): a failed probe inside the cache's minute
+    /// never reuses the cached project. Project A is resolved and its layer
+    /// applies; another repository replaces it at the same path and git
+    /// stops answering at once. The lookup fails closed: no project, no
+    /// layer of A's in the block, and a save aimed at the folder is refused.
+    /// Once git answers again the folder is resolved as the new checkout.
+    #[tokio::test]
+    async fn a_failed_probe_inside_the_minute_never_reuses_the_cached_project() {
+        let (_dir, service) = service().await;
+        let repo = git_repo("a");
+        let path = repo.path().display().to_string();
+        let first = service.project_for(&path).await.unwrap();
+        service
+            .put(
+                &InstructionLayerRef::Project {
+                    project_id: first.key.clone(),
+                },
+                "Only for project A.",
+                None,
+                0,
+                "p",
+            )
+            .await
+            .unwrap();
+        assert!(
+            service
+                .for_workspace(&path, None)
+                .await
+                .composed
+                .block
+                .contains("Only for project A.")
+        );
+        // Another repository at the same path, and a git that fails.
+        std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::remove_file(repo.path().join("a")).unwrap();
+        git_init(repo.path(), "b");
+        service.use_git_for_tests(PathBuf::from("/nonexistent/rein-test-git"));
+        // The entry is fresh: well inside the cache's minute.
+        assert!(
+            service
+                .projects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&path)
+                .is_some_and(|(at, _)| at.elapsed() < PROJECT_TTL)
+        );
+        assert!(service.project_for(&path).await.is_none());
+        let session = service.for_workspace(&path, None).await;
+        assert!(session.project.is_none());
+        assert!(!session.composed.block.contains("Only for project A."));
+        let refused = service
+            .put(
+                &InstructionLayerRef::Workspace {
+                    workspace_path: path.clone(),
+                },
+                "Written for the folder.",
+                None,
+                0,
+                "p",
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Ok(InstructionPutOutcome::Refused {
+                    refusal: InstructionRefusal::ProjectUnresolved
+                })
+            ),
+            "a save aimed at an unverified folder is refused: {refused:?}"
+        );
+        // Git answers again: the new checkout, not A.
+        service.use_git_for_tests(PathBuf::from("git"));
+        let second = service.project_for(&path).await.unwrap();
+        assert_ne!(first.roots, second.roots);
+        assert!(
+            !service
+                .for_workspace(&path, None)
+                .await
+                .composed
+                .block
+                .contains("Only for project A.")
+        );
     }
 
     /// Council A A1: a value rein holds only after the block was composed
