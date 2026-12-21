@@ -2485,10 +2485,10 @@ async fn a_shared_root_never_mixes_two_accounts_projects() {
     .await;
     a.vault_attach(OTHER, Seed::All).await.unwrap();
     let theirs = codec::project_record(
-        &git('s'),
+        &git('f'),
         "rein",
         &["github.com/public/rein".to_owned()],
-        &[root('a'), root('s')],
+        &[root('a'), root('f')],
         None,
         false,
         "2026-12-01T00:00:00.000000Z",
@@ -2497,7 +2497,7 @@ async fn a_shared_root_never_mixes_two_accounts_projects() {
     .unwrap();
     relay_b.put(
         VaultKind::Project,
-        &git('s'),
+        &git('f'),
         false,
         codec::canonical(&theirs),
     );
@@ -2527,7 +2527,7 @@ async fn a_shared_root_never_mixes_two_accounts_projects() {
             &a,
             &format!(
                 "SELECT COUNT(*) FROM memory_project_registry WHERE project_id = '{}'",
-                git('s')
+                git('f')
             )
         )
         .await,
@@ -2535,15 +2535,20 @@ async fn a_shared_root_never_mixes_two_accounts_projects() {
         "deferred"
     );
     assert_eq!(count(&a, "SELECT COUNT(*) FROM vault_parked").await, 0);
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM vault_bad").await,
+        0,
+        "deferred, not refused"
+    );
     // B's vault holds only B's record, unchanged.
     assert_eq!(relay_b.slots.len(), 1);
-    assert_eq!(relay_b.slots[&("project".to_owned(), git('s'))].rev, 1);
+    assert_eq!(relay_b.slots[&("project".to_owned(), git('f'))].rev, 1);
     // Copied in: the record applies here, among this account's projects.
     a.vault_copy_into(OTHER, Seed::All).await.unwrap();
     sync_as(&a, relay_b, "dev_a", OTHER).await;
     let merged: Option<String> =
         sqlx::query_scalar("SELECT merged_into FROM memory_project_registry WHERE project_id = ?")
-            .bind(git('s'))
+            .bind(git('f'))
             .fetch_one(a.pool())
             .await
             .unwrap();
