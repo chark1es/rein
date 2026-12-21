@@ -257,8 +257,8 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
         screenshots: cfg!(any(target_os = "macos", windows)),
         private_tabs,
         socks,
-        socks_hosts: (socks && browser_url::PROXY_NAMES_ONLY)
-            .then(|| browser_url::PROBED_HOSTS.to_vec()),
+        socks_hosts: (socks && crate::browser_url::PROXY_NAMES_ONLY)
+            .then(|| crate::browser_url::PROBED_HOSTS.to_vec()),
     }
 }
 

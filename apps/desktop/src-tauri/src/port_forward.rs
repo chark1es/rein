@@ -356,7 +356,9 @@ mod tests {
     #[test]
     fn a_page_load_keeps_only_each_computer_s_socks_listener() {
         let forwards = Forwards::default();
-        let (person, _) = forwards.kept_or("computer:a", |_| Forward::socks()).unwrap();
+        let (person, _) = forwards
+            .kept_or("computer:a", |_| Forward::socks())
+            .unwrap();
         let (agent, _) = forwards.kept_or("agent:t1", |_| Forward::socks()).unwrap();
         let plain = forwards.add(Forward::listen().unwrap()).unwrap();
 
@@ -383,7 +385,9 @@ mod tests {
     #[test]
     fn a_lost_socks_listener_is_made_again_on_its_port() {
         let forwards = Forwards::default();
-        let (first, forward) = forwards.kept_or("computer:a", |_| Forward::socks()).unwrap();
+        let (first, forward) = forwards
+            .kept_or("computer:a", |_| Forward::socks())
+            .unwrap();
         let port = forward.port();
         // Its listener is gone (as a lost one is) before the view stopped it.
         forward.stop();

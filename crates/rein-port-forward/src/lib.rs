@@ -747,10 +747,7 @@ fn serve(id: u32, stream: TcpStream, shared: Arc<Shared>) {
         Mode::Plain => None,
         Mode::Socks => {
             let _ = stream.set_read_timeout(Some(socks::GREETING_WAIT));
-            let own = shared
-                .probing
-                .load(Ordering::SeqCst)
-                .then_some(shared.port);
+            let own = shared.probing.load(Ordering::SeqCst).then_some(shared.port);
             match socks::handshake(&mut &stream, own) {
                 socks::Handshake::Connect(port) => {
                     let _ = stream.set_read_timeout(None);
@@ -1789,8 +1786,18 @@ mod tests {
         let mapped_peer = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 40000));
         assert_eq!(owner::uid_of(&tcp6(1001), mapped_peer, ours), Some(1001));
         let (mine, theirs) = (tcp6(1000), tcp6(1001));
-        assert!(owner::peer_is([tcp.as_str(), mine.as_str()], peer, ours, 1000));
-        assert!(!owner::peer_is([tcp.as_str(), theirs.as_str()], peer, ours, 1000));
+        assert!(owner::peer_is(
+            [tcp.as_str(), mine.as_str()],
+            peer,
+            ours,
+            1000
+        ));
+        assert!(!owner::peer_is(
+            [tcp.as_str(), theirs.as_str()],
+            peer,
+            ours,
+            1000
+        ));
         // Only the IPv4 table: the peer is nowhere, so it is refused.
         assert!(!owner::peer_is([tcp.as_str()], peer, ours, 1000));
     }
@@ -2217,7 +2224,13 @@ mod tests {
         let (shared, _events) = shared();
         assert!(!shared.lost.load(Ordering::SeqCst));
         accept_with(
-            || Err(io::Error::from_raw_os_error(if cfg!(windows) { 10038 } else { 9 })),
+            || {
+                Err(io::Error::from_raw_os_error(if cfg!(windows) {
+                    10038
+                } else {
+                    9
+                }))
+            },
             &shared,
             |_| panic!("a lost listener is not waited on"),
         );
@@ -2360,7 +2373,10 @@ mod tests {
             SocketAddr::V4(v4) => SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())),
             other => other,
         };
-        let v6_rows = [(mapped(ours), mapped(peer), 10), (mapped(peer), mapped(ours), 40)];
+        let v6_rows = [
+            (mapped(ours), mapped(peer), 10),
+            (mapped(peer), mapped(ours), 40),
+        ];
         assert_eq!(owner::row_owner(v6_rows, peer, ours), Some(40));
         assert_eq!(owner::canonical(mapped(peer)), peer);
         let v6_peer = SocketAddr::from((Ipv6Addr::LOCALHOST, 54321));
