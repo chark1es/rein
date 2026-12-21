@@ -2087,13 +2087,13 @@ fn register_approval(
 }
 
 /// Answers every permission request the agent still waits on with ACP's
-/// `cancelled` outcome, for a Stop or a shutdown. Each one leaves the pending
-/// map first, so a late answer from the person finds it gone instead of
-/// letting a stopped turn run the tool. A failed write is only logged: the
-/// transport is going away, and the cancel or shutdown that follows reports
-/// that.
+/// `cancelled` outcome, for a Stop or a shutdown, before the `session/cancel`
+/// or the close that follows. Each one leaves the pending map first, so a
+/// late answer from the person finds it gone instead of letting a stopped
+/// turn run the tool. A failed write is only logged: the transport is going
+/// away, and the cancel or shutdown that follows reports that.
 async fn cancel_pending_permissions(client: &AcpClient, shared: &Mutex<AcpShared>) {
-    let pending: Vec<PendingApproval> = {
+    let request_ids: Vec<Value> = {
         let mut shared = lock(shared);
         if shared.pending.is_empty() {
             return;
@@ -2101,16 +2101,18 @@ async fn cancel_pending_permissions(client: &AcpClient, shared: &Mutex<AcpShared
         if shared.state == AgentState::AwaitingApproval {
             shared.state = AgentState::Thinking;
         }
-        shared.pending.drain().map(|(_, pending)| pending).collect()
+        shared
+            .pending
+            .drain()
+            .map(|(_, pending)| pending.request_id)
+            .collect()
     };
-    for pending in pending {
-        if let Err(error) = client.respond_permission(&pending.request_id, None).await {
-            tracing::debug!(
-                target: "rein_harness::acp",
-                %error,
-                "could not answer an open permission request `cancelled`"
-            );
-        }
+    if let Err(error) = client.cancel_permissions(&request_ids).await {
+        tracing::debug!(
+            target: "rein_harness::acp",
+            %error,
+            "could not answer an open permission request `cancelled`"
+        );
     }
 }
 
@@ -2911,12 +2913,12 @@ mod tests {
 
     fn permission_request(id: u64) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
-            "params": {"sessionId": "s-1",
-                "toolCall": {"toolCallId": "t-1", "title": "Edit main.rs", "kind": "edit"},
-                "options": [
-                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
-                ]}})
+        "params": {"sessionId": "s-1",
+            "toolCall": {"toolCallId": "t-1", "title": "Edit main.rs", "kind": "edit"},
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]}})
     }
 
     async fn next_approval(events: &mut BoxStream<'static, HarnessEvent>) -> String {

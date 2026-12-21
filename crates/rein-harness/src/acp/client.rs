@@ -68,6 +68,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// stall a Stop.
 const PROMPT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long a Stop or a shutdown waits for its `cancelled` permission answers
+/// to be written before it carries on.
+const CANCEL_ANSWER_GRACE: Duration = Duration::from_secs(2);
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// How long the supervisor waits for the stderr reader to drain after exit.
 ///
@@ -1202,6 +1205,53 @@ impl AcpClient {
             "session/request_permission",
         )
         .await
+    }
+
+    /// Answers each of `request_ids` (open `session/request_permission`
+    /// requests) with the `cancelled` outcome, and returns once they are
+    /// written, or after a short grace. A shutdown closes the agent's stdin
+    /// right after, which would drop an answer still queued. The first
+    /// failure is returned after every answer had its chance.
+    pub async fn cancel_permissions(&self, request_ids: &[Value]) -> Result<(), AcpError> {
+        const METHOD: &str = "session/request_permission";
+        let deadline = tokio::time::Instant::now() + CANCEL_ANSWER_GRACE;
+        let mut first_error = None;
+        let mut written = Vec::with_capacity(request_ids.len());
+        for request_id in request_ids {
+            let (written_tx, written_rx) = oneshot::channel();
+            let frame = json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": request_id,
+                "result": {"outcome": {"outcome": "cancelled"}},
+            });
+            match self.send_frame_tracked(frame, written_tx, METHOD).await {
+                Ok(()) => written.push(written_rx),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        for written_rx in written {
+            let error = match tokio::time::timeout_at(deadline, written_rx).await {
+                Ok(Ok(Ok(()))) => continue,
+                Ok(Ok(Err(detail))) => AcpError::Closed {
+                    message: format!(
+                        "the ACP writer failed before the answer was written: {detail}"
+                    ),
+                    kind: TransportCloseKind::Write,
+                },
+                Ok(Err(_)) => AcpError::Closed {
+                    message: "the ACP writer exited before the answer was written".into(),
+                    kind: TransportCloseKind::Write,
+                },
+                Err(_) => AcpError::Timeout {
+                    method: METHOD.to_owned(),
+                    seconds: CANCEL_ANSWER_GRACE.as_secs(),
+                },
+            };
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// The child's process id, when this client owns a process.
