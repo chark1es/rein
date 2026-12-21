@@ -127,6 +127,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Stop reaches an ACP agent that is waiting for your permission.** Pressing Stop (or closing the
+  session) while an ACP agent such as Antigravity asks for permission now answers that request
+  `cancelled` before cancelling, as the ACP spec asks, so the agent can stop instead of waiting for
+  an answer that never comes. Approving the card after that runs nothing.
+- **A stuck OpenCode server no longer holds a thread for two minutes.** Answering an approval or
+  stopping a subagent now gives up after 10 seconds, like Stop, so the thread's Stop, approvals and
+  messages stay usable.
 - **A Codex turn that hits "model at capacity" tries again by itself.** When Codex ends a turn
   because the selected model is overloaded, rein keeps the turn going and asks Codex to continue
   the same conversation after a short wait (2, 4, 8, 16, then 30 seconds, five tries at most),

@@ -46,6 +46,11 @@ step (one model request, which OpenCode may retry) or a failed compaction does n
 counts and its error is used if the execution then fails without one of its own. A Stop that fails
 the running step ends the turn as stopped, not failed.
 
+Stop, an approval answer and stopping a subagent each wait at most 10 seconds for OpenCode. A
+server that takes the request and never answers no longer holds the session (its Stop, approvals
+and sends) for two minutes; the action reports that it failed, and force stop still ends a turn
+that will not stop.
+
 ## Sending
 
 A prompt that never reached OpenCode (no connection), or that OpenCode refused (4xx), is reported as
