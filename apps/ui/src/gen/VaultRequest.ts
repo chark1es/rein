@@ -12,11 +12,28 @@ layer: InstructionLayerRef, } | { "type": "use_draft",
 /**
  * The layer.
  */
-layer: InstructionLayerRef, } | { "type": "discard_draft", 
+layer: InstructionLayerRef, 
+/**
+ * The revision in use the person compared the draft with: a layer
+ * that moved on since answers stale and nothing is saved. Older
+ * apps leave it out.
+ */
+base_revision?: number, 
+/**
+ * The draft shown ([`VaultDraft::draft_rev`]): a draft that a later
+ * pull replaced answers stale and nothing is saved. Older apps
+ * leave it out.
+ */
+draft_rev?: number, } | { "type": "discard_draft", 
 /**
  * The layer.
  */
-layer: InstructionLayerRef, } | { "type": "dismiss_notices", 
+layer: InstructionLayerRef, 
+/**
+ * The draft shown: only that one is forgotten; one a later pull
+ * kept stays and comes back. Older apps leave it out.
+ */
+draft_rev?: number, } | { "type": "dismiss_notices", 
 /**
  * The last notice read.
  */

@@ -29,11 +29,28 @@ pub enum VaultRequest {
     UseDraft {
         /// The layer.
         layer: InstructionLayerRef,
+        /// The revision in use the person compared the draft with: a layer
+        /// that moved on since answers stale and nothing is saved. Older
+        /// apps leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        base_revision: Option<u64>,
+        /// The draft shown ([`VaultDraft::draft_rev`]): a draft that a later
+        /// pull replaced answers stale and nothing is saved. Older apps
+        /// leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        draft_rev: Option<u64>,
     },
     /// "Keep theirs": forgets the draft.
     DiscardDraft {
         /// The layer.
         layer: InstructionLayerRef,
+        /// The draft shown: only that one is forgotten; one a later pull
+        /// kept stays and comes back. Older apps leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        draft_rev: Option<u64>,
     },
     /// Clears the notices up to `through`.
     DismissNotices {
@@ -193,6 +210,12 @@ pub struct VaultDraft {
     pub from_computer: String,
     /// When it was kept.
     pub at: DateTime<Utc>,
+    /// Which kept draft this is: a later pull that keeps another one gives
+    /// it another number. "Use mine" and "Keep theirs" name it. Older
+    /// daemons did not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub draft_rev: Option<u64>,
 }
 
 #[cfg(test)]
@@ -209,7 +232,23 @@ mod tests {
         assert_eq!(
             request,
             VaultRequest::UseDraft {
-                layer: InstructionLayerRef::Global
+                layer: InstructionLayerRef::Global,
+                base_revision: None,
+                draft_rev: None,
+            }
+        );
+        // The dialog names the revision and the draft it showed.
+        let named: VaultRequest = serde_json::from_value(serde_json::json!({
+            "type": "discard_draft",
+            "layer": { "kind": "global" },
+            "draft_rev": 7,
+        }))
+        .unwrap();
+        assert_eq!(
+            named,
+            VaultRequest::DiscardDraft {
+                layer: InstructionLayerRef::Global,
+                draft_rev: Some(7),
             }
         );
         assert_eq!(

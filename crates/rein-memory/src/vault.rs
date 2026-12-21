@@ -1321,6 +1321,26 @@ impl MemoryStore {
         }))
     }
 
+    /// Forgets a layer's conflicted draft only while it is the one kept at
+    /// `base_rev` (the one the person was shown): a draft a later pull kept
+    /// instead stays. Answers whether it was forgotten.
+    pub async fn vault_drop_draft_at(
+        &self,
+        layer_id: &str,
+        base_rev: u64,
+    ) -> Result<bool, MemoryError> {
+        let mut tx = self.begin_write().await?;
+        let done =
+            sqlx::query("DELETE FROM prompt_layer_drafts WHERE layer_id = ? AND base_rev = ?")
+                .bind(layer_id)
+                .bind(rev_sql(base_rev))
+                .execute(&mut **tx)
+                .await
+                .map_err(store_error)?;
+        tx.commit_bookkeeping().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Forgets a layer's conflicted draft ("Keep theirs", or after "Use
     /// mine" saved it).
     pub async fn vault_drop_draft(&self, layer_id: &str) -> Result<(), MemoryError> {

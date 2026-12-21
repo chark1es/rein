@@ -658,6 +658,16 @@ async fn e6_a_layer_race_keeps_a_draft() {
     assert_eq!(draft.body, "Use pnpm. Prefer small commits.");
     assert_eq!(draft.from_device, "dev_a");
     assert!(a.vault_draft("global").await.unwrap().is_none());
+    // Council A A4: forgetting names the draft shown; another one (a later
+    // pull's) is not forgotten in its place.
+    assert!(
+        !b.vault_drop_draft_at("global", draft.base_rev + 1)
+            .await
+            .unwrap()
+    );
+    assert!(b.vault_draft("global").await.unwrap().is_some());
+    assert!(b.vault_drop_draft_at("global", draft.base_rev).await.unwrap());
+    assert!(b.vault_draft("global").await.unwrap().is_none());
 }
 
 /// E7: one repository registered under two keys on two computers converges
