@@ -119,7 +119,9 @@
       "project": "このプロジェクト",
       "thread": "このスレッド",
       "machine": "このマシン"
-    }
+    },
+    "accepted": "あなたが承認",
+    "anchor": "{{value}} に言及"
   },
   "editor": {
     "newTitle": "新しいメモリ",
@@ -219,7 +221,12 @@
       "outside": "外部エージェントの提案",
       "unused": "使われなかったためアーカイブ",
       "kept": "もう一方の版より残された",
-      "replacedInConflict": "残した版に置き換えられた"
+      "replacedInConflict": "残した版に置き換えられた",
+      "editedMarkdown": "Markdown で編集",
+      "writtenMarkdown": "Markdown で作成",
+      "removedMarkdown": "Markdown テキストで削除",
+      "importedFile": "ファイルから読み込み",
+      "importedClaude": "Claude Code から読み込み"
     }
   },
   "thread": {
@@ -288,7 +295,7 @@
     "openHint": "すべてのメモリを読み、編集し、確認する",
     "openAction": "メモリを開く",
     "export": "エクスポート",
-    "exportHint": "すべてのメモリと履歴を JSON で",
+    "exportHint": "すべてのメモリと履歴：スコープごとの Markdown ファイルと完全な memory.json を zip で",
     "exportAction": "エクスポート…",
     "deleteAll": "すべてのメモリを削除",
     "deleteAllHint": "このマシンのすべての範囲のメモリ",
@@ -377,5 +384,90 @@
       "done_other": "{{count, number}} 件のメモを移動しました。",
       "doneWithKept": "{{moved}}を移動しました。移動先にすでにあった、または削除済みだった {{kept}} 件は残しました。"
     }
+  },
+  "text": {
+    "open": "Markdown で編集",
+    "title": "Markdown で編集",
+    "lead": "「##」ブロック 1 つがメモ 1 件です。タイトルやメモを変える、ブロックを足す、消してアーカイブする、ができます。適用するとすべてまとめて変わるか、何も変わりません。",
+    "scope": "メモ",
+    "editor": "Markdown のメモリ",
+    "reload": "変更を破棄",
+    "openEditor": "自分のエディタで開く",
+    "editorOpen": "エディタで開いています。そこで保存してから「適用」を押すと、rein がファイルを読み戻します。",
+    "apply": "適用",
+    "notes_other": "{{count, number}} 件のメモ",
+    "line": "{{line, number}} 行目",
+    "errorsTitle_other": "問題が {{count, number}} 件あります。何も変更していません。",
+    "confirmTitle_other": "{{count, number}} 件のメモをアーカイブしますか？",
+    "confirmBody": "これらのブロックはテキストから消えています。アーカイブしたメモは残りますが、エージェントには送られなくなります。",
+    "confirmApply_other": "アーカイブして適用",
+    "keepEditing": "編集を続ける",
+    "applied": "メモリを更新しました：{{summary}}。",
+    "nothing": "変更はありません。",
+    "count": {
+      "updated_other": "{{count, number}} 件を変更",
+      "created_other": "{{count, number}} 件を追加",
+      "archived_other": "{{count, number}} 件をアーカイブ",
+      "duplicates_other": "{{count, number}} 件は保存済み"
+    },
+    "errors": {
+      "text_before_first_note": "最初の「##」メモより前に置けるのはタイトルとコメントだけです。",
+      "missing_meta": "メモの「##」タイトルのすぐ下に <!-- kind=… --> の行を置いてください。",
+      "unclosed_comment": "このコメントは同じ行の --> で閉じてください。",
+      "bad_meta": "ここの「{{detail}}」は rein にはわかりません。id=、rev=、kind=、pinned を使ってください。",
+      "bad_kind": "kind= は preference、convention、fact、lesson のいずれかです。",
+      "bad_revision": "id= と rev= はセットで、rev= は数字です。",
+      "duplicate_id": "この id は上のメモですでに使われています。",
+      "unknown_note": "ここで使われているメモにこの id はありません。新しいメモとして保存するには id= と rev= を消してください。",
+      "stale": "テキストを開いた後にこのメモが変わりました（現在はリビジョン {{detail}}）。変更をコピーし、破棄してから編集し直してください。",
+      "secret": "このメモには{{kind}}が含まれているようです。rein は認証情報を保存しないので、取り除いてください。",
+      "empty_title": "「## 」の後にタイトルを書いてください。",
+      "title_too_long": "タイトルは 120 文字までです。",
+      "body_too_long": "メモは 4 KB までです。"
+    },
+    "secretKind": {
+      "api_key": "API キーやアクセストークン",
+      "authorization_header": "Authorization ヘッダー",
+      "private_key": "秘密鍵",
+      "jwt": "JSON Web Token",
+      "secret_assignment": "パスワードやシークレット",
+      "url_credentials": "パスワード付きの URL",
+      "random_token": "ランダムに見えるトークン",
+      "live_value": "rein が保持中のシークレット値"
+    }
+  },
+  "import": {
+    "row": "読み込み",
+    "rowHint": "rein のエクスポートか Claude Code の自動メモリから",
+    "open": "読み込む…",
+    "title": "メモリを読み込む",
+    "lead": "読み込んだメモは、自分のものとして読み込まない限り「提案」で承認を待ちます。認証情報らしいメモは拒否され、削除したメモは削除されたままです。",
+    "asMine": "自分のメモとして読み込む",
+    "asMineHint": "自分で書いたものとして、すぐに使われます",
+    "file": "rein のエクスポート",
+    "fileHint": "エクスポートの zip、その memory.json、またはその Markdown ファイル 1 つ",
+    "pick": "ファイルを選ぶ…",
+    "claude": "Claude Code の自動メモリ",
+    "claudeHint": "{{computer}} で Claude Code がプロジェクトごとに保存しているメモ",
+    "claudeAction": "読み込む",
+    "tooLarge": "このファイルは大きすぎて読み込めません。上限は 4 MB です。",
+    "none": "新しく読み込むものはありません。",
+    "importedMine_other": "{{count, number}} 件のメモを読み込みました。",
+    "importedSuggested_other": "{{count, number}} 件のメモを読み込みました。「提案」で待っています。",
+    "rest": "除外：{{list}}。",
+    "duplicates_other": "保存済み {{count, number}} 件",
+    "deleted_other": "以前削除した {{count, number}} 件",
+    "secrets_other": "認証情報らしい {{count, number}} 件",
+    "skipped_other": "ここでは使えない {{count, number}} 件"
+  },
+  "autoMemory": {
+    "title": "Claude のメモリの代わりに rein のメモリを使いますか？",
+    "body": "Claude Code はこのコンピュータに独自の自動メモリを持っています。rein が動かすスレッドでは rein のメモリに置き換えられるので、どのハーネスも同じメモで作業できます。",
+    "switchHint": "「読み込んで切り替え」は Claude のメモを提案として取り込み、rein のスレッドでは Claude が自分のメモリを読み書きしなくなります。設定 → メモリでいつでも変更できます。",
+    "switch": "読み込んで切り替え",
+    "keep": "両方使う",
+    "group": "Claude Code",
+    "setting": "Claude の自動メモリの代わりに rein のメモリを使う",
+    "settingHint": "このコンピュータで rein が動かすスレッドでは、Claude Code は自分のメモリファイルを読み書きしません。エージェントには rein のメモリを使うよう伝えます。ファイルの書き込みを許されたエージェントは、何かを覚えるよう頼むと CLAUDE.md など別のファイルに保存することがあります。"
   }
 }

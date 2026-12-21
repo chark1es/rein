@@ -17975,6 +17975,38 @@ tool call before making it; one that does not makes every in-turn remember a sug
 fails safe. The conflict link is written without a revision bump (bookkeeping about both notes), so
 WP10 must enqueue both rows when it adds the outbox.
 
+**Follow-up: the text form as built (WP11).** `rein_memory::markdown` and `rein_memory::import`,
+`MemoryRequest::Text`. Decided while building it:
+
+- *Scope of a text.* One text is the notes **in use** (active) of global, or of one project read
+  with its aliases (ADR-247); new blocks go to the alias head. Suggestions, archived notes and
+  legacy thread notes are not in it, so a text never resurrects or accepts them by accident.
+- *Lossless round trip.* A body line that would read as a heading gets one more leading
+  backslash on render and loses one on parse. Tags, `local_only` and provenance are outside the
+  format and kept as they are; Markdown keeps title, body, kind and pin, `memory.json` everything.
+- *No lost updates.* The apply carries `read_ids`, the notes the text held when read: only those
+  can be archived by a deleted block, so a note saved while the text was open survives. A changed
+  block whose `rev` is not the note's revision is `stale`; an unchanged block is not checked. A new
+  block equal (content hash) to an unnamed note in use **is** that note: no archive, no copy (a
+  retyped block, a double Apply). A new block equal to a named note is a duplicate, counted.
+- *Archive confirmation* is a second request echoing the count (`confirm_archive`); a different
+  count, or none, applies nothing and answers `confirm {archive, titles}`.
+- *Errors* carry a code, a detail (the token, the current revision, the credential's kind code;
+  never a value) and English text; the UI translates the code. Store refusals during the write
+  (a live secret, a revision moved between plan and write) map to the block's line.
+- *Imports* are written as the person (`Actor::User`, reason *imported from a file* / *from
+  Claude Code*). Suggestions are `origin = inferred` with a `Create` proposal; Claude's carry
+  `source_harness = claude_code`, so the page says who wrote them. A duplicate is any note with
+  the same content hash in the scope, in any state, so a re-import changes nothing; a tombstone
+  blocks a note as it does an agent write. `git:` keys are kept even when unseen here; a `path:`
+  key unknown to this computer is skipped.
+- *Claude auto-memory* is a per-computer setting, `replace_claude_auto_memory: Option<bool>`
+  (`None` = not asked yet). The env var is set at spawn while memory is on and the answer is
+  `true`; it passes to the CLI like any other override (VT-11 PASS on 2.1.353).
+- *Try a prompt* reuses `inject::finish` with a thread id no real thread has, so its blocks are
+  byte-for-byte a new session's first message (no withdrawals owed) and nothing is recorded; the
+  missing-file guard may still mark `files_missing_at`, as a turn would.
+
 ## ADR-241: Memory retrieval: identifier-aware lexical lists, a multiplicative prior, an injection gate that can return nothing, and an eval set
 
 **Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (ranking) and ADR-087

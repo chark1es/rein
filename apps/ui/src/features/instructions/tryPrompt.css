@@ -1,0 +1,70 @@
+/* Try a prompt (ADR-240, text form), under Settings → Instructions →
+   Effective prompt. Tokens only; see DESIGN.md. */
+
+.q-try-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.q-try-form [data-slot="input"],
+.q-try-form input {
+  flex: 1;
+  min-width: 0;
+}
+.q-try-out {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.q-try-tier h3 {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.q-try-tier ul {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.q-try-tier li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.q-try-tier .hd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.q-try-tier .h {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.q-try-tier .ttl {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-try-tier .tok {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-try-tier .why {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}

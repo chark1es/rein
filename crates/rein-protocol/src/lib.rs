@@ -58,6 +58,7 @@ pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
 pub mod memory_identity;
+pub mod memory_text;
 mod notifications;
 pub mod project_config;
 pub mod projects;
@@ -206,6 +207,11 @@ pub use memory::{
 pub use memory_identity::{
     MemoryProjectAction, MemoryProjectHint, MemoryProjectHintKind, MemoryProjectIdentity,
     MemoryProjectOutcome,
+};
+pub use memory_text::{
+    MemoryExportFile, MemoryImportReport, MemoryImportSource, MemoryMarkdown,
+    MemoryMarkdownApply, MemoryMarkdownError, MemoryMarkdownErrorCode, MemoryPreview,
+    MemoryPreviewItem, MemoryPreviewSkip, MemoryTextAction, MemoryTextOutcome,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{

@@ -55,11 +55,19 @@ export function awaitsAcceptance(memory: Memory): boolean {
  * A reason the daemon gave for sending a memory, in the active language.
  *
  * The daemon writes a small fixed vocabulary (`pinned`, `written by you`,
- * `keyword: a, b`, `scope: project`); anything else is shown as sent.
+ * `accepted by you`, `anchor: path a.rs`, `keyword: a, b`, `scope: project`);
+ * anything else is shown as sent.
  */
 export function reasonLabel(t: T, reason: string): string {
   if (reason === "pinned") return t("reason.pinned");
   if (reason === "written by you") return t("reason.yours");
+  if (reason === "accepted by you") return t("reason.accepted");
+  if (reason.startsWith("anchor: ")) {
+    // `anchor: <kind> <value>`: the value is what matched.
+    const anchor = reason.slice("anchor: ".length);
+    const space = anchor.indexOf(" ");
+    return t("reason.anchor", { value: space >= 0 ? anchor.slice(space + 1) : anchor });
+  }
   if (reason.startsWith("keyword: ")) {
     return t("reason.keyword", { terms: reason.slice("keyword: ".length) });
   }

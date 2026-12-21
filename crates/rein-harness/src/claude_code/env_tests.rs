@@ -104,6 +104,9 @@ async fn check_the_child_environment() {
     let mut spec = super::cost_session_tests::spec(workspace.path(), None);
     spec.env_overrides
         .insert("CLAUDE_EFFORT".into(), "low".into());
+    // The daemon's switch for Claude's own auto-memory (DL-20) reaches the CLI.
+    spec.env_overrides
+        .insert(ENV_DISABLE_AUTO_MEMORY.into(), "1".into());
     let mut session = harness.start_session(spec).await.expect("start");
     let mut events = session.events();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -131,4 +134,16 @@ async fn check_the_child_environment() {
         );
     }
     assert!(!env.contains("from-the-parent-session"), "{env}");
+    assert!(
+        env.lines()
+            .any(|line| line == "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"),
+        "{env}"
+    );
+}
+
+#[test]
+fn the_auto_memory_switch_is_passed_to_the_cli_not_kept_by_rein() {
+    assert_eq!(ENV_DISABLE_AUTO_MEMORY, "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    assert!(!REIN_ONLY_ENV.contains(&ENV_DISABLE_AUTO_MEMORY));
+    assert!(!SCRUBBED_ENV.contains(&ENV_DISABLE_AUTO_MEMORY));
 }

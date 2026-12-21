@@ -184,6 +184,11 @@ async function send(request: MemoryRequest): Promise<ResponseBody> {
   return getClient().request({ type: "memory", request });
 }
 
+/** Sends one memory request to the computer in front. */
+export function sendMemoryRequest(request: MemoryRequest): Promise<ResponseBody> {
+  return send(request);
+}
+
 /** The client refused it: this daemon has no memory at all. */
 function unsupported(error: ProtoError): boolean {
   return clientSource(error)?.kind === "memoryUnsupported";

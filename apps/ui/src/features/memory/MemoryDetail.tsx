@@ -683,6 +683,11 @@ const KNOWN_REASONS = {
   "remembered by an agent": "remembered",
   "proposed by an outside agent": "outside",
   "unused for too long": "unused",
+  "edited as Markdown": "editedMarkdown",
+  "written as Markdown": "writtenMarkdown",
+  "removed from the Markdown text": "removedMarkdown",
+  "imported from a file": "importedFile",
+  "imported from Claude Code": "importedClaude",
 } as const;
 
 function revisionReason(t: MemoryT, reason: string): string {

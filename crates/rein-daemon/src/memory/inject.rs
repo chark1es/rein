@@ -172,6 +172,14 @@ pub trait MemoryContextSource: Send + Sync {
 
     /// Counts a retrieval that missed [`MEMORY_DEADLINE`].
     fn note_timeout(&self);
+
+    /// Whether Claude Code sessions rein starts run without Claude's own
+    /// auto-memory, because the person chose rein memory instead
+    /// (DESIGN DL-20): the spawn then sets
+    /// [`rein_harness::ENV_DISABLE_AUTO_MEMORY`].
+    fn replaces_claude_auto_memory(&self) -> bool {
+        false
+    }
 }
 
 /// One tier's block: `<rein_memory tier="…">`, P1's framing sentence, then

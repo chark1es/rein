@@ -1514,6 +1514,12 @@ pub enum ResponseBody {
         /// What it did, and the settings after it.
         outcome: crate::memory_identity::MemoryProjectOutcome,
     },
+    /// A memory-as-text answer: Markdown, an apply, an export, an import or
+    /// a prompt preview (ADR-240, text form).
+    MemoryText {
+        /// What it answered.
+        outcome: crate::memory_text::MemoryTextOutcome,
+    },
     /// Memory counts and storage.
     MemoryStats {
         /// The stats.

@@ -39,6 +39,9 @@ use super::settings::MemorySettingsStore;
 use crate::projects::ProjectService;
 use crate::threads::ThreadManager;
 
+/// Memory as text: Markdown, export and import, Try a prompt (ADR-240).
+mod text;
+
 /// The database file inside the data directory.
 pub const DB_FILE: &str = "memory.db";
 
@@ -2280,6 +2283,10 @@ impl MemoryContextSource for MemoryService {
                 thread_id: Some(thread_id),
             });
         });
+    }
+
+    fn replaces_claude_auto_memory(&self) -> bool {
+        MemoryService::replaces_claude_auto_memory(self)
     }
 
     fn note_timeout(&self) {

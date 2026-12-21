@@ -988,6 +988,11 @@ export class MockMemory {
         hooks.ok({ type: "memory_feedback", id: request.id });
         return;
       }
+      case "text":
+        // Memory as text runs the daemon's own Markdown codec, retrieval and
+        // importers; the demo has none of them.
+        hooks.err("unsupported", "Not available in the demo", null);
+        return;
       case "project": {
         this.projectAction(request.action, hooks);
         return;

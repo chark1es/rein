@@ -29,7 +29,9 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
 import { connectedMachines, navigate, pushToast, useApp } from "@/lib/store/appStore";
+import { AutoMemoryField, AutoMemoryQuestion } from "./AutoMemoryPrompt";
 import { storageSize } from "./labels";
+import { MemoryTransferRows } from "./MemoryTransfer";
 import { openMemory } from "./routes";
 import {
   loadMemorySettings,
@@ -95,6 +97,7 @@ export function MemoryLabsGroup() {
       {frontName ? (
         <p className="q-field-note">{t("labs.onComputer", { computer: frontName })}</p>
       ) : null}
+      <AutoMemoryQuestion />
     </div>
   );
 }
@@ -166,6 +169,7 @@ export function MemorySettingsForm() {
         />
       )}
       <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+      <AutoMemoryQuestion />
     </div>
   );
 }
@@ -455,7 +459,34 @@ function ComputerMemory({ part }: { part: SettingsComputer }) {
         )}
       </div>
 
-      <Storage client={part.client} editable={editable} computer={part.computer.key} />
+      {value.enabled ? (
+        <div className="q-group">
+          <h2>{t("autoMemory.group")}</h2>
+          <AutoMemoryField
+            value={value.replace_claude_auto_memory === true}
+            editable={editable}
+            onChange={async (next) => {
+              try {
+                await sendMemoryTo(part.client, {
+                  type: "set_settings",
+                  update: { replace_claude_auto_memory: next },
+                });
+                await loadScoped(memorySettingsResource, part.computer.key);
+              } catch (error) {
+                pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+              }
+            }}
+          />
+        </div>
+      ) : null}
+
+      <Storage
+        client={part.client}
+        editable={editable}
+        computer={part.computer.key}
+        computerName={part.computer.name}
+        memoryOn={value.enabled}
+      />
     </>
   );
 }
@@ -464,17 +495,20 @@ function Storage({
   client,
   editable,
   computer,
+  computerName,
+  memoryOn,
 }: {
   client: ReinClient;
   editable: boolean;
   computer: string;
+  computerName: string;
+  memoryOn: boolean;
 }) {
   const { t } = useTranslation(["memory", "common"]);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [statsError, setStatsError] = useState<ProtoError | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirm, setConfirm] = useState(false);
-  const [exporting, setExporting] = useState(false);
   const loadStats = useCallback(async () => {
     try {
       const body = await sendMemoryTo(client, { type: "stats" });
@@ -489,12 +523,6 @@ function Storage({
   useEffect(() => {
     void loadStats();
   }, [loadStats]);
-  const exportMemory = async () => {
-    const body = await sendMemoryTo(client, { type: "export" });
-    // i18n-ignore-next-line: a reply of the wrong type is a daemon bug
-    if (body.type !== "memory_export") throw new Error(body.type);
-    return body.export;
-  };
   const deleteAllMemory = async (scope: MemoryDeleteScope) => {
     setDeleting(true);
     try {
@@ -506,27 +534,6 @@ function Storage({
       return body.count;
     } finally {
       setDeleting(false);
-    }
-  };
-
-  const download = async () => {
-    setExporting(true);
-    try {
-      const data = await exportMemory();
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `rein-memory-${data.exported_at.slice(0, 10)}.json`;
-      anchor.rel = "noopener";
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    } catch (error) {
-      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
-    } finally {
-      setExporting(false);
     }
   };
 
@@ -552,22 +559,16 @@ function Storage({
           {stats ? storageSize(stats.storage_bytes, formatNumber) : null}
         </div>
       </div>
-      <div className="q-field">
-        <div className="lab">
-          <div className="t">{t("settings.export")}</div>
-          <div className="s">{t("settings.exportHint")}</div>
-        </div>
-        <div className="ctl">
-          <Button
-            variant="secondary"
-            disabled={!editable || exporting}
-            aria-busy={exporting || undefined}
-            onClick={() => void download()}
-          >
-            {t("settings.exportAction")}
-          </Button>
-        </div>
-      </div>
+      <MemoryTransferRows
+        client={client}
+        computer={computerName}
+        editable={editable}
+        memoryOn={memoryOn}
+        onImported={() => {
+          void loadStats();
+          void loadScoped(memorySettingsResource, computer);
+        }}
+      />
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("settings.deleteAll")}</div>
