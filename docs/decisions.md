@@ -15773,6 +15773,144 @@ per-submodule `submodule.<name>.ignore` loses to a set `diff.ignoreSubmodules` i
 reads (the option sets git's override flag; porcelain lets the per-submodule setting win). The
 memory crate's project probe keeps its own git setup.
 
+## ADR-208: Long local git writes have no deadline, and a worktree removal moves the checkout aside first
+
+**Status:** accepted · 2026-12-20
+
+### Context
+
+Local git writes that run a project's own code had fixed deadlines: the checkout of a new
+worktree (post-checkout hook, Git LFS smudge) and its submodule update 120 s, `git add` and
+`git commit` (clean filters, pre-commit and commit-msg hooks) 180 s, and `git worktree remove` of
+a checkout with a big `node_modules`, `target` or `.venv` 30 s. On a monorepo, with LFS, under
+Windows Defender or on WSL's 9p mounts these are routine durations, so valid work was killed, a
+killed checkout left a registered worktree and branch behind, and the kill could leave a lock.
+
+`git worktree remove` also deletes in place. It stops at the first entry it cannot delete (an open
+file on Windows, a read-only folder, a dev server still writing) and then deletes the registration
+anyway ("there's no going back from here"), leaving a half-deleted folder whose ignored files are
+gone and whose tracked files read as edits, so a plain retry refuses with "has uncommitted
+changes". T3 Code fixed both in #23802, #28482, #24604, #42034, #53508 and #44406.
+
+### Decision
+
+- **A cancellable run without a deadline.** `process_tree::run_cancellable` runs a tree like
+  `run_bounded` but its only wall-clock bound is `LONG_WRITE_CEILING` (30 minutes, a leak guard);
+  a `Cancel` flag ends it the way a deadline does (SIGTERM, ADR-194's grace, SIGKILL; the job on
+  Windows), and a run whose flag is already set never starts. `git::run_long_write` and
+  `run_long_write_command` (lock retries inside one ceiling) wrap it; a cancel reads as
+  "git was cancelled".
+- **Output a hook's process holds.** Every run (bounded or cancellable) watches its leader without
+  reaping it (`waitid(WNOWAIT)` on Unix), so the group id stays reserved, and the tree stays
+  registered, until the output is collected. Once the leader has exited, a pipe a leftover process
+  (a hook's `watcher &`) holds open gets at most 30 s, never the rest of the ceiling, and then the
+  run reports `OutputHeld(status)`: the leader's real exit status. A long write that exited 0 keeps
+  that result (a commit that landed is reported as committed, without its output); one that failed
+  says a process the hook started held git's output, never "still running after 30 minutes". A
+  bounded read keeps reporting it as its timeout, so no caller parses partial output. A cancel that
+  arrives while a helper still holds the pipes ends that helper through the group (job) the run
+  still owns, then reaps the leader; the helper of a run that was not cancelled is left running,
+  as a terminal would leave it.
+- **Worktree creation.** The checkout and the submodule update are long writes; every other step
+  (probes, `git worktree add --no-checkout`, which runs no hook, a rollback's removal) keeps the
+  120 s step limit, and the submodule update's network part keeps the stall limit (ADR-194). Each
+  create registers a cancel flag with the creator's admission state. Closing admission (shutdown)
+  sets every flag, so a shutdown no longer waits for as long as a hook runs; dropping the create's
+  future (a start request nobody waits for) sets it too, and a create cancelled after its last long
+  step rolls back at once instead of at the next start. The errors name the step ("the checkout
+  (with the project's checkout hook) was cancelled"); the daemon logs when each long step starts.
+- **Commits.** One `CommitBudget` (`COMMIT_TIMEOUT`, the 30-minute leak guard) starts with the
+  request and is shared by the status reads, `git add` (clean filters), `git commit` (hooks), their
+  lock retries and the reads between them; each read takes its usual limit but never past the
+  budget, and running out reads "git timed out after 1800s (the commit's hooks and filters
+  included)". Only the result reads after the commit landed are outside it. The panel waits the
+  budget plus two minutes (`COMMIT_TIMEOUT_MS`), so it never gives up before a commit that lands
+  later. A client from before this change still waits its old 200 s (`ACTION_TIMEOUT_MS`): a hook
+  slower than that shows a client timeout there while the commit may still land; the next status
+  read shows it. Push keeps its timeouts (network, ADR-194). Commits have no cancel path besides
+  the daemon's shutdown, which ends every running tree.
+- **Removal moves the checkout aside, and proves what it moves.** After every check
+  (`verify_current`) passes, a clear moves an existing checkout into
+  `<root>/.rein-trash/<32 hex>`, where `<root>` is the deepest of the configured worktree location
+  and the data directory that holds it. In order:
+  1. A locked registration is refused, as git refuses it.
+  2. **Identity.** The folder must be a real folder (not a symlink or junction) holding a plain
+     `.git` file whose link, resolved from the folder's own place (so git 2.48's relative links
+     work), names exactly the one admin dir the registration snapshot found for that path, and that
+     admin dir's `gitdir`, resolved from the admin dir, must name the file back. Another
+     repository put at the old path (its `.git` a folder), a gitfile naming another admin dir, or
+     two admin dirs naming the path are refused ("could not confirm the folder is this worktree's
+     checkout", blocked) with or without force.
+  3. **Record and lock.** `<id>.json` (owner-only, written atomically) records the original path,
+     the admin dir, both links byte for byte and the phase `moving`; then
+     `git worktree lock --reason "rein: clearing"`. The lock keeps `git worktree prune` (subagents
+     run it) and another clear (which sees "is locked") off the registration while the checkout is
+     away. The trash folder must be a private real folder (Unix: this user's, mode 0700).
+  4. The rename: atomic on one filesystem, failing up front when something holds the folder open
+     (Windows, "in use by another program…", blocked) or it is a mount point.
+  5. **Re-verify** that the folder now in the trash is the one proven (same device and inode on
+     Unix, same `.git` bytes, unchanged `gitdir`), then stamp the record: its new modification time
+     is the moment the last check starts, on the checkout's own filesystem clock.
+  6. Without force, git's own refusal is repeated through the admin dir
+     (`git --git-dir=<admin> --work-tree=<moved>`, never the moved folder's own link): a populated
+     submodule (a `modules` folder in the admin dir, or a gitlink whose folder holds `.git`) or
+     anything `git status --untracked-files=all --ignore-submodules=none` reports.
+  7. **Writers.** A running program (other than the daemon) whose working directory, or on Linux an
+     open file, is inside the moved folder refuses the clear, with or without force: Linux reads
+     `/proc`, macOS asks `proc_pidinfo` for working directories; on Windows the rename already
+     failed. This covers terminals and agent processes rein runs, and anything else.
+  8. The registration is dropped with `git worktree remove --force --force` (the lock is rein's own;
+     a person's lock was refused in step 1), only while nothing is at the old path again, and the
+     record moves to phase `dropped`.
+  Any refusal from step 5 on renames the folder back and lifts rein's lock (only a lock whose reason
+  is exactly `rein: clearing` is ever removed). A put-back that fails reports where the checkout is
+  and keeps both the record and the lock, so nothing else drops the registration and the next start
+  puts it back.
+- **Deleting, after a grace.** A checked (non-forced) checkout waits five minutes in the trash; then
+  anything in it modified at or after the stamp, a subfolder that cannot be read, or a program
+  working inside it keeps the entry (phase `kept`, logged) instead of deleting it. Otherwise it is
+  deleted on a background thread with no deadline, making read-only folders writable on a second
+  try, and its record goes last. A forced clear deletes at once.
+- **Fallbacks.** A checkout outside those roots (a person's own worktree) is never given a trash
+  folder beside it, and a trash on another filesystem (`EXDEV`) falls back to today's in-place
+  `git worktree remove`, now bounded only by the leak guard. A put-back that fails reports where the
+  checkout is; its registration still exists.
+- **Startup sweep.** `WorktreeTracker::open` (data directory) and `set_settings` (configured
+  location) sweep each `.rein-trash` before any clear can run, acting on records only, never on a
+  guess from a folder's own `.git`. A trash folder that is a link, a junction or not private is left
+  alone, and so is any entry that is not a real folder. Put-backs happen synchronously, before any
+  delete thread starts: an entry in phase `moving` goes back to its recorded path only when its
+  `.git` bytes, its admin dir's `gitdir` bytes and rein's lock all still match the record and
+  nothing is at that path, and the lock is then lifted. Anything else is kept: an admin dir that
+  cannot be read (an offline drive), one whose `gitdir` now names another checkout (a reused admin
+  name), a taken path. Only entries in phase `dropped` are deleted, after the same "modified since
+  the stamp" look as a clear's own delete; entries in phase `kept` and folders without a record are
+  never touched. A record whose entry is gone is forgotten once nothing of rein's is left to lift.
+- **Kept out of view.** The file watcher's ignored names and the workspace search skip
+  `.rein-trash`.
+
+### Consequences
+
+- Only the data directory and the location configured now are swept. Trash left under a location
+  configured earlier is not finished by rein; its records say where each checkout came from.
+- A clear on Linux or macOS refuses a checkout a program still works in (a terminal, an idle
+  agent), which `git worktree remove` used to delete anyway; Windows refused it already.
+- A clear that runs into the in-place fallback (a checkout outside rein's folders, or `EXDEV`)
+  holds the clear lock for as long as `git worktree remove` takes, up to the leak guard, so other
+  clears wait. Settings waits 10 minutes for a clear's answer; when none came (a timeout or a
+  dropped connection) it keeps the clear pending and sends an empty `clear_worktrees`, which waits
+  behind the daemon's clear lock and so answers only once every earlier clear is done, with the
+  rows as they are then (any daemon version answers one). Only then may the person retry.
+- An entry kept in `.rein-trash` stays until a person deletes it.
+
+- A wedged hook can hold a new worktree, or a commit, for up to 30 minutes. There is no Cancel
+  control for a start or a commit in the app yet (follow-up: a `cancel_start { start_id }` request
+  wired to the create's flag).
+- Disk space from a removed checkout is freed after the clear answers, in the background.
+- A checkout whose trash would be on another drive still deletes in place and can still fail
+  partway, as before.
+- Windows cannot let git clean up on a cancel (ADR-194); the job is ended at once.
+
 ## ADR-209: File watches send batches with a rescan flag; searches stop when nobody listens; every store shares bounded SQLite settings
 
 **Status:** Accepted (2026-12-19).

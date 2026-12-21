@@ -33,8 +33,67 @@ use crate::worktrees::git;
 
 /// Deadline for one status read.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for staging and committing, including hooks.
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(180);
+/// The only bound on a commit request, from its start until the commit has
+/// landed: `git add` runs LFS and other clean filters, `git commit` the
+/// project's pre-commit and commit-msg hooks (a test suite, lint-staged),
+/// which take as long as they take. One budget is shared by the reads, the
+/// staging, the commit and their lock retries, so the whole request fits the
+/// app's wait (`COMMIT_TIMEOUT_MS`, a little more for the result reads after
+/// the commit). A leak guard, not a deadline (ADR-208).
+const COMMIT_TIMEOUT: Duration = crate::process_tree::LONG_WRITE_CEILING;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: [`COMMIT_TIMEOUT`] for commits on this thread.
+    static COMMIT_BUDGET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The deadline every step of one commit request shares (ADR-208).
+struct CommitBudget {
+    limit: Duration,
+    deadline: std::time::Instant,
+}
+
+impl CommitBudget {
+    /// Starts now, with [`COMMIT_TIMEOUT`] (or a test's shorter budget).
+    fn start() -> Self {
+        #[cfg(test)]
+        let limit = COMMIT_BUDGET
+            .with(std::cell::Cell::get)
+            .unwrap_or(COMMIT_TIMEOUT);
+        #[cfg(not(test))]
+        let limit = COMMIT_TIMEOUT;
+        Self {
+            limit,
+            deadline: std::time::Instant::now() + limit,
+        }
+    }
+
+    /// The time left for a write, or the budget's error once none is.
+    fn left(&self) -> Result<Duration, GitActionError> {
+        let left = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(self.spent());
+        }
+        Ok(left)
+    }
+
+    /// A read's limit: its usual one, never past the budget.
+    fn read(&self) -> Result<Duration, GitActionError> {
+        self.left().map(|left| left.min(STATUS_TIMEOUT))
+    }
+
+    /// The error of a commit that ran out of its budget.
+    fn spent(&self) -> GitActionError {
+        GitActionError::Git(format!(
+            "git timed out after {}s (the commit's hooks and filters included)",
+            self.limit.as_secs()
+        ))
+    }
+}
 /// Deadline for a push, including slow remotes.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(180);
 /// The whole budget for opening a pull request: the remote lookup, the push
@@ -735,17 +794,33 @@ fn worktree_bytes(
 /// [`git::died_on_index_lock`] for `commit`, whose index lock is taken before
 /// any hook runs: a hook is never run twice, and a hook's own lock trouble is
 /// reported as the hook's failure, with its output.
+///
+/// A long write (ADR-208): only `budget` bounds it, shared with the rest of
+/// the request, and a hook's leftover process holding git's output does not
+/// turn a commit that landed into a failure.
 fn git_write(
     workspace: &Path,
     args: &[&str],
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
-    limit: Duration,
+    budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
-    let mut retry = git::LockRetry::new(limit);
+    let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
-        let output =
-            git::run_raw_output(workspace, args, retry.remaining()).map_err(GitActionError::Git)?;
+        let mut command = git::command_in(workspace);
+        command.args(args);
+        let output = git::run_long_write(
+            &mut command,
+            &crate::process_tree::Cancel::new(),
+            retry.remaining(),
+        )
+        .map_err(|error| {
+            if git::timed_out(&error) {
+                budget.spent()
+            } else {
+                GitActionError::Git(error)
+            }
+        })?;
         if !retry.again(retry_on(&output).is_some()) {
             break output;
         }
@@ -1414,6 +1489,7 @@ pub(crate) fn commit_blocking(
     paths: Option<&[String]>,
 ) -> Result<GitCommitResult, GitActionError> {
     let message = validate_message(message)?;
+    let budget = CommitBudget::start();
     let status = status_blocking(workspace)?;
     // A rebase leaves a detached HEAD too; naming the operation is the useful
     // message, so it is checked first.
@@ -1447,12 +1523,12 @@ pub(crate) fn commit_blocking(
             &args,
             git::failed_on_lock,
             || ensure_commit_target(workspace, &target),
-            COMMIT_TIMEOUT,
+            &budget,
         )?;
     }
 
     let prefix = if paths.is_none() {
-        git_opt(workspace, &["rev-parse", "--show-prefix"], STATUS_TIMEOUT).unwrap_or_default()
+        git_opt(workspace, &["rev-parse", "--show-prefix"], budget.read()?).unwrap_or_default()
     } else {
         String::new()
     };
@@ -1471,7 +1547,7 @@ pub(crate) fn commit_blocking(
                 "--",
             ];
             args.extend(paths.iter().map(String::as_str));
-            git_bytes(workspace, &args, STATUS_TIMEOUT)?
+            git_bytes(workspace, &args, budget.read()?)?
         }
         None => staged_snapshot(workspace, &prefix)?,
     };
@@ -1511,7 +1587,7 @@ pub(crate) fn commit_blocking(
     let index = git::run_path_with_timeout(
         workspace,
         ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        STATUS_TIMEOUT,
+        budget.read()?,
     )
     .map_err(GitActionError::Git)?;
     if let Err(error) = git_write(
@@ -1519,7 +1595,7 @@ pub(crate) fn commit_blocking(
         &args,
         |output| git::died_on_index_lock(output, &index),
         recheck,
-        COMMIT_TIMEOUT,
+        &budget,
     ) {
         let GitActionError::Git(message) = error else {
             return Err(error);

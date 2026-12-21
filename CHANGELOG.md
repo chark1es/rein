@@ -137,6 +137,19 @@ All notable changes to rein are recorded here. The format follows
   stopping a subagent now gives up after 10 seconds, like Stop, so the thread's Stop, approvals and
   messages stay usable. An approval answer whose reply timed out is shown as "may not have been
   sent" instead of failed, and its card closes once OpenCode confirms it.
+- **Slow checkouts, submodules and commit hooks finish, and removing a worktree never loses half of
+  it.** A new worktree's checkout (the project's post-checkout hook, Git LFS) and submodule update,
+  and a commit's hooks, are no longer cut off after two or three minutes; only a 30-minute guard
+  remains, and a daemon that stops cancels a create still running its hook and rolls it back.
+  Removing a worktree from Settings now moves the whole checkout aside first and deletes it in the
+  background, so a file open in another program, a read-only folder or a running dev server either
+  stops the removal with nothing touched or doesn't matter, instead of leaving a half-deleted
+  checkout whose ignored files are gone. rein first proves the folder is that worktree's checkout,
+  records and locks it while it is away, refuses a checkout a program still works in, and keeps
+  anything written into it after its last check instead of deleting it. A commit's staging, hooks
+  and retries share one 30-minute budget the app waits out, and a hook that leaves a process
+  running no longer makes a commit that landed look failed. Settings keeps a long clear running
+  until the daemon has finished instead of offering a retry too early (ADR-208).
 - **A Codex turn that hits "model at capacity" tries again by itself.** When Codex ends a turn
   because the selected model is overloaded, rein keeps the turn going and asks Codex to continue
   the same conversation after a short wait (2, 4, 8, 16, then 30 seconds, five tries at most),
