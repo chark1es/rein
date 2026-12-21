@@ -159,7 +159,7 @@ async fn an_unfinished_fork_copy_completes_before_the_forks_first_prompt() {
         .await
         .expect("an unfinished copy keeps its marker on the fork's row");
     assert_eq!(marker.source, source);
-    assert_eq!(marker.turns, [turn.clone()]);
+    assert_eq!(marker.turns, std::slice::from_ref(&turn));
 
     manager
         .send_message(&fork, "carry on".into(), Vec::new())
