@@ -470,7 +470,9 @@ fn a_long_message_counts_against_the_command_line() {
     let message = "m".repeat(MESSAGE_MAX_CHARS);
     assert!(!fits_command_line(&paths, message_cost(&message)));
     // Quotes and backslashes cost their escapes too.
-    assert_eq!(message_cost(r#"a"b\c"#), 6 + 3 + 3);
+    // Five bytes, one quote and one backslash to escape, and the two quotes
+    // plus a separator.
+    assert_eq!(message_cost(r#"a"b\c"#), 5 + 2 + 3);
 }
 
 #[test]
