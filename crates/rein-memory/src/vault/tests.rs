@@ -506,12 +506,18 @@ async fn e3_delete_against_an_agent_edit_stays_deleted_in_both_orders() {
                 "delete_first={delete_first}"
             );
         }
+        // Every computer refuses the deleted text, B (whose own edit lost)
+        // included (final council C P1-13).
         let hash = crate::model::content_hash("Ports", "The API listens on 8080.");
-        assert!(
-            c.is_tombstoned(&hash, MemoryScopeKind::Global, "global")
-                .await
-                .unwrap()
-        );
+        for store in [&a, &b, &c] {
+            assert!(
+                store
+                    .is_tombstoned(&hash, MemoryScopeKind::Global, "global")
+                    .await
+                    .unwrap(),
+                "delete_first={delete_first}"
+            );
+        }
         assert!(relay.slots.values().all(|slot| slot.deleted));
     }
 }
@@ -1307,4 +1313,491 @@ async fn a_synced_note_made_local_only_is_deleted_elsewhere_and_kept_here() {
     assert!(kept.local_only);
     assert_eq!(kept.body, "edited here");
     assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+}
+
+// ----- final council round, area C ------------------------------------------
+
+/// P0-3 (opus P1-3): a note deleted while its push is out keeps its delete:
+/// the ack does not erase the tombstone, and the delete goes out on the
+/// revision just accepted.
+#[tokio::test]
+async fn an_ack_racing_a_delete_keeps_the_delete() {
+    let a = machine().await;
+    let relay = &mut Relay::default();
+    let m = a
+        .insert(
+            note(MemoryScopeKind::Global, "global", "Gone", "deleted mid-push", true),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    assert_eq!(out.len(), 1);
+    a.delete(&m.id, &Actor::User).await.unwrap();
+    let acked = relay.push("dev_a", out);
+    a.vault_acked(ACCOUNT, &acked).await.unwrap();
+    let hash = crate::model::content_hash("Gone", "deleted mid-push");
+    assert!(
+        a.is_tombstoned(&hash, MemoryScopeKind::Global, "global")
+            .await
+            .unwrap()
+    );
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].deleted);
+    assert_eq!(out[0].base_rev, 1);
+    let acked = relay.push("dev_a", out);
+    assert_eq!(acked.len(), 1);
+    a.vault_acked(ACCOUNT, &acked).await.unwrap();
+    assert!(
+        relay
+            .slots
+            .get(&("memory".to_owned(), m.id.as_str().to_owned()))
+            .unwrap()
+            .deleted
+    );
+}
+
+/// P0-3: a never-synced note made local only while its first push is out
+/// (no trigger fires for it) is withdrawn right after the ack.
+#[tokio::test]
+async fn an_ack_racing_a_local_only_flip_withdraws_the_note() {
+    let a = machine().await;
+    let relay = &mut Relay::default();
+    let m = a
+        .insert(
+            note(MemoryScopeKind::Global, "global", "Mine", "keep it here", true),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    a.update(
+        &m.id,
+        Change {
+            local_only: Some(true),
+            ..Change::default()
+        },
+        &Actor::User,
+        "t",
+        None,
+    )
+    .await
+    .unwrap();
+    let acked = relay.push("dev_a", out);
+    a.vault_acked(ACCOUNT, &acked).await.unwrap();
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].deleted);
+    assert_eq!(out[0].base_rev, 1);
+}
+
+/// P0-4: a read on one computer (only `last_used_at` moved) never brings
+/// back a note the person deleted on another, in either order.
+#[tokio::test]
+async fn a_read_never_undoes_a_delete_in_either_order() {
+    for read_first in [true, false] {
+        let (a, b) = (machine().await, machine().await);
+        let relay = &mut Relay::default();
+        let m = a
+            .insert(
+                note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true),
+                &Actor::User,
+                "t",
+            )
+            .await
+            .unwrap();
+        sync(&a, relay, "dev_a").await;
+        sync(&b, relay, "dev_b").await;
+        a.delete(&m.id, &Actor::User).await.unwrap();
+        b.touch_used(std::slice::from_ref(&m.id)).await.unwrap();
+        if read_first {
+            push(&b, relay, "dev_b").await;
+            push(&a, relay, "dev_a").await;
+        } else {
+            push(&a, relay, "dev_a").await;
+            push(&b, relay, "dev_b").await;
+        }
+        for _ in 0..2 {
+            sync(&a, relay, "dev_a").await;
+            sync(&b, relay, "dev_b").await;
+        }
+        for store in [&a, &b] {
+            assert!(
+                store
+                    .get(&m.id, &crate::Access::Everything)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "read_first={read_first}"
+            );
+        }
+    }
+}
+
+/// P0-5: a live secret in a fork's project id (it names the remote) keeps
+/// the record from being sealed, and the id is never shown in the status.
+#[tokio::test]
+async fn a_live_secret_in_a_fork_id_is_held_and_hidden() {
+    let a = machine().await;
+    let value = ["correct", "horse", "battery", "41"].join("-");
+    a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
+    let fork = format!("{}#github.com/acme/{value}", git('a'));
+    sqlx::query(
+        "INSERT INTO memory_project_registry (project_id, display_name, split_by_remote, \
+         created_at, updated_at) VALUES (?, 'clean name', 1, ?, ?)",
+    )
+    .bind(&fork)
+    .bind("2026-12-01T00:00:00.000000Z")
+    .bind("2026-12-01T00:00:00.000000Z")
+    .execute(a.pool())
+    .await
+    .unwrap();
+    assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+    let counts = a.vault_counts(Some(ACCOUNT), true).await.unwrap();
+    assert_eq!(counts.held.len(), 1);
+    assert_eq!(counts.held[0].reason, "secret:live_value");
+    assert!(!counts.held[0].logical_id.contains(&value));
+    assert!(counts.held[0].logical_id.starts_with("hidden-"));
+}
+
+/// P0-6: another account's project row is never mixed with this
+/// account's record, so its private remotes never go out here.
+#[tokio::test]
+async fn another_accounts_project_row_never_takes_this_accounts_record() {
+    let a = machine().await;
+    let created = "2026-12-01T00:00:00.000000Z";
+    sqlx::query(
+        "INSERT INTO memory_project_registry (project_id, display_name, remotes_json, \
+         created_at, updated_at) VALUES (?, 'rein', '[\"github.com/acme/private\"]', ?, ?)",
+    )
+    .bind(git('a'))
+    .bind(created)
+    .bind(created)
+    .execute(a.pool())
+    .await
+    .unwrap();
+    let relay = &mut Relay::default();
+    sync(&a, relay, "dev_a").await;
+    a.vault_attach(OTHER, Seed::All).await.unwrap();
+    let theirs = codec::project_record(
+        &git('a'),
+        "rein",
+        &["github.com/public/rein".to_owned()],
+        &[root('a')],
+        None,
+        false,
+        "2026-11-01T00:00:00.000000Z",
+        created,
+    )
+    .unwrap();
+    let mut other = Relay::default();
+    other.put(VaultKind::Project, &git('a'), false, codec::canonical(&theirs));
+    let (page, next, _) = other.pull(0, 500);
+    let applied = a.vault_apply(OTHER, &page, next, true).await.unwrap();
+    assert_eq!(applied.skipped, 1);
+    let (remotes, owner): (String, Option<String>) = sqlx::query_as(
+        "SELECT remotes_json, vault_account FROM memory_project_registry WHERE project_id = ?",
+    )
+    .bind(git('a'))
+    .fetch_one(a.pool())
+    .await
+    .unwrap();
+    assert_eq!(remotes, "[\"github.com/acme/private\"]");
+    assert_eq!(owner.as_deref(), Some(ACCOUNT));
+    // A later change here waits for its own account, never this one.
+    sqlx::query(
+        "UPDATE memory_project_registry SET remotes_json = \
+         '[\"github.com/acme/private\",\"github.com/acme/second\"]', revision = revision + 1 \
+         WHERE project_id = ?",
+    )
+    .bind(git('a'))
+    .execute(a.pool())
+    .await
+    .unwrap();
+    assert!(a.vault_prepare(OTHER, true).await.unwrap().is_empty());
+    assert_eq!(
+        count(
+            &a,
+            "SELECT COUNT(*) FROM vault_parked WHERE kind = 'project' \
+             AND account = 'https://connect.test user:u1'"
+        )
+        .await,
+        1
+    );
+}
+
+/// P0-7 (opus P2-5): a synced note moved onto a path: project and edited
+/// offline keeps its private text when the other computer edits or deletes
+/// it meanwhile; its withdrawal goes out.
+#[tokio::test]
+async fn a_note_moved_to_a_folder_project_stays_private_through_pulls() {
+    for peer_deletes in [false, true] {
+        let (a, b) = (machine().await, machine().await);
+        let relay = &mut Relay::default();
+        let m = a
+            .insert(
+                note(MemoryScopeKind::Global, "global", "Notes", "shared text", true),
+                &Actor::User,
+                "t",
+            )
+            .await
+            .unwrap();
+        sync(&a, relay, "dev_a").await;
+        sync(&b, relay, "dev_b").await;
+        sqlx::query(
+            "UPDATE memories SET scope_kind = 'project', scope_id = 'path:abc' WHERE id = ?",
+        )
+        .bind(m.id.as_str())
+        .execute(a.pool())
+        .await
+        .unwrap();
+        a.update(
+            &m.id,
+            Change {
+                body: Some("private text".into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "t",
+            None,
+        )
+        .await
+        .unwrap();
+        if peer_deletes {
+            b.delete(&m.id, &Actor::User).await.unwrap();
+        } else {
+            b.update(
+                &m.id,
+                Change {
+                    body: Some("peer text".into()),
+                    ..Change::default()
+                },
+                &Actor::User,
+                "t",
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        sync(&b, relay, "dev_b").await;
+        sync(&a, relay, "dev_a").await;
+        sync(&b, relay, "dev_b").await;
+        let kept = a
+            .get(&m.id, &crate::Access::Everything)
+            .await
+            .unwrap()
+            .expect("kept here");
+        assert_eq!(kept.body, "private text", "peer_deletes={peer_deletes}");
+        assert_eq!(kept.scope.id, "path:abc");
+        assert!(
+            relay
+                .slots
+                .get(&("memory".to_owned(), m.id.as_str().to_owned()))
+                .unwrap()
+                .deleted,
+            "peer_deletes={peer_deletes}"
+        );
+        assert!(
+            b.get(&m.id, &crate::Access::Everything)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// P1-12 (opus P1-2): signing in to another account and back loses no
+/// waiting change, an edit made meanwhile to this account's note waits for
+/// it, and a later pull merges instead of overwriting.
+#[tokio::test]
+async fn switching_accounts_and_back_keeps_waiting_changes() {
+    let a = machine().await;
+    let relay = &mut Relay::default();
+    let m = a
+        .insert(
+            note(MemoryScopeKind::Global, "global", "First", "v1", true),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    let n = a
+        .insert(
+            note(MemoryScopeKind::Global, "global", "Second", "v1", true),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    let edit = |id: &MemoryId, body: &str| {
+        let (a, id, body) = (a.clone(), id.clone(), body.to_owned());
+        async move {
+            a.update(
+                &id,
+                Change {
+                    body: Some(body),
+                    ..Change::default()
+                },
+                &Actor::User,
+                "t",
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    edit(&m.id, "edited before the switch").await;
+    a.vault_attach(OTHER, Seed::All).await.unwrap();
+    assert_eq!(a.vault_counts(Some(OTHER), true).await.unwrap().waiting, 0);
+    edit(&n.id, "edited while signed in elsewhere").await;
+    assert!(a.vault_prepare(OTHER, true).await.unwrap().is_empty());
+    assert_eq!(
+        a.vault_attach(ACCOUNT, Seed::All).await.unwrap(),
+        Attach::Switched { from: OTHER.into() }
+    );
+    // Another computer tagged the first note meanwhile.
+    let key = ("memory".to_owned(), m.id.as_str().to_owned());
+    let mut remote = codec::decode_memory(&relay.slots[&key].plaintext).unwrap();
+    remote.tags = vec!["remote".into()];
+    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&remote));
+    let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
+    let mut ids: Vec<&str> = out.iter().map(|o| o.logical_id.as_str()).collect();
+    ids.sort();
+    let mut expected = vec![m.id.as_str(), n.id.as_str()];
+    expected.sort();
+    assert_eq!(ids, expected);
+    sync(&a, relay, "dev_a").await;
+    let first = a
+        .get(&m.id, &crate::Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.body, "edited before the switch");
+    assert_eq!(first.tags, vec!["remote".to_owned()]);
+    let pushed = codec::decode_memory(&relay.slots[&key].plaintext).unwrap();
+    assert_eq!(pushed.body, "edited before the switch");
+    assert_eq!(pushed.tags, vec!["remote".to_owned()]);
+}
+
+/// P1-14: a first revision quarantined here never blocks a clean local
+/// replacement: it goes out on the quarantined revision.
+#[tokio::test]
+async fn a_clean_layer_replaces_a_quarantined_first_revision() {
+    let a = machine().await;
+    let relay = &mut Relay::default();
+    let token = format!("{}{}", "ghp_", "x".repeat(36));
+    let bad = codec::prompt_record(
+        "global",
+        &format!("Use {token} for the API."),
+        true,
+        false,
+        "2026-12-01T00:00:00.000000Z",
+    )
+    .unwrap();
+    relay.put(
+        VaultKind::Prompt,
+        &codec::prompt_logical_id("global"),
+        false,
+        codec::canonical(&bad),
+    );
+    sync(&a, relay, "dev_a").await;
+    assert_eq!(a.vault_counts(Some(ACCOUNT), true).await.unwrap().quarantined.len(), 1);
+    LayerStore::new(a.clone())
+        .put(&LayerId::Global, "Ask the team for API access.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    let slot = &relay.slots[&("prompt".to_owned(), codec::prompt_logical_id("global"))];
+    assert_eq!(slot.rev, 2);
+    assert_eq!(a.vault_counts(Some(ACCOUNT), true).await.unwrap().quarantined.len(), 0);
+}
+
+/// P1-15 (opus P2-4): a layer edit held for a secret is this computer's
+/// pending edit: a clean remote edit pulled meanwhile keeps it as the
+/// draft instead of overwriting it.
+#[tokio::test]
+async fn a_held_layer_edit_survives_a_pull_as_the_draft() {
+    let (a, b) = (machine().await, machine().await);
+    let relay = &mut Relay::default();
+    let (la, lb) = (LayerStore::new(a.clone()), LayerStore::new(b.clone()));
+    la.put(&LayerId::Global, "Use pnpm.", true, 0, "person", Utc::now())
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    sync(&b, relay, "dev_b").await;
+    let value = ["correct", "horse", "battery", "41"].join("-");
+    a.set_live_secrets(Arc::new(Values(vec![value.clone()])));
+    let revision = la.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    la.put(
+        &LayerId::Global,
+        &format!("Use pnpm. Staging uses {value}."),
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
+    let revision = lb.get(&LayerId::Global).await.unwrap().unwrap().revision;
+    lb.put(&LayerId::Global, "Use bun.", true, revision, "person", Utc::now())
+        .await
+        .unwrap();
+    sync(&b, relay, "dev_b").await;
+    sync(&a, relay, "dev_a").await;
+    let draft = a.vault_draft("global").await.unwrap().expect("the held edit is kept");
+    assert!(draft.body.contains(&value));
+}
+
+/// Opus P1-4: a pulled change of only `last_used_at` writes no revision,
+/// so the note's own author is never taken for another lineage.
+#[tokio::test]
+async fn a_pulled_read_writes_no_revision() {
+    let (a, b) = (machine().await, machine().await);
+    let relay = &mut Relay::default();
+    let m = a
+        .insert(
+            note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true),
+            &Actor::User,
+            "t",
+        )
+        .await
+        .unwrap();
+    sync(&a, relay, "dev_a").await;
+    sync(&b, relay, "dev_b").await;
+    let revisions = format!(
+        "SELECT COUNT(*) FROM memory_revisions WHERE memory_id = '{}'",
+        m.id.as_str()
+    );
+    let revision = format!("SELECT revision FROM memories WHERE id = '{}'", m.id.as_str());
+    let (rows_before, revision_before) = (count(&a, &revisions).await, count(&a, &revision).await);
+    b.touch_used(std::slice::from_ref(&m.id)).await.unwrap();
+    sync(&b, relay, "dev_b").await;
+    sync(&a, relay, "dev_a").await;
+    assert_eq!(count(&a, &revisions).await, rows_before);
+    assert_eq!(count(&a, &revision).await, revision_before);
+    let used: Option<String> = sqlx::query_scalar("SELECT last_used_at FROM memories WHERE id = ?")
+        .bind(m.id.as_str())
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+    assert!(used.is_some());
+}
+
+/// P1-11 (opus P2-7): a round with memory off is remembered in memory.db,
+/// so turning it on after a restart still pulls the skipped notes again.
+#[tokio::test]
+async fn memory_turned_on_is_noticed_across_restarts() {
+    let a = machine().await;
+    assert!(!a.vault_memory_seen(ACCOUNT, true).await.unwrap());
+    assert!(!a.vault_memory_seen(ACCOUNT, false).await.unwrap());
+    assert!(!a.vault_memory_seen(ACCOUNT, false).await.unwrap());
+    // Only memory.db holds it: any handle sees it.
+    assert!(a.clone().vault_memory_seen(ACCOUNT, true).await.unwrap());
+    assert!(!a.vault_memory_seen(ACCOUNT, true).await.unwrap());
+    assert!(!a.vault_memory_seen(OTHER, true).await.unwrap());
 }

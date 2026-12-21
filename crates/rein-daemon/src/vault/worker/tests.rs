@@ -12,10 +12,10 @@ use rein_mcp::sync_store::{SyncStore, Trust, TrustLevel};
 use rein_memory::MemoryStore;
 use rein_memory::store::{Actor, NewMemory};
 use rein_protocol::vault_sync::{
-    VAULT_SYNC_OFF, VaultAck, VaultGenesis, VaultKeyClaim, VaultKeyInfo, VaultPull,
-    VaultPullResponse, VaultPush, VaultPushOutcome, VaultPushResponse, VaultStoredRecord,
-    VaultSwitchResponse, VaultWrap, VaultWrapNeed, VaultWrapsPut, VaultWrapsPutResponse,
-    VaultWrapsResponse,
+    VAULT_SYNC_OFF, VaultAck, VaultEpochChange, VaultGenesis, VaultKeyClaim, VaultKeyInfo,
+    VaultPull, VaultPullResponse, VaultPush, VaultPushOutcome, VaultPushResponse,
+    VaultStoredRecord, VaultSwitchResponse, VaultWrap, VaultWrapNeed, VaultWrapsPut,
+    VaultWrapsPutResponse, VaultWrapsResponse,
 };
 use rein_protocol::{MemoryKind, MemoryOrigin, MemoryScopeKind, MemoryStatus};
 use rein_vault::VaultKeyStore;
@@ -34,6 +34,42 @@ struct Relay {
     seq: u64,
     stale: u32,
     devices: Vec<SyncDevice>,
+    /// The next genesis or epoch claim is stored, then its answer lost.
+    lose_claim: bool,
+    /// rein-connect's `vault_clock.rekey_from` (a revoke asked for a
+    /// rotation past this epoch).
+    rekey_from: Option<u32>,
+    /// Every push is refused for this limit.
+    limit: Option<VaultRefusal>,
+}
+
+impl Relay {
+    /// The current epoch.
+    fn current(&self) -> u32 {
+        self.keys.keys().copied().max().unwrap_or(0)
+    }
+
+    /// A claim's answer, or a lost one.
+    fn claimed(&mut self, epoch: u32, key_id: &str) -> VaultResponse {
+        if std::mem::take(&mut self.lose_claim) {
+            return VaultResponse {
+                status: 503,
+                body: Vec::new(),
+            };
+        }
+        let current = self.current();
+        let (won, answer_epoch, answer_id) = match self.keys.get(&epoch) {
+            Some((id, _)) if id == key_id => (true, epoch, id.clone()),
+            _ => (false, current, self.keys[&current].0.clone()),
+        };
+        json(&VaultKeyClaim {
+            won,
+            epoch: answer_epoch,
+            key_id: answer_id,
+            current_epoch: current,
+            created_by: None,
+        })
+    }
 }
 
 fn json<T: serde::Serialize>(value: &T) -> VaultResponse {
@@ -66,18 +102,21 @@ impl Relay {
         match (request.method, request.path) {
             (Method::Post, "/v1/vault/genesis") => {
                 let genesis: VaultGenesis = serde_json::from_slice(&body).unwrap();
-                let (key_id, _) = self
-                    .keys
+                self.keys
                     .entry(1)
-                    .or_insert_with(|| (genesis.key_id.clone(), device.to_owned()))
-                    .clone();
-                json(&VaultKeyClaim {
-                    won: key_id == genesis.key_id,
-                    epoch: 1,
-                    key_id,
-                    current_epoch: self.keys.keys().copied().max().unwrap_or(1),
-                    created_by: None,
-                })
+                    .or_insert_with(|| (genesis.key_id.clone(), device.to_owned()));
+                self.claimed(1, &genesis.key_id)
+            }
+            (Method::Post, "/v1/vault/epoch") => {
+                let change: VaultEpochChange = serde_json::from_slice(&body).unwrap();
+                if self.current() == change.from {
+                    self.keys
+                        .insert(change.to, (change.key_id.clone(), device.to_owned()));
+                    if self.rekey_from.is_some_and(|from| from < change.to) {
+                        self.rekey_from = None;
+                    }
+                }
+                self.claimed(change.to, &change.key_id)
             }
             (Method::Get, "/v1/vault/wraps") => {
                 let keys: Vec<VaultKeyInfo> = self
@@ -99,10 +138,12 @@ impl Relay {
                             .keys
                             .iter()
                             .filter(|(epoch, (_, created_by))| {
+                                // Per sender, as rein-connect lists them.
                                 *created_by != other.device_id
                                     && !self.wraps.iter().any(|wrap| {
                                         wrap.epoch == **epoch
                                             && wrap.recipient_device_id == other.device_id
+                                            && wrap.sender_device_id.as_deref() == Some(device)
                                     })
                             })
                             .map(|(epoch, _)| *epoch)
@@ -122,6 +163,7 @@ impl Relay {
                         .cloned()
                         .collect(),
                     needs,
+                    rekey_from: self.rekey_from,
                 })
             }
             (Method::Put, "/v1/vault/wraps") => {
@@ -129,17 +171,50 @@ impl Relay {
                 let stored = put.wraps.len() as u32;
                 for mut wrap in put.wraps {
                     wrap.sender_device_id = Some(device.to_owned());
+                    self.wraps.retain(|held| {
+                        !(held.epoch == wrap.epoch
+                            && held.recipient_device_id == wrap.recipient_device_id
+                            && held.sender_device_id == wrap.sender_device_id)
+                    });
                     self.wraps.push(wrap);
                 }
                 json(&VaultWrapsPutResponse { stored })
             }
+            (Method::Post, "/v1/vault/push") if self.keys.is_empty() => VaultResponse {
+                status: 409,
+                body: serde_json::to_vec(&rein_protocol::ConnectErrorBody::new(
+                    "vault_no_key",
+                    "the account has no vault key yet",
+                    None,
+                ))
+                .unwrap(),
+            },
             (Method::Post, "/v1/vault/push") => {
                 let push: VaultPush = serde_json::from_slice(&body).unwrap();
                 let mut acks = Vec::new();
+                let current = self.current();
+                let oldest = self.rekey_from.map_or(0, |from| from + 1);
                 for record in push.records {
+                    // rein-connect takes ids only in their canonical spelling.
+                    assert_eq!(
+                        uuid::Uuid::parse_str(&record.edit_id).unwrap().to_string(),
+                        record.edit_id
+                    );
                     let key = (record.kind.as_str().to_owned(), record.rid.clone());
                     let stored = self.records.get(&key).map_or(0, |held| held.rev);
-                    let outcome = if stored == record.base_rev {
+                    let outcome = if stored == record.base_rev
+                        && (record.epoch < current || record.epoch < oldest)
+                    {
+                        VaultPushOutcome::Refused {
+                            reason: VaultRefusal::OldEpoch,
+                            epoch: Some(current),
+                        }
+                    } else if stored == record.base_rev && self.limit.is_some() {
+                        VaultPushOutcome::Refused {
+                            reason: self.limit.unwrap(),
+                            epoch: None,
+                        }
+                    } else if stored == record.base_rev {
                         self.seq += 1;
                         self.records.insert(
                             key,
@@ -243,6 +318,10 @@ struct Daemon {
     store: MemoryStore,
     trust: SyncStore,
     device: String,
+    relay: Arc<Mutex<Relay>>,
+    byte: u8,
+    key_stores: KeyStores,
+    pool: sqlx::SqlitePool,
 }
 
 fn secret(byte: u8) -> [u8; 32] {
@@ -250,6 +329,15 @@ fn secret(byte: u8) -> [u8; 32] {
 }
 
 async fn daemon(relay: &Arc<Mutex<Relay>>, device: &str, byte: u8) -> Daemon {
+    daemon_with(relay, device, byte, Arc::new(|| true)).await
+}
+
+async fn daemon_with(
+    relay: &Arc<Mutex<Relay>>,
+    device: &str,
+    byte: u8,
+    memory_on: MemorySwitch,
+) -> Daemon {
     let store = MemoryStore::in_memory().await.unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -276,15 +364,38 @@ async fn daemon(relay: &Arc<Mutex<Relay>>, device: &str, byte: u8) -> Daemon {
             signed_in: true,
         }),
         secret(byte),
-        key_stores,
-        Arc::new(|| true),
-        Some(pool),
+        Arc::clone(&key_stores),
+        memory_on,
+        Some(pool.clone()),
     );
     Daemon {
         vault,
         store,
         trust,
         device: device.into(),
+        relay: Arc::clone(relay),
+        byte,
+        key_stores,
+        pool,
+    }
+}
+
+impl Daemon {
+    /// The same computer after a restart: memory.db, keys and trust kept,
+    /// everything the task held in memory gone.
+    fn restarted(&self, memory_on: MemorySwitch) -> Arc<VaultService> {
+        VaultService::new(
+            self.store.clone(),
+            Arc::new(Api {
+                relay: Arc::clone(&self.relay),
+                device: self.device.clone(),
+                signed_in: true,
+            }),
+            secret(self.byte),
+            Arc::clone(&self.key_stores),
+            memory_on,
+            Some(self.pool.clone()),
+        )
     }
 }
 
@@ -495,4 +606,171 @@ fn hold_reasons_name_the_kind_never_the_value() {
         }
     );
     assert_eq!(hold_reason("too_large"), VaultHoldReason::TooLarge);
+}
+
+// ----- final council round, area C ------------------------------------------
+
+fn relay_on() -> Arc<Mutex<Relay>> {
+    Arc::new(Mutex::new(Relay {
+        on: true,
+        ..Relay::default()
+    }))
+}
+
+/// P0-2: a genesis rein-connect stored whose answer was lost is held on the
+/// next round (the relay lists it), instead of waiting forever for a wrap
+/// nobody makes.
+#[tokio::test]
+async fn a_genesis_whose_answer_was_lost_is_held_next_round() {
+    let relay = relay_on();
+    relay.lock().unwrap().lose_claim = true;
+    let a = daemon(&relay, "dev_a", 1).await;
+    a.store
+        .insert(note("A", "from the first computer"), &Actor::User, "t")
+        .await
+        .unwrap();
+    assert!(matches!(a.vault.sync_once().await, Round::Failed(_)));
+    assert_eq!(relay.lock().unwrap().keys.len(), 1, "the claim was stored");
+    assert_eq!(a.vault.restarted(Arc::new(|| true)).sync_once().await, Round::Done);
+    assert_eq!(relay.lock().unwrap().records.len(), 1);
+}
+
+/// P1-9 (opus P2-1): after a vault reset, computers that still hold the old
+/// keys retire them; one claims the new genesis and wraps it, and the other
+/// takes it, so nobody pushes on a key the account no longer has.
+#[tokio::test]
+async fn a_reset_with_keys_held_starts_over() {
+    let relay = relay_on();
+    let a = daemon(&relay, "dev_a", 1).await;
+    let b = daemon(&relay, "dev_b", 2).await;
+    trusts(&a, &b, 2).await;
+    trusts(&b, &a, 1).await;
+    a.store
+        .insert(note("Editor", "Prefers Helix."), &Actor::User, "t")
+        .await
+        .unwrap();
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    assert_eq!(b.vault.sync_once().await, Round::Done);
+    let old = relay.lock().unwrap().keys[&1].0.clone();
+    {
+        let mut held = relay.lock().unwrap();
+        held.keys.clear();
+        held.wraps.clear();
+        held.records.clear();
+    }
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    let new = relay.lock().unwrap().keys[&1].0.clone();
+    assert_ne!(new, old, "a new genesis");
+    assert_eq!(relay.lock().unwrap().records.len(), 1, "seeded again");
+    assert_eq!(b.vault.sync_once().await, Round::Done);
+    assert_eq!(notes(&b.store).await, vec!["Editor".to_owned()]);
+}
+
+/// P1-8: a revoke rein-connect recorded (while no daemon was running to see
+/// the computer go) makes the next daemon rotate; the new epoch reaches the
+/// trusted computer that stayed.
+#[tokio::test]
+async fn a_recorded_revoke_rotates_the_key() {
+    let relay = relay_on();
+    let a = daemon(&relay, "dev_a", 1).await;
+    let b = daemon(&relay, "dev_b", 2).await;
+    trusts(&a, &b, 2).await;
+    trusts(&b, &a, 1).await;
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    assert_eq!(b.vault.sync_once().await, Round::Done);
+    relay.lock().unwrap().rekey_from = Some(1);
+    b.store
+        .insert(note("B", "after the revoke"), &Actor::User, "t")
+        .await
+        .unwrap();
+    let restarted = b.restarted(Arc::new(|| true));
+    assert_eq!(restarted.sync_once().await, Round::Done);
+    {
+        let held = relay.lock().unwrap();
+        assert_eq!(held.current(), 2);
+        assert_eq!(held.rekey_from, None);
+        assert!(held.records.values().all(|record| record.epoch == 2));
+    }
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    assert_eq!(notes(&a.store).await, vec!["B".to_owned()]);
+}
+
+/// P1-10: wraps are needed per sender. A trusts C and wraps first, but C
+/// trusts only B; B (which trusts C) still wraps for C, and C gets the key.
+#[tokio::test]
+async fn a_key_reaches_a_computer_through_the_one_it_trusts() {
+    let relay = relay_on();
+    let a = daemon(&relay, "dev_a", 1).await;
+    let b = daemon(&relay, "dev_b", 2).await;
+    let c = daemon(&relay, "dev_c", 3).await;
+    trusts(&a, &b, 2).await;
+    trusts(&a, &c, 3).await;
+    trusts(&b, &a, 1).await;
+    trusts(&b, &c, 3).await;
+    trusts(&c, &b, 2).await;
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    assert_eq!(c.vault.sync_once().await, Round::NoKey, "A's wrap is not opened");
+    assert_eq!(b.vault.sync_once().await, Round::Done);
+    assert_eq!(c.vault.sync_once().await, Round::Done);
+}
+
+/// P1-16: records refused for an account limit never read as "Up to date";
+/// they keep waiting.
+#[tokio::test]
+async fn a_limit_refusal_is_not_synced() {
+    let relay = relay_on();
+    relay.lock().unwrap().limit = Some(VaultRefusal::LiveLimit);
+    let a = daemon(&relay, "dev_a", 1).await;
+    a.store
+        .insert(note("A", "over the limit"), &Actor::User, "t")
+        .await
+        .unwrap();
+    let round = a.vault.sync_once().await;
+    assert!(matches!(round, Round::Limited(_)), "{round:?}");
+    let mut backoff = FIRST_BACKOFF;
+    a.vault.settle(round, &mut backoff);
+    let status = a.vault.status().await;
+    assert_eq!(status.state, VaultSyncState::Limited);
+    assert_eq!(status.waiting, 1);
+    assert!(status.error.is_some());
+}
+
+/// P2-6: a push refused for a newer epoch no trusted computer shared yet
+/// waits for the key; it is never "Up to date".
+#[tokio::test]
+async fn a_newer_epoch_not_shared_yet_waits_for_the_key() {
+    let relay = relay_on();
+    let a = daemon(&relay, "dev_a", 1).await;
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    relay
+        .lock()
+        .unwrap()
+        .keys
+        .insert(2, ("AAAAAAAAAAAAAAAAAAAAAA".into(), "dev_x".into()));
+    a.store
+        .insert(note("A", "waits"), &Actor::User, "t")
+        .await
+        .unwrap();
+    assert_eq!(a.vault.sync_once().await, Round::NoKey);
+}
+
+/// P1-11 (opus P2-7): notes skipped while memory was off arrive once it is
+/// on, even when the daemon restarted in between.
+#[tokio::test]
+async fn notes_skipped_while_memory_was_off_arrive_after_a_restart() {
+    let relay = relay_on();
+    let a = daemon(&relay, "dev_a", 1).await;
+    let b = daemon_with(&relay, "dev_b", 2, Arc::new(|| false)).await;
+    trusts(&a, &b, 2).await;
+    trusts(&b, &a, 1).await;
+    a.store
+        .insert(note("Editor", "Prefers Helix."), &Actor::User, "t")
+        .await
+        .unwrap();
+    assert_eq!(a.vault.sync_once().await, Round::Done);
+    assert_eq!(b.vault.sync_once().await, Round::Done);
+    assert!(notes(&b.store).await.is_empty());
+    let restarted = b.restarted(Arc::new(|| true));
+    assert_eq!(restarted.sync_once().await, Round::Done);
+    assert_eq!(notes(&b.store).await, vec!["Editor".to_owned()]);
 }

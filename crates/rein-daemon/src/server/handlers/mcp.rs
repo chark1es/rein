@@ -42,7 +42,13 @@ pub(super) async fn handle(
             request: request @ McpRequest::ConfirmSyncMachine { .. },
         } => {
             refuse_remote_confirm(conn.origin.is_remote())?;
-            conn.state.mcp.handle(request).await
+            let answer = conn.state.mcp.handle(request).await?;
+            // The same decision is whom the vault key travels to (ADR-249):
+            // vault sync goes now, so a computer waiting for the key gets it
+            // without waiting for the next periodic round (final council C
+            // P1-16).
+            conn.state.vault.sync_soon();
+            Ok(answer)
         }
         ClientRequest::Mcp {
             request:

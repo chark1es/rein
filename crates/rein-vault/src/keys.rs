@@ -398,10 +398,12 @@ pub async fn share_keys<T: VaultTransport>(
     Ok(client.put_wraps(wraps).await?.stored)
 }
 
-/// Drops held keys the relay shows were replaced ([`StoredKeys::reconcile`]:
-/// a vault reset, a lost claim), then opens every wrap of an epoch not held
-/// yet from a confirmed sender and keeps the keys. Wraps from senders nobody
-/// confirmed here stay unopened. Returns the epochs gained.
+/// Follows the relay's epoch list first ([`StoredKeys::reconcile`]: retires
+/// keys a vault reset or a lost claim replaced, holds a pending candidate
+/// whose claim was stored but whose answer was lost), then opens every wrap
+/// of an epoch not held yet from a confirmed sender and keeps the keys.
+/// Wraps from senders nobody confirmed here stay unopened. Returns the
+/// epochs gained from wraps.
 pub async fn receive_keys<T: VaultTransport>(
     client: &VaultClient<T>,
     store: &dyn VaultKeyStore,
@@ -413,7 +415,7 @@ pub async fn receive_keys<T: VaultTransport>(
     let mut failure = None;
     let stored = store.update(&mut |stored| {
         if stored.reconcile(&listed.keys) {
-            tracing::info!("dropped vault keys the account no longer uses");
+            tracing::info!("followed the account's vault keys (a reset, or a claim's lost answer)");
         }
         for wrap in &listed.wraps {
             if stored.held(wrap.epoch).is_some() {

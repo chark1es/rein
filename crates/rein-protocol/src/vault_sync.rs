@@ -374,8 +374,16 @@ pub struct VaultWrapsResponse {
     /// Wraps sealed to the caller's current key by a daemon with its
     /// current key.
     pub wraps: Vec<VaultWrap>,
-    /// Daemons other than the caller that lack a wrap.
+    /// Daemons other than the caller that lack a wrap **from the caller**
+    /// (final council C P1-10): a wrap another daemon made for them does not
+    /// count, since they may not trust that sender.
     pub needs: Vec<VaultWrapNeed>,
+    /// Set when a daemon was revoked while this epoch was current: every
+    /// write sealed under an epoch up to it is refused (as an old epoch)
+    /// until a daemon moves the account to a newer one. Cleared by that
+    /// rotation (final council C P1-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey_from: Option<u32>,
 }
 
 /// `POST /v1/vault/reset`: forget the account's vault on rein-connect: every

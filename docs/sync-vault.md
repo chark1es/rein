@@ -61,7 +61,10 @@ hold the AVK; they read memory through a daemon.
   32 bytes reach the keychain, so Windows' 2,560-byte credential limit never caps the epochs kept.
   A keychain read error is an error, never "no keys". Every change is a locked
   read-modify-write. Every epoch is kept, so old records still open, until the relay's epoch list
-  shows it was replaced (a lost claim, or a reset that made a new epoch 1).
+  shows it was replaced (a lost claim, or a reset: a new epoch 1, or no epoch at all while keys are
+  held). Even then a key is only *retired* (up to 32 kept), never deleted, so a wrong listing
+  destroys nothing, and a retired key the relay lists again is held again. A pending candidate the
+  relay lists as its epoch's key won its claim (the answer was lost) and is held.
 - **Recovery:** no recovery code. Every daemon holds a full replica. If no computer holds epoch 1
   any more, nothing can be sealed again (record ids need epoch 1), and a person resets the vault
   (below); the daemons claim a new genesis and seed again.
@@ -75,9 +78,9 @@ All need a signed-in, approved daemon, except the switch.
 | `GET`/`PUT /v1/vault/switch` | The account's vault switch (`users.vault_sync`), off by default. Only an app a person signed in to may turn it; every daemon hears `SyncChanged{kind: vault}` with the new revision. |
 | `POST /v1/vault/genesis` | Claim epoch 1 (above). |
 | `POST /v1/vault/epoch` | Claim the next epoch (above). |
-| `GET /v1/vault/wraps` | Every epoch, the wraps addressed to the caller (sealed to its current key by a computer with its current key), and which other daemons lack a wrap of which epochs. |
+| `GET /v1/vault/wraps` | Every epoch, the wraps addressed to the caller (sealed to its current key by a computer with its current key), which other daemons lack a wrap **from the caller** of which epochs (per sender: a wrap from a computer the recipient does not trust gives it nothing), and `rekey_from` while a revoke's rotation is owed. |
 | `PUT /v1/vault/wraps` | Store wraps. One for an unknown epoch, for a recipient that is not an approved daemon of the account, for the pusher itself, or naming keys either computer no longer has, is dropped. |
-| `POST /v1/vault/push` | Up to 256 records, 4 MiB of ciphertext. Carries `x-rein-vault-sync-revision`, the switch revision the daemon read as on. |
+| `POST /v1/vault/push` | Up to 256 records, 4 MiB of ciphertext. Carries `x-rein-vault-sync-revision`, the switch revision the daemon read as on. The edit id and the author device are bound into each record's associated data and served back as Postgres spells UUIDs, so only that spelling (lowercase, hyphenated) is accepted. |
 | `POST /v1/vault/pull` | `{after_seq, limit ≤ 500}` → `{records, next_seq, has_more, switch_revision, epoch}`. |
 | `POST /v1/vault/reset` | `{"confirm": "RESET"}`, from an app a person signed in to only. Forgets every key epoch, wrap, record and edit decision of the account on the relay, keeps the write sequence (a cursor never meets a reused sequence), moves the switch revision on (a push prepared before is refused) and tells every daemon. Each daemon keeps its replica, sees a new epoch-1 key id, detaches and seeds again (ADR-249). |
 
@@ -122,8 +125,13 @@ while more wait, else the clock.
 ### Revocation
 
 Revoking a device (`DELETE /v1/devices/{id}`) deletes every wrap sealed to or by it in the same
-transaction as the MCP packet delete. The surviving daemons then rotate (WP10): the first to win
-the epoch claim wraps the new key to the computers its person trusts.
+transaction as the MCP packet delete, and, for a daemon, records `vault_clock.rekey_from` = the
+current epoch. Until the account moves past it, every write sealed under an epoch up to it is
+refused as `old_epoch`, and the wraps listing carries `rekey_from`. The record is durable, so the
+rotation happens even when no other daemon was running to see the computer go: the next daemon to
+run claims the next epoch (the first to win wraps the new key to the computers its person trusts)
+and the claim clears it. A record's author is kept as sent (no foreign key), so a revoked device's
+row deleted by the 30-day sweep never makes the records it wrote unreadable.
 
 ## Failure modes this design answers
 
@@ -186,11 +194,19 @@ account", and after a vault reset. It is idempotent; a never-synced row goes as 
    row. **Another account detaches every row**: rows keep the account they belonged to and are
    never pushed to the new one, until the person chooses "Copy my memory into this account"
    (Settings → Sync), which makes them never-synced rows of the new account and seeds them.
-3. Keys, through `rein-vault`: open wraps from computers the person confirmed (`TrustedPeers` reads
-   MCP sync's trust decisions: a computer counts only while rein-connect lists it with the key the
-   person compared); claim the account's first key when the relay lists none; rotate after a
-   computer left the account's device list; wrap every held epoch for confirmed computers that lack
-   it. A new epoch-1 key id means the vault was reset: every row of the account becomes
+   Nothing waiting is dropped: a change of a row another account owns (made before the switch, or
+   after it) is **parked** under that account in `vault_parked` and goes back into the outbox when
+   that account is signed in again; its rows not synced yet are seeded and its records pulled
+   again from the start. A pulled project record never merges into another account's project row
+   (its remotes and roots stay that account's).
+   Whether a round ran with memory off is kept in `memory.db`, so turning memory on, even after a
+   restart, seeds its notes and pulls again what was skipped.
+3. Keys, through `rein-vault`: follow the relay's epoch list (above); open wraps from computers the
+   person confirmed (`TrustedPeers` reads MCP sync's trust decisions: a computer counts only while
+   rein-connect lists it with the key the person compared); claim the account's first key when the
+   relay lists none (a new account, or after a reset); rotate when the listing carries
+   `rekey_from`; wrap every held epoch for confirmed computers that lack one from this computer.
+   A key gained, here or after an `old_epoch` refusal, pulls again from the start. A new epoch-1 key id means the vault was reset: every row of the account becomes
    never-synced again, the cursor starts over, and everything is seeded. Without epoch 1's key
    nothing syncs: the computer shows **Waiting for a trusted computer to share the key** and its
    changes wait.
@@ -204,10 +220,14 @@ account", and after a vault reset. It is idempotent; a never-synced row goes as 
    the edit; a pulled change counts as another thread lineage's. The cursor never goes back, even
    if rein-connect does.
 5. Prepare the outbox (≤256 rows), seal each (`rid` from epoch 1's index key, a new UUIDv7 edit
-   id, the current epoch) and push in chunks under 4 MiB. Accepted: the row is synced at that
-   revision with the pushed payload as its base, and leaves the outbox unless it changed again
-   meanwhile (`gen`). Stale: pull and merge, then push again (up to 6 passes a round). `old_epoch`:
-   take the newer key and push again.
+   id in its canonical spelling, the current epoch) and push in chunks under 4 MiB. Accepted: the
+   row is synced at that revision with the pushed payload as its base, and leaves the outbox unless
+   it changed again meanwhile (`gen`). A note deleted while its push was out keeps its tombstone,
+   and the delete goes out on the accepted revision; a note made local only meanwhile is withdrawn
+   next. Stale: pull and merge, then push again (up to 6 passes a round; changes still waiting
+   after them show **Syncing** and go again soon). `old_epoch`: take (or make) the newer key and
+   push again; when no newer key reached this computer yet it **waits for the key**. A limit
+   refusal shows **Some changes wait: your account reached a sync limit**, never "Up to date".
 
 Triggers: a local change (the outbox's row count and generations, checked every 2 s while sync
 runs, 2 s debounce), `SyncChanged{kind: vault}`, a sign-in, and every 5 minutes. Offline, the task
@@ -215,12 +235,18 @@ backs off from 30 s to 10 minutes.
 
 ### Secrets on push and pull
 
-- **Push** (DESIGN §4.6 path 6): every kind, instruction layers included, goes through `detect`
-  plus the live secret values (secret-card values, 1Password values, rein's tokens). A hit is
+- **Push** (DESIGN §4.6 path 6): every kind, instruction layers and deletes included, goes through
+  `detect` plus the live secret values (secret-card values, 1Password values, rein's tokens), over
+  every field text can reach, ids included: a fork's project id names its remote, so a live value
+  there would otherwise ride out in its notes, layer id and aliases. An id that holds one is never
+  shown in Settings → Sync either. A hit is
   `held_secret`: never sealed, listed in Settings → Sync by kind (never value), and checked again
   every round, so removing the value lets it go. A record too large to seal is held the same way.
-- **Pull** (path 7): a record that matches is **quarantined** in `vault_quarantine` with its
-  revision (so the revision is never applied again and a local edit pushes on top of it). It is
+- **Pull** (path 7): a record that matches (the same fields) is **quarantined** in
+  `vault_quarantine` with its revision (so the revision is never applied again and a local edit,
+  even with no row here before, pushes on top of it; the accepted edit ends the quarantine). A
+  delete that matches is set aside as unreadable. An edit held back for a secret still counts as
+  this computer's pending edit: a pull merges with it (a layer keeps it as the draft). It is
   never written as a note or layer, so it is never injected or returned by a tool; Settings → Sync
   lists it for review. A title that is itself the secret is not shown.
 
@@ -249,7 +275,8 @@ records.
 - **Labs → Sync memory and instructions (end-to-end encrypted)**: the account's switch (only an
   app a person signed in to may turn it). Notes sync on computers where memory is on; layers and
   project records sync either way.
-- **Settings → Sync** (each computer under All computers): the state, "N changes waiting to sync",
+- **Settings → Sync** (each computer under All computers), read again every 5 s while open, and
+  after a trust decision vault sync runs at once: the state, "N changes waiting to sync",
   this computer's key fingerprint, the computers to trust ("Trust <name> with end-to-end data (MCP
   secrets, memory, instructions)?", one decision with MCP sync's, answered in the app on the
   computer itself), held and quarantined records with reasons, records that did not open, rows of
@@ -268,4 +295,11 @@ switch and copy-in, an unopenable record, 1,200 records in pages, and a vault re
 `vault_merge.rs` the merge rules and the three-computer property test;
 `crates/rein-daemon/src/vault/worker/tests.rs` the task with real sealing and key wraps against a
 fake rein-connect (two trusted computers; a new computer that waits for the key until trusted;
-the switch off).
+the switch off; a genesis whose answer was lost; a reset with keys held; a recorded revoke; a key
+reaching a computer through the one it trusts; a limit refusal; a newer epoch not shared yet;
+notes skipped while memory was off, across a restart).
+`crates/rein-daemon/src/vault/worker/relay_tests.rs` runs two daemons against the **real**
+rein-connect (router, Postgres schema, vault routes), sealing, pushing, pulling and opening every
+kind of record, an edit and a delete included (`./scripts/test-connect.sh`).
+`crates/rein-connect/tests/vault_sync.rs` covers the relay alone, with canonical id spellings, a
+record whose author device was swept, a recorded revoke, and needs per sender.

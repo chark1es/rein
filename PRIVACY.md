@@ -268,9 +268,10 @@ days unused.
 - **Sign-in sessions** expire 30 days after a device last renewed them, and are
   deleted, with the IP address and user agent recorded for them, a day after
   that. Unfinished sign-ins are deleted a day after they expire.
-- **Synced memory and instructions** stay on the server, sealed, while sync is
-  on; a deleted note stays only as a sealed marker that it was deleted, so a
-  computer that was off deletes it too. Revoking a device deletes the keys
+- **Synced memory and instructions** stay on the server, sealed, until the
+  vault is reset or your account is deleted; turning sync off stops new
+  changes but deletes nothing. A deleted note stays only as a sealed marker
+  that it was deleted, so a computer that was off deletes it too. Revoking a device deletes the keys
   sealed to it; computers that remain move to a new key for new changes, but a
   revoked computer keeps what it already received. Deleting your account
   deletes all of it from the server.

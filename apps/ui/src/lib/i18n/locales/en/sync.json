@@ -16,6 +16,7 @@
     "waitingForKeyHint": "Memory and instructions keep working here. Changes go out once a computer that has the key and this one trust each other.",
     "offline": "rein-connect can't be reached. Retrying.",
     "failed": "Sync failed. Retrying.",
+    "limited": "Some changes wait: your account reached a sync limit.",
     "signed_out": "This computer isn't signed in to rein-connect.",
     "needs_update": "The rein-connect this computer uses needs an update to sync memory.",
     "off": "Sync is off for your account."

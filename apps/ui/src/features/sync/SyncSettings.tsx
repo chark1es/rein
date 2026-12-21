@@ -72,6 +72,13 @@ export function SyncSettings() {
   );
 }
 
+/**
+ * How often an open Sync page reads the status again. A round finishes after
+ * the action that started it returned, and other computers change what waits
+ * or whom to trust, so the page follows along while it is open.
+ */
+export const STATUS_REFRESH_MS = 5000;
+
 /** One computer's sync. */
 export function ComputerSync({ part }: { part: SettingsComputer }) {
   const { t } = useTranslation(["sync", "common"]);
@@ -93,6 +100,14 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, STATUS_REFRESH_MS);
+    return () => window.clearInterval(timer);
   }, [load]);
 
   const act = async (action: () => Promise<VaultStatus | undefined>) => {
@@ -273,6 +288,8 @@ function StateText({ status }: { status: VaultStatus }) {
       return t("status.offline");
     case "failed":
       return t("status.failed");
+    case "limited":
+      return t("status.limited");
     case "signed_out":
       return t("status.signed_out");
     case "needs_update":
