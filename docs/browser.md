@@ -25,10 +25,22 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
   and `.test` names get `http`, anything else `https`. It does not search: text that is not an
   address is refused with a reason.
 - **`localhost` means the thread's computer, wherever you are.** On that computer the page loads
-  directly. From another computer it loads through the preview tunnel's local forward, and only for a
-  port the thread's server list names; the address bar keeps showing `localhost:<port>`. A port the
-  thread did not start says so, and so does a computer whose Preview tunnel is off. Another
-  computer's `https://localhost` does not open (the tunnel carries plain `http`).
+  directly. From another computer it goes through the preview tunnel, and only for a port the
+  thread's server list names. A port the thread did not start says so, and so does a computer
+  whose Preview tunnel is off.
+- On Windows, and on macOS 14 and later, a tab of a thread on another computer sends *every*
+  `localhost` connection its page makes to the thread's computer (ADR-216): the page loads at its
+  own address (`http://localhost:5173/`), and an API on another port, a WebSocket, an OAuth
+  callback and a CORS allowlist all mean that computer, even when the same port is busy here.
+  `https://localhost` works too. A port the thread does not list is refused, never sent to this
+  computer's own server. `0.0.0.0` and `[::]` open as `localhost`, and on a Mac so does any
+  loopback name but `localhost` and `127.0.0.1` (`app.localhost`, `[::1]`), the only two rein can
+  prove go to the thread's computer there. A page opened on a public address (a hosted frontend)
+  reaches the thread's listed `localhost` servers too. Each computer's pages keep their own cookies
+  and storage, apart from this computer's and other computers'.
+- On an older Mac, and for a thread in a WSL distro, a page loads through a local forward of its
+  one port instead (ADR-158, ADR-205); the address bar keeps showing `localhost:<port>`, and
+  another computer's `https://localhost` does not open (the forward carries plain `http`).
 - That holds for everything a page does, not only what you type: a redirect, a link, Back and
   Forward, and a popup. A page from another computer's thread that heads for `localhost` goes to
   the thread's server when that port is listed (so a sign-in callback to `localhost:5173` works) and
@@ -115,13 +127,20 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   page would draw on top of it.
 - The rules about `localhost` and your network apply to the pages a tab opens, not to the images,
   scripts and frames inside a page, and a site name that points at a private address is taken at
-  its word (ADR-148).
+  its word (ADR-148). A tab of another computer's thread on Windows or macOS 14+ is the exception for
+  `localhost`: all of its page's loopback connections go to that computer (ADR-216), except a
+  request a page aims at `0.0.0.0` or `[::]` itself, which on Windows still goes to this computer
+  (the browser blocks most of those). On a Mac, an image or script a page loads from
+  `app.localhost` or `[::1]` is not proved to go to that computer.
+- Through another computer's tab, the pages of a person's tabs can reach the servers of any of
+  that computer's threads that one of your tabs is showing; an agent's tab reaches only its own
+  thread's.
 - The lock over an agent's page lives in the page: a page can lift it for itself.
 - A thread in a WSL distro reaches its `localhost` through a forward, like another computer's
   (ADR-205); its other addresses are this computer's.
-- A form on another computer's page that posts straight to one of the thread's other `localhost`
-  ports is not resent through the tunnel (only links and redirects are): the tab says so, and you
-  open that port from the address bar.
+- On an older Mac or a WSL thread, a form on another computer's page that posts straight to one of
+  the thread's other `localhost` ports is not resent through the tunnel (only links and redirects
+  are): the tab says so, and you open that port from the address bar.
 - A form a page sends to a new window with POST opens no tab: rein can only open the window's
   address again, which would drop the form's contents.
 - Pages in an agent's tab cannot open new tabs or windows; the agent opens tabs itself.

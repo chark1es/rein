@@ -31,8 +31,20 @@
 //!   data folder of its own that is deleted when the tab closes.
 //! - Downloads are refused, a page cannot open windows (a popup becomes a new
 //!   tab the view decides on), and files dropped on a page never reach Tauri.
+//! - A tab of a thread on another computer may send its loopback names to a
+//!   SOCKS listener of the shell (`proxy`, ADR-216, `browser_socks.rs`), so
+//!   its pages keep their `localhost` address. WebView2 takes it as browser
+//!   arguments; a Mac (14 and later) sets it on the tab's data store before
+//!   the tab loads anything, then proves with two probe loads that WebKit
+//!   really sends `localhost` and `127.0.0.1` through it, else the tab is
+//!   refused (`refused:proxy`) and the view uses a plain forward. A Mac's
+//!   proxied tab loads only those two loopback names; the policy sends any
+//!   other back to the view as not forwarded, for it to load as `localhost`.
+//!   A listener that is gone refuses the tab with `refused:proxy_gone`, which
+//!   the view answers by asking for a new one. Such a tab keeps cookies in a
+//!   profile of its computer's own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 #[cfg(any(target_os = "macos", windows))]
 use std::time::Duration;
@@ -74,6 +86,12 @@ struct Tab {
     /// An agent's tab's own data folder (Windows), deleted when it closes.
     #[cfg_attr(not(windows), allow(dead_code))]
     scratch: Option<std::path::PathBuf>,
+    /// The shell is proving the tab's proxy (macOS): its own probe loads go
+    /// anywhere and nothing about them reaches the view.
+    probing: bool,
+    /// The tab started on `about:blank` while its proxy was set (macOS): the
+    /// view hears nothing of that page.
+    quiet_blank: bool,
 }
 
 /// The open tabs, by id.
@@ -81,6 +99,12 @@ struct Tab {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub struct Browsers {
     tabs: Mutex<HashMap<String, Tab>>,
+    /// SOCKS listeners whose persistent data store has been proved (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    proven: Mutex<HashSet<String>>,
+    /// One probe at a time: probes of a listener share its results.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    probe_turn: tokio::sync::Mutex<()>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -95,6 +119,53 @@ impl Browsers {
             .get(tab)
             .map(|tab| tab.policy.clone())
             .unwrap_or_default()
+    }
+
+    fn probing(&self, tab: &str) -> bool {
+        self.lock().get(tab).is_some_and(|tab| tab.probing)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn set_probing(&self, tab: &str, probing: bool) {
+        if let Some(open) = self.lock().get_mut(tab) {
+            open.probing = probing;
+        }
+    }
+
+    /// Whether a page-load report about `url` stays in the shell: the
+    /// `about:blank` a proxied tab starts on (macOS), until its first real
+    /// page, and anything while a probe runs.
+    fn quiet(&self, tab: &str, url: &str) -> bool {
+        let mut tabs = self.lock();
+        let Some(open) = tabs.get_mut(tab) else {
+            return false;
+        };
+        if open.probing {
+            return true;
+        }
+        if !open.quiet_blank {
+            return false;
+        }
+        if url == "about:blank" {
+            return true;
+        }
+        open.quiet_blank = false;
+        false
+    }
+
+    /// Whether the view hears nothing of the tab's page right now (its
+    /// title, say): it is being proved, or still on its first blank page.
+    fn hushed(&self, tab: &str) -> bool {
+        self.lock()
+            .get(tab)
+            .is_some_and(|tab| tab.probing || tab.quiet_blank)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn end_quiet(&self, tab: &str) {
+        if let Some(open) = self.lock().get_mut(tab) {
+            open.quiet_blank = false;
+        }
     }
 }
 
@@ -120,6 +191,15 @@ pub struct Capabilities {
     /// Whether an agent's tab can be kept from storing anything: the app
     /// hosts agents' tabs only where it can.
     pub private_tabs: bool,
+    /// Whether a tab can send its loopback names to a SOCKS listener
+    /// (`browser_open`'s `proxy`, ADR-216): WebView2 always, macOS 14 and
+    /// later.
+    pub socks: bool,
+    /// The only loopback names a proxied tab's pages may load, when not all
+    /// of them: on a Mac, the two its probe proves. The view loads any other
+    /// as `localhost`. Left out where every loopback name goes through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks_hosts: Option<Vec<&'static str>>,
 }
 
 /// News about a tab, sent to the main view only.
@@ -168,10 +248,17 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
     let private_tabs = agent_scratch_root(&app).is_some();
     #[cfg(not(any(target_os = "macos", windows)))]
     let private_tabs = false;
+    #[cfg(target_os = "macos")]
+    let socks = macos_major() >= 14 && crate::browser_proxy::available();
+    #[cfg(not(target_os = "macos"))]
+    let socks = cfg!(windows);
     Capabilities {
         supported: cfg!(any(target_os = "macos", windows)),
         screenshots: cfg!(any(target_os = "macos", windows)),
         private_tabs,
+        socks,
+        socks_hosts: (socks && crate::browser_url::PROXY_NAMES_ONLY)
+            .then(|| crate::browser_url::PROBED_HOSTS.to_vec()),
     }
 }
 
@@ -250,11 +337,14 @@ fn macos_major() -> isize {
         .majorVersion
 }
 
-/// The browser's own persistent storage, apart from the app's.
+/// The browser's own persistent storage, apart from the app's: its default
+/// profile, or for a tab proxied through the SOCKS listener named `proxy`,
+/// that listener's computer's own (ADR-216).
 #[cfg(any(target_os = "macos", windows))]
 fn with_profile<R: Runtime>(
     app: &AppHandle<R>,
     builder: tauri::webview::WebviewBuilder<R>,
+    proxy: Option<&str>,
 ) -> tauri::webview::WebviewBuilder<R> {
     #[cfg(target_os = "macos")]
     {
@@ -263,15 +353,16 @@ fn with_profile<R: Runtime>(
         // to the app's own store, so an older Mac browses without keeping
         // anything instead.
         if macos_major() >= 14 {
-            builder.data_store_identifier(PROFILE_STORE)
+            builder.data_store_identifier(proxy.map_or(PROFILE_STORE, browser_url::profile_id))
         } else {
             builder.incognito(true)
         }
     }
     #[cfg(windows)]
     {
+        let folder = proxy.map_or_else(|| "default".to_owned(), browser_url::profile_folder);
         match app.path().app_local_data_dir() {
-            Ok(dir) => builder.data_directory(dir.join("browser").join("default")),
+            Ok(dir) => builder.data_directory(dir.join("browser").join(folder)),
             Err(_) => builder.incognito(true),
         }
     }
@@ -288,18 +379,21 @@ const PROFILE_STORE: [u8; 16] = [
 /// background (an agent's) must not take the keyboard. `ephemeral` keeps
 /// nothing (an agent's tab); otherwise the browser's own profile is used.
 /// `policy` is where its pages may go; `init_script` runs at the start of
-/// every document in every frame (an agent's tab's input lock).
+/// every document in every frame (an agent's tab's input lock). `proxy` names
+/// the SOCKS listener (`forward_socks`) its loopback names go to (ADR-216).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn browser_open<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, Browsers>,
+    forwards: tauri::State<'_, crate::port_forward::Forwards>,
     tab: String,
     url: String,
     ephemeral: bool,
     layout: Layout,
     policy: Policy,
     init_script: Option<String>,
+    proxy: Option<String>,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -319,6 +413,19 @@ pub async fn browser_open<R: Runtime>(
         }
         let url = checked(&app, &url, &policy)?;
         let label = browser_url::label(&tab);
+        // The listener this tab's loopback names go to: one the shell made
+        // and still listening. A gone one is not a failed proxy: the view
+        // asks for a new listener.
+        let socks = match &proxy {
+            Some(key) => Some((
+                key.clone(),
+                forwards
+                    .kept(key)
+                    .filter(|forward| forward.is_socks() && forward.is_listening())
+                    .ok_or_else(|| "refused:proxy_gone".to_owned())?,
+            )),
+            None => None,
+        };
         // An agent's tab on Windows gets a data folder of its own, so even a
         // WebView2 that cannot open a private window keeps nothing in the
         // app's or the browser's profile. No folder, no agent's tab.
@@ -348,6 +455,9 @@ pub async fn browser_open<R: Runtime>(
                 Tab {
                     policy,
                     scratch: scratch.clone(),
+                    probing: false,
+                    // A Mac sets the proxy before the first real page.
+                    quiet_blank: cfg!(target_os = "macos") && socks.is_some(),
                 },
             );
         }
@@ -366,9 +476,24 @@ pub async fn browser_open<R: Runtime>(
         let load_tab = tab.clone();
         let title_tab = tab.clone();
         let dev = dev_origin(&app);
-        let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(url))
+        // A Mac starts a proxied tab on a blank page: its proxy is set on the
+        // data store once the webview exists, before anything loads.
+        #[cfg(target_os = "macos")]
+        let first = if socks.is_some() {
+            tauri::Url::parse("about:blank").map_err(|error| error.to_string())?
+        } else {
+            url.clone()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let first = url.clone();
+        let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(first))
             .on_navigation(move |target| {
-                let policy = nav_app.state::<Browsers>().policy(&nav_tab);
+                let browsers = nav_app.state::<Browsers>();
+                // The shell's own probe loads (macOS), which only it starts.
+                if browsers.probing(&nav_tab) {
+                    return true;
+                }
+                let policy = browsers.policy(&nav_tab);
                 match browser_url::check_navigation(target.clone(), dev.as_ref(), &policy) {
                     Ok(_) => true,
                     Err(refused) => {
@@ -400,6 +525,9 @@ pub async fn browser_open<R: Runtime>(
             .on_download(|_webview, _event| false)
             .on_page_load(move |webview, payload| {
                 let url = payload.url().to_string();
+                if webview.state::<Browsers>().quiet(&load_tab, &url) {
+                    return;
+                }
                 let tab = load_tab.clone();
                 let event = match payload.event() {
                     PageLoadEvent::Started => TabEvent::Loading { tab, url },
@@ -408,6 +536,9 @@ pub async fn browser_open<R: Runtime>(
                 emit(webview.app_handle(), event);
             })
             .on_document_title_changed(move |webview, title| {
+                if webview.state::<Browsers>().hushed(&title_tab) {
+                    return;
+                }
                 emit(
                     webview.app_handle(),
                     TabEvent::Title {
@@ -429,26 +560,138 @@ pub async fn browser_open<R: Runtime>(
             }
             builder.incognito(true)
         } else {
-            with_profile(&app, builder)
+            with_profile(&app, builder, socks.as_ref().map(|(key, _)| key.as_str()))
         };
+        // WebView2 takes its proxy when its browser starts, one per data
+        // folder: a proxied tab's folder is its computer's (or its own).
+        #[cfg(windows)]
+        if let Some((_, forward)) = &socks {
+            builder =
+                builder.additional_browser_args(&browser_url::socks_browser_args(forward.port()));
+        }
 
         let (position, size) = placement(&layout);
-        match window.add_child(builder, position, size) {
-            Ok(webview) => {
-                apply_layout(&webview, &layout);
-                Ok(())
-            }
+        let webview = match window.add_child(builder, position, size) {
+            Ok(webview) => webview,
             Err(error) => {
                 forget(&state, &tab);
-                Err(format!("could not open the tab: {error}"))
+                return Err(format!("could not open the tab: {error}"));
+            }
+        };
+        apply_layout(&webview, &layout);
+        #[cfg(target_os = "macos")]
+        if let Some((key, forward)) = socks {
+            let persistent = !ephemeral;
+            if let Err(error) =
+                prepare_proxy(&state, &webview, &tab, &key, &forward, persistent).await
+            {
+                forget(&state, &tab);
+                let _ = webview.close();
+                return Err(error);
+            }
+            if url.as_str() == "about:blank" {
+                state.end_quiet(&tab);
+            }
+            if let Err(error) = webview.navigate(url) {
+                forget(&state, &tab);
+                let _ = webview.close();
+                return Err(error.to_string());
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = socks;
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (app, state, tab, url, ephemeral, layout, policy, init_script);
+        let _ = (
+            app,
+            state,
+            forwards,
+            tab,
+            url,
+            ephemeral,
+            layout,
+            policy,
+            init_script,
+            proxy,
+        );
         unsupported()
     }
+}
+
+/// How long a probe load may take to reach the listener (macOS).
+#[cfg(target_os = "macos")]
+const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// Sets a Mac tab's proxy and proves it (ADR-216): the tab loads
+/// `http://localhost:<listener>/` and `http://127.0.0.1:<listener>/`, and
+/// each must reach the listener as a SOCKS request naming that host. A page
+/// that reached it directly (WebKit skipped the proxy) or nothing at all
+/// refuses the tab: its pages would otherwise load this Mac's own servers.
+/// A persistent store, once proved, is not probed again.
+#[cfg(target_os = "macos")]
+async fn prepare_proxy<R: Runtime>(
+    state: &Browsers,
+    webview: &tauri::Webview<R>,
+    tab: &str,
+    key: &str,
+    forward: &std::sync::Arc<rein_port_forward::Forward>,
+    persistent: bool,
+) -> Result<(), String> {
+    use rein_port_forward::Probe;
+
+    crate::browser_proxy::apply(webview, forward.port()).await?;
+    let proven = |state: &Browsers| {
+        state
+            .proven
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(key)
+    };
+    if persistent && proven(state) {
+        return Ok(());
+    }
+    let _turn = state.probe_turn.lock().await;
+    if persistent && proven(state) {
+        return Ok(());
+    }
+    state.set_probing(tab, true);
+    // Only while the probe runs is a request for the listener's own port a
+    // probe; a listed server on that port number is routed at any other time.
+    forward.probing(true);
+    let mut result = Ok(());
+    for &host in browser_url::PROBED_HOSTS {
+        forward.clear_probes();
+        let probe = format!("http://{host}:{}/", forward.port());
+        let Ok(probe) = tauri::Url::parse(&probe) else {
+            result = Err("refused:proxy".to_owned());
+            break;
+        };
+        if webview.navigate(probe).is_err() {
+            result = Err("refused:proxy".to_owned());
+            break;
+        }
+        let listener = std::sync::Arc::clone(forward);
+        let heard = tauri::async_runtime::spawn_blocking(move || listener.wait_probe(PROBE_WAIT))
+            .await
+            .ok()
+            .flatten();
+        if heard != Some(Probe::Proxied(host.to_owned())) {
+            result = Err("refused:proxy".to_owned());
+            break;
+        }
+    }
+    forward.probing(false);
+    state.set_probing(tab, false);
+    if result.is_ok() && persistent {
+        state
+            .proven
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_owned());
+    }
+    result
 }
 
 /// Drops a tab's record, and deletes an agent tab's data folder.
