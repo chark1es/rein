@@ -136,6 +136,29 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A file you attach again is never swept before you send it.** Re-attaching a file rein had
+  already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
+  day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that
+  deletes, that no message or send took the file meanwhile. Before, the send could fail with
+  "attachment … does not exist".
+- **One scheduled task stuck while starting no longer stops the others.** Each due run starts on
+  its own, up to four at a time; a start still going after two minutes lets the next one start
+  while it finishes. Slots a stuck start misses are not queued up behind it.
+- **Large or hostile images can't stall the computer.** A thumbnail is made only for an image up
+  to 12,000 pixels a side, checked from the file's header before decoding, with at most 128 MB
+  for the decoder and two thumbnails at a time. The image itself is kept either way.
+- **Committing a selection of thousands of files works**, on Windows too, where a command line
+  holds at most 32,767 characters: a large selection is handed to `git add` and `git commit` on
+  their input, and the diff that describes it is read in batches.
+- **Starting is faster for people who imported conversations.** Each start used to read every
+  imported, forked or moved thread that never ran in full, only to find its newest message time;
+  it now reads that one timestamp. Guest message checks read one row instead of the thread.
+- **The usage ledger is cheap to open and report on.** Opening it no longer reads every usage
+  row ever recorded, reports leave out each turn's raw provider answer, a subagent's token budget
+  is summed in the database, and dated reports use an index.
+- **A burst of new threads writes at most three titles at a time.** Up to 16 more wait their
+  turn, and threads past that keep their first-line title, so a fan-out of new threads no longer
+  starts one title model process per thread.
 - **Stop reaches an ACP agent that is waiting for your permission.** Pressing Stop (or closing the
   session) while an ACP agent such as Antigravity asks for permission now answers that request
   `cancelled` before cancelling, as the ACP spec asks, so the agent can stop instead of waiting for

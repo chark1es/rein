@@ -103,6 +103,14 @@ A clock that steps back after a slot was picked (WSL does after the Windows
 host sleeps) never runs that slot twice: the next slot is counted from
 whichever is later, the slot or the clock.
 
+Each due run starts its thread on its own, so a run stuck while starting (a
+slow checkout hook, a harness that does not answer) never holds back another
+task's slot. Admission stays one at a time, and at most four runs start at
+once; a start still going after two minutes gives its place to the next run and
+is left to finish rather than being cut off half way. The slot such a run is
+starting is not due again while it starts, and slots it misses meanwhile are
+not queued up: its next run is counted from when it is recorded.
+
 A task whose previous run is still working, or whose slot is already being
 started, skips its slot and records the skip in the history. Admission is
 atomic: it rechecks that the task is still enabled, still due and not already

@@ -278,6 +278,10 @@ Messages and paths are never handed to git as options. The message is the value
 of `-m`; path selection is validated as workspace-relative (no absolute paths,
 no `..`, no names shaped like `--flag` or `:(magic)`), passed after `--`, and
 parsed with `--literal-pathspecs`, so a file named `--amend` is only a file.
+A selection too long for one command line (Windows allows 32,767 characters)
+goes to `git add` and `git commit --only` on their input as NUL-separated
+pathspecs (`--pathspec-from-file`, git 2.26 or later), still literal, and the
+diffs that check and describe it are read in batches that each fit.
 
 ## Push
 

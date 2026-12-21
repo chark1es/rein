@@ -32,6 +32,8 @@ slash, or `<C:\path with spaces\a.png>`), `file://` URLs, or relative to the thr
 
 ## Downloads
 
+An uploaded or shown image gets a 256 px thumbnail only when it is at most 12,000 pixels a side and its decoder needs at most 128 MB, both read from the file's header before any pixel is decoded; at most two thumbnails are made at once on a computer. An image over those limits is kept and shown full size, without a thumbnail.
+
 Images are downloaded once per session. Blob ids are content addresses, so the copy kept for an id can never go stale: an image that scrolls back into view, a thread opened again or the viewer paged back and forth uses it, up to 24 MiB on a phone and 96 MiB elsewhere (the least recently shown go first; memory pressure on the phone and signing out let go of all of them). Two views of the same image share one download, and a download nobody waits for any more (the image scrolled away, the viewer closed) stops. A download fails as stalled only when no bytes arrive for 30 seconds, so a large original on a slow link keeps going.
 
 ## Opening any image
