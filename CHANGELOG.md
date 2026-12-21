@@ -139,17 +139,27 @@ All notable changes to rein are recorded here. The format follows
 - **A file you attach again is never swept before you send it.** Re-attaching a file rein had
   already stored (one from a deleted thread, or a draft left more than a day) now gives it a fresh
   day before the cleanup may remove it, and the hourly cleanup rechecks, in the same step that
-  deletes, that no message or send took the file meanwhile. Before, the send could fail with
-  "attachment … does not exist".
+  deletes, that no message or send took the file meanwhile. Storing a file and removing it now
+  take turns per file, so a cleanup that runs while the same file is being attached again can no
+  longer leave its record without its bytes. Before, the send could fail with "attachment … does
+  not exist".
 - **One scheduled task stuck while starting no longer stops the others.** Each due run starts on
   its own, up to four at a time; a start still going after two minutes lets the next one start
-  while it finishes. Slots a stuck start misses become at most one late run.
+  while it finishes. Slots a stuck start misses become at most one late run. A run waits for a
+  place before it uses up its slot, so stopping the daemon while runs wait loses no once task, a
+  run that is already starting gets two seconds to finish and record itself, and a task deleted or
+  paused before its run starts starts nothing.
 - **Large or hostile images can't stall the computer.** A thumbnail is made only for an image up
-  to 12,000 pixels a side, checked from the file's header before decoding, with at most 128 MB
-  for the decoder and two thumbnails at a time. The image itself is kept either way.
+  to 12,000 pixels a side whose decode fits a budget worked out from the file's header and size
+  before decoding: 192 MiB of pixels (a 48–50 MP phone photo fits) and 384 MiB in all, counting the
+  compressed file and the decoder's working buffers, with two thumbnails at a time. The image
+  itself is kept either way.
 - **Committing a selection of thousands of files works**, on Windows too, where a command line
-  holds at most 32,767 characters: a large selection is handed to `git add` and `git commit` on
-  their input, and the diff that describes it is read in batches.
+  holds at most 32,767 characters: a selection too long for the command line (commit message
+  included) is handed to `git add` and `git commit` on their input, and the diff that describes it
+  is read in batches and merged so each file counts once. On git older than 2.26 a long selection
+  is staged in batches when nothing else is staged, and otherwise refused up front, naming the
+  version.
 - **Starting is faster for people who imported conversations.** Each start used to read every
   imported, forked or moved thread that never ran in full, only to find its newest message time;
   it now reads that one timestamp. Guest message checks read one row instead of the thread.
