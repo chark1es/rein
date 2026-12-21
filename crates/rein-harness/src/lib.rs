@@ -108,6 +108,18 @@ pub use opencode::{
 pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use registry::{HarnessRegistry, builtin_adapters};
 
+/// The focus of a `/compact` prompt (ADR-245): `Some("")` for a bare
+/// `/compact`, `Some(focus)` with one, and `None` for any other text. Codex
+/// and OpenCode answer it with their own compaction call instead of a turn;
+/// Claude Code takes it as a prompt.
+pub fn compact_command(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/compact")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
 /// How a harness kind drops rewound turns from its own history.
 ///
 /// This is the static capability a thread row advertises before any session
@@ -565,6 +577,35 @@ pub enum HarnessEvent {
     NativeHistoryRejected {
         /// What the provider said.
         message: String,
+    },
+    /// The harness compacted, or is compacting, the conversation in place
+    /// (ADR-245).
+    ///
+    /// `Running` when it starts, then one end: `Completed`, `Failed` or
+    /// `Stopped`. An adapter that only sees the end sends the end alone. The
+    /// daemon journals a compaction record for it, builds rein's checkpoint
+    /// and, once it completes, treats every in-band block the conversation
+    /// held as possibly gone (DL-61). The context meter keeps its own
+    /// [`ContextSource::Compaction`] reading.
+    Compaction {
+        /// What started it, as far as the harness said; `Auto` when it did
+        /// not (the daemon knows a `/compact` it sent).
+        trigger: rein_protocol::CompactionTrigger,
+        /// Where it is.
+        phase: rein_protocol::CompactionStatus,
+        /// Tokens before, when the harness said.
+        #[serde(default)]
+        pre_tokens: Option<u64>,
+        /// Tokens after, when the harness said.
+        #[serde(default)]
+        post_tokens: Option<u64>,
+        /// The harness's own summary, when it showed one and it read as one
+        /// (a changed format gives `None`, never a failure).
+        #[serde(default)]
+        native_summary: Option<rein_protocol::NativeSummary>,
+        /// Why it failed, when it did.
+        #[serde(default)]
+        error: Option<String>,
     },
     /// The adapter delivered an instruction block by itself (ADR-242): its
     /// own channel took it, or it re-sent a refused turn with the block in
