@@ -11502,21 +11502,13 @@ impl ThreadManager {
                 return Ok(true);
             }
         }
-        let events = self
+        Ok(self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .message_item(thread_id, &item_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        Ok(events.into_iter().any(|entry| {
-            matches!(
-                entry.event,
-                Event::ItemCompleted {
-                    item: Item::Message { item_id: id, .. },
-                    ..
-                } if id == item_id
-            )
-        }))
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
+            .is_some())
     }
 
     /// Whether the thread's journal holds a guest card for `request_id`.
@@ -11529,18 +11521,11 @@ impl ThreadManager {
         thread_id: &ThreadId,
         request_id: &str,
     ) -> Result<bool, ManagerError> {
-        let events = self
-            .inner
+        self.inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .guest_card_exists(thread_id, request_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        Ok(events.into_iter().any(|entry| {
-            matches!(
-                entry.event,
-                Event::GuestRequested { request, .. } if request.request_id == request_id
-            )
-        }))
+            .map_err(|error| ManagerError::Internal(error.to_string()))
     }
 
     /// Whether the thread's journal already carries `request_id`'s answer.
@@ -19996,20 +19981,17 @@ impl Inner {
                 && !record.state.phase.is_active()
             {
                 record.state.agent_state = AgentState::Done;
+                // One row's timestamp, not the whole imported conversation.
                 match self
                     .journal
-                    .read_wire_since(&record.meta.thread_id, 0)
+                    .latest_item_completed_at(&record.meta.thread_id)
                     .await
                 {
-                    Ok(events) => {
-                        if let Some(at) = events.iter().rev().find_map(|wire| match &wire.event {
-                            Event::ItemCompleted { at: Some(at), .. } => Some(*at),
-                            _ => None,
-                        }) {
-                            record.state.last_activity = record.state.last_activity.max(at);
-                            record.state.last_event_at = record.state.last_event_at.max(at);
-                        }
+                    Ok(Some(at)) => {
+                        record.state.last_activity = record.state.last_activity.max(at);
+                        record.state.last_event_at = record.state.last_event_at.max(at);
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "could not read an imported thread's timestamps");
                     }
@@ -35204,8 +35186,8 @@ mod tests {
     #[tokio::test]
     async fn a_restarted_import_is_done_at_its_newest_message_time() {
         let workspace = tempfile::tempdir().expect("tempdir");
-        let journal: Arc<dyn Journal> =
-            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let sqlite = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let journal: Arc<dyn Journal> = sqlite.clone();
         let host = HostId::new("host_test");
         let first =
             open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
@@ -35254,8 +35236,14 @@ mod tests {
             .clone();
         first.shutdown().await;
 
+        let reads_before = sqlite.whole_thread_reads();
         let second =
             open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        assert_eq!(
+            sqlite.whole_thread_reads(),
+            reads_before,
+            "a start reads one timestamp, not the imported conversation"
+        );
         let handle = second
             .inner
             .handle(&thread_id)
