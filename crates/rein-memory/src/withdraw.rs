@@ -13,19 +13,18 @@
 //! conversation: a later session of the same conversation still has it in
 //! its history.
 //!
-//! This module also holds the other delivery queries the bundle needs: the
-//! title index (a newest-first fallback until retrieval v2 ships its own),
-//! who holds a note (for Start them fresh), and the person's "Not
-//! relevant" feedback.
+//! This module also holds the other delivery queries the bundle needs: who
+//! holds a note (for Start them fresh) and the person's "Not relevant"
+//! feedback. The title index is `retrieve::title_index`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use rein_core::secrets::LiveSecrets;
 use rein_protocol::{Memory, MemoryId, MemoryScopeKind, MemoryStatus, MemoryTier, ThreadId};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
-use crate::store::{Access, COLUMNS, push_alias_set, row_to_memory, store_error, ts};
+use crate::store::{Access, COLUMNS, push_access, row_to_memory, store_error, ts};
 use crate::{MemoryError, MemoryStore};
 
 /// The reason stored on an `update` row whose line replaced a note.
@@ -131,10 +130,18 @@ fn core_eligible(memory: &Memory, now: DateTime<Utc>) -> bool {
 /// later row delivered again is judged against that latest revision, and
 /// only a change to its words or kind counts as an edit: pinning or
 /// accepting it bumps the revision without changing what the agent read.
+///
+/// `access` is what the thread may read **now**, with the same scope and
+/// alias predicates retrieval uses: a note moved to another project, or
+/// otherwise out of reach, is withdrawn without its text, never replaced
+/// with what it says there. The older side of an open pair and a note
+/// whose newer version was quarantined are withdrawn rather than replaced:
+/// no tier sends them.
 pub async fn pending(
     store: &MemoryStore,
     thread_id: &ThreadId,
     since: Option<DateTime<Utc>>,
+    access: &Access,
     live: &dyn LiveSecrets,
 ) -> Result<Vec<Withdrawal>, MemoryError> {
     let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
@@ -183,15 +190,21 @@ pub async fn pending(
         return Ok(Vec::new());
     }
     let current = load(store, &order).await?;
+    let reach = reachable(store, access, &order).await?;
     let now = Utc::now();
     let mut out = Vec::new();
     for id in order {
         let Some(seen) = shown.get(&id) else {
             continue;
         };
-        let change = match current.get(&id) {
-            None => Some(Change::Withdrawn),
-            Some(memory) => match judge(memory, seen, now, live) {
+        let change = match (current.get(&id), reach.get(&id)) {
+            // Gone, or out of the thread's reach now (moved to another
+            // project): withdrawn, and its text there never shown here.
+            (None, _) | (_, None) => Some(Change::Withdrawn),
+            (Some(_), Some(Reach { older: true, .. } | Reach { quarantined: true, .. })) => {
+                Some(Change::Withdrawn)
+            }
+            (Some(memory), Some(_)) => match judge(memory, seen, now, live) {
                 Judged::Withdrawn => Some(Change::Withdrawn),
                 Judged::Unchanged => None,
                 Judged::Newer => {
@@ -212,6 +225,52 @@ pub async fn pending(
                 shown_revision: seen.revision,
                 change,
             });
+        }
+    }
+    Ok(out)
+}
+
+/// How a delivered note stands for the thread now.
+struct Reach {
+    /// It is the older side of an open conflict pair.
+    older: bool,
+    /// A newer version from another computer was quarantined.
+    quarantined: bool,
+}
+
+/// The notes among `ids` the thread may read now, by the same access and
+/// alias predicates retrieval uses ([`crate::store::push_access`]).
+async fn reachable(
+    store: &MemoryStore,
+    access: &Access,
+    ids: &[MemoryId],
+) -> Result<HashMap<MemoryId, Reach>, MemoryError> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(200) {
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
+            "SELECT m.id AS id, {} AS older, {} AS quarantined FROM memories m WHERE m.id IN (",
+            crate::retrieve::OLDER_SIDE_SQL,
+            crate::retrieve::QUARANTINED_SQL,
+        ));
+        let mut separated = builder.separated(", ");
+        for id in chunk {
+            separated.push_bind(id.as_str().to_owned());
+        }
+        separated.push_unseparated(")");
+        push_access(&mut builder, access);
+        let rows = builder
+            .build()
+            .fetch_all(store.pool())
+            .await
+            .map_err(store_error)?;
+        for row in &rows {
+            out.insert(
+                MemoryId::new(row.get::<String, _>("id")),
+                Reach {
+                    older: row.get::<bool, _>("older"),
+                    quarantined: row.get::<bool, _>("quarantined"),
+                },
+            );
         }
     }
     Ok(out)
@@ -292,64 +351,6 @@ async fn load(
         for row in &rows {
             let (memory, _) = row_to_memory(row)?;
             out.insert(memory.id.clone(), memory);
-        }
-    }
-    Ok(out)
-}
-
-/// The title index (DESIGN DL-24): active project notes not in `exclude`
-/// (the core tier), newest use or change first, at most `limit`. Not the
-/// older side of an open conflict pair. A newest-first fallback until the
-/// retrieval v2 query replaces it behind this signature.
-pub async fn title_index(
-    store: &MemoryStore,
-    access: &Access,
-    exclude: &HashSet<MemoryId>,
-    limit: u32,
-) -> Result<Vec<Memory>, MemoryError> {
-    let Access::Scoped(set) = access else {
-        return Ok(Vec::new());
-    };
-    let Some(project) = set.project.clone() else {
-        return Ok(Vec::new());
-    };
-    let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
-        "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' AND m.valid_to IS NULL AND (0"
-    ));
-    if set.aliases.is_empty() {
-        builder.push(" OR (m.scope_kind = 'project' AND m.scope_id = ");
-        builder.push_bind(project);
-        builder.push(")");
-    } else {
-        // A project merged into this one reads as it (ADR-247).
-        push_alias_set(&mut builder, &project, &set.aliases);
-    }
-    builder.push(")");
-    builder.push(" AND (m.expires_at IS NULL OR m.expires_at > ");
-    builder.push_bind(ts(Utc::now()));
-    builder.push(
-        ") AND NOT (m.conflicts_with IS NOT NULL AND EXISTS (SELECT 1 FROM memories o \
-         WHERE o.id = m.conflicts_with AND o.status = 'active' AND o.updated_at > m.updated_at))",
-    );
-    builder
-        .push(" ORDER BY MAX(COALESCE(m.last_used_at, ''), m.updated_at) DESC, m.id DESC LIMIT ");
-    // Room for the excluded core notes, which are filtered below.
-    let wanted = limit.saturating_add(u32::try_from(exclude.len()).unwrap_or(u32::MAX));
-    builder.push_bind(i64::from(wanted.clamp(1, 400)));
-    let rows = builder
-        .build()
-        .fetch_all(store.pool())
-        .await
-        .map_err(store_error)?;
-    let mut out = Vec::new();
-    for row in &rows {
-        let (memory, _) = row_to_memory(row)?;
-        if exclude.contains(&memory.id) {
-            continue;
-        }
-        out.push(memory);
-        if out.len() >= limit as usize {
-            break;
         }
     }
     Ok(out)
@@ -463,9 +464,123 @@ mod tests {
     }
 
     async fn owed(store: &MemoryStore, since: Option<DateTime<Utc>>) -> Vec<Withdrawal> {
-        pending(store, &ThreadId::new("t1"), since, &NoLiveSecrets)
+        pending(
+            store,
+            &ThreadId::new("t1"),
+            since,
+            &Access::Everything,
+            &NoLiveSecrets,
+        )
             .await
             .unwrap()
+    }
+
+    fn project_access(key: &str) -> Access {
+        Access::Scoped(ScopeSet {
+            global: true,
+            project: Some(key.into()),
+            aliases: Vec::new(),
+            threads: Vec::new(),
+        })
+    }
+
+    async fn edit_body(store: &MemoryStore, memory: &Memory, body: &str) {
+        store
+            .update(
+                &memory.id,
+                Edit {
+                    body: Some(body.into()),
+                    ..Edit::default()
+                },
+                &Actor::User,
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A note moved to another project and edited there is withdrawn in a
+    /// thread of the first project, never replaced with its new text; the
+    /// same with the move alone (B3).
+    #[tokio::test]
+    async fn a_note_moved_away_is_withdrawn_without_its_new_text() {
+        for edit_after_move in [true, false] {
+            let (_dir, store) = store().await;
+            let moved = store
+                .insert(
+                    new(MemoryScopeKind::Project, "git:a", "Deploy with make ship"),
+                    &Actor::User,
+                    "written in rein",
+                )
+                .await
+                .unwrap();
+            store
+                .record_injections(&[record(&moved, MemoryTier::Core, MemoryDelivery::Prompt)])
+                .await
+                .unwrap();
+            sqlx::query("UPDATE memories SET scope_id = 'git:b' WHERE id = ?")
+                .bind(moved.id.as_str())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            if edit_after_move {
+                edit_body(&store, &moved, "the b project deploys with a secret plan").await;
+            }
+            let lines = pending(
+                &store,
+                &ThreadId::new("t1"),
+                None,
+                &project_access("git:a"),
+                &NoLiveSecrets,
+            )
+            .await
+            .unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].change, Change::Withdrawn, "{lines:?}");
+            assert!(!lines[0].line().contains("secret plan"));
+        }
+    }
+
+    /// The older side of an open pair, edited after it was shown, is
+    /// withdrawn rather than replaced; a quarantined note is withdrawn
+    /// (B9, B13).
+    #[tokio::test]
+    async fn an_older_side_or_a_quarantined_note_is_withdrawn() {
+        let (_dir, store) = store().await;
+        let older = note(&store, "Ship on Fridays").await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let newer = note(&store, "Ship on Mondays").await;
+        let stale = note(&store, "Ship from the release branch").await;
+        store
+            .record_injections(&[
+                record(&older, MemoryTier::Core, MemoryDelivery::Prompt),
+                record(&stale, MemoryTier::Core, MemoryDelivery::Prompt),
+            ])
+            .await
+            .unwrap();
+        for (from, to) in [(&older, &newer), (&newer, &older)] {
+            sqlx::query("UPDATE memories SET conflicts_with = ? WHERE id = ?")
+                .bind(to.id.as_str())
+                .bind(from.id.as_str())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        edit_body(&store, &older, "Fridays, edited").await;
+        sqlx::query("UPDATE memories SET sync_state = 'quarantined' WHERE id = ?")
+            .bind(stale.id.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let lines = owed(&store, None).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.change == Change::Withdrawn),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]
@@ -716,7 +831,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_title_index_lists_project_notes_newest_first_without_core() {
+    async fn who_holds_a_note_and_the_persons_feedback() {
         let (_dir, store) = store().await;
         let mut ids = Vec::new();
         for title in ["one", "two", "three"] {
@@ -729,24 +844,7 @@ mod tests {
                 .await
                 .unwrap();
             ids.push(memory.id);
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let access = Access::Scoped(ScopeSet {
-            global: true,
-            project: Some("git:abc".into()),
-            aliases: Vec::new(),
-            threads: Vec::new(),
-        });
-        let exclude: HashSet<MemoryId> = [ids[2].clone()].into_iter().collect();
-        let index = title_index(&store, &access, &exclude, 20).await.unwrap();
-        let titles: Vec<&str> = index.iter().map(|memory| memory.title.as_str()).collect();
-        assert_eq!(titles, ["two", "one"]);
-        assert!(
-            title_index(&store, &Access::Everything, &exclude, 20)
-                .await
-                .unwrap()
-                .is_empty()
-        );
         // Who holds a note, and the person's feedback.
         let one = store
             .get(&ids[0], &Access::Everything)

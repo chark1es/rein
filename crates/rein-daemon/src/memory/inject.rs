@@ -255,7 +255,7 @@ pub async fn finish(
         bundle: first_of_session,
         live,
     } = input;
-    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, live)
+    let owed: Vec<withdraw::Withdrawal> = withdraw::pending(store, &request.thread_id, request.since, access, live)
             .await?
             .into_iter()
             // Already sent in this session key, before its row was written.
@@ -313,23 +313,21 @@ pub async fn finish(
         });
     }
 
-    if first_of_session {
+    if first_of_session && rein_memory::retrieve::TITLE_INDEX_DEFAULT_ON {
         let mut exclude = picked.clone();
         exclude.extend(replaced.iter().cloned());
+        // The one selector Try a prompt and the eval measure (DL-24).
         let titles: Vec<(MemoryId, u32, String)> =
-            withdraw::title_index(store, access, &exclude, TITLE_INDEX_MAX)
+            rein_memory::retrieve::title_index(store, access, &exclude)
                 .await?
                 .into_iter()
+                .take(TITLE_INDEX_MAX as usize)
                 // The whole note, not just the title: a handle and title
                 // of a note whose body holds a live value are not sent
                 // either (ADR-240).
                 .filter(|memory| !rein_memory::secrets::memory_holds_secret(memory, live))
                 .map(|memory| {
-                    let line = format!(
-                        "[index {}] {}",
-                        render::escape(&memory.handle),
-                        render::escape(memory.title.trim())
-                    );
+                    let line = rein_memory::retrieve::index_line(&memory);
                     (memory.id, memory.revision, line)
                 })
                 .collect();

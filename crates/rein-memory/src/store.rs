@@ -1406,21 +1406,22 @@ impl MemoryStore {
         Ok((memories, next))
     }
 
-    /// The title index's notes (DL-24): active project notes that are not
-    /// core (neither pinned nor the person's nor accepted), not superseded,
-    /// not expired and not the older side of an open conflict pair, most
-    /// recently used or changed first. Prompt-independent; WP04 delivers it.
+    /// The title index's notes (DL-24): active project notes inside
+    /// `access` (its project and every project merged into it, ADR-247)
+    /// that are not core (neither pinned nor the person's nor accepted), not
+    /// superseded, not expired and not the older side of an open conflict
+    /// pair, most recently used or changed first. Prompt-independent; the
+    /// one selector production, Try a prompt and the eval share
+    /// ([`crate::retrieve::title_index`]).
     pub async fn title_index_candidates(
         &self,
         access: &Access,
-        project_key: &str,
         limit: u32,
     ) -> Result<Vec<Memory>, MemoryError> {
         let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
             "SELECT {COLUMNS} FROM memories m WHERE m.status = 'active' \
-             AND m.scope_kind = 'project' AND m.scope_id = "
+             AND m.scope_kind = 'project'"
         ));
-        builder.push_bind(project_key.to_owned());
         builder.push(
             " AND m.pinned = 0 AND m.accepted = 0 \
              AND m.origin NOT IN ('user_authored', 'user_requested') \
@@ -1430,6 +1431,8 @@ impl MemoryStore {
         builder.push_bind(ts(Utc::now()));
         builder.push(") AND NOT ");
         builder.push(crate::retrieve::OLDER_SIDE_SQL);
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         push_access(&mut builder, access);
         builder.push(
             " ORDER BY MAX(m.updated_at, COALESCE(m.last_used_at, '')) DESC, m.id DESC LIMIT ",
@@ -1467,6 +1470,12 @@ impl MemoryStore {
         builder.push(" AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > ");
         builder.push_bind(ts(Utc::now()));
         builder.push(")");
+        // Only the newer side of an open pair is ever injected: pinning or
+        // editing the older side moves its `updated_at`, never its place.
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::OLDER_SIDE_SQL);
+        builder.push(" AND NOT ");
+        builder.push(crate::retrieve::QUARANTINED_SQL);
         push_access(&mut builder, access);
         builder.push(
             " ORDER BY m.pinned DESC, (m.scope_kind = 'project') DESC, m.updated_at DESC, \

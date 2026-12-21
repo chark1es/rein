@@ -306,7 +306,9 @@ async fn retrieval_meets_the_design_thresholds() {
             flagged: Vec::new(),
             cleared: Vec::new(),
         };
-        let index = retrieve::title_index(&store, &access(&probe), &project_key(project))
+        // The production selector (the bundle's), so the measured tokens
+        // are what ships.
+        let index = retrieve::title_index(&store, &access(&probe), &HashSet::new())
             .await
             .unwrap();
         index_tokens.insert(
