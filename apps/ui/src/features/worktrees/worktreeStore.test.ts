@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TrackedWorktree } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { ReinRequestError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 
 /**
  * Two clients, so a test can prove that rows read through one are never used
@@ -234,6 +234,46 @@ describe("worktree store", () => {
     expect(getWorktreeState().clearError).toBeNull();
     resolve({ type: "worktrees_cleared", removed: [], skipped: [], worktrees: [] });
     await running;
+  });
+
+  it("keeps a clear pending until a clear whose answer never came has finished", async () => {
+    request.mockResolvedValueOnce({
+      type: "worktrees",
+      worktrees: [row({ path: "/a" }), row({ path: "/b" })],
+    });
+    await loadWorktrees();
+    const timedOut = new ReinRequestError(clientProto("internal", "requestTimeout"));
+    request.mockRejectedValueOnce(timedOut);
+    let answer!: (value: unknown) => void;
+    request.mockReturnValueOnce(
+      new Promise((done) => {
+        answer = done;
+      }),
+    );
+    const all = captureClear(["/a", "/b"], true);
+    const clearing = clearWorktrees(all.paths, false, all.client, all.bulk);
+    // The first answer never came; an empty clear now waits behind the
+    // daemon's clear lock, and no retry is offered meanwhile.
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    expect(request).toHaveBeenLastCalledWith(
+      { type: "clear_worktrees", paths: [], force: false, bulk: false },
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+    expect(getWorktreeState().clearing).toBe(true);
+    expect(getWorktreeState().clearError).toBeNull();
+    answer({
+      type: "worktrees_cleared",
+      removed: [],
+      skipped: [],
+      worktrees: [row({ path: "/b" })],
+    });
+    await clearing;
+    const state = getWorktreeState();
+    expect(state.clearing).toBe(false);
+    expect(state.rows.map((worktree) => worktree.path)).toEqual(["/b"]);
+    expect(state.clearError).toBe(
+      "The clear took longer than expected. The list shows what is left now.",
+    );
   });
 
   it("discards a list response from a client that was replaced", async () => {

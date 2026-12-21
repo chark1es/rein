@@ -3931,14 +3931,14 @@ pub fn gitlinks(worktree: &Path, limit: Duration) -> Result<HashSet<PathBuf>, St
 
 /// A path from the raw bytes git printed.
 #[cfg(unix)]
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
 }
 
 /// A path from the raw bytes git printed; other platforms decode lossily.
 #[cfg(not(unix))]
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 

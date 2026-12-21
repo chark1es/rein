@@ -1142,7 +1142,8 @@
     },
     "otherConnection": {
       "list": "This list belongs to another connection. Refresh it first."
-    }
+    },
+    "clearReconciled": "The clear took longer than expected. The list shows what is left now."
   },
   "proxy": {
     "lead": "Routes harnesses on {{host}} through one endpoint with several credentials. Keys stay on {{host}}; this app only sees whether they exist.",

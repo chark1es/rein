@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::store::{StoredAccess, StoredWorktree};
 use super::{
-    AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT,
+    AFTER_CLEAN_CHECK, AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse, NESTED_SCAN_LIMIT,
     NESTED_SCAN_UNKNOWN, RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace, WorktreeTracker,
     branch_tip, compute, compute_listing, delete_owned_branch, execute, git, is_busy,
     nested_checkout, open_snapshot, preflight, prepare, run_clear_entry, select_entries,
@@ -1615,6 +1615,35 @@ async fn a_busy_thread_whose_workspace_goes_through_a_symlink_keeps_the_checkout
     let _ = threads.interrupt(&thread).await;
 }
 
+/// An empty clear removes nothing and answers only once a clear already
+/// running has finished (it waits on the same lock): the app uses one to
+/// learn the outcome of a clear whose own answer it stopped waiting for
+/// (ADR-208), on daemons old and new.
+#[tokio::test]
+async fn an_empty_clear_waits_for_a_running_clear_and_removes_nothing() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-reconcile", "reconcile-branch");
+    let (tracker, _threads, _subagents) = managers(
+        &fixture,
+        vec![Arc::new(FakeHarness::with_events(Vec::new()))],
+    )
+    .await;
+    let running = tracker.inner.clear_lock.lock().await;
+    let reconcile = {
+        let tracker = tracker.clone();
+        tokio::spawn(async move { tracker.clear(Some(Vec::new()), false, false).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!reconcile.is_finished(), "it waits for the running clear");
+    drop(running);
+    let outcome = tokio::time::timeout(Duration::from_secs(60), reconcile)
+        .await
+        .expect("answered once the clear finished")
+        .expect("task");
+    assert!(outcome.removed.is_empty() && outcome.skipped.is_empty());
+    assert!(linked.is_dir(), "nothing was removed");
+}
+
 #[tokio::test]
 async fn a_busy_accessor_found_only_in_the_store_keeps_the_checkout() {
     let fixture = Fixture::new();
@@ -1917,7 +1946,6 @@ fn registered(repo: &Path, path: &Path) -> bool {
 
 /// Waits until the fixture's trash folder holds nothing (the background
 /// delete finished).
-#[cfg(unix)]
 fn wait_for_empty_trash(root: &Path) {
     let trash = root.join(super::trash::TRASH_DIR);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1995,10 +2023,219 @@ fn a_refused_removal_puts_the_checkout_back_with_every_file() {
         registered(&fixture.repo, &linked),
         "the registration is kept"
     );
+    assert!(!locked(&fixture.repo, &linked), "rein's clearing lock is lifted");
     assert!(
         git::status(&linked, Duration::from_secs(30)).is_ok(),
         "the checkout still works"
     );
+}
+
+/// Whether the registration at `path` is locked.
+fn locked(repo: &Path, path: &Path) -> bool {
+    git::registrations(repo)
+        .expect("registrations")
+        .iter()
+        .any(|registration| registration.path == git::norm(path) && registration.locked)
+}
+
+/// The trash entries (folders) of the fixture's trash root.
+fn trash_entries(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root.join(super::trash::TRASH_DIR))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Another repository put at a cleared checkout's old path, on the same
+/// branch and clean, while git still lists the old registration there, is
+/// never moved or deleted, with or without force (ADR-208): its `.git` is
+/// not a file naming the registration's admin dir.
+#[test]
+fn a_replacement_repository_at_the_old_path_is_never_removed() {
+    for force in [false, true] {
+        let fixture = Fixture::new();
+        let linked = fixture.add_worktree("wt-replaced", "replaced-branch");
+        std::fs::rename(&linked, fixture.root.path().join("moved-away")).expect("moved away");
+        std::fs::create_dir(&linked).expect("replacement");
+        run(&linked, &["init", "-q", "-b", "replaced-branch"]);
+        std::fs::write(linked.join("history.txt"), "its own history\n").expect("file");
+        run(&linked, &["add", "history.txt"]);
+        run(
+            &linked,
+            &[
+                "-c",
+                "user.email=wt@rein.invalid",
+                "-c",
+                "user.name=rein",
+                "commit",
+                "-q",
+                "-m",
+                "replacement",
+            ],
+        );
+        let target = entry(&linked, &fixture.repo, Some("replaced-branch"), false);
+        let outcome = clear_one(&target, force, &fixture.data_dir());
+        assert!(outcome.is_err(), "force {force}: {outcome:?}");
+        assert!(linked.join(".git").is_dir(), "force {force}: its history is kept");
+        assert!(linked.join("history.txt").is_file());
+        assert!(registered(&fixture.repo, &linked));
+        assert!(!locked(&fixture.repo, &linked));
+        assert!(trash_entries(fixture.root.path()).is_empty(), "nothing moved");
+    }
+}
+
+/// A checkout whose `.git` file holds a relative link (git 2.48's
+/// `worktree.useRelativePaths`) is cleared even though the trash entry is at
+/// another depth: the clean check goes through the admin dir, never the
+/// moved folder's own link.
+#[test]
+fn a_checkout_with_a_relative_gitfile_at_another_depth_is_cleared() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-relative", "relative-branch");
+    let admin = git::gitfile_target(&linked.join(".git")).expect("admin");
+    let up = linked.components().count();
+    let mut relative = PathBuf::new();
+    let common = linked
+        .components()
+        .zip(admin.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    for _ in common..up {
+        relative.push("..");
+    }
+    for part in admin.components().skip(common) {
+        relative.push(part.as_os_str());
+    }
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", relative.display()),
+    )
+    .expect("relative gitfile");
+    let target = entry(&linked, &fixture.repo, Some("relative-branch"), false);
+    let outcome = clear_one(&target, false, &fixture.data_dir());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!linked.exists());
+    assert!(!registered(&fixture.repo, &linked));
+    wait_for_empty_trash(fixture.root.path());
+}
+
+/// A program working in the checkout (a terminal, an agent) could still
+/// write there after the last check, so the clear is refused and the
+/// checkout put back, with or without force (Linux and macOS; Windows
+/// refuses the move itself).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_working_in_the_checkout_refuses_the_clear() {
+    for force in [false, true] {
+        let fixture = Fixture::new();
+        let linked = fixture.add_worktree("wt-busy", "busy-branch");
+        let mut shell = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&linked)
+            .spawn()
+            .expect("a program in the checkout");
+        let target = entry(&linked, &fixture.repo, Some("busy-branch"), false);
+        let outcome = clear_one(&target, force, &fixture.data_dir());
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(
+            outcome.err().as_deref(),
+            Some(super::IN_USE_BY_PROGRAM),
+            "force {force}"
+        );
+        assert!(linked.join("README.md").is_file(), "put back");
+        assert!(registered(&fixture.repo, &linked));
+        assert!(!locked(&fixture.repo, &linked));
+    }
+}
+
+/// A write that reaches the moved checkout after its last clean check (a
+/// shell whose working directory was inside) is never deleted: the entry is
+/// kept in the trash and recorded as kept (ADR-208).
+#[test]
+fn a_write_after_the_last_check_keeps_the_checkout_in_the_trash() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-late", "late-branch");
+    let target = entry(&linked, &fixture.repo, Some("late-branch"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, false, &commons).expect("preflight");
+    let prepared = prepare(&target, false, &commons).expect("prepare");
+    AFTER_CLEAN_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
+            // A program that was already working in the folder writes
+            // through its working directory, then exits.
+            let wrote = std::process::Command::new("sh")
+                .args(["-c", "echo 'work after the check' > late.txt"])
+                .current_dir(moved)
+                .status()
+                .expect("write");
+            assert!(wrote.success());
+        }));
+    });
+    let outcome = execute(
+        &target,
+        false,
+        &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
+        &plan,
+        &prepared,
+        &commons,
+    );
+    AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    let entries = trash_entries(fixture.root.path());
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let record = entries[0].with_extension("json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&record).is_ok_and(|text| text.contains("\"kept\"")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the entry was never recorded as kept"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(entries[0].join("late.txt").is_file(), "the late write is kept");
+    assert!(entries[0].join("README.md").is_file());
+}
+
+/// The registration is locked while the checkout is in the trash, so a
+/// `git worktree prune` (a subagent's) in that window cannot drop it and
+/// leave the moved checkout unchecked (ADR-208).
+#[test]
+fn a_prune_during_the_move_window_leaves_the_registration() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-prune", "prune-branch");
+    let target = entry(&linked, &fixture.repo, Some("prune-branch"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, false, &commons).expect("preflight");
+    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let repo = fixture.repo.clone();
+    let path = linked.clone();
+    AFTER_MOVE_ASIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_moved: &Path| {
+            run(&repo, &["worktree", "prune"]);
+            assert!(registered(&repo, &path), "prune left the locked registration");
+            assert!(locked(&repo, &path));
+        }));
+    });
+    let outcome = execute(
+        &target,
+        false,
+        &fixture.data_dir(),
+        &fixture_trash_roots(&fixture.data_dir()),
+        &plan,
+        &prepared,
+        &commons,
+    );
+    AFTER_MOVE_ASIDE.with(|hook| hook.borrow_mut().take());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!registered(&fixture.repo, &linked));
+    wait_for_empty_trash(fixture.root.path());
 }
 
 /// A checkout outside rein's folders is never given a trash folder beside it:
