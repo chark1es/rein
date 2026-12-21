@@ -1307,6 +1307,11 @@ struct Inner {
     /// Approval answers taken recently, so a client's resend of the same
     /// answer after a dropped connection is answered `Ok` (ADR-210).
     resolved_approvals: std::sync::Mutex<resolved_approvals::ResolvedApprovals>,
+    /// Cards an answer has taken out of a thread's approval map while it is
+    /// on its way to the harness, by thread and approval id, with how many
+    /// answers hold each. A tail-first read still reaches down to them: an
+    /// answer that fails puts the card back without a new event (ADR-229).
+    answering_cards: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Thread actions clients sent wrapped in `once`, by action id, so a
     /// resent copy gets the first copy's answer and runs nothing (ADR-210).
     action_ledger: Arc<std::sync::Mutex<action_ledger::ActionLedger>>,
@@ -7299,6 +7304,7 @@ impl ThreadManager {
             reaper_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             resolved_approvals: std::sync::Mutex::new(Default::default()),
+            answering_cards: std::sync::Mutex::new(HashMap::new()),
             action_ledger: Arc::new(std::sync::Mutex::new(Default::default())),
             last_settlement_sweep: std::sync::Mutex::new(None),
             last_compaction: std::sync::Mutex::new(None),
@@ -14450,7 +14456,9 @@ impl ThreadManager {
             _answers.push(gate.clone().lock_owned().await);
         }
 
-        let (pending, target_approval, target_provider, target_generation, copies) = {
+        // `_out_of_map` lives to the end, after the card is resolved or put
+        // back.
+        let (pending, target_approval, target_provider, target_generation, copies, _out_of_map) = {
             let mut record = handle.lock().await;
             let Some(pending) = record.pending_approvals.remove(approval_id) else {
                 // Another answer took it while this one waited for the gates.
@@ -14460,6 +14468,9 @@ impl ThreadManager {
                     .answer_again(thread_id, approval_id, asked, by_device)
                     .await;
             };
+            // Taken out under the same lock a tail-first read holds, so the
+            // read always finds the card in one place or the other.
+            let out_of_map = CardOutOfMap::hold(self, thread_id, approval_id);
             let target_approval = if is_owner {
                 approval_id.to_owned()
             } else {
@@ -14516,6 +14527,7 @@ impl ThreadManager {
                 target_provider,
                 target_generation,
                 copies,
+                out_of_map,
             )
         };
 
@@ -14747,6 +14759,18 @@ impl ThreadManager {
     /// request it wraps.
     pub(crate) fn claim_action(&self, key: String, fingerprint: String) -> action_ledger::Claim {
         action_ledger::claim(&self.inner.action_ledger, key, fingerprint)
+    }
+
+    /// The cards on `thread_id` an answer holds outside its approval map.
+    fn answering_cards(&self, thread_id: &ThreadId) -> Vec<String> {
+        self.inner
+            .answering_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|(thread, _)| thread == thread_id.as_str())
+            .map(|(_, approval_id)| approval_id.clone())
+            .collect()
     }
 
     /// The recently taken approval answers (ADR-210).
@@ -16433,9 +16457,13 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let (summary, approvals, secrets) = {
             let record = handle.lock().await;
+            // An answer on its way holds its card outside the map; it is
+            // still waiting until the harness takes the answer.
+            let mut approvals = record.pending_approvals.keys().cloned().collect::<Vec<_>>();
+            approvals.extend(self.answering_cards(thread_id));
             (
                 record.summary(&self.inner.options.settings, self.now()),
-                record.pending_approvals.keys().cloned().collect::<Vec<_>>(),
+                approvals,
                 record.pending_secrets.keys().cloned().collect::<Vec<_>>(),
             )
         };
@@ -28637,6 +28665,44 @@ impl Drop for AnsweringGuard<'_> {
         self.manager
             .resolved_approvals()
             .finish(&self.thread_id, &self.approval_id, self.answered);
+    }
+}
+
+/// A card an answer took out of its thread's approval map, until the answer
+/// resolves it or puts it back (see [`Inner::answering_cards`]).
+struct CardOutOfMap<'a> {
+    manager: &'a ThreadManager,
+    key: (String, String),
+}
+
+impl<'a> CardOutOfMap<'a> {
+    fn hold(manager: &'a ThreadManager, thread_id: &ThreadId, approval_id: &str) -> Self {
+        let key = (thread_id.as_str().to_owned(), approval_id.to_owned());
+        *manager
+            .inner
+            .answering_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.clone())
+            .or_default() += 1;
+        Self { manager, key }
+    }
+}
+
+impl Drop for CardOutOfMap<'_> {
+    fn drop(&mut self) {
+        let mut cards = self
+            .manager
+            .inner
+            .answering_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = cards.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                cards.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -67305,6 +67371,178 @@ mod tests {
         assert!(
             tail.earlier.expect("older turns are left out") > asked,
             "with nothing waiting, only the newest turn"
+        );
+        manager.shutdown().await;
+    }
+
+    /// A tail-first read while an answer holds an older card outside the
+    /// map still reaches down to it: the answer can fail unclear and put the
+    /// card back with no new event, and a device that opened the thread in
+    /// between must still show the card and be able to answer it.
+    #[tokio::test]
+    async fn a_tail_read_during_an_answer_that_fails_still_reaches_the_card() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (harness, failures) = FakeHarness::new().with_approval_failures();
+        let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread_id = created.thread_id.clone();
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        // A forwarded card shown in the first turn, still waiting while the
+        // thread runs turn after turn.
+        let meta = handle.lock().await.meta.clone();
+        let asked = manager
+            .inner
+            .journal
+            .append(
+                &meta,
+                &[],
+                &[Event::ApprovalRequested {
+                    thread_id: thread_id.clone(),
+                    turn_id: created.turn_id.clone(),
+                    approval_id: "a_forwarded".into(),
+                    subagent_id: None,
+                    native_subagent: None,
+                    questions: Vec::new(),
+                    kind: ApprovalKind::Command,
+                    prompt: "run the tests".into(),
+                    options: Vec::new(),
+                }],
+            )
+            .await
+            .expect("append")[0];
+        for prompt in ["second", "third", "fourth"] {
+            manager
+                .send_message(&thread_id, prompt.into(), Vec::new())
+                .await
+                .expect("send");
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        }
+        let reaches = |tail: &ThreadSnapshot| {
+            tail.events.iter().any(|wire| {
+                matches!(
+                    &wire.event,
+                    Event::ApprovalRequested { approval_id, .. } if approval_id == "a_forwarded"
+                )
+            })
+        };
+        // With nothing waiting, the tail holds only the newest turn.
+        let quiet = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        assert!(!reaches(&quiet), "an answered card stays below the tail");
+        {
+            let mut record = handle.lock().await;
+            let generation = record.session.generation().expect("a live session");
+            record.pending_approvals.insert(
+                "a_forwarded".into(),
+                PendingApproval {
+                    kind: ApprovalKind::Command,
+                    owner: WaitOwner::Subagent(ThreadId::new("th_child")),
+                    forward: None,
+                    mirror: false,
+                    also: Vec::new(),
+                    provider_id: "a_forwarded".into(),
+                    generation,
+                    remote: None,
+                    options: Vec::new(),
+                    native_subagent: None,
+                    shown: ShownHand::default(),
+                    subagent_id: None,
+                },
+            );
+        }
+        let tail = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        assert!(reaches(&tail), "the waiting card is in the tail");
+
+        // The answer is written but never confirmed.
+        failures.push(rein_harness::HarnessError::Transport {
+            harness: HarnessKind::ClaudeCode,
+            message: "the reply timed out".into(),
+        });
+        let pause = Arc::new(ApprovalPause::default());
+        *manager
+            .inner
+            .approval_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
+        let answering = {
+            let manager = Arc::clone(&manager);
+            let thread_id = thread_id.clone();
+            tokio::spawn(async move {
+                manager
+                    .respond_approval(
+                        &thread_id,
+                        "a_forwarded",
+                        ApprovalDecision::Approve,
+                        None,
+                        None,
+                    )
+                    .await
+            })
+        };
+        pause.removed.notified().await;
+        *manager
+            .inner
+            .approval_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        assert!(
+            !handle
+                .lock()
+                .await
+                .pending_approvals
+                .contains_key("a_forwarded"),
+            "the answer holds the card outside the map"
+        );
+        // A second device opens the thread now.
+        let during = manager
+            .get_thread_window(&thread_id, 0, None, Some(1), None, true)
+            .await
+            .expect("tail");
+        assert!(
+            during.earlier.is_none_or(|earlier| earlier <= asked),
+            "the tail reaches down to the card being answered"
+        );
+        assert!(reaches(&during), "the card being answered is in the tail");
+
+        pause.resume.notify_one();
+        let answered = answering.await.expect("answer task");
+        assert!(
+            matches!(answered, Err(ManagerError::DeliveryUnclear(_))),
+            "{answered:?}"
+        );
+        // Put back with no new event: the tail that device read still shows
+        // it, unresolved.
+        assert!(
+            handle
+                .lock()
+                .await
+                .pending_approvals
+                .contains_key("a_forwarded"),
+            "the card can be answered again"
+        );
+        let resolved = manager
+            .inner
+            .journal
+            .read_wire_since(&thread_id, 0)
+            .await
+            .expect("replay")
+            .into_iter()
+            .any(|row| matches!(&row.event, Event::ApprovalResolved { approval_id, .. } if approval_id == "a_forwarded"));
+        assert!(!resolved, "the card was never resolved");
+        assert!(
+            manager.answering_cards(&thread_id).is_empty(),
+            "nothing is held once the answer ended"
         );
         manager.shutdown().await;
     }

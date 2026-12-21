@@ -943,6 +943,10 @@ never undoes a change another device made in between. It answers a Stop for a
 turn that no longer runs with `Ack` and stops nothing, and remembers the last
 256 approval answers it took, so the same answer again is `Ack`. A permission
 mode change is never resent. An older daemon gets these bare and never twice.
+An action still running is never forgotten, however many others finish
+meanwhile. The daemon keeps these ids in memory only, so the app never resends
+a `once` action to a daemon whose `hello.daemon_boot_id` changed since the copy
+was written: that outcome stays unknown.
 When no answer comes back at all, even because the reconnect never finished,
 the app does not call it a failure: a thread action says it may not have
 reached the computer, a bulk action says how many may not have changed apart

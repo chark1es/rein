@@ -2667,6 +2667,52 @@ describe("ReinClient", () => {
     });
   }
 
+  it("never resends an action once to a daemon that restarted since the copy was written", async () => {
+    vi.useFakeTimers();
+    try {
+      let sockets = 0;
+      const { client, transports } = harness(() => {
+        const first = sockets++ === 0;
+        const transport = new FakeTransport((frame, reply) => {
+          if (carried(frame).type !== "respond_approval") return false;
+          if (!first) reply({ type: "ack" });
+          return true;
+        });
+        // The daemon restarted between the two sockets: its once-ledger is new.
+        transport.hello = {
+          idempotent_actions: true,
+          daemon_boot_id: first ? "boot_before" : "boot_after",
+        };
+        return transport;
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const answer = client
+        .request({
+          type: "respond_approval",
+          thread_id: "t1",
+          approval_id: "ap_1",
+          decision: "approve",
+          option_id: null,
+        })
+        .then(
+          () => "resolved",
+          () => "rejected",
+        );
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(answer).resolves.toBe("rejected");
+      const resent = (transports[1]?.sent ?? [])
+        .map(carried)
+        .filter((body) => body.type === "respond_approval");
+      expect(resent).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("resumes the subscription from the last applied sequence", async () => {
     const { client, transports } = harness();
 
