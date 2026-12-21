@@ -3510,3 +3510,79 @@ async fn a_restored_forgotten_or_superseded_note_is_used_again() {
     assert!(sent.contains("Prefers rebase over merge"), "{sent}");
     daemon.stop().await;
 }
+
+/// A value saved before it became a live secret (a secret card) never
+/// reaches a model through the tools: search and list leave the note out,
+/// get refuses without quoting it, and history leaves out an older version
+/// that held it after it was edited out (B1).
+#[tokio::test]
+async fn a_value_that_became_a_live_secret_never_comes_back_out_of_a_tool() {
+    struct Card(String);
+    impl rein_core::secrets::LiveSecrets for Card {
+        fn contains_live_secret(&self, text: &str) -> bool {
+            text.contains(&self.0)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    // Low entropy: no pattern sees it, only the live check.
+    let value = format!("{}-{}-{}", "violet", "heron", "42");
+    let held = client
+        .create_memory(MemoryDraft {
+            body: format!("staging logs in with {value}"),
+            ..global_draft("Staging login")
+        })
+        .await;
+    let cleaned = client
+        .create_memory(MemoryDraft {
+            body: format!("staging deploys use {value}"),
+            ..global_draft("Staging deploy steps")
+        })
+        .await;
+    edit_body(&mut client, &cleaned.id, "staging deploys use the vault").await;
+    daemon
+        .memory
+        .set_live_secrets(Arc::new(Card(value.clone())));
+
+    let project = repo("held");
+    client
+        .thread(&daemon.host, project.path(), HarnessKind::ClaudeCode, "hi")
+        .await;
+    let token = last_token(&daemon.fakes.claude_mcp);
+    let url = daemon.mcp_url();
+    tool_names(&url, &token).await;
+
+    let searched = call(&url, &token, "memory_search", json!({"query": "staging"})).await;
+    let found = tool_ok(&searched).to_string();
+    assert!(!searched.to_string().contains(&value), "{searched}");
+    assert!(!found.contains(held.id.as_str()), "{found}");
+    assert!(found.contains(cleaned.id.as_str()), "{found}");
+
+    let got = call(
+        &url,
+        &token,
+        "memory_get",
+        json!({"ref": held.id.as_str()}),
+    )
+    .await;
+    assert!(!got.to_string().contains(&value), "{got}");
+    assert!(tool_failed(&got).contains("held back"), "{got}");
+
+    let history = call(
+        &url,
+        &token,
+        "memory_get",
+        json!({"ref": cleaned.id.as_str(), "history": true}),
+    )
+    .await;
+    assert!(!history.to_string().contains(&value), "{history}");
+    assert!(
+        tool_ok(&history)["history_on_this_computer"]
+            .as_array()
+            .is_some_and(|versions| !versions.is_empty()),
+        "{history}"
+    );
+    daemon.stop().await;
+}
