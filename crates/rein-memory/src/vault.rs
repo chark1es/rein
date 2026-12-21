@@ -1238,13 +1238,15 @@ impl MemoryStore {
                 .map_err(store_error)?;
             // A quarantined revision this record superseded is over (final
             // council C P1-14).
-            sqlx::query("DELETE FROM vault_quarantine WHERE kind = ? AND logical_id = ? AND rev < ?")
-                .bind(kind_name(out.kind))
-                .bind(&out.logical_id)
-                .bind(rev)
-                .execute(&mut **tx)
-                .await
-                .map_err(store_error)?;
+            sqlx::query(
+                "DELETE FROM vault_quarantine WHERE kind = ? AND logical_id = ? AND rev < ?",
+            )
+            .bind(kind_name(out.kind))
+            .bind(&out.logical_id)
+            .bind(rev)
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?;
         }
         for id in again {
             enqueue(&mut tx, VaultKind::Memory, &id).await?;
@@ -1453,14 +1455,15 @@ impl MemoryStore {
         // remote): such an id is never shown (final council C P0-5).
         let shown_id = |id: String| {
             if secret_in([id.as_str()], live.as_ref()).is_some() {
-                format!(
-                    "hidden-{}",
-                    &crate::model::content_hash(&id, "")[..12]
-                )
+                format!("hidden-{}", &crate::model::content_hash(&id, "")[..12])
             } else {
                 id
             }
         };
+        // The redactor, `detect` and the live values (ADR-240), so a
+        // credential in a title is masked and the rest still names the note.
+        let shown_title =
+            |title: &str| rein_core::secrets::mask_all(title, live.as_ref()).into_owned();
         let held = held_rows
             .iter()
             .filter_map(|row| {
@@ -1469,12 +1472,9 @@ impl MemoryStore {
                 Some(HeldItem {
                     kind,
                     logical_id: shown_id(row.get("logical_id")),
-                    // A title that is itself the secret is not shown.
-                    title: if secret_in([title.as_str()], live.as_ref()).is_some() {
-                        String::new()
-                    } else {
-                        title
-                    },
+                    // Status leaves the machine (other devices, the
+                    // phone): the title goes through the one mask.
+                    title: shown_title(&title),
                     reason: row.get("reason"),
                     at: row.get("at"),
                 })
@@ -1504,11 +1504,7 @@ impl MemoryStore {
                 Some(HeldItem {
                     kind,
                     logical_id: shown_id(row.get("logical_id")),
-                    title: if secret_in([title.as_str()], live.as_ref()).is_some() {
-                        String::new()
-                    } else {
-                        title
-                    },
+                    title: shown_title(&title),
                     reason: row.get("reason"),
                     at: row.get("at"),
                 })
@@ -1727,7 +1723,12 @@ async fn write_note(
                 "UPDATE memories SET last_used_at = ?, sync_rev = ?, sync_json = ?, \
                  sync_state = 'synced', vault_account = ? WHERE id = ?",
             )
-            .bind(record.last_used_at.as_deref().or(local.last_used_at.as_deref()))
+            .bind(
+                record
+                    .last_used_at
+                    .as_deref()
+                    .or(local.last_used_at.as_deref()),
+            )
             .bind(rev_sql(rev))
             .bind(String::from_utf8_lossy(payload).into_owned())
             .bind(account)
@@ -2031,7 +2032,11 @@ async fn apply_memory(
                 // C P0-7): it learns the revision, never the text, so a
                 // pending withdrawal goes out on it; a finished one stays
                 // finished.
-                let state = if sync.state == "local" { "local" } else { "synced" };
+                let state = if sync.state == "local" {
+                    "local"
+                } else {
+                    "synced"
+                };
                 note_learns(tx, &id, incoming.rev, payload, account, state).await?;
                 return Ok(Ok(()));
             }
@@ -2129,7 +2134,9 @@ async fn apply_memory_deleted(
     }
     let live = tx.live.clone();
     if secret_in(codec::memory_deleted_texts(&deleted), live.as_ref()).is_some() {
-        return Ok(Err("a delete naming something that looks like a secret".to_owned()));
+        return Ok(Err(
+            "a delete naming something that looks like a secret".to_owned()
+        ));
     }
     unquarantine(tx, VaultKind::Memory, &id).await?;
     let pending = pending_here(tx, VaultKind::Memory, &id).await?;
@@ -2185,7 +2192,15 @@ async fn apply_memory_deleted(
             .await?
             .ok_or_else(|| shape("note"))?;
         MemoryStore::delete_rows(tx, &memory, &note.content_hash, &actor, true).await?;
-        remember_delete(tx, &deleted, incoming, account, &actor, sync.base.as_deref()).await?;
+        remember_delete(
+            tx,
+            &deleted,
+            incoming,
+            account,
+            &actor,
+            sync.base.as_deref(),
+        )
+        .await?;
     } else {
         // A delete already made here, or never seen here: the tombstone, so
         // the note is refused if an agent remembers it again (E3).
@@ -2514,7 +2529,9 @@ async fn apply_prompt_deleted(
     }
     let live = tx.live.clone();
     if secret_in(codec::prompt_deleted_texts(&deleted), live.as_ref()).is_some() {
-        return Ok(Err("a delete naming something that looks like a secret".to_owned()));
+        return Ok(Err(
+            "a delete naming something that looks like a secret".to_owned()
+        ));
     }
     report.applied += 1;
     report.prompts = true;

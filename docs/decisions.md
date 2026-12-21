@@ -18465,9 +18465,11 @@ channel-less session could also lose the `<rein_instructions>` it got in a user 
 - **Final-council fixes (2026-12-21).**
   - *Path 9, one mask.* Every text the checkpoint, a record's summary or error, the recall index,
     `thread_search`, `thread_read {entries}` and `checkpoint_get`'s structured result hold passes one
-    helper (`compaction::mask::mask_all`: the redactor, `detect` and the live-secret check) on the
-    whole field before it is cut; a private key block goes whole, a line still holding a credential
-    goes whole, and text that still fails is withheld.
+    rule, ADR-240's `rein_core::secrets::mask_all` (the redactor, `detect` and the live-secret
+    check), on the whole field before it is cut. `compaction::mask` only wraps it for transcripts: a
+    key block a window cut left headless goes whole first, a text the rule would withhold whole is
+    masked line by line and checked once more, and long fields are masked over a window cut at a
+    line, with the kept part cut afterwards.
   - *No running row for good.* A harness compaction left running ends with its turn (`stopped` on a
     Stop, else `failed`), when the overflow `/compact` runs out of time or fails, and when the
     conversation is replaced. An advertised `/compact` on an ACP agent that reports nothing is

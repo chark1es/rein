@@ -106,9 +106,10 @@ compaction is prepared. Every item cites the history entry it came from (`src`),
 | `model_fields` | Reserved for model-written fields; always `null` | |
 
 Every text in the checkpoint (and a native summary or an error a record keeps) is masked for
-credentials whole, before it is cut (path 9: the daemon's redactor, `detect` and the live-secret
-check; a private key block goes whole, a line still holding a credential goes whole, and text that
-still looks like one is withheld). The record is journaled and returned structured, so nothing the
+credentials whole, before it is cut (path 9: `rein_core::secrets::mask_all`, the one rule memory and
+sync use too: the daemon's redactor, `detect` and the live-secret check. A private key block goes
+whole, and a text the rule would withhold whole is masked line by line, so only a line still
+holding a credential is lost). The record is journaled and returned structured, so nothing the
 rendered block hides may sit in it.
 
 A command head is the command up to its first pipe, redirect or chain, without leading `NAME=value`

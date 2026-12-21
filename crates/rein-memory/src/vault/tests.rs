@@ -672,7 +672,11 @@ async fn e6_a_layer_race_keeps_a_draft() {
             .unwrap()
     );
     assert!(b.vault_draft("global").await.unwrap().is_some());
-    assert!(b.vault_drop_draft_at("global", draft.base_rev).await.unwrap());
+    assert!(
+        b.vault_drop_draft_at("global", draft.base_rev)
+            .await
+            .unwrap()
+    );
     assert!(b.vault_draft("global").await.unwrap().is_none());
 }
 
@@ -1326,7 +1330,13 @@ async fn an_ack_racing_a_delete_keeps_the_delete() {
     let relay = &mut Relay::default();
     let m = a
         .insert(
-            note(MemoryScopeKind::Global, "global", "Gone", "deleted mid-push", true),
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Gone",
+                "deleted mid-push",
+                true,
+            ),
             &Actor::User,
             "t",
         )
@@ -1367,7 +1377,13 @@ async fn an_ack_racing_a_local_only_flip_withdraws_the_note() {
     let relay = &mut Relay::default();
     let m = a
         .insert(
-            note(MemoryScopeKind::Global, "global", "Mine", "keep it here", true),
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Mine",
+                "keep it here",
+                true,
+            ),
             &Actor::User,
             "t",
         )
@@ -1403,7 +1419,13 @@ async fn a_read_never_undoes_a_delete_in_either_order() {
         let relay = &mut Relay::default();
         let m = a
             .insert(
-                note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true),
+                note(
+                    MemoryScopeKind::Global,
+                    "global",
+                    "Editor",
+                    "Prefers Helix.",
+                    true,
+                ),
                 &Actor::User,
                 "t",
             )
@@ -1438,7 +1460,7 @@ async fn a_read_never_undoes_a_delete_in_either_order() {
 }
 
 /// P0-5: a live secret in a fork's project id (it names the remote) keeps
-/// the record from being sealed, and the id is never shown in the status.
+/// the record from being sealed, and neither the id nor the title shows it.
 #[tokio::test]
 async fn a_live_secret_in_a_fork_id_is_held_and_hidden() {
     let a = machine().await;
@@ -1447,9 +1469,10 @@ async fn a_live_secret_in_a_fork_id_is_held_and_hidden() {
     let fork = format!("{}#github.com/acme/{value}", git('a'));
     sqlx::query(
         "INSERT INTO memory_project_registry (project_id, display_name, split_by_remote, \
-         created_at, updated_at) VALUES (?, 'clean name', 1, ?, ?)",
+         created_at, updated_at) VALUES (?, ?, 1, ?, ?)",
     )
     .bind(&fork)
+    .bind(format!("fork {value}"))
     .bind("2026-12-01T00:00:00.000000Z")
     .bind("2026-12-01T00:00:00.000000Z")
     .execute(a.pool())
@@ -1461,6 +1484,12 @@ async fn a_live_secret_in_a_fork_id_is_held_and_hidden() {
     assert_eq!(counts.held[0].reason, "secret:live_value");
     assert!(!counts.held[0].logical_id.contains(&value));
     assert!(counts.held[0].logical_id.starts_with("hidden-"));
+    // The title goes through `mask_all` too.
+    assert!(
+        !counts.held[0].title.contains(&value),
+        "{:?}",
+        counts.held[0]
+    );
 }
 
 /// P0-6: another account's project row is never mixed with this
@@ -1494,7 +1523,12 @@ async fn another_accounts_project_row_never_takes_this_accounts_record() {
     )
     .unwrap();
     let mut other = Relay::default();
-    other.put(VaultKind::Project, &git('a'), false, codec::canonical(&theirs));
+    other.put(
+        VaultKind::Project,
+        &git('a'),
+        false,
+        codec::canonical(&theirs),
+    );
     let (page, next, _) = other.pull(0, 500);
     let applied = a.vault_apply(OTHER, &page, next, true).await.unwrap();
     assert_eq!(applied.skipped, 1);
@@ -1539,7 +1573,13 @@ async fn a_note_moved_to_a_folder_project_stays_private_through_pulls() {
         let relay = &mut Relay::default();
         let m = a
             .insert(
-                note(MemoryScopeKind::Global, "global", "Notes", "shared text", true),
+                note(
+                    MemoryScopeKind::Global,
+                    "global",
+                    "Notes",
+                    "shared text",
+                    true,
+                ),
                 &Actor::User,
                 "t",
             )
@@ -1663,7 +1703,12 @@ async fn switching_accounts_and_back_keeps_waiting_changes() {
     let key = ("memory".to_owned(), m.id.as_str().to_owned());
     let mut remote = codec::decode_memory(&relay.slots[&key].plaintext).unwrap();
     remote.tags = vec!["remote".into()];
-    relay.put(VaultKind::Memory, m.id.as_str(), false, codec::canonical(&remote));
+    relay.put(
+        VaultKind::Memory,
+        m.id.as_str(),
+        false,
+        codec::canonical(&remote),
+    );
     let out = a.vault_prepare(ACCOUNT, true).await.unwrap();
     let mut ids: Vec<&str> = out.iter().map(|o| o.logical_id.as_str()).collect();
     ids.sort();
@@ -1705,15 +1750,36 @@ async fn a_clean_layer_replaces_a_quarantined_first_revision() {
         codec::canonical(&bad),
     );
     sync(&a, relay, "dev_a").await;
-    assert_eq!(a.vault_counts(Some(ACCOUNT), true).await.unwrap().quarantined.len(), 1);
+    assert_eq!(
+        a.vault_counts(Some(ACCOUNT), true)
+            .await
+            .unwrap()
+            .quarantined
+            .len(),
+        1
+    );
     LayerStore::new(a.clone())
-        .put(&LayerId::Global, "Ask the team for API access.", true, 0, "person", Utc::now())
+        .put(
+            &LayerId::Global,
+            "Ask the team for API access.",
+            true,
+            0,
+            "person",
+            Utc::now(),
+        )
         .await
         .unwrap();
     sync(&a, relay, "dev_a").await;
     let slot = &relay.slots[&("prompt".to_owned(), codec::prompt_logical_id("global"))];
     assert_eq!(slot.rev, 2);
-    assert_eq!(a.vault_counts(Some(ACCOUNT), true).await.unwrap().quarantined.len(), 0);
+    assert_eq!(
+        a.vault_counts(Some(ACCOUNT), true)
+            .await
+            .unwrap()
+            .quarantined
+            .len(),
+        0
+    );
 }
 
 /// P1-15 (opus P2-4): a layer edit held for a secret is this computer's
@@ -1744,12 +1810,23 @@ async fn a_held_layer_edit_survives_a_pull_as_the_draft() {
     .unwrap();
     assert!(a.vault_prepare(ACCOUNT, true).await.unwrap().is_empty());
     let revision = lb.get(&LayerId::Global).await.unwrap().unwrap().revision;
-    lb.put(&LayerId::Global, "Use bun.", true, revision, "person", Utc::now())
-        .await
-        .unwrap();
+    lb.put(
+        &LayerId::Global,
+        "Use bun.",
+        true,
+        revision,
+        "person",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     sync(&b, relay, "dev_b").await;
     sync(&a, relay, "dev_a").await;
-    let draft = a.vault_draft("global").await.unwrap().expect("the held edit is kept");
+    let draft = a
+        .vault_draft("global")
+        .await
+        .unwrap()
+        .expect("the held edit is kept");
     assert!(draft.body.contains(&value));
 }
 
@@ -1761,7 +1838,13 @@ async fn a_pulled_read_writes_no_revision() {
     let relay = &mut Relay::default();
     let m = a
         .insert(
-            note(MemoryScopeKind::Global, "global", "Editor", "Prefers Helix.", true),
+            note(
+                MemoryScopeKind::Global,
+                "global",
+                "Editor",
+                "Prefers Helix.",
+                true,
+            ),
             &Actor::User,
             "t",
         )
@@ -1773,7 +1856,10 @@ async fn a_pulled_read_writes_no_revision() {
         "SELECT COUNT(*) FROM memory_revisions WHERE memory_id = '{}'",
         m.id.as_str()
     );
-    let revision = format!("SELECT revision FROM memories WHERE id = '{}'", m.id.as_str());
+    let revision = format!(
+        "SELECT revision FROM memories WHERE id = '{}'",
+        m.id.as_str()
+    );
     let (rows_before, revision_before) = (count(&a, &revisions).await, count(&a, &revision).await);
     b.touch_used(std::slice::from_ref(&m.id)).await.unwrap();
     sync(&b, relay, "dev_b").await;

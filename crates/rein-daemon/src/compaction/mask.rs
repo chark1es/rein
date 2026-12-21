@@ -1,75 +1,81 @@
-//! The one mask for transcript text that leaves the journal for a model, an
-//! index or a tool result (DESIGN §4.6 path 9, ADR-245/246).
+//! Transcript text that leaves the journal for a model, an index or a tool
+//! result (DESIGN §4.6 path 9, ADR-245/246), masked by the one secret rule
+//! every area uses: [`rein_core::secrets::mask_all`] (the daemon's
+//! [`Redactor`], every [`rein_core::secrets::detect`] shape and the
+//! live-secret check, with the whole text withheld when anything is still
+//! recognised).
 //!
-//! Every such text passes three checks, in this order, before it is cut:
+//! This module only adds what transcripts need around that rule:
 //!
-//! 1. the daemon's [`Redactor`] (secret-card and 1Password values, the
-//!    owner's token, rein's tokens, guest links, the forge token shapes), or
-//!    the forge patterns alone without one;
-//! 2. [`rein_core::secrets::detect`], the shapes memory refuses (vendor keys,
-//!    assignments, private keys, URLs with a password, JWTs, random tokens):
-//!    a private key block goes whole, then each line that still holds one has
-//!    its credential words replaced, and a line that still does goes whole;
-//! 3. the live-secret check ([`rein_core::secrets::LiveSecrets`]) once more.
+//! - a key block a window cut left headless (an `-----END … PRIVATE KEY`
+//!   line before any `BEGIN`) goes whole first, since no rule recognises a
+//!   key body on its own;
+//! - when the whole text would be withheld, each line is masked by the same
+//!   rule instead and the joined result is checked once more, so one line
+//!   nobody can mask costs that line, not a whole tool tail;
+//! - long fields are masked over a generous window cut at a line, never on a
+//!   piece a cut already made ([`mask_tail`], [`mask_head`]), and the kept
+//!   part is cut after masking.
 //!
-//! Text that still fails after that is withheld whole. Masking runs on the
-//! complete field (or a generous window of it cut at a line), never on a
-//! piece a cut already made, so a cut can never leave half a credential that
-//! no rule recognises any more.
+//! Without a redactor (no daemon MCP server yet) the forge token rules stand
+//! in for it.
 //!
 //! Callers: the checkpoint builder and renderer, the recall index (what is
 //! indexed and every snippet), `rein__thread_read {entries}`, and
-//! `rein__checkpoint_get`'s structured result. The integration pass may fold
-//! this into the shared secret helper (`mask_all`) other areas call.
+//! `rein__checkpoint_get`'s structured result.
 
 use std::borrow::Cow;
 
-use rein_core::secrets::{LiveSecrets, detect};
+use rein_core::secrets::{LiveSecrets, check};
 use serde_json::Value;
 
 use crate::mcp_server::Redactor;
 
 /// What replaces a credential-shaped word, line or key block.
-pub const REDACTED: &str = "[redacted]";
-
-/// What replaces a whole text that still looks like a credential.
-pub const WITHHELD: &str = "[withheld: looks like a credential]";
+pub const REDACTED: &str = rein_core::secrets::REDACTED;
 
 /// The most of a long field masked before it is cut to its kept part. Far
 /// larger than any kept part (16 KB at most), so what is kept never comes
 /// from the window's cut edge.
 const WINDOW_BYTES: usize = 64 * 1024;
 
+/// The forge token rules alone, for a daemon without its redactor.
+struct ForgeOnly;
+
+impl LiveSecrets for ForgeOnly {
+    fn contains_live_secret(&self, _text: &str) -> bool {
+        false
+    }
+
+    fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let redacted = rein_forge::redact(text);
+        if redacted == text {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(redacted)
+        }
+    }
+}
+
 /// `text` with every credential-shaped value removed (see the module docs).
 pub fn mask_all(text: &str, redactor: Option<&Redactor>) -> String {
-    let cleaned = match redactor {
-        Some(redactor) => redactor.redact(text),
-        None => rein_forge::redact(text),
+    let live: &dyn LiveSecrets = match redactor {
+        Some(redactor) => redactor,
+        None => &ForgeOnly,
     };
-    let live = |text: &str| redactor.is_some_and(|redactor| redactor.contains_live_secret(text));
-    // A key block whose header a cut took is not a `detect` hit by itself.
-    if detect(&cleaned).is_none() && !live(&cleaned) && !cleaned.contains("PRIVATE KEY") {
-        return cleaned;
+    let keyless = strip_private_keys(text);
+    let whole = rein_core::secrets::mask_all(&keyless, live);
+    if whole != REDACTED || !keyless.contains('\n') {
+        return whole.into_owned();
     }
-    let keyless = strip_private_keys(&cleaned);
     let mut out = String::with_capacity(keyless.len());
     for line in keyless.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
-        let ending = &line[body.len()..];
-        if detect(body).is_none() {
-            out.push_str(body);
-        } else {
-            let words = mask_words(body);
-            if detect(&words).is_none() {
-                out.push_str(&words);
-            } else {
-                out.push_str(REDACTED);
-            }
-        }
-        out.push_str(ending);
+        out.push_str(&rein_core::secrets::mask_all(body, live));
+        out.push_str(&line[body.len()..]);
     }
-    if detect(&out).is_some() || live(&out) {
-        return WITHHELD.to_owned();
+    if check(&out, live).is_some() {
+        return REDACTED.to_owned();
     }
     out
 }
@@ -99,21 +105,6 @@ pub fn mask_value(value: &mut Value, redactor: Option<&Redactor>) {
         Value::Object(map) => map.values_mut().for_each(|item| mask_value(item, redactor)),
         _ => {}
     }
-}
-
-/// Each whitespace-separated word `detect` flags, replaced.
-fn mask_words(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for piece in line.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        if !word.is_empty() && detect(word).is_some() {
-            out.push_str(REDACTED);
-            out.push_str(&piece[word.len()..]);
-        } else {
-            out.push_str(piece);
-        }
-    }
-    out
 }
 
 /// `text` without its private key blocks: each from its `-----BEGIN … PRIVATE
@@ -240,14 +231,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_assignment_across_words_takes_its_line_only() {
+    fn an_assignment_across_words_keeps_the_other_lines() {
         let password = fake_password();
         let text = format!("connecting\npassword = \"{password}\"\nconnection refused\n");
         let masked = mask_all(&text, None);
         assert!(!masked.contains(&password), "{masked}");
         assert!(masked.contains("connecting\n"), "{masked}");
+        assert!(masked.contains("connection refused"), "{masked}");
         assert!(
-            masked.contains("[redacted]\nconnection refused"),
+            check(&masked, &rein_core::secrets::NoLiveSecrets).is_none(),
             "{masked}"
         );
     }
