@@ -23,6 +23,8 @@ import type {
   MemoryKind,
   MemoryPatch,
   MemoryProject,
+  MemoryProjectAction,
+  MemoryProjectOutcome,
   MemoryRequest,
   MemoryReviewDecision,
   MemoryRevision,
@@ -282,6 +284,57 @@ export async function setProjectExcluded(key: string, excluded: boolean): Promis
   } finally {
     setPending(`project:${key}`, false);
   }
+}
+
+/**
+ * A project identity action (ADR-247): link, merge, split a fork, move notes,
+ * dismiss a suggestion. Throws the daemon's refusal for the caller to show.
+ */
+export async function applyProjectAction(
+  action: MemoryProjectAction,
+): Promise<MemoryProjectOutcome> {
+  setPending("project-identity", true);
+  try {
+    const body = expect(await send({ type: "project", action }), "memory_project");
+    set({ settings: body.outcome.settings, settingsError: null });
+    if (state.listLoaded) void loadMemories();
+    return body.outcome;
+  } finally {
+    setPending("project-identity", false);
+  }
+}
+
+/**
+ * Every note of one project that can be moved, for "Move notes…": read page by
+ * page to the end, so the dialog lists all of them and "all" means what it
+ * shows. The list reads a project with its aliases; only its own notes move.
+ */
+export async function loadProjectNotes(key: string): Promise<Memory[]> {
+  const notes: Memory[] = [];
+  let cursor: string | null = null;
+  do {
+    const body: Extract<ResponseBody, { type: "memory_page" }> = expect(
+      await send({
+        type: "list",
+        filter: {
+          scopes: [],
+          project_key: key,
+          kinds: [],
+          authors: [],
+          out_of_date: false,
+          statuses: ["active", "suggested", "archived"],
+          needs_review: false,
+          source_thread_id: null,
+        },
+        cursor,
+        limit: 100,
+      }),
+      "memory_page",
+    );
+    notes.push(...body.page.memories.filter((memory) => memory.scope.id === key));
+    cursor = body.page.next_cursor;
+  } while (cursor);
+  return notes;
 }
 
 export async function loadMemoryStats(): Promise<void> {

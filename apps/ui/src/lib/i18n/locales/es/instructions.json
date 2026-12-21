@@ -34,7 +34,14 @@
     "editing": "Editando en tu editor. Guarda el archivo allí y luego aplícalo aquí.",
     "apply": "Aplicar",
     "stopEditing": "Dejar de editar",
-    "loadFailed": "No se pudieron leer estas instrucciones."
+    "loadFailed": "No se pudieron leer estas instrucciones.",
+    "twoLayers": "Este proyecto unido tiene dos capas de instrucciones. Se usa esta; la de {{names}} no.",
+    "mergeLayers": "Unirlas aquí",
+    "mergedLayers": "Capas unidas",
+    "emptyHead": "Este proyecto unido no tiene instrucciones propias, así que se aplican las de {{applied}}.",
+    "emptyHeadMore": "Este proyecto unido no tiene instrucciones propias, así que se aplican las de {{applied}} (las más recientes); las de {{others}} no.",
+    "mergedInto": "Este proyecto está unido a {{head}}, así que aquí se aplican las instrucciones de {{head}}.",
+    "notCleared": "Unidas, pero las instrucciones de {{names}} cambiaron entretanto y se conservaron. Bórralas allí."
   },
   "stale": {
     "title": "Cambiado en otro sitio",

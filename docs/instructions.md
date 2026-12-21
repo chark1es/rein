@@ -16,9 +16,12 @@ What a new session gets, in order:
 | 2 | **Your instructions: this project** | row `project:<project id>` | you; "Don't use my all-projects instructions here" drops layer 1 for the project |
 | 3 | **rein rules** (rein core) | rein's code | nobody: locked, always last |
 
-The project id is the one memory uses (ADR-086): `git:<root commit>` for a repository, shared by
-every worktree and clone, else a machine-local `path:` key. rein core tells the model how these
-rank:
+The project id is the one memory uses (ADR-086, ADR-247): `git:<root commit>` for a repository,
+shared by every worktree and clone and never moved once assigned, else a machine-local `path:`
+key. A project merged into another keeps applying its layer while the head project has none; when
+both have one, the head's applies and the editor says **This merged project has two instruction
+layers** with **Merge them here**, which appends the other text to this layer and clears the
+other. rein core tells the model how these rank:
 
 | Conflict | Winner |
 |---|---|

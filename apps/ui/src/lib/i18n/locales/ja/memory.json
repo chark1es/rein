@@ -346,5 +346,36 @@
     "notRelevant": "関係ない",
     "notRelevantDone": "このメモリに記録しました。",
     "handle": "ハンドル {{handle}}"
+  },
+  "projects": {
+    "suggestions": "プロジェクトの提案",
+    "hint": {
+      "merge": "{{subject}} と {{target}} は同じプロジェクトのようです。",
+      "link": "{{subject}} は {{target}} のコピーのようです。",
+      "split": "{{subject}} には {{first}} と {{remote}} の2つのリモートのチェックアウトがあります。{{remote}} がフォークなら、そのメモを分けて保てます。"
+    },
+    "merge": "統合する",
+    "linkTo": "{{target}} にリンク",
+    "split": "{{remote}} のメモを分けて保つ",
+    "dismiss": "今後提案しない",
+    "merged": "{{subject}} は {{target}} として読まれるようになりました。",
+    "linked": "{{subject}} は {{target}} のメモを使うようになりました。",
+    "splitDone": "{{remote}} に専用のメモができました。",
+    "move": {
+      "open": "メモを移動…",
+      "title": "メモを移動",
+      "description": "メモはこのコンピューター上でもう一方のプロジェクトに移ります。移動先にすでにあるメモは二重にコピーされず、移動先で削除したメモは削除されたままです。",
+      "from": "移動元",
+      "to": "移動先",
+      "which": "メモ",
+      "all": "すべて選択",
+      "none": "選択を解除",
+      "empty": "このプロジェクトに移動できるメモはありません。",
+      "nothing": "メモを移動するには、プロジェクトが2つあり、その一方にメモがある必要があります。",
+      "submit_other": "{{count, number}} 件のメモを移動",
+      "notes_other": "{{count, number}} 件のメモ",
+      "done_other": "{{count, number}} 件のメモを移動しました。",
+      "doneWithKept": "{{moved}}を移動しました。移動先にすでにあった、または削除済みだった {{kept}} 件は残しました。"
+    }
   }
 }

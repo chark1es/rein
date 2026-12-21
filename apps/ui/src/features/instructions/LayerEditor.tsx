@@ -12,7 +12,7 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatDateTime, formatNumber } from "@/lib/i18n";
+import { formatDateTime, formatList, formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
@@ -109,6 +109,57 @@ export function LayerEditor({
     }
   };
 
+  // A merged project (ADR-247): on the head, the layers of the projects
+  // merged into it, newest first (its own wins, else the newest of these);
+  // on one of those projects, the head whose instructions apply instead.
+  // Merging appends their text here and clears theirs.
+  const merged = stored?.merged_layers ?? [];
+  const mergedInto = stored?.merged_into ?? null;
+  const mergeLayers = async () => {
+    if (!stored || merged.length === 0) return;
+    setSaving(true);
+    setRefusal(null);
+    try {
+      const text = [draft.trim(), ...merged.map((other) => other.body)]
+        .filter((part) => part.length > 0)
+        .join("\n\n");
+      const outcome = await saveLayer(
+        client,
+        layer,
+        text,
+        project ? inherit : null,
+        stored.revision,
+      );
+      if (outcome.outcome !== "saved") {
+        if (outcome.outcome === "stale") setStale(outcome.current);
+        else setRefusal(outcome.refusal);
+        return;
+      }
+      // Clear the others; one changed meanwhile is cleared at its current
+      // revision, and one that still cannot be is named.
+      const kept: string[] = [];
+      for (const other of merged) {
+        const ref: InstructionLayerRef = { kind: "project", project_id: other.project.project_id };
+        let cleared = await saveLayer(client, ref, "", null, other.revision);
+        if (cleared.outcome === "stale") {
+          cleared = await saveLayer(client, ref, "", null, cleared.current.revision);
+        }
+        if (cleared.outcome !== "saved") kept.push(other.project.name);
+      }
+      adopt(await readLayer(client, layer));
+      setHistory(null);
+      pushToast(
+        kept.length > 0
+          ? { title: t("editor.notCleared", { names: formatList(kept) }), variant: "error" }
+          : { title: t("editor.mergedLayers"), variant: "success" },
+      );
+    } catch (error) {
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const toggleHistory = async () => {
     if (history) {
       setHistory(null);
@@ -174,6 +225,36 @@ export function LayerEditor({
               onCheckedChange={() => setInherit(!inherit)}
             />
           </div>
+        </div>
+      ) : null}
+      {mergedInto ? (
+        <div className="q-ins-note" role="status">
+          {t("editor.mergedInto", { head: mergedInto.name })}
+        </div>
+      ) : merged.length > 0 && stored ? (
+        <div className="q-ins-note" role="status">
+          <span>
+            {stored.body
+              ? t("editor.twoLayers", {
+                  names: formatList(merged.map((other) => other.project.name)),
+                })
+              : merged.length === 1
+                ? t("editor.emptyHead", { applied: merged[0]?.project.name ?? "" })
+                : t("editor.emptyHeadMore", {
+                    applied: merged[0]?.project.name ?? "",
+                    others: formatList(merged.slice(1).map((other) => other.project.name)),
+                  })}
+          </span>{" "}
+          {editable ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={disabled}
+              onClick={() => void mergeLayers()}
+            >
+              {t("editor.mergeLayers")}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       <Textarea

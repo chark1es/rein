@@ -182,6 +182,14 @@ pub(super) async fn handle(
                 .map_err(crate::memory::proto)?;
             Ok(ResponseBody::MemoryFeedback { id })
         }
+        MemoryRequest::Project { action } => {
+            let (editable, can_write) = reach(conn);
+            let outcome = memory.project_action(action, editable, can_write).await;
+            // A link, merge or split can change which project's
+            // instructions a folder gets.
+            conn.state.instructions.forget_projects();
+            outcome.map(|outcome| ResponseBody::MemoryProject { outcome })
+        }
     }
 }
 

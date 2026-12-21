@@ -34,7 +34,14 @@
     "editing": "正在你的编辑器中编辑。先在那里保存文件，再在这里应用。",
     "apply": "应用",
     "stopEditing": "停止编辑",
-    "loadFailed": "无法读取这些指令。"
+    "loadFailed": "无法读取这些指令。",
+    "twoLayers": "这个合并后的项目有两层指令。使用的是这一层，{{names}} 的那一层不会使用。",
+    "mergeLayers": "合并到这里",
+    "mergedLayers": "已合并指令层",
+    "emptyHead": "这个合并后的项目没有自己的指令，因此使用 {{applied}} 的指令。",
+    "emptyHeadMore": "这个合并后的项目没有自己的指令，因此使用最新的 {{applied}} 的指令，不使用 {{others}} 的指令。",
+    "mergedInto": "这个项目已合并到 {{head}}，因此这里使用 {{head}} 的指令。",
+    "notCleared": "已合并，但 {{names}} 的指令在此期间被修改而保留了下来。请在那里清除。"
   },
   "stale": {
     "title": "已在别处更改",

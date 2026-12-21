@@ -70,8 +70,12 @@ impl Access {
 pub struct ScopeSet {
     /// The person's global notes.
     pub global: bool,
-    /// One project key.
+    /// One project key: the alias head (ADR-247).
     pub project: Option<String>,
+    /// Projects merged into `project` (its read-through aliases): their
+    /// notes are read as `project`'s, and a note whose text the set already
+    /// holds in another of its projects is shown once (ADR-247).
+    pub aliases: Vec<String>,
     /// Thread ids whose legacy working memory is visible (own thread and
     /// ancestors). Read only: model v2 writes no thread notes (ADR-240).
     pub threads: Vec<String>,
@@ -88,7 +92,9 @@ impl ScopeSet {
     pub fn contains(&self, kind: MemoryScopeKind, id: &str) -> bool {
         match kind {
             MemoryScopeKind::Global => self.global,
-            MemoryScopeKind::Project => self.project.as_deref() == Some(id),
+            MemoryScopeKind::Project => {
+                self.project.as_deref() == Some(id) || self.aliases.iter().any(|alias| alias == id)
+            }
             MemoryScopeKind::Thread => self.threads.iter().any(|thread| thread == id),
             MemoryScopeKind::Machine => false,
         }
@@ -555,9 +561,13 @@ pub(crate) fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Acces
         builder.push(" OR m.scope_kind = 'global'");
     }
     if let Some(project) = &set.project {
-        builder.push(" OR (m.scope_kind = 'project' AND m.scope_id = ");
-        builder.push_bind(project.clone());
-        builder.push(")");
+        if set.aliases.is_empty() {
+            builder.push(" OR (m.scope_kind = 'project' AND m.scope_id = ");
+            builder.push_bind(project.clone());
+            builder.push(")");
+        } else {
+            push_alias_set(builder, project, &set.aliases);
+        }
     }
     if !set.threads.is_empty() {
         builder.push(" OR (m.scope_kind = 'thread' AND m.scope_id IN (");
@@ -568,6 +578,41 @@ pub(crate) fn push_access(builder: &mut QueryBuilder<'_, Sqlite>, access: &Acces
         separated.push_unseparated("))");
     }
     builder.push(")");
+}
+
+/// ` OR (<a project note in the alias set, not hidden by an equal note>)`.
+///
+/// Equal text (`content_hash`) in two projects of the set is one note: the
+/// head's copy is kept, else the lowest id. Only notes in the same status
+/// collapse, so an archived copy never hides an active one. No row is
+/// rewritten (ADR-247).
+fn push_alias_set(builder: &mut QueryBuilder<'_, Sqlite>, head: &str, aliases: &[String]) {
+    let members = |builder: &mut QueryBuilder<'_, Sqlite>| {
+        builder.push("(");
+        let mut separated = builder.separated(", ");
+        separated.push_bind(head.to_owned());
+        for alias in aliases {
+            separated.push_bind(alias.clone());
+        }
+        separated.push_unseparated(")");
+    };
+    builder.push(" OR (m.scope_kind = 'project' AND m.scope_id IN ");
+    members(builder);
+    builder.push(
+        " AND NOT EXISTS (SELECT 1 FROM memories d WHERE d.content_hash = m.content_hash \
+         AND d.scope_kind = 'project' AND d.status = m.status AND d.scope_id <> m.scope_id \
+         AND d.scope_id IN ",
+    );
+    members(builder);
+    builder.push(" AND ((d.scope_id = ");
+    builder.push_bind(head.to_owned());
+    builder.push(" AND m.scope_id <> ");
+    builder.push_bind(head.to_owned());
+    builder.push(") OR ((d.scope_id = ");
+    builder.push_bind(head.to_owned());
+    builder.push(") = (m.scope_id = ");
+    builder.push_bind(head.to_owned());
+    builder.push(") AND d.id < m.id))))");
 }
 
 /// Appends the filter's conditions.
@@ -738,8 +783,9 @@ impl MemoryStore {
             .clone()
     }
 
-    /// The pool, for retrieval's read queries, the crate's read-only delivery
-    /// queries (`withdraw`) and tests that write rows another computer would.
+    /// The pool: reads outside a write (retrieval, the crate's read-only
+    /// delivery queries in `withdraw`, the project registry, ADR-247), and tests
+    /// that write rows another computer would.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }

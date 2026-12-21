@@ -10,8 +10,10 @@
 //! [`InstructionDelivery`] is what each conversation was given.
 //!
 //! The layers live in `memory.db` and are read whether or not memory is on.
-//! Projects are resolved with `rein_memory::project` directly, so they do
-//! not need the memory service either.
+//! Projects are resolved through the same registry memory uses (ADR-247),
+//! with a resolver of their own, so they do not need the memory service
+//! either: a layer keyed before the registry keeps its key, and a project
+//! merged into another keeps applying its layer when the head has none.
 
 pub mod compose;
 pub mod core_text;
@@ -27,8 +29,8 @@ use rein_memory::layers::{LayerId, LayerRow, LayerStore, PutOutcome};
 use rein_memory::project::ProjectIdentity;
 use rein_protocol::{
     EffectiveInstructions, HarnessKind, InstructionChannel, InstructionLayer, InstructionLayerRef,
-    InstructionProject, InstructionPutOutcome, InstructionRefusal, InstructionRevision, ProtoError,
-    ProtoErrorCode, ThreadInstructionStatus, ThreadInstructions,
+    InstructionMergedLayer, InstructionProject, InstructionPutOutcome, InstructionRefusal,
+    InstructionRevision, ProtoError, ProtoErrorCode, ThreadInstructionStatus, ThreadInstructions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -308,13 +310,19 @@ pub struct ThreadInstructionFacts {
     pub resumes: bool,
 }
 
+/// A resolved project and the projects merged into it (ADR-247).
+#[derive(Clone, Debug)]
+struct KnownProject {
+    identity: Arc<ProjectIdentity>,
+    aliases: Vec<String>,
+}
+
 /// The layer store and its cache.
 pub struct InstructionService {
     layers: LayerStore,
     rows: RwLock<BTreeMap<LayerId, LayerRow>>,
-    host: String,
-    program: Mutex<PathBuf>,
-    projects: Mutex<HashMap<String, (Instant, Arc<ProjectIdentity>)>>,
+    resolver: Arc<crate::memory::ProjectResolver>,
+    projects: Mutex<HashMap<String, (Instant, KnownProject)>>,
     /// Whether memory is on, so rein core carries its memory section
     /// (ADR-243). Off until the daemon wires memory in.
     memory_on: RwLock<Option<MemorySwitch>>,
@@ -334,18 +342,43 @@ fn view(row: Option<&LayerRow>, project: Option<InstructionProject>) -> Instruct
         inherit_global: row.is_none_or(|row| row.inherit_global),
         revision: row.map_or(0, |row| row.revision),
         updated_at: row.map(|row| row.updated_at),
+        merged_layers: Vec::new(),
+        merged_into: None,
     }
+}
+
+/// The project layer that applies in an alias set (ADR-247): the head's,
+/// else the newest alias layer. An empty layer is no layer.
+fn alias_layer(
+    rows: &BTreeMap<LayerId, LayerRow>,
+    head: &str,
+    aliases: &[String],
+) -> Option<LayerRow> {
+    let used = |id: &str| {
+        rows.get(&LayerId::Project(id.to_owned()))
+            .filter(|row| !row.body.is_empty())
+    };
+    used(head).cloned().or_else(|| {
+        aliases
+            .iter()
+            .filter_map(|alias| used(alias))
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .cloned()
+    })
 }
 
 impl InstructionService {
     /// The service over `layers`, for a computer whose host id is `host`
     /// (machine-local project keys are derived from it, as memory's are).
     pub async fn open(layers: LayerStore, host: String) -> Self {
+        let resolver = Arc::new(crate::memory::ProjectResolver::quiet(
+            host,
+            layers.store().clone(),
+        ));
         let service = Self {
             layers,
             rows: RwLock::new(BTreeMap::new()),
-            host,
-            program: Mutex::new(PathBuf::from("git")),
+            resolver,
             projects: Mutex::new(HashMap::new()),
             memory_on: RwLock::new(None),
         };
@@ -385,7 +418,7 @@ impl InstructionService {
     /// Runs `program` instead of `git` (tests).
     #[doc(hidden)]
     pub fn use_git_for_tests(&self, program: PathBuf) {
-        *self.program.lock().unwrap_or_else(|e| e.into_inner()) = program;
+        self.resolver.use_git_for_tests(program);
     }
 
     fn row(&self, id: &LayerId) -> Option<LayerRow> {
@@ -396,48 +429,57 @@ impl InstructionService {
             .cloned()
     }
 
+    /// Forgets every cached project, after a link, merge or fork split
+    /// changed which project a folder is (ADR-247).
+    pub fn forget_projects(&self) {
+        self.projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Resolves a folder's project by the same rule memory uses, cached for
     /// a minute. A git that does not answer in time gives the last known
     /// answer for the folder, or none.
     pub async fn project_for(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
+        self.known_project(workspace)
+            .await
+            .map(|known| known.identity)
+    }
+
+    async fn known_project(&self, workspace: &str) -> Option<KnownProject> {
         let cached = self
             .projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(workspace)
             .cloned();
-        if let Some((at, identity)) = &cached
+        if let Some((at, known)) = &cached
             && at.elapsed() < PROJECT_TTL
         {
-            return Some(Arc::clone(identity));
+            return Some(known.clone());
         }
-        let program = self
-            .program
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let resolved = tokio::time::timeout(
-            PROJECT_WAIT,
-            rein_memory::project::resolve(&program, Path::new(workspace), &self.host),
-        )
-        .await;
-        match resolved {
-            Ok(Ok(identity)) => {
-                let identity = Arc::new(identity);
+        let deadline = tokio::time::Instant::now() + PROJECT_WAIT;
+        match self.resolver.resolve(workspace, deadline).await {
+            Ok(identity) => {
+                let aliases = self
+                    .layers
+                    .store()
+                    .project_alias_set(&identity.key)
+                    .await
+                    .map(|(_, aliases)| aliases)
+                    .unwrap_or_default();
+                let known = KnownProject { identity, aliases };
                 self.projects
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        workspace.to_owned(),
-                        (Instant::now(), Arc::clone(&identity)),
-                    );
-                Some(identity)
+                    .insert(workspace.to_owned(), (Instant::now(), known.clone()));
+                Some(known)
             }
-            Ok(Err(why)) => {
+            Err(why) => {
                 tracing::debug!(%why, "instructions could not establish a workspace's project");
-                cached.map(|(_, identity)| identity)
+                cached.map(|(_, known)| known)
             }
-            Err(_) => cached.map(|(_, identity)| identity),
         }
     }
 
@@ -447,25 +489,29 @@ impl InstructionService {
         workspace: &str,
         context_window: Option<u64>,
     ) -> SessionInstructions {
-        let project = self
-            .project_for(workspace)
-            .await
-            .map(|identity| InstructionProject {
-                project_id: identity.key.clone(),
-                name: identity.display_name.clone(),
-            });
-        self.compose_for(project, context_window)
+        let known = self.known_project(workspace).await;
+        let aliases = known
+            .as_ref()
+            .map(|known| known.aliases.clone())
+            .unwrap_or_default();
+        let project = known.map(|known| InstructionProject {
+            project_id: known.identity.key.clone(),
+            name: known.identity.display_name.clone(),
+        });
+        self.compose_for(project, &aliases, context_window)
     }
 
     fn compose_for(
         &self,
         project: Option<InstructionProject>,
+        aliases: &[String],
         context_window: Option<u64>,
     ) -> SessionInstructions {
         let global = self.row(&LayerId::Global);
-        let project_row = project
-            .as_ref()
-            .and_then(|project| self.row(&LayerId::Project(project.project_id.clone())));
+        let project_row = project.as_ref().and_then(|project| {
+            let rows = self.rows.read().unwrap_or_else(|e| e.into_inner());
+            alias_layer(&rows, &project.project_id, aliases)
+        });
         let live = self.layers.live_secrets();
         let composed = compose(&ComposeInput {
             global: global.as_ref(),
@@ -484,6 +530,54 @@ impl InstructionService {
             live: Some(live.as_ref()),
         });
         SessionInstructions { composed, project }
+    }
+
+    /// What the editor says about a merged project (ADR-247): on an alias,
+    /// the head whose instructions apply instead; on the head, the non-empty
+    /// layers of the projects merged into it, newest first (the order
+    /// [`alias_layer`] picks from).
+    async fn merged_layers(
+        &self,
+        project_id: &str,
+    ) -> (Option<InstructionProject>, Vec<InstructionMergedLayer>) {
+        let Ok((head, aliases)) = self.layers.store().project_alias_set(project_id).await else {
+            return (None, Vec::new());
+        };
+        let names: HashMap<String, String> = self
+            .layers
+            .store()
+            .registry_projects()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|project| (project.project_id, project.display_name))
+            .collect();
+        let project = |id: String| InstructionProject {
+            name: names.get(&id).cloned().unwrap_or_else(|| id.clone()),
+            project_id: id,
+        };
+        if head != project_id {
+            return (Some(project(head)), Vec::new());
+        }
+        let rows = self.rows.read().unwrap_or_else(|e| e.into_inner());
+        let mut layers: Vec<(chrono::DateTime<Utc>, InstructionMergedLayer)> = aliases
+            .into_iter()
+            .filter_map(|id| {
+                let row = rows
+                    .get(&LayerId::Project(id.clone()))
+                    .filter(|row| !row.body.is_empty())?;
+                Some((
+                    row.updated_at,
+                    InstructionMergedLayer {
+                        project: project(id),
+                        body: row.body.clone(),
+                        revision: row.revision,
+                    },
+                ))
+            })
+            .collect();
+        layers.sort_by(|a, b| b.0.cmp(&a.0));
+        (None, layers.into_iter().map(|(_, layer)| layer).collect())
     }
 
     /// Keeps the text sent under `fp` for "View instructions sent", in the
@@ -515,8 +609,8 @@ impl InstructionService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .values()
-                    .find(|(_, identity)| identity.key == project_id)
-                    .map(|(_, identity)| identity.display_name.clone())
+                    .find(|(_, known)| known.identity.key == project_id)
+                    .map(|(_, known)| known.identity.display_name.clone())
                     .unwrap_or_else(|| project_id.to_owned());
                 Ok((
                     LayerId::Project(project_id.to_owned()),
@@ -556,7 +650,11 @@ impl InstructionService {
             .resolve_ref(layer)
             .await
             .map_err(|_| Self::unresolved())?;
-        Ok(view(self.row(&id).as_ref(), project))
+        let mut layer = view(self.row(&id).as_ref(), project);
+        if let LayerId::Project(project_id) = &id {
+            (layer.merged_into, layer.merged_layers) = self.merged_layers(project_id).await;
+        }
+        Ok(layer)
     }
 
     /// Saves a layer, after cleaning and checking it.
@@ -686,7 +784,39 @@ impl InstructionService {
                 .and_then(|(_, project)| project),
             (None, None) => None,
         };
-        let session = self.compose_for(project, context_window);
+        // An alias id composes as its head does, which is what its
+        // sessions receive (ADR-247).
+        let (project, aliases) = match project {
+            Some(project) => match self
+                .layers
+                .store()
+                .project_alias_set(&project.project_id)
+                .await
+            {
+                Ok((head, aliases)) if head != project.project_id => {
+                    let name = self
+                        .layers
+                        .store()
+                        .registry_projects()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|known| known.project_id == head)
+                        .map_or_else(|| head.clone(), |known| known.display_name);
+                    (
+                        Some(InstructionProject {
+                            project_id: head,
+                            name,
+                        }),
+                        aliases,
+                    )
+                }
+                Ok((_, aliases)) => (Some(project), aliases),
+                Err(_) => (Some(project), Vec::new()),
+            },
+            None => (None, Vec::new()),
+        };
+        let session = self.compose_for(project, &aliases, context_window);
         let composed = &session.composed;
         let claude = harness == HarnessKind::ClaudeCode;
         let channel = view_channel(harness, thread.and_then(|facts| facts.channel_applied));
@@ -999,6 +1129,128 @@ mod tests {
             view_channel(HarnessKind::ClaudeCode, Some(false)),
             FirstMessage
         );
+    }
+
+    fn git_repo(file: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@rein.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@rein.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.path().join(file), file).unwrap();
+        run(&["add", file]);
+        run(&["commit", "-q", "-m", file]);
+        dir
+    }
+
+    /// ADR-247: a project merged into another keeps applying its layer
+    /// while the head has none; when both have one the head's applies, and
+    /// the head's editor lists the other layer for "Merge them here".
+    #[tokio::test]
+    async fn a_merged_projects_layers_apply_head_first_and_the_editor_sees_both() {
+        let (_dir, service) = service().await;
+        let (a, b) = (git_repo("a"), git_repo("b"));
+        let path = |dir: &tempfile::TempDir| dir.path().display().to_string();
+        let head = service.project_for(&path(&a)).await.unwrap().key.clone();
+        let alias = service.project_for(&path(&b)).await.unwrap().key.clone();
+        assert_ne!(head, alias);
+        let layer = |id: &str| InstructionLayerRef::Project {
+            project_id: id.to_owned(),
+        };
+        service
+            .put(&layer(&alias), "Use bun.", None, 0, "p")
+            .await
+            .unwrap();
+        service
+            .layers
+            .store()
+            .merge_projects(&alias, &head)
+            .await
+            .unwrap();
+        service.forget_projects();
+        // The head has none: the alias layer applies in both checkouts.
+        for dir in [&a, &b] {
+            let session = service.for_workspace(&path(dir), None).await;
+            assert!(
+                session.composed.block.contains("Use bun."),
+                "{}",
+                session.composed.block
+            );
+            assert_eq!(
+                session.project.unwrap().project_id,
+                head,
+                "the key is the head"
+            );
+        }
+        service
+            .put(&layer(&head), "Use pnpm.", None, 0, "p")
+            .await
+            .unwrap();
+        let session = service.for_workspace(&path(&b), None).await;
+        assert!(session.composed.block.contains("Use pnpm."));
+        assert!(!session.composed.block.contains("Use bun."));
+        let view = service.get(&layer(&head)).await.unwrap();
+        assert_eq!(view.merged_layers.len(), 1);
+        assert_eq!(view.merged_layers[0].project.project_id, alias);
+        assert_eq!(view.merged_layers[0].body, "Use bun.");
+        assert_eq!(view.merged_into, None);
+        // The alias's editor says where its instructions come from.
+        let aliased = service.get(&layer(&alias)).await.unwrap();
+        assert!(aliased.merged_layers.is_empty());
+        assert_eq!(aliased.merged_into.unwrap().project_id, head);
+        // The effective view for the alias id is what its sessions get.
+        let effective = service
+            .effective(HarnessKind::Codex, None, Some(&alias), None, None)
+            .await
+            .unwrap();
+        assert!(effective.text.contains("Use pnpm."), "{}", effective.text);
+        assert!(!effective.text.contains("Use bun."));
+        assert_eq!(effective.project.unwrap().project_id, head);
+    }
+
+    /// A layer saved under a phase-1 key keeps applying: the registry is
+    /// backfilled from it and the same repository resolves to the same key.
+    #[tokio::test]
+    async fn a_layer_keyed_before_the_registry_still_applies() {
+        let (_dir, service) = service().await;
+        let repo = git_repo("a");
+        let path = repo.path().display().to_string();
+        let root = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let key = format!("git:{root}");
+        service
+            .put(
+                &InstructionLayerRef::Project {
+                    project_id: key.clone(),
+                },
+                "Keep it short.",
+                None,
+                0,
+                "p",
+            )
+            .await
+            .unwrap();
+        let session = service.for_workspace(&path, None).await;
+        assert_eq!(session.project.unwrap().project_id, key);
+        assert!(session.composed.block.contains("Keep it short."));
     }
 
     /// Titles, commit messages and pull request text are rein's own jobs:

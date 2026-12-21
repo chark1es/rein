@@ -46,6 +46,7 @@ fn project(key: &str) -> Access {
     Access::Scoped(ScopeSet {
         global: true,
         project: Some(key.into()),
+        aliases: Vec::new(),
         threads: vec!["th_a".into()],
     })
 }
@@ -698,11 +699,13 @@ fn authority(thread: &str) -> WriteAuthority {
         read: Access::Scoped(ScopeSet {
             global: true,
             project: Some("git:a".into()),
+            aliases: Vec::new(),
             threads: vec![thread.to_owned()],
         }),
         write: ScopeSet {
             global: true,
             project: Some("git:a".into()),
+            aliases: Vec::new(),
             threads: Vec::new(),
         },
         thread_id: Some(ThreadId::new(thread)),
@@ -2086,6 +2089,15 @@ async fn handles_are_the_same_on_two_stores_and_every_ref_form_resolves() {
     let a = saved(&store, "th_a", "First note").await;
     let b = saved(&store, "th_a", "Second note").await;
     store.close().await;
+    // The pool's close returns before SQLite's own close has checkpointed
+    // the log into the file: wait for it before copying the file alone.
+    let wal = dir.path().join("memory.db-wal");
+    for _ in 0..200 {
+        if !wal.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     // A second computer holding the same ids.
     let copy = dir.path().join("copy.db");
     // The log may still hold the last writes; a copy takes it too.

@@ -365,5 +365,39 @@
     "notRelevant": "Not relevant",
     "notRelevantDone": "Noted for this memory.",
     "handle": "Handle {{handle}}"
+  },
+  "projects": {
+    "suggestions": "Project suggestions",
+    "hint": {
+      "merge": "{{subject}} and {{target}} look like one project.",
+      "link": "{{subject}} looks like a copy of {{target}}.",
+      "split": "{{subject}} has checkouts from two remotes, {{first}} and {{remote}}. If {{remote}} is a fork, its notes can be kept apart."
+    },
+    "merge": "Merge",
+    "linkTo": "Link to {{target}}",
+    "split": "Keep {{remote}}'s notes separate",
+    "dismiss": "Don't suggest again",
+    "merged": "{{subject}} now reads as {{target}}.",
+    "linked": "{{subject}} now uses {{target}}'s notes.",
+    "splitDone": "{{remote}} has its own notes now.",
+    "move": {
+      "open": "Move notes…",
+      "title": "Move notes",
+      "description": "Notes go to the other project on this computer. A note the other project already has is not copied twice, and one you deleted there stays deleted.",
+      "from": "From",
+      "to": "To",
+      "which": "Notes",
+      "all": "Select all",
+      "none": "Select none",
+      "empty": "This project has no notes to move.",
+      "nothing": "Memory needs two projects, one with notes, before notes can move.",
+      "submit_one": "Move {{count, number}} note",
+      "submit_other": "Move {{count, number}} notes",
+      "notes_one": "{{count, number}} note",
+      "notes_other": "{{count, number}} notes",
+      "done_one": "Moved {{count, number}} note.",
+      "done_other": "Moved {{count, number}} notes.",
+      "doneWithKept": "Moved {{moved}}. {{kept}} the other project already had, or had deleted, stayed."
+    }
   }
 }

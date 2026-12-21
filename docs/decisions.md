@@ -18300,6 +18300,100 @@ experimental API surface; a Codex that drops or renames the field falls back on 
 Antigravity resumes with `session/resume` while a block is due. Claude's MCP initialize is about
 1 KB shorter.
 
+## ADR-247: Project identity v2: a root-set registry, so a key never moves
+
+**Status:** Accepted (memory behind Settings → Labs → Memory; the resolver also names project
+instruction layers, which are not Labs). Supersedes the identity part of ADR-086 ("lowest hash
+when a merged history has several roots"); everything else in ADR-086 (hardened probe, `path:`
+keys, fail closed, deadlines) stands.
+
+**Problem.** ADR-086 keyed a repository by the lowest root commit reachable from `HEAD`
+(`project.rs` `root_commit`). A branch that merges an unrelated history whose root sorts lower
+moved the key: a worktree on that branch resolved to a new project while a worktree on `main` kept
+the old one, and once the merge reached `main` every checkout moved and the project's notes and
+instructions stopped applying (council F-ID1, DL-27). Forks shared memory with no way to separate
+them except turning memory off, and a rewritten history or a shallow clone had no way back to its
+project's notes.
+
+**Decision.**
+
+- **A root-set registry** (`0006_identity.sql`): `memory_project_registry` (`project_id`,
+  `display_name`, `remotes_json`, `merged_into`, `split_by_remote`, `created_at`, `updated_at`,
+  `revision`; synced as vault kind `project` by WP10), `memory_project_roots` (every root a
+  project owns; `root` is the primary key) and `memory_bindings` (local: one row per (checkout anchor,
+  project), the anchor keyed like the checkout's `path:` key; `sticky` rows from the resolver,
+  at most one `manual` row per anchor from a link). A local `memory_project_hints`
+  table keeps suggestions and their dismissal. The migration backfills one registry row per `git:`
+  key phase 1 knew (project rows, notes, project layers) with `roots = [root]`; **no key, note or
+  layer is rewritten.**
+- **The resolver** walks every root reachable from `HEAD` (the incremental walk now unions root
+  sets instead of taking a minimum), reads the normalised `origin` remote (ADR-134 form) with the
+  same hardened git, and asks the registry, in this order: a fork kept apart
+  (`git:<r>#<remote>` with `split_by_remote`, `r` in the root set) wins, even over a binding made
+  before the split; else the newest binding of this checkout whose project's head still owns
+  one of the roots keeps that project (a binding to another root set, such as an orphan branch,
+  is added beside it and never replaces it, so switching back never moves the key); otherwise the heads owning the roots decide: none → a new project `git:<lowest root>`;
+  one → that project, and unowned roots are added as its aliases; two or more → the lower
+  `(created_at, project_id)`, no roots added, and a **merge suggestion**. The answer is bound to
+  the checkout (a new row only for a project it was not bound to, so a known checkout writes
+  nothing). Keys are never moved: the first-sighting key stays the key.
+- **Fast path.** The planner is a pure function over a read of the registry; when it needs no
+  write (a known checkout) the turn costs a few indexed reads and no write transaction. The root
+  set and the remote are cached per (common dir, `HEAD`, shallow) as before, so the 150 ms turn
+  budget holds (a test with a slow git); a remote changed without a new `HEAD` is seen at the next
+  commit or restart. A registry that cannot be read is a failure: no memory for that use.
+- **Read-through aliases.** `merged_into` joins projects without moving notes (DL-12: re-scoping
+  would be a CAS storm under sync). `ScopeSet` gains `aliases`; a scope reads the head and every
+  project whose head it is, and the SQL hides a note whose `content_hash` another project of the
+  set holds in the same status (the head's copy wins, else the lowest id). New notes go to the
+  head. The Memory page's project filter becomes that scoped read.
+- **Duplicate winner.** `duplicate_winner` is min `(created_at, project_id)`.
+  `apply_project_record` (WP10's pull path) runs it **before** inserting a pulled record's roots:
+  a root another live project owns stays with that owner, and the loser of the two heads gets
+  `merged_into` (returned so WP10 can push the CAS edit). Two computers converge whichever record
+  they see first; a `merged_into` cycle ends at its lowest id. The check only runs for roots
+  another project owns: a record whose own fields clear a winner decision (`merged_into = NULL`)
+  is applied as sent, so WP10's per-field merge must keep `merged_into`, and WP10 should re-run
+  the winner over every pair of live heads sharing a root in `memory_project_roots ∪ record.roots`
+  after each pulled page.
+- **Exclusion fails closed.** Memory is off for a checkout when it is off for its project, for any
+  project merged into it, or for the checkout's own machine-local key (a linked folder).
+  Merging (and the winner rule) carries an exclusion onto the head, and the project switch in
+  Settings → Memory applies to the whole alias set, so a merge or a link never turns a privacy
+  switch back on.
+- **Project instruction layers** use the same resolver (a quiet `ProjectResolver` that records
+  nothing for the Memory page) and alias set: the head's layer applies, else the newest non-empty
+  alias layer. On the head, `InstructionLayer.merged_layers` lists the other non-empty layers
+  newest first: with its own layer the editor says "This merged project has two instruction
+  layers", without one it names the layer that applies; **Merge them here** appends them, saves
+  the head and clears the others (a changed one is retried at its current revision, else
+  named). On an alias, `merged_into` names the head whose instructions apply. The effective view
+  for an alias id composes as the head, which is what its sessions receive.
+- **Explicit actions** (`MemoryRequest::Project`, `rein-protocol/src/memory_identity.rs`):
+  `link{anchor, project_id}` (a manual binding for a folder, shallow clone or unborn repository;
+  only `path:` anchors), `merge{from, into}`, `split_fork{project_id, remote}`,
+  `move_notes{from, to, ids?}` (through the write path: a target's live duplicate supersedes the
+  moved note, a target tombstone skips it, every move is a revision) and `dismiss_hint`. Moving and
+  dismissing need `approve`; link, merge and split need `admin`, like a project's exclusion.
+  Nothing is inferred from URLs: a matching remote only **suggests** "Link to <name>" (a rewritten
+  history or a shallow clone) or "Keep <remote>'s notes separate" (a checkout whose remote, under
+  another owner, the project did not have first). Which remote is the upstream is not known, so
+  that hint names both remotes. A dismissed suggestion ("Don't suggest again") is not suggested
+  again.
+- **Labels.** A repository project is shown by `remotes[0]`, else its folder name. Sidebar
+  grouping is unchanged (ADR-134).
+
+**Consequences.** F-ID1 is fixed: worktrees on different branches agree, and every checkout that
+has resolved the project keeps its key before and after a merge of unrelated history. A clone with
+a single owner among its roots joins that project. A fresh clone (no binding yet) whose roots
+reach two projects takes the winner rule, the older project, until the person merges them. A fork can be kept apart deterministically on every
+computer. Two projects that turn out to be one are joined by the person (locally) or by the winner
+rule (pulled records), never by rewriting notes. Phase-1 keys and layer keys keep working
+unchanged. Registry edits (new roots, remotes, merges, splits) bump the record's revision for WP10
+to sync; bindings and hints never sync. Deviation from DESIGN §4.1's pseudocode: the fork check
+runs before the sticky binding, because a binding written before a split names the upstream and
+would otherwise hold the fork's checkouts there forever.
+
 ## ADR-248: Account vault key, mutual-trust key distribution, and a relay that orders records by compare-and-swap
 
 **Status:** Accepted (2026-12-19). Builds on ADR-136 (MCP sync: the authenticated X25519 seal and

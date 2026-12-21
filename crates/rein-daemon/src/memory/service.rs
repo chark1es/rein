@@ -24,10 +24,10 @@ use rein_memory::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
 use rein_protocol::{
     HarnessKind, HostId, Memory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery,
     MemoryDraft, MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection,
-    MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProposal,
-    MemoryReviewDecision, MemoryRevision, MemoryScopeInput, MemoryScopeKind, MemorySettingsUpdate,
-    MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView, ProtoError, ProtoErrorCode,
-    ThreadId, ThreadSection, TurnId,
+    MemoryKind, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProjectAction,
+    MemoryProjectOutcome, MemoryProposal, MemoryReviewDecision, MemoryRevision, MemoryScopeInput,
+    MemoryScopeKind, MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus,
+    MemoryThreadView, ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -599,6 +599,12 @@ impl MemoryService {
             for (row, _) in rows {
                 projects.insert(row.key, row.display_name);
             }
+            // A repository project is named by its remote (ADR-247).
+            for project in self.store.registry_projects().await.unwrap_or_default() {
+                if let Some(remote) = project.remotes.first() {
+                    projects.insert(project.project_id, remote.clone());
+                }
+            }
         }
         let mut titles: HashMap<ThreadId, Option<String>> = HashMap::new();
         for memory in &mut memories {
@@ -662,14 +668,10 @@ impl MemoryService {
         limit: Option<u32>,
     ) -> Result<MemoryPage, ProtoError> {
         self.require_on()?;
+        let (access, filter) = self.filter_access(filter).await?;
         let (memories, next_cursor) = self
             .store
-            .list(
-                &Access::Everything,
-                &filter,
-                cursor.as_deref(),
-                limit.unwrap_or(50),
-            )
+            .list(&access, &filter, cursor.as_deref(), limit.unwrap_or(50))
             .await
             .map_err(proto)?;
         let (suggested_count, needs_review_count) = self
@@ -685,6 +687,21 @@ impl MemoryService {
         })
     }
 
+    /// The Memory page's project filter reads the project with its aliases
+    /// (ADR-247): it becomes the access, equal text shown once.
+    async fn filter_access(
+        &self,
+        mut filter: MemoryFilter,
+    ) -> Result<(Access, MemoryFilter), ProtoError> {
+        match filter.project_key.take() {
+            Some(key) => Ok((
+                self.resolver.project_access(&key).await.map_err(proto)?,
+                filter,
+            )),
+            None => Ok((Access::Everything, filter)),
+        }
+    }
+
     /// Ranked keyword search for the Memory page.
     pub async fn search(
         &self,
@@ -696,7 +713,8 @@ impl MemoryService {
         let limit = limit
             .unwrap_or(50)
             .clamp(1, rein_protocol::memory::MEMORY_PAGE_MAX);
-        let mut hits = search(&self.store, &Access::Everything, &query, &filter, limit)
+        let (access, filter) = self.filter_access(filter).await?;
+        let mut hits = search(&self.store, &access, &query, &filter, limit)
             .await
             .map_err(proto)?;
         // Pinned first, then by rank.
@@ -1103,6 +1121,7 @@ impl MemoryService {
                 last_path: row.last_path,
                 excluded: row.excluded,
                 memory_count: count,
+                identity: None,
             })
     }
 
@@ -1139,23 +1158,14 @@ impl MemoryService {
         editable: bool,
         can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
-        let projects = self
-            .store
-            .projects()
+        let rows = self.store.projects().await.map_err(proto)?;
+        let (projects, hints) = super::scope::project_views(&self.store, rows)
             .await
-            .map_err(proto)?
-            .into_iter()
-            .map(|(row, count)| MemoryProject {
-                key: row.key,
-                display_name: row.display_name,
-                last_path: row.last_path,
-                excluded: row.excluded,
-                memory_count: count,
-            })
-            .collect();
+            .map_err(proto)?;
         Ok(MemorySettingsView {
             settings: self.settings.get(),
             projects,
+            hints,
             editable,
             can_write,
         })
@@ -1205,12 +1215,21 @@ impl MemoryService {
         editable: bool,
         can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
-        if !self
-            .store
-            .set_project_excluded(key, excluded)
-            .await
-            .map_err(proto)?
+        // The switch covers the project and every project merged into it,
+        // so turning a merged project back on really turns it on.
+        let (head, aliases) = self.store.project_alias_set(key).await.map_err(proto)?;
+        let mut found = false;
+        for member in std::iter::once(key.to_owned())
+            .chain(std::iter::once(head))
+            .chain(aliases)
         {
+            found |= self
+                .store
+                .set_project_excluded(&member, excluded)
+                .await
+                .map_err(proto)?;
+        }
+        if !found {
             return Err(ProtoError::plain(
                 ProtoErrorCode::NotFound,
                 "memory has not seen that project",
@@ -1218,6 +1237,32 @@ impl MemoryService {
         }
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
         self.settings_view(editable, can_write).await
+    }
+
+    /// A project identity action (ADR-247): link, merge, split a fork, move
+    /// notes, dismiss a suggestion. Answers with what it did and the view
+    /// the caller may see.
+    pub async fn project_action(
+        &self,
+        action: MemoryProjectAction,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemoryProjectOutcome, ProtoError> {
+        self.require_on()?;
+        let (outcome, changes) = super::scope::apply_project_action(&self.store, action)
+            .await
+            .map_err(proto)?;
+        if changes {
+            // Which notes a project reads changed: every prepared block.
+            self.bump_epoch();
+        }
+        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
+        Ok(MemoryProjectOutcome {
+            moved: outcome.moved,
+            merged: outcome.merged,
+            skipped: outcome.skipped,
+            settings: self.settings_view(editable, can_write).await?,
+        })
     }
 
     /// Counts and storage.
@@ -1356,11 +1401,10 @@ impl MemoryService {
         let Some(project) = self.thread_project(thread_id, &meta.workspace_path).await else {
             return Ok(None);
         };
-        if self
-            .store
-            .project(&project.key)
+        // Off for the project, a project merged into it or the checkout's
+        // own folder key: off (ADR-247).
+        if super::scope::checkout_excluded(&self.store, &project.key, Some(&project.anchor_key))
             .await?
-            .is_some_and(|row| row.excluded)
         {
             return Ok(None);
         }
@@ -1383,19 +1427,16 @@ impl MemoryService {
             .clone()
             .or_else(|| Some(meta.model.clone()))
             .filter(|model| !model.is_empty() && model != "default");
+        let scope = self.resolver.scope_set(&project.key, true).await?;
         Ok(Some(AgentContext {
             thread_id: thread_id.clone(),
             harness: meta.harness,
+            // The project and the projects merged into it (ADR-247).
             access: Access::Scoped(ScopeSet {
-                global: true,
-                project: Some(project.key.clone()),
                 threads,
+                ..scope.clone()
             }),
-            write: ScopeSet {
-                global: true,
-                project: Some(project.key.clone()),
-                threads: Vec::new(),
-            },
+            write: scope,
             lineage,
             model,
             project,
@@ -1415,12 +1456,7 @@ impl MemoryService {
         let project_key = match project_id {
             Some(id) => {
                 let key = self.registered_project_key(id).await?;
-                if self
-                    .store
-                    .project(&key)
-                    .await?
-                    .is_some_and(|row| row.excluded)
-                {
+                if super::scope::checkout_excluded(&self.store, &key, None).await? {
                     return Err(MemoryError::Forbidden(
                         "memory is turned off for that project".into(),
                     ));
@@ -1429,13 +1465,16 @@ impl MemoryService {
             }
             None => None,
         };
+        let access = match &project_key {
+            Some(key) => self.resolver.scope_set(key, true).await?,
+            None => ScopeSet {
+                global: true,
+                ..ScopeSet::default()
+            },
+        };
         Ok(Some(OutsideContext {
             client: client.to_owned(),
-            access: Access::Scoped(ScopeSet {
-                global: true,
-                project: project_key.clone(),
-                threads: Vec::new(),
-            }),
+            access: Access::Scoped(access),
             project_key,
         }))
     }
@@ -1915,6 +1954,10 @@ impl MemoryService {
             write: ScopeSet {
                 global: true,
                 project: context.project_key.clone(),
+                aliases: match &context.access {
+                    Access::Scoped(set) => set.aliases.clone(),
+                    Access::Everything => Vec::new(),
+                },
                 threads: Vec::new(),
             },
             thread_id: None,

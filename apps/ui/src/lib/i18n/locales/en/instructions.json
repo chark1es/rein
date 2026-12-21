@@ -34,7 +34,14 @@
     "editing": "Editing in your editor. Save the file there, then apply it here.",
     "apply": "Apply",
     "stopEditing": "Stop editing",
-    "loadFailed": "These instructions could not be read."
+    "loadFailed": "These instructions could not be read.",
+    "twoLayers": "This merged project has two instruction layers. This one is used; the one from {{names}} is not.",
+    "mergeLayers": "Merge them here",
+    "mergedLayers": "Layers merged",
+    "emptyHead": "This merged project has no instructions of its own, so those of {{applied}} apply.",
+    "emptyHeadMore": "This merged project has no instructions of its own, so those of {{applied}} apply (the newest); those of {{others}} do not.",
+    "mergedInto": "This project is merged into {{head}}, so {{head}}'s instructions apply here.",
+    "notCleared": "Merged, but the instructions of {{names}} changed meanwhile and were kept. Clear them there."
   },
   "stale": {
     "title": "Changed somewhere else",

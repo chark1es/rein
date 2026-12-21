@@ -92,6 +92,7 @@ import type { MemoryDeliveries } from "./MemoryDeliveries";
 import type { MemoryExport } from "./MemoryExport";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPage } from "./MemoryPage";
+import type { MemoryProjectOutcome } from "./MemoryProjectOutcome";
 import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
 import type { MemoryStartedFresh } from "./MemoryStartedFresh";
@@ -1340,7 +1341,11 @@ thread: MemoryThreadView, } | { "type": "memory_settings",
 /**
  * The settings.
  */
-settings: MemorySettingsView, } | { "type": "memory_stats", 
+settings: MemorySettingsView, } | { "type": "memory_project", 
+/**
+ * What it did, and the settings after it.
+ */
+outcome: MemoryProjectOutcome, } | { "type": "memory_stats", 
 /**
  * The stats.
  */

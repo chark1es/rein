@@ -4,6 +4,7 @@ import type { MemoryDraft } from "./MemoryDraft";
 import type { MemoryFilter } from "./MemoryFilter";
 import type { MemoryId } from "./MemoryId";
 import type { MemoryPatch } from "./MemoryPatch";
+import type { MemoryProjectAction } from "./MemoryProjectAction";
 import type { MemoryReviewDecision } from "./MemoryReviewDecision";
 import type { MemorySettingsUpdate } from "./MemorySettingsUpdate";
 import type { ThreadId } from "./ThreadId";
@@ -140,4 +141,8 @@ id: MemoryId,
 /**
  * The thread it was shown in.
  */
-thread_id: ThreadId, };
+thread_id: ThreadId, } | { "type": "project", 
+/**
+ * The action.
+ */
+action: MemoryProjectAction, };
