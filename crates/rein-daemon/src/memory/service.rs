@@ -2324,6 +2324,18 @@ impl MemoryContextSource for MemoryService {
         matches!(self.agent_context(thread_id).await, Ok(Some(_)))
     }
 
+    async fn inherit_deliveries(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+    ) {
+        if let Err(error) = self.store.inherit_injections(from, to, since, until).await {
+            self.note_error(format!("a fork could not inherit its notes: {error}"));
+        }
+    }
+
     async fn still_valid(&self, prepared: &PreparedMemory) -> bool {
         if !self.still_fresh(prepared) {
             return false;

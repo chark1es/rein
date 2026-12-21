@@ -186,6 +186,20 @@ pub trait MemoryContextSource: Send + Sync {
         false
     }
 
+    /// A native fork of `from` was made as `to`, continuing `from`'s
+    /// provider conversation through `until`: `to` inherits what that
+    /// conversation was shown since `since`, so withdrawals and Start them
+    /// fresh reach it (ADR-243).
+    async fn inherit_deliveries(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+    ) {
+        let _ = (from, to, since, until);
+    }
+
     /// Whether Claude Code sessions rein starts run without Claude's own
     /// auto-memory, because the person chose rein memory instead
     /// (DESIGN DL-20): the spawn then sets

@@ -583,6 +583,41 @@ mod tests {
         );
     }
 
+    /// A native fork inherits what its source's conversation was shown
+    /// through the fork point, and nothing after: a delete then withdraws
+    /// the inherited note in the fork, and the fork holds it (B7).
+    #[tokio::test]
+    async fn a_native_fork_inherits_deliveries_through_the_fork_point() {
+        let (_dir, store) = store().await;
+        let before = note(&store, "Shown before the fork").await;
+        let after = note(&store, "Shown after the fork").await;
+        let start = Utc::now() - chrono::TimeDelta::seconds(60);
+        let fork_point = Utc::now() - chrono::TimeDelta::seconds(30);
+        let mut early = record(&before, MemoryTier::Relevant, MemoryDelivery::Prompt);
+        early.at = fork_point - chrono::TimeDelta::seconds(5);
+        let mut late = record(&after, MemoryTier::Relevant, MemoryDelivery::Prompt);
+        late.at = fork_point + chrono::TimeDelta::seconds(5);
+        let mut stale = record(&after, MemoryTier::Relevant, MemoryDelivery::Prompt);
+        stale.at = start - chrono::TimeDelta::seconds(5);
+        store.record_injections(&[stale, early, late]).await.unwrap();
+        let child = ThreadId::new("t_fork");
+        let copied = store
+            .inherit_injections(&ThreadId::new("t1"), &child, Some(start), fork_point)
+            .await
+            .unwrap();
+        assert_eq!(copied, 1, "only the row inside the conversation and before the fork");
+        store.delete(&before.id, &Actor::User).await.unwrap();
+        store.delete(&after.id, &Actor::User).await.unwrap();
+        let lines = pending(&store, &child, Some(start), &Access::Everything, &NoLiveSecrets)
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].memory_id, before.id);
+        assert_eq!(lines[0].change, Change::Withdrawn);
+        let holders = deliveries(&store, &before.id).await.unwrap();
+        assert!(holders.iter().any(|(thread, _)| *thread == child), "{holders:?}");
+    }
+
     #[tokio::test]
     async fn a_note_p1_put_in_a_claude_snapshot_is_withdrawn_after_a_delete() {
         let (_dir, store) = store().await;

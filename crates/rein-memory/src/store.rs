@@ -1640,6 +1640,48 @@ impl MemoryStore {
         tx.commit_bookkeeping().await
     }
 
+    /// A native fork continues its source's provider conversation, so it
+    /// inherits what that conversation was shown (ADR-243): every injection
+    /// row of `from` recorded since its conversation started (`since`,
+    /// `None`: all) and up to the fork point (`until`), copied to `to` in
+    /// order with its own time. Withdrawals and Start them fresh then reach
+    /// the fork; a fork that falls back to a fresh conversation counts from
+    /// then and leaves the copies behind. Bookkeeping only.
+    pub async fn inherit_injections(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+        since: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+    ) -> Result<u64, MemoryError> {
+        let mut tx = self.begin_write().await?;
+        let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \
+             delivery, tokens, reason_json, turn_id, at) SELECT ",
+        );
+        builder.push_bind(to.as_str().to_owned());
+        builder.push(
+            ", session_key, memory_id, revision, tier, delivery, tokens, reason_json, turn_id, at \
+             FROM memory_injections WHERE thread_id = ",
+        );
+        builder.push_bind(from.as_str().to_owned());
+        builder.push(" AND at <= ");
+        builder.push_bind(ts(until));
+        if let Some(since) = since {
+            builder.push(" AND at >= ");
+            builder.push_bind(ts(since));
+        }
+        builder.push(" ORDER BY id");
+        let copied = builder
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?
+            .rows_affected();
+        tx.commit_bookkeeping().await?;
+        Ok(copied)
+    }
+
     /// Injection rows of one thread, newest first, with the memory's current
     /// title (`None` once it was deleted).
     pub async fn thread_injections(
