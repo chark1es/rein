@@ -73,6 +73,7 @@ import { ScopedPage } from "@/features/settingsScope/ScopedPage";
 import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
 import { beginSettingsVisit } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
+import { SyncSettings } from "@/features/sync/SyncSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
@@ -1127,6 +1128,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   labs: GuestSettingsForm,
   instructions: InstructionsSettings,
   memory: MemorySettingsForm,
+  sync: SyncSettings,
   secrets: SecretsSettings,
 };
 
@@ -1149,6 +1151,7 @@ export const SCOPED_SECTIONS: ReadonlySet<string> = new Set([
   "forges",
   "instructions",
   "memory",
+  "sync",
   "secrets",
   "access",
 ]);

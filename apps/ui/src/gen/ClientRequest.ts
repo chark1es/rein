@@ -69,6 +69,7 @@ import type { UsageBucket } from "./UsageBucket";
 import type { UsageGroupBy } from "./UsageGroupBy";
 import type { UsageRange } from "./UsageRange";
 import type { UsageScope } from "./UsageScope";
+import type { VaultRequest } from "./VaultRequest";
 import type { WorkflowRequest } from "./WorkflowRequest";
 import type { WorktreeRequest } from "./WorktreeRequest";
 import type { WorktreeSettings } from "./WorktreeSettings";
@@ -1043,7 +1044,11 @@ request: MemoryRequest, } | { "type": "instructions",
 /**
  * Operation to perform.
  */
-request: InstructionsRequest, } | { "type": "workflow", 
+request: InstructionsRequest, } | { "type": "vault", 
+/**
+ * Operation to perform.
+ */
+request: VaultRequest, } | { "type": "workflow", 
 /**
  * Operation to perform.
  */

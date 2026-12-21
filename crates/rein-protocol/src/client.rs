@@ -1124,6 +1124,13 @@ pub enum ClientRequest {
         /// Operation to perform.
         request: crate::instructions::InstructionsRequest,
     },
+    /// One vault sync operation (ADR-249): Settings → Sync, the trust
+    /// question and a layer's conflicted draft. A daemon that predates vault
+    /// sync answers it with an error, and the app says so.
+    Vault {
+        /// Operation to perform.
+        request: crate::vault_status::VaultRequest,
+    },
     /// One workflow operation (ADR-152).
     ///
     /// Like [`Self::Memory`], workflows ride one envelope instead of a
@@ -3324,6 +3331,7 @@ impl ClientRequest {
             // What it wraps decides (ADR-210).
             Self::Once { request, .. } => request.required_scope(),
             Self::Instructions { request } => request.required_scope(),
+            Self::Vault { request } => request.required_scope(),
             Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),

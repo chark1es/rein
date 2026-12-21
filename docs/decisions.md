@@ -18473,3 +18473,70 @@ epoch cannot push and rotates again only after a timeout, and only if no confirm
 that epoch. The daemon crate gets one no-op match arm for the new kind (the minimal seam); the
 wire types live in `rein_protocol::vault_sync`. Migration `0022_vault.sql`;
 `docs/sync-vault.md`, `docs/self-hosting.md`. No daemon code uses the vault yet (WP10).
+
+## ADR-249: Vault sync in the daemon: transactional outbox, 3-way merge, quarantine, account binding, and what never syncs
+
+**Status:** Accepted (2026-12-21). Builds on ADR-248 (the vault key and relay), ADR-240 (memory
+model v2, the 7-day lineage rule), ADR-242 (instruction layers), ADR-247 (project identity) and
+ADR-136 (mutual fingerprint trust).
+
+Memory, project records and instruction layers have to be the same on every computer a person
+trusts: offline first, never two current versions of a record, never a silent prose merge, never a
+secret or another account's data on the wire.
+
+**Decision.**
+
+- **Frozen records** (`rein_memory::vault_codec`): the memory record v1 of DESIGN §3.4 as
+  canonical JSON (golden test; a new field needs a version bump and a merge rule), its delete
+  payload `{id, content_hash, scope, project_id, deleted_by}`, and project and prompt records. The
+  encoders **refuse** `local_only` notes, legacy thread notes, scopes other than global or a
+  `git:` project, `path:` projects and their layers, `local_only` layers, and proposals (a
+  suggested change or delete is this computer's review item). Decoders refuse the same on pull.
+- **Transactional outbox by trigger** (`0007_vault.sql`): every insert, synced-field update and
+  hard delete of a note, layer or project record, and every registry root insert, enqueues the
+  logical id in `vault_outbox` inside the writing transaction, coalesced per record with a
+  generation. Triggers rather than calls in each write path, so no path can forget (WP01's
+  conflict link writes both sides with no revision bump; WP08 bumps the registry revision; both
+  enqueue). A pull's apply sets a transaction-local marker table that silences them.
+- **Deletes are the same record** (DL-51). The delete trigger carries the note's sync state onto
+  its tombstone (`rid`, `sync_rev`, `vault_account`, `sync_base_json`, DL-59), so the replay
+  guard and an undelete's base revision survive the row.
+- **Seeding** (DL-52) enqueues every eligible row not synced for the account on first attach,
+  when memory is turned on (and the cursor restarts, since notes were skipped while it was off),
+  on "Copy my memory into this account", and after a vault reset (a new epoch-1 key id).
+- **Apply per page in one transaction**: open (failures to `vault_bad`, cursor advances, pulled
+  again when a key arrives), never `rev ≤ sync_rev`, secret check, merge with a pending edit, write
+  row + base + a revision row with a remote actor and no thread id, cursor. `updated_at` is stored
+  as sent (DL-58). The cursor never goes back.
+- **Merge** (`rein_memory::vault_merge`, pure; DESIGN §4.4) with two refinements: the losing
+  prose becomes a **proposed update** of the head (local, under Needs review, accept applies it as
+  an edit that syncs), not a synced sibling row; and a head that only repeats theirs keeps their
+  `updated_at`, so a lost race neither looks recent nor pushes again. Authority without a
+  per-edit actor in record v1: an accepted, pinned or person-origin note was last changed with the
+  person's authority (an agent edits only its own unaccepted, unpinned notes in place).
+- **Project records** go through WP08's winner function on every apply, over every head that
+  shares a root with the record, before roots are inserted; a resulting alias is pushed as one
+  edit.
+- **Secrets** (DESIGN §4.6): push runs `detect` + live values on every kind (a hit is
+  `held_secret`, never sealed, rechecked each round); pull quarantines a hit with its revision, so
+  it is kept for convergence but never written as a note or layer.
+- **Account binding**: vault state belongs to `(relay, user)`. Attaching to another account
+  stamps every unbound row with the previous account; such rows are never pushed until the person
+  copies them in. A layer that collides with the new account's is kept as a draft, never lost.
+- **One task per daemon** (`rein_daemon::vault`), one round at a time, triggered by an outbox
+  change (polled every 2 s while sync runs), `SyncChanged{Vault}`, sign-in and a 5-minute timer;
+  30 s → 10 min backoff. Keys through `rein-vault`; `TrustedPeers` reads MCP sync's trust
+  decisions, so one "Trust this computer with end-to-end data (MCP secrets, memory,
+  instructions)" covers both. Rotation when a computer leaves the device list.
+- **UI**: the account switch in Labs (off by default; notes need memory on, layers sync either
+  way), Settings → Sync per computer, the trust prompt, the draft compare in the Instructions
+  editor, and, while sync is on, one Instructions editor instead of the All-computers fan-out
+  (DL-40).
+
+**Consequences.** Offline edits never lose data and never ping-pong. The relay can withhold but
+not roll a computer back. A conflict on a note leaves review work only on the computer that lost
+the race. A note synced and later made `local_only` stays on the other computers as it was (no
+delete is sent). Rows of another account are invisible to sync until copied in, and a project
+record of the same repository under two accounts converges as one record per account. Memory
+records skipped while memory was off are pulled again when it is turned on. `docs/sync-vault.md`,
+`docs/memory.md`, `docs/instructions.md`, `PRIVACY.md`.

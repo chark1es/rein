@@ -59,6 +59,12 @@ Your text is escaped so it can never close its block or open another of rein's (
   you save, stop editing or leave the page. The view can read and remove only files rein made
   there.
 - Layers are kept per computer. Under **All computers** each computer has its own section.
+  With vault sync on (ADR-249) layers are the same on every computer the person trusts, so the
+  page edits them once, on the computer in front. A layer edited on two computers at once keeps
+  the text rein-connect took first; the other computer's text is kept as a conflicted draft that
+  the editor shows beside it, with **Use mine** (saved through the same checks, then synced) and
+  **Keep theirs**. Layers marked local only, and layers of `path:` projects, never sync; a layer
+  holding a secret-card value is never sealed (`docs/sync-vault.md`).
 - Saving needs the same pairing scope as a setting (admin); reading needs view.
 
 ## When a layer is left out

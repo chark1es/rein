@@ -1540,7 +1540,15 @@
     "deviceAgents": "智能体可以使用设备",
     "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出设备、截图、轻触、滑动和输入的工具。",
     "devicesOffNote": "关闭后会停止所有设备画面，也不再运行任何设备工具。设备本身会继续运行。",
-    "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。"
+    "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。",
+    "vaultGroup": "同步",
+    "vaultSync": "同步记忆和指令（端到端加密）",
+    "vaultSyncHint": "让记忆、项目和你的指令在你信任的每台电脑上保持一致。rein-connect 只保存密文。笔记在开启了记忆的电脑上同步；指令无论如何都会同步。",
+    "vaultOpen": "打开",
+    "vaultOffNote": "默认关闭。关闭时，所有内容都只留在各自的电脑上。",
+    "vaultOnNote": "关闭后停止同步，每台电脑保留已有的内容。",
+    "vaultSignedOut": "登录 rein-connect 后才能在电脑之间同步。",
+    "vaultNeedsRelay": "你使用的 rein-connect 需要更新才能同步记忆。"
   },
   "access": {
     "title": "共享与访问",

@@ -34,6 +34,7 @@ rein-proxy.workspace = true
 rein-shell-env.workspace = true
 rein-log-file.workspace = true
 rein-memory.workspace = true
+rein-vault.workspace = true
 rein-meter.workspace = true
 rein-skills.workspace = true
 rein-transport.workspace = true

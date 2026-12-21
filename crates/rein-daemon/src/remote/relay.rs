@@ -1807,6 +1807,11 @@ async fn serve_socket(
                                 library_sync,
                                 revision,
                             } => {
+                                // The vault follows its own switch (ADR-249).
+                                if matches!(kind, rein_protocol::LibrarySyncKind::Vault) {
+                                    state.vault.notice(library_sync, revision);
+                                    continue;
+                                }
                                 sync_notice(
                                     &state.skills,
                                     state.mcp.sync().as_ref(),
@@ -2160,8 +2165,8 @@ fn sync_notice(
                 tokio::spawn(async move { mcp.remote_changed(&session, seq.as_deref()).await });
             }
         }
-        // The vault worker arrives with WP10 (ADR-249); until then nothing
-        // here syncs the vault, so its notices change nothing.
+        // The socket loop hands vault notices to the vault task before this
+        // (ADR-249).
         rein_protocol::LibrarySyncKind::Vault => {}
     }
 }

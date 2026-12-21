@@ -16,6 +16,7 @@ import { formatDateTime, formatList, formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
+import { LayerDraft } from "./LayerDraft";
 import {
   externalEditor,
   firstLine,
@@ -334,6 +335,16 @@ export function LayerEditor({
           <RefusalText refusal={refusal} />
         </p>
       ) : null}
+      <LayerDraft
+        client={client}
+        layer={layer}
+        current={stored}
+        onChanged={(next) => {
+          adopt(next);
+          setHistory(null);
+        }}
+        refusalText={(next) => <RefusalText refusal={next} />}
+      />
       {stale ? (
         <div className="q-ins-callout" role="alert">
           <span className="ttl">{t("stale.title")}</span>

@@ -1,0 +1,63 @@
+{
+  "title": "同步",
+  "lead": "记忆、项目和你的指令，在你信任的每台电脑上保持一致。端到端加密：rein-connect 只保存密文。",
+  "off": {
+    "title": "你的账户已关闭同步",
+    "body": "所有内容都只留在各自的电脑上。可以在实验功能中开启。",
+    "open": "打开实验功能"
+  },
+  "unsupported": "{{computer}} 上的 rein 还不能同步记忆。更新后即可同步。",
+  "status": {
+    "label": "状态",
+    "synced": "已是最新",
+    "syncedAt": "已是最新 · {{when}} 同步",
+    "syncing": "正在同步…",
+    "waiting_for_key": "正在等待受信任的电脑共享密钥",
+    "waitingForKeyHint": "记忆和指令在这台电脑上照常可用。等持有密钥的电脑与这台电脑互相信任后，更改就会发出。",
+    "offline": "无法连接 rein-connect，正在重试。",
+    "failed": "同步失败，正在重试。",
+    "signed_out": "这台电脑尚未登录 rein-connect。",
+    "needs_update": "这台电脑使用的 rein-connect 需要更新才能同步记忆。",
+    "off": "你的账户已关闭同步。"
+  },
+  "waiting_other": "{{count}} 项更改等待同步",
+  "syncNow": "立即同步",
+  "memoryOff": "这台电脑已关闭记忆，因此这里只同步指令和项目。",
+  "thisKey": "这台电脑的密钥",
+  "thisKeyHint": "在另一台电脑上信任这台电脑之前，先在那里核对它。",
+  "fingerprintLabel": "密钥指纹",
+  "trust": {
+    "title": "信任电脑",
+    "hint": "端到端数据只在互相信任的两台电脑之间传输。",
+    "ask": "要信任 {{name}} 处理端到端数据（MCP 密钥、记忆、指令）吗？",
+    "body": "在 {{name}} 上打开“设置 → 同步”，确认它的密钥与下方一致。只有一致时才信任它，然后也在那台电脑上信任这台电脑。",
+    "keyChanged": "自你信任它以来，它的密钥已更改。",
+    "yes": "信任",
+    "no": "不是这台电脑",
+    "localOnly": "请在这台电脑上的 rein 应用中回答。",
+    "failed": "无法保存这个决定"
+  },
+  "held": {
+    "title": "未同步",
+    "hint": "在你修改之前，这些内容只留在这台电脑上。",
+    "secret": "似乎包含{{kind}}",
+    "tooLarge": "太大，无法同步",
+    "hidden": "标题已隐藏，因为它包含密钥"
+  },
+  "quarantined": {
+    "title": "待审核",
+    "hint": "这些内容来自另一台电脑，且似乎包含凭据。它们会被保留，但绝不会展示给智能体或用于提示词。请在来源电脑上编辑或删除。"
+  },
+  "kind": {
+    "memory": "笔记",
+    "project": "项目",
+    "prompt": "指令"
+  },
+  "unreadable_other": "来自其他电脑的 {{count}} 项更改暂时无法打开。收到密钥后会再试。",
+  "detached_other": "{{count}} 条笔记和指令层属于你在这台电脑上用过的另一个账户。",
+  "copyIn": "把我的记忆复制到这个账户",
+  "copied": "已复制。今后它会与这个账户同步。",
+  "restored": "“{{title}}”已恢复，因为它在 {{computer}} 上被编辑过。",
+  "dismiss": "关闭",
+  "actionFailed": "操作未成功"
+}

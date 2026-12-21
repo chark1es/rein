@@ -1,0 +1,69 @@
+{
+  "title": "Sincronización",
+  "lead": "La memoria, los proyectos y tus instrucciones, iguales en cada ordenador en el que confías. Cifrado de extremo a extremo: rein-connect solo guarda texto cifrado.",
+  "off": {
+    "title": "La sincronización está desactivada en tu cuenta",
+    "body": "Todo se queda en cada ordenador. Actívala en Labs.",
+    "open": "Abrir Labs"
+  },
+  "unsupported": "rein en {{computer}} aún no sincroniza la memoria. Actualízalo para sincronizar.",
+  "status": {
+    "label": "Estado",
+    "synced": "Al día",
+    "syncedAt": "Al día · sincronizado {{when}}",
+    "syncing": "Sincronizando…",
+    "waiting_for_key": "Esperando a que un ordenador de confianza comparta la clave",
+    "waitingForKeyHint": "La memoria y las instrucciones siguen funcionando aquí. Los cambios salen cuando un ordenador que tiene la clave y este confían el uno en el otro.",
+    "offline": "No se puede conectar con rein-connect. Reintentando.",
+    "failed": "La sincronización falló. Reintentando.",
+    "signed_out": "Este ordenador no ha iniciado sesión en rein-connect.",
+    "needs_update": "El rein-connect que usa este ordenador necesita una actualización para sincronizar la memoria.",
+    "off": "La sincronización está desactivada en tu cuenta."
+  },
+  "waiting_one": "{{count}} cambio esperando para sincronizarse",
+  "waiting_many": "{{count}} cambios esperando para sincronizarse",
+  "waiting_other": "{{count}} cambios esperando para sincronizarse",
+  "syncNow": "Sincronizar ahora",
+  "memoryOff": "La memoria está desactivada en este ordenador, así que aquí solo se sincronizan las instrucciones y los proyectos.",
+  "thisKey": "Clave de este ordenador",
+  "thisKeyHint": "Compárala en el otro ordenador antes de confiar allí en este.",
+  "fingerprintLabel": "Huella de la clave",
+  "trust": {
+    "title": "Confiar en ordenadores",
+    "hint": "Los datos de extremo a extremo solo viajan entre dos ordenadores que confían el uno en el otro.",
+    "ask": "¿Confiar a {{name}} los datos de extremo a extremo (secretos MCP, memoria, instrucciones)?",
+    "body": "En {{name}}, abre Ajustes → Sincronización y comprueba que su clave coincide con la de abajo. Confía solo si coinciden y después confía también en este ordenador allí.",
+    "keyChanged": "Su clave cambió desde que confiaste en él.",
+    "yes": "Confiar",
+    "no": "Este ordenador no",
+    "localOnly": "Responde a esto en la app de rein de este ordenador.",
+    "failed": "No se pudo guardar esa decisión"
+  },
+  "held": {
+    "title": "No se sincroniza",
+    "hint": "Se quedan en este ordenador hasta que los cambies.",
+    "secret": "Parece que contiene {{kind}}",
+    "tooLarge": "Demasiado grande para sincronizar",
+    "hidden": "Título oculto porque contiene el secreto"
+  },
+  "quarantined": {
+    "title": "Retenido para revisión",
+    "hint": "Llegaron de otro ordenador con algo que parece una credencial. Se guardan, pero nunca se muestran a los agentes ni se usan en un prompt. Edítalos o elimínalos en el ordenador del que vinieron."
+  },
+  "kind": {
+    "memory": "Nota",
+    "project": "Proyecto",
+    "prompt": "Instrucciones"
+  },
+  "unreadable_one": "{{count}} cambio de otro ordenador aún no se pudo abrir. Se vuelve a intentar cuando llegue una clave.",
+  "unreadable_many": "{{count}} cambios de otros ordenadores aún no se pudieron abrir. Se vuelven a intentar cuando llegue una clave.",
+  "unreadable_other": "{{count}} cambios de otros ordenadores aún no se pudieron abrir. Se vuelven a intentar cuando llegue una clave.",
+  "detached_one": "{{count}} nota o capa de instrucciones pertenece a otra cuenta que usaste en este ordenador.",
+  "detached_many": "{{count}} notas y capas de instrucciones pertenecen a otra cuenta que usaste en este ordenador.",
+  "detached_other": "{{count}} notas y capas de instrucciones pertenecen a otra cuenta que usaste en este ordenador.",
+  "copyIn": "Copiar mi memoria a esta cuenta",
+  "copied": "Copiado. A partir de ahora se sincroniza con esta cuenta.",
+  "restored": "«{{title}}» volvió porque se editó en {{computer}}.",
+  "dismiss": "Descartar",
+  "actionFailed": "No funcionó"
+}

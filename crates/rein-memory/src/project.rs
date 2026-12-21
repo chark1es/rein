@@ -1841,88 +1841,113 @@ impl MemoryStore {
         &self,
         record: &RegistryProject,
     ) -> Result<Vec<String>, MemoryError> {
-        if key_root(&record.project_id).is_none() {
-            return Err(refuse("a project record names a repository project"));
-        }
         let mut tx = self.begin_write().await?;
-        let before = load_registry(&mut tx).await?;
-        let existing = before.rows.get(&record.project_id);
-        let remotes = {
-            let mut remotes = existing.map(|row| row.remotes.clone()).unwrap_or_default();
-            for remote in &record.remotes {
-                if !remotes.contains(remote) {
-                    remotes.push(remote.clone());
-                }
-            }
-            remotes
-        };
-        let created_at = match existing {
-            Some(row) if row.created_at < record.created_at => row.created_at.clone(),
-            _ => record.created_at.clone(),
-        };
-        let revision = existing.map_or(record.revision, |row| row.revision.max(record.revision));
-        sqlx::query(
-            "INSERT INTO memory_project_registry (project_id, display_name, remotes_json, \
-             merged_into, split_by_remote, created_at, updated_at, revision) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET \
-             display_name = excluded.display_name, remotes_json = excluded.remotes_json, \
-             merged_into = excluded.merged_into, split_by_remote = excluded.split_by_remote, \
-             created_at = excluded.created_at, updated_at = excluded.updated_at, \
-             revision = excluded.revision",
-        )
-        .bind(&record.project_id)
-        .bind(&record.display_name)
-        .bind(serde_json::to_string(&remotes).unwrap_or_else(|_| "[]".into()))
-        .bind(record.merged_into.as_deref())
-        .bind(i64::from(record.split_by_remote))
-        .bind(&created_at)
-        .bind(&record.updated_at)
-        .bind(i64::from(revision))
-        .execute(&mut **tx)
-        .await
-        .map_err(store_error)?;
-        let mut changed: Vec<String> = Vec::new();
-        let owners = root_owners(&mut tx, &record.roots).await?;
-        let now = ts(Utc::now());
-        for root in &record.roots {
-            if !is_hash(root) {
-                continue;
-            }
-            match owners.get(root) {
-                None => add_roots(&mut tx, &record.project_id, std::slice::from_ref(root)).await?,
-                Some(owner) if *owner == record.project_id => {}
-                Some(owner) => {
-                    // Two live projects share a root: the winner first.
-                    let registry = load_registry(&mut tx).await?;
-                    let (a, b) = (registry.head(owner), registry.head(&record.project_id));
-                    if a == b {
-                        continue;
-                    }
-                    let winner = duplicate_winner(registry.rank(&a), registry.rank(&b)).to_owned();
-                    let loser = if winner == a { b } else { a };
-                    sqlx::query(
-                        "UPDATE memory_project_registry SET merged_into = ?, \
-                         revision = revision + 1, updated_at = ? WHERE project_id = ?",
-                    )
-                    .bind(&winner)
-                    .bind(&now)
-                    .bind(&loser)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(store_error)?;
-                    let mut members = registry.aliases(&loser);
-                    members.push(loser.clone());
-                    carry_exclusion(&mut tx, &members, &winner).await?;
-                    if !changed.contains(&loser) {
-                        changed.push(loser);
-                    }
-                }
-            }
-        }
+        let changed = apply_project_record_in(&mut tx, record).await?;
         // A merge changes which notes a project reads.
         tx.commit().await?;
         Ok(changed)
     }
+}
+
+/// [`MemoryStore::apply_project_record`] inside the caller's write
+/// transaction (the vault applies a pulled page in one, ADR-249).
+///
+/// The winner function runs for **every** incoming record, before any root
+/// is inserted (`memory_project_roots.root` is a primary key): the record's
+/// project and every project owning one of its roots are one project, and of
+/// their alias heads the lowest `(created_at, project_id)` wins; every other
+/// head becomes its alias. A record that arrives without the alias a
+/// computer decided (`merged_into = NULL`) is decided again the same way.
+pub(crate) async fn apply_project_record_in(
+    tx: &mut crate::store::WriteTx<'_>,
+    record: &RegistryProject,
+) -> Result<Vec<String>, MemoryError> {
+    if key_root(&record.project_id).is_none() {
+        return Err(refuse("a project record names a repository project"));
+    }
+    let before = load_registry(tx).await?;
+    let existing = before.rows.get(&record.project_id);
+    let remotes = {
+        let mut remotes = existing.map(|row| row.remotes.clone()).unwrap_or_default();
+        for remote in &record.remotes {
+            if !remotes.contains(remote) {
+                remotes.push(remote.clone());
+            }
+        }
+        remotes
+    };
+    let created_at = match existing {
+        Some(row) if row.created_at < record.created_at => row.created_at.clone(),
+        _ => record.created_at.clone(),
+    };
+    let revision = existing.map_or(record.revision, |row| row.revision.max(record.revision));
+    sqlx::query(
+        "INSERT INTO memory_project_registry (project_id, display_name, remotes_json, \
+         merged_into, split_by_remote, created_at, updated_at, revision) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET \
+         display_name = excluded.display_name, remotes_json = excluded.remotes_json, \
+         merged_into = excluded.merged_into, split_by_remote = excluded.split_by_remote, \
+         created_at = excluded.created_at, updated_at = excluded.updated_at, \
+         revision = excluded.revision",
+    )
+    .bind(&record.project_id)
+    .bind(&record.display_name)
+    .bind(serde_json::to_string(&remotes).unwrap_or_else(|_| "[]".into()))
+    .bind(record.merged_into.as_deref())
+    .bind(i64::from(record.split_by_remote))
+    .bind(&created_at)
+    .bind(&record.updated_at)
+    .bind(i64::from(revision))
+    .execute(&mut ***tx)
+    .await
+    .map_err(store_error)?;
+    let roots: Vec<String> = record
+        .roots
+        .iter()
+        .filter(|root| is_hash(root))
+        .cloned()
+        .collect();
+    let owners = root_owners(tx, &roots).await?;
+    let registry = load_registry(tx).await?;
+    // The winner first, over every head that shares a root with the record.
+    let mut heads: BTreeSet<String> = owners
+        .values()
+        .filter(|owner| **owner != record.project_id)
+        .map(|owner| registry.head(owner))
+        .collect();
+    heads.insert(registry.head(&record.project_id));
+    let mut changed: Vec<String> = Vec::new();
+    if heads.len() > 1 {
+        let mut ordered = heads.iter();
+        let first = ordered.next().cloned().unwrap_or_default();
+        let winner = ordered.fold(first, |winner, head| {
+            duplicate_winner(registry.rank(&winner), registry.rank(head)).to_owned()
+        });
+        let now = ts(Utc::now());
+        for loser in heads.iter().filter(|head| **head != winner) {
+            sqlx::query(
+                "UPDATE memory_project_registry SET merged_into = ?, \
+                 revision = revision + 1, updated_at = ? WHERE project_id = ?",
+            )
+            .bind(&winner)
+            .bind(&now)
+            .bind(loser)
+            .execute(&mut ***tx)
+            .await
+            .map_err(store_error)?;
+            let mut members = registry.aliases(loser);
+            members.push(loser.clone());
+            carry_exclusion(tx, &members, &winner).await?;
+            changed.push(loser.clone());
+        }
+    }
+    // Then the roots nobody owns join the record's project.
+    let unowned: Vec<String> = roots
+        .into_iter()
+        .filter(|root| !owners.contains_key(root))
+        .collect();
+    add_roots(tx, &record.project_id, &unowned).await?;
+    Ok(changed)
 }
 
 #[cfg(test)]
