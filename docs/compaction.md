@@ -186,12 +186,15 @@ How it works:
   or the journal; an index error is logged and skipped) and brought up to date before it is
   searched. Turning the switch on backfills every thread once, resuming where it stopped across
   restarts. Turning it off stops indexing at once, even while an earlier turn-on is still making the
-  tables; the next daemon start drops the tables, and turning it on again rebuilds them.
+  tables or is about to publish: the switch count and the on bit are one value, which a turn-on sets
+  with a compare-exchange on the count it was asked at and a turn-off bumps and clears in one step.
+  The next daemon start drops the tables, and turning it on again rebuilds them.
 - Scope: the token's own thread and its fork sources (up to 8), on this computer only. Every hit is
   placed in the calling thread's readable history and dropped when it is not there: entries a rewind
-  cut away, a fork source's turns after the fork, a message no provider accepted yet. Candidates are
-  asked for in growing pages (up to 2,000 per thread and pass), so removed entries that outrank
-  everything still in the history never leave a search empty. A thread moved
+  cut away, a fork source's turns after the fork, a message no provider accepted yet. The history is
+  applied inside the search, before the limit: each pass reads its matches in rank order (score, then
+  row) until it has enough visible entries or the matches end, so any number of removed entries that
+  outrank everything still in the history never leave a search short. A thread moved
   from another computer brings its history with it; the source computer's journal is not searched.
 - The index is local and never synced. Removing a thread's rows (`ThreadRecall::forget_thread`) is
   ready for when threads can be deleted; today the journal keeps every thread.

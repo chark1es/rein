@@ -924,8 +924,9 @@ impl ThreadRecall {
     }
 
     /// The best matches for `query` in each of `threads`, at most
-    /// `candidates` per thread and pass: those matching every term first,
-    /// then (when they are fewer than `candidates`) those matching any.
+    /// `candidates` per thread: those matching every term first, then (when
+    /// they are fewer than `candidates`) those matching any. Every match
+    /// counts; a caller that keeps only some uses [`Self::search_visible`].
     pub async fn search(
         &self,
         threads: &[ThreadId],
@@ -933,63 +934,85 @@ impl ThreadRecall {
         kind: Option<RecallKind>,
         candidates: usize,
     ) -> Result<Vec<RawHit>, sqlx::Error> {
-        Ok(self.search_page(threads, query, kind, candidates).await?.0)
+        self.search_visible(threads, query, kind, candidates, |_, _| true)
+            .await
     }
 
-    /// [`Self::search`], also answering whether any pass stopped at
-    /// `candidates` (more matches may exist past it).
-    pub async fn search_page(
+    /// [`Self::search`] over only the entries `visible` keeps (the calling
+    /// thread's readable history): visibility is applied before the limit,
+    /// so matches a rewind removed or that lie past a fork point never take
+    /// a place. Each pass reads its matches in rank order (score, then row)
+    /// until it has `want` visible entries of its thread or the matches end,
+    /// however many hidden ones rank above them.
+    pub async fn search_visible<F>(
         &self,
         threads: &[ThreadId],
         query: &Query,
         kind: Option<RecallKind>,
-        candidates: usize,
-    ) -> Result<(Vec<RawHit>, bool), sqlx::Error> {
+        want: usize,
+        visible: F,
+    ) -> Result<Vec<RawHit>, sqlx::Error>
+    where
+        F: Fn(&TurnId, &str) -> bool + Sync,
+    {
+        let want = want.max(1);
         let mut hits: Vec<RawHit> = Vec::new();
-        let mut capped = false;
-        let candidates = i64::try_from(candidates.max(1)).unwrap_or(i64::MAX);
-        let full = |found: usize| i64::try_from(found).unwrap_or(i64::MAX) >= candidates;
         for thread_id in threads {
             let Some(slot) = slot_of(&self.pool, thread_id).await? else {
                 continue;
             };
+            // This thread's entries already taken, by turn and item.
+            let mut taken: HashSet<(TurnId, String)> = HashSet::new();
             let all = self
-                .search_slot(thread_id, slot, &query.all, kind, candidates, true)
+                .search_slot(
+                    thread_id, slot, &query.all, kind, true, want, &visible, &mut taken,
+                )
                 .await?;
             let found = all.len();
-            capped |= full(found);
             hits.extend(all);
             if let Some(any) = &query.any
-                && !full(found)
+                && found < want
             {
                 let some = self
-                    .search_slot(thread_id, slot, any, kind, candidates, false)
+                    .search_slot(
+                        thread_id,
+                        slot,
+                        any,
+                        kind,
+                        false,
+                        want - found,
+                        &visible,
+                        &mut taken,
+                    )
                     .await?;
-                capped |= full(some.len());
-                for hit in some {
-                    if !hits.iter().any(|seen| {
-                        seen.thread_id == hit.thread_id
-                            && seen.turn_id == hit.turn_id
-                            && seen.item_id == hit.item_id
-                    }) {
-                        hits.push(hit);
-                    }
-                }
+                hits.extend(some);
             }
         }
-        Ok((hits, capped))
+        Ok(hits)
     }
 
+    /// One pass over `thread_id`'s matches of `expression`, best first: up
+    /// to `want` entries `visible` keeps and `taken` does not hold yet
+    /// (each is added to it). The rows are read as a stream and the read
+    /// stops as soon as `want` are found, so hidden matches cost a scan, not
+    /// a place.
+    #[allow(clippy::too_many_arguments)]
     async fn search_slot(
         &self,
         thread_id: &ThreadId,
         slot: i64,
         expression: &str,
         kind: Option<RecallKind>,
-        limit: i64,
         all_terms: bool,
+        want: usize,
+        visible: &(dyn Fn(&TurnId, &str) -> bool + Sync),
+        taken: &mut HashSet<(TurnId, String)>,
     ) -> Result<Vec<RawHit>, sqlx::Error> {
+        use futures::TryStreamExt as _;
+
         let (low, high) = slot_range(slot);
+        // A stable order (score, then row), so equal scores rank the same
+        // way on every search.
         let sql = format!(
             "SELECT r.turn_id, r.item_id, r.seq, r.role, r.kind,
                     bm25(daemon_recall_fts, 1.0, 0.5) AS score
@@ -997,8 +1020,7 @@ impl ThreadRecall {
              JOIN daemon_recall_rows r ON r.id = daemon_recall_fts.rowid
              WHERE daemon_recall_fts MATCH ?
                AND daemon_recall_fts.rowid BETWEEN ? AND ?{}
-             ORDER BY score
-             LIMIT ?",
+             ORDER BY score, r.id",
             if kind.is_some() {
                 " AND r.kind = ?"
             } else {
@@ -1009,19 +1031,30 @@ impl ThreadRecall {
         if let Some(kind) = kind {
             statement = statement.bind(kind.as_str());
         }
-        let rows = statement.bind(limit).fetch_all(&self.pool).await?;
-        let mut hits = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut rows = statement.fetch(&self.pool);
+        let mut hits = Vec::new();
+        while hits.len() < want {
+            let Some(row) = rows.try_next().await? else {
+                break;
+            };
+            let turn_id = TurnId::new(row.try_get::<String, _>("turn_id")?);
+            let item_id: String = row.try_get("item_id")?;
+            if !visible(&turn_id, &item_id) {
+                continue;
+            }
             let kind: String = row.try_get("kind")?;
             let Some(kind) = RecallKind::parse(&kind) else {
                 continue;
             };
+            if !taken.insert((turn_id.clone(), item_id.clone())) {
+                continue;
+            }
             let role: String = row.try_get("role")?;
             let seq: i64 = row.try_get("seq")?;
             hits.push(RawHit {
                 thread_id: thread_id.clone(),
-                turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?),
-                item_id: row.try_get("item_id")?,
+                turn_id,
+                item_id,
                 seq: u64::try_from(seq).unwrap_or(0),
                 role: RecallRole::parse(&role),
                 kind,
@@ -1830,6 +1863,60 @@ mod tests {
         // A later switch-on works.
         recall.enable().await.unwrap();
         assert!(recall.is_on());
+    }
+
+    /// Hidden matches (past a rewind or a fork point) never take a place,
+    /// however many rank above a visible one: more than any page size the
+    /// search ever used (2,000), each a short, strong match, and the one
+    /// weak visible match is still found; with every match hidden the search
+    /// reads to the end and finds nothing.
+    #[tokio::test]
+    async fn visibility_is_applied_before_the_limit() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_hidden");
+        let weak = format!(
+            "{} the wombat importer {}",
+            "alpha beta gamma ".repeat(40),
+            "delta epsilon ".repeat(40)
+        );
+        let mut events = vec![message("th_hidden", "t0", "m0", MessageRole::User, &weak)];
+        for n in 0..2_100 {
+            events.push(message(
+                "th_hidden",
+                &format!("t{}", n + 1),
+                &format!("m{}", n + 1),
+                MessageRole::User,
+                "wombat",
+            ));
+        }
+        journal.append_wire(&thread, &events).await.unwrap();
+        let recall = recall_over(&journal).await;
+        assert!(recall.catch_up(&thread, usize::MAX).await.unwrap());
+        assert_eq!(recall.indexed_entries(&thread).await.unwrap(), 2_101);
+        let query = Query::parse("wombat").unwrap();
+        let threads = [thread.clone()];
+        let hits = recall
+            .search_visible(&threads, &query, None, 1, |turn, item| {
+                turn.as_str() == "t0" && item == "m0"
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].item_id, "m0");
+        assert!(
+            recall
+                .search_visible(&threads, &query, None, 5, |_, _| false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Unfiltered, the strong short matches rank first, in a stable order.
+        let first = recall.search(&threads, &query, None, 3).await.unwrap();
+        let again = recall.search(&threads, &query, None, 3).await.unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|hit| hit.item_id != "m0"));
+        let ids = |hits: &[RawHit]| hits.iter().map(|hit| hit.item_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&first), ids(&again));
     }
 
     /// An enable whose switch check passed and a disable on another runtime

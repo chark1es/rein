@@ -18544,9 +18544,9 @@ learned before the compaction either.
   reaches FTS5 as syntax (`rein_memory::search`); every word is asked first, then any word; stop
   words are dropped unless nothing else is left. Every hit is placed in the calling thread's readable
   history, the numbering `thread_read`, the ADR-177 handoff and checkpoint items share, and dropped
-  when it is not there (past a rewind, after a fork point, an undelivered message); candidates are
-  asked for in growing pages until enough land in the history, so removed entries never crowd the
-  answer out. Answers
+  when it is not there (past a rewind, after a fork point, an undelivered message); that filter is
+  applied before the limit (each pass reads matches in rank order until enough are visible or they
+  end), so removed entries never crowd the answer out. Answers
   `{hits: [{entry, role, kind, snippet (240 chars), why}]}`.
 - **`rein__thread_read` gains `entries`** (Labs on; at most 20; not combined with paging): exactly
   those entries, a tool call with its output tail, unknown numbers under `missing`, 6,000 characters
