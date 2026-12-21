@@ -989,11 +989,24 @@ impl MemoryService {
                     ));
                 }
                 Ok((current.status != status).then(|| {
-                    (
+                    let change = if archived {
                         Change {
                             status: Some(status),
                             ..Change::default()
-                        },
+                        }
+                    } else {
+                        // Restored means in use again: a forgotten note's
+                        // `valid_to` and a superseded note's replacement go
+                        // with the status, or no tier would ever pick it.
+                        Change {
+                            status: Some(status),
+                            valid_to: Some(None),
+                            superseded_by: Some(None),
+                            ..Change::default()
+                        }
+                    };
+                    (
+                        change,
                         if archived { "archived" } else { "restored" }.to_owned(),
                     )
                 }))
@@ -1631,11 +1644,11 @@ impl MemoryService {
             ..MemoryFilter::default()
         };
         if let Some(scope) = scope.filter(|scope| *scope != "all") {
-            let (kind, id) = self.agent_scope(context, scope)?;
+            // The scope kind only: the caller's access already names its
+            // project and every project merged into it (ADR-247), and an
+            // exact key here would drop the merged ones.
+            let (kind, _) = self.agent_scope(context, scope)?;
             filter.scopes = vec![kind];
-            if kind == MemoryScopeKind::Project {
-                filter.project_key = Some(id);
-            }
         }
         Ok(filter)
     }

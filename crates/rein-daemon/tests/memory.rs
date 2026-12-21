@@ -3424,3 +3424,76 @@ async fn core_that_did_not_fit_waits_for_the_next_session_key() {
     assert_eq!(sent[1], "second question", "no leftover core mid-session");
     daemon.stop().await;
 }
+
+/// Restore puts a forgotten or superseded note back in use: `valid_to`
+/// and the replacement are cleared with the status, and the next session
+/// gets it in core (B6).
+#[tokio::test]
+async fn a_restored_forgotten_or_superseded_note_is_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let forgotten = client
+        .create_memory(global_draft("Prefers tabs over spaces"))
+        .await;
+    let replaced = client
+        .create_memory(global_draft("Prefers rebase over merge"))
+        .await;
+    let replacement = client
+        .create_memory(global_draft("Prefers squash merges"))
+        .await;
+    let store = daemon.memory.store();
+    let now = chrono::Utc::now();
+    store
+        .update(
+            &forgotten.id,
+            rein_memory::store::Change {
+                status: Some(MemoryStatus::Archived),
+                valid_to: Some(Some(now)),
+                ..rein_memory::store::Change::default()
+            },
+            &rein_memory::Actor::System("test"),
+            "outdated: forgotten",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .update(
+            &replaced.id,
+            rein_memory::store::Change {
+                status: Some(MemoryStatus::Superseded),
+                superseded_by: Some(Some(replacement.id.clone())),
+                valid_to: Some(Some(now)),
+                ..rein_memory::store::Change::default()
+            },
+            &rein_memory::Actor::System("test"),
+            "superseded",
+            None,
+        )
+        .await
+        .unwrap();
+    for id in [&forgotten.id, &replaced.id] {
+        client
+            .memory(MemoryRequest::Restore { id: id.clone() })
+            .await
+            .expect("restore");
+        let after = store
+            .get(id, &rein_memory::Access::Everything)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, MemoryStatus::Active);
+        assert_eq!(after.valid_to, None, "{}", after.title);
+        assert_eq!(after.superseded_by, None, "{}", after.title);
+    }
+    let work = tempfile::tempdir().unwrap();
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    let sent = last_stripped(&daemon.fakes.codex_prompts);
+    assert!(sent.contains("Prefers tabs over spaces"), "{sent}");
+    assert!(sent.contains("Prefers rebase over merge"), "{sent}");
+    daemon.stop().await;
+}
