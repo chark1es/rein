@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
@@ -16,6 +16,16 @@ import { loadRewindSettings, setRewindFilesEnabled, useRewindSettings } from "..
 import { loadSkills, setManagedSkillsLabs, useSkills } from "../skills/store";
 import { guestErrorText, loadGuestSettings, setGuestLinksEnabled, useGuest } from "./guestStore";
 
+/** Labs' switches under one heading: each is a row that says what off means. */
+function LabsSection({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="q-group">
+      <h2>{title}</h2>
+      <div className="q-labs">{children}</div>
+    </div>
+  );
+}
+
 /**
  * Settings → Labs → Guest links.
  *
@@ -24,7 +34,7 @@ import { guestErrorText, loadGuestSettings, setGuestLinksEnabled, useGuest } fro
  * not revive them: the owner shares again. The page says what changes.
  */
 export function GuestSettingsForm() {
-  const { t } = useTranslation(["settings", "common"]);
+  const { t } = useTranslation(["settings", "common", "memory"]);
   const { settingsEnabled, settingsLoading, settingsSaving, error } = useGuest();
   const outsideEnabled = useAccess((state) => state.outsideEnabled);
   const outsideSaving = useAccess((state) => Boolean(state.pending["outside:switch"]));
@@ -68,136 +78,139 @@ export function GuestSettingsForm() {
     <div className="q-form">
       <h1>{t("labs.title")}</h1>
       <p className="lead">{t("labs.lead")}</p>
-      <GroupByProjectSetting />
-      <ThreadMovesSetting />
-      <div className="q-group">
-        <h2>{t("labs.threads")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.rewindFiles")}</div>
-            <div className="s">{t("labs.rewindFilesHint")}</div>
+      <LabsSection title={t("labs.threads")}>
+        <GroupByProjectSetting />
+        <ThreadMovesSetting />
+        <div className="q-lab">
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.rewindFiles")}</div>
+              <div className="s">{t("labs.rewindFilesHint")}</div>
+            </div>
+            <div className="ctl">
+              <Switch
+                checked={rewindFilesEnabled === true}
+                aria-label={t("labs.rewindFiles")}
+                disabled={rewindLoading || rewindSaving || rewindFilesEnabled === null}
+                onCheckedChange={() => void setRewindFilesEnabled(rewindFilesEnabled !== true)}
+              />
+            </div>
           </div>
-          <div className="ctl">
-            <Switch
-              checked={rewindFilesEnabled === true}
-              aria-label={t("labs.rewindFiles")}
-              disabled={rewindLoading || rewindSaving || rewindFilesEnabled === null}
-              onCheckedChange={() => void setRewindFilesEnabled(rewindFilesEnabled !== true)}
-            />
-          </div>
+          {rewindError ? (
+            <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+              {errorWords(rewindError).message}
+            </p>
+          ) : null}
+          <p className="q-field-note">{t("labs.rewindOffNote")}</p>
         </div>
-        {rewindError ? (
-          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-            {errorWords(rewindError).message}
-          </p>
-        ) : null}
-        <p className="q-field-note">{t("labs.rewindOffNote")}</p>
-      </div>
-      <MemoryLabsGroup />
-      <SyncLabsGroup />
-      <CompactionLabsSetting />
-      <WorkflowsLabsGroup />
-      <BrowserAgentSetting />
-      <DevicesLabsGroup />
-      <div className="q-group">
-        <h2>{t("labs.git")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.forkPrs")}</div>
-            <div className="s">{t("labs.forkPrsHint")}</div>
+      </LabsSection>
+      <LabsSection title={t("memory:labs.title")}>
+        <MemoryLabsGroup />
+        <SyncLabsGroup />
+        <CompactionLabsSetting />
+      </LabsSection>
+      <LabsSection title={t("labs.automation")}>
+        <WorkflowsLabsGroup />
+        <BrowserAgentSetting />
+        <DevicesLabsGroup />
+        <div className="q-lab">
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.managedSkills")}</div>
+              <div className="s">{t("labs.managedSkillsHint")}</div>
+            </div>
+            <div className="ctl">
+              <Switch
+                checked={skillsLabs === true}
+                aria-label={t("labs.managedSkills")}
+                disabled={skillsLabs === null || skillsLabsSaving}
+                onCheckedChange={() => void setManagedSkillsLabs(skillsLabs !== true)}
+              />
+            </div>
           </div>
-          <div className="ctl">
-            <Switch
-              checked={forkPrs === true}
-              aria-label={t("labs.forkPrs")}
-              disabled={gitLabsLoading || gitLabsSaving || forkPrs === null}
-              onCheckedChange={() => void setForkPrsEnabled(forkPrs !== true)}
-            />
-          </div>
+          {skillsError ? (
+            <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+              {errorWords(skillsError).message}
+            </p>
+          ) : null}
+          <p className="q-field-note">{t("labs.managedSkillsOffNote")}</p>
         </div>
-        {gitLabsError ? (
-          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-            {errorWords(gitLabsError).message}
-          </p>
-        ) : null}
-        <p className="q-field-note">{t("labs.forkPrsOffNote")}</p>
-      </div>
-      <div className="q-group">
-        <h2>{t("labs.skills")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.managedSkills")}</div>
-            <div className="s">{t("labs.managedSkillsHint")}</div>
+        <div className="q-lab">
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.forkPrs")}</div>
+              <div className="s">{t("labs.forkPrsHint")}</div>
+            </div>
+            <div className="ctl">
+              <Switch
+                checked={forkPrs === true}
+                aria-label={t("labs.forkPrs")}
+                disabled={gitLabsLoading || gitLabsSaving || forkPrs === null}
+                onCheckedChange={() => void setForkPrsEnabled(forkPrs !== true)}
+              />
+            </div>
           </div>
-          <div className="ctl">
-            <Switch
-              checked={skillsLabs === true}
-              aria-label={t("labs.managedSkills")}
-              disabled={skillsLabs === null || skillsLabsSaving}
-              onCheckedChange={() => void setManagedSkillsLabs(skillsLabs !== true)}
-            />
-          </div>
+          {gitLabsError ? (
+            <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+              {errorWords(gitLabsError).message}
+            </p>
+          ) : null}
+          <p className="q-field-note">{t("labs.forkPrsOffNote")}</p>
         </div>
-        {skillsError ? (
-          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-            {errorWords(skillsError).message}
-          </p>
-        ) : null}
-        <p className="q-field-note">{t("labs.managedSkillsOffNote")}</p>
-      </div>
-      <div className="q-group">
-        <h2>{t("labs.sharing")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.guestLinks")}</div>
-            <div className="s">{t("labs.guestLinksHint")}</div>
+      </LabsSection>
+      <LabsSection title={t("labs.sharing")}>
+        <div className="q-lab">
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.guestLinks")}</div>
+              <div className="s">{t("labs.guestLinksHint")}</div>
+            </div>
+            <div className="ctl">
+              <Switch
+                checked={settingsEnabled === true}
+                aria-label={t("labs.guestLinks")}
+                disabled={settingsLoading || settingsSaving || settingsEnabled === null}
+                onCheckedChange={() => void setGuestLinksEnabled(settingsEnabled !== true)}
+              />
+            </div>
           </div>
-          <div className="ctl">
-            <Switch
-              checked={settingsEnabled === true}
-              aria-label={t("labs.guestLinks")}
-              disabled={settingsLoading || settingsSaving || settingsEnabled === null}
-              onCheckedChange={() => void setGuestLinksEnabled(settingsEnabled !== true)}
-            />
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.guestSees")}</div>
+              <div className="s">{t("labs.guestSeesHint")}</div>
+            </div>
           </div>
+          {error ? (
+            <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+              {guestErrorText(error)}
+            </p>
+          ) : null}
+          <p className="q-field-note">{t("labs.guestOffNote")}</p>
         </div>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.guestSees")}</div>
-            <div className="s">{t("labs.guestSeesHint")}</div>
+        <div className="q-lab">
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("labs.outsideAgentsOAuth")}</div>
+              <div className="s">{t("labs.outsideAgentsHint")}</div>
+            </div>
+            <div className="ctl">
+              <Switch
+                checked={outsideEnabled === true}
+                aria-label={t("labs.outsideAgentsOAuth")}
+                disabled={outsideSaving || outsideEnabled === null}
+                onCheckedChange={() => void setOutsideAgentEnabled(outsideEnabled !== true)}
+              />
+            </div>
           </div>
+          {outsideError ? (
+            <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+              {outsideError.message}
+              {outsideError.hint ? ` ${outsideError.hint}` : ""}
+            </p>
+          ) : null}
+          <p className="q-field-note">{t("labs.outsideOffNote")}</p>
         </div>
-        {error ? (
-          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-            {guestErrorText(error)}
-          </p>
-        ) : null}
-        <p className="q-field-note">{t("labs.guestOffNote")}</p>
-      </div>
-      <div className="q-group">
-        <h2>{t("labs.outsideAgents")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("labs.outsideAgentsOAuth")}</div>
-            <div className="s">{t("labs.outsideAgentsHint")}</div>
-          </div>
-          <div className="ctl">
-            <Switch
-              checked={outsideEnabled === true}
-              aria-label={t("labs.outsideAgentsOAuth")}
-              disabled={outsideSaving || outsideEnabled === null}
-              onCheckedChange={() => void setOutsideAgentEnabled(outsideEnabled !== true)}
-            />
-          </div>
-        </div>
-        {outsideError ? (
-          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-            {outsideError.message}
-            {outsideError.hint ? ` ${outsideError.hint}` : ""}
-          </p>
-        ) : null}
-        <p className="q-field-note">{t("labs.outsideOffNote")}</p>
-      </div>
+      </LabsSection>
     </div>
   );
 }

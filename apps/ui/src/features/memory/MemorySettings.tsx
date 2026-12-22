@@ -73,8 +73,7 @@ export function MemoryLabsGroup() {
   if (supported === false) return null;
   const enabled = settings?.settings.enabled === true;
   return (
-    <div className="q-group">
-      <h2>{t("labs.title")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.switch")}</div>

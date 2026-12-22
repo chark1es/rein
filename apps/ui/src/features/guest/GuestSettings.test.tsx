@@ -256,7 +256,7 @@ describe("Settings → Labs", () => {
     });
     render(<GuestSettingsForm />);
     expect(await screen.findByText(/daemon unavailable/)).toBeTruthy();
-    const group = screen.getByRole("heading", { name: "Outside agents" }).closest(".q-group");
+    const group = screen.getByRole("switch", { name: /OAuth/ }).closest(".q-lab");
     expect(group?.querySelector('[role="alert"]')?.textContent).toContain("daemon unavailable");
   });
 

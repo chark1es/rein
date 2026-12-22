@@ -636,7 +636,7 @@ function ScheduleEditor({
             suggestions={timezoneOptions(timezone)}
             showLabel={t("common:showSuggestions")}
             mono
-            className="w-55"
+            className="w-80"
           />
         </div>
       </div>
@@ -756,7 +756,7 @@ function ScheduleEditor({
             onChange={pickModel}
             ariaLabel={t("sourceControl.model")}
             {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
-            className="w-60"
+            className="w-80"
             remote={remoteList}
           />
         </div>

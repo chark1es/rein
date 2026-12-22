@@ -27,8 +27,7 @@ export function CompactionLabsSetting() {
   }, []);
 
   return (
-    <div className="q-group">
-      <h2>{t("labs.compaction")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.compactionCheckpoints")}</div>

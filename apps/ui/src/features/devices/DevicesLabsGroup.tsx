@@ -39,8 +39,7 @@ export function DevicesLabsGroup() {
   const agentTools = switches?.agent_tools ?? false;
   const shown = error ?? (switches === null ? readError : null);
   return (
-    <div className="q-group">
-      <h2>{t("labs.devices")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.devicesSwitch")}</div>

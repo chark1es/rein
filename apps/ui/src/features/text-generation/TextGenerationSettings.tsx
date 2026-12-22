@@ -422,7 +422,7 @@ export function ModePicker({
   const { t } = useTranslation(["settings", "common"]);
   return (
     <SegmentedControl
-      className="phone:w-full"
+      className="q-seg-stack"
       aria-label={t("textGeneration.titleModelLabel")}
       value={value}
       onValueChange={(next) => {
@@ -430,7 +430,7 @@ export function ModePicker({
       }}
     >
       {MODES.map((mode) => (
-        <SegmentedControlItem key={mode} value={mode} className="phone:min-w-0 phone:flex-1">
+        <SegmentedControlItem key={mode} value={mode}>
           {t(`sourceControl.modes.${mode}`)}
         </SegmentedControlItem>
       ))}

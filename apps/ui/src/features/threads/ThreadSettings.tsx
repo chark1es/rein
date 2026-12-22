@@ -453,8 +453,7 @@ export function GroupByProjectSetting() {
   const { t } = useTranslation("settings");
   const settings = useThreadSettings();
   return (
-    <div className="q-group">
-      <h2>{t("labs.sidebar")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.groupByProject")}</div>
@@ -504,8 +503,7 @@ export function ThreadMovesSetting() {
     }
   }
   return (
-    <div className="q-group">
-      <h2>{t("labs.threadMovesHeading")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.threadMoves")}</div>

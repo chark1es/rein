@@ -280,14 +280,18 @@ export function PreviewTunnelSetting() {
   return (
     <div className="q-group">
       <h2>{t("access.previewTunnel.title")}</h2>
-      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
+      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12, textWrap: "pretty" }}>
         {t("access.previewTunnel.hint")}
       </p>
       <div className="q-field">
         <div className="lab" style={{ flex: 1 }}>
-          <div className="t">{t("access.previewTunnel.label")}</div>
-          <div className="s">
-            {mixed ? "" : enabled ? t("access.previewTunnel.on") : t("access.previewTunnel.off")}
+          {/* The heading already names it; the row says how it stands. */}
+          <div>
+            {mixed
+              ? t("access.previewTunnel.label")
+              : enabled
+                ? t("access.previewTunnel.on")
+                : t("access.previewTunnel.off")}
           </div>
           {setting && !scoped.canEdit ? (
             <div className="q-faint" style={{ fontSize: 12 }}>

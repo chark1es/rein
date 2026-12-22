@@ -23,8 +23,7 @@ export function WorkflowsLabsGroup() {
   if (supported === false) return null;
   const on = settings?.settings.enabled === true;
   return (
-    <div className="q-group">
-      <h2>{t("labs.automation")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.workflows")}</div>
