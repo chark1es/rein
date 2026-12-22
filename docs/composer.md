@@ -12,6 +12,25 @@ The composer auto-grows 1–6 lines, keeps drafts per thread on this device (the
 
 Nothing you add disappears without a word. A message holds at most 10 attachments: a long paste (over 2,000 characters) into a full tray lands in the box as text instead of becoming an eleventh file, and files dropped, picked or captured past the limit are named in a toast ("2 files were not attached"). A message's text can be at most about 8 MiB, the most the computer takes in one request; a longer one says it is too long and keeps the draft, so attach it as a file instead. A committed file up to 768 KiB keeps its bytes with the draft, within the tray's 1 MiB budget (files still uploading come first): the daemon sweeps unsent uploads after a day while drafts live 30 days, so a draft reopened later uploads those bytes again, on the same chip, instead of showing it as not attached. These spare copies share one 1.5 MiB budget across all drafts (the most recently changed trays keep theirs; older ones keep only the reference), any draft text or setting that would not fit in the browser's storage pushes them out first, and signing out forgets them while the drafts keep their references. A larger file, or one whose bytes did not fit, still asks to be attached again. `/btw` and `/side` clear only the draft they asked, in their own thread: switching threads while a side chat starts leaves the other thread's box alone.
 
+**Keys, as in T3 Code (ADR-180).** `↵` sends and `⇧↵` adds a line; with Settings → Chat → **Enter
+inserts a new line**, `↵` adds a line too and `⌘↵`/`Ctrl+↵` sends.
+On a touch screen the on-screen keyboard has no reliable Shift, so its `↵` always adds a line and
+the **Send** button sends; `⌘↵`/`Ctrl+↵` still sends, an open `@` or `/` menu still takes `↵`, and
+a hardware keyboard on a tablet follows the setting like a desktop's. Rein tells the two apart the way T3 does: the
+screen's primary pointer is coarse and either the key event has no `code` (what on-screen keyboards
+send) or the keyboard covers part of the viewport. `↵` that confirms an IME composition (Japanese,
+Chinese) never sends, and a blank box (spaces and new lines only, nothing attached) is never sent.
+
+**Stop sits in Send's place**, on a desktop as on a phone, while a turn runs or a wait Stop can end
+and the box is empty (no text, files or chips) with no queued message being edited: a dark circle
+with a square, named **Stop** (on a desktop its tooltip shows the `⌘.` shortcut). It stops the turn
+(`interruptThread`, as `⌘.` and `/stop` do) and keeps the caret in the box; Send comes back when the
+turn ends, the moment it ends rather than after the daemon's short exit grace, or as soon as the box
+has something in it, since `↵` then queues or steers a follow-up instead (T3's rule). `↵` in an empty
+box never sends and never stops. While the stop is on its way the button is disabled and a
+**Stopping…** line sits above the box. The thread's header no longer has a Stop of its own; when the
+thread could not be loaded, and so has no composer, its error offers Stop beside Retry.
+
 ## On a phone
 
 Inside a thread the phone's composer looks and works like T3 Code mobile's (ADR-165). It is one
@@ -36,9 +55,9 @@ ending at a line; the last message stays readable above it.
 - **Send is always there**, a filled circle that stays faint until there is something to send.
   While a turn runs it queues or steers as the follow-up setting says, and shows which. Editing a
   queued message turns it into a check that saves.
-- **Stop** takes the same place while a turn runs and the box is empty, when the thread's header
-  would offer Stop too (the computer is reachable and the turn can be stopped). It is a dark
-  circle with a square, not red: red means something failed.
+- **Stop** takes the same place while a turn runs and the box is empty, as on a desktop (see
+  [Drafts and sending](#drafts-and-sending)). It is a dark circle with a square, not red: red
+  means something failed.
 - **Hold Send** (or right-click it) while a turn runs on a harness that can steer: a small menu
   offers **Queue** and **Steer**, with the current choice marked, like the opposite chord on a
   keyboard.
@@ -212,7 +231,7 @@ A daemon that predates suggestions sends none, and Settings says to update rein 
 
 The draft looks like T3 Code's (ADR-139): "What should we build in ‹project›?" above the composer, with the project as an inline picker and "or start without a project" under it, the composer just above the middle of the view, and a row under it with the computer, **Local** or **New worktree**, **From origin** and the permission mode. In the box, attach, mention and enhance sit on the left; the stash, the model, the microphone and Start on the right. A phone puts the heading in the middle of the free space and the composer at the bottom, with **Local** or **New worktree** over it.
 
-The draft's box is the thread's composer (ADR-119): `↵` starts the thread unless Settings → Chat makes `↵` a new line (then `⌘↵` does), `@`, `/` and `#` work, `↑` on the first line recalls prompts sent in threads of the same folder on this host, a pasted or dropped file or image becomes an attachment, and `⌘S` stashes. Starting a recalled prompt starts the text on screen and leaves the draft you were writing where it was: it comes back into the box once the thread starts. Its `/` menu has the chosen harness's commands and skills (none of rein's thread actions, since there is no thread yet). A chat draft has no folder, so its `@` menu offers no files and `#` no pull requests, and each says so.
+The draft's box is the thread's composer (ADR-119): `↵` starts the thread unless Settings → Chat makes `↵` a new line (then `⌘↵` does); an on-screen keyboard's `↵` adds a line and **Start** starts it (ADR-180), `@`, `/` and `#` work, `↑` on the first line recalls prompts sent in threads of the same folder on this host, a pasted or dropped file or image becomes an attachment, and `⌘S` stashes. Starting a recalled prompt starts the text on screen and leaves the draft you were writing where it was: it comes back into the box once the thread starts. Its `/` menu has the chosen harness's commands and skills (none of rein's thread actions, since there is no thread yet). A chat draft has no folder, so its `@` menu offers no files and `#` no pull requests, and each says so.
 
 **Start in background** (`⌘⌥↵`) starts the thread without opening it: the draft empties at once for the next task and keeps its project, host, harness, workspace mode and branch, a short notice says the thread started, and a refusal puts the text, files and chips back into the draft if nothing new was typed there; if something was, the refused prompt goes onto that draft's stash and a notice says so (with a full stash it goes under the draft's text instead), so it is never lost. In a thread's composer `⌘⌥↵` does nothing. Like Start it keeps its client start id (ADR-062), so while rein stays open a lost answer is asked again rather than starting twice. Unlike Start it is not saved with the draft, which stays free for the next task: if rein is closed or reloaded before the computer answers, a thread that started still shows in the sidebar, but a refusal arriving then is not put back into the draft.
 

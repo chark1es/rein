@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import type { ThreadSummary } from "@/gen";
-import { isTurnRunning } from "./agent";
+import type { ThreadSummary, ThreadWait } from "@/gen";
+import { canStopTurn, isTurnRunning } from "./agent";
 
 function summary(overrides: Partial<ThreadSummary>): ThreadSummary {
   return {
@@ -62,5 +62,52 @@ describe("isTurnRunning", () => {
     expect(
       isTurnRunning(summary({ agent_state: "rate_limited", active_turn_id: "turn_running" })),
     ).toBe(true);
+  });
+});
+
+describe("canStopTurn", () => {
+  const reach = { stale: false, hostOnline: true };
+  const pr: ThreadWait = { kind: "pull_request", repository: "o/r", number: 42 };
+  // A finished turn the daemon still holds Working: no turn id, `done`.
+  const held = { agent_state: "done", working: true } as const;
+
+  it("offers Stop for a running turn, a rate-limited one included", () => {
+    expect(canStopTurn(summary({}), reach)).toBe(true);
+    expect(
+      canStopTurn(summary({ agent_state: "rate_limited", active_turn_id: "turn_1" }), reach),
+    ).toBe(true);
+  });
+
+  it("gives the slot back during the exit grace, where Stop would meet a conflict", () => {
+    expect(canStopTurn(summary(held), reach)).toBe(false);
+  });
+
+  it("offers Stop for a wait it can end, and not for one it cannot", () => {
+    expect(canStopTurn(summary({ ...held, waits: [pr] }), reach)).toBe(true);
+    const task: ThreadWait = {
+      kind: "task",
+      task_id: "a1",
+      task: "agent",
+      label: null,
+      until: null,
+    };
+    expect(canStopTurn(summary({ ...held, waits: [task] }), reach)).toBe(true);
+    const scheduled: ThreadWait = {
+      kind: "wakeup",
+      at: "2026-01-01T01:00:00.000Z",
+      scheduled_task_id: "st_1",
+    };
+    expect(canStopTurn(summary({ ...held, waits: [scheduled] }), reach)).toBe(false);
+    expect(canStopTurn(summary({ ...held, waits: [{ kind: "subagents", count: 2 }] }), reach)).toBe(
+      false,
+    );
+  });
+
+  it("never offers Stop it cannot deliver", () => {
+    expect(canStopTurn(summary({}), { stale: true, hostOnline: true })).toBe(false);
+    expect(canStopTurn(summary({}), { stale: false, hostOnline: false })).toBe(false);
+    expect(
+      canStopTurn(summary({ agent_state: "unreachable", active_turn_id: "turn_1" }), reach),
+    ).toBe(false);
   });
 });

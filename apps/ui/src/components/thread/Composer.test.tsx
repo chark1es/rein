@@ -13,7 +13,7 @@ import {
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { threadTrayKey } from "@/features/attachments/persistence";
-import type { MessageRole, ThreadSummary } from "@/gen";
+import type { Attachment, MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
 
 const mock = vi.hoisted(() => {
@@ -2230,7 +2230,7 @@ describe("follow-up behaviour and queued messages", () => {
   const queuedMessage = (id: string, text: string) => ({
     message_id: id,
     text,
-    attachments: [],
+    attachments: [] as Attachment[],
     queued_at: "2026-01-01T00:00:00.000Z",
     steerable: true,
     delivery_unknown: false,
@@ -2315,9 +2315,10 @@ describe("follow-up behaviour and queued messages", () => {
     render(showQueued());
     const input = textarea();
 
-    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
-
+    // The empty box's slot is Stop; text makes it Queue.
+    expect(screen.getByRole("button", { name: "Stop" }).dataset.action).toBe("stop");
     fireEvent.change(input, { target: { value: "follow up" } });
+    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(
@@ -2374,6 +2375,8 @@ describe("follow-up behaviour and queued messages", () => {
     render(
       showQueued({ turn_controls: { steer_ready: false, stopping: false, queue_held: false } }),
     );
+    // The empty box's slot is Stop (ADR-180); a reply shows what it would do.
+    fireEvent.change(textarea(), { target: { value: "into the turn" } });
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
   });
 
@@ -2382,8 +2385,8 @@ describe("follow-up behaviour and queued messages", () => {
     render(showQueued());
     const input = textarea();
 
-    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("steer");
     fireEvent.change(input, { target: { value: "into the turn" } });
+    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("steer");
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(
@@ -2418,8 +2421,8 @@ describe("follow-up behaviour and queued messages", () => {
     render(showQueued({ steer: false }));
     const input = textarea();
 
-    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     fireEvent.change(input, { target: { value: "queued" } });
+    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(
@@ -2555,8 +2558,30 @@ describe("follow-up behaviour and queued messages", () => {
     );
   });
 
-  it("saves an edit that empties the queued message, by button and by Enter", async () => {
+  it("never saves a text-only queued message emptied, which would later send nothing", async () => {
     render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+
+    fireEvent.change(input, { target: { value: "  \n " } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(save);
+    await settleSends();
+    expect(mock.editQueuedMessage).not.toHaveBeenCalled();
+  });
+
+  it("saves an edit that empties a queued message's text but keeps its files", async () => {
+    const file = {
+      id: "att_one",
+      name: "shot.png",
+      mime: "image/png",
+      size: 10,
+      local_path: "/tmp/shot.png",
+    };
+    render(showQueued({}, [{ ...queuedMessage("qm_one", "queued words"), attachments: [file] }]));
     const input = textarea();
     input.setSelectionRange(0, 0);
     fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
@@ -2567,7 +2592,7 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", []),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", [file]),
     );
   });
 
@@ -3641,7 +3666,7 @@ describe("Thread goals (ADR-144)", () => {
       queue_revision: 0,
     });
     const input = textarea();
-    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
+    expect(screen.getByRole("button", { name: "Stop" }).dataset.action).toBe("stop");
     typeInto(input, "/goal ship it");
     const send = screen.getByRole("button", {
       name: "Set the goal: stops the running turn (Enter)",
@@ -4164,7 +4189,7 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(sendSlot(steering).getAttribute("data-action")).toBe("steer");
   });
 
-  it("offers Stop only where the header would: not offline, nor while idle", () => {
+  it("offers Stop only while the computer is reachable and a turn runs: not offline, nor while idle", () => {
     const between = renderComposer(idle);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     expect(sendSlot(between).getAttribute("aria-label")).toBe("Send reply");
@@ -4282,7 +4307,8 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
 
 describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
   it("keeps its structure: tray, input, footer with the controls and Send last", () => {
-    const view = renderComposer();
+    // Between turns, so the slot is Send (a running turn's is Stop, below).
+    const view = renderComposer({ tab: "done" });
     const root = view.container.querySelector("fieldset.q-composer");
     if (!root) throw new Error("No desktop composer");
     expect(view.container.querySelector(".q-ph-pill, .q-ph-row")).toBeNull();
@@ -4307,8 +4333,204 @@ describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
     const model = footer.querySelector("[data-model-picker-trigger]") as HTMLElement;
     expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
     expect(footer.querySelector("[data-permission-trigger]")).toBeTruthy();
-    // No Stop in the desktop's send slot, even while working: the header has it.
     expect(footer.lastElementChild?.classList.contains("q-send")).toBe(true);
+  });
+});
+
+/** Lets a send that started run until it would reach the daemon. */
+async function settleSends(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe("Stop in Send's place on a desktop, as in T3 Code", () => {
+  it("is disabled and says Stopping… while the stop is on its way", () => {
+    const view = renderComposer({
+      tab: "working",
+      agent_state: "thinking",
+      active_turn_id: "turn_1",
+      turn_controls: { stopping: true, queue_held: true, steer_ready: false },
+    });
+    const slot = view.container.querySelector(".q-comp-f > .q-send") as HTMLButtonElement;
+    expect(slot.getAttribute("data-action")).toBe("stop");
+    expect(slot.disabled).toBe(true);
+    expect(slot.getAttribute("aria-label")).toBe("Stopping…");
+    expect(screen.getByText("Stopping…")).toBeTruthy();
+  });
+
+  const runningTurn: Partial<ThreadSummary> = {
+    agent_state: "thinking",
+    active_turn_id: "turn_running",
+    steer: true,
+  };
+
+  /** The footer's last button: Send, or Stop while a turn runs and the box is empty. */
+  function sendSlot(view: ReturnType<typeof render>): HTMLButtonElement {
+    const button = view.container.querySelector<HTMLButtonElement>(".q-comp-f > .q-send");
+    if (!button) throw new Error("No send slot");
+    return button;
+  }
+
+  it("stops the running turn from the send slot, with nothing above the box", () => {
+    const view = renderComposer(runningTurn);
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(stop).toBe(sendSlot(view));
+    expect(stop.dataset.action).toBe("stop");
+    expect(stop.title.startsWith("Stop")).toBe(true);
+    // The only Stop is the slot's.
+    expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
+    // Pressing it leaves the caret in the box, as in T3.
+    const press = createEvent.pointerDown(stop);
+    fireEvent(stop, press);
+    expect(press.defaultPrevented).toBe(true);
+    fireEvent.click(stop);
+    expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("gives the slot back to Send as soon as the turn ends, not after the exit grace", () => {
+    // The daemon still says `working` for two seconds after a turn ends;
+    // nothing is left to stop then.
+    const view = renderComposer({ agent_state: "done", working: true });
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("aria-label")).toBe("Send reply");
+  });
+
+  it("is Queue with text, Stop again when the box empties, and Send once the turn ends", () => {
+    const view = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "also check the docs" } });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).dataset.action).toBe("queue");
+    fireEvent.change(textarea(), { target: { value: "   " } });
+    expect(sendSlot(view).dataset.action).toBe("stop");
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, tab: "done" }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("aria-label")).toBe("Send reply");
+  });
+
+  it("never stops or sends on Enter in an empty or blank box while a turn runs", async () => {
+    renderComposer(runningTurn);
+    const input = textarea();
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    fireEvent.change(input, { target: { value: "  \n " } });
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    await settleSends();
+    expect(mock.interruptThread).not.toHaveBeenCalled();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("Enter and Shift+Enter like T3 Code", () => {
+  const idle: Partial<ThreadSummary> = { agent_state: "idle", tab: "done" };
+
+  /** A phone or tablet: the main pointer is a finger. */
+  function stubTouchPointer(): void {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(pointer: coarse)",
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    }));
+  }
+
+  it("sends on Enter and keeps Shift+Enter a newline on a desktop", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line" } });
+    const shiftEnter = createEvent.keyDown(input, { key: "Enter", code: "Enter", shiftKey: true });
+    fireEvent(input, shiftEnter);
+    expect(shiftEnter.defaultPrevented).toBe(false);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "first line", [], expect.anything()),
+    );
+  });
+
+  it("never sends a blank box", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: " \n\t " } });
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("lets an IME's Enter confirm the composition instead of sending", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "にほんご" } });
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", isComposing: true });
+    // Safari: the confirming key arrives after compositionend, as keyCode 229.
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", keyCode: 229 });
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("にほんご");
+  });
+
+  it("makes an on-screen keyboard's Enter a newline on a touch device; Send sends", async () => {
+    stubTouchPointer();
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "one" } });
+    // An on-screen key has no physical code.
+    const enter = createEvent.keyDown(input, { key: "Enter", code: "" });
+    fireEvent(input, enter);
+    expect(enter.defaultPrevented).toBe(false);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    // A keyboard that does report a code is still caught while it covers the window.
+    vi.stubGlobal("visualViewport", { height: 300, scale: 1 });
+    const covered = createEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    fireEvent(input, covered);
+    expect(covered.defaultPrevented).toBe(false);
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "one", [], expect.anything()),
+    );
+  });
+
+  it("lets an on-screen keyboard's Enter pick a menu row, and Cmd/Ctrl+Enter still send", async () => {
+    stubTouchPointer();
+    renderComposer(idle);
+    const input = textarea();
+    typeInto(input, "@read");
+    await waitFor(() => expect(option(/README\.md/)).not.toBeNull(), { timeout: 1_000 });
+    fireEvent.keyDown(input, { key: "Enter", code: "" });
+    runAnimationFrames();
+    expect(input.value).toBe("@README.md ");
+
+    fireEvent.change(input, { target: { value: "go" } });
+    fireEvent.keyDown(input, { key: "Enter", code: "", ctrlKey: true });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "go", [], expect.anything()),
+    );
+  });
+
+  it("still sends on a tablet's hardware Enter", async () => {
+    stubTouchPointer();
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "from the keyboard case" } });
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "from the keyboard case",
+        [],
+        expect.anything(),
+      ),
+    );
   });
 });

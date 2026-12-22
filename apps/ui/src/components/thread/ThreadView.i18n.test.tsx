@@ -155,7 +155,8 @@ describe("the thread view in another language", () => {
       />,
     );
 
-    expect(screen.getByRole("button", { name: "Detener" })).toBeTruthy();
+    // Stop is the composer's (in Send's place), no longer the header's.
+    expect(screen.queryByRole("button", { name: "Detener" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Hilo" })).toBeTruthy();
     expect(screen.getByText("Pensando")).toBeTruthy();
     const trigger = screen.getByRole("button", { name: "Acciones del hilo" });

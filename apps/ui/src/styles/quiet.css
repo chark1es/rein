@@ -1576,23 +1576,6 @@ body {
     white-space: nowrap;
   }
 }
-/* With its label gone, Stop is a square icon button like its neighbours. */
-@container q-head (max-width: 979px) {
-  .q-th-actions .q-th-stop .q-clabel {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .q-th-actions .q-th-stop {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
-}
 /* Once every label is gone, a very narrow header tightens its gaps so the
    breadcrumb keeps the model after the harness. */
 @container q-head (max-width: 640px) {
@@ -3834,6 +3817,17 @@ dl.q-tool-io-in {
 }
 .q-send[disabled] {
   cursor: not-allowed;
+}
+/* Stop takes Send's place while a turn runs: a filled disc with a solid
+   square, like T3 Code's, so it never reads as a disabled Send. */
+.q-send.q-stop {
+  background: var(--fg);
+  color: var(--bg);
+}
+.q-send > .q-stop-icon {
+  width: 10px;
+  height: 10px;
+  fill: currentColor;
 }
 /* Runs on the composer's content edges: its text column on the left and its
    send button's edge on the right. */

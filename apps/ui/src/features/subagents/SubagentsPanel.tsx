@@ -536,6 +536,8 @@ export function FollowUp({ view }: { view: SubagentView }) {
         disabled={sending}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
+          // An IME's confirming Enter (Safari: keyCode 229) never submits.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void send();

@@ -745,13 +745,13 @@
   .q-ph-tools .q-send.ready::before {
     background: var(--accent);
   }
-  .q-ph-tools .q-ph-stop {
+  .q-ph-tools .q-stop {
     color: var(--bg);
   }
-  .q-ph-tools .q-ph-stop::before {
+  .q-ph-tools .q-stop::before {
     background: var(--fg);
   }
-  .q-ph-tools .q-ph-stop > svg {
+  .q-ph-tools .q-stop > svg {
     width: 12px;
     height: 12px;
     fill: currentColor;

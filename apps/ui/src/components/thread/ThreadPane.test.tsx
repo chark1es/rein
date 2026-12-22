@@ -407,3 +407,40 @@ describe("ThreadPane footer under the composer", () => {
     expect(container.querySelector(".q-dock .q-ctx-foot")).toBeNull();
   });
 });
+
+describe("ThreadPane when the thread could not be loaded", () => {
+  const summary = mock.state.threads.thread_ui;
+  const log = mock.state.logs.thread_ui;
+  afterEach(() => {
+    mock.state.threads.thread_ui = summary;
+    mock.state.logs.thread_ui = log;
+    mock.state.threadErrors = {};
+    mock.interruptThread.mockReset();
+  });
+
+  it("offers Stop beside Retry while a turn still runs, since no composer is drawn", () => {
+    mock.state.threads.thread_ui = {
+      ...summary,
+      agent_state: "thinking",
+      active_turn_id: "turn_running",
+    } as typeof summary;
+    mock.state.logs.thread_ui = { ...log, loaded: false, loading: false };
+    (mock.state.threadErrors as Record<string, unknown>) = {
+      thread_ui: { code: "timeout", message: "The computer did not answer." },
+    };
+    render(<ThreadPane threadId="thread_ui" />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(mock.interruptThread).toHaveBeenCalledWith("thread_ui");
+  });
+
+  it("offers no Stop when nothing runs", () => {
+    mock.state.logs.thread_ui = { ...log, loaded: false, loading: false };
+    (mock.state.threadErrors as Record<string, unknown>) = {
+      thread_ui: { code: "timeout", message: "The computer did not answer." },
+    };
+    render(<ThreadPane threadId="thread_ui" />);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+});

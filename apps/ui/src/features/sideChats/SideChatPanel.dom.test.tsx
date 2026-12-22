@@ -232,6 +232,55 @@ describe("the Side chat tab", () => {
     expect(toasts.pushToast).toHaveBeenCalled();
   });
 
+  it("sends on Enter only from a hardware keyboard, never on an IME's or on-screen Enter", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+    const field = screen.getByRole("textbox", { name: "Reply in the side chat" });
+    // `/btw` here is refused with a notice, which shows that a send ran.
+    fireEvent.change(field, { target: { value: "/btw deeper?" } });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", keyCode: 229 });
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" }));
+    try {
+      fireEvent.keyDown(field, { key: "Enter", code: "" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    expect(toasts.pushToast).toHaveBeenCalled();
+  });
+
+  it("sends on an on-screen keyboard's Ctrl+Enter, so the page's approve chord never sees it", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+    const field = screen.getByRole("textbox", { name: "Reply in the side chat" });
+    fireEvent.change(field, { target: { value: "/btw deeper?" } });
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" }));
+    let sent: boolean;
+    try {
+      sent = !fireEvent.keyDown(field, { key: "Enter", code: "", ctrlKey: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    // Handled here (default prevented), not left for a window shortcut.
+    expect(sent).toBe(true);
+    expect(toasts.pushToast).toHaveBeenCalled();
+  });
+
   it("records an answer that lands while it shows as seen", () => {
     const parent = summary();
     const side = summary({
@@ -295,6 +344,22 @@ describe("the Side chat tab", () => {
         "what does the retry flag do?",
       ),
     );
+  });
+
+  it("asks on Ctrl+Enter, never on an IME's confirming Ctrl+Enter", async () => {
+    const parent = summary();
+    seed([parent], { parent: parentTurns });
+    render(<SideChatPanel thread={parent} />);
+    const field = screen.getByRole("textbox", { name: "Ask" });
+    fireEvent.change(field, { target: { value: "what does the retry flag do?" } });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", ctrlKey: true, isComposing: true });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", ctrlKey: true, keyCode: 229 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(extras.startSideChat).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", ctrlKey: true });
+    await vi.waitFor(() => expect(extras.startSideChat).toHaveBeenCalled());
   });
 
   it("asks before the thread's transcript has loaded, letting the daemon pick the turn", async () => {

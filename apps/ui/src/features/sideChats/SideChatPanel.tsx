@@ -28,6 +28,7 @@ import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { isUnread } from "@/lib/inbox";
+import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import type { StreamTurn, ToolItem } from "@/lib/store/projection";
 import { pushToast } from "@/lib/toast";
@@ -151,6 +152,8 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
         disabled={reason !== null || busy}
         onChange={(event) => setQuestion(event.currentTarget.value)}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+          // An IME's confirming Enter (Safari: keyCode 229) never submits.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
@@ -263,7 +266,17 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
           className="min-h-10"
           onChange={(event) => setReply(event.currentTarget.value)}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            // The composer's Enter rules: an IME's confirming Enter (Safari
+            // sends it as keyCode 229) and an on-screen keyboard's plain
+            // Enter never send; the button does. Cmd/Ctrl+Enter always sends,
+            // so it never reaches the page's approve shortcut.
+            if (
+              event.key === "Enter" &&
+              !event.shiftKey &&
+              !event.nativeEvent.isComposing &&
+              event.keyCode !== 229 &&
+              (event.metaKey || event.ctrlKey || !isSoftwareKeyboardEnter(event))
+            ) {
               event.preventDefault();
               void send();
             }

@@ -7,7 +7,6 @@ import {
   MoreHorizontalIcon,
   PanelRightIcon,
   PencilIcon,
-  SquareIcon,
   TerminalIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -43,7 +42,7 @@ import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
-import { canStopTurn, glyphForThread, isTurnRunning } from "@/lib/agent";
+import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
@@ -53,7 +52,6 @@ import { useShortcutTitle } from "@/lib/keybindings";
 import { threadUrl } from "@/lib/router";
 import {
   forkThread,
-  interruptThread,
   panelFits,
   pushToast,
   setView,
@@ -162,12 +160,10 @@ export function ThreadHeader({
   const [renaming, setRenaming] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
   const hostOnline = host?.online ?? false;
-  // Stop applies while a turn runs, including one waiting on an approval,
-  // which T3's Working predicate leaves out (the hand is raised).
+  // Busy while a turn runs, including one waiting on an approval, which T3's
+  // Working predicate leaves out (the hand is raised): it decides whether an
+  // offline or stale host reads as a problem below.
   const working = isWorking(summary) || isTurnRunning(summary);
-  const pendingStop = useApp((state) => state.pendingActions?.[summary.thread_id] === "interrupt");
-  const stopping = pendingStop || summary.turn_controls?.stopping;
-  const stopLabel = stopping ? t("header.stopping") : t("header.stop");
   const turns = useApp((state) => state.logs[summary.thread_id]?.turns ?? NO_TURNS);
   const forkTurn = latestForkableTurn(turns);
   const project = useThreadProject(summary);
@@ -381,26 +377,7 @@ export function ThreadHeader({
 
       <div className="q-th-actions">
         {gitActions(summary.agent_state !== "awaiting_approval")}
-        {canStopTurn(summary, { stale, hostOnline }) ? (
-          <Tip label={stopLabel} command="turn.interrupt">
-            <button
-              type="button"
-              className="q-btn secondary q-th-stop"
-              // aria-disabled, not disabled: the tooltip still reaches a
-              // keyboard user while the stop is in flight.
-              aria-disabled={stopping || undefined}
-              aria-label={stopLabel}
-              onClick={() => {
-                if (stopping) return;
-                void interruptThread(summary.thread_id);
-              }}
-            >
-              <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              <span className="q-clabel">{stopLabel}</span>
-            </button>
-          </Tip>
-        ) : null}
-
+        {/* Stop lives in the composer, in Send's place (Composer.tsx). */}
         <ProjectActionsMenu summary={summary} />
         {threadMenu}
         <span className="q-vsep" />

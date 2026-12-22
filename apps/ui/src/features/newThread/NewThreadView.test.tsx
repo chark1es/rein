@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
@@ -3635,6 +3644,31 @@ describe("NewThreadView drafts", () => {
       fireEvent.keyDown(textarea(), { key: "Enter" });
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "build it" });
+    });
+
+    it("makes an on-screen keyboard's Enter a newline, not a start", async () => {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query === "(pointer: coarse)",
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => false,
+      }));
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      const enter = createEvent.keyDown(textarea(), { key: "Enter", code: "" });
+      fireEvent(textarea(), enter);
+      await act(async () => undefined);
+      try {
+        expect(enter.defaultPrevented).toBe(false);
+        expect(mock.createThread).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it("starts only on Cmd/Ctrl+Enter when Enter makes a new line", async () => {
