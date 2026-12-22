@@ -203,7 +203,7 @@ body {
   gap: 6px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: 8px;
   font-weight: 500;
   font-size: 13px;
   white-space: nowrap;
@@ -267,6 +267,13 @@ body {
 .q-btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
+}
+/* A primary that cannot be pressed is neutral, not a faded blue. */
+.q-btn.primary[disabled],
+.q-btn.primary[aria-disabled="true"] {
+  background: var(--fill);
+  color: var(--fg-3);
+  opacity: 1;
 }
 .q-btn > [data-slot="kbd"],
 .q-btn > [data-slot="kbd-group"] {
@@ -376,7 +383,7 @@ body {
 
 .q-input {
   height: 28px;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 0 10px;
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--input);
@@ -400,7 +407,7 @@ body {
 .q-check {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: 5px;
   box-shadow: inset 0 0 0 1px var(--input);
   display: inline-grid;
   place-items: center;
@@ -411,6 +418,16 @@ body {
 .q-check.on {
   background: var(--accent);
   box-shadow: none;
+}
+.q-check > svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 3;
+}
+@media (hover: hover) {
+  label:hover .q-check:not(.on) {
+    box-shadow: inset 0 0 0 1px var(--input-hover);
+  }
 }
 
 .q-badge {
@@ -566,11 +583,11 @@ body {
   border-radius: 6px;
   flex-shrink: 0;
 }
-/* Same footprint as the Switch control (h-4.5 w-8, fully rounded). */
+/* Same footprint as the Switch control (h-5 w-9, fully rounded). */
 .q-skel-switch {
-  width: 32px;
-  height: 18px;
-  border-radius: 9px;
+  width: 36px;
+  height: 20px;
+  border-radius: 10px;
 }
 /* A diff that is still loading: gutter and code bars at the hunk's line height. */
 .q-hunk-skel {
@@ -6720,9 +6737,14 @@ dl.q-tool-io-in {
   margin: 0 auto;
   padding: 20px 32px 0;
 }
-.q-scope-bar > .row,
+.q-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 16px;
+}
 .q-scope-bar > .q-scope-note {
-  max-width: var(--container-form);
+  margin: 0;
 }
 .q-scope-bar > .row {
   display: flex;
@@ -6744,28 +6766,52 @@ dl.q-tool-io-in {
 .q-scope-bar + .q-form {
   padding-top: 16px;
 }
-/* A computer's own contents under All computers (ADR-159): one section per
-   connected computer, headed by its face and name, between the page title
-   and the page's own groups. */
+/* A computer's own contents under All computers (ADR-159): one row per
+   connected computer, its face and name, that folds its contents. The
+   computer in front starts open. */
 .q-scope-section {
-  margin-top: 28px;
-}
-.q-scope-section + .q-scope-section {
-  margin-top: 36px;
-  padding-top: 28px;
   border-top: 1px solid var(--line);
 }
+.q-scope-section:last-of-type {
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 32px;
+}
 .q-scope-section-h {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-scope-section-h > button {
   display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  margin: 0 0 4px;
-  font-size: 15px;
-  line-height: 22px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--fg-1);
+  padding: 0 2px;
+  text-align: start;
+}
+.q-scope-section-h > button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.q-disclosure-chev {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--fg-3);
+  transition: transform var(--duration-micro) var(--ease-enter);
+}
+[aria-expanded="true"] > .q-disclosure-chev {
+  transform: rotate(90deg);
+}
+.q-scope-section-body {
+  padding: 4px 0 20px;
+}
+.q-scope-section-body > .q-group:last-child {
+  margin-bottom: 0;
 }
 /* A per-computer section's own actions (New task, Refresh), at its top right. */
 .q-scope-actions {
@@ -6792,7 +6838,7 @@ dl.q-tool-io-in {
 }
 .q-form .lead {
   color: var(--fg-2);
-  margin: 0 0 32px;
+  margin: 0 0 28px;
   font-size: 13px;
   max-width: 62ch;
   line-height: 20px;
@@ -6808,7 +6854,7 @@ dl.q-tool-io-in {
   min-width: 0;
 }
 .q-group {
-  margin-bottom: 36px;
+  margin-bottom: 32px;
 }
 /* A form opened inside a group (the ACP agent editor) sits apart from the list above it. */
 .q-group > .q-group {
@@ -6897,13 +6943,6 @@ dl.q-tool-io-in {
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-/* A row's "opens" chevron hangs in the page gutter, so the row's last control
-   lines up with the column edge like the table rows above it. */
-@media (min-width: 640px) {
-  .q-li-chev {
-    margin-right: -26px;
-  }
 }
 .q-secret {
   display: inline-flex;

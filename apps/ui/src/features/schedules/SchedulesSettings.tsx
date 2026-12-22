@@ -324,11 +324,8 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
     }
   };
   return (
-    <div className="q-group">
-      <div className="q-group-head">
-        <h2>{t("schedules.webhook.title")}</h2>
-      </div>
-      <div className="q-field">
+    <>
+      <div className="q-field q-field-auto">
         <div className="lab">
           <div className="t">{t("schedules.webhook.path")}</div>
           <div className="s">
@@ -338,6 +335,11 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
                 ? t("schedules.webhook.secret")
                 : t("schedules.webhook.none")}
           </div>
+          {revealError ? (
+            <div className="s" role="alert">
+              {revealError}
+            </div>
+          ) : null}
         </div>
         <div className="ctl">
           <span className="q-mono q-muted" title={path ?? undefined} style={{ maxWidth: 360 }}>
@@ -379,11 +381,6 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
           </button>
         </div>
       </div>
-      {revealError ? (
-        <p className="q-muted" role="alert">
-          {revealError}
-        </p>
-      ) : null}
       <div className="q-field q-field-block">
         <div className="lab">
           <div className="t">{t("schedules.webhook.placeholders")}</div>
@@ -400,8 +397,12 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
           ))}
         </div>
       </div>
-      <p className="q-muted">{t("schedules.webhook.tunnel")}</p>
-    </div>
+      <div className="q-field">
+        <div className="lab">
+          <div className="s">{t("schedules.webhook.tunnel")}</div>
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -809,17 +810,16 @@ function ScheduleEditor({
         </div>
       </div>
 
-      {Object.keys(errors).length > 0 ? (
-        <p className="q-muted" role="alert">
-          {t("schedules.editor.fixFields")}
-        </p>
-      ) : null}
-      {saveError ? (
-        <p role="alert" style={{ color: "var(--danger)" }}>
-          {saveError}
-        </p>
-      ) : null}
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
+      <div className="q-savebar">
+        {saveError ? (
+          <span className="note err" role="alert">
+            {saveError}
+          </span>
+        ) : Object.keys(errors).length > 0 ? (
+          <span className="note" role="alert">
+            {t("schedules.editor.fixFields")}
+          </span>
+        ) : null}
         <button type="button" className="q-btn ghost" onClick={onClose}>
           {t("common:cancel")}
         </button>
@@ -913,8 +913,8 @@ function TaskRow({
     setRunning(false);
   };
   return (
-    <div className="q-field">
-      <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
+    <div className="q-field q-field-auto">
+      <div className="lab">
         <div className="t">{task.name}</div>
         <div className="s">
           {describeSchedule(task.schedule)} · {describeDestination(task.destination)} ·{" "}
@@ -930,7 +930,7 @@ function TaskRow({
           </div>
         ) : null}
       </div>
-      <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+      <div className="ctl q-task-acts">
         <Switch
           checked={task.enabled}
           aria-label={

@@ -70,14 +70,14 @@ function WorktreeRow({
   const { t } = useTranslation(["settings", "common"]);
   const title = worktreeTitle(row);
   return (
-    <div className="q-field">
-      <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
+    <div className="q-field q-field-auto">
+      <div className="lab">
         <div className="t q-mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
           {title}
         </div>
         <div className="s">{worktreeSubline(row)}</div>
       </div>
-      <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+      <div className="ctl">
         <MiddlePath path={row.path} />
         {action ? (
           <button

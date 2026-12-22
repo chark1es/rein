@@ -861,6 +861,8 @@ export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
 export async function actOnDisabledSkill(
   entryId: string,
   action: SkillDisabledAction,
+  /** A batch reports refusals together, instead of one toast each. */
+  onError?: (error: ProtoError) => void,
 ): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
@@ -880,6 +882,10 @@ export async function actOnDisabledSkill(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (onError) {
+      onError(proto);
+      return false;
+    }
     pushToast({
       title: i18n.t(`shell:skills.disabledFailed.${action}`, { name }),
       description: joinSentences([proto.message, proto.hint]),

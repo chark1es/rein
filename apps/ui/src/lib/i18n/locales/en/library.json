@@ -306,7 +306,20 @@
       "deleteLinkBody": "This removes the link that was at {{path}}. The folder it pointed to is kept.",
       "deleteConfirm": "Delete",
       "imported": "In rein as {{name}}. This original is kept until you delete it.",
-      "incomplete": "The copy here is complete, but part of the original could not be removed from {{path}}."
+      "incomplete": "The copy here is complete, but part of the original could not be removed from {{path}}.",
+      "bulk": {
+        "all": "Select all moved-aside skills",
+        "imported_one": "{{count, number}} brought in",
+        "imported_other": "{{count, number}} brought in",
+        "restored_one": "{{count, number}} restored",
+        "restored_other": "{{count, number}} restored",
+        "deleted_one": "{{count, number}} deleted",
+        "deleted_other": "{{count, number}} deleted",
+        "confirm_one": "Delete {{count, number}} moved-aside skill?",
+        "confirm_other": "Delete {{count, number}} moved-aside skills?",
+        "deleteBody": "This deletes what was moved aside for {{names}}. It can't be undone.",
+        "linkNote": "Where it was a link, only the link is removed; the folder it pointed to is kept."
+      }
     },
     "summary_one": "{{count, number}} skill · for {{harnesses}}",
     "summary_other": "{{count, number}} skills · for {{harnesses}}",

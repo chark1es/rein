@@ -443,7 +443,6 @@
       "save": "Save task"
     },
     "webhook": {
-      "title": "Webhook",
       "path": "URL path",
       "saveFirst": "Save the task to create its URL.",
       "secret": "Anyone with this path can start a run. Rotate it if it leaks.",

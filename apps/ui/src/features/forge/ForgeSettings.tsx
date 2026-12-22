@@ -509,41 +509,46 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
     <div className="q-group">
       <h2>{t("forges.device.title")}</h2>
       {flow ? (
-        <>
-          <p className="desc">
-            <Trans
-              t={t}
-              i18nKey="forges.device.enterCode"
-              count={Math.ceil(flow.expires_in / 60)}
-              values={{ uri: flow.verification_uri }}
-              components={{
-                link: (
-                  // biome-ignore lint/a11y/useAnchorContent: Trans fills the link with the URI
-                  <a
-                    className="q-accent"
-                    href={flow.verification_uri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  />
-                ),
-              }}
-            />
-          </p>
-          <div className="q-code-big mt-1 mx-0 mb-2.5">{flow.user_code}</div>
-          <div className="flex gap-1.5 items-center">
-            <span className="q-faint" style={{ fontSize: 12 }}>
-              <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
+        <div className="q-field q-field-auto">
+          <div className="lab">
+            <div className="s">
+              <Trans
+                t={t}
+                i18nKey="forges.device.enterCode"
+                count={Math.ceil(flow.expires_in / 60)}
+                values={{ uri: flow.verification_uri }}
+                components={{
+                  link: (
+                    // biome-ignore lint/a11y/useAnchorContent: Trans fills the link with the URI
+                    <a
+                      className="q-accent"
+                      href={flow.verification_uri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    />
+                  ),
+                }}
+              />
+            </div>
+            <div className="s flex items-center gap-1.5">
+              <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("forges.device.waiting")}
-            </span>
-            <button type="button" className="q-btn ghost" onClick={() => setFlow(null)}>
+            </div>
+          </div>
+          <div className="ctl">
+            <span className="q-code-big mr-2">{flow.user_code}</span>
+            <button type="button" className="q-btn secondary" onClick={() => setFlow(null)}>
               {t("forges.device.stop")}
             </button>
           </div>
-        </>
+        </div>
       ) : (
-        <>
-          <p className="desc">{t("forges.device.hint")}</p>
-          <div className="flex gap-2 items-center">
+        <div className="q-field q-field-auto">
+          <div className="lab">
+            <div className="s">{t("forges.device.hint")}</div>
+            {status ? <div className="s q-warn">{status}</div> : null}
+          </div>
+          <div className="ctl">
             <button
               type="button"
               className="q-btn secondary"
@@ -552,9 +557,8 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
             >
               {busy ? t("forges.device.starting") : t("forges.device.start")}
             </button>
-            {status ? <span className="q-warn text-xs">{status}</span> : null}
           </div>
-        </>
+        </div>
       )}
     </div>
   );
@@ -735,30 +739,34 @@ function ComputerForges({ computer }: { computer: string }) {
 
       <div className="q-group">
         <h2>{t("forges.import.title")}</h2>
-        <p className="desc">
-          <Trans
-            t={t}
-            i18nKey="forges.import.hint"
-            components={{ code: <span className="q-mono" /> }}
-          />
-        </p>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            className="q-btn secondary"
-            disabled={importing}
-            onClick={() => setImportForge("github")}
-          >
-            {t("forges.import.fromGh")}
-          </button>
-          <button
-            type="button"
-            className="q-btn secondary"
-            disabled={importing}
-            onClick={() => setImportForge("gitlab")}
-          >
-            {t("forges.import.fromGlab")}
-          </button>
+        <div className="q-field q-field-auto">
+          <div className="lab">
+            <div className="s">
+              <Trans
+                t={t}
+                i18nKey="forges.import.hint"
+                components={{ code: <span className="q-mono" /> }}
+              />
+            </div>
+          </div>
+          <div className="ctl">
+            <button
+              type="button"
+              className="q-btn secondary"
+              disabled={importing}
+              onClick={() => setImportForge("github")}
+            >
+              {t("forges.import.fromGh")}
+            </button>
+            <button
+              type="button"
+              className="q-btn secondary"
+              disabled={importing}
+              onClick={() => setImportForge("gitlab")}
+            >
+              {t("forges.import.fromGlab")}
+            </button>
+          </div>
         </div>
       </div>
 

@@ -25,7 +25,8 @@ function Radio({ className, ...props }: RadioProps) {
       className={cn(
         "hit-area relative inline-grid size-4 shrink-0 cursor-default place-items-center rounded-full bg-card shadow-[inset_0_0_0_1px_var(--input)]",
         "transition-[background-color,box-shadow] duration-micro ease-enter",
-        "data-checked:bg-primary data-checked:shadow-none",
+        "hover:shadow-[inset_0_0_0_1px_var(--input-hover)]",
+        "data-checked:bg-primary data-checked:shadow-none data-checked:hover:shadow-none",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
         "data-disabled:opacity-45",
         className,

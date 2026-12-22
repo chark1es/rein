@@ -1,3 +1,4 @@
+import "@/styles/settings.css";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -428,7 +429,7 @@ export function StartupSettings() {
         </div>
       </div>
       {error ? (
-        <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+        <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
           {error}
         </p>
       ) : null}
@@ -796,19 +797,19 @@ function NotificationsForm() {
             </div>
           ))}
           {hostOffline.kind === "no-links" || hostOffline.kind === "relay-too-old" ? (
-            <p className="s q-muted">
+            <p className="q-field-note q-muted">
               {hostOffline.kind === "relay-too-old"
                 ? t("notifications.relayTooOld")
                 : t("notifications.noLinks")}
             </p>
           ) : null}
           {channel.kind === "browser" && pageUnavailable ? (
-            <p className="s q-muted" role="status">
+            <p className="q-field-note q-muted" role="status">
               {t("notifications.pageUnavailable")}
             </p>
           ) : null}
           {error ? (
-            <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+            <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
               {error}
             </p>
           ) : null}
@@ -845,9 +846,9 @@ function NotificationsForm() {
             />
           </div>
         </div>
-        <p className="s q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
+        <p className="q-field-note q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
         {agentAlerts.error ? (
-          <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+          <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
             {agentAlerts.error}
           </p>
         ) : null}
@@ -910,17 +911,17 @@ function NotificationsForm() {
               </div>
             ) : null}
             {liveShell && !deviceLiveUpdatesUsable(device) ? (
-              <p className="s q-muted">{t("notifications.liveUpdatesNeedDevice")}</p>
+              <p className="q-field-note q-muted">{t("notifications.liveUpdatesNeedDevice")}</p>
             ) : null}
             {device?.permission === "denied" ? (
-              <p className="s q-muted">{t("notifications.deviceBlocked")}</p>
+              <p className="q-field-note q-muted">{t("notifications.deviceBlocked")}</p>
             ) : null}
             {device?.available === false ? (
-              <p className="s q-muted">{t("notifications.buildCannotReceive")}</p>
+              <p className="q-field-note q-muted">{t("notifications.buildCannotReceive")}</p>
             ) : null}
-            {availabilityNote ? <p className="s q-muted">{availabilityNote}</p> : null}
+            {availabilityNote ? <p className="q-field-note q-muted">{availabilityNote}</p> : null}
             {device?.error ? (
-              <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+              <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
                 {device.error}
               </p>
             ) : null}

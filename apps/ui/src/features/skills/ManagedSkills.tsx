@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogBody,
@@ -22,6 +23,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tooltip";
 import type {
+  ProtoError,
   SkillDisabledEntry,
   SkillForeignEntry,
   SkillManagedAction,
@@ -31,9 +33,18 @@ import type {
 import { useIsPhone } from "@/hooks/use-media-query";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
+import { joinSentences } from "@/lib/i18n/sentences";
+import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { SkillRowsSkeleton } from "./SkillDialogs";
-import { actOnDisabledSkill, previewManagedSkills, setSkillsManaged, useSkills } from "./store";
+import { BulkErrors, checkStyle, NAME_LIMIT, toggleRows, useEscapeClears } from "./selection";
+import {
+  actOnDisabledSkill,
+  getSkillsState,
+  previewManagedSkills,
+  setSkillsManaged,
+  useSkills,
+} from "./store";
 
 /** A stable empty list, so the store selector does not change on every read. */
 const NONE_DISABLED: SkillDisabledEntry[] = [];
@@ -348,63 +359,124 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
   );
 }
 
-function DisabledRow({ entry, managed }: { entry: SkillDisabledEntry; managed: boolean }) {
+type DisabledAction = "import" | "restore" | "delete";
+
+/** What each row can do: a brought-in original can only be deleted, and in
+ * managed mode nothing goes back to a harness folder. */
+function allows(entry: SkillDisabledEntry, action: DisabledAction, managed: boolean): boolean {
+  if (action === "delete") return true;
+  if (entry.imported_as) return false;
+  return action === "import" || !managed;
+}
+
+const doneKey = {
+  import: "skills.disabled.bulk.imported",
+  restore: "skills.disabled.bulk.restored",
+  delete: "skills.disabled.bulk.deleted",
+} as const;
+
+function DisabledRow({
+  entry,
+  managed,
+  isPhone,
+  selecting,
+  selected,
+  busy: listBusy,
+  onSelect,
+}: {
+  entry: SkillDisabledEntry;
+  managed: boolean;
+  isPhone: boolean;
+  selecting: boolean;
+  selected: boolean;
+  busy: boolean;
+  onSelect: (range: boolean) => void;
+}) {
   const { t } = useTranslation(["library", "common"]);
-  const isPhone = useIsPhone();
-  const [busy, setBusy] = useState(false);
+  const [rowBusy, setRowBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const run = (action: "restore" | "import" | "delete") => {
-    setBusy(true);
-    void actOnDisabledSkill(entry.id, action).finally(() => setBusy(false));
+  const busy = rowBusy || listBusy;
+  const picking = isPhone && selecting;
+  const run = (action: DisabledAction) => {
+    setRowBusy(true);
+    void actOnDisabledSkill(entry.id, action).finally(() => setRowBusy(false));
   };
-  return (
-    <div className="q-li" style={{ flexWrap: isPhone ? "wrap" : undefined }}>
-      <div className="grow">
-        <div className="t flex min-w-0 items-center gap-1.5">
-          <span className="truncate">{entry.name}</span>
-          {entry.link ? (
-            <Link2Icon
-              className="q-icon s14 q-faint shrink-0"
-              aria-label={t("skills.review.link")}
-            />
-          ) : null}
+  const about = (
+    <>
+      <div className="t flex min-w-0 items-center gap-1.5">
+        <span className="truncate">{entry.name}</span>
+        {entry.link ? (
+          <Link2Icon className="q-icon s14 q-faint shrink-0" aria-label={t("skills.review.link")} />
+        ) : null}
+      </div>
+      <TruncatedText className="s">
+        {`${harnessList(entry.harnesses)} · ${entry.original_path}`}
+      </TruncatedText>
+      {entry.imported_as ? (
+        <div className="q-faint text-xs mt-0.5">
+          {t("skills.disabled.imported", { name: entry.imported_as })}
         </div>
-        <TruncatedText className="s">
-          {`${harnessList(entry.harnesses)} · ${entry.original_path}`}
-        </TruncatedText>
-        {entry.imported_as ? (
-          <div className="q-faint text-xs mt-0.5">
-            {t("skills.disabled.imported", { name: entry.imported_as })}
-          </div>
-        ) : null}
-        {entry.original_incomplete ? (
-          <div className="q-warn text-xs mt-0.5">
-            {t("skills.disabled.incomplete", { path: entry.original_path })}
-          </div>
-        ) : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        {entry.imported_as ? null : (
-          <Button variant="secondary" size="sm" disabled={busy} onClick={() => run("import")}>
-            {t("skills.disabled.import")}
-          </Button>
-        )}
-        {managed || entry.imported_as ? null : (
-          <Button variant="ghost" size="sm" disabled={busy} onClick={() => run("restore")}>
-            {t("skills.disabled.restore")}
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          disabled={busy}
-          aria-label={t("skills.disabled.delete", { name: entry.name })}
-          title={t("skills.disabled.delete", { name: entry.name })}
-          onClick={() => setConfirmDelete(true)}
+      ) : null}
+      {entry.original_incomplete ? (
+        <div className="q-warn text-xs mt-0.5">
+          {t("skills.disabled.incomplete", { path: entry.original_path })}
+        </div>
+      ) : null}
+    </>
+  );
+  return (
+    <div
+      className={cn("q-li q-skill-row", selected && "bg-sel")}
+      style={{ flexWrap: isPhone && !picking ? "wrap" : undefined }}
+    >
+      {selecting ? (
+        <Checkbox
+          className={checkStyle}
+          disabled={listBusy}
+          checked={selected}
+          aria-label={t("skills.bulk.selectOne", { name: entry.name })}
+          onCheckedChange={(_, { event }) =>
+            onSelect(event instanceof MouseEvent && event.shiftKey)
+          }
+        />
+      ) : null}
+      {picking ? (
+        <button
+          type="button"
+          className="grow min-w-0 text-left"
+          disabled={listBusy}
+          aria-pressed={selected}
+          onClick={() => onSelect(false)}
         >
-          <Trash2Icon className="q-icon s14" aria-hidden />
-        </Button>
-      </div>
+          {about}
+        </button>
+      ) : (
+        <>
+          <div className="grow min-w-0">{about}</div>
+          <div className="flex shrink-0 items-center gap-1">
+            {allows(entry, "import", managed) ? (
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => run("import")}>
+                {t("skills.disabled.import")}
+              </Button>
+            ) : null}
+            {allows(entry, "restore", managed) ? (
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => run("restore")}>
+                {t("skills.disabled.restore")}
+              </Button>
+            ) : null}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={busy}
+              aria-label={t("skills.disabled.delete", { name: entry.name })}
+              title={t("skills.disabled.delete", { name: entry.name })}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2Icon className="q-icon s14" aria-hidden />
+            </Button>
+          </div>
+        </>
+      )}
       <ConfirmDialog
         open={confirmDelete}
         title={t("skills.disabled.deleteTitle", { name: entry.name })}
@@ -426,20 +498,175 @@ export function DisabledSkills() {
   const { t } = useTranslation(["library", "common"]);
   const entries = useSkills((state) => state.inventory?.disabled ?? NONE_DISABLED);
   const managed = useSkills((state) => state.inventory?.managed ?? false);
+  const isPhone = useIsPhone();
+  const [phoneSelect, setPhoneSelect] = useState(false);
+  const [picked, setPicked] = useState(() => new Set<string>());
+  const anchor = useRef<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [report, setReport] = useState<{
+    action: DisabledAction;
+    succeeded: number;
+    failures: { id: string; name: string; error: ProtoError }[];
+  } | null>(null);
+  // Derived from the live rows: a sync can remove one while it is ticked.
+  const chosen = entries.filter((entry) => picked.has(entry.id));
+  const count = chosen.length;
+  const selecting = !isPhone || phoneSelect || count > 0 || !!report;
+
+  function pick(ids: Iterable<string>, last: string | null = null) {
+    anchor.current = last;
+    setPicked(new Set(ids));
+    setReport(null);
+    setConfirm(false);
+  }
+
+  function clear() {
+    pick([]);
+    setPhoneSelect(false);
+  }
+
+  useEscapeClears(entries.length > 0 && (count > 0 || phoneSelect || !!report), picked, () => {
+    if (!busy) clear();
+  });
+
   if (entries.length === 0) return null;
+
+  const eligible = (action: DisabledAction) =>
+    chosen.filter((entry) => allows(entry, action, managed));
+
+  /** One request at a time: there is no bulk request, and each moves folders. */
+  async function run(action: DisabledAction) {
+    const rows = eligible(action);
+    const host = getSkillsState().host;
+    setBusy(true);
+    setReport(null);
+    const failures: { id: string; name: string; error: ProtoError }[] = [];
+    let succeeded = 0;
+    for (const { id, name } of rows) {
+      // Another computer came to the front: the rest were not asked for there.
+      if (getSkillsState().host !== host) break;
+      const ok = await actOnDisabledSkill(id, action, (error) =>
+        failures.push({ id, name, error }),
+      );
+      if (ok) succeeded += 1;
+    }
+    setBusy(false);
+    anchor.current = null;
+    // What failed stays selected, to try again.
+    setPicked(new Set(failures.map(({ id }) => id)));
+    if (failures.length) setReport({ action, succeeded, failures });
+    else {
+      setPhoneSelect(false);
+      if (succeeded) pushToast({ title: t(doneKey[action], { count: succeeded }) });
+    }
+  }
+
+  const names = chosen.slice(0, NAME_LIMIT).map((entry) => entry.name);
+  if (count > NAME_LIMIT) names.push(t("skills.bulk.more", { count: count - NAME_LIMIT }));
+  const toggle = (index: number, range: boolean) => {
+    const row = entries[index];
+    if (!row) return;
+    const next = toggleRows(
+      entries.map((entry) => entry.id),
+      chosen.map((entry) => entry.id),
+      anchor.current,
+      index,
+      range,
+    );
+    pick(next, row.id);
+  };
   return (
     <div className="q-sec">
-      <div className="q-sec-h">
-        <h2>{t("skills.disabled.title")}</h2>
-        <span className="aside">
-          {managed ? t("skills.disabled.asideManaged") : t("skills.disabled.aside")}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-[17px] py-2">
+        {selecting ? (
+          <Checkbox
+            className={checkStyle}
+            aria-label={t("skills.disabled.bulk.all")}
+            disabled={busy}
+            checked={count === 0 ? false : count === entries.length ? true : "indeterminate"}
+            onCheckedChange={(checked) => pick(checked ? entries.map((entry) => entry.id) : [])}
+          />
+        ) : null}
+        <h2 className="m-0 text-base font-semibold" aria-live="polite">
+          {busy
+            ? t("common:saving")
+            : count
+              ? t("skills.bulk.selected", { count })
+              : t("skills.disabled.title")}
+        </h2>
+        <span className="q-faint grow text-xs phone:basis-full phone:order-last">
+          {count ? null : managed ? t("skills.disabled.asideManaged") : t("skills.disabled.aside")}
         </span>
+        {isPhone && !selecting ? (
+          <Button
+            variant="ghost"
+            className="ms-auto text-accent-tx"
+            onClick={() => setPhoneSelect(true)}
+          >
+            {t("skills.bulk.select")}
+          </Button>
+        ) : null}
+        {count || report || (isPhone && selecting) ? (
+          <Button variant="ghost" disabled={busy} onClick={clear}>
+            {count || report ? t("skills.bulk.clear") : t("common:cancel")}
+          </Button>
+        ) : null}
+        {count ? (
+          <div className="flex flex-wrap items-center gap-2 phone:basis-full phone:pb-2 phone:[&>button]:flex-1">
+            <Button
+              variant="secondary"
+              disabled={busy || !eligible("import").length}
+              onClick={() => void run("import")}
+            >
+              {t("skills.disabled.import")}
+            </Button>
+            {managed ? null : (
+              <Button
+                variant="secondary"
+                disabled={busy || !eligible("restore").length}
+                onClick={() => void run("restore")}
+              >
+                {t("skills.disabled.restore")}
+              </Button>
+            )}
+            <Button variant="destructive" disabled={busy} onClick={() => setConfirm(true)}>
+              {t("skills.disabled.deleteConfirm")}
+            </Button>
+          </div>
+        ) : null}
+        {report ? (
+          <BulkErrors
+            summary={`${t(doneKey[report.action], { count: report.succeeded })} · ${t("skills.bulk.failed", { count: report.failures.length })}`}
+            failures={report.failures}
+          />
+        ) : null}
       </div>
-      <div className="q-list">
-        {entries.map((entry) => (
-          <DisabledRow key={entry.id} entry={entry} managed={managed} />
+      <div className="q-list" aria-busy={busy}>
+        {entries.map((entry, index) => (
+          <DisabledRow
+            key={entry.id}
+            entry={entry}
+            managed={managed}
+            isPhone={isPhone}
+            selecting={selecting}
+            selected={picked.has(entry.id)}
+            busy={busy}
+            onSelect={(range) => toggle(index, range)}
+          />
         ))}
       </div>
+      <ConfirmDialog
+        open={confirm && count > 0}
+        onOpenChange={setConfirm}
+        title={t("skills.disabled.bulk.confirm", { count })}
+        description={joinSentences([
+          t("skills.disabled.bulk.deleteBody", { names: formatList(names) }),
+          chosen.some((entry) => entry.link) ? t("skills.disabled.bulk.linkNote") : undefined,
+        ])}
+        confirmLabel={t("skills.disabled.deleteConfirm")}
+        onConfirm={() => void run("delete")}
+      />
     </div>
   );
 }

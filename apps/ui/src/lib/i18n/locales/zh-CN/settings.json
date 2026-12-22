@@ -438,7 +438,6 @@
       "save": "保存任务"
     },
     "webhook": {
-      "title": "Webhook",
       "path": "URL 路径",
       "saveFirst": "保存任务后会生成它的 URL。",
       "secret": "任何持有此路径的人都能触发运行。如有泄露请轮换。",

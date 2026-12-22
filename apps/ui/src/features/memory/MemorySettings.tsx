@@ -211,16 +211,22 @@ function MemoryOff() {
   const { t } = useTranslation(["memory", "common"]);
   return (
     <div className="q-group">
-      <h2>{t("settings.offTitle")}</h2>
-      <p className="desc">{t("settings.offBody")}</p>
-      <Button
-        variant="secondary"
-        onClick={() =>
-          navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
-        }
-      >
-        {t("gate.off.action")}
-      </Button>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("settings.offTitle")}</div>
+          <div className="s">{t("settings.offBody")}</div>
+        </div>
+        <div className="ctl">
+          <Button
+            variant="secondary"
+            onClick={() =>
+              navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
+            }
+          >
+            {t("gate.off.action")}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }

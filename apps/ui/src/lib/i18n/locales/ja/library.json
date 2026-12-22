@@ -284,7 +284,16 @@
       "deleteLinkBody": "{{path}} にあったリンクを削除します。リンク先のフォルダーは残ります。",
       "deleteConfirm": "削除",
       "imported": "{{name}} として rein に取り込み済みです。元のフォルダーは削除するまで残ります。",
-      "incomplete": "ここにあるコピーは完全ですが、{{path}} から元のフォルダーを完全には削除できませんでした。"
+      "incomplete": "ここにあるコピーは完全ですが、{{path}} から元のフォルダーを完全には削除できませんでした。",
+      "bulk": {
+        "all": "移動したスキルをすべて選択",
+        "imported_other": "{{count, number}} 件を取り込みました",
+        "restored_other": "{{count, number}} 件を元に戻しました",
+        "deleted_other": "{{count, number}} 件を削除しました",
+        "confirm_other": "移動したスキルを {{count, number}} 件削除しますか？",
+        "deleteBody": "{{names}} の移動したものを削除します。元に戻せません。",
+        "linkNote": "リンクだった場合はリンクだけを削除し、リンク先のフォルダーは残ります。"
+      }
     },
     "summary_other": "{{count, number}} 件のスキル · {{harnesses}} 用",
     "summaryNone_other": "{{count, number}} 件のスキル · このコンピューターに harness が見つかりません",

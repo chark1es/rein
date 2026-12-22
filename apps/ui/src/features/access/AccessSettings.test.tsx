@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { renderOpen } from "@/test/computers";
 
 const client = vi.hoisted(() => ({
   request: () => Promise.reject(new Error("unexpected request")),
@@ -296,7 +297,7 @@ describe("the MCP URL when this app is a remote client", () => {
   it("decides for each computer: this device's own URL copies, another's is named", async () => {
     app.keys = ["local", "machine:host_1"];
     app.machines = { local: { name: "Desk" }, "machine:host_1": { name: "Studio" } };
-    render(<AccessSettings />);
+    renderOpen(<AccessSettings />);
     await waitFor(() => expect(document.body.textContent).toContain("cannot reach it yet"));
     // One copy button, for this device's own computer only.
     await waitFor(() =>

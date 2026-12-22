@@ -284,7 +284,16 @@
       "deleteLinkBody": "这会删除原位于 {{path}} 的链接，它指向的文件夹会保留。",
       "deleteConfirm": "删除",
       "imported": "已作为 {{name}} 导入 rein。原件会保留，直到你删除它。",
-      "incomplete": "这里的副本是完整的，但无法从 {{path}} 完全删除原件。"
+      "incomplete": "这里的副本是完整的，但无法从 {{path}} 完全删除原件。",
+      "bulk": {
+        "all": "选择所有已移到一旁的技能",
+        "imported_other": "已导入 {{count, number}} 个",
+        "restored_other": "已恢复 {{count, number}} 个",
+        "deleted_other": "已删除 {{count, number}} 个",
+        "confirm_other": "删除 {{count, number}} 个已移到一旁的技能？",
+        "deleteBody": "这会删除为 {{names}} 移到一旁的内容，无法撤销。",
+        "linkNote": "如果原来是链接，只删除链接，它指向的文件夹会保留。"
+      }
     },
     "summary_other": "{{count, number}} 个技能 · 用于 {{harnesses}}",
     "summaryNone_other": "{{count, number}} 个技能 · 这台电脑上没有找到 harness",

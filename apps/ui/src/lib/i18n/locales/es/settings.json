@@ -448,7 +448,6 @@
       "save": "Guardar tarea"
     },
     "webhook": {
-      "title": "Webhook",
       "path": "Ruta de la URL",
       "saveFirst": "Guarda la tarea para crear su URL.",
       "secret": "Cualquiera con esta ruta puede iniciar una ejecución. Rótala si se filtra.",

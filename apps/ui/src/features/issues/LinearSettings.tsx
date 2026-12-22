@@ -216,11 +216,10 @@ export function LinearSettings({
                     style: "short",
                   })}
                 </td>
-                <td className="r" style={{ paddingRight: 0 }}>
+                <td className="r">
                   <button
                     type="button"
                     className="q-btn danger"
-                    style={{ height: 24 }}
                     disabled={busy}
                     onClick={() => void disconnect(account)}
                   >
@@ -231,11 +230,7 @@ export function LinearSettings({
             ))}
           </tbody>
         </table>
-      ) : error ? null : (
-        <p className="q-muted" style={{ fontSize: 13, margin: "4px 0 12px" }}>
-          {t("linear.empty")}
-        </p>
-      )}
+      ) : null}
       {accounts
         .filter((account) => teamErrors[account.account_id])
         .map((account) => (
@@ -243,59 +238,59 @@ export function LinearSettings({
             {account.name}: {teamErrors[account.account_id]}
           </p>
         ))}
-      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-        <input
-          className="q-input"
-          type="password"
-          aria-label={t("linear.keyLabel")}
-          placeholder={t("linear.keyPlaceholder")}
-          value={key}
-          onChange={(event) => setKey(event.target.value)}
-          style={{ flex: 1 }}
-        />
-        <button
-          type="button"
-          className="q-btn secondary"
-          disabled={busy || !key.trim()}
-          onClick={() => void connect()}
-        >
-          {busy ? t("common:checking") : t("linear.connect")}
-        </button>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("linear.keyLabel")}</div>
+          {accounts.length === 0 && !error ? <div className="s">{t("linear.empty")}</div> : null}
+        </div>
+        <div className="ctl">
+          <input
+            className="q-input"
+            type="password"
+            aria-label={t("linear.keyLabel")}
+            placeholder={t("linear.keyPlaceholder")}
+            value={key}
+            onChange={(event) => setKey(event.target.value)}
+          />
+          <button
+            type="button"
+            className="q-btn secondary"
+            disabled={busy || !key.trim()}
+            onClick={() => void connect()}
+          >
+            {busy ? t("common:checking") : t("linear.connect")}
+          </button>
+        </div>
       </div>
       {accounts.length > 0 && projects.length > 0 ? (
-        <div style={{ marginTop: 20 }}>
-          <h3 style={{ fontSize: 13, margin: "0 0 8px" }}>{t("linear.teams")}</h3>
+        <div className="q-group">
+          <h2>{t("linear.teams")}</h2>
           <p className="desc">{t("linear.teamsHint")}</p>
           {projects.map((project) => {
             const mapping = mappings.find((candidate) => candidate.project_id === project.id);
             const value = mapping ? `${mapping.account_id}::${mapping.team_id}` : "";
             return (
-              <div
-                key={project.id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "6px 0",
-                  fontSize: 13,
-                }}
-              >
-                <span style={{ flex: 1 }}>{project.name}</span>
-                <ChipSelect
-                  label={t("linear.teamFor", { project: project.name })}
-                  value={value}
-                  disabled={busy}
-                  options={[
-                    { value: "", label: t("linear.noTeam") },
-                    ...accounts.flatMap((account) =>
-                      (teams[account.account_id] ?? []).map((team) => ({
-                        value: `${account.account_id}::${team.id}`,
-                        label: `${accounts.length > 1 ? `${account.name} · ` : ""}${team.key} · ${team.name}`,
-                      })),
-                    ),
-                  ]}
-                  onChange={(next) => void chooseTeam(project.id, next)}
-                />
+              <div key={project.id} className="q-field">
+                <div className="lab">
+                  <div className="t">{project.name}</div>
+                </div>
+                <div className="ctl">
+                  <ChipSelect
+                    label={t("linear.teamFor", { project: project.name })}
+                    value={value}
+                    disabled={busy}
+                    options={[
+                      { value: "", label: t("linear.noTeam") },
+                      ...accounts.flatMap((account) =>
+                        (teams[account.account_id] ?? []).map((team) => ({
+                          value: `${account.account_id}::${team.id}`,
+                          label: `${accounts.length > 1 ? `${account.name} · ` : ""}${team.key} · ${team.name}`,
+                        })),
+                      ),
+                    ]}
+                    onChange={(next) => void chooseTeam(project.id, next)}
+                  />
+                </div>
               </div>
             );
           })}

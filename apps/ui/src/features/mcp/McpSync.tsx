@@ -264,7 +264,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   if (server.sync?.held_back) {
     const reason = server.sync.held_reason;
     return (
-      <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
+      <div className="q-banner wrap" role="status">
         <span className="ic">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
         </span>
@@ -285,7 +285,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   else if (confirmOn) text = t("mcp.sync.waitingConfirmOn", { machines: confirmOn });
   else text = t("mcp.sync.waitingBody");
   return (
-    <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
+    <div className="q-banner wrap" role="status">
       <span className="ic">
         <RotateCwIcon className="q-icon s14" aria-hidden />
       </span>

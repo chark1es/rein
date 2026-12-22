@@ -4,10 +4,10 @@ import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 const fieldClasses = [
-  "w-full min-w-0 rounded-md border border-input bg-card text-sm text-foreground",
+  "w-full min-w-0 rounded-lg border border-input bg-card text-sm text-foreground",
   "transition-[border-color,box-shadow] duration-micro ease-enter",
   "outline-none selection:bg-sel placeholder:text-fg-3",
-  "focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25",
+  "hover:border-(--input-hover) focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25",
   "aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive/20",
   "data-disabled:cursor-not-allowed data-disabled:opacity-45 data-readonly:bg-muted",
   "phone:rounded-lg phone:text-lg",

@@ -1,5 +1,5 @@
 import { ChevronRightIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
@@ -8,12 +8,12 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tooltip";
 import type { SkillSummary } from "@/gen";
-import { errorWords } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { rowSource } from "./labels";
+import { BulkErrors, checkStyle, NAME_LIMIT, toggleRows, useEscapeClears } from "./selection";
 import {
   changeSkills,
   clearSkillReport,
@@ -25,8 +25,6 @@ import {
   useSkills,
 } from "./store";
 
-const checkStyle = "phone:mx-1 phone:size-5";
-const NAME_LIMIT = 5;
 const resultKey = {
   enable: "skills.bulk.enabled",
   disable: "skills.bulk.disabled",
@@ -57,14 +55,7 @@ function SkillRow({
   const attention = skillNeedsAttention(skill, inventory);
   const picking = isPhone && selecting;
   return (
-    <div
-      className={cn(
-        "q-li q-skill-row",
-        !on && "q-li-off",
-        // The desktop chevron hangs 26px into the settings gutter.
-        selected && "-mx-2 bg-sel px-2! sm:-mr-8 sm:pr-8!",
-      )}
-    >
+    <div className={cn("q-li q-skill-row", !on && "q-li-off", selected && "bg-sel")}>
       {selecting ? (
         <Checkbox
           className={checkStyle}
@@ -109,34 +100,7 @@ function SkillRow({
           onCheckedChange={(next) => void setSkillOn(skill.id, next)}
         />
       )}
-      {isPhone ? null : <ChevronRightIcon className="q-icon s14 q-faint q-li-chev" aria-hidden />}
-    </div>
-  );
-}
-
-function ChangeErrors({ result }: { result: SkillChangeResult }) {
-  const { t } = useTranslation("library");
-  return (
-    <div
-      role="alert"
-      className="q-banner err max-h-40 w-full items-start! overflow-auto wrap-anywhere mx-0!"
-    >
-      <div>
-        <strong>
-          {t(resultKey[result.action], { count: result.succeeded })} ·{" "}
-          {t("skills.bulk.failed", { count: result.failures.length })}
-        </strong>
-        <ul>
-          {result.failures.map(({ id, name, error }) => {
-            const { message, hint } = errorWords(error);
-            return (
-              <li key={id}>
-                {t("skills.bulk.reason", { name, reason: joinSentences([message, hint]) })}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
+      {isPhone ? null : <ChevronRightIcon className="q-icon s14 q-faint shrink-0" aria-hidden />}
     </div>
   );
 }
@@ -191,36 +155,18 @@ export function InstalledSkills({
   function toggle(index: number, range: boolean) {
     const row = visible[index];
     if (!row) return;
-    const from = range ? visible.findIndex((entry) => entry.id === anchor.current) : -1;
-    const start = from < 0 ? index : from;
-    const next = new Set(chosen.map((entry) => entry.id));
-    const add = !next.has(row.id);
-    for (const entry of visible.slice(Math.min(start, index), Math.max(start, index) + 1)) {
-      if (add) next.add(entry.id);
-      else next.delete(entry.id);
-    }
+    const next = toggleRows(
+      visible.map((entry) => entry.id),
+      chosen.map((entry) => entry.id),
+      anchor.current,
+      index,
+      range,
+    );
     pick([...next], row.id);
   }
 
-  useEffect(() => {
-    if (!count && !phoneSelect && !report) return;
-    // Settings handles Escape on window. Let any overlaid dialog go first.
-    function onEscape(event: KeyboardEvent) {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.metaKey ||
-        event.ctrlKey
-      )
-        return;
-      if (document.querySelector("[role=dialog], [role=alertdialog], [role=menu], [role=listbox]"))
-        return;
-      event.preventDefault();
-      if (!busy) clear();
-    }
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
+  useEscapeClears(count > 0 || phoneSelect || !!report, picked, () => {
+    if (!busy) clear();
   });
 
   async function run(action: SkillAction) {
@@ -271,7 +217,7 @@ export function InstalledSkills({
         </div>
       ) : null}
       {selecting ? (
-        <div className="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-background py-2 phone:py-1">
+        <div className="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-background px-[17px] py-2 phone:py-1">
           <Checkbox
             className={cn(checkStyle, "phone:my-3")}
             aria-label={t("skills.bulk.all")}
@@ -319,7 +265,12 @@ export function InstalledSkills({
             <span className="q-faint text-xs">{t("skills.installed.aside")}</span>
           ) : null}
           {isPhone ? null : field}
-          {report ? <ChangeErrors result={report} /> : null}
+          {report ? (
+            <BulkErrors
+              summary={`${t(resultKey[report.action], { count: report.succeeded })} · ${t("skills.bulk.failed", { count: report.failures.length })}`}
+              failures={report.failures}
+            />
+          ) : null}
         </div>
       ) : null}
       <div className="q-list" aria-busy={busy}>

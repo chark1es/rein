@@ -127,8 +127,8 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
   const [level, setLevel] = useState<OutsideAgentLevel | null>(null);
   const busy = store.useAccess((state) => Boolean(state.pending[signIn.request_id]));
   return (
-    <div className="q-field" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
-      <div className="lab" style={{ width: "auto" }}>
+    <div className="q-field q-field-block">
+      <div className="lab">
         <div className="t">{t("access.wantsToConnect", { name: signIn.client_name })}</div>
         <div className="s">
           <Trans
@@ -139,7 +139,11 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
           />
         </div>
       </div>
-      <div role="radiogroup" aria-label={t("access.mayDo", { name: signIn.client_name })}>
+      <div
+        role="radiogroup"
+        className="my-2"
+        aria-label={t("access.mayDo", { name: signIn.client_name })}
+      >
         {LEVELS.map((entry) => (
           <label key={entry} className="q-resolve-opt">
             <input

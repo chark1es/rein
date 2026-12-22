@@ -1,3 +1,4 @@
+import "@/styles/settings.css";
 import {
   ChevronRightIcon,
   CloudOffIcon,
@@ -345,7 +346,7 @@ function SkeletonList({ label }: { label: string }) {
             <Skeleton width={`${62 - row * 8}%`} height={9} style={{ marginTop: 6 }} />
             <Skeleton width="38%" height={8} style={{ marginTop: 6 }} />
           </div>
-          <Skeleton shape="block" width={32} height={18} style={{ borderRadius: 9 }} />
+          <Skeleton shape="block" width={36} height={20} style={{ borderRadius: 10 }} />
         </div>
       ))}
     </LoadingState>
@@ -536,7 +537,7 @@ export function SkillsPage() {
               )}
             </div>
 
-            <DisabledSkills />
+            <DisabledSkills key={localHost} />
 
             {inventory && inventory.harnesses.length > 0 ? <Folders inventory={inventory} /> : null}
           </div>
