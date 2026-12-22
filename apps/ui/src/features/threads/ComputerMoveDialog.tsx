@@ -166,7 +166,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
             )}
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="secondary" onClick={close}>
+            <Button type="button" variant="ghost" onClick={close}>
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={!path || !sourceOnline || busy}>

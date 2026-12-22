@@ -433,7 +433,7 @@ export function MergeModelsDialog({
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("merge.cancel")}
           </Button>
           <Button

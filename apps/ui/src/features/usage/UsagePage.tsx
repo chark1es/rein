@@ -368,6 +368,16 @@ function GroupName({
   );
 }
 
+function PricesButton({ onClick }: { onClick: () => void }) {
+  const { t } = useTranslation("usage");
+  return (
+    <button type="button" className="q-btn ghost q-inline-end" onClick={onClick}>
+      <TagIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+      {t("prices.open")}
+    </button>
+  );
+}
+
 function Breakdown({
   report,
   onEditPrices,
@@ -460,21 +470,14 @@ function Breakdown({
     : null;
   return (
     <div className="q-sec">
-      <div className={cn("q-sec-h", phone && "justify-end")}>
-        {phone ? null : <h2>{t(`breakdown.title.${groupBy}`)}</h2>}
-        {phone ? null : <span className="aside">{t("breakdown.aside")}</span>}
-        {onEditPrices ? (
-          <button
-            type="button"
-            className="q-btn ghost q-inline-end"
-            style={{ height: 24 }}
-            onClick={() => onEditPrices(null)}
-          >
-            <TagIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {t("prices.open")}
-          </button>
-        ) : null}
-      </div>
+      {/* A phone's heading, with its Prices, stands over the card. */}
+      {phone ? null : (
+        <div className="q-sec-h items-center">
+          <h2>{t(`breakdown.title.${groupBy}`)}</h2>
+          <span className="aside">{t("breakdown.aside")}</span>
+          {onEditPrices ? <PricesButton onClick={() => onEditPrices(null)} /> : null}
+        </div>
+      )}
       {groups.length === 0 ? (
         sorted.length === 0 ? (
           <p className="q-faint" style={{ margin: 0, fontSize: 13 }}>
@@ -1102,7 +1105,12 @@ export function UsagePage() {
                 {shown && !allHidden ? <Legend report={shown} /> : null}
                 {!shown ? <EmptyOrError report={report} waiting={waiting} phone /> : null}
               </div>
-              <div className="q-ph-gh">{t(`breakdown.title.${groupBy}`)}</div>
+              <div className="q-ph-gh flex items-end justify-between gap-2">
+                {t(`breakdown.title.${groupBy}`)}
+                {editPrices && !firstLoad && !waiting ? (
+                  <PricesButton onClick={() => editPrices(null)} />
+                ) : null}
+              </div>
               <div className="q-ph-group pt-1 px-4 pb-3">
                 {firstLoad || waiting ? (
                   <BreakdownSkeleton phone menu={groupBy === "model"} />

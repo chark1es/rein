@@ -47,7 +47,7 @@ export function ConfirmDialog({
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose className={buttonVariants({ variant: "secondary" })}>
+          <AlertDialogClose className={buttonVariants({ variant: "ghost" })}>
             {t("cancel")}
           </AlertDialogClose>
           <AlertDialogClose value="confirm" className={buttonVariants({ variant: tone })}>
