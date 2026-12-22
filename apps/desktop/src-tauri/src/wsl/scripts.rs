@@ -432,8 +432,15 @@ pub fn build_install_via_install_sh(version: &str, repo_url: Option<&str>) -> St
     format!(
         "{env}\n{script}\n",
         env = env_lines.join("\n"),
-        script = INSTALL_SH.trim_start_matches("#!/bin/sh\n"),
+        script = lf_script(INSTALL_SH).trim_start_matches("#!/bin/sh\n"),
     )
+}
+
+/// `include_str!` keeps the checkout's line endings, and a Windows checkout may
+/// be CRLF. dash reads the carriage return as part of each command, so
+/// `set -eu` fails with "Illegal option -".
+fn lf_script(script: &str) -> String {
+    script.replace("\r\n", "\n")
 }
 
 /// Dev-only helper: installs a locally built Linux `reind` binary (copied via
@@ -744,6 +751,17 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert!(script.contains("export REIN_REPO_URL='http://127.0.0.1:9999'"));
         assert!(script.contains("sha256sum"));
         assert!(script.contains("reind.new"));
+    }
+
+    #[test]
+    fn install_script_is_lf_even_from_a_crlf_checkout() {
+        assert_eq!(
+            lf_script("#!/bin/sh\r\nset -eu\r\n"),
+            "#!/bin/sh\nset -eu\n"
+        );
+        let script = build_install_via_install_sh("2.8.0", None);
+        assert!(!script.contains('\r'));
+        assert!(script.lines().any(|line| line == "set -eu"));
     }
 
     #[test]
