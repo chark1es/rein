@@ -1172,7 +1172,6 @@
       "removeDescription": "它的密钥会从 {{host}} 删除。使用它的 harness 会改用该配置的第一个剩余密钥。",
       "removeButton": "移除密钥"
     },
-    "noTrouble": "未发现问题。rein 可以从此配置读取模型和用量。",
     "build": {
       "notTested": "未测试",
       "fork": "Fork 构建",
@@ -1187,7 +1186,6 @@
       "unknown": "未知"
     },
     "summary": {
-      "health": "健康状态",
       "ok": "正常",
       "unreachable": "无法访问",
       "management": "管理接口",
@@ -1266,11 +1264,12 @@
       "restarting": "正在重启…"
     },
     "probe": {
+      "connected": "已连接",
+      "connectedProblems_other": "已连接 · {{count}} 个问题",
       "title": "探测",
       "when": "{{when}}，来自 {{host}}",
       "never": "尚未探测",
       "probing": "正在探测…",
-      "roundTrip": "往返 {{latency}}",
       "details": "详情",
       "hide": "隐藏结果",
       "show": "显示结果"

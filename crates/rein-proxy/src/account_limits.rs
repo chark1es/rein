@@ -62,6 +62,9 @@ use rein_harness::account_limits::identity;
 use crate::profiles::ResolvedProfile;
 
 /// Timeout for one management or provider call.
+/// What a person reads when the proxy refused the management key.
+const KEY_REJECTED: &str = "the proxy rejected the management key";
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Upper bound on one profile's whole read.
@@ -134,6 +137,20 @@ const ONE_MONTH: u32 = 30 * ONE_DAY;
 /// says why. `harnesses` is left empty for the caller to fill in.
 pub async fn read_account_limits(http: &Client, profile: &ResolvedProfile) -> AccountLimitSource {
     read_with(http, profile, Budgets::DEFAULT).await.0
+}
+
+/// The source for a key the proxy already refused, without asking again.
+pub(crate) fn rejected_source(profile: &ResolvedProfile) -> AccountLimitSource {
+    AccountLimitSource {
+        id: profile.id.as_str().to_owned(),
+        kind: AccountLimitSourceKind::Proxy,
+        label: profile.name.clone(),
+        state: AccountLimitSourceState::ManagementKeyRejected,
+        detail: Some(KEY_REJECTED.into()),
+        checked_at: Utc::now(),
+        hub: hub_identity(&profile.base_url),
+        ..AccountLimitSource::default()
+    }
 }
 
 /// The source, and the most requests that were in flight at once.
@@ -498,7 +515,7 @@ impl Management<'_> {
             )),
             Fetch::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Err((
                 AccountLimitSourceState::ManagementKeyRejected,
-                "the proxy rejected the management key".into(),
+                KEY_REJECTED.into(),
             )),
             Fetch::Status(StatusCode::NOT_FOUND) => Err((
                 AccountLimitSourceState::Unsupported,
@@ -618,7 +635,7 @@ impl Management<'_> {
 fn management_failure(fetch: Fetch, what: &str) -> Failure {
     match fetch {
         Fetch::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-            Failure::rejected("the proxy rejected the management key")
+            Failure::rejected(KEY_REJECTED)
         }
         Fetch::Status(status) => Failure::new(format!(
             "the proxy's {what} request answered HTTP {}",

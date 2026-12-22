@@ -1172,7 +1172,6 @@
       "removeDescription": "このキーは {{host}} から削除されます。このキーを使っていた harness は、プロファイルに残っている最初のキーに切り替わります。",
       "removeButton": "キーを削除"
     },
-    "noTrouble": "問題は見つかりませんでした。rein はこのプロファイルからモデルと使用量を読み取れます。",
     "build": {
       "notTested": "未テスト",
       "fork": "フォーク版ビルド",
@@ -1187,7 +1186,6 @@
       "unknown": "不明"
     },
     "summary": {
-      "health": "ヘルス",
       "ok": "OK",
       "unreachable": "接続不可",
       "management": "管理",
@@ -1266,11 +1264,12 @@
       "restarting": "再起動中…"
     },
     "probe": {
+      "connected": "接続済み",
+      "connectedProblems_other": "接続済み · 問題 {{count}} 件",
       "title": "調査",
       "when": "{{when}}、{{host}} から",
       "never": "未調査",
       "probing": "調査中…",
-      "roundTrip": "往復 {{latency}}",
       "details": "詳細",
       "hide": "結果を隠す",
       "show": "結果を表示"

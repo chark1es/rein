@@ -242,12 +242,31 @@ fn credential_label(profile: &str, key: Option<&str>, several_keys: bool) -> Str
     }
 }
 
+/// How long a management key the proxy refused is left alone by everything but
+/// a probe.
+///
+/// The proxy locks an address out for 30 minutes after five refused tries, and
+/// forgets the tries of an address that was quiet for two hours. Waiting longer
+/// than that means background reads alone never cause a lockout, and a key
+/// corrected on the proxy's side is still picked up without a probe.
+const REFUSED_KEY_PAUSE: Duration = Duration::from_secs(3 * 60 * 60 + 15 * 60);
+
+/// A management key the proxy refused.
+#[derive(Clone, Copy)]
+struct RefusedKey {
+    /// The profile's generation then: an edit makes it a new key.
+    generation: u64,
+    at: std::time::Instant,
+}
+
 /// CLIProxyAPI profiles and probes.
 pub struct ProxyService {
     store: Arc<ProfileStore>,
     catalog_file: SnapshotWriter,
     http: Client,
     capabilities: Mutex<HashMap<String, ProxyCapabilities>>,
+    /// Management keys the proxy refused, by profile (see [`REFUSED_KEY_PAUSE`]).
+    refused_keys: Mutex<HashMap<String, RefusedKey>>,
     catalogs: Arc<Mutex<CatalogState>>,
     read_tokens: AtomicU64,
     ttl: Duration,
@@ -333,6 +352,7 @@ impl ProxyService {
             catalog_file: SnapshotWriter::new(catalog_path),
             http,
             capabilities: Mutex::new(HashMap::new()),
+            refused_keys: Mutex::new(HashMap::new()),
             catalogs,
             read_tokens: AtomicU64::new(0),
             ttl,
@@ -436,9 +456,24 @@ impl ProxyService {
     }
 
     /// Probes one profile and refreshes its cached capabilities.
+    ///
+    /// A profile edited while its probe ran is probed again: the first answer
+    /// is about an address or a key it no longer has.
     pub async fn test(&self, id: &ProxyProfileId) -> Result<ProxyTestReport, ProxyError> {
-        let profile = self.store.get(id).ok_or_else(|| not_found(id))?;
-        let report = crate::probe::probe(&self.http, &target(&profile)).await;
+        let report = loop {
+            let generation = self.profile_generation(id);
+            let profile = self.store.get(id).ok_or_else(|| not_found(id))?;
+            let report = crate::probe::probe(&self.http, &target(&profile)).await;
+            if self.profile_generation(id) != generation {
+                continue;
+            }
+            let refused = report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == crate::probe::MANAGEMENT_KEY_REJECTED
+                    || diagnostic.code == crate::probe::MANAGEMENT_LOCKED_OUT
+            });
+            self.note_management_key(id, generation, refused);
+            break report;
+        };
         self.store_capabilities(id, report.capabilities.clone());
         let _ = self.events.send(ProxyEvent::ProfileTested {
             profile_id: id.clone(),
@@ -585,10 +620,14 @@ impl ProxyService {
 
     /// One network read, cached only if `generation` is still current.
     async fn read_models(&self, id: &ProxyProfileId, key: &CatalogKey, generation: u64) -> Read {
-        let profile = match self.store.get(id) {
+        let mut profile = match self.store.get(id) {
             Some(profile) => profile,
             None => return Read::Current(Err(not_found(id))),
         };
+        if self.management_key_refused(id) {
+            // Aliases need the key; the model list itself does not.
+            profile.management_key = None;
+        }
         match list_models(&self.http, &profile, key.1.as_deref()).await {
             Ok(catalog) => {
                 // Keep the generation check and native model refresh together.
@@ -646,9 +685,16 @@ impl ProxyService {
 
     /// Reads credential health and cooldowns.
     pub async fn limits(&self, id: &ProxyProfileId) -> Result<ProxyLimits, ProxyError> {
+        let generation = self.profile_generation(id);
         let profile = self.store.get(id).ok_or_else(|| not_found(id))?;
+        if self.management_key_refused(id) {
+            return Ok(crate::limits::rejected(&profile));
+        }
         match read_limits(&self.http, &profile).await {
             Ok(limits) => {
+                if crate::limits::is_rejected(&limits) {
+                    self.note_management_key(id, generation, true);
+                }
                 let _ = self.events.send(ProxyEvent::LimitsChanged {
                     profile_id: id.clone(),
                     limits: limits.clone(),
@@ -676,8 +722,45 @@ impl ProxyService {
         &self,
         id: &ProxyProfileId,
     ) -> Result<rein_protocol::AccountLimitSource, ProxyError> {
+        let generation = self.profile_generation(id);
         let profile = self.store.get(id).ok_or_else(|| not_found(id))?;
-        Ok(crate::account_limits::read_account_limits(&self.http, &profile).await)
+        if self.management_key_refused(id) {
+            return Ok(crate::account_limits::rejected_source(&profile));
+        }
+        let source = crate::account_limits::read_account_limits(&self.http, &profile).await;
+        if source.state == rein_protocol::AccountLimitSourceState::ManagementKeyRejected {
+            self.note_management_key(id, generation, true);
+        }
+        Ok(source)
+    }
+
+    /// Whether the proxy refused this profile's management key and nothing has
+    /// changed since: background reads leave it alone (see
+    /// [`REFUSED_KEY_PAUSE`]). A probe always asks.
+    fn management_key_refused(&self, id: &ProxyProfileId) -> bool {
+        let refused = self.refused_keys().get(id.as_str()).copied();
+        refused.is_some_and(|refused| {
+            refused.generation == self.profile_generation(id)
+                && refused.at.elapsed() < REFUSED_KEY_PAUSE
+        })
+    }
+
+    /// Records what the proxy said about the management key read at
+    /// `generation`.
+    fn note_management_key(&self, id: &ProxyProfileId, generation: u64, refused: bool) {
+        let mut keys = self.refused_keys();
+        if refused {
+            let at = std::time::Instant::now();
+            keys.insert(id.as_str().to_owned(), RefusedKey { generation, at });
+        } else {
+            keys.remove(id.as_str());
+        }
+    }
+
+    fn refused_keys(&self) -> MutexGuard<'_, HashMap<String, RefusedKey>> {
+        self.refused_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Picks a model the proxy can serve after a limit, from the catalogue
@@ -755,6 +838,15 @@ impl ProxyService {
         limit: u32,
     ) -> Result<Vec<crate::performance::PerformanceCall>, ProxyError> {
         let resolved = self.store.get(id).ok_or_else(|| not_found(id))?;
+        // Without a key that works there is nothing to read, and finding that
+        // out again would cost one of the few tries the proxy allows.
+        if resolved.management_key.is_none() || self.management_key_refused(id) {
+            return Err(ProxyError::new(
+                ProxyErrorKind::ManagementUnavailable,
+                "reading proxy performance needs a working management key",
+            )
+            .with_hint("Metering falls back to the harness stream; nothing was counted twice"));
+        }
         let capabilities = self.capabilities(id).await?;
         if !capabilities.performance {
             return Err(ProxyError::new(

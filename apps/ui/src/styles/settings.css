@@ -534,6 +534,94 @@
   }
 }
 
+/* Settings → Providers: what a probe found, across the card. */
+.q-form .q-probe-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.q-form:not(.q-welcome) .q-field.q-probe-results {
+  display: grid;
+  gap: 16px;
+}
+.q-probe-results[data-stale] {
+  opacity: 0.55;
+}
+.q-probe-notes {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-probe-notes > li {
+  display: flex;
+  gap: 8px;
+}
+.q-probe-notes > li > .q-icon {
+  flex: none;
+  margin-top: 2px;
+}
+.q-probe-notes .t {
+  font-weight: 500;
+}
+.q-probe-notes .s {
+  max-width: 40rem;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.q-probe-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+  gap: 12px 24px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-probe-facts dt {
+  color: var(--fg-3);
+}
+.q-probe-facts dd {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.q-probe-facts dd > .q-icon {
+  flex: none;
+  margin-top: 2px;
+}
+.q-probe-facts.compact {
+  grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+  padding-top: 12px;
+}
+.q-probe-facts.compact + .q-probe-notes {
+  margin-top: 16px;
+}
+/* On a phone each fact is one line: its name, then its value at the edge. */
+@media (max-width: 639px) {
+  .q-probe-facts,
+  .q-probe-facts.compact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .q-probe-facts > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .q-probe-facts dt {
+    flex: none;
+  }
+  .q-probe-facts dd {
+    text-align: end;
+  }
+}
+
 /* Settings → Projects: one row per project that opens in place. */
 .q-form .q-list > .q-pc {
   padding-inline: 0;

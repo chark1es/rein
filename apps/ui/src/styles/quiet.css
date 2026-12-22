@@ -6969,20 +6969,6 @@ dl.q-tool-io-in {
     flex-basis: 110px;
   }
 }
-.q-probe {
-  display: grid;
-  grid-template-columns: 18px 150px 1fr;
-  gap: 8px;
-  font-size: 12px;
-  align-items: center;
-  padding: 10px 0 4px;
-}
-.q-probe .k {
-  color: var(--fg-2);
-}
-.q-probe .v {
-  color: var(--fg);
-}
 /* A row that stays on one line on a phone: label left, short value right. */
 @media (max-width: 639px) {
   .q-field.q-field-inline:has(> .lab + .ctl) {

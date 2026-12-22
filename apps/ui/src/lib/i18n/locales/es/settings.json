@@ -1202,7 +1202,6 @@
       "removeDescription": "Su clave se borra de {{host}}. Un harness que la usaba pasa a la primera clave que quede en el perfil.",
       "removeButton": "Quitar clave"
     },
-    "noTrouble": "No hay problemas. rein puede leer modelos y uso de este perfil.",
     "build": {
       "notTested": "Sin probar",
       "fork": "Compilación fork",
@@ -1217,7 +1216,6 @@
       "unknown": "Desconocido"
     },
     "summary": {
-      "health": "Estado",
       "ok": "OK",
       "unreachable": "Inaccesible",
       "management": "Administración",
@@ -1304,11 +1302,14 @@
       "restarting": "Reiniciando…"
     },
     "probe": {
+      "connected": "Conectado",
+      "connectedProblems_one": "Conectado · {{count}} problema",
+      "connectedProblems_many": "Conectado · {{count}} problemas",
+      "connectedProblems_other": "Conectado · {{count}} problemas",
       "title": "Sondeo",
       "when": "{{when}} desde {{host}}",
-      "never": "aún sin sondear",
+      "never": "Aún sin sondear",
       "probing": "Sondeando…",
-      "roundTrip": "{{latency}} de ida y vuelta",
       "details": "Detalles",
       "hide": "Ocultar resultados",
       "show": "Mostrar resultados"

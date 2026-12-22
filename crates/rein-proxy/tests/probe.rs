@@ -7,7 +7,7 @@
 
 use rein_proxy::{ProbeTarget, probe};
 use serde_json::json;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 /// Matches when the request does *not* carry `name`.
@@ -98,12 +98,19 @@ async fn a_fork_reports_headers_v8_routes_and_header_selected_shapes() {
         .await;
     Mock::given(method("GET"))
         .and(path("/v0/management/debug"))
+        .and(header("authorization", "Bearer mgmt-secret"))
         .respond_with(
-            ResponseTemplate::new(401)
+            ResponseTemplate::new(200)
                 .insert_header("x-cpa-version", "private-6ae18171")
                 .insert_header("x-cpa-commit", "6ae18171")
                 .insert_header("x-cpa-support-plugin", "1"),
         )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v0/management/debug"))
+        .and(WithoutHeader("authorization"))
+        .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
     for route in [
@@ -346,7 +353,7 @@ async fn a_rejected_client_key_does_not_echo_the_key() {
 }
 
 #[tokio::test]
-async fn an_unreachable_proxy_reports_the_health_failure() {
+async fn a_proxy_that_is_not_running_is_named_as_such() {
     // Port 9 is the discard protocol: nothing listens for HTTP there.
     let target = ProbeTarget::new("http://127.0.0.1:9", None, None);
     let report = probe_at(target).await;
@@ -356,7 +363,7 @@ async fn an_unreachable_proxy_reports_the_health_failure() {
             .diagnostics
             .first()
             .map(|diagnostic| diagnostic.code.as_str()),
-        Some("unreachable")
+        Some("connection_refused")
     );
 }
 
@@ -441,7 +448,14 @@ async fn empty_proxy(config: serde_json::Value) -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path("/v0/management/debug"))
+        .and(WithoutHeader("authorization"))
         .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v0/management/debug"))
+        .and(header("authorization", "Bearer mgmt-secret"))
+        .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -665,4 +679,217 @@ async fn a_route_failure_every_key_sees_is_reported_once() {
         failed[0].message
     );
     assert!(report.capabilities.openai_models);
+}
+
+/// CLIProxyAPI's own rule: five refused management requests, a request without
+/// a key included, lock the address out; one with the right key clears them.
+struct Lockout {
+    key: &'static str,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl wiremock::Respond for Lockout {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        use std::sync::atomic::Ordering::SeqCst;
+        let error = |status: u16, text: &str| {
+            ResponseTemplate::new(status).set_body_json(json!({ "error": text }))
+        };
+        if self.refused.load(SeqCst) >= 5 {
+            return error(
+                403,
+                "IP banned due to too many failed attempts. Try again in 29m10s",
+            );
+        }
+        let sent = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        if sent == Some(format!("Bearer {}", self.key).as_str()) {
+            self.refused.store(0, SeqCst);
+            return ResponseTemplate::new(200).set_body_json(json!({}));
+        }
+        self.refused.fetch_add(1, SeqCst);
+        error(401, "invalid management key")
+    }
+}
+
+/// A healthy proxy whose management API locks an address out.
+async fn guarded_proxy(key: &'static str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(path_regex("^/v(0|8)/management/"))
+        .respond_with(Lockout {
+            key,
+            refused: std::sync::atomic::AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_models()))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn management_requests(server: &MockServer) -> Vec<Request> {
+    let mut requests = server.received_requests().await.unwrap_or_default();
+    requests.retain(|request| request.url.path().contains("/management/"));
+    requests
+}
+
+fn codes(report: &rein_protocol::ProxyTestReport) -> Vec<&str> {
+    report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_wrong_management_key_costs_one_try() {
+    let server = guarded_proxy("another-secret").await;
+    let report = probe_at(target(&server)).await;
+    assert!(codes(&report).contains(&"management_key_rejected"));
+    assert_eq!(management_requests(&server).await.len(), 1);
+    // The client API is still probed.
+    assert!(report.capabilities.openai_models);
+}
+
+#[tokio::test]
+async fn a_right_management_key_never_uses_up_the_tries() {
+    let server = guarded_proxy("mgmt-secret").await;
+    for _ in 0..8 {
+        let report = probe_at(target(&server)).await;
+        assert_eq!(
+            report.capabilities.management,
+            rein_protocol::ProxyManagementAccess::Available,
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.capabilities.usage_queue);
+    }
+}
+
+#[tokio::test]
+async fn a_lockout_is_named_with_the_time_left() {
+    let server = guarded_proxy("another-secret").await;
+    for _ in 0..5 {
+        probe_at(target(&server)).await;
+    }
+    let report = probe_at(target(&server)).await;
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "management_locked_out")
+        .expect("locked out");
+    assert!(
+        diagnostic.message.contains("29m10s"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(!codes(&report).contains(&"management_key_rejected"));
+}
+
+#[tokio::test]
+async fn a_probe_takes_no_usage_records() {
+    let server = guarded_proxy("mgmt-secret").await;
+    probe_at(target(&server)).await;
+    let queue: Vec<_> = management_requests(&server)
+        .await
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/usage-queue"))
+        .map(|request| request.url.query().map(str::to_owned))
+        .collect();
+    assert_eq!(queue, [Some("count=0".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_queue_that_refuses_a_count_of_zero_is_still_a_queue() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v0/management/debug"))
+        .and(header("authorization", "Bearer mgmt-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v0/management/usage-queue"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    let report = probe_at(target(&server)).await;
+    assert!(report.capabilities.usage_queue);
+    assert!(!report.capabilities.legacy_usage);
+}
+
+#[tokio::test]
+async fn a_management_api_kept_to_its_own_machine_is_not_a_wrong_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v0/management/debug"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"error": "remote management disabled"})),
+        )
+        .mount(&server)
+        .await;
+    let report = probe_at(target(&server)).await;
+    assert!(codes(&report).contains(&"management_local_only"));
+    assert!(!codes(&report).contains(&"management_key_rejected"));
+    assert_eq!(
+        report.capabilities.management,
+        rein_protocol::ProxyManagementAccess::Disabled
+    );
+}
+
+#[tokio::test]
+async fn another_service_at_the_address_is_not_called_unhealthy() {
+    // Everything answers 404: a web server, not CLIProxyAPI.
+    let server = MockServer::start().await;
+    let report = probe_at(target(&server)).await;
+    assert_eq!(codes(&report), ["not_a_proxy"]);
+    assert!(!report.capabilities.reachable);
+}
+
+#[tokio::test]
+async fn a_slow_proxy_is_asked_everything_at_once() {
+    let delay = std::time::Duration::from_millis(400);
+    let server = MockServer::start().await;
+    Mock::given(path_regex("^/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_models())
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    let secrets = ["one", "two", "three"].map(|name| [name, "-client-", "key"].concat());
+    let mut target = three_keys(&server, &secrets);
+    target.management_key = Some("mgmt-secret".into());
+    let started = std::time::Instant::now();
+    let report = probe_at(target).await;
+    let took = started.elapsed();
+    let requests = server.received_requests().await.unwrap_or_default().len() as u32;
+    assert!(report.capabilities.openai_models);
+    assert!(requests >= 18, "{requests} requests");
+    // One after another they would take `requests` delays; at once, five.
+    assert!(
+        took < delay * requests / 2,
+        "{took:?} for {requests} requests"
+    );
 }

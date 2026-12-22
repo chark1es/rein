@@ -434,3 +434,89 @@ async fn a_single_key_profile_names_no_key_in_its_credential() {
         Some("CLIProxyAPI: local")
     );
 }
+
+/// A proxy that lists models to anyone and refuses every management key but
+/// `key`.
+async fn refusing_proxy(key: &str) -> wiremock::MockServer {
+    use wiremock::matchers::{header, method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(path_regex("^/v(0|8)/management/"))
+        .and(header("authorization", format!("Bearer {key}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"files": []})))
+        .mount(&server)
+        .await;
+    Mock::given(path_regex("^/v(0|8)/management/"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(10)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": MODEL, "object": "model"}]
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn management_tries(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path().contains("/management/"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_refused_management_key_is_not_tried_again_until_something_changes() {
+    let right = ["right", "-management-", "key"].concat();
+    let server = refusing_proxy(&right).await;
+    let (_dir, service, id) = service().await;
+    let patch = |values: serde_json::Value| {
+        serde_json::from_value::<rein_protocol::ProxyProfilePatch>(values).expect("patch")
+    };
+    service
+        .update_profile(&id, patch(serde_json::json!({ "base_url": server.uri() })))
+        .await
+        .expect("update");
+
+    let report = service.test(&id).await.expect("probe");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "management_key_rejected")
+    );
+    assert_eq!(management_tries(&server).await, 1);
+
+    // What reads in the background says so without asking the proxy again,
+    // and the models are still read.
+    let limits = service.limits(&id).await.expect("limits");
+    assert!(!limits.available);
+    let source = service.account_limits(&id).await.expect("accounts");
+    assert_eq!(
+        source.state,
+        rein_protocol::AccountLimitSourceState::ManagementKeyRejected
+    );
+    let now = chrono::Utc::now();
+    assert!(service.performance(&id, now, now, 1).await.is_err());
+    let catalog = service.models(&id, None).await.expect("models");
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(management_tries(&server).await, 1);
+
+    // A new key is used at once.
+    service
+        .update_profile(&id, patch(serde_json::json!({ "management_key": right })))
+        .await
+        .expect("update");
+    assert!(service.limits(&id).await.expect("limits").available);
+}

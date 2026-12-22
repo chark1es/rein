@@ -1,5 +1,4 @@
 import {
-  CheckIcon,
   CircleCheckIcon,
   CircleDotIcon,
   KeyRoundIcon,
@@ -11,7 +10,15 @@ import {
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
-import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -126,9 +133,8 @@ function managementValue(capabilities: ProxyCapabilities): string {
   return capabilities.version ? `${state} · ${capabilities.version}` : state;
 }
 
-/** The four lines a person needs from a probe. */
-function summaryRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
-  if (!capabilities) return [];
+/** What a person needs from a probe of a proxy that answered. */
+function summaryRows(capabilities: ProxyCapabilities, explained: boolean): ProbeRow[] {
   const t = p();
   const shapes = [
     capabilities.claude_models ? "Claude" : null,
@@ -138,19 +144,17 @@ function summaryRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
   const usageKnown = capabilities.usage_queue || capabilities.legacy_usage;
   return [
     {
-      label: t("summary.health"),
-      value: capabilities.reachable ? t("summary.ok") : t("summary.unreachable"),
-      ok: capabilities.reachable,
-    },
-    {
       label: t("summary.management"),
       value: managementValue(capabilities),
       ok: capabilities.management === "available" || capabilities.management === "open",
-      ...(capabilities.management === "needs_key"
-        ? { hint: t("summary.needsKeyHint") }
-        : capabilities.management === "disabled"
-          ? { hint: t("summary.disabledHint") }
-          : {}),
+      // The probe's own words, above, say more than this does.
+      ...(explained
+        ? {}
+        : capabilities.management === "needs_key"
+          ? { hint: t("summary.needsKeyHint") }
+          : capabilities.management === "disabled"
+            ? { hint: t("summary.disabledHint") }
+            : {}),
     },
     {
       label: t("summary.modelShape"),
@@ -169,8 +173,7 @@ function summaryRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
 const yesNo = (value: boolean, yes: string, no: string): ProbeRow["value"] => (value ? yes : no);
 
 /** Everything else the probe learned, behind a disclosure. */
-function detailRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
-  if (!capabilities) return [];
+function detailRows(capabilities: ProxyCapabilities): ProbeRow[] {
   const t = p();
   const row = (label: string, value: string, ok: boolean): ProbeRow => ({ label, value, ok });
   const supported = t("detail.supported");
@@ -257,37 +260,204 @@ function cooldownText(seconds: bigint | number | null | undefined): string {
   return t("cooldown.left", { left });
 }
 
+/** What a probe found wrong, or worth knowing, and what to do about it. */
 function Diagnostics({ diagnostics }: { diagnostics: ProxyDiagnostic[] }) {
-  const { t } = useTranslation(["settings", "common"]);
-  if (diagnostics.length === 0) {
-    return (
-      <p className="q-faint" style={{ fontSize: 12, margin: 0 }}>
-        {t("proxy.noTrouble")}
-      </p>
-    );
-  }
   return (
-    <div className="q-list">
+    <ul className="q-probe-notes">
       {diagnostics.map((diagnostic) => (
-        <div
-          key={`${diagnostic.code}:${diagnostic.message}`}
-          className="q-li"
-          style={{ display: "block" }}
-        >
-          <div className="flex gap-1.5 items-start">
-            {diagnostic.level === "error" ? (
-              <TriangleAlertIcon className="q-icon s14 q-danger" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            <span className="font-medium">{diagnostic.message}</span>
+        <li key={`${diagnostic.code}:${diagnostic.message}`}>
+          {diagnostic.level === "info" ? (
+            <CircleDotIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+          ) : (
+            <TriangleAlertIcon
+              className={cn("q-icon s14", diagnostic.level === "error" ? "q-danger" : "q-warn")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          )}
+          <div>
+            <div className="t">{withCode(sentence(diagnostic.message))}</div>
+            {diagnostic.hint ? <div className="s">{withCode(diagnostic.hint)}</div> : null}
           </div>
-          {diagnostic.hint ? (
-            <div className="q-faint" style={{ fontSize: 12, marginTop: 3 }}>
-              {diagnostic.hint}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The daemon's messages start in lower case, to follow a name; here they stand alone. */
+function sentence(message: string): string {
+  return message.charAt(0).toLocaleUpperCase() + message.slice(1);
+}
+
+/** The daemon marks config names with backticks; they are set in the code face. */
+function withCode(text: string): ReactNode {
+  return text.split("`").map((part, index) =>
+    index % 2 === 1 ? (
+      // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one fixed sentence
+      <code key={index} className="q-mono">
+        {part}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
+
+/** A row's glyph: works, doesn't, or neither. */
+function ProbeGlyph({ ok }: { ok: ProbeRow["ok"] }) {
+  const Icon = ok === true ? CircleCheckIcon : ok === false ? TriangleAlertIcon : CircleDotIcon;
+  return (
+    <Icon
+      className={cn("q-icon s14", ok === true ? "q-ok" : ok === false ? "q-warn" : "q-faint")}
+      strokeWidth={1.5}
+      aria-hidden
+    />
+  );
+}
+
+/**
+ * The connection's state and the last probe of it: one line that says whether
+ * it works, then what is wrong and what the proxy offers.
+ */
+function ProbeRows({ profile }: { profile: ProxyProfile }) {
+  const proxy = useProxyStore();
+  const { t } = useTranslation(["settings", "common"]);
+  const host = useHostName();
+  const report = proxy.useProxy((state) => state.reports[profile.id]);
+  const testing = proxy.useProxy((state) => state.testing[profile.id] ?? false);
+  // Probe sends this profile's id to this computer: only once its own read succeeded.
+  const readOk = proxy.useProxy(proxyReadOk);
+  const caps = report?.capabilities ?? profile.capabilities;
+  const [hidden, setHidden] = useProbeHidden(profile.id, caps?.detected_at ?? null);
+  const problems = (report?.diagnostics ?? []).filter((entry) => entry.level !== "info");
+  const notes = (report?.diagnostics ?? []).filter((entry) => entry.level === "info");
+  // An unreachable proxy told rein nothing else: the rest would only read "no".
+  const found = caps?.reachable ? caps : null;
+  const hasResults = problems.length > 0 || found !== null;
+  const summary = found ? summaryRows(found, report !== undefined) : [];
+  const latency = report?.capabilities.reachable
+    ? formatNumber(Number(report.latency_ms), {
+        style: "unit",
+        unit: "millisecond",
+        unitDisplay: "short",
+      })
+    : null;
+
+  return (
+    <>
+      <div className="q-field q-field-auto">
+        <div className="lab">
+          <div className="t q-probe-state" role="status">
+            {testing ? (
+              <>
+                <RefreshCwIcon
+                  className="q-icon s14 q-spin q-faint"
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+                {t("proxy.probe.probing")}
+              </>
+            ) : caps ? (
+              <>
+                {caps.reachable ? (
+                  <ProbeGlyph ok={problems.length === 0} />
+                ) : (
+                  <TriangleAlertIcon
+                    className="q-icon s14 q-danger"
+                    strokeWidth={1.5}
+                    aria-hidden
+                  />
+                )}
+                {!caps.reachable
+                  ? t("proxy.summary.unreachable")
+                  : problems.length > 0
+                    ? t("proxy.probe.connectedProblems", { count: problems.length })
+                    : t("proxy.probe.connected")}
+              </>
+            ) : (
+              <>
+                <ProbeGlyph ok="neutral" />
+                {t("proxy.probe.never")}
+              </>
+            )}
+          </div>
+          {caps ? (
+            <div className="s">
+              {[
+                latency,
+                t("proxy.probe.when", { when: formatRelativeTime(caps.detected_at), host }),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </div>
           ) : null}
         </div>
-      ))}
-    </div>
+        <div className="ctl">
+          {hasResults && !testing ? (
+            <button
+              type="button"
+              className="q-btn ghost"
+              aria-expanded={!hidden}
+              onClick={() => setHidden(!hidden)}
+            >
+              {hidden ? t("proxy.probe.show") : t("proxy.probe.hide")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="q-btn secondary"
+            disabled={testing || !readOk}
+            onClick={() => void proxy.testProxyProfile(profile.id)}
+          >
+            {t("proxy.probe.title")}
+          </button>
+        </div>
+      </div>
+      {hasResults && !hidden ? (
+        <div className="q-field q-field-block q-probe-results" data-stale={testing || undefined}>
+          {problems.length > 0 ? <Diagnostics diagnostics={problems} /> : null}
+          {found ? (
+            <>
+              <dl className="q-probe-facts">
+                {summary.map((row) => (
+                  <div key={row.label}>
+                    <dt>{row.label}</dt>
+                    <dd>
+                      <ProbeGlyph ok={row.ok} />
+                      <span>
+                        {row.value}
+                        {row.ok === false && row.hint ? (
+                          <span className="q-faint"> · {row.hint}</span>
+                        ) : null}
+                      </span>
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <Collapsible className="text-xs">
+                <CollapsibleTrigger className="gap-2 text-xs">
+                  {t("proxy.probe.details")}
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <dl className="q-probe-facts compact">
+                    {detailRows(found).map((row) => (
+                      <div key={row.label}>
+                        <dt>{row.label}</dt>
+                        <dd className={row.ok ? undefined : "q-faint"}>
+                          <span>{row.value}</span>
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {notes.length > 0 ? <Diagnostics diagnostics={notes} /> : null}
+                </CollapsiblePanel>
+              </Collapsible>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -1106,9 +1276,6 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
   const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const report = proxy.useProxy((state) => state.reports[profile.id]);
-  const testing = proxy.useProxy((state) => state.testing[profile.id] ?? false);
-  // Probe sends this profile's id to this computer: only once its own read succeeded.
-  const readOk = proxy.useProxy(proxyReadOk);
   // The catalogue shown is one key's: a proxy can list different models per key.
   const [viewKey, setViewKey] = useState<string | null>(null);
   const shownKey =
@@ -1118,13 +1285,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
   const catalog = proxy.useProxy((state) => state.catalogs[proxyCatalogKey(profile.id, shownKey)]);
   const limits = proxy.useProxy((state) => state.limits[profile.id]);
   const catalogLoading = proxy.useProxy((state) => state.catalogLoading);
-  const host = useHostName();
   const caps = report?.capabilities ?? profile.capabilities;
-  const [probeHidden, setProbeHidden] = useProbeHidden(profile.id, caps?.detected_at ?? null);
-  const showProbe = !probeHidden || testing;
-  const rows = showProbe ? summaryRows(caps) : [];
-  const details = showProbe ? detailRows(caps) : [];
-  const probeReport = showProbe ? report : undefined;
   const models = catalog?.models ?? [];
 
   return (
@@ -1134,7 +1295,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
           {t("proxy.connection")}
           <span className="grow" />
           <span className="q-faint" style={{ fontSize: 12, fontWeight: 400 }}>
-            {buildLabel(caps)}
+            {caps && !caps.reachable ? null : buildLabel(caps)}
           </span>
         </h2>
         <ProfileField
@@ -1154,107 +1315,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
             void proxy.updateProxyProfile(profile.id, proxyPatch({ clear_management_key: true }))
           }
         />
-        <div className="q-field" style={{ alignItems: "flex-start" }}>
-          <div className="lab">
-            <div className="t">{t("proxy.probe.title")}</div>
-            <div className="s">
-              {caps
-                ? t("proxy.probe.when", { when: formatRelativeTime(caps.detected_at), host })
-                : t("proxy.probe.never")}
-            </div>
-          </div>
-          <div className="ctl" style={{ display: "block" }}>
-            <div style={{ display: "flex", gap: 8, marginBottom: rows.length ? 12 : 0 }}>
-              <button
-                type="button"
-                className="q-btn secondary"
-                disabled={testing || !readOk}
-                onClick={() => void proxy.testProxyProfile(profile.id)}
-              >
-                <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {testing ? t("proxy.probe.probing") : t("proxy.probe.title")}
-              </button>
-              {probeReport ? (
-                <span className="q-faint num" style={{ alignSelf: "center", fontSize: 12 }}>
-                  {t("proxy.probe.roundTrip", {
-                    latency: formatNumber(Number(probeReport.latency_ms), {
-                      style: "unit",
-                      unit: "millisecond",
-                      unitDisplay: "short",
-                    }),
-                  })}
-                </span>
-              ) : null}
-              {caps && !testing ? (
-                <button
-                  type="button"
-                  className="q-btn ghost q-inline-end"
-                  style={{ marginInlineStart: "auto" }}
-                  aria-expanded={!probeHidden}
-                  onClick={() => setProbeHidden(!probeHidden)}
-                >
-                  {probeHidden ? t("proxy.probe.show") : t("proxy.probe.hide")}
-                </button>
-              ) : null}
-            </div>
-            {rows.length > 0 ? (
-              <div className="q-probe" style={{ paddingTop: 2 }}>
-                {rows.map((row) => (
-                  <Fragment key={row.label}>
-                    <span
-                      className={row.ok === true ? "q-ok" : row.ok === false ? "q-warn" : "q-faint"}
-                    >
-                      {row.ok === true ? (
-                        <CircleCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                      ) : row.ok === false ? (
-                        <TriangleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                      ) : (
-                        <CircleDotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                      )}
-                    </span>
-                    <div className="k">{row.label}</div>
-                    <div className={cn("v", row.ok === false && "q-faint")} title={row.hint}>
-                      {row.value}
-                      {row.ok === false && row.hint ? (
-                        <span className="q-faint"> · {row.hint}</span>
-                      ) : null}
-                    </div>
-                  </Fragment>
-                ))}
-              </div>
-            ) : null}
-            {details.length > 0 || probeReport ? (
-              <Collapsible className="mt-2 text-xs">
-                {/* Chevron and label on the probe rows' icon and label columns. */}
-                <CollapsibleTrigger className="gap-3 text-xs">
-                  {t("proxy.probe.details")}
-                </CollapsibleTrigger>
-                <CollapsiblePanel className="mt-2">
-                  {details.length > 0 ? (
-                    <div className="q-probe">
-                      {details.map((row) => (
-                        <Fragment key={row.label}>
-                          <span className={row.ok ? "q-ok" : "q-faint"}>
-                            {row.ok ? (
-                              <CheckIcon className="q-icon s14" strokeWidth={2} aria-hidden />
-                            ) : null}
-                          </span>
-                          <div className="k">{row.label}</div>
-                          <div className={cn("v", !row.ok && "q-faint")}>{row.value}</div>
-                        </Fragment>
-                      ))}
-                    </div>
-                  ) : null}
-                  {probeReport ? (
-                    <div className="mt-3">
-                      <Diagnostics diagnostics={probeReport.diagnostics} />
-                    </div>
-                  ) : null}
-                </CollapsiblePanel>
-              </Collapsible>
-            ) : null}
-          </div>
-        </div>
+        <ProbeRows profile={profile} />
       </div>
 
       <AccessKeys profile={profile} />

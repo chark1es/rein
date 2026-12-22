@@ -199,8 +199,9 @@ call. Writes invalidate the affected profile immediately.
 
 ```
 HEAD /healthz                         -> reachable
-GET  /v0/management/debug  (no key)   -> disabled | needs_key | open, plus X-CPA-* headers
-GET  /v0/management/usage-queue       -> usage_queue
+GET  /v0/management/debug             -> disabled | needs_key | available, plus X-CPA-* headers
+GET  /v0/management/debug  (no key)   -> open; sent only after a key worked, or when none is stored
+GET  /v0/management/usage-queue?count=0 -> usage_queue
 GET  /v0/management/usage             -> legacy_usage
 GET  /v8/management/config            -> v8_config, v8_etag
 GET  /v8/management/performance       -> performance
@@ -212,6 +213,22 @@ GET  /v1/models  + Anthropic-Version  -> claude_models                          
 GET  /v1beta/models                   -> gemini_models                          (per access key)
 ```
 
+The steps up to the first management answer run one at a time; everything after it runs at once, so a
+slow proxy costs a few round trips rather than one per route. Two rules shape the order:
+
+- **A wrong management key is sent once.** CLIProxyAPI locks an address out of its management API for
+  30 minutes after five refused requests, counts a request without a key as refused, and clears the
+  count on a request with the right key. So the key is checked first, and nothing else is asked when
+  it is refused. rein then remembers the refusal: credential health, account limits, model aliases
+  and performance leave the key alone until the profile is edited, a probe succeeds, or three hours
+  and a quarter pass (the proxy forgets an address after two quiet hours). A probe always asks.
+- **Probing takes no usage records.** Reading the usage queue removes what it returns, so the probe
+  asks for a count of zero: CLIProxyAPI answers 400, which proves the route is there.
+
+A profile edited while its probe runs is probed again, so a report never describes an address or key
+the profile no longer has. The app probes by itself after a profile is added or its address or a key
+changes, not when Settings is opened: without a stored key each probe costs one of the five tries.
+
 The three client-route probes run once per access key (once keyless when the profile has none).
 A model-shape boolean is true when any key read it. A key the proxy rejects is reported as
 `client_key_rejected` naming the key by its label, and a key that lists no models as
@@ -219,7 +236,7 @@ A model-shape boolean is true when any key read it. A key the proxy rejects is r
 `client-keys` allowlist for it; otherwise it says the proxy lists no models for the key, which is
 what an upstream proxy with nothing configured does.
 
-A 404 only means "absent" once the keyless management probe established that management routes are
+A 404 only means "absent" once the management check established that management routes are
 registered at all; otherwise "disabled" and "route missing" are indistinguishable. The `X-CPA-*`
 headers are informational — rein records them but never uses them to decide a feature.
 
@@ -228,7 +245,7 @@ headers are informational — rein records them but never uses them to decide a 
 | Capability | Probe | Upstream `v8.0.69` | Fork (target) |
 |---|---|---|---|
 | Health | `HEAD /healthz` | yes | yes |
-| Management routes registered | keyless `/v0/management/debug` → 401/403 | when configured | when configured |
+| Management routes registered | `/v0/management/debug` → anything but 404 | when configured | when configured |
 | Build headers | `X-CPA-VERSION`, `X-CPA-COMMIT`, `X-CPA-SUPPORT-PLUGIN` | yes | yes |
 | Legacy usage | `/v0/management/usage` | 404 since 6.10 | 404 |
 | Usage queue | `/v0/management/usage-queue` | yes (≥ 6.10.8) | yes |
@@ -392,8 +409,10 @@ Not verified against a live upstream build: whether upstream v8.1.x still answer
 ## Diagnostic codes
 
 `ProxyTestReport.diagnostics` is ordered error, warning, info. Codes include
-`unreachable`, `unhealthy`, `management_disabled`, `management_key_missing`, `management_open`,
-`management_key_rejected`, `client_key_rejected` (names the access key's label),
+`connection_refused`, `name_not_found`, `tls_failed`, `timed_out` and `unreachable` (nothing
+answered, and why), `not_a_proxy` (something else answers there), `unhealthy`, `management_disabled`,
+`management_local_only` (`remote-management.allow-remote` is off), `management_key_missing`,
+`management_open`, `management_key_rejected`, `management_locked_out` (with the time left), `client_key_rejected` (names the access key's label),
 `client_key_no_models`, `client_key_unreadable` and `client_key_missing` (a key whose secret could
 not be read, or is not stored, on the host; such a key is reported, not probed without a key),
 `client_route_absent`, `models_unreachable` and `management_basic`. Messages and hints never contain a key.

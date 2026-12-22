@@ -1187,7 +1187,6 @@
       "removeDescription": "Its key is deleted from {{host}}. A harness that used it switches to the profile’s first remaining key.",
       "removeButton": "Remove key"
     },
-    "noTrouble": "No trouble found. rein can read models and usage from this profile.",
     "build": {
       "notTested": "Not tested",
       "fork": "Fork build",
@@ -1202,7 +1201,6 @@
       "unknown": "Unknown"
     },
     "summary": {
-      "health": "Health",
       "ok": "OK",
       "unreachable": "Unreachable",
       "management": "Management",
@@ -1285,11 +1283,13 @@
       "restarting": "Restarting…"
     },
     "probe": {
+      "connected": "Connected",
+      "connectedProblems_one": "Connected · {{count}} problem",
+      "connectedProblems_other": "Connected · {{count}} problems",
       "title": "Probe",
       "when": "{{when}} from {{host}}",
-      "never": "not probed yet",
+      "never": "Not probed yet",
       "probing": "Probing…",
-      "roundTrip": "{{latency}} round trip",
       "details": "Details",
       "hide": "Hide results",
       "show": "Show results"

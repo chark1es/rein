@@ -165,6 +165,20 @@ export function proxyModelsIn(
   return catalogs[proxyCatalogKey(active.profile.id, key)]?.models ?? [];
 }
 
+/** Whether an edit changes what a probe would find: the address or a key. */
+function changesConnection(values: ProxyProfilePatch): boolean {
+  return Boolean(
+    values.base_url ||
+      values.management_key ||
+      values.clear_management_key ||
+      values.api_key ||
+      values.clear_api_key ||
+      values.add_access_keys?.length ||
+      values.remove_access_keys?.length ||
+      values.update_access_keys?.some((update) => update.key),
+  );
+}
+
 /**
  * The store for one computer (ADR-159): Settings makes one per connected
  * computer through `storeForComputer`; the module's own exports below are the
@@ -305,7 +319,8 @@ export function createProxyStore(clientOf: () => ReinClient) {
           Number(right.default) - Number(left.default) || left.name.localeCompare(right.name),
       );
       patch({ profiles, selectedId: response.profile.id });
-      void loadProxyModels(response.profile.id);
+      // The probe reads the models too, once it has answered.
+      void testProxyProfile(response.profile.id);
       return response.profile;
     } catch (error) {
       patch({ saveError: toProtoError(error) });
@@ -330,6 +345,12 @@ export function createProxyStore(clientOf: () => ReinClient) {
           profile.id === profileId ? response.profile : profile,
         ),
       });
+      if (changesConnection(values)) {
+        // The last report is about an address or a key it no longer has.
+        const { [profileId]: _stale, ...reports } = state.reports;
+        patch({ reports });
+        void testProxyProfile(profileId);
+      }
       return true;
     } catch (error) {
       patch({ saveError: toProtoError(error) });
@@ -350,14 +371,20 @@ export function createProxyStore(clientOf: () => ReinClient) {
     }
   }
 
+  /** Each profile's newest probe: an older one still running answers too late. */
+  const probes = new Map<ProxyProfileId, number>();
+
   async function testProxyProfile(profileId: ProxyProfileId): Promise<void> {
+    const probe = (probes.get(profileId) ?? 0) + 1;
+    probes.set(profileId, probe);
+    const newest = () => probes.get(profileId) === probe;
     patch({ testing: { ...state.testing, [profileId]: true }, saveError: null });
     try {
       const response = await clientOf().request({
         type: "test_proxy_profile",
         profile_id: profileId,
       });
-      if (response.type !== "proxy_tested") return;
+      if (response.type !== "proxy_tested" || !newest()) return;
       // A probe is the moment someone checks the proxy; read every key's
       // models fresh rather than showing the catalogues from before.
       const profile = state.profiles.find((candidate) => candidate.id === profileId);
@@ -373,9 +400,9 @@ export function createProxyStore(clientOf: () => ReinClient) {
         ),
       });
     } catch (error) {
-      patch({ saveError: toProtoError(error) });
+      if (newest()) patch({ saveError: toProtoError(error) });
     } finally {
-      patch({ testing: { ...state.testing, [profileId]: false } });
+      if (newest()) patch({ testing: { ...state.testing, [profileId]: false } });
     }
   }
 
@@ -565,7 +592,15 @@ export function createProxyStore(clientOf: () => ReinClient) {
       return;
     }
     if (event.type === "profile_tested") {
-      setState({ ...state, reports: { ...state.reports, [event.profile_id]: event.report } });
+      setState({
+        ...state,
+        reports: { ...state.reports, [event.profile_id]: event.report },
+        profiles: state.profiles.map((profile) =>
+          profile.id === event.profile_id
+            ? { ...profile, capabilities: event.report.capabilities }
+            : profile,
+        ),
+      });
       return;
     }
     if (event.type === "models_changed") {

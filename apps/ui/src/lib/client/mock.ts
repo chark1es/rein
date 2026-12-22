@@ -2521,7 +2521,7 @@ function mockProxyReport(): ProxyTestReport {
         hint: "No action needed.",
       },
       {
-        level: "warning",
+        level: "info",
         code: "legacy_usage_missing",
         message: "The ≤ 6.9 usage endpoint is absent, so rein counts usage itself.",
         hint: "That is expected on 6.10 and newer.",

@@ -23,11 +23,13 @@ import {
   proxyCatalogKey,
   proxyModelsFor,
   proxyOverrideFor,
+  proxyPatch,
   resetProxyStoreForTests,
   setHarnessAccessKey,
   setHarnessOverride,
   supportsAccessKeys,
   testProxyProfile,
+  updateProxyProfile,
 } from "./proxyStore";
 
 function model(id: string): ProxyModel {
@@ -359,5 +361,65 @@ describe("a daemon from before access keys", () => {
       profile_id: "proxy_a",
       refresh: true,
     });
+  });
+});
+
+describe("probing after an edit", () => {
+  const report = (latency: bigint) => ({
+    capabilities: null,
+    latency_ms: latency,
+    diagnostics: [],
+  });
+  const probes = () =>
+    request.mock.calls.filter(([body]) => body.type === "test_proxy_profile").length;
+
+  beforeEach(() => {
+    request.mockReset();
+    resetProxyStoreForTests({
+      profiles: [profile()],
+      reports: { proxy_a: report(1n) as never },
+    });
+  });
+
+  it("drops the old report and probes when the address or a key changes", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    request.mockImplementation((body: { type: string }) =>
+      body.type === "update_proxy_profile"
+        ? Promise.resolve({ type: "proxy_profile", profile: profile() })
+        : new Promise((resolve) => {
+            answer = resolve;
+          }),
+    );
+    await updateProxyProfile("proxy_a", proxyPatch({ base_url: "https://moved.example" }));
+    expect(getProxyState().reports.proxy_a).toBeUndefined();
+    expect(getProxyState().testing.proxy_a).toBe(true);
+    expect(probes()).toBe(1);
+    answer({ type: "proxy_tested", report: report(2n) });
+    await vi.waitFor(() => expect(getProxyState().testing.proxy_a).toBe(false));
+    expect(getProxyState().reports.proxy_a?.latency_ms).toBe(2n);
+  });
+
+  it("leaves the report alone when only the name changes", async () => {
+    request.mockResolvedValue({ type: "proxy_profile", profile: profile({ name: "Office" }) });
+    await updateProxyProfile("proxy_a", proxyPatch({ name: "Office" }));
+    expect(getProxyState().reports.proxy_a?.latency_ms).toBe(1n);
+    expect(probes()).toBe(0);
+  });
+
+  it("keeps the newest probe's answer when an older one arrives after it", async () => {
+    const answers: ((value: unknown) => void)[] = [];
+    request.mockImplementation((body: { type: string }) =>
+      body.type === "test_proxy_profile"
+        ? new Promise((resolve) => answers.push(resolve))
+        : new Promise(() => undefined),
+    );
+    const first = testProxyProfile("proxy_a");
+    const second = testProxyProfile("proxy_a");
+    answers[1]?.({ type: "proxy_tested", report: report(20n) });
+    await second;
+    answers[0]?.({ type: "proxy_tested", report: report(10n) });
+    await first;
+    expect(getProxyState().reports.proxy_a?.latency_ms).toBe(20n);
+    expect(getProxyState().testing.proxy_a).toBe(false);
   });
 });
