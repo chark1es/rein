@@ -304,6 +304,30 @@ export function ComputerModelChoice({
       : []),
   ];
 
+  // Save sits with the last field: beside the choice while that is the card's
+  // only row, in the card's last row once the mode has fields of its own.
+  const alone = shown.mode === "off";
+  const actions = (
+    <>
+      <button
+        type="button"
+        className="q-btn ghost"
+        disabled={Object.keys(draft).length === 0}
+        onClick={() => setDraft({})}
+      >
+        {t("common:reset")}
+      </button>
+      <button
+        type="button"
+        className="q-btn primary"
+        disabled={!changes || blocked || setting.saving}
+        onClick={save}
+      >
+        {setting.saving ? t("common:saving") : t("common:save")}
+      </button>
+    </>
+  );
+
   return (
     <div className="q-group">
       <h2>{heading}</h2>
@@ -323,6 +347,11 @@ export function ComputerModelChoice({
           <div className="t">
             {field === "title" ? t("textGeneration.whoWrites") : t("sourceControl.whoWrites")}
           </div>
+          {alone ? (
+            <div className="s" role="status">
+              {changes ? t("common:unsavedChanges") : ""}
+            </div>
+          ) : null}
         </div>
         <div className="ctl">
           {field === "source_control" ? (
@@ -333,6 +362,7 @@ export function ComputerModelChoice({
           ) : (
             <ModePicker value={shown.mode} onChange={(mode) => setDraft({ ...draft, mode })} />
           )}
+          {alone ? <div className="q-ctl-acts">{actions}</div> : null}
         </div>
       </div>
       {shown.mode === "coding_agent" ? (
@@ -393,27 +423,14 @@ export function ComputerModelChoice({
           />
         </label>
       ) : null}
-      <div className="q-savebar">
-        <span className="note" role="status">
-          {changes ? t("common:unsavedChanges") : ""}
-        </span>
-        <button
-          type="button"
-          className="q-btn ghost"
-          disabled={Object.keys(draft).length === 0}
-          onClick={() => setDraft({})}
-        >
-          {t("common:reset")}
-        </button>
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={!changes || blocked || setting.saving}
-          onClick={save}
-        >
-          {setting.saving ? t("common:saving") : t("common:save")}
-        </button>
-      </div>
+      {alone ? null : (
+        <div className="q-savebar">
+          <span className="note" role="status">
+            {changes ? t("common:unsavedChanges") : ""}
+          </span>
+          {actions}
+        </div>
+      )}
     </div>
   );
 }

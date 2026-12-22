@@ -15,7 +15,6 @@ import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useSta
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
@@ -385,11 +384,11 @@ function newKeyDraft(label: string): KeyDraft {
   return { id: keyDraftId, label, key: "" };
 }
 
-function AddProfile() {
+/** The new-profile form; the section's heading opens it. */
+function AddProfile({ onClose }: { onClose: () => void }) {
   const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
-  const [open, setOpen] = useState(false);
   const [name, setName] = useState("CLIProxyAPI");
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:8317");
   const [managementKey, setManagementKey] = useState("");
@@ -399,14 +398,6 @@ function AddProfile() {
   // A key with a value needs a label; a row left blank is skipped.
   const entered = keys.filter((key) => key.key.trim());
   const unlabelled = entered.some((key) => !key.label.trim());
-
-  if (!open) {
-    return (
-      <button type="button" className="q-btn secondary" onClick={() => setOpen(true)}>
-        <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden /> {t("proxy.add.button")}
-      </button>
-    );
-  }
 
   return (
     <div className="q-group">
@@ -510,7 +501,7 @@ function AddProfile() {
           </div>
           <button
             type="button"
-            className="q-btn ghost"
+            className="q-btn ghost q-inline-start"
             style={{ marginTop: 6 }}
             onClick={() => setKeys([...keys, newKeyDraft("")])}
           >
@@ -531,8 +522,8 @@ function AddProfile() {
           />
         </div>
       </div>
-      <div className="flex gap-2 justify-end">
-        <button type="button" className="q-btn ghost" onClick={() => setOpen(false)}>
+      <div className="q-savebar">
+        <button type="button" className="q-btn ghost" onClick={onClose}>
           {t("common:cancel")}
         </button>
         <button
@@ -557,7 +548,7 @@ function AddProfile() {
               })
               .then((profile) => {
                 setSaving(false);
-                if (profile) setOpen(false);
+                if (profile) onClose();
               });
           }}
         >
@@ -594,7 +585,7 @@ function ProfileField({
         />
         <button
           type="button"
-          className="q-btn secondary"
+          className="q-btn primary"
           disabled={draft === value}
           onClick={() => onSave(draft.trim())}
         >
@@ -639,6 +630,9 @@ function SecretField({
               placeholder={t("proxy.newKey")}
               aria-label={t("proxy.newKeyLabel", { label })}
             />
+            <button type="button" className="q-btn ghost" onClick={() => setEditing(false)}>
+              {t("common:cancel")}
+            </button>
             <button
               type="button"
               className="q-btn primary"
@@ -651,9 +645,6 @@ function SecretField({
             >
               {t("common:save")}
             </button>
-            <button type="button" className="q-btn ghost" onClick={() => setEditing(false)}>
-              {t("common:cancel")}
-            </button>
           </>
         ) : (
           <>
@@ -661,14 +652,14 @@ function SecretField({
               <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {hasKey ? t("proxy.storedOn", { host }) : t("proxy.noKeyStored")}
             </span>
-            <button type="button" className="q-btn secondary" onClick={() => setEditing(true)}>
-              {t("proxy.replace")}
-            </button>
             {hasKey ? (
-              <button type="button" className="q-btn danger" onClick={onClear}>
+              <button type="button" className="q-btn ghost danger" onClick={onClear}>
                 {t("common:remove")}
               </button>
             ) : null}
+            <button type="button" className="q-btn secondary" onClick={() => setEditing(true)}>
+              {t("proxy.replace")}
+            </button>
           </>
         )}
       </div>
@@ -772,7 +763,7 @@ function AccessKeyRow({
               <MenuContent align="end" className="w-44">
                 <MenuItem
                   icon={<PencilIcon />}
-                  onClick={() => {
+                  onSelect={() => {
                     setValue(accessKey.label);
                     setMode("rename");
                   }}
@@ -780,7 +771,7 @@ function AccessKeyRow({
                   {t("proxy.keys.rename")}
                 </MenuItem>
                 <MenuSeparator />
-                <MenuItem icon={<Trash2Icon />} destructive onClick={() => setConfirmRemove(true)}>
+                <MenuItem icon={<Trash2Icon />} destructive onSelect={() => setConfirmRemove(true)}>
                   {t("common:remove")}
                 </MenuItem>
               </MenuContent>
@@ -824,11 +815,11 @@ function AccessKeyRow({
               // biome-ignore lint/a11y/noAutofocus: the field the person just asked to edit
               autoFocus
             />
-            <button type="submit" className="q-btn primary" disabled={!value.trim()}>
-              {t("common:save")}
-            </button>
             <button type="button" className="q-btn ghost" onClick={close}>
               {t("common:cancel")}
+            </button>
+            <button type="submit" className="q-btn primary" disabled={!value.trim()}>
+              {t("common:save")}
             </button>
           </form>
         )}
@@ -837,29 +828,13 @@ function AccessKeyRow({
   );
 }
 
-/** Adds one key to a stored profile. */
-function AddAccessKey({ profile }: { profile: ProxyProfile }) {
+/** The row that adds one key to a stored profile; the heading's Add key opens it. */
+function AddAccessKey({ profile, onClose }: { profile: ProxyProfile; onClose: () => void }) {
   const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
-  const [open, setOpen] = useState(false);
   const [label, setLabel] = useState("");
   const [key, setKey] = useState("");
-  const close = () => {
-    setOpen(false);
-    setLabel("");
-    setKey("");
-  };
-  if (!open) {
-    return (
-      <div className="flex justify-end" style={{ paddingTop: 10 }}>
-        <button type="button" className="q-btn secondary" onClick={() => setOpen(true)}>
-          <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("proxy.keys.add")}
-        </button>
-      </div>
-    );
-  }
   return (
     <div className="q-field">
       <div className="lab">
@@ -878,7 +853,7 @@ function AddAccessKey({ profile }: { profile: ProxyProfile }) {
               proxyPatch({ add_access_keys: [{ label: label.trim(), key: key.trim() }] }),
             )
             .then((saved) => {
-              if (saved) close();
+              if (saved) onClose();
             });
         }}
       >
@@ -906,8 +881,8 @@ function AddAccessKey({ profile }: { profile: ProxyProfile }) {
             />
           </div>
         </div>
-        <div className="flex gap-2 justify-end" style={{ marginTop: 8 }}>
-          <button type="button" className="q-btn ghost" onClick={close}>
+        <div className="q-acts">
+          <button type="button" className="q-btn ghost" onClick={onClose}>
             {t("common:cancel")}
           </button>
           <button type="submit" className="q-btn primary" disabled={!label.trim() || !key.trim()}>
@@ -922,6 +897,7 @@ function AddAccessKey({ profile }: { profile: ProxyProfile }) {
 function AccessKeys({ profile }: { profile: ProxyProfile }) {
   const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
+  const [adding, setAdding] = useState(false);
   if (!supportsAccessKeys(profile)) {
     // A daemon from before access keys stores one key per profile.
     return (
@@ -943,7 +919,15 @@ function AccessKeys({ profile }: { profile: ProxyProfile }) {
   }
   return (
     <div className="q-group">
-      <h2>{t("proxy.keys.title")}</h2>
+      <div className="q-group-head">
+        <h2>{t("proxy.keys.title")}</h2>
+        {adding ? null : (
+          <button type="button" className="q-btn secondary" onClick={() => setAdding(true)}>
+            <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("proxy.keys.add")}
+          </button>
+        )}
+      </div>
       <p className="desc">{t("proxy.keys.hint")}</p>
       {accessKeysOf(profile).length === 0 ? (
         <p className="q-faint" style={{ fontSize: 12, margin: 0 }}>
@@ -954,7 +938,7 @@ function AccessKeys({ profile }: { profile: ProxyProfile }) {
           <AccessKeyRow key={accessKey.id} profile={profile} accessKey={accessKey} />
         ))
       )}
-      <AddAccessKey profile={profile} />
+      {adding ? <AddAccessKey profile={profile} onClose={() => setAdding(false)} /> : null}
     </div>
   );
 }
@@ -987,24 +971,6 @@ function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: Harn
           </div>
         </div>
         <div className="ctl">
-          <Switch
-            checked={enabled}
-            aria-label={t("proxy.harness.routeLabel", { harness: HARNESS_LABELS[harness] })}
-            disabled={saving}
-            onCheckedChange={() => void proxy.setHarnessOverride(profile.id, harness, !enabled)}
-          />
-          {several && enabled && override ? (
-            <ChipSelect
-              size="chip"
-              label={t("proxy.harness.keyLabel", { harness: HARNESS_LABELS[harness] })}
-              value={keyId ?? ""}
-              disabled={saving}
-              options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
-              onChange={(next) => {
-                if (next !== keyId) void proxy.setHarnessAccessKey(profile.id, harness, next);
-              }}
-            />
-          ) : null}
           <span className="q-mono q-faint q-cfgpath" title={override?.config_path}>
             {override?.config_path?.split(" · ").map((path) => {
               const file = path.lastIndexOf("/") + 1;
@@ -1017,6 +983,24 @@ function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: Harn
               );
             })}
           </span>
+          {several && enabled && override ? (
+            <ChipSelect
+              size="chip"
+              label={t("proxy.harness.keyLabel", { harness: HARNESS_LABELS[harness] })}
+              value={keyId ?? ""}
+              disabled={saving}
+              options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
+              onChange={(next) => {
+                if (next !== keyId) void proxy.setHarnessAccessKey(profile.id, harness, next);
+              }}
+            />
+          ) : null}
+          <Switch
+            checked={enabled}
+            aria-label={t("proxy.harness.routeLabel", { harness: HARNESS_LABELS[harness] })}
+            disabled={saving}
+            onCheckedChange={() => void proxy.setHarnessOverride(profile.id, harness, !enabled)}
+          />
         </div>
       </div>
       {enabled && override && override.preview.length > 0 ? (
@@ -1102,8 +1086,8 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
       t("proxy.apply.keepOld")
     );
   return (
-    <div className="q-applybar">
-      <span className="q-faint note" role="status">
+    <div className="q-savebar">
+      <span className="note" role="status">
         {note}
       </span>
       <button
@@ -1276,51 +1260,53 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
       <AccessKeys profile={profile} />
 
       <div className="q-group">
-        <h2>
-          {t("proxy.models.title")}
-          {accessKeysOf(profile).length > 1 ? (
-            <ChipSelect
-              size="chip"
-              className="ml-2 font-normal"
-              label={t("proxy.models.keyLabel")}
-              value={shownKey ?? ""}
-              options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
-              onChange={(next) => {
-                setViewKey(next);
-                void proxy.loadProxyModels(profile.id, { accessKey: next });
-              }}
-            />
-          ) : null}
-          <span className="grow" />
-          <span className="q-faint" style={{ fontSize: 12, fontWeight: 400 }}>
-            {catalogLoading
-              ? null
-              : catalog?.aliases_merged
-                ? t("proxy.models.fromAliases", { count: models.length })
-                : t("proxy.models.fromResponses", { count: models.length })}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="ml-1.5 font-normal"
-            disabled={catalogLoading}
-            onClick={() =>
-              void proxy.loadProxyModels(profile.id, {
-                refresh: true,
-                ...(shownKey ? { accessKey: shownKey } : {}),
-              })
-            }
-            title={t("proxy.models.refreshTitle", { profile: profile.name })}
-            aria-label={t("proxy.models.refreshAria")}
-          >
-            <RefreshCwIcon
-              className={cn("size-3", catalogLoading && "q-spin")}
-              strokeWidth={1.5}
-              aria-hidden
-            />
-            {t("common:refresh")}
-          </Button>
-        </h2>
+        <div className="q-group-head">
+          <h2>
+            {t("proxy.models.title")}
+            {accessKeysOf(profile).length > 1 ? (
+              <ChipSelect
+                size="chip"
+                className="ml-2 font-normal"
+                label={t("proxy.models.keyLabel")}
+                value={shownKey ?? ""}
+                options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
+                onChange={(next) => {
+                  setViewKey(next);
+                  void proxy.loadProxyModels(profile.id, { accessKey: next });
+                }}
+              />
+            ) : null}
+          </h2>
+          <div className="q-harness-head">
+            <span className="q-faint" style={{ fontSize: 12 }}>
+              {catalogLoading
+                ? null
+                : catalog?.aliases_merged
+                  ? t("proxy.models.fromAliases", { count: models.length })
+                  : t("proxy.models.fromResponses", { count: models.length })}
+            </span>
+            <button
+              type="button"
+              className="q-btn ghost"
+              disabled={catalogLoading}
+              onClick={() =>
+                void proxy.loadProxyModels(profile.id, {
+                  refresh: true,
+                  ...(shownKey ? { accessKey: shownKey } : {}),
+                })
+              }
+              title={t("proxy.models.refreshTitle", { profile: profile.name })}
+              aria-label={t("proxy.models.refreshAria")}
+            >
+              <RefreshCwIcon
+                className={cn("q-icon s14", catalogLoading && "q-spin")}
+                strokeWidth={1.5}
+                aria-hidden
+              />
+              {t("common:refresh")}
+            </button>
+          </div>
+        </div>
         <ModelTable models={models} loading={catalogLoading} />
       </div>
 
@@ -1448,6 +1434,7 @@ function ComputerProxy() {
     key === null ? state.connection.status : sliceFor(key, state)?.connection.status,
   );
   const host = useHostName();
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     if (connection === "online") void proxy.loadProxyProfiles();
@@ -1496,18 +1483,26 @@ function ComputerProxy() {
       <div className="q-group">
         <div className="q-group-head">
           <h2>{selected?.name ?? "CLIProxyAPI"}</h2>
-          {profiles.length > 1 ? (
-            <ChipSelect
-              label={t("proxy.profile")}
-              value={selected?.id ?? ""}
-              options={profiles.map((profile) => ({
-                value: profile.id,
-                label: profile.name,
-                hint: profile.base_url,
-              }))}
-              onChange={(id) => proxy.selectProxyProfile(id as ProxyProfileId)}
-            />
-          ) : null}
+          <div className="q-harness-head">
+            {profiles.length > 1 ? (
+              <ChipSelect
+                label={t("proxy.profile")}
+                value={selected?.id ?? ""}
+                options={profiles.map((profile) => ({
+                  value: profile.id,
+                  label: profile.name,
+                  hint: profile.base_url,
+                }))}
+                onChange={(id) => proxy.selectProxyProfile(id as ProxyProfileId)}
+              />
+            ) : null}
+            {adding ? null : (
+              <button type="button" className="q-btn secondary" onClick={() => setAdding(true)}>
+                <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {t("proxy.add.button")}
+              </button>
+            )}
+          </div>
         </div>
         <p className="desc">{t("proxy.lead", { host })}</p>
         {error && !loading && profiles.length > 0 ? (
@@ -1530,21 +1525,16 @@ function ComputerProxy() {
         ) : null}
       </div>
 
-      {profiles.length === 0 ? (
+      {adding ? (
+        <AddProfile onClose={() => setAdding(false)} />
+      ) : profiles.length === 0 ? (
         <div className="q-group">
           <h2>{t("proxy.noProfile")}</h2>
           <p className="desc">{t("proxy.noProfileHint")}</p>
-          <AddProfile />
         </div>
       ) : null}
 
       {selected ? <ProfileDetail profile={selected} /> : null}
-      {profiles.length > 0 ? (
-        <div className="flex gap-2 justify-end mt-3">
-          <AddProfile />
-        </div>
-      ) : null}
-
       {saveError ? (
         <p ref={errorMessage} role="alert" className="q-danger text-xs mt-3">
           {saveError.message}

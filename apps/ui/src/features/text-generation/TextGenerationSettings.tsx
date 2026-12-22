@@ -144,31 +144,29 @@ function GeneratorRow({ id, testable }: { id: TextGeneratorId; testable: boolean
           {generator.base_url}
         </div>
       </div>
-      <div className="ctl" style={{ display: "block" }}>
-        <div className="flex gap-2 items-center flex-wrap">
-          <span className="q-secret">
-            <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {generator.has_api_key
-              ? t("textGeneration.keyStored", { host })
-              : t("textGeneration.noKey")}
-          </span>
-          <button
-            type="button"
-            className="q-btn secondary"
-            disabled={testing || !testable}
-            onClick={() => void textGen.testTextGenerator(generator.id)}
-          >
-            {testing ? t("textGeneration.testing") : t("textGeneration.test")}
-          </button>
-          <button
-            type="button"
-            className="q-btn ghost"
-            onClick={() => void textGen.removeTextGenerator(generator.id)}
-          >
-            {t("common:remove")}
-          </button>
-        </div>
-        <div className="mt-1.5">
+      <div className="ctl">
+        <span className="q-secret">
+          <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          {generator.has_api_key
+            ? t("textGeneration.keyStored", { host })
+            : t("textGeneration.noKey")}
+        </span>
+        <button
+          type="button"
+          className="q-btn ghost danger"
+          onClick={() => void textGen.removeTextGenerator(generator.id)}
+        >
+          {t("common:remove")}
+        </button>
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={testing || !testable}
+          onClick={() => void textGen.testTextGenerator(generator.id)}
+        >
+          {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+        </button>
+        <div className="q-field-result">
           <TestResult generatorId={generator.id} />
         </div>
       </div>
@@ -176,11 +174,13 @@ function GeneratorRow({ id, testable }: { id: TextGeneratorId; testable: boolean
   );
 }
 
-/** The add form, exported so its reset behaviour can be tested. */
-export function AddGenerator() {
+/**
+ * The add form, opened from the section's heading; exported so what it forgets
+ * on closing can be tested.
+ */
+export function AddGenerator({ onClose }: { onClose: () => void }) {
   const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
-  const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<TextGeneratorKind>("open_ai_compatible");
   const [baseUrl, setBaseUrl] = useState("");
@@ -191,27 +191,12 @@ export function AddGenerator() {
   const saveError = textGen.useTextGeneration((state) => state.saveError);
   const host = useHostName();
 
-  // Closing the form always forgets the key and everything typed beside it,
-  // so a cancelled attempt leaves no secret on screen or in the next draft.
-  const reset = () => {
-    setName("");
-    setKind("open_ai_compatible");
-    setBaseUrl("");
-    setModel("");
-    setApiKey("");
-    setErrors(null);
-    setSaving(false);
+  // Closing unmounts the form, so a cancelled attempt leaves no key on screen
+  // or in the next draft; its error goes with it.
+  const close = () => {
     textGen.clearGeneratorSaveError();
+    onClose();
   };
-
-  if (!open) {
-    return (
-      <button type="button" className="q-btn secondary" onClick={() => setOpen(true)}>
-        <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {t("textGeneration.addGenerator")}
-      </button>
-    );
-  }
 
   const draft: TextGeneratorDraft = {
     name,
@@ -222,7 +207,7 @@ export function AddGenerator() {
   };
 
   return (
-    <div className="q-group" style={{ marginTop: 12 }}>
+    <div className="q-group">
       <h2>{t("textGeneration.newGenerator")}</h2>
       <div className="q-field">
         <div className="lab">
@@ -322,15 +307,14 @@ export function AddGenerator() {
           />
         </div>
       </div>
-      <div className="flex gap-2 justify-end">
-        <button
-          type="button"
-          className="q-btn ghost"
-          onClick={() => {
-            reset();
-            setOpen(false);
-          }}
-        >
+      <div className="q-savebar">
+        {saveError ? (
+          <span className="note err" role="alert">
+            {saveError.message}
+            {saveError.hint ? ` ${saveError.hint}` : ""}
+          </span>
+        ) : null}
+        <button type="button" className="q-btn ghost" onClick={close}>
           {t("common:cancel")}
         </button>
         <button
@@ -344,21 +328,13 @@ export function AddGenerator() {
             setSaving(true);
             void textGen.addTextGenerator(draft).then((generator) => {
               setSaving(false);
-              if (!generator) return;
-              reset();
-              setOpen(false);
+              if (generator) close();
             });
           }}
         >
           {saving ? t("common:saving") : t("textGeneration.saveGenerator")}
         </button>
       </div>
-      {saveError ? (
-        <p className="q-danger text-xs mt-2" role="alert">
-          {saveError.message}
-          {saveError.hint ? ` ${saveError.hint}` : ""}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -379,6 +355,8 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
     (state) => state.loaded && !state.error && textGen.generatorsCurrent(),
   );
   const host = hostName;
+  const [adding, setAdding] = useState(false);
+  const canAdd = !error && (generators.length > 0 || (loaded && !loading));
 
   useEffect(() => {
     if (connection === "online") void textGen.loadTextGenerators();
@@ -386,7 +364,15 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
 
   return (
     <div className="q-group">
-      <h2>{t("textGeneration.title")}</h2>
+      <div className="q-group-head">
+        <h2>{t("textGeneration.title")}</h2>
+        {canAdd && !adding ? (
+          <button type="button" className="q-btn secondary" onClick={() => setAdding(true)}>
+            <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("textGeneration.addGenerator")}
+          </button>
+        ) : null}
+      </div>
       <p className="desc">{t("textGeneration.lead", { host })}</p>
 
       {loading && generators.length === 0 ? (
@@ -409,18 +395,13 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
           </button>
         </div>
       ) : generators.length === 0 ? (
-        <>
-          <p className="desc">{t("textGeneration.empty")}</p>
-          {loaded ? <AddGenerator /> : null}
-        </>
+        <p className="desc">{t("textGeneration.empty")}</p>
       ) : (
-        <>
-          {generators.map((generator) => (
-            <GeneratorRow key={generator.id} id={generator.id} testable={current} />
-          ))}
-          <AddGenerator />
-        </>
+        generators.map((generator) => (
+          <GeneratorRow key={generator.id} id={generator.id} testable={current} />
+        ))
       )}
+      {canAdd && adding ? <AddGenerator onClose={() => setAdding(false)} /> : null}
     </div>
   );
 }

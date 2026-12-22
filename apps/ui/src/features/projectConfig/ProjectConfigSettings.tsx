@@ -251,7 +251,7 @@ function ProjectGroup({
                 {view.has_approvals ? (
                   <button
                     type="button"
-                    className="q-btn secondary"
+                    className="q-btn ghost"
                     onClick={() => void revokeProjectConfig(view, client)}
                   >
                     {t("projectConfig.withdraw")}

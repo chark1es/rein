@@ -332,7 +332,17 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 **Settings.** Takes over the sidebar instead of adding a column. It has a back button with "Settings" as the title, "Search settings", and nav groups (General, Appearance, Notifications, Shortcuts / *Machines*: Hosts & devices, Harnesses, Providers / *Tools*: MCP servers, Skills / *Account*: Account & relay). Esc or ‹ returns to the threads. The footer stays the same. The main area is one centred column, 928 px at most, the same on every settings page.
 
-A page is a title, a lead, then sections. A section is a small 14/600 heading (and a 12 px `fg-2` line when it needs one) over **one card**: `bg-raised`, a 1 px `line` border, a 12 px radius, no shadow. Its rows are split by hairlines, padded 12 × 16, at least 48 px tall, with a 13/500 title over a 12 px muted description and the control at the trailing edge. Save and Reset are the card's last row. Tables and lists are the same card. A card never holds another card. Spacing between sections is 32 px.
+A page is a title, a lead, then sections. A section is a small 14/600 heading (and a 12 px `fg-2` line when it needs one) over **one card**: `bg-raised`, a 1 px `line` border, a 12 px radius, no shadow. Its rows are split by hairlines, padded 12 × 16, at least 48 px tall, with a 13/500 title over a 12 px muted description and the control at the trailing edge. Tables and lists are the same card. A card never holds another card. Spacing between sections is 32 px.
+
+*Buttons.*
+
+- **Place.** A section's actions sit on its heading line, at the trailing edge; the page's own sit on the title line. An action never has a row to itself.
+- **Weight.** Blue is a page's one main action or a form's commit (Save, Add account, Connect). Add, Update all and a row's own action are outlined, at most one to a row unless they are equal choices. Refresh, Close, Cancel and a way elsewhere (Open thread, Use this version) are borderless. A destructive action is red: borderless when each row has one, outlined when it stands alone.
+- **Order.** Quiet first, main last, then a `⋯` menu, then the switch, so switches and menus share one column. A row with more than two actions folds the rest into the menu.
+- **Edge.** A borderless button that ends a line hangs its padding past the edge, so its label ends where the bordered buttons, switches and values do.
+- **Save.** Beside the field when it is the card's only one; otherwise Reset and Save are the card's last row.
+- **Refresh** keeps the width of its longest label on its leading side, where nothing shows it, so it comes first in its group.
+- **Phone.** A row's buttons stay on the label's line, at the trailing edge, and wrap under it, still trailing, when both don't fit. A table card's Revoke, Remove or switch shares the line with its name.
 
 - *Settings for:* the scope picker and the note on computers a change will not reach share one line, wrapping when they must. Under **All computers**, each computer is one row (face, name, chevron) that folds its contents. The computer in front starts open; the others mount when first opened and stay mounted, so a draft survives folding.
 - *Projects:* one compact row per project (icon, name, path, `rein.json` status) that opens in place to its fields.

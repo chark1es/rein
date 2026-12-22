@@ -192,7 +192,7 @@ function AccountsTable({
               <td className="r pr-0">
                 <button
                   type="button"
-                  className="q-btn danger"
+                  className="q-btn ghost danger"
                   aria-label={t("forges.removeLabel", {
                     name: account.display_name ?? account.username ?? forgeLabel(account.forge),
                   })}
@@ -716,10 +716,6 @@ function ComputerForges({ computer }: { computer: string }) {
 
   return (
     <>
-      <div className="q-scope-actions">
-        <RefreshButton onRefresh={load} disabled={loading} busy={loading} failed={error !== null} />
-      </div>
-
       {error ? (
         <div className="q-group">
           <p className="q-warn">{error}</p>
@@ -727,7 +723,15 @@ function ComputerForges({ computer }: { computer: string }) {
       ) : null}
 
       <div className="q-group">
-        <h2>{t("forges.accounts")}</h2>
+        <div className="q-group-head">
+          <h2>{t("forges.accounts")}</h2>
+          <RefreshButton
+            onRefresh={load}
+            disabled={loading}
+            busy={loading}
+            failed={error !== null}
+          />
+        </div>
         {loading ? (
           <AccountsTableSkeleton label={t("common:loading")} />
         ) : (

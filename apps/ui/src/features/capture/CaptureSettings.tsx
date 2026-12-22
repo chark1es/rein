@@ -194,6 +194,16 @@ function PermissionRow({
           <>
             <button
               type="button"
+              className="q-btn ghost"
+              onClick={() => {
+                setError(null);
+                void bridge.openSettings(kind).catch(() => setError(t("capture.errors.open")));
+              }}
+            >
+              {t("capture.permissions.openSettings")}
+            </button>
+            <button
+              type="button"
               className="q-btn secondary"
               onClick={() => {
                 setError(null);
@@ -204,16 +214,6 @@ function PermissionRow({
               }}
             >
               {t("capture.permissions.ask")}
-            </button>
-            <button
-              type="button"
-              className="q-btn ghost"
-              onClick={() => {
-                setError(null);
-                void bridge.openSettings(kind).catch(() => setError(t("capture.errors.open")));
-              }}
-            >
-              {t("capture.permissions.openSettings")}
             </button>
           </>
         )}

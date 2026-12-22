@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
@@ -16,6 +16,7 @@ import type {
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
+import { installPopupStubs } from "@/test/popups";
 
 import { SchedulesSettings } from "./SchedulesSettings";
 import { resetSchedulesStore, setSchedulesRequesterForTests } from "./store";
@@ -63,9 +64,17 @@ function run(patch: Partial<ScheduleRun> = {}): ScheduleRun {
   };
 }
 
+/** Opens a task's ⋯ menu and picks one of its actions. */
+async function pickAction(name: string, action: string) {
+  fireEvent.click(screen.getByRole("button", { name: `Actions for ${name}` }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: action }));
+}
+
 function ok(response: ResponseBody): Promise<ResponseBody> {
   return Promise.resolve(response);
 }
+
+beforeAll(installPopupStubs);
 
 beforeEach(() => {
   resetSchedulesStore();
@@ -146,12 +155,40 @@ describe("scheduled tasks settings", () => {
 
     await screen.findByText("Nightly review");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "History for Nightly review" }));
+      await pickAction("Nightly review", "History for Nightly review");
     });
 
     expect(await screen.findByText("History · Nightly review")).toBeTruthy();
     expect(screen.getByText("Started")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Open thread" })).toBeTruthy();
+  });
+
+  it("runs a task's menu from the keyboard, and Delete still asks first", async () => {
+    const requests: string[] = [];
+    setSchedulesRequesterForTests((request) => {
+      requests.push(request.type);
+      return ok(
+        request.type === "list_schedules"
+          ? { type: "schedules", tasks: [task()] }
+          : { type: "ack" },
+      );
+    });
+    render(<SchedulesSettings />);
+    await screen.findByText("Nightly review");
+    const press = (key: string) =>
+      act(async () => {
+        fireEvent.keyDown(document.activeElement as Element, { key });
+      });
+    const trigger = screen.getByRole("button", { name: "Actions for Nightly review" });
+    trigger.focus();
+    await press("ArrowDown");
+    expect(document.activeElement?.textContent).toBe("Edit");
+    await press("End");
+    expect(document.activeElement?.textContent).toBe("Delete");
+    await press("Enter");
+
+    expect(await screen.findByRole("alertdialog")).toBeTruthy();
+    expect(requests).not.toContain("delete_schedule");
   });
 
   it("shows field errors instead of creating an empty task", async () => {
@@ -261,7 +298,7 @@ describe("scheduled tasks settings", () => {
 
     await screen.findByText("Nightly review");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+      await pickAction("Nightly review", "Edit Nightly review");
     });
     fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review again." } });
     await act(async () => {
@@ -314,7 +351,7 @@ describe("scheduled tasks settings", () => {
 
     await screen.findByText("Nightly review");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+      await pickAction("Nightly review", "Edit Nightly review");
     });
     fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review again." } });
     await act(async () => {
@@ -370,7 +407,7 @@ describe("scheduled tasks settings", () => {
     await screen.findByText("Nightly review");
     expect(screen.queryByText("/webhooks/abc")).toBeNull();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+      await pickAction("Nightly review", "Edit Nightly review");
     });
 
     expect(await screen.findByText("/webhooks/abc")).toBeTruthy();
@@ -402,7 +439,7 @@ describe("scheduled tasks settings", () => {
 
     await screen.findByText("Nightly review");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+      await pickAction("Nightly review", "Edit Nightly review");
     });
 
     expect(await screen.findByText("Only an admin can read the webhook URL.")).toBeTruthy();

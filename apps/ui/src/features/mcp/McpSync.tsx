@@ -152,19 +152,19 @@ function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: bo
           {machine.fingerprint}
         </div>
         {local ? (
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button
-              disabled={busy}
-              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
-            >
-              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
-            </Button>
+          <div className="q-acts">
             <Button
               variant="secondary"
               disabled={busy}
               onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, false)}
             >
               {t("mcp.sync.confirmDecline")}
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
+            >
+              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
             </Button>
           </div>
         ) : (
@@ -355,7 +355,7 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
             <span className="q-mono">{transportSummary(conflict.theirs)}</span>
           </div>
         ) : null}
-        <div className="mt-2 flex flex-wrap gap-2">
+        <div className="q-acts">
           <Button
             variant="secondary"
             disabled={busy}

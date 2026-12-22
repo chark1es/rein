@@ -57,6 +57,7 @@
 }
 .q-ins-callout .acts {
   display: flex;
+  justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
 }
@@ -178,7 +179,7 @@
   box-shadow: none;
 }
 .q-form .q-ins-editor > .q-ins-meta {
-  padding: 8px 10px 8px 16px;
+  padding: 8px 16px;
   border-top: 1px solid var(--line);
 }
 .q-form .q-ins-editor > .q-ins-note {
@@ -188,7 +189,7 @@
   margin: 4px 12px 12px;
 }
 .q-form .q-ins-history li {
-  padding: 10px 10px 10px 16px;
+  padding: 8px 16px;
 }
 .q-form .q-ins-history li:last-child {
   border-bottom: 0;

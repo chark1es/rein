@@ -85,11 +85,33 @@
   background: var(--bg-raised);
 }
 /* Save and Reset are the card's last row. */
-.q-form:not(.q-welcome) :is(.q-field, .q-snooze-opts) + .q-savebar {
-  padding: 10px 16px;
+.q-form:not(.q-welcome) :is(.q-field, .q-snooze-opts, .q-envprev) + .q-savebar {
+  padding: 8px 16px;
   border: 1px solid var(--line);
   border-radius: 0 0 12px 12px;
   background: var(--bg-raised);
+}
+/* A block field's own action sits on its label's line. */
+.q-form .q-block-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.q-form .q-block-head > .lab {
+  flex: 1 1 10rem;
+}
+.q-form .q-block-head > .q-btn {
+  margin-inline-start: auto;
+}
+.q-form .q-block-head + textarea.q-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 8px;
+  padding: 6px 10px;
+  line-height: 18px;
+  resize: vertical;
 }
 /* A block row's control sits under its label, across the card. */
 .q-form .q-field.q-field-block:has(> .lab + .ctl) {
@@ -105,8 +127,83 @@
   padding: 8px 10px;
   line-height: 18px;
 }
-.q-form .q-scope-actions {
-  margin-bottom: 12px;
+/* A field's own problem, said under its label. */
+.q-form .q-field .lab .s.q-danger {
+  color: var(--danger);
+}
+.q-form .q-field .lab .s.q-warn {
+  color: var(--warn);
+}
+/* What a savebar's note names (the thread an apply interrupts). */
+.q-savebar > .note em {
+  font-style: normal;
+  color: var(--fg-2);
+}
+
+/* Buttons (DESIGN.md, Settings → Buttons). Actions sit 8 px apart. */
+.q-form
+  :is(.q-form-head, .q-group-head, .q-harness-head, .q-tbl-actions, .q-tbl-edit-row, .q-acts) {
+  gap: 8px;
+}
+/* A heading's actions are one group at its trailing edge, also when a phone
+   wraps them under it. */
+.q-form .q-group-head > :last-child:not(:first-child) {
+  margin-inline-start: auto;
+}
+/* A borderless button that ends a line hangs its padding past the edge, so
+   its label ends where the bordered buttons, switches and values do. */
+.q-form
+  :is(
+    .q-group-head,
+    .q-group-head > div,
+    .q-field > .ctl,
+    .q-tbl-actions,
+    .q-tbl td,
+    .q-ins-history li
+  )
+  > :is(.q-btn.ghost:not(.q-inline-end), [data-variant="ghost"]):is(
+    :last-child,
+    :has(+ [role="status"]:last-child)
+  ) {
+  margin-inline-end: -10px;
+}
+.q-form :is(.q-field > .ctl, .q-tbl-actions) > .q-ibtn:last-child {
+  margin-inline-end: -6px;
+}
+.q-form .q-field > .ctl > .q-keybind:last-child {
+  margin-inline-end: -6px;
+}
+/* The answers to a question, or a form's Cancel and Add, end its block. */
+.q-form .q-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+/* A worktree's folder: its start gives way, its last two folders stay. */
+.q-form .q-wt-path {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 280px;
+  font-size: 12px;
+}
+/* Save and Reset beside a card's only field, wrapping as one. */
+.q-form .q-ctl-acts {
+  display: flex;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+/* What a row's own test answered, across the control column. */
+.q-form .q-field-result {
+  flex: 1 1 100%;
+  text-align: end;
+}
+.q-form .q-field-result:empty {
+  display: none;
+}
+/* A label that swaps while its button works stays centred. */
+.q-form .q-btn:not(.q-refresh) > .q-swap {
+  justify-items: center;
 }
 .q-form .q-btn.ghost.danger {
   background: transparent;
@@ -207,6 +304,10 @@
   margin-top: 12px;
 }
 
+/* A conflict's own action trails its text, also when it wraps under it. */
+.q-form .q-conflict > .grow + :is(button, [data-slot="select-trigger"]) {
+  margin-inline-start: auto;
+}
 /* One control height beside another in a settings row. */
 @media (min-width: 640px) {
   .q-form:not(.q-welcome) :is(.q-field, .q-savebar) input.q-input,
@@ -216,23 +317,29 @@
   .q-form:not(.q-welcome) .q-field > .ctl > textarea.q-input {
     height: auto;
   }
-  .q-form:not(.q-welcome) .q-savebar > :is(.q-btn, [data-size="default"][data-variant]),
-  .q-form:not(.q-welcome) .q-field > .ctl > :is(.q-btn, [data-size="default"][data-variant]) {
+  .q-form:not(.q-welcome)
+    :is(.q-savebar, .q-field > .ctl, .q-ctl-acts, .q-block-head, .q-ins-meta, .q-ins-history li)
+    > :is(.q-btn, [data-size="default"][data-variant]) {
     height: 32px;
   }
 }
 
 /* The phone's table cards keep the desktop card's edge and gutter. */
 @media (max-width: 639px) {
-  /* A task's actions fit one line without their icons. */
-  .q-form .q-task-acts {
-    column-gap: 0;
-  }
-  .q-form .q-task-acts > [data-slot="switch"] {
-    margin-inline-end: 8px;
-  }
-  .q-form .q-task-acts > .q-btn:not(.danger) > .q-icon {
-    display: none;
+  .q-form
+    :is(
+      .q-group-head,
+      .q-group-head > div,
+      .q-field > .ctl,
+      .q-tbl-actions,
+      .q-tbl td,
+      .q-ins-history li
+    )
+    > :is(.q-btn.ghost:not(.q-inline-end), [data-variant="ghost"]):is(
+      :last-child,
+      :has(+ [role="status"]:last-child)
+    ) {
+    margin-inline-end: -12px;
   }
   .q-form .q-tbl tr {
     padding: 12px;
@@ -248,9 +355,97 @@
     padding-inline: 0;
   }
 }
+/* A row whose control is only buttons keeps them on the label's line, at the
+   trailing edge like a switch; when both don't fit they wrap under it, still
+   trailing. A field or a picker keeps the full width under its label. */
+@container (max-width: 36rem) {
+  .q-form
+    .q-field:has(> .lab + .ctl:not(.q-ctl-list) > :is(.q-btn, .q-ibtn, [data-variant])):not(
+      :has(
+        > .ctl
+          > :is(
+            input:not([type="checkbox"]),
+            textarea,
+            form,
+            [data-slot="select-trigger"],
+            [data-slot="segmented-control"]
+          )
+      )
+    ) {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    & > .lab {
+      flex: 1 1 12rem;
+    }
+    & > .ctl {
+      flex: 0 1 auto;
+      justify-content: flex-end;
+      align-self: center;
+      max-width: 100%;
+      margin-inline-start: auto;
+    }
+    /* A task's actions take the line under its times, the same in every row;
+       a worktree's folder and its Remove share one. */
+    & > .ctl:is(.q-task-acts, .q-wt-ctl) {
+      flex: 1 1 100%;
+    }
+    & > .q-wt-ctl {
+      flex-wrap: nowrap;
+    }
+    & > .q-wt-ctl > .q-wt-path {
+      flex: 1 1 0;
+    }
+  }
+  /* A switch beside a word (Mixed, a caption, a path) keeps the trailing edge. */
+  .q-form .q-field > .ctl:not(.q-task-acts) > [data-slot="switch"]:not(:first-child) {
+    margin-inline-start: auto;
+  }
+  .q-form .q-ctl-acts {
+    margin-top: 4px;
+  }
+  .q-form .q-acp-row > .q-btn {
+    align-self: flex-end;
+    margin-inline-end: -12px;
+  }
+}
 @container (max-width: 40rem) {
   .q-form .q-tbl tr {
     padding: 12px;
+  }
+  /* A card's action (Revoke, Remove, the machine's switch) shares the line
+     with its name; the figures start under them. */
+  .q-form .q-tbl tr:has(> td:not(:first-child, [data-label], [colspan]):not(:empty)) {
+    &::before {
+      content: "";
+      order: 0;
+      flex: 0 0 100%;
+      height: 0;
+      margin: -6px 0 0;
+    }
+    & > td:first-child {
+      order: -2;
+      flex: 1 1 0;
+      align-self: center;
+    }
+    & > td:last-child:not([data-label]) {
+      order: -1;
+      flex: none;
+      align-self: center;
+      /* A 34px button adds nothing to a one-line name's height. */
+      margin-block: -6px;
+      margin-inline-start: auto;
+    }
+  }
+  /* A machine's own actions (Rename, Update, Connect) end its card. */
+  .q-form .q-tbl.q-tbl-pairs tr > td:not(:first-child, :last-child, [data-label]) {
+    order: 2;
+    flex: 1 1 100%;
+    text-align: end;
+  }
+  .q-form .q-tbl tr > td:empty:not(:first-child, [data-label]) {
+    display: none;
   }
   .q-form .q-tbl .q-tbl-actions {
     flex-wrap: wrap;
@@ -263,6 +458,79 @@
   }
   .q-form .q-tbl :is(th, td):is(:first-child, :last-child) {
     padding-inline: 0;
+  }
+}
+
+/* Machines and Hosts need more room than the other tables (a machine's
+   buttons and its switch): they become cards before a switch can run past
+   the card's edge, with their figures side by side. */
+@container (min-width: 40.01rem) and (max-width: 56rem) {
+  .q-form .q-tbl-wide {
+    display: block;
+    & > tbody {
+      display: block;
+    }
+    & > thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    & tr {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      gap: 6px 28px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    & tbody tr:last-child {
+      border-bottom: 0;
+    }
+    & td {
+      display: block;
+      height: auto;
+      padding: 0;
+      border: 0;
+      text-align: start;
+    }
+    & tr > td:is(:first-child, :last-child) {
+      padding-inline: 0;
+    }
+    & td:first-child {
+      flex: 1 1 100%;
+    }
+    & td[data-label]::before {
+      content: attr(data-label) / "";
+      display: block;
+      font-size: 11px;
+      line-height: 14px;
+      color: var(--fg-3);
+    }
+    & tr:has(> td:not(:first-child, [data-label], [colspan]):not(:empty)) {
+      &::before {
+        content: "";
+        flex: 0 0 100%;
+        height: 0;
+        margin: -6px 0 0;
+      }
+      & > td:first-child {
+        order: -2;
+        flex: 1 1 0;
+        align-self: center;
+      }
+      & > td:last-child:not([data-label]) {
+        order: -1;
+        align-self: center;
+      }
+      /* A machine's own actions share the figures' line. */
+      & > td:not(:first-child, :last-child, [data-label]) {
+        align-self: center;
+        margin-inline-start: auto;
+      }
+    }
   }
 }
 

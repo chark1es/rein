@@ -920,7 +920,8 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     );
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
     renderOpen(<SchedulesSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "History for Nightly review" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Nightly review" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "History for Nightly review" }));
     fireEvent.click(await screen.findByRole("button", { name: "Open thread" }));
     const { scopedThreadId } = await import("@/lib/store/machines");
     expect(fake.openThread).toHaveBeenCalledWith(scopedThreadId("orion", "th_1"));

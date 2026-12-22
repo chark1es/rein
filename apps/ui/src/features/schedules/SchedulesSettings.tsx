@@ -1,6 +1,7 @@
 import {
   CopyIcon,
   HistoryIcon,
+  MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
   RotateCwIcon,
@@ -12,6 +13,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SuggestInput } from "@/components/ui/autocomplete";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -858,7 +860,7 @@ function RunRow({ run }: { run: ScheduleRun }) {
     : null;
   return (
     <div className="q-field">
-      <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
+      <div className="lab">
         <div className="t">{outcomeWord(run)}</div>
         <div className="s">
           {Number.isNaN(at.getTime()) ? "" : formatDateTime(at)}
@@ -931,16 +933,6 @@ function TaskRow({
         ) : null}
       </div>
       <div className="ctl q-task-acts">
-        <Switch
-          checked={task.enabled}
-          aria-label={
-            task.enabled
-              ? t("schedules.task.pause", { name: task.name })
-              : t("schedules.task.resume", { name: task.name })
-          }
-          disabled={busy}
-          onCheckedChange={() => void toggle()}
-        />
         {task.schedule.kind !== "webhook" ? (
           <button
             type="button"
@@ -952,32 +944,51 @@ function TaskRow({
             {running ? t("forges.device.starting") : t("schedules.task.run")}
           </button>
         ) : null}
-        <button
-          type="button"
-          className="q-btn ghost"
-          aria-label={t("schedules.task.historyLabel", { name: task.name })}
-          onClick={onHistory}
-        >
-          <HistoryIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("schedules.task.history")}
-        </button>
-        <button
-          type="button"
-          className="q-btn ghost"
-          aria-label={t("harnesses.acp.editLabel", { name: task.name })}
-          onClick={onEdit}
-        >
-          <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("common:edit")}
-        </button>
-        <button
-          type="button"
-          className="q-btn ghost danger"
-          aria-label={t("schedules.task.deleteLabel", { name: task.name })}
-          onClick={onDelete}
-        >
-          <Trash2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        </button>
+        {/* The rest folds into a menu, as an access key's row does, so every
+            row ends in the same two places: the menu, then the switch. */}
+        <Menu>
+          <MenuTrigger
+            className="q-ibtn"
+            aria-label={t("proxy.keys.actions", { label: task.name })}
+          >
+            <MoreHorizontalIcon className="q-icon" aria-hidden />
+          </MenuTrigger>
+          <MenuContent align="end" className="w-44">
+            <MenuItem
+              icon={<PencilIcon />}
+              aria-label={t("harnesses.acp.editLabel", { name: task.name })}
+              onSelect={onEdit}
+            >
+              {t("common:edit")}
+            </MenuItem>
+            <MenuItem
+              icon={<HistoryIcon />}
+              aria-label={t("schedules.task.historyLabel", { name: task.name })}
+              onSelect={onHistory}
+            >
+              {t("schedules.task.history")}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              icon={<Trash2Icon />}
+              destructive
+              aria-label={t("schedules.task.deleteLabel", { name: task.name })}
+              onSelect={onDelete}
+            >
+              {t("common:delete")}
+            </MenuItem>
+          </MenuContent>
+        </Menu>
+        <Switch
+          checked={task.enabled}
+          aria-label={
+            task.enabled
+              ? t("schedules.task.pause", { name: task.name })
+              : t("schedules.task.resume", { name: task.name })
+          }
+          disabled={busy}
+          onCheckedChange={() => void toggle()}
+        />
       </div>
     </div>
   );
@@ -1061,25 +1072,6 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
 
   return (
     <>
-      <div className="q-scope-actions">
-        <div style={{ display: "flex", gap: 8 }}>
-          <RefreshButton
-            variant="ghost"
-            disabled={loading || !online}
-            onRefresh={schedules.loadSchedules}
-          />
-          <button
-            type="button"
-            className="q-btn primary"
-            disabled={!online || !host}
-            onClick={() => setEditing("new")}
-          >
-            <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {t("schedules.newTask")}
-          </button>
-        </div>
-      </div>
-
       {error ? (
         <p className="q-muted" role="alert">
           {error.message}
@@ -1102,6 +1094,21 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
       ) : null}
 
       <div className="q-group">
+        <div className="q-group-head">
+          <h2>{t("schedules.tasks")}</h2>
+          <div className="q-harness-head">
+            <RefreshButton disabled={loading || !online} onRefresh={schedules.loadSchedules} />
+            <button
+              type="button"
+              className="q-btn secondary"
+              disabled={!online || !host}
+              onClick={() => setEditing("new")}
+            >
+              <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              {t("schedules.newTask")}
+            </button>
+          </div>
+        </div>
         {!loaded && online ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />

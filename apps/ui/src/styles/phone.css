@@ -134,18 +134,6 @@
 }
 
 @media (max-width: 639px) {
-  /* A switch with a caption of its own (Auto-resume's "Failover first"):
-     the caption leads and the switch sits at the trailing edge, where every
-     other switch on a phone sits. */
-  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > [data-slot="switch"] {
-    margin-inline-start: auto;
-  }
-  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > .q-faint {
-    order: -1;
-  }
-}
-
-@media (max-width: 639px) {
   /* A table becomes a list of cards on a phone. Every stat takes a third of
      the card, so a column sits at the same x in every row of one list, and
      the row's actions (Update, Connect, Revoke, the enable switch) leave the

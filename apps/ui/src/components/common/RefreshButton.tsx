@@ -2,6 +2,7 @@ import { CheckIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
+import "./RefreshButton.css";
 
 type Phase = "idle" | "busy" | "done";
 
@@ -21,7 +22,9 @@ function clearTimer(timer: { current: number | null }) {
  * While the work runs the icon spins and the label reads "Refreshing…"; when
  * it succeeds a check and "Refreshed" stay for a moment. Every label is laid
  * out in the same grid cell, so the button keeps the width of the longest one
- * and the row beside it never shifts.
+ * and the row beside it never shifts. It is always borderless and its label
+ * sits at the trailing edge, so the reserved width never shows; put it first
+ * in a group of actions, where that width falls outside the group.
  *
  * Success has to be reported: `onRefresh` returns `false` (or throws) when the
  * data was not refreshed, and a caller that only starts work passes `busy`
@@ -31,7 +34,6 @@ function clearTimer(timer: { current: number | null }) {
 export function RefreshButton({
   onRefresh,
   label,
-  variant = "secondary",
   disabled = false,
   busy = false,
   failed = false,
@@ -41,7 +43,6 @@ export function RefreshButton({
   onRefresh: () => unknown;
   /** The resting label; defaults to "Refresh". */
   label?: string;
-  variant?: "secondary" | "ghost";
   disabled?: boolean;
   /**
    * The caller's own loading flag, for a refresh that only starts work (bumps
@@ -117,30 +118,31 @@ export function RefreshButton({
   }, [settled, busy, failed]);
 
   const rest = label ?? t("refresh");
-  const Icon = phase === "done" ? CheckIcon : RefreshCwIcon;
   return (
     <>
       <button
         type="button"
-        className={cn("q-btn", variant, className)}
+        className={cn("q-btn ghost q-refresh", className)}
         disabled={disabled && phase !== "busy"}
         aria-busy={phase === "busy" || undefined}
         data-phase={phase}
         onClick={() => void run()}
       >
-        <Icon
-          className={cn("q-icon s14", phase === "busy" && "q-spin")}
-          strokeWidth={phase === "done" ? 2 : 1.5}
-          aria-hidden
-        />
         <span className="q-swap">
           <span className="q-swap-i" data-on={phase === "idle" || undefined}>
+            <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             {rest}
           </span>
           <span className="q-swap-i" data-on={phase === "busy" || undefined}>
+            <RefreshCwIcon
+              className={cn("q-icon s14", phase === "busy" && "q-spin")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
             {t("refreshing")}
           </span>
           <span className="q-swap-i" data-on={phase === "done" || undefined}>
+            <CheckIcon className="q-icon s14" strokeWidth={2} aria-hidden />
             {t("refreshed")}
           </span>
         </span>

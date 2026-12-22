@@ -82,7 +82,7 @@ function AgentRow({
   const { t } = useTranslation(["settings", "common"]);
   return (
     <div className="q-field">
-      <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
+      <div className="lab">
         <div className="t" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
           {agent.name}
         </div>
@@ -100,10 +100,10 @@ function AgentRow({
           </span>
         </div>
       </div>
-      <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+      <div className="ctl">
         <button
           type="button"
-          className="q-btn secondary"
+          className="q-btn ghost danger"
           disabled={busy}
           onClick={onRevoke}
           aria-label={t("access.revokeLabel", { name: agent.name })}
@@ -351,7 +351,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
             {t("access.outsideAgentsHint")}
           </p>
           <div className="q-field">
-            <div className="lab" style={{ flex: 1, minWidth: 0 }}>
+            <div className="lab">
               <div className="t">{t("access.mcpUrl")}</div>
               <div className="s">
                 <span className="q-mono" style={{ wordBreak: "break-all" }}>
@@ -359,7 +359,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
                 </span>
               </div>
             </div>
-            <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+            <div className="ctl">
               {remote ? null : <CopyButton value={mcpUrl} label={t("access.copyMcpUrlLabel")} />}
             </div>
           </div>

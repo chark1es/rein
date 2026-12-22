@@ -194,14 +194,14 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           </div>
           <div className="ctl">
             {differs("failover") ? <MixedLabel /> : null}
+            <span className="q-faint" style={{ fontSize: 12 }}>
+              {draft.failover ? t("resume.failoverFirst") : t("resume.sameModel")}
+            </span>
             <Toggle
               checked={draft.failover}
               label={t("resume.failoverLabel")}
               onChange={(failover) => patch({ failover })}
             />
-            <span className="q-faint" style={{ fontSize: 12 }}>
-              {draft.failover ? t("resume.failoverFirst") : t("resume.sameModel")}
-            </span>
           </div>
         </div>
         <div className="q-field">

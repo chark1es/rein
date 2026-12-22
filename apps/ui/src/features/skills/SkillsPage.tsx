@@ -298,7 +298,6 @@ function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
       </div>
       <Button
         variant="secondary"
-        size="sm"
         disabled={pending || !keep}
         onClick={() => void resolveSkillDuplicate(duplicate.name, keep)}
       >
@@ -483,7 +482,7 @@ export function SkillsPage() {
                     {loading && !inventory ? <SummarySkeleton width={260} /> : summary}
                   </div>
                 </div>
-                <Button variant="ghost" onClick={() => setImportOpen(true)}>
+                <Button variant="secondary" onClick={() => setImportOpen(true)}>
                   <DownloadIcon className="q-icon s14" aria-hidden /> {t("skills.findExisting")}
                 </Button>
                 <Button onClick={() => setAddOpen(true)}>

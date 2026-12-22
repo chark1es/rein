@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { realModels } from "@/features/models/modelChoice";
@@ -121,6 +121,8 @@ function PromptInstructions({ machine }: { machine: string | null }) {
   const defaultPrompt = t("chat.defaultPrompt");
   const [custom, setCustom] = useState(() => readPromptInstructions(machine));
   const [failed, setFailed] = useState(false);
+  const inputId = useId();
+  const hintId = useId();
 
   const duplicate = (custom?.split(`\${userinput}`).length ?? 0) > 2;
 
@@ -136,37 +138,16 @@ function PromptInstructions({ machine }: { machine: string | null }) {
   }
 
   return (
-    <>
-      <label className="q-field q-field-block">
-        <span className="t">{t("chat.promptInstructions")}</span>
-        <span className="s" id="prompt-instructions-hint">
-          {t("chat.promptInstructionsHint")}
-        </span>
-        <textarea
-          className="q-input"
-          aria-label={t("chat.promptInstructions")}
-          aria-describedby="prompt-instructions-hint"
-          aria-invalid={duplicate}
-          rows={5}
-          maxLength={4000}
-          value={custom ?? defaultPrompt}
-          onChange={(event) => update(event.target.value)}
-          onBlur={() => {
-            if (!custom?.trim()) setCustom(null);
-          }}
-        />
-      </label>
-      <div className="q-savebar">
-        {duplicate && (
-          <span className="note err" role="alert">
-            {t("chat.duplicatePromptInput")}
-          </span>
-        )}
-        {failed && (
-          <span className="note err" role="alert">
-            {t("chat.promptSaveFailed")}
-          </span>
-        )}
+    <div className="q-field q-field-block">
+      <div className="q-block-head">
+        <div className="lab">
+          <label className="t" htmlFor={inputId}>
+            {t("chat.promptInstructions")}
+          </label>
+          <div className="s" id={hintId}>
+            {t("chat.promptInstructionsHint")}
+          </div>
+        </div>
         <button
           type="button"
           className="q-btn secondary"
@@ -176,6 +157,29 @@ function PromptInstructions({ machine }: { machine: string | null }) {
           {t("chat.restorePrompt")}
         </button>
       </div>
-    </>
+      <textarea
+        id={inputId}
+        className="q-input"
+        aria-describedby={hintId}
+        aria-invalid={duplicate}
+        rows={5}
+        maxLength={4000}
+        value={custom ?? defaultPrompt}
+        onChange={(event) => update(event.target.value)}
+        onBlur={() => {
+          if (!custom?.trim()) setCustom(null);
+        }}
+      />
+      {duplicate && (
+        <p className="q-field-error mt-2 mb-0" role="alert">
+          {t("chat.duplicatePromptInput")}
+        </p>
+      )}
+      {failed && (
+        <p className="q-field-error mt-2 mb-0" role="alert">
+          {t("chat.promptSaveFailed")}
+        </p>
+      )}
+    </div>
   );
 }

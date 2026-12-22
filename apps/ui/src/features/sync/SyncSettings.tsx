@@ -55,7 +55,6 @@ export function SyncSettings() {
             </div>
             <div className="ctl">
               <Button
-                size="sm"
                 variant="secondary"
                 onClick={() =>
                   navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
@@ -166,7 +165,6 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
           </div>
           <div className="ctl">
             <Button
-              size="sm"
               variant="secondary"
               disabled={busy || status.account_on !== true}
               onClick={() => void act(() => syncNow(part.client))}
@@ -203,7 +201,6 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
             </div>
             <div className="ctl">
               <Button
-                size="sm"
                 variant="secondary"
                 disabled={busy}
                 onClick={() => {
@@ -248,7 +245,6 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
             </div>
             <div className="ctl">
               <Button
-                size="sm"
                 variant="secondary"
                 disabled={busy}
                 onClick={() =>
@@ -330,12 +326,12 @@ function TrustAsk({
           {ask.fingerprint}
         </div>
         {here ? (
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button disabled={busy} onClick={() => onDecide(true)}>
-              {t("trust.yes")}
-            </Button>
+          <div className="q-acts">
             <Button variant="secondary" disabled={busy} onClick={() => onDecide(false)}>
               {t("trust.no")}
+            </Button>
+            <Button disabled={busy} onClick={() => onDecide(true)}>
+              {t("trust.yes")}
             </Button>
           </div>
         ) : (

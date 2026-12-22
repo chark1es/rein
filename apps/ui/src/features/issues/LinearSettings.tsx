@@ -219,7 +219,7 @@ export function LinearSettings({
                 <td className="r">
                   <button
                     type="button"
-                    className="q-btn danger"
+                    className="q-btn ghost danger"
                     disabled={busy}
                     onClick={() => void disconnect(account)}
                   >
@@ -254,7 +254,7 @@ export function LinearSettings({
           />
           <button
             type="button"
-            className="q-btn secondary"
+            className="q-btn primary"
             disabled={busy || !key.trim()}
             onClick={() => void connect()}
           >

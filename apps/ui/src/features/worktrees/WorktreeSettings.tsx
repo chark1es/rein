@@ -47,11 +47,7 @@ function worktreeTitle(row: TrackedWorktree): string {
 function MiddlePath({ path }: { path: string }) {
   const [head, tail] = splitMiddlePath(tildePath(path));
   return (
-    <span
-      className="q-mono q-muted"
-      title={path}
-      style={{ display: "flex", minWidth: 0, flex: "0 1 280px", fontSize: 12 }}
-    >
+    <span className="q-wt-path q-mono q-muted" title={path}>
       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {head}
       </span>
@@ -77,12 +73,12 @@ function WorktreeRow({
         </div>
         <div className="s">{worktreeSubline(row)}</div>
       </div>
-      <div className="ctl">
+      <div className="ctl q-wt-ctl">
         <MiddlePath path={row.path} />
         {action ? (
           <button
             type="button"
-            className="q-btn secondary"
+            className="q-btn ghost danger"
             disabled={action.disabled}
             aria-label={t("worktrees.removeLabel", { name: title })}
             onClick={action.onClick}
@@ -147,7 +143,18 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
           <label className="t" htmlFor="worktree-branch-prefix">
             {t("worktrees.branchPrefix")}
           </label>
-          <div className="s">{t("worktrees.branchPrefixHint")}</div>
+          <div className="s">
+            {t("worktrees.branchPrefixHint")}{" "}
+            <span className="q-faint" role="status">
+              {/* Saved on every computer in scope, so no "this machine". */}
+              {dirty ? t("common:unsavedChanges") : ""}
+            </span>
+          </div>
+          {scoped.error ? (
+            <div className="s q-danger" role="alert">
+              {scoped.error.message}
+            </div>
+          ) : null}
         </div>
         <div className="ctl">
           {mixed && draft === null ? <MixedLabel /> : null}
@@ -160,35 +167,23 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
             spellCheck={false}
             onChange={(event) => setDraft(event.target.value)}
           />
+          <button
+            type="button"
+            className="q-btn primary"
+            disabled={saved === null || scoped.saving || !dirty}
+            onClick={() => {
+              if (draft === null) return;
+              const sent = draft;
+              // A refused save keeps the prefix to try again; a stored one is
+              // cleared unless it was typed over meanwhile.
+              void scoped.save({ branch_prefix: sent }).then((stored) => {
+                if (stored) setDraft((now) => (now === sent ? null : now));
+              });
+            }}
+          >
+            {scoped.saving ? t("common:saving") : t("common:save")}
+          </button>
         </div>
-      </div>
-      <div className="q-savebar">
-        {scoped.error ? (
-          <span className="note err" role="alert">
-            {scoped.error.message}
-          </span>
-        ) : (
-          <span className="note" role="status">
-            {/* Saved on every computer in scope, so no "this machine". */}
-            {dirty ? t("common:unsavedChanges") : ""}
-          </span>
-        )}
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={saved === null || scoped.saving || !dirty}
-          onClick={() => {
-            if (draft === null) return;
-            const sent = draft;
-            // A refused save keeps the prefix to try again; a stored one is
-            // cleared unless it was typed over meanwhile.
-            void scoped.save({ branch_prefix: sent }).then((stored) => {
-              if (stored) setDraft((now) => (now === sent ? null : now));
-            });
-          }}
-        >
-          {scoped.saving ? t("common:saving") : t("common:save")}
-        </button>
       </div>
     </div>
   );
@@ -222,8 +217,21 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
               t={t}
               i18nKey="worktrees.locationHint"
               components={{ code: <span className="q-mono" /> }}
-            />
+            />{" "}
+            <span className="q-faint" role="status">
+              {dirty
+                ? t("common:unsavedChanges")
+                : value !== null
+                  ? t("worktrees.saved", { computer: computer.name })
+                  : ""}
+            </span>
           </div>
+          {error ? (
+            <div className="s q-danger" role="alert">
+              {error.message}
+              {error.hint ? ` ${error.hint}` : ""}
+            </div>
+          ) : null}
         </div>
         <div className="ctl">
           <input
@@ -235,31 +243,15 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             spellCheck={false}
             onChange={(event) => setTyped(event.target.value)}
           />
+          <button
+            type="button"
+            className="q-btn primary"
+            disabled={value === null || saving || !dirty}
+            onClick={saveLocation}
+          >
+            {saving ? t("common:saving") : t("common:save")}
+          </button>
         </div>
-      </div>
-      <div className="q-savebar">
-        {error ? (
-          <span className="note err" role="alert">
-            {error.message}
-            {error.hint ? ` ${error.hint}` : ""}
-          </span>
-        ) : (
-          <span className="note" role="status">
-            {dirty
-              ? t("common:unsavedChanges")
-              : value !== null
-                ? t("worktrees.saved", { computer: computer.name })
-                : ""}
-          </span>
-        )}
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={value === null || saving || !dirty}
-          onClick={saveLocation}
-        >
-          {saving ? t("common:saving") : t("common:save")}
-        </button>
       </div>
     </div>
   );
@@ -352,13 +344,12 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
           <h2>{t("worktrees.settled")}</h2>
           <div className="flex gap-2">
             <RefreshButton
-              variant="ghost"
               disabled={loading || !online || !current}
               onRefresh={store.loadWorktrees}
             />
             <button
               type="button"
-              className="q-btn secondary"
+              className="q-btn danger"
               disabled={busy || clearable.length === 0}
               onClick={() =>
                 setConfirmAll(

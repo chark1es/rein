@@ -6813,12 +6813,6 @@ dl.q-tool-io-in {
 .q-scope-section-body > .q-group:last-child {
   margin-bottom: 0;
 }
-/* A per-computer section's own actions (New task, Refresh), at its top right. */
-.q-scope-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
-}
 /* Where the computers in scope disagree (T3 Code's "Mixed"). */
 .q-mixed {
   flex: none;
@@ -7034,22 +7028,6 @@ dl.q-tool-io-in {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.q-applybar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 16px;
-}
-.q-applybar .note {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-}
-.q-applybar .note em {
-  font-style: normal;
-  color: var(--fg-2);
-}
-
 .q-qr {
   width: 168px;
   height: 168px;

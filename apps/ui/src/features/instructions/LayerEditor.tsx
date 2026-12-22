@@ -258,12 +258,7 @@ export function LayerEditor({
                   })}
           </span>{" "}
           {editable ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={disabled}
-              onClick={() => void mergeLayers()}
-            >
+            <Button variant="secondary" disabled={disabled} onClick={() => void mergeLayers()}>
               {t("editor.mergeLayers")}
             </Button>
           ) : null}
@@ -289,26 +284,20 @@ export function LayerEditor({
         {editor ? (
           editingPath ? (
             <>
-              <Button size="sm" variant="ghost" onClick={stopEditing}>
+              <Button variant="ghost" onClick={stopEditing}>
                 {t("editor.stopEditing")}
               </Button>
-              <Button size="sm" variant="secondary" onClick={() => void applyFromEditor()}>
+              <Button variant="secondary" onClick={() => void applyFromEditor()}>
                 {t("editor.apply")}
               </Button>
             </>
           ) : (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={disabled}
-              onClick={() => void openInEditor()}
-            >
+            <Button variant="ghost" disabled={disabled} onClick={() => void openInEditor()}>
               {t("editor.openEditor")}
             </Button>
           )
         ) : null}
         <Button
-          size="sm"
           variant="ghost"
           disabled={stored === null}
           aria-expanded={history !== null}
@@ -317,17 +306,11 @@ export function LayerEditor({
           {t("editor.history")}
         </Button>
         {changed ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={saving}
-            onClick={() => stored && adopt(stored)}
-          >
+          <Button variant="ghost" disabled={saving} onClick={() => stored && adopt(stored)}>
             {t("editor.discard")}
           </Button>
         ) : null}
         <Button
-          size="sm"
           disabled={disabled || !changed || over}
           aria-busy={saving || undefined}
           onClick={() => stored && void save(stored.revision)}
@@ -362,16 +345,11 @@ export function LayerEditor({
           <span className="ttl">{t("stale.title")}</span>
           <span>{t("stale.body")}</span>
           <div className="acts">
-            <Button size="sm" variant="secondary" onClick={() => adopt(stale)}>
-              {t("stale.load")}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={saving}
-              onClick={() => void save(stale.revision)}
-            >
+            <Button variant="ghost" disabled={saving} onClick={() => void save(stale.revision)}>
               {t("stale.overwrite")}
+            </Button>
+            <Button variant="secondary" onClick={() => adopt(stale)}>
+              {t("stale.load")}
             </Button>
           </div>
         </div>
@@ -395,7 +373,6 @@ export function LayerEditor({
                   </div>
                 </div>
                 <Button
-                  size="sm"
                   variant="ghost"
                   disabled={disabled}
                   onClick={() => {

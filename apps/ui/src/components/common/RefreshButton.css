@@ -1,0 +1,49 @@
+/* A Refresh button keeps the width of its longest label so the row beside it
+   never shifts. The spare width stays on the leading side and shows nothing:
+   the label sits at the trailing edge, and the hover ground and focus ring
+   are drawn around the label on screen, not around the reserved box. */
+.q-refresh {
+  --pad: 10px;
+  isolation: isolate;
+}
+.q-refresh .q-swap {
+  height: 100%;
+  justify-items: end;
+}
+.q-refresh .q-swap-i {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-refresh .q-swap-i[data-on]::before {
+  content: "";
+  position: absolute;
+  inset: 0 calc(var(--pad) * -1);
+  z-index: -1;
+  border-radius: 8px;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+.q-refresh.q-refresh:is(:hover, :active) {
+  background: transparent;
+}
+.q-refresh:active .q-swap-i[data-on]::before {
+  background: var(--hover);
+}
+@media (hover: hover) {
+  .q-refresh:hover .q-swap-i[data-on]::before {
+    background: var(--hover);
+  }
+}
+.q-refresh:focus-visible {
+  outline: none;
+}
+.q-refresh:focus-visible .q-swap-i[data-on]::before {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+@media (max-width: 639px) {
+  .q-refresh {
+    --pad: 12px;
+  }
+}

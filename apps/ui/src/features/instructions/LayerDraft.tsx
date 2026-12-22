@@ -165,11 +165,11 @@ export function LayerDraft({
         </span>
       ) : null}
       <div className="acts">
-        <Button size="sm" disabled={busy} onClick={() => void takeMine()}>
-          {t("draft.useMine")}
-        </Button>
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void keepTheirs()}>
+        <Button variant="ghost" disabled={busy} onClick={() => void keepTheirs()}>
           {t("draft.keepTheirs")}
+        </Button>
+        <Button disabled={busy} onClick={() => void takeMine()}>
+          {t("draft.useMine")}
         </Button>
       </div>
     </div>
