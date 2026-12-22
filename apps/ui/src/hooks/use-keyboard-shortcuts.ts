@@ -328,7 +328,10 @@ export function useKeyboardShortcuts(): void {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      // An IME's key, by `isComposing` or Safari's keyCode 229 (which can come
+      // with `isComposing` false): the composer leaves it alone, and so must
+      // every shortcut, or its confirming Ctrl+Enter could approve a request.
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const state = getState();
 
       if (event.key === "Escape" && !event.metaKey && !event.ctrlKey) {

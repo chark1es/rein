@@ -7064,7 +7064,8 @@ it as a third engine behind the same choice).
 
 ## ADR-119: One composer, with the harness's commands, references and a prompt stash
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-180 (an on-screen keyboard's `↵` adds a line; IME `↵` and
+blank messages never send).
 
 The new-thread draft had a plain textarea: only `⌘↵` started, the "Enter sends" setting did not
 apply, and it had no `@` or `/` menu and no recall, though the first message is where context
@@ -13541,6 +13542,7 @@ person's thumb.
 ## ADR-165: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
+Amended by ADR-180 (Stop in Send's place on every screen; the header has no Stop).
 
 **Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
 The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
@@ -18910,3 +18912,58 @@ is bound to the signed-in account at the moment of the operation and passes the 
   is cleared before a pull merges, and a held layer edit keeps the base it was made on
   (`0011_vault_unmerged.sql`), so once clean it is merged with the peer edit that arrived while it
   was held (conflict → draft) instead of going out over it.
+
+## ADR-180: Enter and Stop in the composer follow T3 Code on every screen
+
+**Status:** Accepted (2026-12-17). Amends ADR-165 (Stop in the phone's send slot) and ADR-119 (the
+draft's box is the thread's composer).
+
+**Problem.** "Update the chat input's keyboard handling to match how t3code handles Enter and
+Shift+Enter on both desktop and mobile," and move Stop into Send's place instead of above the input.
+`↵` sent from every keyboard, including a phone's on-screen one, which has no reliable Shift, so a
+new line on a phone needed Settings → Chat. The desktop's Stop sat in the thread header, away from
+the box where the person's attention is while a reply streams; only the phone had it in the send
+slot (ADR-165).
+
+### Decision
+
+- **On-screen `↵` adds a line.** As T3 Code's `composerSubmissionIntentForKey` does, `↵` from an
+  on-screen keyboard falls through to the textarea and the **Send** button sends. It counts as
+  on-screen when the primary pointer is coarse (`(pointer: coarse)`) and the key event has no
+  `code` or the keyboard is open (the VirtualKeyboard API reports a height, or the visual viewport,
+  scaled for pinch zoom, is more than 150 px shorter than the window). The pointer check is rein's
+  addition: a desktop or a synthetic event with no `code` keeps sending. A tablet's hardware
+  keyboard sends a `code` and follows the send-key setting like a desktop's. `⌘↵`/`Ctrl+↵` still sends, and an open `@`, `/`
+  or `#` menu still takes `↵`. One helper, `lib/softwareKeyboard.ts`, answers for the thread
+  composer, the new-thread draft (both through `useComposerEditor`) and the side chat.
+- **IME first.** A key event with `isComposing` or `keyCode` 229 is the IME's, before any menu or
+  send handling, so confirming a Japanese or Chinese composition never sends. The page's shortcut
+  listener ignores the same events, so a confirming `Ctrl+↵` never approves a request either.
+- **Nothing blank is sent.** A blank box (spaces and new lines, nothing attached) never sends, and
+  a queued message emptied while editing saves only when it keeps files; before, an emptied
+  text-only message saved and later started a turn with nothing in it.
+- **Stop in Send's place on a desktop too.** The thread header's Stop is gone; the composer builds
+  one Stop button for both layouts, shown while the box is empty (no text, files or chips), no
+  queued message is being edited, and `canStopTurn` holds. It is named **Stop** with the `⌘.`
+  shortcut in its desktop tooltip, calls the same `interruptThread`, and keeps the caret in the box
+  on press (T3's `preventDefault` on pointer down). Its look stays ADR-165's ink circle with a
+  square.
+- **Text while a turn runs is a follow-up, as in T3.** Typing into the box gives the slot back to
+  Queue or Steer and `↵` sends the follow-up; clearing it brings Stop back. `↵` in an empty or
+  blank box does nothing, so it can neither send nor stop. `⌘.` stops with text in the box. The alternative, Stop always shown and `↵` ignored while a turn runs (ChatGPT's rule), was
+  weighed and declined to stay with T3.
+- **`canStopTurn` follows the turn, not `working`.** The daemon's `working` flag outlives a turn by
+  a two-second exit grace, where an interrupt would only meet a conflict; Stop now needs a running
+  turn (`isTurnRunning`) or a wait Stop can end (`canStopWaiting`), the connection not stale and the
+  computer reachable. Send comes back the moment the turn ends.
+- **A thread that failed to load still offers Stop.** Without a log there is no composer, so the
+  load error shows Stop beside Retry when `canStopTurn` holds.
+
+### Consequences
+
+- A phone or tablet user writes several lines without a setting, and sends with the button; with
+  "Enter inserts a new line" on, a touch screen behaves the same and `⌘↵` still sends.
+- Stopping while text is in the box takes `⌘.` or clearing the box; the button never
+  stops a turn the person was about to steer.
+- A two-in-one with a touch screen and a keyboard reports a fine or coarse primary pointer
+  depending on its mode; in tablet mode with the keyboard detached the on-screen rule applies.

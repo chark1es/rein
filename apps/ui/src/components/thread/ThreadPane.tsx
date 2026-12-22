@@ -5,6 +5,7 @@ import {
   InboxIcon,
   RefreshCwIcon,
   ServerIcon,
+  SquareIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,6 +15,7 @@ import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/
 import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { toastClearance } from "@/components/ui/sonner";
+import { Tip } from "@/components/ui/tooltip";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
 import { ComputerMoveBanner } from "@/features/threads/ComputerMoveBanner";
 import { moveBlockReason } from "@/features/threads/computerMove";
@@ -21,7 +23,7 @@ import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { glyphForAgentState } from "@/lib/agent";
+import { canStopTurn, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
 import { useFormat } from "@/lib/format";
 import { isUnread, isWorking } from "@/lib/inbox";
@@ -388,6 +390,19 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                 <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {t("common:retry")}
               </button>
+              {/* No composer is drawn here, so its Stop is not either. */}
+              {canStopTurn(summary, { stale, hostOnline }) ? (
+                <Tip label={t("header.stop")} command="turn.interrupt">
+                  <button
+                    type="button"
+                    className="q-btn secondary"
+                    onClick={() => void interruptThread(threadId)}
+                  >
+                    <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                    {t("header.stop")}
+                  </button>
+                </Tip>
+              ) : null}
               <button
                 type="button"
                 className="q-btn secondary"

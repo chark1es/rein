@@ -221,6 +221,8 @@ function AskSideForm({ id }: { id: string }) {
               autoFocus
               onChange={(event) => setQuestion(event.currentTarget.value)}
               onKeyDown={(event) => {
+                // An IME's confirming Enter (Safari: keyCode 229) never submits.
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                   event.preventDefault();
                   void submit();

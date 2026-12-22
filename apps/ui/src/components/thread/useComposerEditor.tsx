@@ -59,6 +59,7 @@ import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
+import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";
 import { ReferenceChips } from "./ReferenceChips";
@@ -551,7 +552,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   }, [addReferences, t]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    // An IME's Enter confirms the composition, never sends. Safari reports the
+    // confirming key after compositionend, with keyCode 229 and no flag.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const element = event.currentTarget;
     const current = latest.current;
     // While the picker is open its arrows and accept keys belong to it,
@@ -583,6 +586,10 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         return;
       }
     }
+    // An on-screen keyboard has no Shift for a newline, so its Enter is the
+    // newline and Send is the button, as in T3 Code. Only after the menu: its
+    // Enter still picks a row.
+    if (!event.metaKey && !event.ctrlKey && isSoftwareKeyboardEnter(event)) return;
     const chord = chordFromEvent(event);
     const command = chord ? matchCommand(chord) : null;
     if (command === "composer.stash" && current.onStash) {

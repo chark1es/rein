@@ -103,24 +103,22 @@ export function isTurnRunning(summary: ThreadSummary): boolean {
 }
 
 /**
- * Whether Stop is offered: the thread works (a running turn, one waiting on
- * an approval, or a wait Stop can end) and its daemon can still be reached to
- * stop it. A dropped connection (`stale`) or an unreachable host would only
- * make Stop look like it worked. The header's Stop and the phone composer's
- * Stop slot both ask this.
+ * Whether Stop is offered: there is something Stop ends (a running turn, one
+ * waiting on an approval, or a wait Stop can end) and its daemon can still be
+ * reached to stop it. The daemon's `working` alone is not enough: it also
+ * covers a 2-second grace after a turn ends, where Stop would only meet a
+ * conflict, so Send would come back late. A dropped connection (`stale`) or
+ * an unreachable host would only make Stop look like it worked. The
+ * composer's Stop, in Send's slot, asks this on a desktop and a phone alike.
  */
 export function canStopTurn(
   summary: ThreadSummary,
   reach: { stale: boolean; hostOnline: boolean },
 ): boolean {
-  const working = isWorking(summary) || isTurnRunning(summary);
+  const stoppable = isTurnRunning(summary) || canStopWaiting(summary);
   const unreachable =
-    summary.agent_state === "unreachable" ||
-    summary.agent_state === "error" ||
-    (working && !reach.hostOnline);
-  return (
-    working && !reach.stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary))
-  );
+    summary.agent_state === "unreachable" || summary.agent_state === "error" || !reach.hostOnline;
+  return stoppable && !reach.stale && !unreachable;
 }
 
 /**

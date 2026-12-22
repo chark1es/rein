@@ -114,6 +114,17 @@ describe("mod+b", () => {
     expect(getState().ui.layout.sidebarOpen).toBe(false);
   });
 
+  it("leaves an IME's key alone, even one Safari reports only by keyCode 229", () => {
+    setSidebar(false);
+    const { getByLabelText } = render(<Shortcuts />);
+    const field = getByLabelText("composer");
+    // Checked after each, so two toggles cannot cancel out.
+    fireEvent.keyDown(field, { ...modB, isComposing: true });
+    expect(getState().ui.layout.sidebarOpen).toBe(false);
+    fireEvent.keyDown(field, { ...modB, keyCode: 229 });
+    expect(getState().ui.layout.sidebarOpen).toBe(false);
+  });
+
   it("leaves a key the terminal already handled alone", () => {
     setSidebar(false);
     const { getByLabelText } = render(<Shortcuts />);

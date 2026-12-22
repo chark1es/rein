@@ -136,9 +136,11 @@ export function hasSendable(input: {
   attachments: number;
   references: number;
 }): boolean {
-  // Editing a queued message saves its text, even emptied (the daemon keeps
-  // the message's files, and accepts empty text), so only the daemon gates it.
-  if (input.editing) return input.writable;
+  // Editing a queued message saves its text. Emptied, it is still worth
+  // saving only when the message keeps files (`attachments` is then the
+  // message's own), or the queue would later start a turn with nothing in it.
+  if (input.editing)
+    return input.writable && (input.text.trim().length > 0 || input.attachments > 0);
   const words = input.text.trim().length > 0;
   const chips = input.references > 0;
   if (!input.writable) return input.attachments === 0 && (words || chips);
@@ -319,7 +321,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         {t("queue.forceStop")}
       </button>
     </div>
-  ) : isPhone && stopping ? (
+  ) : stopping ? (
+    // The Stop in Send's slot is only a glyph, so the words go here, on a
+    // desktop as on a phone (ADR-180).
     <div className="q-stop-notice" role="status">
       {t("thread:header.stopping")}
     </div>
@@ -754,11 +758,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   }, [composerRestore, summary.host, summary.thread_id, attachments.restore, update]);
 
   // One rule for the send button and for Enter (or the send chord).
+  const editedMessage = editing
+    ? queued?.find((item) => item.message_id === editing.messageId)
+    : undefined;
   const sendable = hasSendable({
     writable,
     editing: editing !== null,
     text,
-    attachments: attachments.attachments.length,
+    attachments: editing
+      ? (editedMessage?.attachments.length ?? 0)
+      : attachments.attachments.length,
     references: references.length,
   });
 
@@ -1064,7 +1073,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   const saveEdit = async () => {
-    if (!editing) return;
+    // Both Saves (the edit bar's and Send's slot) come here; an emptied
+    // text-only message is never saved (see `hasSendable`).
+    if (!editing || !sendable) return;
     const submitted = editing;
     const submittedRevision = editRevision.current;
     const message = queued?.find((item) => item.message_id === submitted.messageId);
@@ -1241,6 +1252,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // waits until the box is empty.
   const stashTitle = useShortcutTitle(t("stash.restoreTitle"), "composer.stash");
   const attachTitle = useShortcutTitle(t("attach.label"), "composer.attach");
+  const stopTitle = useShortcutTitle(t("thread:header.stop"), "turn.interrupt");
   const stashButton =
     stashes.length > 0 && !editing ? (
       <button
@@ -1386,35 +1398,50 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:cancel")}
       </button>
-      <button type="button" className="q-btn ghost" onClick={() => void saveEdit()}>
+      <button
+        type="button"
+        className="q-btn ghost"
+        disabled={!sendable}
+        onClick={() => void saveEdit()}
+      >
         <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:save")}
       </button>
     </div>
   ) : null;
 
+  // Send's slot stops the turn, as in T3 Code: while a turn runs and there is
+  // nothing to send, the same button is Stop, and it is Send again once the
+  // turn ends or there is something to send (a queue or steer). Every file in
+  // the tray counts, done or not: a file still uploading (or one that failed)
+  // shows a disabled Send with the tray's reason, never a Stop that would
+  // drop it from view. Enter never presses it: an empty box sends nothing.
+  const hasContent =
+    text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
+  const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
+  const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
+  const stopButton = showStop ? (
+    <button
+      type="button"
+      className="q-send q-stop"
+      // Like T3: the click leaves the caret in the box, so typing goes on.
+      onPointerDown={(event) => event.preventDefault()}
+      disabled={stopping}
+      onClick={() => void interruptThread(summary.thread_id)}
+      aria-label={stopLabel}
+      title={isPhone || stopping ? stopLabel : stopTitle}
+      data-action="stop"
+    >
+      <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
+    </button>
+  ) : null;
+
   if (isPhone) {
     // T3 Code mobile's thread composer (ADR-165): one pill, one row while the
     // text fits a line, and the text over a toolbar row once it wraps. Send
-    // is always in its slot; with nothing to send while a turn runs, the same
-    // slot stops the turn. Every file in the tray counts, done or not, as in
-    // T3: a file still uploading (or one that failed) shows a disabled Send
-    // with the tray's reason, never a Stop that would drop it from view.
-    const hasContent =
-      text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
-    const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
-    const sendSlot = showStop ? (
-      <button
-        type="button"
-        className="q-send q-ph-stop"
-        disabled={stopping}
-        onClick={() => void interruptThread(summary.thread_id)}
-        aria-label={stopping ? t("thread:header.stopping") : t("thread:header.stop")}
-        title={stopping ? t("thread:header.stopping") : t("thread:header.stop")}
-        data-action="stop"
-      >
-        <SquareIcon className="q-icon" strokeWidth={2} aria-hidden />
-      </button>
+    // is always in its slot, or Stop while a turn runs (above).
+    const sendSlot = stopButton ? (
+      stopButton
     ) : offersChoice ? (
       <Menu>
         <MenuContextTrigger className="q-ph-send-hold">
@@ -1600,7 +1627,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
           <ThreadControls summary={summary} />
 
-          {sendButton}
+          {stopButton ?? sendButton}
         </div>
       </fieldset>
 

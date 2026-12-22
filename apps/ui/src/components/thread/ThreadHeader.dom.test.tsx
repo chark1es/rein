@@ -344,7 +344,7 @@ describe("the title bar tint (ADR-150)", () => {
   });
 });
 
-describe("ThreadHeader Stop", () => {
+describe("ThreadHeader without Stop", () => {
   afterEach(() => {
     cleanup();
     vi.mocked(interruptThread).mockClear();
@@ -368,21 +368,14 @@ describe("ThreadHeader Stop", () => {
     render(<ThreadHeader summary={thread} host={online} onBack={() => {}} />);
   }
 
-  it("stops a running turn", () => {
+  it("has no Stop of its own: the composer's Send slot stops the turn (ADR-180)", () => {
     renderRunning(running);
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    expect(interruptThread).toHaveBeenCalledWith("thread_1");
-  });
-
-  it("ignores a second press while the stop is in flight, but stays focusable", () => {
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     renderRunning({
       ...running,
       turn_controls: { stopping: true, queue_held: true, steer_ready: false },
     } as ThreadSummary);
-    const button = screen.getByRole("button", { name: "Stopping…" });
-    expect(button.getAttribute("aria-disabled")).toBe("true");
-    expect(button.hasAttribute("disabled")).toBe(false);
-    fireEvent.click(button);
+    expect(screen.queryByRole("button", { name: "Stopping…" })).toBeNull();
     expect(interruptThread).not.toHaveBeenCalled();
   });
 });
