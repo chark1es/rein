@@ -779,7 +779,7 @@ function useRunning(report: UsageReport | null): RunningTotals {
 function Stats({ report, phone = false }: { report: UsageReport | null; phone?: boolean }) {
   const { t } = useTranslation("usage");
   const running = useRunning(report);
-  const marginBottom = phone ? 0 : 32;
+  const marginBottom = phone ? 0 : 24;
   if (!report) return <StatsSkeleton phone={phone} />;
   const totals = report.totals;
   const activeRatio = percent(totals.active_ms, totals.active_ms + totals.idle_ms);
@@ -835,7 +835,7 @@ function ActiveIdle({ report }: { report: UsageReport }) {
   const idle = report.totals.idle_ms;
   const activeWidth = percent(active, active + idle);
   return (
-    <div className="q-sec" style={{ margin: 0 }}>
+    <div className="q-sec">
       <div className="q-sec-h">
         <h2>{t("activeIdle.title")}</h2>
       </div>
@@ -1122,7 +1122,17 @@ export function UsagePage() {
     <main className="q-main" aria-label={t("title")}>
       <header className="q-page-head">
         <h1>{t("title")}</h1>
-        <span className="grow" />
+        {/* What the scope picker's choice means; "Global" says enough by itself
+            once the controls need the room. */}
+        <span
+          className={cn(
+            "q-faint min-w-0 flex-1 truncate text-xs",
+            scope === "global" && "max-[1200px]:invisible",
+          )}
+          title={limits ? undefined : context}
+        >
+          {limits ? null : context}
+        </span>
         {limits ? null : <ScopePicker />}
         {limits ? null : <RangePicker />}
         <ViewSwitch />
@@ -1131,9 +1141,11 @@ export function UsagePage() {
 
       <div className="q-page">
         <div className="q-wrap">
-          <p className="q-faint" style={{ fontSize: 12, margin: "-8px 0 16px", minHeight: 16 }}>
-            {limits ? <AccountLimitsChecked /> : context}
-          </p>
+          {limits ? (
+            <p className="q-faint -mt-2 mb-4 min-h-4 text-xs">
+              <AccountLimitsChecked />
+            </p>
+          ) : null}
           <OfflineNote />
           {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
@@ -1145,55 +1157,39 @@ export function UsagePage() {
             <>
               <Stats report={report} />
 
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 300px",
-                  gap: 40,
-                  marginBottom: 36,
-                }}
-              >
-                <div className="q-sec" style={{ margin: 0 }}>
-                  <div className="q-sec-h">
-                    <h2>
-                      {t(
-                        `chart.title.${metric}.${report?.bucket === "hour" ? "hour" : "day"}.${groupBy}`,
-                      )}
-                    </h2>
-                    <button
-                      type="button"
-                      className="q-btn ghost q-inline-end"
-                      style={{ height: 24 }}
-                      onClick={() => setTableView(!tableView)}
-                    >
-                      {tableView ? t("chart.viewChart") : t("chart.viewTable")}
-                    </button>
-                  </div>
-                  <div className="flex gap-2 items-center flex-wrap mb-2.5">
-                    <GroupPicker />
-                    <MetricPicker />
-                  </div>
-                  {/* The table keeps its day and total columns with every model hidden. */}
-                  {shown && allHidden && !tableView ? <AllHidden /> : null}
-                  {shown && (!allHidden || tableView) ? (
-                    <>
-                      {allHidden ? null : <Legend report={shown} />}
-                      {tableView ? (
-                        <SeriesTable report={shown} metric={metric} />
-                      ) : (
-                        <UsageBarChart report={shown} metric={metric} />
-                      )}
-                    </>
-                  ) : null}
-                  <EmptyOrError report={report} waiting={waiting} />
+              <div className="q-sec">
+                <div className="q-sec-h flex-wrap items-center">
+                  <h2>
+                    {t(
+                      `chart.title.${metric}.${report?.bucket === "hour" ? "hour" : "day"}.${groupBy}`,
+                    )}
+                  </h2>
+                  <button
+                    type="button"
+                    className="q-btn ghost"
+                    onClick={() => setTableView(!tableView)}
+                  >
+                    {tableView ? t("chart.viewChart") : t("chart.viewTable")}
+                  </button>
+                  <GroupPicker />
+                  <MetricPicker />
                 </div>
-
-                {report ? (
-                  <ActiveIdle report={report} />
-                ) : firstLoad ? (
-                  <ActiveIdleSkeleton />
+                {/* The table keeps its day and total columns with every model hidden. */}
+                {shown && allHidden && !tableView ? <AllHidden /> : null}
+                {shown && (!allHidden || tableView) ? (
+                  <>
+                    {allHidden ? null : <Legend report={shown} />}
+                    {tableView ? (
+                      <SeriesTable report={shown} metric={metric} />
+                    ) : (
+                      <UsageBarChart report={shown} metric={metric} />
+                    )}
+                  </>
                 ) : null}
+                <EmptyOrError report={report} waiting={waiting} />
               </div>
+
+              {report ? <ActiveIdle report={report} /> : firstLoad ? <ActiveIdleSkeleton /> : null}
 
               {report && !waiting ? (
                 <Breakdown report={report} onEditPrices={editPrices} />
