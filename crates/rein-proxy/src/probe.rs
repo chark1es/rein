@@ -691,18 +691,22 @@ async fn probe_models(
             )
         });
     }
-    // The keys do not depend on each other; `buffered` keeps their order.
-    let answers: Vec<_> = futures::stream::iter(usable.iter().map(|key| async move {
+    // The keys do not depend on each other; `buffered` keeps their order. The
+    // requests are listed first: a stream that maps borrowed keys as it goes
+    // is not `Send` to the compiler, and the daemon probes on a spawned task.
+    let mut requests = Vec::with_capacity(usable.len());
+    for key in &usable {
         let restricted = config.is_some_and(|config| {
             key.secret
                 .as_deref()
                 .is_some_and(|secret| crate::models::key_allowlist(config, secret).is_some())
         });
-        probe_key_models(http, &target.base_url, key, restricted).await
-    }))
-    .buffered(KEY_CONCURRENCY)
-    .collect()
-    .await;
+        requests.push(probe_key_models(http, &target.base_url, key, restricted));
+    }
+    let answers: Vec<_> = futures::stream::iter(requests)
+        .buffered(KEY_CONCURRENCY)
+        .collect()
+        .await;
 
     // Statuses of `/v1/models` that were not about the key (404, 5xx), per
     // probed key: reported once for the route when every key saw the same,
@@ -969,6 +973,15 @@ async fn post_empty(http: &Client, url: String, key: &str) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The daemon spawns probes; this crate alone would not notice one that
+    /// cannot move between threads.
+    #[tokio::test]
+    async fn a_probe_can_run_on_a_spawned_task() {
+        let target = ProbeTarget::new("http://127.0.0.1:9", None, None);
+        let task = tokio::spawn(async move { probe(&Client::new(), &target).await });
+        assert!(!task.await.expect("probe").capabilities.reachable);
+    }
 
     #[test]
     fn a_refusal_says_which_kind_it_is() {
