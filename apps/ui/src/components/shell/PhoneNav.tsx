@@ -83,27 +83,25 @@ export function PhoneNav() {
 
 /** Unread completions keep their row marker. The tab counts only work for the person. */
 function countsTowardInboxBadge(thread: ThreadSummary, now: number): boolean {
-  if (
-    thread.parent_thread_id ||
-    thread.side_chat_of ||
-    isSettled(thread) ||
-    isSnoozed(thread, now)
-  ) {
-    return false;
-  }
-  if (thread.agent_state === "awaiting_approval" || thread.pending_guest_requests > 0) return true;
+  if (thread.parent_thread_id || thread.side_chat_of || isSnoozed(thread, now)) return false;
+  // A child can ask for approval through its parent after the parent was settled.
+  if (thread.agent_state === "awaiting_approval") return true;
+  if (isSettled(thread)) return false;
+  if (thread.pending_guest_requests > 0) return true;
   if (thread.agent_state === "rate_limited" && thread.resume_at) return false;
   if (isLegacySummary(thread)) return needsAttention(thread, now);
   if (!thread.needs_attention) return false;
 
-  if (thread.agent_state === "error") {
-    // A visit clears unread, but a failure can stay on the summary until the next turn.
+  if (thread.agent_state === "error" || thread.agent_state === "unreachable") {
+    // Unrelated activity can follow a failed turn. Only fall back to activity
+    // when the current turn hasn't ended or the summary lacks its completion.
+    if (!thread.active_turn_id && thread.last_turn_completed_at) return thread.unread;
     return (
       !thread.last_visited_at ||
       Date.parse(thread.last_activity) > Date.parse(thread.last_visited_at)
     );
   }
-  return thread.agent_state === "rate_limited" || thread.agent_state === "unreachable";
+  return thread.agent_state === "rate_limited";
 }
 
 function PhoneTabs() {

@@ -73,9 +73,19 @@ describe("Phone tab bar", () => {
         resume_at: new Date(Date.now() + 60_000).toISOString(),
       },
       cleared: { section: "active", needs_attention: false, agent_state: "error" },
+      // Dismissing a guest request after seeing a failure advances last_activity.
       seen: {
         section: "active",
         agent_state: "error",
+        needs_attention: true,
+        unread: false,
+        last_turn_completed_at: "2026-01-01T12:00:00Z",
+        last_visited_at: "2026-01-01T12:01:00Z",
+        last_activity: "2026-01-01T12:02:00Z",
+      },
+      seenOffline: {
+        section: "active",
+        agent_state: "unreachable",
         needs_attention: true,
         last_activity: "2026-01-01T12:00:00Z",
         last_visited_at: "2026-01-01T12:01:00Z",
@@ -103,19 +113,19 @@ describe("Phone tab bar", () => {
     const done = { section: "active", needs_attention: true, unread: true, agent_state: "done" };
     mock.state.threads = {
       approval: { section: "pinned", agent_state: "awaiting_approval", needs_attention: true },
-      guest: { ...done, pending_guest_requests: 2 },
-      failed: {
-        ...done,
-        agent_state: "error",
-        last_visited_at: "2026-01-01T12:00:00Z",
-        last_activity: "2026-01-01T12:01:00Z",
+      forwarded: {
+        section: "settled",
+        settled_override: "settled",
+        agent_state: "awaiting_approval",
       },
+      guest: { ...done, pending_guest_requests: 2 },
+      failed: { ...done, agent_state: "error", last_turn_completed_at: "2026-01-01T12:01:00Z" },
       paused: { section: "active", agent_state: "rate_limited", needs_attention: true },
       offline: { section: "active", agent_state: "unreachable", needs_attention: true },
       done,
     };
     const { rerender } = render(<PhoneNav />);
-    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("5Inbox");
+    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("6Inbox");
 
     mock.state.threads = { guest: done, done };
     rerender(<PhoneNav />);
