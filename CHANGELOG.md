@@ -5,6 +5,44 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+## 2.8.1 — 2026-12-23
+
+### Added
+
+- **Write instructions once for every agent.** In Settings → Instructions, set rules for all
+  projects or just one, and see which instructions each agent receives. Project instructions
+  take precedence. This works even when Memory is off.
+- **Sync memory and instructions across trusted computers.** Turn on end-to-end encrypted sync
+  in Settings → Labs to share notes, project records and instructions. You can keep individual
+  notes on one computer and review conflicting edits before choosing which to keep.
+- **Keep track of long conversations.** Use Compact now in the composer and see when a thread
+  was compacted in the work log. Turn on Compaction checkpoints in Settings → Labs to carry
+  requests, constraints, plans, files and unresolved errors into the next message and let the
+  agent search earlier messages. Checkpoints and sync are both off by default.
+
+### Changed
+
+- **More control over what agents remember.** Review proposed notes and conflicts, undo a save,
+  see which threads received a note and try a prompt to see which notes it would use. You can
+  edit notes as Markdown, import or export them, and link or split projects. Memory stays off
+  by default.
+- **Enter adds a line on an on-screen keyboard.** Tap Send to submit. On desktop and phone,
+  Stop takes Send's place while the agent works and the message box is empty. Typing a
+  follow-up brings Send back.
+- **Settings and narrow windows fit more on screen.** Computers and projects expand in place,
+  and you can manage several moved-aside skills at once. The right panel, Issues, Usage,
+  Welcome and pairing pages make better use of the available width.
+
+### Fixed
+
+- **CLIProxyAPI connection checks explain what failed** and suggest a fix. A rejected
+  management key no longer triggers repeated background attempts that can lock you out,
+  and checking the connection leaves the usage queue intact.
+- **Installing rein in Debian under WSL** no longer fails with “Illegal option” when Windows
+  line endings reach the installer.
+- Confirming text with an input method such as a Japanese or Chinese keyboard no longer sends
+  the message. An empty or whitespace-only message with no attachments is never sent.
+
 ## 2.8.0 — 2026-12-21
 
 ### Added
