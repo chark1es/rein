@@ -177,6 +177,7 @@ fn raise_open_file_limit() {}
 
 /// Build and run the desktop shell.
 pub fn run() {
+    ssh::askpass::run_if_requested();
     raise_open_file_limit();
     let mut context = tauri::generate_context!();
     // The updater plugin reads its Windows install mode once, when it is

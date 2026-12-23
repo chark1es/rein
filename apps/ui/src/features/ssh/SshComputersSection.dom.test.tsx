@@ -31,7 +31,7 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 const actions = vi.hoisted(() => ({
-  pairAgain: vi.fn(async (_id: string): Promise<void> => undefined),
+  pairAgain: vi.fn(async (_id: string, _password?: string): Promise<void> => undefined),
 }));
 
 vi.mock("./sshActions", async (importOriginal) => ({
@@ -41,7 +41,12 @@ vi.mock("./sshActions", async (importOriginal) => ({
 
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces } from "@/lib/i18n";
-import { type SshComputer, type SshShell, setSshShellForTests } from "@/lib/platform/sshShell";
+import {
+  type SshComputer,
+  type SshForwardState,
+  type SshShell,
+  setSshShellForTests,
+} from "@/lib/platform/sshShell";
 import { SshComputersSection } from "./SshComputersSection";
 import { resetSshComputersForTests } from "./sshComputers";
 
@@ -58,27 +63,36 @@ const box: SshComputer = {
   forward: "up",
 };
 
-function shell(): void {
+type ForwardChange = { id: string; port: number; forward: SshForwardState };
+const bridge = {
+  reconnect: vi.fn(async (_id: string, _password?: string): Promise<void> => undefined),
+  emit: (_change: ForwardChange): void => undefined,
+};
+
+function shell(computer: SshComputer): void {
   setSshShellForTests({
     check: vi.fn(),
     trustHostKey: vi.fn(),
     add: vi.fn(),
     pairAgain: vi.fn(),
-    computers: vi.fn(async () => [box]),
-    reconnect: vi.fn(async () => undefined),
+    computers: vi.fn(async () => [computer]),
+    reconnect: bridge.reconnect,
     remove: vi.fn(async () => undefined),
     keys: vi.fn(async () => []),
     recordKey: vi.fn(async () => undefined),
     keyRevoked: vi.fn(async () => undefined),
     onProgress: async () => () => undefined,
-    onForward: async () => () => undefined,
+    onForward: async (listener) => {
+      bridge.emit = listener;
+      return () => undefined;
+    },
   } as SshShell);
 }
 
-async function show(connection: Connection): Promise<void> {
+async function show(connection: Connection, computer = box): Promise<void> {
   app.connections[KEY] = connection;
-  shell();
-  resetSshComputersForTests([box]);
+  shell(computer);
+  resetSshComputersForTests([computer]);
   await act(async () => {
     render(<SshComputersSection />);
   });
@@ -88,6 +102,7 @@ beforeEach(() => {
   app.connections = {};
   app.toasts = [];
   actions.pairAgain.mockReset();
+  bridge.reconnect.mockReset();
 });
 
 afterEach(() => {
@@ -129,7 +144,7 @@ describe("Settings → Hosts → Over SSH (ADR-142)", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Pair again" }));
     });
-    expect(actions.pairAgain).toHaveBeenCalledWith(ID);
+    expect(actions.pairAgain).toHaveBeenCalledWith(ID, undefined);
     expect(app.toasts).toEqual([
       {
         variant: "error",
@@ -137,5 +152,84 @@ describe("Settings → Hosts → Over SSH (ADR-142)", () => {
         description: "the computer did not finish the pairing in time",
       },
     ]);
+  });
+
+  const waiting: SshForwardState = { waiting: { retry_in_ms: 30_000, reason: "auth_needed" } };
+  const offline = { status: "connecting", error: null };
+  const field = () => screen.queryByLabelText<HTMLInputElement>("Password for me@box");
+  const press = (name: string) =>
+    act(async () => {
+      fireEvent.click(screen.getByRole("button", { name }));
+    });
+  const forward = (state: SshForwardState) =>
+    act(async () => bridge.emit({ id: ID, port: 52011, forward: state }));
+  const typePassword = (value: string) =>
+    act(async () => {
+      fireEvent.change(field() as HTMLInputElement, { target: { value } });
+    });
+
+  it("can replace an expired SSH password while pairing over a live tunnel", async () => {
+    actions.pairAgain.mockRejectedValueOnce({ kind: "auth_needed", detail: "" });
+    await show({ status: "offline", error: { code: "unauthorized", message: "not paired" } });
+    await press("Pair again");
+    await typePassword("new password");
+    await press("Sign in");
+    expect(actions.pairAgain).toHaveBeenLastCalledWith(ID, "new password");
+    expect(bridge.reconnect).not.toHaveBeenCalled();
+    expect(field()).toBeNull();
+  });
+
+  it("signs in again with a password, and says when the server refused it", async () => {
+    await show(offline, { ...box, forward: waiting });
+    // Waits for the person, so no countdown.
+    expect(screen.getByText("Signing in needs you")).toBeTruthy();
+    expect(field()).toBeNull();
+    await press("Use a password");
+    expect(field()?.type).toBe("password");
+    // A dial meanwhile keeps what is typed.
+    await typePassword("wrong");
+    await forward("connecting");
+    await forward(waiting);
+    expect(field()?.value).toBe("wrong");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // A key retry is already in progress when the password is submitted.
+    await forward("connecting");
+    await press("Sign in");
+    expect(bridge.reconnect).toHaveBeenLastCalledWith(ID, "wrong");
+    expect(field()).toBeNull();
+    await forward("connecting");
+    await forward({ waiting: { retry_in_ms: 0, reason: "auth_needed" } });
+    expect(screen.getByRole("alert").textContent).toBe("The server didn't accept that password");
+    expect(field()?.value).toBe("");
+
+    await typePassword("right");
+    await press("Sign in");
+    expect(bridge.reconnect).toHaveBeenLastCalledWith(ID, "right");
+    await forward("connecting");
+    await forward("up");
+    expect(field()).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("tries the SSH key again without a password, and forgets one typed", async () => {
+    await show(offline, { ...box, forward: waiting });
+    await press("Use a password");
+    await typePassword("s3cret");
+    await press("Try SSH key again");
+    expect(bridge.reconnect).toHaveBeenCalledTimes(1);
+    expect(bridge.reconnect).toHaveBeenCalledWith(ID, undefined);
+    await press("Use a password");
+    expect(field()?.value).toBe("");
+  });
+
+  it("offers no password for a failure signing in cannot fix", async () => {
+    await show(offline, {
+      ...box,
+      forward: { waiting: { retry_in_ms: 4_000, reason: "unreachable" } },
+    });
+    expect(screen.getByText(/Reconnecting in 4 s/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use a password" })).toBeNull();
   });
 });

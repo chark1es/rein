@@ -1,11 +1,27 @@
 {
   "title": "Add over SSH",
   "back": "Add",
-  "lead": "Use a computer you already reach with ssh. rein installs itself there and connects through an SSH tunnel.",
+  "lead": "rein installs its background service on the server and connects over SSH.",
   "field": {
-    "label": "Computer",
-    "placeholder": "user@host or SSH alias",
-    "hint": "rein runs your own ssh, with your config and keys. It never asks for or keeps a password."
+    "server": "Server IP or host",
+    "serverPlaceholder": "192.0.2.10 or SSH alias",
+    "username": "Username",
+    "usernamePlaceholder": "user",
+    "hint": "You can omit the username for an SSH alias. For a custom port, use <code>{{example}}</code>."
+  },
+  "auth": {
+    "label": "Sign in with",
+    "key": "SSH key",
+    "password": "Password",
+    "keyHint": "We recommend an SSH key pair. Keep the private key here. To add your public key to the server, run <code>{{command}}</code>.",
+    "keyHintWindows": "We recommend an SSH key pair. Keep your private key here and append your public key to <code>{{path}}</code> on the server.",
+    "passwordLabel": "Server password",
+    "passwordHint": "rein keeps your password in memory until you quit. Use an SSH key to reconnect automatically after a restart.",
+    "usePassword": "Use a password",
+    "refused": {
+      "title": "The server didn't accept that password",
+      "hint": "Check the username and type the password again. Some servers only let you sign in with an SSH key."
+    }
   },
   "test": "Test connection",
   "testing": "Testing…",
@@ -24,6 +40,7 @@
     "title": "Test results",
     "ssh": "SSH",
     "sshOk": "Signed in with your keys",
+    "sshOkPassword": "Signed in with your password",
     "system": "System",
     "unsupported": "rein has no build for this computer",
     "harnesses": "Harnesses",
@@ -83,7 +100,7 @@
     },
     "auth_needed": {
       "title": "Signing in needs you",
-      "hint": "rein signs in with keys only, never a prompt. Add your key with ssh-copy-id; for a computer that asks for a code, open an SSH session in a terminal first with ControlMaster on."
+      "hint": "The server didn't accept an SSH key from this computer. Add your public key to the server or use a password."
     },
     "host_not_found": {
       "title": "That computer wasn't found",
@@ -154,6 +171,9 @@
       "refused": "Refused this app. Pair it again."
     },
     "reconnect": "Reconnect",
+    "tryKey": "Try SSH key again",
+    "passwordFor": "Password for {{target}}",
+    "signIn": "Sign in",
     "pairAgain": "Pair again",
     "pairedAgain": "Paired {{name}} again",
     "remove": "Remove",

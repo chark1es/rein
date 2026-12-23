@@ -180,7 +180,7 @@ function redial(id: string): void {
  * Stops before changing anything when the kept key cannot be read: that is
  * not "no key", and a key the computer trusts is never set aside unrecorded.
  */
-export async function pairAgain(id: string): Promise<void> {
+export async function pairAgain(id: string, password?: string): Promise<void> {
   const shell = requireShell();
   let previous: string | null;
   try {
@@ -191,7 +191,7 @@ export async function pairAgain(id: string): Promise<void> {
   }
   const release = holdRetiredRevokes(id);
   try {
-    const uri = await shell.pairAgain(id);
+    const uri = await shell.pairAgain(id, password);
     const pairing = await decodeDirectPairing(uri);
     // The next handshake makes a fresh key, written to the ledger first.
     await forgetSshIdentity(id);

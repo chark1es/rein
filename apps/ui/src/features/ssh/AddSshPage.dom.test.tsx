@@ -81,11 +81,25 @@ function fakeShell(overrides: Partial<SshShell> = {}) {
 }
 
 async function type(value: string) {
-  const field = screen.getByPlaceholderText("user@host or SSH alias");
+  const field = screen.getByLabelText("Server IP or host");
   await act(async () => {
     fireEvent.change(field, { target: { value } });
   });
 }
+
+async function fill(label: string, value: string) {
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  });
+}
+
+async function choose(name: "SSH key" | "Password") {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("radio", { name }));
+  });
+}
+
+const passwordField = () => screen.queryByLabelText<HTMLInputElement>("Server password");
 
 async function click(name: string | RegExp) {
   await act(async () => {
@@ -115,7 +129,7 @@ describe("Add over SSH (ADR-142)", () => {
     render(<AddSshPage />);
     await type("me@box");
     await click("Test connection");
-    expect(shell.check).toHaveBeenCalledWith("me@box");
+    expect(shell.check).toHaveBeenCalledWith("me@box", undefined);
     expect(screen.getByText("Test results")).toBeTruthy();
     expect(screen.getByText("Linux x86_64")).toBeTruthy();
     expect(screen.getByText(/not found: codex/)).toBeTruthy();
@@ -145,6 +159,7 @@ describe("Add over SSH (ADR-142)", () => {
     await type("me@box");
     await click("Test connection");
     expect(screen.getByText("First connection to box")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add computer" })).toBeNull();
     expect(screen.getByText("SHA256:abcDEF")).toBeTruthy();
     expect(shell.trustHostKey).not.toHaveBeenCalled();
 
@@ -164,12 +179,13 @@ describe("Add over SSH (ADR-142)", () => {
     render(<AddSshPage />);
     await type("me@box");
     await click("Add computer");
-    expect(shell.add).toHaveBeenCalledWith("me@box");
+    expect(shell.add).toHaveBeenCalledWith("me@box", undefined);
     expect(actions.adoptAdded).toHaveBeenCalledWith(added);
     expect(screen.getByText("box is added")).toBeTruthy();
     // A kept reind skips downloading and copying.
     expect(screen.getAllByText("Not needed")).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Open box" })).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Server IP or host" })).toBeNull();
   });
 
   it("words a failure by its kind and keeps ssh's own text under Details", async () => {
@@ -266,5 +282,134 @@ describe("Add over SSH (ADR-142)", () => {
     await type("me@box");
     await click("Test connection");
     expect(screen.queryByText(/signed out of/)).toBeNull();
+  });
+
+  it("joins the server and username, and splits a pasted user@host into them", async () => {
+    const { shell } = fakeShell();
+    render(<AddSshPage />);
+    await fill("Server IP or host", "192.0.2.10:2222");
+    await fill("Username", "root");
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("root@192.0.2.10:2222", undefined);
+
+    await type("me@box");
+    await act(async () => {
+      fireEvent.blur(screen.getByLabelText("Server IP or host"));
+    });
+    expect(screen.getByLabelText("Server IP or host")).toHaveProperty("value", "box");
+    expect(screen.getByLabelText("Username")).toHaveProperty("value", "me");
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("me@box", undefined);
+  });
+
+  it("recommends keys, and asks for a masked password only when it is chosen", async () => {
+    const { shell } = fakeShell();
+    render(<AddSshPage />);
+    await type("me@box");
+    expect(screen.getByRole("radio", { name: "SSH key" })).toHaveProperty("ariaChecked", "true");
+    expect(screen.getByText("ssh-copy-id me@box")).toBeTruthy();
+    expect(passwordField()).toBeNull();
+
+    await choose("Password");
+    expect(passwordField()?.type).toBe("password");
+    expect(screen.getByRole("button", { name: "Add computer" })).toHaveProperty("disabled", true);
+    await fill("Server password", " s3cret ");
+    await click("Test connection");
+    // Sent as typed: a space can be part of a password.
+    expect(shell.check).toHaveBeenLastCalledWith("me@box", " s3cret ");
+    expect(screen.getByText("Signed in with your password")).toBeTruthy();
+
+    // Back to keys: the password is gone.
+    await choose("SSH key");
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("me@box", undefined);
+    await choose("Password");
+    expect(passwordField()?.value).toBe("");
+  });
+
+  it("clears the password when the target changes, and drops a host key shown for the old one", async () => {
+    const { shell } = fakeShell({
+      check: vi.fn(
+        async (): Promise<SshCheckResult> => ({
+          kind: "host_key",
+          token: "token-3",
+          host: "box",
+          fingerprints: [{ key_type: "ED25519", sha256: "SHA256:old" }],
+        }),
+      ),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await choose("Password");
+    await fill("Server password", "s3cret");
+    // Only moving the username into its own field is the same target.
+    await act(async () => {
+      fireEvent.blur(screen.getByLabelText("Server IP or host"));
+    });
+    expect(passwordField()?.value).toBe("s3cret");
+    await click("Add computer");
+    expect(screen.getByText("SHA256:old")).toBeTruthy();
+
+    await fill("Server IP or host", "other");
+    expect(passwordField()?.value).toBe("");
+    expect(screen.queryByText("SHA256:old")).toBeNull();
+    expect(shell.trustHostKey).not.toHaveBeenCalled();
+    expect(shell.add).not.toHaveBeenCalled();
+
+    await fill("Server password", "s3cret");
+    await fill("Username", "root");
+    expect(passwordField()?.value).toBe("");
+  });
+
+  it("carries the password through the host key and the install, then clears it", async () => {
+    let trusted = false;
+    const { shell } = fakeShell({
+      check: vi.fn(
+        async (): Promise<SshCheckResult> =>
+          trusted
+            ? { kind: "ready", report }
+            : {
+                kind: "host_key",
+                token: "token-4",
+                host: "box",
+                fingerprints: [{ key_type: "ED25519", sha256: "SHA256:new" }],
+              },
+      ),
+      trustHostKey: vi.fn(async () => {
+        trusted = true;
+      }),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await choose("Password");
+    await fill("Server password", "s3cret");
+    await click("Add computer");
+    await click("Trust and continue");
+    expect(shell.check).toHaveBeenLastCalledWith("me@box", "s3cret");
+    expect(shell.add).toHaveBeenCalledWith("me@box", "s3cret");
+    expect(screen.getByText("box is added")).toBeTruthy();
+    expect(passwordField()?.value).toBe("");
+  });
+
+  it("offers a password where keys were refused, and clears one the server refused", async () => {
+    const { shell } = fakeShell({
+      check: vi.fn(async () => {
+        throw { kind: "auth_needed", detail: "Permission denied" };
+      }),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await click("Test connection");
+    await click("Use a password");
+    expect(document.activeElement).toBe(passwordField());
+    await fill("Server password", "wrong");
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("me@box", "wrong");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "The server didn't accept that password",
+    );
+    expect(passwordField()?.value).toBe("");
+    expect(document.activeElement).toBe(passwordField());
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 });

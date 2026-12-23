@@ -33,9 +33,10 @@
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use super::askpass::{Askpass, Auth, Password};
 use super::errors::{FailureKind, classify};
 use super::flow::{self, ForwardState};
 use super::process;
@@ -105,21 +106,25 @@ pub type Listener = Arc<dyn Fn(ForwardState, u16) + Send + Sync>;
 
 #[derive(Default)]
 struct Signal {
+    auth: Auth,
     stop: AtomicBool,
     kick: Mutex<bool>,
     wake: Condvar,
 }
 
 impl Signal {
-    /// Sleeps for `delay`, or less when kicked or stopped. Returns whether
-    /// it was stopped.
-    fn sleep(&self, delay: Duration) -> bool {
-        let deadline = Instant::now() + delay;
+    /// Waits for a kick or stop, optionally with a deadline.
+    fn sleep(&self, delay: Option<Duration>) -> bool {
+        let deadline = delay.map(|delay| Instant::now() + delay);
         let mut kicked = self
             .kick
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         while !*kicked && !self.stop.load(Ordering::SeqCst) {
+            let Some(deadline) = deadline else {
+                kicked = self.wake.wait(kicked).unwrap_or_else(|p| p.into_inner());
+                continue;
+            };
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -161,18 +166,22 @@ pub struct Forward {
 
 impl Forward {
     /// Starts keeping a forward up, preferring `port` on this computer.
-    pub fn start(port: u16, command_for: CommandFor, listener: Listener) -> Self {
-        Self::start_timed(port, command_for, listener, Timing::DEFAULT)
+    pub fn start(port: u16, auth: Auth, command_for: CommandFor, listener: Listener) -> Self {
+        Self::start_timed(port, auth, command_for, listener, Timing::DEFAULT)
     }
 
     /// [`Forward::start`] with its own budgets.
     pub fn start_timed(
         port: u16,
+        auth: Auth,
         command_for: CommandFor,
         listener: Listener,
         timing: Timing,
     ) -> Self {
-        let signal = Arc::new(Signal::default());
+        let signal = Arc::new(Signal {
+            auth,
+            ..Signal::default()
+        });
         let status = Arc::new(Mutex::new((ForwardState::Connecting, port)));
         let thread = {
             let signal = Arc::clone(&signal);
@@ -187,6 +196,10 @@ impl Forward {
             status,
             thread,
         }
+    }
+
+    pub fn auth(&self) -> Auth {
+        self.signal.auth.clone()
     }
 
     /// The state and local port now.
@@ -268,23 +281,41 @@ fn supervise(
         if signal.stop.load(Ordering::SeqCst) {
             break;
         }
-        let ended = dial(&mut port, &command_for, signal, status, listener, timing);
+        // This dial consumes any earlier wake request.
+        signal.take_kick();
+        let (ended, attempted) = dial(&mut port, &command_for, signal, status, listener, timing);
         let (reason, uptime) = match ended {
             Ended::Stopped => break,
             Ended::Failed { reason, uptime } => (reason, uptime),
         };
         failures = flow::failures_after(failures, uptime);
+        // Keys may become available as the agent unlocks. Only a refused
+        // password pauses retries, and only that password is forgotten.
+        let rejected = attempted.filter(|_| reason == FailureKind::AuthNeeded);
+        if let Some(password) = &rejected {
+            signal.auth.clear_if(password);
+        }
+        // Startup polling can consume a wake request. If the user signed in
+        // during the failed dial, try the replacement before going to sleep.
+        if reason == FailureKind::AuthNeeded && signal.auth.current().is_some() {
+            continue;
+        }
+        let needs_login = rejected.is_some();
         let delay = flow::retry_delay(failures);
         publish(
             status,
             listener,
             ForwardState::Waiting {
-                retry_in_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                retry_in_ms: if needs_login {
+                    0
+                } else {
+                    u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+                },
                 reason,
             },
             port,
         );
-        if signal.sleep(delay) {
+        if signal.sleep((!needs_login).then_some(delay)) {
             break;
         }
     }
@@ -300,32 +331,41 @@ fn dial(
     status: &Mutex<(ForwardState, u16)>,
     listener: &Listener,
     timing: Timing,
-) -> Ended {
+) -> (Ended, Option<Weak<Password>>) {
     // The kept port while it is free, else a new one; the app follows.
     *port = match runner::free_port(Some(*port)) {
         Ok(free) => free,
         Err(_) => {
-            return Ended::Failed {
-                reason: FailureKind::ForwardFailed,
-                uptime: Duration::ZERO,
-            };
+            return (
+                Ended::Failed {
+                    reason: FailureKind::ForwardFailed,
+                    uptime: Duration::ZERO,
+                },
+                None,
+            );
         }
     };
     publish(status, listener, ForwardState::Connecting, *port);
-    let forward = match command_for(*port) {
+    // Resolving an alias can itself refuse an old password.
+    let resolving = signal.auth.current();
+    let mut forward = match command_for(*port) {
         Ok(command) => command,
         Err(reason) => {
-            return Ended::Failed {
-                reason,
-                uptime: Duration::ZERO,
-            };
+            return (
+                Ended::Failed {
+                    reason,
+                    uptime: Duration::ZERO,
+                },
+                resolving,
+            );
         }
     };
-    let ended = run_forward(*port, &forward, signal, status, listener, timing);
+    let attempted = forward.password.as_ref().map(Arc::downgrade);
+    let ended = run_forward(*port, &mut forward, signal, status, listener, timing);
     // A master keeps the forward after its mux client exits, whatever ended
     // it: stopped, removed, dropped or replaced.
     cancel_in_master(&forward.program, forward.cancel.as_deref());
-    ended
+    (ended, attempted)
 }
 
 /// Whether a forward still answers on a wake: a check with `budget` (scaled
@@ -357,7 +397,7 @@ struct Stopped;
 /// Runs one forward's command until it ends.
 fn run_forward(
     port: u16,
-    forward: &ForwardCommand,
+    forward: &mut ForwardCommand,
     signal: &Signal,
     status: &Mutex<(ForwardState, u16)>,
     listener: &Listener,
@@ -373,6 +413,12 @@ fn run_forward(
         })
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    let Ok(mut askpass) = Askpass::prepare(&mut command, forward.password.take()) else {
+        return Ended::Failed {
+            reason: FailureKind::AuthNeeded,
+            uptime: Duration::ZERO,
+        };
+    };
     runner::hide_console(&mut command);
     let mut child = match process::spawn(&mut command) {
         Ok(owned) => owned,
@@ -417,13 +463,12 @@ fn run_forward(
     let mut last_answer = Duration::ZERO;
     let mut up_since: Option<Instant> = None;
     let mut startup_poll_step: usize = 0;
-    // A kick that arrived before this dial is spent by it.
-    signal.take_kick();
     loop {
         if cancelled() {
             process::end(&mut child);
             return Ended::Stopped;
         }
+        Askpass::poll(&mut askpass);
         if process::exited(&mut child) {
             let uptime = up_since.map(|since| since.elapsed()).unwrap_or_default();
             return Ended::Failed {
@@ -452,6 +497,7 @@ fn run_forward(
                 let began = Instant::now();
                 match runner::probe_health(port, budget, &cancelled) {
                     Probe::Up(_) => {
+                        askpass = None;
                         last_answer = began.elapsed();
                         up_since = Some(Instant::now());
                         publish(status, listener, ForwardState::Up, port);
@@ -512,7 +558,7 @@ fn run_forward(
             )
             .min(phase_end.saturating_duration_since(Instant::now()));
             startup_poll_step = startup_poll_step.saturating_add(1);
-            if signal.sleep(delay) {
+            if signal.sleep(Some(delay)) {
                 process::end(&mut child);
                 return Ended::Stopped;
             }
@@ -544,11 +590,65 @@ mod tests {
 
     fn direct(program: &std::path::Path) -> ForwardCommand {
         ForwardCommand {
+            password: None,
             program: program.to_path_buf(),
             args: Vec::new(),
             hold_stdin: false,
             cancel: None,
         }
+    }
+
+    #[test]
+    fn refused_password_is_forgotten_and_retries_wait_for_sign_in() {
+        let _ports = hold_test_ports();
+        let auth = Auth::default();
+        auth.set(Some("first".into())).unwrap();
+        let (events, received) = mpsc::channel();
+        let forward = Forward::start(
+            0,
+            auth,
+            Box::new(move |_| Err(FailureKind::AuthNeeded)),
+            Arc::new(move |state, _| {
+                let _ = events.send(state);
+            }),
+        );
+        for attempt in 0..2 {
+            if attempt == 1 {
+                assert!(received.recv_timeout(flow::RETRY_FIRST + POLL).is_err());
+                forward.auth().set(Some("second".into())).unwrap();
+                forward.reconnect();
+            }
+            let states = states_until(&received, Duration::from_secs(5), |states| {
+                states
+                    .iter()
+                    .any(|state| matches!(state, ForwardState::Waiting { .. }))
+            });
+            assert_eq!(
+                states.last(),
+                Some(&ForwardState::Waiting {
+                    reason: FailureKind::AuthNeeded,
+                    retry_in_ms: 0
+                })
+            );
+            assert!(
+                forward
+                    .auth()
+                    .for_host(&Default::default())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // With keys alone a locked agent should recover on its own.
+        forward.reconnect();
+        let states = states_until(&received, Duration::from_secs(5), |states| {
+            states
+                .iter()
+                .any(|s| matches!(s, ForwardState::Waiting { retry_in_ms, .. } if *retry_in_ms > 0))
+        });
+        assert!(
+            matches!(states.last(), Some(ForwardState::Waiting { retry_in_ms, .. }) if *retry_in_ms > 0)
+        );
+        forward.stop();
     }
 
     /// Listens on the port a dial just picked, as `ssh -L` or a master
@@ -652,6 +752,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new(move |port| {
                 let socket = listen_on(port);
                 started
@@ -706,6 +807,7 @@ mod tests {
         };
         let forward = Forward::start_timed(
             0,
+            Default::default(),
             Box::new(move |port| {
                 let started = Arc::clone(&started);
                 // Bound twice the reach budget after the dial began.
@@ -749,6 +851,7 @@ mod tests {
         let started = Instant::now();
         let forward = Forward::start_timed(
             0,
+            Default::default(),
             Box::new(move |_| Ok(direct(&ssh))),
             Arc::new(move |state, _| {
                 let _ = events.send(state);
@@ -790,6 +893,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new(move |port| {
                 let socket = listen_on(port);
                 started
@@ -839,6 +943,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new(move |port| {
                 let socket = listen_on(port);
                 started.lock().unwrap().push(daemon(socket));
@@ -961,6 +1066,7 @@ mod tests {
             let (events, states) = mpsc::channel();
             let forward = Forward::start_timed(
                 0,
+                Default::default(),
                 Box::new({
                     let (mode, seen, daemons, port) = (
                         Arc::clone(&mode),
@@ -1326,6 +1432,7 @@ mod tests {
         let started = Arc::clone(&daemons);
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new(move |port| {
                 let socket = listen_on(port);
                 started.lock().unwrap().push(daemon(socket));
@@ -1377,6 +1484,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new(move |_| Ok(direct(&ssh))),
             Arc::new(move |state, _| {
                 let _ = events.send(state);
@@ -1424,6 +1532,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let forward = Forward::start(
             0,
+            Default::default(),
             Box::new({
                 let master_port = Arc::clone(&master_port);
                 let ssh = ssh.clone();
@@ -1436,6 +1545,7 @@ mod tests {
                         *master = Some((port, daemon(socket)));
                     }
                     Ok(ForwardCommand {
+                        password: None,
                         program: ssh.clone(),
                         args: vec!["-T".into(), "mux".into()],
                         hold_stdin: true,

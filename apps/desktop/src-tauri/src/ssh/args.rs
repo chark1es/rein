@@ -1,9 +1,8 @@
 //! The argument lists rein passes to the system `ssh` (ADR-142).
 //!
-//! rein runs the person's own `ssh` with their config and keys, and never
-//! asks for or stores a password: every call is `BatchMode`, so a host that
-//! would need typing fails at once with an error rein can explain. On top of
-//! the person's config, every call:
+//! Key sign-in uses the person's own config and agent in BatchMode.
+//! An explicit password enables only OpenSSH's password method and a
+//! single askpass prompt. On top of the person's config, each session:
 //!
 //! - checks host keys strictly against the person's own known hosts, which
 //!   it leaves to their config exactly as it is, plus the keys they confirmed
@@ -80,31 +79,48 @@ fn quoted_list(paths: &[String]) -> String {
 /// rein's file goes in `GlobalKnownHostsFile`, after the global files the
 /// person's config names: their own `UserKnownHostsFile` is never re-read or
 /// rewritten, so a key that changed against it is still reported as changed.
-pub fn common_options(known: &KnownHosts) -> Vec<String> {
+pub fn common_options(known: &KnownHosts, password: bool) -> Vec<String> {
     let mut files = known.global_files.clone();
     files.push(known.rein_file.clone());
-    [
-        "BatchMode=yes".to_owned(),
-        format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
-        format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
-        format!("ServerAliveCountMax={ALIVE_COUNT}"),
-        "StrictHostKeyChecking=yes".to_owned(),
-        format!("GlobalKnownHostsFile={}", quoted_list(&files)),
-        "UpdateHostKeys=no".to_owned(),
-        "ForwardAgent=no".to_owned(),
-        "ForwardX11=no".to_owned(),
-        "PermitLocalCommand=no".to_owned(),
-        "RemoteCommand=none".to_owned(),
-        "RequestTTY=no".to_owned(),
-    ]
-    .into_iter()
-    .flat_map(|option| ["-o".to_owned(), option])
-    .collect()
+    let auth = if password {
+        &[
+            "BatchMode=no",
+            "PreferredAuthentications=password",
+            "PasswordAuthentication=yes",
+            "NumberOfPasswordPrompts=1",
+            "KbdInteractiveAuthentication=no",
+            "PubkeyAuthentication=no",
+            "ControlPath=none",
+        ][..]
+    } else {
+        &["BatchMode=yes"][..]
+    };
+    auth.iter()
+        .map(|option| (*option).to_owned())
+        .chain([
+            // Even a quiet config must report refusals and dropped connections.
+            "LogLevel=INFO".to_owned(),
+            format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
+            format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
+            format!("ServerAliveCountMax={ALIVE_COUNT}"),
+            "StrictHostKeyChecking=yes".to_owned(),
+            format!("GlobalKnownHostsFile={}", quoted_list(&files)),
+            "UpdateHostKeys=no".to_owned(),
+            "ForwardAgent=no".to_owned(),
+            "ForwardX11=no".to_owned(),
+            "PermitLocalCommand=no".to_owned(),
+            "RemoteCommand=none".to_owned(),
+            "RequestTTY=no".to_owned(),
+        ])
+        .flat_map(|option| ["-o".to_owned(), option])
+        .collect()
 }
 
 /// `ssh -G -- target`: the person's config resolved for this host.
 pub fn resolve_args(target: &SshTarget) -> Vec<String> {
-    vec!["-G".into(), "--".into(), target.as_str().into()]
+    let mut args = vec!["-G".into()];
+    target.append_to(&mut args);
+    args
 }
 
 /// Runs `remote` on the host. A script goes on standard input to `sh -s`,
@@ -112,7 +128,12 @@ pub fn resolve_args(target: &SshTarget) -> Vec<String> {
 ///
 /// A live master is used as a client, but the call never starts one: see the
 /// module notes. Options given here win over the person's config.
-pub fn exec_args(target: &SshTarget, known: &KnownHosts, remote: &str) -> Vec<String> {
+pub fn exec_args(
+    target: &SshTarget,
+    known: &KnownHosts,
+    remote: &str,
+    password: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-T".to_owned(),
         "-o".to_owned(),
@@ -120,9 +141,8 @@ pub fn exec_args(target: &SshTarget, known: &KnownHosts, remote: &str) -> Vec<St
         "-o".to_owned(),
         "ControlPersist=no".to_owned(),
     ];
-    args.extend(common_options(known));
-    args.push("--".into());
-    args.push(target.as_str().into());
+    args.extend(common_options(known, password));
+    target.append_to(&mut args);
     args.push(remote.into());
     args
 }
@@ -157,12 +177,8 @@ fn master_options(control_path: &str) -> Vec<String> {
 /// `ssh -O check`: whether a master is live at `control_path`.
 pub fn check_args(target: &SshTarget, control_path: &str) -> Vec<String> {
     let mut args = master_options(control_path);
-    args.extend([
-        "-O".into(),
-        "check".into(),
-        "--".into(),
-        target.as_str().into(),
-    ]);
+    args.extend(["-O".into(), "check".into()]);
+    target.append_to(&mut args);
     args
 }
 
@@ -187,10 +203,9 @@ pub fn mux_forward_args(
         "-T".into(),
         "-L".into(),
         forward_spec(local_port, remote_host, remote_port),
-        "--".into(),
-        target.as_str().into(),
-        "sh -c 'exec cat >/dev/null'".into(),
     ]);
+    target.append_to(&mut args);
+    args.push("sh -c 'exec cat >/dev/null'".into());
     args
 }
 
@@ -209,9 +224,8 @@ pub fn cancel_args(
         "cancel".into(),
         "-L".into(),
         forward_spec(local_port, remote_host, remote_port),
-        "--".into(),
-        target.as_str().into(),
     ]);
+    target.append_to(&mut args);
     args
 }
 
@@ -226,6 +240,7 @@ pub fn forward_args(
     local_port: u16,
     remote_host: &str,
     remote_port: u16,
+    password: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-N".to_owned(),
@@ -235,15 +250,15 @@ pub fn forward_args(
         "-o".to_owned(),
         "ControlMaster=no".to_owned(),
         "-o".to_owned(),
-        "ControlPath=none".to_owned(),
-        "-o".to_owned(),
         "ControlPersist=no".to_owned(),
         "-L".to_owned(),
         forward_spec(local_port, remote_host, remote_port),
     ];
-    args.extend(common_options(known));
-    args.push("--".into());
-    args.push(target.as_str().into());
+    if !password {
+        args.extend(["-o".into(), "ControlPath=none".into()]);
+    }
+    args.extend(common_options(known, password));
+    target.append_to(&mut args);
     args
 }
 
@@ -253,7 +268,7 @@ pub fn forward_args(
 /// A master connection is not reused, since it would skip the key exchange.
 pub fn scan_args(target: &SshTarget, scan_file: &Path, empty_file: &Path) -> Vec<String> {
     let path = |file: &Path| quoted_path(&file.display().to_string());
-    [
+    let mut args: Vec<String> = [
         "BatchMode=yes".to_owned(),
         format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
         "StrictHostKeyChecking=accept-new".to_owned(),
@@ -277,13 +292,11 @@ pub fn scan_args(target: &SshTarget, scan_file: &Path, empty_file: &Path) -> Vec
     ]
     .into_iter()
     .flat_map(|option| ["-o".to_owned(), option])
-    .chain([
-        "-T".to_owned(),
-        "--".to_owned(),
-        target.as_str().to_owned(),
-        "exit".to_owned(),
-    ])
-    .collect()
+    .collect();
+    args.push("-T".to_owned());
+    target.append_to(&mut args);
+    args.push("exit".to_owned());
+    args
 }
 
 /// Quotes `value` for a POSIX shell script: single quotes, with each `'`
@@ -314,12 +327,69 @@ mod tests {
     }
 
     #[test]
-    fn every_call_is_batch_mode_strict_and_ends_options_before_the_target() {
+    fn password_sessions_are_direct_and_strict_and_the_port_applies_to_every_call() {
+        let target = SshTarget::parse("me@192.0.2.7:2222").unwrap();
+        assert_eq!(target.host(), "192.0.2.7");
+        assert_eq!(target.as_str(), "me@192.0.2.7:2222");
+        let exec = exec_args(&target, &known(), "sh -s", true);
+        let forward = forward_args(&target, &known(), 52011, "127.0.0.1", 47800, true);
+        for args in [&exec, &forward] {
+            let options = option_values(args);
+            for expected in [
+                "BatchMode=no",
+                "StrictHostKeyChecking=yes",
+                "NumberOfPasswordPrompts=1",
+                "PreferredAuthentications=password",
+                "PasswordAuthentication=yes",
+                "PubkeyAuthentication=no",
+                "KbdInteractiveAuthentication=no",
+                "ControlPath=none",
+                "ForwardAgent=no",
+            ] {
+                assert!(options.contains(&expected), "{expected} in {args:?}");
+            }
+            assert!(!options.contains(&"BatchMode=yes"));
+        }
+        for args in [
+            exec,
+            forward,
+            resolve_args(&target),
+            scan_args(&target, Path::new("scan"), Path::new("empty")),
+            check_args(&target, "socket"),
+            mux_forward_args(&target, "socket", 52011, "127.0.0.1", 47800),
+            cancel_args(&target, "socket", 52011, "127.0.0.1", 47800),
+        ] {
+            assert!(
+                args.windows(4)
+                    .any(|args| args == ["-p", "2222", "--", "me@192.0.2.7"]),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            resolve_args(&SshTarget::parse("me@2001:db8::22").unwrap()),
+            ["-G", "--", "me@2001:db8::22"]
+        );
+        for bad in [
+            "box:0",
+            "box:",
+            ":22",
+            "box:-1",
+            "box:65536",
+            "box:foo",
+            "user:pass@box",
+        ] {
+            assert!(SshTarget::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn key_sign_in_is_batch_mode_strict_and_ends_options_before_the_target() {
         let target = SshTarget::parse("me@box").unwrap();
-        let args = exec_args(&target, &known(), "sh -s");
+        let args = exec_args(&target, &known(), "sh -s", false);
         let options = option_values(&args);
         for expected in [
             "BatchMode=yes",
+            "LogLevel=INFO",
             "StrictHostKeyChecking=yes",
             "ForwardAgent=no",
             "ForwardX11=no",
@@ -342,8 +412,8 @@ mod tests {
         // network change) ends in about a minute, like a forward, instead of
         // waiting out its whole budget.
         let target = SshTarget::parse("me@box").unwrap();
-        let exec = exec_args(&target, &known(), "cat > ~/.rein/bin/reind.part");
-        let forward = forward_args(&target, &known(), 52011, "127.0.0.1", 47800);
+        let exec = exec_args(&target, &known(), "cat > ~/.rein/bin/reind.part", false);
+        let forward = forward_args(&target, &known(), 52011, "127.0.0.1", 47800, false);
         for args in [&exec, &forward] {
             let options = option_values(args);
             for expected in [
@@ -366,7 +436,7 @@ mod tests {
         // process group, which a timed-out call ends, cutting off every
         // session the person had multiplexed through it since.
         let target = SshTarget::parse("me@box").unwrap();
-        let args = exec_args(&target, &known(), "sh -s");
+        let args = exec_args(&target, &known(), "sh -s", false);
         let options = option_values(&args);
         assert!(options.contains(&"ControlMaster=no"), "{args:?}");
         assert!(options.contains(&"ControlPersist=no"), "{args:?}");
@@ -407,7 +477,7 @@ mod tests {
             "-F".to_owned(),
             config.display().to_string(),
         ];
-        args.extend(exec_args(&target, &known(), "sh -s"));
+        args.extend(exec_args(&target, &known(), "sh -s", false));
         let output = std::process::Command::new("ssh")
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -437,7 +507,7 @@ mod tests {
 
     #[test]
     fn reins_keys_sit_beside_the_global_files_and_the_persons_are_left_alone() {
-        let options = common_options(&known());
+        let options = common_options(&known(), false);
         let values = option_values(&options);
         // The person's own files stay their config's, spaces and all: a key
         // that changed there is still refused as changed.
@@ -461,7 +531,7 @@ mod tests {
     #[test]
     fn the_forward_binds_loopback_only_and_fails_rather_than_half_works() {
         let target = SshTarget::parse("box").unwrap();
-        let args = forward_args(&target, &known(), 52011, "127.0.0.1", 47800);
+        let args = forward_args(&target, &known(), 52011, "127.0.0.1", 47800, false);
         let local = args.iter().position(|arg| arg == "-L").unwrap();
         assert_eq!(args[local + 1], "127.0.0.1:52011:127.0.0.1:47800");
         assert!(args.contains(&"-N".to_owned()));
@@ -473,7 +543,7 @@ mod tests {
         }
         assert_eq!(args.last().unwrap(), "box");
 
-        let v6 = forward_args(&target, &known(), 52011, "::1", 47800);
+        let v6 = forward_args(&target, &known(), 52011, "::1", 47800, false);
         let local = v6.iter().position(|arg| arg == "-L").unwrap();
         assert_eq!(v6[local + 1], "127.0.0.1:52011:[::1]:47800");
     }

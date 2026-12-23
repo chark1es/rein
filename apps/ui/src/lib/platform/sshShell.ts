@@ -98,12 +98,23 @@ export type SshComputer = {
 export type SshAdded = { computer: SshComputer; pairing: string; report: SshHostReport };
 
 export type SshShell = {
-  check(target: string): Promise<SshCheckResult>;
+  /**
+   * `password`, here and below, is only for a person who chose to sign in with
+   * one; without it the shell uses their keys. The shell keeps it in memory for
+   * that computer's connection and never writes it anywhere; neither does the
+   * view.
+   */
+  check(target: string, password?: string): Promise<SshCheckResult>;
   trustHostKey(token: string): Promise<void>;
-  add(target: string): Promise<SshAdded>;
-  pairAgain(id: string): Promise<string>;
+  add(target: string, password?: string): Promise<SshAdded>;
+  /** Reuses the forward's sign-in unless a new password is supplied. */
+  pairAgain(id: string, password?: string): Promise<string>;
   computers(): Promise<SshComputer[]>;
-  reconnect(id: string): Promise<void>;
+  /**
+   * Dials a waiting forward now. Without `password` the shell signs in with
+   * what it has: the person's keys, or a password it still holds.
+   */
+  reconnect(id: string, password?: string): Promise<void>;
   remove(id: string): Promise<void>;
   /**
    * Every key (hex) computer `id` may still trust, from the shell's ledger:
@@ -175,6 +186,11 @@ export function resetSshForwardsSyncForTests(): void {
   forwardsSynced = false;
 }
 
+/** Key sign-in sends no password argument at all. */
+function passwordArg(password: string | undefined): { password?: string } {
+  return password === undefined ? {} : { password };
+}
+
 /** The desktop shell's SSH commands, or `null` where there are none. */
 export function sshShell(): SshShell | null {
   if (override) return override;
@@ -182,12 +198,16 @@ export function sshShell(): SshShell | null {
   const shell = tauriInternals();
   if (!shell) return null;
   return {
-    check: (target) => shell.invoke<SshCheckResult>("ssh_check", { target }),
+    check: (target, password) =>
+      shell.invoke<SshCheckResult>("ssh_check", { target, ...passwordArg(password) }),
     trustHostKey: (token) => shell.invoke<void>("ssh_trust_host_key", { token }),
-    add: (target) => shell.invoke<SshAdded>("ssh_add", { target }),
-    pairAgain: (id) => shell.invoke<string>("ssh_pair_again", { id }),
+    add: (target, password) =>
+      shell.invoke<SshAdded>("ssh_add", { target, ...passwordArg(password) }),
+    pairAgain: (id, password) =>
+      shell.invoke<string>("ssh_pair_again", { id, ...passwordArg(password) }),
     computers: () => shell.invoke<SshComputer[]>("ssh_computers"),
-    reconnect: (id) => shell.invoke<void>("ssh_reconnect", { id }),
+    reconnect: (id, password) =>
+      shell.invoke<void>("ssh_reconnect", { id, ...passwordArg(password) }),
     remove: (id) => shell.invoke<void>("ssh_remove", { id }),
     keys: (id) => shell.invoke<string[]>("ssh_keys", { id }),
     recordKey: (id, key) => shell.invoke<void>("ssh_key_record", { id, key }),

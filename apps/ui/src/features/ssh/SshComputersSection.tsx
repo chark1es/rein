@@ -1,5 +1,5 @@
 import { PlusIcon, TerminalSquareIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type FormEvent, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { SshComputer, SshFailureKind, SshForwardState } from "@/lib/platform/sshShell";
 import { isSshFailure, sshShell } from "@/lib/platform/sshShell";
@@ -72,10 +72,76 @@ function useStatus(computer: SshComputer): { tone: Tone; text: string; refused: 
     case "retrying":
       return {
         tone: status.tone,
-        text: `${t(`failure.${status.reason}.title`)} · ${t("settings.status.retrying", { seconds: status.seconds })}`,
+        // Signing in waits for the person, not for a timer.
+        text:
+          status.reason === "auth_needed"
+            ? t("failure.auth_needed.title")
+            : `${t(`failure.${status.reason}.title`)} · ${t("settings.status.retrying", { seconds: status.seconds })}`,
         refused,
       };
   }
+}
+
+/**
+ * Signs in to one computer with a password. It lives in this form's state
+ * only and goes when the form does: sent, cancelled or left.
+ */
+function PasswordForm({
+  target,
+  refused,
+  onSubmit,
+  onCancel,
+}: {
+  target: string;
+  refused: boolean;
+  onSubmit: (password: string) => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation(["ssh", "common"]);
+  const id = useId();
+  const [password, setPassword] = useState("");
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (password !== "") onSubmit(password);
+  };
+  return (
+    <form className="q-ssh-signin-form" onSubmit={submit}>
+      <label htmlFor={id}>{t("settings.passwordFor", { target })}</label>
+      <div className="q-ssh-signin-row">
+        <input
+          id={id}
+          // Only when the person opened it: a refusal arrives later, and must
+          // not take the focus from what they are doing then.
+          // biome-ignore lint/a11y/noAutofocus: opened to type here.
+          autoFocus={!refused}
+          type="password"
+          className="q-input q-ssh-signin-input"
+          value={password}
+          autoCapitalize="none"
+          autoComplete="off"
+          autoCorrect="off"
+          spellCheck={false}
+          aria-invalid={refused || undefined}
+          aria-describedby={`${id}-hint`}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <button type="button" className="q-btn ghost sm" onClick={onCancel}>
+          {t("common:cancel")}
+        </button>
+        <button type="submit" className="q-btn primary sm" disabled={password === ""}>
+          {t("settings.signIn")}
+        </button>
+      </div>
+      {refused ? (
+        <p className="q-ssh-signin-note q-danger" role="alert">
+          {t("auth.refused.title")}
+        </p>
+      ) : null}
+      <p id={`${id}-hint`} className="q-ssh-signin-note">
+        {t("auth.passwordHint")}
+      </p>
+    </form>
+  );
 }
 
 function Row({ computer }: { computer: SshComputer }) {
@@ -84,6 +150,64 @@ function Row({ computer }: { computer: SshComputer }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const name = computer.label;
+
+  // The shell has no way to sign in: the keys were refused, or a password it
+  // held only in memory went with the last quit.
+  const { forward } = computer;
+  const needsSignIn = typeof forward === "object" && forward.waiting.reason === "auth_needed";
+  const [signingIn, setSigningIn] = useState<"forward" | "pair" | "pairRefused" | null>(null);
+  // A password sent from here: once the forward dialed with it and still waits
+  // to sign in, the server refused it.
+  const [sent, setSent] = useState<"no" | "sent" | "dialed">("no");
+  const refused =
+    signingIn === "pairRefused" ||
+    (needsSignIn && forward.waiting.retry_in_ms === 0 && sent === "dialed");
+
+  useEffect(() => {
+    if (forward === "connecting") setSent((now) => (now === "sent" ? "dialed" : now));
+    if (forward !== "up") {
+      setSigningIn((now) => (now === "forward" ? now : null));
+    }
+    if (forward === "up" || forward === "stopped") {
+      setSigningIn(null);
+      setSent("no");
+    }
+  }, [forward]);
+
+  const closeSignIn = () => {
+    setSigningIn(null);
+    setSent("no");
+  };
+
+  const toastFailure = (error: unknown) => {
+    const failure = isSshFailure(error)
+      ? error
+      : {
+          kind: "other" as const,
+          detail: error instanceof Error ? error.message : String(error),
+        };
+    pushToast({
+      variant: "error",
+      title: t(`failure.${failure.kind}.title`),
+      // A keychain that could not be read says what to do, not its error.
+      description:
+        failure.kind === "keys_unreadable"
+          ? t("failure.keys_unreadable.hint")
+          : failure.detail || t(`failure.${failure.kind}.hint`),
+    });
+  };
+
+  /** Dials now: with `password`, or with the person's keys. */
+  const reconnect = async (password?: string) => {
+    setSigningIn(null);
+    setSent(password === undefined ? "no" : forward === "connecting" ? "dialed" : "sent");
+    try {
+      await sshShell()?.reconnect(computer.id, password);
+    } catch (error) {
+      setSent("no");
+      toastFailure(error);
+    }
+  };
 
   const remove = async () => {
     setBusy(true);
@@ -100,53 +224,31 @@ function Row({ computer }: { computer: SshComputer }) {
       );
     } catch (error) {
       // The computer stays listed, so Remove can be tried again.
-      const failure = isSshFailure(error)
-        ? error
-        : {
-            kind: "other" as const,
-            detail: error instanceof Error ? error.message : String(error),
-          };
-      pushToast({
-        variant: "error",
-        title: t(`failure.${failure.kind}.title`),
-        // A keychain that could not be read says what to do, not its error.
-        description:
-          failure.kind === "keys_unreadable"
-            ? t("failure.keys_unreadable.hint")
-            : failure.detail || t(`failure.${failure.kind}.hint`),
-      });
+      toastFailure(error);
       setBusy(false);
     }
   };
 
-  const again = async () => {
+  const again = async (password?: string) => {
     setBusy(true);
+    closeSignIn();
     try {
-      await pairAgain(computer.id);
+      await pairAgain(computer.id, password);
       pushToast({ variant: "success", title: t("settings.pairedAgain", { name }) });
     } catch (error) {
-      const failure = isSshFailure(error)
-        ? error
-        : {
-            kind: "other" as const,
-            detail: error instanceof Error ? error.message : String(error),
-          };
-      pushToast({
-        variant: "error",
-        title: t(`failure.${failure.kind}.title`),
-        // A keychain that could not be read says what to do, not its error.
-        description:
-          failure.kind === "keys_unreadable"
-            ? t("failure.keys_unreadable.hint")
-            : failure.detail || t(`failure.${failure.kind}.hint`),
-      });
+      // The tunnel can still be healthy after the server's SSH login changed.
+      if (isSshFailure(error) && error.kind === "auth_needed") {
+        setSigningIn(password === undefined ? "pair" : "pairRefused");
+      } else {
+        toastFailure(error);
+      }
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="q-field q-ssh-host">
+    <div className="q-field q-field-auto q-ssh-host">
       <div className="lab">
         <div className="t">{name}</div>
         <div className="s q-ssh-host-sub">
@@ -188,17 +290,25 @@ function Row({ computer }: { computer: SshComputer }) {
               type="button"
               className="q-btn ghost danger sm"
               disabled={busy}
-              onClick={() => setConfirming(true)}
+              onClick={() => {
+                closeSignIn();
+                setConfirming(true);
+              }}
             >
               {t("settings.remove")}
             </button>
-            {typeof computer.forward === "object" ? (
+            {typeof forward === "object" ? (
+              <button type="button" className="q-btn secondary sm" onClick={() => void reconnect()}>
+                {needsSignIn ? t("settings.tryKey") : t("settings.reconnect")}
+              </button>
+            ) : null}
+            {needsSignIn && !signingIn && !refused ? (
               <button
                 type="button"
                 className="q-btn secondary sm"
-                onClick={() => void sshShell()?.reconnect(computer.id)}
+                onClick={() => setSigningIn("forward")}
               >
-                {t("settings.reconnect")}
+                {t("auth.usePassword")}
               </button>
             ) : null}
             {status.refused ? (
@@ -214,6 +324,17 @@ function Row({ computer }: { computer: SshComputer }) {
           </>
         )}
       </div>
+      {(signingIn || refused) && !confirming ? (
+        <PasswordForm
+          target={computer.target}
+          refused={refused}
+          onSubmit={(password) => {
+            if (signingIn === "pair" || signingIn === "pairRefused") void again(password);
+            else void reconnect(password);
+          }}
+          onCancel={closeSignIn}
+        />
+      ) : null}
     </div>
   );
 }
@@ -246,7 +367,10 @@ export function SshComputersSection() {
           <p className="desc">{t("settings.empty")}</p>
         </div>
       ) : (
-        computers.map((computer) => <Row key={computer.id} computer={computer} />)
+        computers.map((computer) => (
+          // A changed target is another row: nothing typed for the old one stays.
+          <Row key={`${computer.id} ${computer.target}`} computer={computer} />
+        ))
       )}
     </div>
   );

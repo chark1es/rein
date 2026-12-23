@@ -17,6 +17,8 @@ use serde::Serialize;
 pub struct Resolved {
     /// The real host name (an alias's `HostName`).
     pub hostname: String,
+    /// OpenSSH uses this name in the password prompt when configured.
+    pub host_key_alias: Option<String>,
     /// The SSH port.
     pub port: u16,
     /// The user name.
@@ -67,6 +69,7 @@ pub fn parse_resolved(output: &str) -> Option<Resolved> {
         let value = value.trim();
         match key {
             "hostname" => resolved.hostname = value.to_owned(),
+            "hostkeyalias" => resolved.host_key_alias = Some(value.to_owned()),
             "port" => resolved.port = value.parse().unwrap_or(22),
             "user" => resolved.user = value.to_owned(),
             "globalknownhostsfile" => resolved.global_known_hosts = split_paths(value),

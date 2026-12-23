@@ -12681,6 +12681,7 @@ button.q-upd-notes {
 /* Add over SSH (ADR-142): the Add a computer page's grouped lists, plus a
    host-key card, the test results and the add's stages. */
 .q-ssh-lead {
+  overflow-wrap: anywhere;
   margin: 0 32px 18px;
   font-size: 14px;
   line-height: 20px;
@@ -12694,7 +12695,59 @@ button.q-upd-notes {
   gap: 8px;
 }
 .q-ssh-main-acts {
-  margin: 12px 16px 0;
+  margin-top: 18px;
+}
+.q-ssh-form {
+  margin-inline: 32px;
+}
+.q-ssh-target {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 3fr);
+  gap: 12px;
+}
+.q-ssh-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-ssh-field > .q-ac-input.q-ac-boxed {
+  width: 100%;
+  margin-bottom: 0;
+  font-weight: 400;
+}
+.q-ssh-field > .q-ac-input:disabled {
+  opacity: 0.6;
+}
+.q-ssh-field-hint {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 400;
+  color: var(--fg-2);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.q-ssh-password > .q-ssh-field-hint {
+  margin-top: 2px;
+}
+.q-ssh-signin {
+  margin-top: 20px;
+}
+.q-ssh-password {
+  margin-top: 14px;
+}
+@media (max-width: 479px) {
+  .q-ssh-form {
+    margin-inline: 16px;
+  }
+  .q-ssh-target {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .q-ssh-list {
   margin-block: 0;
@@ -12830,6 +12883,9 @@ button.q-upd-notes {
   margin-top: 6px;
 }
 .q-ssh-retry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 10px;
 }
 .q-ssh-details-trigger {
@@ -12903,5 +12959,31 @@ button.q-upd-notes {
   gap: 6px;
 }
 .q-ssh-confirm {
+  color: var(--fg-2);
+}
+/* Signing in with a password: its own line under the computer's row. */
+.q-ssh-signin-form {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-ssh-signin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.q-ssh-signin-input {
+  flex: 1 1 auto;
+  max-width: 20rem;
+}
+.q-ssh-signin-note {
+  margin: 6px 0 0;
+  max-width: 36rem;
+  text-wrap: pretty;
+}
+.q-ssh-signin-note:not(.q-danger) {
   color: var(--fg-2);
 }
