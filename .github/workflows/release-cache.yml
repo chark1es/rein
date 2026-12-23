@@ -169,6 +169,9 @@ jobs:
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
+          # Cargo 1.100 flags dependencies unused by the empty stubs. Keep
+          # warnings visible and relax denial only for this cache build.
+          CARGO_BUILD_WARNINGS: warn
           CC_aarch64_unknown_linux_gnu: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
           CC_x86_64_unknown_linux_musl: ${{ matrix.musl && 'musl-gcc' || '' }}
@@ -258,6 +261,9 @@ jobs:
       - name: Build desktop third-party dependencies
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          # The stub shell also leaves its dependencies intentionally unused.
+          CARGO_BUILD_WARNINGS: warn
         run: |
           bun run --cwd apps/desktop tauri build \
             --target ${{ matrix.target }} \
