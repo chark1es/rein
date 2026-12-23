@@ -25,8 +25,10 @@ export function stubPopupApis(): void {
   Element.prototype.checkVisibility = () => true;
   Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
   Element.prototype.hasPointerCapture ??= () => false;
-  Element.prototype.setPointerCapture ??= () => undefined;
-  Element.prototype.releasePointerCapture ??= () => undefined;
+  // Always replaced: jsdom's own throw for a pointer it did not start, which is
+  // every pointer a test makes up with `fireEvent`.
+  Element.prototype.setPointerCapture = () => undefined;
+  Element.prototype.releasePointerCapture = () => undefined;
   document.elementFromPoint = () => null;
   document.elementsFromPoint = () => [];
   globalThis.ResizeObserver ??= class {

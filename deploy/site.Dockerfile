@@ -9,7 +9,7 @@
 # is the relay's) picks the build context.
 
 # The output is the same on every architecture, so the build runs natively.
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS builder
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS builder
 
 WORKDIR /src
 

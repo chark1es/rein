@@ -9,13 +9,11 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/chark1es/rein"
-authors = ["rein contributors"]
 
 [workspace.dependencies]
 # Internal crates
 rein-connect = { path = "crates/rein-connect" }
 rein-core = { path = "crates/rein-core" }
-rein-daemon = { path = "crates/rein-daemon" }
 rein-forge = { path = "crates/rein-forge" }
 rein-harness = { path = "crates/rein-harness" }
 rein-log-file = { path = "crates/rein-log-file" }
@@ -34,14 +32,14 @@ rein-vt = { path = "crates/rein-vt" }
 # Shared third-party dependencies. Versions are pinned so every crate in the
 # workspace resolves the same implementation (ADR-017).
 alacritty_terminal = "0.26.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws"] }
 blake2 = "0.10.6"
-blake3 = "1.8.7"
-chrono = { version = "0.4.45", features = ["clock", "serde"] }
+blake3 = "1.8.9"
+chrono = { version = "0.4.46", features = ["clock", "serde"] }
 chrono-tz = { version = "0.10.4", features = ["serde"] }
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 dirs = "7.0.0"
 ed25519-dalek = { version = "2.2.0", default-features = false, features = [
     "alloc",
@@ -52,24 +50,24 @@ futures = "0.3.34"
 getrandom = "0.3.4"
 hex = "0.4.3"
 hkdf = "0.12.4"
-iana-time-zone = "0.1.64"
-minisign-verify = "0.3.0"
+iana-time-zone = "0.1.65"
+minisign-verify = "0.3.2"
 # Raw deflate for bulk frames inside the Noise channel (ADR-211); pure Rust, so
 # it also builds for the wasm transport.
 miniz_oxide = "0.9.1"
 semver = "1.0.28"
-tar = "0.4.46"
+tar = "0.4.47"
 js-sys = "0.3.81"
 keyring = "4.2.0"
 portable-pty = "0.9.0"
 rand = "0.9.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 # Named only to pick the process-wide TLS provider (rein-daemon `tls`).
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.10.9"
-snow = { version = "0.10.0", default-features = false, features = [
+snow = { version = "0.10.3", default-features = false, features = [
     "use-blake2",
     "use-chacha20poly1305",
     "use-curve25519",
@@ -87,39 +85,38 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 ] }
 subtle = "2.6.1"
 unicode-normalization = "0.1.26"
-url = "2.5.8"
+url = "2.5.9"
 tempfile = "3.27.0"
-thiserror = "2.0.21"
-time = { version = "0.3.55", features = ["serde"] }
-tokio = { version = "1.54.1", features = ["full"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-stream = "0.1.19"
-tokio-util = "0.7.16"
+tokio-util = "0.7.20"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
     "connect",
     "rustls-tls-native-roots",
 ] }
-tracing = "0.1.44"
+tracing = "0.1.45"
 tower = "0.5.3"
-tower-http = { version = "0.6.11", features = ["cors", "fs", "trace", "limit"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs", "trace", "limit"] }
 toml = "0.8.23"
 openidconnect = { version = "3.5.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 chacha20poly1305 = "0.10.1"
 
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 ts-rs = { version = "11.1.0", features = ["chrono-impl", "serde-json-impl"] }
-uuid = { version = "1.29.2", features = ["serde", "v7", "js"] }
+uuid = { version = "1.30.0", features = ["serde", "v7", "js"] }
 wasm-bindgen = "0.2.104"
 wasm-bindgen-test = "0.3.54"
 wiremock = "0.6.5"
 x25519-dalek = { version = "2.0.1", default-features = false, features = [
     "static_secrets",
 ] }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 
 # Added by the Claude Code adapter (Phase 1b).
-base64 = "0.22.1"
-libc = "0.2.191"
+base64 = "0.23.1"
+libc = "0.2.192"
 windows-sys = "0.61.2"
 
 # Added by IDE mode (Phase 2): filesystem walk, search and watching.
@@ -136,4 +133,4 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 infer = "0.22.0"
 # Added by Phase 3 remote access: terminal pairing QR rendering.
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }

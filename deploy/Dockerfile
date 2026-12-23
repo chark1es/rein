@@ -48,7 +48,8 @@ COPY crates/rein-vt/Cargo.toml crates/rein-vt/Cargo.toml
 
 # Pre-build rein-connect's third-party dependencies against empty stubs.
 # Removing the stub workspace artifacts afterwards guarantees Cargo compiles
-# the real sources once copied in below. Keep the registry's `.crate` archives:
+# the real sources once copied in below; `cargo clean` does it because where
+# cargo keeps intermediate files is not stable (1.100 moved them). Keep the registry's `.crate` archives:
 # Cargo needs them to resolve packages, so deleting them makes the final build
 # download every crate again (checked with `cargo build --offline`).
 RUN for dir in crates/*; do \
@@ -60,10 +61,8 @@ RUN for dir in crates/*; do \
     && printf 'fn main() {}\n' > crates/rein-mcp/src/bin/mcp_fixture.rs \
     && printf 'fn main() {}\n' > crates/rein-test-fixtures/src/bin/agy_fixture.rs \
     && cargo build --release --locked -p rein-connect \
-    && rm -rf target/release/rein-connect target/release/rein-connect.d \
-              target/release/deps/rein_connect* target/release/deps/librein_* \
-              target/release/.fingerprint/rein-* \
-              target/release/incremental \
+    && cargo clean --release --locked -p rein-protocol -p rein-core -p rein-skills -p rein-connect \
+    && rm -rf target/release/incremental \
               crates/rein-protocol/src crates/rein-core/src crates/rein-skills/src \
               crates/rein-connect/src
 
@@ -81,9 +80,7 @@ COPY crates/rein-connect ./crates/rein-connect
 RUN cargo build --release --locked -p rein-connect \
     && mkdir -p /out \
     && cp target/release/rein-connect /out/rein-connect \
-    && rm -rf target/release/rein-connect target/release/rein-connect.d \
-              target/release/deps/rein_connect* target/release/deps/librein_* \
-              target/release/.fingerprint/rein-*
+    && cargo clean --release --locked -p rein-protocol -p rein-core -p rein-skills -p rein-connect
 
 FROM debian:bookworm-slim AS runtime
 

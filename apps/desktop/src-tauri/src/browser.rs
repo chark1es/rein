@@ -353,7 +353,7 @@ fn with_profile<R: Runtime>(
         // to the app's own store, so an older Mac browses without keeping
         // anything instead.
         if macos_major() >= 14 {
-            builder.data_store_identifier(proxy.map_or(PROFILE_STORE, browser_url::profile_id))
+            builder.profile_identifier(proxy.map_or(PROFILE_STORE, browser_url::profile_id))
         } else {
             builder.incognito(true)
         }

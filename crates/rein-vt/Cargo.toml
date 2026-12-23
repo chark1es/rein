@@ -9,4 +9,3 @@ description = "Headless VT abstraction over alacritty_terminal (ADR-007)"
 
 [dependencies]
 alacritty_terminal.workspace = true
-rein-protocol.workspace = true

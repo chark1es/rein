@@ -371,18 +371,14 @@ fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.is_file()
 }
 
 /// Starts a configured agent, reports what it advertises, and stops it.

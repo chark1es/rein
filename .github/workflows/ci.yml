@@ -60,7 +60,7 @@ jobs:
         id: filter
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             ci: &ci
@@ -211,8 +211,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt
           cache: false
@@ -225,8 +225,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy
           cache: false
@@ -254,17 +254,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
           save-if: false
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest@0.9.151
+          tool: cargo-nextest@0.9.154
       - run: cargo nextest run --workspace --exclude rein-daemon --locked --profile ci
       - run: cargo test --workspace --exclude rein-daemon --locked --doc
       # rein-protocol's `bindings` test, which nextest just ran, regenerates
@@ -286,8 +286,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       # Saved from main under `debug`; rust-test-crates,
@@ -296,9 +296,9 @@ jobs:
         with:
           shared-key: debug
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest@0.9.151
+          tool: cargo-nextest@0.9.154
       - run: cargo nextest run -p rein-daemon --lib --bins --locked --profile ci
       - run: cargo test -p rein-daemon --locked --doc
 
@@ -309,17 +309,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
           save-if: false
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest@0.9.151
+          tool: cargo-nextest@0.9.154
       # nextest runs each test in its own process, so without a prebuilt path
       # all 27 ACP fixture tests each invoke `cargo build` and contend on its
       # lock. Build the fixture once here and pass it via REIN_AGY_FIXTURE.
@@ -351,16 +351,16 @@ jobs:
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest@0.9.151
+          tool: cargo-nextest@0.9.154
       # rein.json's tests run here too: Windows paths and cmd.exe quoting
       # (ADR-147) behave differently from every other platform.
       # Run the harness and terminal tests in one Cargo invocation so
@@ -394,8 +394,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: wasm32-unknown-unknown
           cache: false
@@ -416,10 +416,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/ui typecheck
       - run: bun run --cwd apps/ui lint
@@ -450,10 +450,10 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/ui test -- --shard=${{ matrix.shard }}/2
 
@@ -480,8 +480,8 @@ jobs:
     env:
       REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       # rust-test's debug build; restored only, so it never saves a copy.
@@ -507,8 +507,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
@@ -534,7 +534,7 @@ jobs:
       # key made in the run, must pass the phone's own verifier (ADR-120).
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       # Also publish and verify the real interface the phone embeds, so the
       # inline-script check and the 50 MB cap see the actual build. TypeScript
@@ -554,26 +554,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/mobile/src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           # The next step installs the exact SDK packages; the default `tools`
           # package no longer exists in sdkmanager.
           packages: ''
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       # Cache the Gradle wrapper distribution and downloaded Maven modules from
       # main; PRs and release.yml restore this entry read-only so they do not
       # churn the 10 GB cache budget.
@@ -626,7 +626,7 @@ jobs:
           key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
       - name: Upload the unit test report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-unit-test-report
           path: apps/mobile/src-tauri/gen/android/app/build/reports/tests/
@@ -636,11 +636,17 @@ jobs:
     name: iOS simulator build
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.ios != 'false' }}
-    runs-on: macos-latest
+    # `macos-latest` only has Xcode 26; this image carries the iOS 27 SDK. Its
+    # default Xcode trails the newest stable one, so the version is named here.
+    # Keep it in step with release.yml's `ios` and release-cache.yml's
+    # `mobile-ios` jobs.
+    runs-on: xcode-27
     timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
@@ -652,7 +658,7 @@ jobs:
       - run: cargo test --locked -p rein-port-forward --lib
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       # The two Foundation Swift packages (alert wording with Darwin's
       # .stringsdict plurals, and the widget snapshot model, ADR-118) and
@@ -712,10 +718,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
         with:
-          version: v3.16.3
+          version: v3.22.2
       - name: Lint and render the Helm chart
         run: |
           helm lint packaging/helm/rein-connect
@@ -782,9 +788,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
@@ -800,7 +806,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Node ships on the runner image; the script has no dependencies.
       - run: node scripts/check-doc-links.mjs
 

@@ -10,7 +10,9 @@ pub(crate) struct TestKey {
 impl TestKey {
     pub(crate) fn generate() -> Self {
         Self {
-            pair: minisign::KeyPair::generate_unencrypted_keypair().expect("generate a test key"),
+            // Ed25519, as Tauri's signer uses and `minisign-verify` checks.
+            pair: minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .expect("generate a test key"),
         }
     }
 
