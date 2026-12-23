@@ -4,7 +4,7 @@
   "version": "2.8.1",
   "license": "MIT",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "apps/*"
   ],

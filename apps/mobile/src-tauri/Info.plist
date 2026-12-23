@@ -32,6 +32,28 @@
          person turned it on in Settings → Notifications. -->
     <key>NSSupportsLiveActivities</key>
     <true/>
+    <!-- Apps built with the iOS 27 SDK must adopt the scene lifecycle, and iOS
+         stops one at launch unless this static entry names a scene delegate.
+         Tauri does not add it (tauri-apps/tauri#15719). `TaoSceneDelegate` is
+         the class tao registers at run time, so the name must match it exactly.
+         rein has one window, hence no multiple scenes. -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default Configuration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>TaoSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

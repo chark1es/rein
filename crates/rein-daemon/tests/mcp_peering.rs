@@ -203,13 +203,12 @@ impl Client {
     }
 }
 
-/// The stdio fixture is another package's binary, so build it on demand next
-/// to the test binaries instead of relying on `CARGO_BIN_EXE_*`.
+/// The stdio fixture is another package's binary, which has no
+/// `CARGO_BIN_EXE_*` here, so build it on demand. It lands beside this
+/// package's own `reind`; where cargo keeps test binaries is not stable.
 fn fixture_binary() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let profile_dir = exe
+    let profile_dir = std::path::Path::new(env!("CARGO_BIN_EXE_reind"))
         .parent()
-        .and_then(std::path::Path::parent)
         .expect("target profile dir");
     let path = profile_dir.join(if cfg!(windows) {
         "mcp-fixture.exe"

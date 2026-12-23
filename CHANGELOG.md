@@ -5,6 +5,18 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **The iPhone app is built with the iOS 27 SDK.** It adopts the scene lifecycle that SDK requires.
+  It still runs on iOS 16.2 and later.
+- **Updated dependencies**, including Tauri 2.13, the Android libraries and the Rust and Bun
+  toolchains.
+
+### Fixed
+
+- **A link that launches the iPhone app is no longer lost.** Opening a `rein://` link while the app
+  was closed now reaches it (fixed in Tauri's window library).
+
 ## 2.8.1 — 2026-12-23
 
 ### Added

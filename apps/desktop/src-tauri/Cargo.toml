@@ -15,10 +15,10 @@ name = "rein_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.0", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-dirs = "6.0.0"
+dirs = "7.0.0"
 getrandom = "0.3.4"
 keyring = { version = "4.2.0", features = ["v1"] }
 # Window capture encodes Windows' pixels to PNG (ADR-154).
@@ -34,38 +34,38 @@ rein-log-file = { path = "../../../crates/rein-log-file" }
 # keeps the whole bundle in memory). Already in the tree through the plugin,
 # whose TLS features it shares.
 reqwest = { version = "0.13.5", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 semver = "1.0.28"
-tauri = { version = "2.12.0", features = ["tray-icon"] }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
 tauri-plugin-autostart = "=2.7.0"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-shell = "2.6.0"
-tauri-plugin-single-instance = { version = "=2.4.5", features = ["deep-link"] }
+tauri-plugin-single-instance = { version = "=2.5.5", features = ["deep-link"] }
 tauri-plugin-updater = "2.14.1"
-tauri-plugin-window-state = "2.5.0"
-tokio = { version = "1.54.1", features = ["sync", "time", "net", "io-util"] }
+tauri-plugin-window-state = "2.5.1"
+tokio = { version = "1.55.0", features = ["sync", "time", "net", "io-util"] }
 # Hosts in a browser tab's navigation policy (ADR-148); already in the tree through tauri.
-url = "2.5.8"
+url = "2.5.9"
 
 [dev-dependencies]
 # The stall watchdog's tests drive their own runtime.
-tokio = { version = "1.54.1", features = ["rt"] }
+tokio = { version = "1.55.0", features = ["rt"] }
 tempfile = "3.27.0"
 
 # The built-in browser's tabs are child webviews of the main window
 # (ADR-148): Tauri's multiwebview API, on macOS and Windows only. Linux
 # would pack them into a GtkBox and lose the main view's edge resizing.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-tauri = { version = "2.12.0", features = ["tray-icon", "unstable"] }
+tauri = { version = "2.13.1", features = ["tray-icon", "unstable"] }
 # Window capture's global shortcut (ADR-154). Linux uses the Wayland
 # GlobalShortcuts portal instead, so the X11 hot-key backend never loads.
-tauri-plugin-global-shortcut = "2.3.2"
+tauri-plugin-global-shortcut = "2.4.1"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 # Browser tab screenshots (ADR-148): WebView2's CapturePreview, through the
@@ -100,10 +100,10 @@ windows-sys = { version = "0.61.2", features = [
 # (ADR-154), on the async-io zbus the tree already uses.
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.12.3", default-features = false, features = ["async-std"] }
-futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # The main view's `web-process-terminated` signal (ADR-220); already in the
 # tree through wry, at the version it uses.
-webkit2gtk = { version = "2.0.2", features = ["v2_20"] }
+webkit2gtk = { version = "3.1.0", features = ["v2_20"] }
 
 # The title bar (ADR-131, ADR-133): the double-click setting, the window drag
 # from a remembered mouse-down (run on the main queue), and the traffic

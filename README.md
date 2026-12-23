@@ -60,8 +60,8 @@ architecture decisions in [docs/decisions.md](docs/decisions.md). Every other gu
 
 ## Prerequisites
 
-- Rust `1.99.1` (pinned by `rust-toolchain.toml`) with `clippy` and `rustfmt`.
-- Bun `1.4.4` (`packageManager` in `package.json`).
+- Rust `1.100.1` (pinned by `rust-toolchain.toml`) with `clippy` and `rustfmt`.
+- Bun `1.5.0` (`packageManager` in `package.json`).
 - Linux desktop builds additionally need WebKitGTK 4.1 and Tauri's system packages.
 - Android/iOS builds need the Tauri mobile toolchain and SDKs.
 

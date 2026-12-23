@@ -124,7 +124,7 @@ the device path where the device actually is.
 
 Prerequisites (all present on the current development machine):
 
-- Bun 1.4.4, Rust 1.99.1 with `aarch64-linux-android`, `armv7-linux-androideabi`,
+- Bun 1.5.0, Rust 1.100.1 with `aarch64-linux-android`, `armv7-linux-androideabi`,
   `i686-linux-android`, `x86_64-linux-android`.
 - Android SDK with platform `android-37.0`, build-tools 36, NDK 27.1.12297006.
 - A JDK 21. `scripts/mobile-android.sh` downloads Temurin 21 into `~/.local/jdk` if `JAVA_HOME`
@@ -484,7 +484,7 @@ iOS is configured in `apps/mobile/src-tauri/tauri.conf.json` (bundle id, minimum
 the first release whose Live Activities carry a stale date, and the `rein` URL scheme via
 `plugins.deep-link.mobile`) but **cannot be initialised or built on
 Linux**: every `tauri ios` command is macOS-only. The CI job `mobile-ios` runs on
-`macos-latest` and does:
+GitHub's `xcode-27` image with Xcode 27.2 (iOS 27.2 SDK), named by `DEVELOPER_DIR`, and does:
 
 ```sh
 swift test --package-path apps/mobile/native/ios-notifications
@@ -493,6 +493,10 @@ bun run --cwd apps/mobile tauri ios init --ci
 REIN_IOS_WIDGETS=1 scripts/mobile-ios-notifications.sh
 bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
 ```
+
+Local builds need Xcode 27 or newer to match. The iOS 27 SDK requires the scene lifecycle, so
+`src-tauri/Info.plist` declares a `UIApplicationSceneManifest` naming tao's `TaoSceneDelegate`;
+without it iOS stops the app at launch.
 
 The simulator build is unsigned, which is all CI can do without the owner's Apple credentials.
 The first `ios init` generates `src-tauri/gen/apple`; it is ignored like `gen/android`.
@@ -522,7 +526,7 @@ Nothing in this repository can complete an App Store upload without account cred
 
 ### TestFlight upload
 
-The release workflow reuses the same `macos-latest` job: when the Apple signing secrets are
+The release workflow uses the same `xcode-27` image and Xcode: when the Apple signing secrets are
 present it builds with `--export-method release-testing --build-number <run>`, copies the IPA
 to `dist/ios/` and runs `packaging/fastlane/ios` lane `beta` (`upload_to_testflight`). The lane
 accepts either `APPLE_API_KEY_PATH` (+ `APPLE_API_KEY_ID`/`APPLE_API_ISSUER`) or

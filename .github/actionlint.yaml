@@ -1,0 +1,4 @@
+# GitHub-hosted runner labels that the pinned actionlint does not know yet.
+self-hosted-runner:
+  labels:
+    - xcode-27

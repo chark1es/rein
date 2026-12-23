@@ -12,7 +12,7 @@
 #   REIN_WIN_BUILD_DIR        Windows-local build directory
 #                             (default: /mnt/c/Users/chark1es/rein-build)
 #   REIN_WIN_TOOLCHAIN        rustup toolchain override for Windows; empty uses
-#                             rust-toolchain.toml (1.99.1)
+#                             rust-toolchain.toml (1.100.1)
 #   REIN_CARGO / REIN_BUN     explicit Windows executables
 #   REIN_SKIP_CLIPPY=1        skip fmt/clippy (faster iteration)
 #

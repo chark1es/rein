@@ -106,9 +106,6 @@ pub(crate) struct Identity {
 /// Whether `meta` is a symlink, or on Windows any reparse point (a
 /// junction), which must never be moved, followed or deleted through.
 fn is_link(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -117,7 +114,7 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// What is at `path`, without following it.
