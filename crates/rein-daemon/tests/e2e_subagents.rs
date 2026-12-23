@@ -2131,6 +2131,32 @@ async fn a_result_read_inside_the_parents_turn_does_not_wake_it() {
     daemon.stop().await;
 }
 
+/// Start a gated child with a resumable session so the restart tests exercise
+/// the continuation policy, including the per-thread opt-out.
+async fn start_resumable_child(daemon: &TestDaemon, parent: &ThreadId) -> (SubagentId, ThreadId) {
+    let hub = HubClient::new(daemon, parent);
+    let mut events = daemon.manager.subscribe();
+    let spawned = hub
+        .spawn(json!({"task": "a long job", "harness": "codex"}))
+        .await;
+    let id = subagent_id(&spawned);
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child"));
+    // A turn is in flight before SessionStarted supplies its resume id.
+    // The fake's first output follows that event and completion stays gated.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = events.recv().await.expect("thread event");
+            if wire.thread_id == child && matches!(wire.event, Event::MessageDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the child never produced output");
+    assert!(daemon.manager.turn_in_flight(&child).await);
+    (id, child)
+}
+
 /// t3code #15323: a daemon restart (every update is one) continues a running
 /// local subagent's child instead of failing it, and its end still reaches
 /// the parent.
@@ -2148,20 +2174,7 @@ async fn a_restart_continues_a_running_subagent_instead_of_failing_it() {
     let first = boot_in(data_dir.clone(), Arc::new(gated)).await;
     let parent = create_parent(&first, repo.path()).await;
     until_idle(&first, &parent).await;
-    let hub = HubClient::new(&first, &parent);
-    let spawned = hub
-        .spawn(json!({"task": "a long job", "harness": "codex"}))
-        .await;
-    let id = subagent_id(&spawned);
-    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child"));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !first.manager.turn_in_flight(&child).await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the child never started"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let (id, _) = start_resumable_child(&first, &parent).await;
     first.stop().await;
 
     let second = boot_in(data_dir, catalog()).await;
@@ -2454,20 +2467,7 @@ async fn a_restart_that_fails_a_subagent_wakes_its_parent_once() {
     let first = boot_in(data_dir.clone(), Arc::new(gated)).await;
     let parent = create_parent(&first, repo.path()).await;
     until_idle(&first, &parent).await;
-    let hub = HubClient::new(&first, &parent);
-    let spawned = hub
-        .spawn(json!({"task": "a long job", "harness": "codex"}))
-        .await;
-    let id = subagent_id(&spawned);
-    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child"));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !first.manager.turn_in_flight(&child).await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the child never started"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let (id, child) = start_resumable_child(&first, &parent).await;
     first
         .manager
         .set_thread_continue_after_restart(&child, false)

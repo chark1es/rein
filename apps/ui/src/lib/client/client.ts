@@ -928,7 +928,7 @@ export function appPausedMs(event: globalThis.Event): number | null {
 const OUTBOUND_CHUNK_CHARS = 96 * 1024;
 
 /** This app's version, as it introduces itself to the daemon. */
-export const APP_VERSION = "2.8.0";
+export const APP_VERSION = "2.8.1";
 
 const DEFAULT_DEVICE: DeviceInfo = {
   device_id: "web",
