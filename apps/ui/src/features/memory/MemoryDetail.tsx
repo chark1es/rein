@@ -206,7 +206,7 @@ function DeliveryConfirm({
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose className={buttonVariants({ variant: "secondary" })}>
+          <AlertDialogClose className={buttonVariants({ variant: "ghost" })}>
             {t("common:cancel")}
           </AlertDialogClose>
           {holders > 0 ? (

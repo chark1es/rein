@@ -220,7 +220,7 @@ export function EffectivePrompt({ part }: { part: SettingsComputer }) {
             <SkeletonFields rows={3} />
           </LoadingState>
         ) : (
-          <div>
+          <div className="q-list">
             <div className="q-ins-block ro">
               <div className="hd">
                 <span className="t">{t("effective.base", { harness: name })}</span>

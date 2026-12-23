@@ -557,6 +557,8 @@ describe("project actions", () => {
   it("offers to withdraw an older approval after the file changed", async () => {
     view = { ...file(), hash: "def456", trust: "changed", has_approvals: true };
     render(<ProjectConfigSettings />);
+    // Each project is one row until opened.
+    fireEvent.click(await screen.findByRole("button", { expanded: false }));
     fireEvent.click(await screen.findByRole("button", { name: "Withdraw approval" }));
     await waitFor(() =>
       expect(requests.find((r) => r.type === "set_project_config_trust")).toMatchObject({
@@ -576,7 +578,8 @@ describe("project actions", () => {
     expect(
       await screen.findByText("No rein.json · An earlier version is still approved"),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Withdraw approval" }));
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    fireEvent.click(await screen.findByRole("button", { name: "Withdraw approval" }));
     await waitFor(() =>
       expect(requests.some((r) => r.type === "set_project_config_trust" && r.hash === null)).toBe(
         true,

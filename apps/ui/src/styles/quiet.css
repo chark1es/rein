@@ -68,9 +68,6 @@ body {
   .q-fb-row:active {
     background: var(--hover);
   }
-  .q-issue-row:active {
-    background: var(--bg-sunk);
-  }
   .q-btn.primary:active {
     background: var(--accent-hi);
   }
@@ -203,7 +200,7 @@ body {
   gap: 6px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: 8px;
   font-weight: 500;
   font-size: 13px;
   white-space: nowrap;
@@ -267,6 +264,13 @@ body {
 .q-btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
+}
+/* A primary that cannot be pressed is neutral, not a faded blue. */
+.q-btn.primary[disabled],
+.q-btn.primary[aria-disabled="true"] {
+  background: var(--fill);
+  color: var(--fg-3);
+  opacity: 1;
 }
 .q-btn > [data-slot="kbd"],
 .q-btn > [data-slot="kbd-group"] {
@@ -376,7 +380,7 @@ body {
 
 .q-input {
   height: 28px;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 0 10px;
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--input);
@@ -400,7 +404,7 @@ body {
 .q-check {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: 5px;
   box-shadow: inset 0 0 0 1px var(--input);
   display: inline-grid;
   place-items: center;
@@ -411,6 +415,53 @@ body {
 .q-check.on {
   background: var(--accent);
   box-shadow: none;
+}
+.q-check > svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 3;
+}
+@media (hover: hover) {
+  label:hover .q-check:not(.on) {
+    box-shadow: inset 0 0 0 1px var(--input-hover);
+  }
+}
+
+/* A plain checkbox or radio wears the same face as the shared ones. */
+input:where([type="checkbox"], [type="radio"]):where(:not(.sr-only)) {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border-radius: 5px;
+  background: var(--bg-raised) center / 12px no-repeat;
+  box-shadow: inset 0 0 0 1px var(--input);
+}
+input:where([type="radio"]) {
+  border-radius: 50%;
+}
+input:where([type="checkbox"], [type="radio"]):checked {
+  background-color: var(--accent);
+  box-shadow: none;
+}
+input[type="checkbox"]:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+}
+input[type="radio"]:checked {
+  background-image: radial-gradient(circle, var(--accent-fg) 3px, transparent 3.5px);
+}
+input:where([type="checkbox"], [type="radio"]):disabled {
+  opacity: 0.45;
+}
+input:where([type="checkbox"], [type="radio"]):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  input:where([type="checkbox"], [type="radio"]) {
+    appearance: auto;
+  }
 }
 
 .q-badge {
@@ -566,11 +617,11 @@ body {
   border-radius: 6px;
   flex-shrink: 0;
 }
-/* Same footprint as the Switch control (h-4.5 w-8, fully rounded). */
+/* Same footprint as the Switch control (h-5 w-9, fully rounded). */
 .q-skel-switch {
-  width: 32px;
-  height: 18px;
-  border-radius: 9px;
+  width: 36px;
+  height: 20px;
+  border-radius: 10px;
 }
 /* A diff that is still loading: gutter and code bars at the hunk's line height. */
 .q-hunk-skel {
@@ -1953,8 +2004,6 @@ body {
 }
 .q-rewind-choice input {
   margin: 2px 0 0;
-  accent-color: var(--accent);
-  flex: none;
 }
 .q-rewind-tx {
   display: flex;
@@ -2422,8 +2471,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   white-space: nowrap;
 }
 @media (max-width: 639px) {
+  /* Over the nav bar, whose buttons come back when it closes, so the
+     thread's title and status stay readable. */
   .q-find {
+    top: 4px;
     inset-inline: 8px;
+    height: 38px;
   }
   .q-find-in {
     flex: 1;
@@ -3264,6 +3317,18 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Subagents launched together read as one list: one outline, hairlines
+   between the rows. */
+.q-sub-row:has(+ .q-sub-row) {
+  margin-bottom: 0;
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+.q-sub-row + .q-sub-row {
+  margin-top: -1px;
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
 /* Status, model and time: on a phone this moves under the title (phone.css). */
 .q-sub-row-meta {
   font-size: 12px;
@@ -4059,25 +4124,6 @@ dl.q-tool-io-in {
 }
 
 /* Inspector */
-.q-insp {
-  width: 356px;
-  flex: none;
-  border-left: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--bg);
-}
-.q-insp-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 52px;
-  padding: 0 10px 0 16px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-}
-
 .q-tree {
   padding: 14px 12px 16px 16px;
 }
@@ -4154,13 +4200,6 @@ dl.q-tool-io-in {
   flex: 1;
   min-width: 0;
 }
-.q-node .prog {
-  height: 3px;
-  border-radius: 4px;
-  background: var(--fill-2);
-  margin-top: 8px;
-  overflow: hidden;
-}
 .q-legend i {
   width: 8px;
   height: 8px;
@@ -4168,12 +4207,6 @@ dl.q-tool-io-in {
   display: inline-block;
 }
 .q-meter i {
-  display: block;
-  height: 100%;
-  background: var(--fg-2);
-  border-radius: 4px;
-}
-.q-node .prog i {
   display: block;
   height: 100%;
   background: var(--fg-2);
@@ -4199,6 +4232,18 @@ dl.q-tool-io-in {
   display: flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+}
+/* One line each: the model gives way before the computer and the harness, and
+   the hover card and the details below hold the rest. */
+.q-node .w > .q-mono {
+  flex: 1;
+  min-width: 0;
+}
+.q-node .w > .q-mono,
+.q-node .s {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .q-node .s {
@@ -4551,6 +4596,10 @@ dl.q-tool-io-in {
   font-weight: 600;
   flex: 1;
   line-height: 20px;
+}
+/* A dialog's body already spaces its parts. */
+[data-slot="dialog-body"] > .q-sec-h {
+  margin-bottom: -6px;
 }
 .q-sec-h .aside {
   font-size: 12px;
@@ -6019,7 +6068,7 @@ dl.q-tool-io-in {
 }
 .q-legend {
   display: flex;
-  gap: 18px;
+  gap: 6px 18px;
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--fg-2);
@@ -6720,9 +6769,14 @@ dl.q-tool-io-in {
   margin: 0 auto;
   padding: 20px 32px 0;
 }
-.q-scope-bar > .row,
+.q-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 16px;
+}
 .q-scope-bar > .q-scope-note {
-  max-width: var(--container-form);
+  margin: 0;
 }
 .q-scope-bar > .row {
   display: flex;
@@ -6744,34 +6798,52 @@ dl.q-tool-io-in {
 .q-scope-bar + .q-form {
   padding-top: 16px;
 }
-/* A computer's own contents under All computers (ADR-159): one section per
-   connected computer, headed by its face and name, between the page title
-   and the page's own groups. */
+/* A computer's own contents under All computers (ADR-159): one row per
+   connected computer, its face and name, that folds its contents. The
+   computer in front starts open. */
 .q-scope-section {
-  margin-top: 28px;
-}
-.q-scope-section + .q-scope-section {
-  margin-top: 36px;
-  padding-top: 28px;
   border-top: 1px solid var(--line);
 }
+.q-scope-section:last-of-type {
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 32px;
+}
 .q-scope-section-h {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-scope-section-h > button {
   display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  margin: 0 0 4px;
-  font-size: 15px;
-  line-height: 22px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--fg-1);
+  padding: 0 2px;
+  text-align: start;
 }
-/* A per-computer section's own actions (New task, Refresh), at its top right. */
-.q-scope-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
+.q-scope-section-h > button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.q-disclosure-chev {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--fg-3);
+  transition: transform var(--duration-micro) var(--ease-enter);
+}
+[aria-expanded="true"] > .q-disclosure-chev {
+  transform: rotate(90deg);
+}
+.q-scope-section-body {
+  padding: 4px 0 20px;
+}
+.q-scope-section-body > .q-group:last-child {
+  margin-bottom: 0;
 }
 /* Where the computers in scope disagree (T3 Code's "Mixed"). */
 .q-mixed {
@@ -6792,9 +6864,9 @@ dl.q-tool-io-in {
 }
 .q-form .lead {
   color: var(--fg-2);
-  margin: 0 0 32px;
+  margin: 0 0 28px;
   font-size: 13px;
-  max-width: 62ch;
+  max-width: 78ch;
   line-height: 20px;
   text-wrap: pretty;
 }
@@ -6808,7 +6880,7 @@ dl.q-tool-io-in {
   min-width: 0;
 }
 .q-group {
-  margin-bottom: 36px;
+  margin-bottom: 32px;
 }
 /* A form opened inside a group (the ACP agent editor) sits apart from the list above it. */
 .q-group > .q-group {
@@ -6898,13 +6970,6 @@ dl.q-tool-io-in {
   gap: 8px;
   min-width: 0;
 }
-/* A row's "opens" chevron hangs in the page gutter, so the row's last control
-   lines up with the column edge like the table rows above it. */
-@media (min-width: 640px) {
-  .q-li-chev {
-    margin-right: -26px;
-  }
-}
 .q-secret {
   display: inline-flex;
   align-items: center;
@@ -6935,20 +7000,6 @@ dl.q-tool-io-in {
   .q-keydrafts .lbl {
     flex-basis: 110px;
   }
-}
-.q-probe {
-  display: grid;
-  grid-template-columns: 18px 150px 1fr;
-  gap: 8px;
-  font-size: 12px;
-  align-items: center;
-  padding: 10px 0 4px;
-}
-.q-probe .k {
-  color: var(--fg-2);
-}
-.q-probe .v {
-  color: var(--fg);
 }
 /* A row that stays on one line on a phone: label left, short value right. */
 @media (max-width: 639px) {
@@ -6995,22 +7046,6 @@ dl.q-tool-io-in {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.q-applybar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 16px;
-}
-.q-applybar .note {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-}
-.q-applybar .note em {
-  font-style: normal;
-  color: var(--fg-2);
-}
-
 .q-qr {
   width: 168px;
   height: 168px;
@@ -7499,9 +7534,6 @@ dl.q-tool-io-in {
   }
   .q-ask-sub,
   .q-ask .q-ask-h .q-faint {
-    display: none;
-  }
-  .q-insp {
     display: none;
   }
   .q-term {
@@ -7998,6 +8030,9 @@ dl.q-tool-io-in {
   color: var(--fg-3);
 }
 .q-pair-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   flex: none;
   margin-top: auto;
   padding: 12px 16px 34px;
@@ -8007,6 +8042,12 @@ dl.q-tool-io-in {
   font-size: 13px;
   text-align: center;
   margin-bottom: 10px;
+}
+
+.q-pair-foot-row {
+  flex-direction: row;
+  justify-content: center;
+  gap: 12px;
 }
 
 /* A phone action at full touch height: the one step a screen offers
@@ -9426,6 +9467,10 @@ html.q-scanning #root {
     padding: 10px 16px;
     align-items: flex-start;
   }
+  /* The repository sits on the line of the button beside it. */
+  .q-pr-list-head {
+    align-items: center;
+  }
   .q-pr-head {
     flex-direction: column;
     align-items: stretch;
@@ -9479,19 +9524,8 @@ html.q-scanning #root {
   .q-ph .q-stats {
     grid-template-columns: 1fr 1fr;
     padding: 12px 16px;
-    gap: 14px 20px;
+    gap: 12px 20px;
     border: 0;
-  }
-  .q-ph .q-stat .l {
-    float: inline-start;
-  }
-  .q-ph .q-stat .v {
-    text-align: end;
-    font-size: 15px;
-    line-height: 18px;
-  }
-  .q-ph .q-stat .d {
-    clear: both;
   }
 }
 
@@ -10253,11 +10287,11 @@ button.q-upd-notes {
 }
 .q-addp-mode {
   position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
+  gap: 0 10px;
+  padding: 8px 12px;
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px var(--line);
   color: var(--fg-2);
@@ -10277,7 +10311,8 @@ button.q-upd-notes {
   color: var(--fg);
 }
 .q-addp-mode .q-icon {
-  margin-bottom: 4px;
+  grid-row: span 2;
+  margin-top: 1px;
 }
 .q-addp-mode-t {
   font-weight: 600;
@@ -10831,313 +10866,6 @@ button.q-upd-notes {
 }
 
 /* Issues: a quiet list beside a reading pane. */
-.q-issues-head {
-  gap: 12px;
-  /* Wraps instead of pushing Projects off the edge when the filters run long
-     (Spanish, or a narrow window); at its usual width it is one 52 px row. */
-  flex-wrap: wrap;
-  row-gap: 8px;
-  height: auto;
-  min-height: 52px;
-  padding-block: 8px;
-}
-.q-issues-search {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-raised);
-}
-.q-issues-search input {
-  width: 180px;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-}
-.q-issues-search:focus-within {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-.q-issues-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-.q-issues-list {
-  width: min(540px, 46%);
-  flex: none;
-  overflow-y: auto;
-  border-right: 1px solid var(--line);
-  padding-bottom: 24px;
-}
-.q-issues-detail {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-}
-.q-issues-group-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  padding: 14px 16px 6px;
-  color: var(--fg-2, var(--fg));
-  font-size: 12px;
-  font-weight: 500;
-}
-.q-issue-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 10px 16px;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .q-issue-row:hover {
-    background: var(--bg-sunk);
-  }
-}
-.q-issue-row[aria-current="true"] {
-  background: var(--sel);
-}
-.q-issue-num {
-  color: var(--fg-3);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.q-issue-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-}
-.q-issue-repo,
-.q-issue-meta {
-  color: var(--fg-3);
-  font-size: 12px;
-  white-space: nowrap;
-}
-.q-issues-more {
-  margin: 8px 16px;
-}
-.q-issues-note {
-  margin: 12px 16px;
-  color: var(--fg-3);
-  font-size: 13px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.q-issues-empty {
-  margin: 48px auto;
-  max-width: 360px;
-}
-.q-issues-detail-inner {
-  max-width: 760px;
-  padding: 20px 28px 56px;
-}
-.q-issues-detail-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.q-issue-state {
-  font-size: 12px;
-}
-.q-issue-title-input {
-  width: 100%;
-  margin: 4px 0 8px;
-  padding: 0;
-  border: 0;
-  outline: none;
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-.q-issue-title-input:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
-.q-issues-detail-inner h2 {
-  margin: 4px 0 8px;
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-.q-issues-detail-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 16px;
-  color: var(--fg-3);
-  font-size: 12px;
-}
-.q-issue-labels {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.q-issue-label {
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--fg-2, var(--fg));
-  font-size: 12px;
-}
-.q-issue-body-input {
-  width: 100%;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-raised);
-  color: inherit;
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.55;
-  resize: vertical;
-}
-.q-issue-description {
-  font-size: 14px;
-}
-.q-issues-fields {
-  display: grid;
-  gap: 10px;
-  margin-top: 14px;
-}
-.q-issues-fields label {
-  display: grid;
-  gap: 4px;
-  color: var(--fg-3);
-  font-size: 12px;
-}
-.q-issues-fields input,
-.q-issues-actions select,
-.q-issue-duplicate,
-.q-issue-notes {
-  padding: 7px 9px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-raised);
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-}
-.q-issues-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 14px;
-}
-.q-issues-section {
-  margin-top: 28px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-}
-.q-issues-section h3 {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 10px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg-2, var(--fg));
-}
-.q-issue-pr {
-  display: flex;
-  gap: 8px;
-  padding: 6px 0;
-  color: inherit;
-  font-size: 13px;
-  text-decoration: none;
-}
-@media (hover: hover) {
-  .q-issue-pr:hover {
-    text-decoration: underline;
-  }
-}
-.q-issue-comment {
-  padding: 10px 0;
-  border-top: 1px solid var(--line);
-}
-.q-issue-comment header {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 4px;
-  font-size: 13px;
-}
-.q-issue-row-skel {
-  min-height: 34px;
-}
-.q-issue-skel-title {
-  margin: 8px 0 12px;
-}
-.q-issue-skel-body {
-  margin-bottom: 20px;
-}
-.q-issue-comment-skel-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.q-issues-comment-form {
-  display: grid;
-  gap: 8px;
-  margin-top: 14px;
-}
-.q-issue-notes {
-  resize: vertical;
-}
-@media (max-width: 900px) {
-  .q-issues-head {
-    flex-wrap: wrap;
-    height: auto;
-    padding: 8px 16px;
-  }
-  .q-issues-search {
-    order: -1;
-    width: 100%;
-  }
-  .q-issues-search input {
-    width: 100%;
-  }
-  .q-issues-body {
-    flex-direction: column;
-  }
-  .q-issues-list {
-    width: 100%;
-    max-height: 46%;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-}
-
-@media (max-width: 560px) {
-  .q-issues-head .q-issues-search {
-    min-width: 0;
-  }
-}
-
 /* A harness switch opened from the palette, and the phone sheet it becomes.
    Both are bounded by the viewport so neither can grow past the screen. */
 .q-switch-scrim {
@@ -11338,8 +11066,6 @@ button.q-upd-notes {
   grid-template-columns: 8.5rem 13rem minmax(0, 1fr) auto;
   align-items: center;
   column-gap: 8px;
-  /* Keeps each preview and its remove button beside the fields they belong to. */
-  max-width: 38rem;
   min-width: 0;
   margin: 0;
   border: 0;
@@ -11488,19 +11214,19 @@ button.q-upd-notes {
 .q-ac-devcode .q-devcode {
   border-bottom: 0;
 }
-/* A segmented control with many or long options (.q-seg-stack) becomes a
-   one-column list when the page is too narrow for it in a row, judged by the
-   settings area's own width, not the window's: a narrow window with the
-   sidebar open needs it as much as a phone. One column keeps arrow-key order
-   the same as the order on screen. */
+/* A segmented control with many or long options (.q-seg-stack) fills the row
+   and wraps when the page is too narrow for it, judged by the settings area's
+   own width, not the window's: a narrow window with the sidebar open needs it
+   as much as a phone. Labels keep their full words, in reading order. */
 @container (max-width: 42rem) {
   .q-field .q-seg-stack {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
     width: 100%;
     height: auto;
   }
   .q-field .q-seg-stack > [data-slot="segmented-control-item"] {
+    flex: 1 0 auto;
     height: 32px;
   }
   .q-field:has(> .lab + .ctl > .q-seg-stack) > .ctl {
@@ -12371,180 +12097,6 @@ button.q-upd-notes {
     padding: 0 12px;
     font-size: 14px;
   }
-}
-
-/* The Welcome page (ADR-116): agents, the phone, projects. One column of
-   settings-style rows; a running step opens its detail under its row. */
-.q-welcome .q-group {
-  margin-bottom: 36px;
-}
-.q-welcome-agent {
-  border-bottom: 1px solid var(--line);
-}
-.q-welcome-agent:first-child {
-  border-top: 1px solid var(--line);
-}
-.q-welcome .q-welcome-agent > .q-field,
-.q-welcome .q-welcome-agent > .q-field:first-of-type {
-  border: 0;
-}
-.q-welcome-ok {
-  display: inline-flex;
-  color: var(--ok);
-}
-.q-welcome-detail {
-  display: grid;
-  gap: 8px;
-  padding: 0 0 14px;
-  min-width: 0;
-}
-.q-welcome-runs {
-  margin: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-}
-.q-welcome-runs > code {
-  font-size: 12px;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-.q-welcome-log {
-  margin: 0;
-  padding: 8px 10px;
-  max-height: calc(6 * 18px + 16px);
-  overflow: hidden;
-  border-radius: 6px;
-  background: var(--bg-sunk);
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--fg-2);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.q-welcome-prompt {
-  display: grid;
-  gap: 10px;
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg-raised);
-}
-.q-welcome-code {
-  display: grid;
-  gap: 4px;
-}
-.q-welcome-code-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.q-welcome-code-row > code {
-  font-size: 20px;
-  line-height: 28px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  font-variant-numeric: tabular-nums;
-}
-.q-welcome-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-.q-welcome-paste {
-  display: grid;
-  gap: 6px;
-}
-.q-welcome-paste-row {
-  display: flex;
-  gap: 8px;
-}
-.q-welcome .q-welcome-paste-row > .q-input {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-}
-.q-welcome-note {
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-welcome-error {
-  margin: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--danger);
-  overflow-wrap: anywhere;
-}
-.q-welcome-phone {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  padding: 12px 0 16px;
-}
-.q-welcome .q-welcome-phone > svg {
-  flex: none;
-  border-radius: 8px;
-}
-.q-welcome-phone-text {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-2);
-}
-.q-welcome .q-welcome-phone-text p {
-  margin: 0;
-}
-.q-welcome .q-welcome-phone-text strong {
-  font-weight: 500;
-  color: var(--fg);
-}
-.q-welcome .q-welcome-phone-text .q-icon {
-  vertical-align: -2px;
-  color: var(--fg-3);
-}
-.q-welcome .q-welcome-phone-text .q-link {
-  overflow-wrap: anywhere;
-  text-align: start;
-}
-.q-welcome-account {
-  display: grid;
-  gap: 8px;
-}
-.q-welcome .q-welcome-account > .q-group {
-  margin: 0;
-}
-.q-welcome-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  padding-top: 8px;
-}
-@media (max-width: 639px) {
-  .q-welcome-phone {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .q-welcome-foot .q-btn,
-  .q-welcome-actions .q-btn.primary {
-    min-height: 44px;
-  }
-  .q-welcome-foot .q-btn {
-    width: 100%;
-    justify-content: center;
-  }
-}
-/* On a phone the person is holding the screen the QR would be on. */
-@media (max-width: 639px) {
-  .q-welcome .q-welcome-phone > svg {
-    display: none;
-  }
-}
-.q-welcome-account > .q-welcome-runs + .q-group {
-  margin-top: 8px;
 }
 
 /* ---------------------------------------------------------------------------

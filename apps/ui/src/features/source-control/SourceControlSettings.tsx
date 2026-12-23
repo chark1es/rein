@@ -20,7 +20,7 @@ export function SourceModePicker({
   const { t } = useTranslation(["settings", "common"]);
   return (
     <SegmentedControl
-      className="phone:w-full"
+      className="q-seg-stack"
       aria-label={t("sourceControl.modeLabel")}
       value={value}
       onValueChange={(next) => {
@@ -28,7 +28,7 @@ export function SourceModePicker({
       }}
     >
       {MODES.map((mode) => (
-        <SegmentedControlItem key={mode} value={mode} className="phone:min-w-0 phone:flex-1">
+        <SegmentedControlItem key={mode} value={mode}>
           {t(`sourceControl.modes.${mode}`)}
         </SegmentedControlItem>
       ))}

@@ -1,3 +1,4 @@
+import "@/styles/settings.css";
 import {
   CheckCircle2Icon,
   CheckIcon,

@@ -854,7 +854,7 @@ function ConnectSection({
     <section className="q-ac-sec" aria-labelledby="add-connect">
       <div className="q-ac-gh">
         <h2 id="add-connect">{t("add.connect.heading")}</h2>
-        {signedIn ? <RefreshButton variant="ghost" onRefresh={refresh} /> : null}
+        {signedIn ? <RefreshButton onRefresh={refresh} /> : null}
       </div>
       <CodeCheckNotes />
       {signedIn && resume ? <ResumePairing raw={resume} /> : null}

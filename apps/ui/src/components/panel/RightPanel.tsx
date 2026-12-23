@@ -1,5 +1,17 @@
-import { GlobeIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
-import { lazy, Suspense } from "react";
+import {
+  BotIcon,
+  EyeIcon,
+  FileDiffIcon,
+  FolderTreeIcon,
+  GlobeIcon,
+  type LucideIcon,
+  Maximize2Icon,
+  MessagesSquareIcon,
+  Minimize2Icon,
+  SmartphoneIcon,
+  XIcon,
+} from "lucide-react";
+import { lazy, type ReactNode, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -46,6 +58,51 @@ function workspaceName(path: string): string {
 }
 
 /**
+ * A panel tab: its icon, its name and a count. Below the width where every
+ * name fits, only the open tab spells its name out; the others keep theirs
+ * for screen readers and as the tooltip, so no label is ever cut.
+ */
+function PanelTabItem({
+  value,
+  icon: Icon,
+  label,
+  hint,
+  crowded,
+  children,
+}: {
+  value: PanelTab;
+  icon: LucideIcon;
+  label: string;
+  /** Said on hover in place of the name. */
+  hint?: string;
+  /** More than the five standing tabs, which need a wider panel. */
+  crowded: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <TabsTab
+      value={value}
+      title={hint ?? label}
+      // The hit area reaches halfway into the gaps around a lone icon.
+      className="group/ptab before:absolute before:-inset-x-2 before:inset-y-0 data-selected:shrink"
+    >
+      <Icon className="q-icon" strokeWidth={1.5} aria-hidden />
+      <span
+        className={cn(
+          "min-w-0 truncate",
+          crowded
+            ? "@max-[780px]/rp:group-not-data-selected/ptab:sr-only"
+            : "@max-[620px]/rp:group-not-data-selected/ptab:sr-only",
+        )}
+      >
+        {label}
+      </span>
+      {children}
+    </TabsTab>
+  );
+}
+
+/**
  * The one right panel: Changes, Files, Preview, Subagents, Side chat and,
  * while the computer's Labs → Devices is on, Device for the active thread.
  */
@@ -72,6 +129,9 @@ export function RightPanel({
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
   const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
   const devicesOn = useDevicesEnabled(useFrontClient()) === true;
+  const sideChatTab = sideChatCount > 0 || tab === "side-chat";
+  const deviceTab = devicesOn || tab === "device";
+  const crowded = sideChatTab || deviceTab;
 
   return (
     <aside className="q-rp" aria-label={t("panel.label")}>
@@ -87,55 +147,68 @@ export function RightPanel({
         <div className="q-rp-head">
           <TabsList
             aria-label={t("panel.tabs")}
-            className={cn(
-              "-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-2.5 @max-[440px]/rp:[:lang(es)_&]:gap-2.5",
-              // A fifth tab (ADR-153) fits the default 400 px panel with
-              // tighter gaps, rather than cutting every label.
-              (devicesOn || tab === "device") && "@max-[520px]/rp:gap-2.5",
-            )}
+            className="-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-3.5"
           >
-            <TabsTab value="changes" className="shrink" title={t("panel.changes")}>
-              <span className="min-w-0 truncate">{t("panel.changes")}</span>
-              {changeCount > 0 ? <TabsCount>{formatNumber(changeCount)}</TabsCount> : null}
-            </TabsTab>
-            <TabsTab value="files" className="shrink" title={t("panel.files")}>
-              <span className="min-w-0 truncate">{t("panel.files")}</span>
-            </TabsTab>
-            <TabsTab
-              value="preview"
-              className="shrink"
-              title={previewPath ?? t("panel.previewHint")}
+            <PanelTabItem
+              value="changes"
+              icon={FileDiffIcon}
+              label={t("panel.changes")}
+              crowded={crowded}
             >
-              <span className="min-w-0 truncate">{t("panel.preview")}</span>
-            </TabsTab>
+              {changeCount > 0 ? <TabsCount>{formatNumber(changeCount)}</TabsCount> : null}
+            </PanelTabItem>
+            <PanelTabItem
+              value="files"
+              icon={FolderTreeIcon}
+              label={t("panel.files")}
+              crowded={crowded}
+            />
+            <PanelTabItem
+              value="preview"
+              icon={EyeIcon}
+              label={t("panel.preview")}
+              hint={previewPath ?? t("panel.previewHint")}
+              crowded={crowded}
+            />
             {/* The built-in browser (ADR-148); it says itself where it cannot run. */}
-            {/* An icon, so five text tabs keep their words at the panel's width. */}
-            <Tip label={t("panel.browser")}>
-              <TabsTab value="browser" className="shrink-0" aria-label={t("panel.browser")}>
-                <GlobeIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-              </TabsTab>
-            </Tip>
-            <TabsTab value="subagents" className="shrink" title={t("panel.subagents")}>
-              <span className="min-w-0 truncate">{t("panel.subagents")}</span>
+            <PanelTabItem
+              value="browser"
+              icon={GlobeIcon}
+              label={t("panel.browser")}
+              crowded={crowded}
+            />
+            <PanelTabItem
+              value="subagents"
+              icon={BotIcon}
+              label={t("panel.subagents")}
+              crowded={crowded}
+            >
               {subagentTotal > 0 ? <TabsCount>{formatNumber(subagentTotal)}</TabsCount> : null}
               {subagents.waiting > 0 ? (
                 <span className="q-pip" role="img" aria-label={t("panel.needsYou")} />
               ) : null}
-            </TabsTab>
+            </PanelTabItem>
             {/* Side chats (ADR-112) get a tab once the thread has one, or while
                 the person is asking the first. */}
-            {sideChatCount > 0 || tab === "side-chat" ? (
-              <TabsTab value="side-chat" className="shrink" title={t("panel.sideChat")}>
-                <span className="min-w-0 truncate">{t("panel.sideChat")}</span>
+            {sideChatTab ? (
+              <PanelTabItem
+                value="side-chat"
+                icon={MessagesSquareIcon}
+                label={t("panel.sideChat")}
+                crowded={crowded}
+              >
                 {sideChatCount > 0 ? <TabsCount>{formatNumber(sideChatCount)}</TabsCount> : null}
-              </TabsTab>
+              </PanelTabItem>
             ) : null}
             {/* Devices (ADR-153) is a Labs feature: the tab is there while the
                 computer's switch is on, or while it is the open tab. */}
-            {devicesOn || tab === "device" ? (
-              <TabsTab value="device" className="shrink" title={t("panel.device")}>
-                <span className="min-w-0 truncate">{t("panel.device")}</span>
-              </TabsTab>
+            {deviceTab ? (
+              <PanelTabItem
+                value="device"
+                icon={SmartphoneIcon}
+                label={t("panel.device")}
+                crowded={crowded}
+              />
             ) : null}
           </TabsList>
           <Tip

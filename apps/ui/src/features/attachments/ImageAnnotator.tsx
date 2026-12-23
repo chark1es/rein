@@ -453,7 +453,7 @@ export function ImageAnnotator({
               {t("composer:attachments.annotate.restore")}
             </button>
           ) : null}
-          <button type="button" className="q-btn secondary" onClick={onClose} disabled={saving}>
+          <button type="button" className="q-btn ghost" onClick={onClose} disabled={saving}>
             {t("common:cancel")}
           </button>
           <button

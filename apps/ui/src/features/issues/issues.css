@@ -1,0 +1,395 @@
+/*
+ * Issues: a list beside the issue it opens. Loaded with the page, not at
+ * startup, so its phone rules live here too: a late sheet would win over the
+ * same rules in phone.css.
+ */
+/* The panes run edge to edge, so the header starts on the rows' 16px gutter
+   rather than on a centred column. */
+.q-issues-head {
+  --page-w: 100%;
+  --page-gutter: 16px;
+  gap: 8px 12px;
+  /* Wraps instead of pushing Projects off the edge when the filters run long
+     (Spanish, or a narrow window). */
+  flex-wrap: wrap;
+  height: auto;
+  min-height: var(--header-height);
+  padding-block: 8px;
+}
+.q-issues-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.q-issues-search input {
+  width: 180px;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}
+.q-issues-search:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-issues-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.q-issues-list {
+  width: min(540px, 46%);
+  flex: none;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  padding: 0 8px 24px;
+  container: issues / inline-size;
+}
+.q-issues-detail {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+.q-issues-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 14px 8px 6px;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-issue-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .q-issue-row:hover {
+    background: var(--hover);
+  }
+}
+@media (hover: none) {
+  .q-issue-row:active {
+    background: var(--hover);
+  }
+}
+.q-issue-row[aria-current="true"] {
+  background: var(--sel);
+}
+.q-issue-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-issue-num {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.q-issue-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-issue-metas {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.q-issues-more {
+  margin-top: 8px;
+}
+.q-issues-note {
+  margin: 12px 8px;
+  color: var(--fg-3);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-issues-empty {
+  margin: 48px auto;
+  max-width: 360px;
+}
+.q-issues-detail-inner {
+  max-width: 760px;
+  margin-inline: auto;
+  padding: 16px 28px 56px;
+}
+.q-issues-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+}
+/* The last action's label ends on the column's edge, also when a long one
+   wraps under the state. */
+.q-issues-detail-head > .q-btn:last-child {
+  margin-inline: auto -10px;
+}
+.q-issue-state {
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-issue-title-input,
+.q-issues-detail-inner h2 {
+  width: 100%;
+  margin: 4px 0 6px;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.q-issue-title-input {
+  border: 0;
+  outline: none;
+  background: none;
+}
+.q-issue-title-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.q-issues-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-issue-labels {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-issue-label {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.q-issue-body-input,
+.q-issues-fields input,
+.q-issue-duplicate,
+.q-issue-notes {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}
+/* As tall as what it holds, between three lines and half the window. */
+.q-issue-body-input {
+  field-sizing: content;
+  min-height: 88px;
+  max-height: 50vh;
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  resize: vertical;
+}
+.q-issue-description {
+  font-size: 14px;
+}
+/* Labels beside assignees, stacked once two fields would be too narrow. */
+.q-issues-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.q-issues-fields label {
+  display: grid;
+  gap: 4px;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.q-issues-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.q-issue-duplicate {
+  width: 120px;
+}
+.q-issues-section {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.q-issues-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.q-issue-pr {
+  display: flex;
+  gap: 8px;
+  padding: 6px 0;
+  color: inherit;
+  font-size: 13px;
+  text-decoration: none;
+}
+@media (hover: hover) {
+  .q-issue-pr:hover {
+    text-decoration: underline;
+  }
+}
+.q-issue-comment {
+  padding: 10px 0;
+}
+.q-issue-comment + .q-issue-comment {
+  border-top: 1px solid var(--line);
+}
+.q-issue-comment header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 13px;
+}
+.q-issue-skel-title {
+  margin: 8px 0 12px;
+}
+.q-issue-skel-body {
+  margin-bottom: 20px;
+}
+.q-issue-comment-skel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.q-issues-comment-form {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  margin-top: 10px;
+}
+.q-issue-notes {
+  padding: 8px 12px;
+  resize: vertical;
+}
+/* Where the repository and the age would squeeze the title, they take a line
+   of their own under it. */
+@container issues (max-width: 460px) {
+  .q-issue-row {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 2px 8px;
+    padding-block: 8px;
+  }
+  .q-issue-metas {
+    grid-column: 2 / -1;
+    overflow: hidden;
+  }
+}
+/* Too narrow for two panes: the list over the issue. */
+@media (max-width: 900px) {
+  .q-issues-search {
+    order: -1;
+    width: 100%;
+  }
+  .q-issues-search input {
+    flex: 1;
+  }
+  .q-issues-body {
+    flex-direction: column;
+  }
+  .q-issues-list {
+    width: 100%;
+    max-height: 46%;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+/* A phone: the list, then the issue on its own pushed screen. */
+@media (max-width: 639px) {
+  .q-issues-head {
+    padding: 8px 16px;
+  }
+  .q-issues-search {
+    height: 44px;
+    padding-inline: 12px;
+  }
+  /* 16px, or iOS zooms the page when a field takes focus. */
+  .q-issues-search input,
+  .q-issues-fields input,
+  .q-issue-duplicate,
+  .q-issue-body-input,
+  .q-issue-notes,
+  .q-issue-title-input {
+    font-size: 16px;
+  }
+  .q-issue-title-input {
+    font-size: 20px;
+  }
+  .q-issues-fields input,
+  .q-issue-duplicate {
+    min-height: 44px;
+  }
+  .q-issues-list {
+    flex: 1;
+    max-height: none;
+    border-bottom: 0;
+  }
+  .q-issue-row {
+    min-height: 58px;
+  }
+  .q-issue-title {
+    font-size: 16px;
+    line-height: 22px;
+  }
+  .q-issue-num {
+    font-size: 13px;
+  }
+  .q-issue-metas {
+    font-size: 13px;
+  }
+  .q-issues-detail-inner {
+    padding: 4px 16px 32px;
+  }
+  .q-issues-detail-head > .q-btn:last-child {
+    margin-inline-end: -12px;
+  }
+}

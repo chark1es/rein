@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { AutoResumePolicy, ThreadLifecycleSettings } from "@/gen";
+import { renderOpen } from "@/test/computers";
 
 type Sent = { type: string; [key: string]: unknown };
 
@@ -366,6 +366,33 @@ afterEach(() => {
   act(() => resetSettingsScope());
 });
 
+describe("computers under All computers", () => {
+  it("opens the computer in front, folds the others, and keeps an opened one's draft", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    render(<WorktreeSettings />);
+    const header = (name: string) =>
+      within(screen.getByRole("region", { name })).getByRole("button", { name: new RegExp(name) });
+    expect(header("atlas").getAttribute("aria-expanded")).toBe("true");
+    expect(header("orion").getAttribute("aria-expanded")).toBe("false");
+    // Folded and never opened: nothing of orion's is mounted.
+    const orion = screen.getByRole("region", { name: "orion" });
+    expect(orion.querySelector("input")).toBeNull();
+    fireEvent.click(header("orion"));
+    const field = await waitFor(() => {
+      const input = orion.querySelector("input:not(:disabled)");
+      expect(input).not.toBeNull();
+      return input as HTMLInputElement;
+    });
+    fireEvent.change(field, { target: { value: "~/drafted" } });
+    fireEvent.click(header("orion"));
+    expect(header("orion").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(header("orion"));
+    expect(orion.querySelector("input")).toBe(field);
+    expect(field.value).toBe("~/drafted");
+  });
+});
+
 describe("Settings → Threads under the Settings scope", () => {
   it("shows orion's values and names atlas when atlas refuses the read", async () => {
     const atlas = daemon("atlas", lifecycle({}));
@@ -375,7 +402,7 @@ describe("Settings → Threads under the Settings scope", () => {
       body.type === "get_thread_lifecycle_settings"
         ? Promise.reject(new Error("refused"))
         : request(body);
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
     const keep = await screen.findByRole("switch", { name: "Keep threads with a pull request" });
     expect(keep.getAttribute("aria-checked")).toBe("true");
     expect(screen.getByText(/Couldn.t read these settings on atlas/)).toBeTruthy();
@@ -387,7 +414,7 @@ describe("Settings → Threads under the Settings scope", () => {
       "orion",
       lifecycle({ auto_settle_after_days: 14, keep_pull_requests: true }),
     );
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
 
     const keep = await screen.findByRole("switch", {
       name: /Keep threads with a pull request: Mixed/,
@@ -417,7 +444,7 @@ describe("Settings → Threads under the Settings scope", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({ auto_settle_after_days: 14 }));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
 
     const days = (await screen.findByRole("spinbutton", {
       name: "Days before settling",
@@ -440,7 +467,7 @@ describe("Settings → Threads under the Settings scope", () => {
     // orion has not answered yet.
     daemon("orion", lifecycle({ auto_settle_after_days: 14 }), true);
     act(() => setSettingsScope({ kind: "computer", key: "atlas", name: "atlas" }));
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
     const days = (await screen.findByRole("spinbutton", {
       name: "Days before settling",
     })) as HTMLInputElement;
@@ -494,7 +521,7 @@ describe("a scoped page opened again", () => {
   it("shows a value another device changed meanwhile, and a write carries it", async () => {
     const atlas = daemon("atlas", lifecycle({ auto_settle_after_days: 7 }));
     act(() => setSettingsScope({ kind: "computer", key: "atlas", name: "atlas" }));
-    const first = render(<AutoSettleSettings />);
+    const first = renderOpen(<AutoSettleSettings />);
     const days = (await screen.findByRole("spinbutton", {
       name: "Days before settling",
     })) as HTMLInputElement;
@@ -508,7 +535,7 @@ describe("a scoped page opened again", () => {
     });
     atlas.sent.length = 0;
 
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
     await waitFor(() =>
       expect(
         (screen.getByRole("spinbutton", { name: "Days before settling" }) as HTMLInputElement)
@@ -529,7 +556,7 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
 
     // Save sends what was changed here; nothing changed, nothing to save.
     fireEvent.change(await screen.findByRole("spinbutton", { name: /jitter/i }), {
@@ -544,7 +571,7 @@ describe("Settings → Auto-resume under the Settings scope", () => {
   it("saves the policy on every connected computer under All computers", async () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
 
     // Save sends what was changed here; nothing changed, nothing to save.
     fireEvent.change(await screen.findByRole("spinbutton", { name: /jitter/i }), {
@@ -562,7 +589,7 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    const first = render(<AutoResumeSettings />);
+    const first = renderOpen(<AutoResumeSettings />);
     expect(
       ((await screen.findByRole("textbox", { name: "Resume prompt" })) as HTMLTextAreaElement)
         .value,
@@ -573,7 +600,7 @@ describe("Settings → Auto-resume under the Settings scope", () => {
       type: "set_auto_resume_policy",
       policy: { ...POLICY, prompt: "Keep going." },
     });
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
     const prompt = (await screen.findByRole("textbox", {
       name: "Resume prompt",
     })) as HTMLTextAreaElement;
@@ -594,7 +621,7 @@ describe("Settings → Auto-resume under the Settings scope", () => {
       }
       return request(body);
     };
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
     const prompt = (await screen.findByRole("textbox", {
       name: "Resume prompt",
     })) as HTMLTextAreaElement;
@@ -619,7 +646,7 @@ describe("Settings → Secrets, which each computer keeps for itself", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<SecretsSettings />);
+    renderOpen(<SecretsSettings />);
     await waitFor(() =>
       expect(orion.sent.map((body) => body.type)).toContain("get_secrets_status"),
     );
@@ -632,7 +659,7 @@ describe("Settings → Worktrees under the Settings scope", () => {
   it("shows Mixed for the branch prefix and saves one prefix on both, each keeping its own location", async () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
 
     const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
     await waitFor(() => expect(screen.getAllByText("Mixed").length).toBeGreaterThan(0));
@@ -656,7 +683,7 @@ describe("Settings → Worktrees under the Settings scope", () => {
   it("lists each computer's own location and worktrees in its own section", async () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
 
     const atlasSection = screen.getByRole("region", { name: "atlas" });
     const orionSection = screen.getByRole("region", { name: "orion" });
@@ -688,7 +715,7 @@ describe("Settings → Worktrees under the Settings scope", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
 
     const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
     await waitFor(() => expect(prefix.value).toBe("orion/"));
@@ -719,7 +746,7 @@ describe("Settings → Forges under the Settings scope", () => {
   it("lists each computer's own accounts in its own section", async () => {
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
-    render(<ForgeSettings />);
+    renderOpen(<ForgeSettings />);
     const orion = screen.getByRole("region", { name: "orion" });
     const atlas = screen.getByRole("region", { name: "atlas" });
     expect(await within(orion).findByText(/orion-bot/)).toBeTruthy();
@@ -731,7 +758,7 @@ describe("Settings → Forges under the Settings scope", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<ForgeSettings />);
+    renderOpen(<ForgeSettings />);
     expect(await screen.findByText(/orion-bot/)).toBeTruthy();
     expect(screen.queryByText(/\bada\b/)).toBeNull();
     expect(atlas.sent).toEqual([]);
@@ -770,7 +797,7 @@ describe("a form of several fields under All computers", () => {
       policy: { ...POLICY, prompt: "orion's own prompt" },
     });
     orion.sent.length = 0;
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
 
     const jitter = await screen.findByRole("spinbutton", { name: /jitter/i });
     fireEvent.change(jitter, { target: { value: "45" } });
@@ -790,7 +817,7 @@ describe("a form of several fields under All computers", () => {
   it("clears a Mixed branch prefix to empty on every computer", async () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
     const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
     await waitFor(() => expect(screen.getAllByText("Mixed").length).toBeGreaterThan(0));
     fireEvent.change(prefix, { target: { value: "x" } });
@@ -806,7 +833,7 @@ describe("a form of several fields under All computers", () => {
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "atlas", name: "atlas" }));
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
     const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
     await waitFor(() => expect(prefix.value).toBe("rein/"));
     fireEvent.change(prefix, { target: { value: "typed-for-atlas/" } });
@@ -825,7 +852,7 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     const orion = daemon("orion", lifecycle({}));
     setSchedulesRequesterForTests(async () => ({ type: "schedules", tasks: [] }) as never);
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<SchedulesSettings />);
+    renderOpen(<SchedulesSettings />);
     fireEvent.click(await screen.findByRole("button", { name: "New task" }));
     // orion has OpenCode and atlas has Claude Code: the editor offers orion's.
     expect(await screen.findByRole("combobox", { name: /OpenCode/ })).toBeTruthy();
@@ -839,7 +866,7 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     const orion = daemon("orion", lifecycle({}));
     setSchedulesRequesterForTests(async () => ({ type: "schedules", tasks: [] }) as never);
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<SchedulesSettings />);
+    renderOpen(<SchedulesSettings />);
     fireEvent.click(await screen.findByRole("button", { name: "New task" }));
     expect(await screen.findByText("2 models from OpenCode.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Refresh OpenCode models" }));
@@ -892,8 +919,9 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
           : { type: "schedules", tasks: [task] }) as never,
     );
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<SchedulesSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "History for Nightly review" }));
+    renderOpen(<SchedulesSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Nightly review" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "History for Nightly review" }));
     fireEvent.click(await screen.findByRole("button", { name: "Open thread" }));
     const { scopedThreadId } = await import("@/lib/store/machines");
     expect(fake.openThread).toHaveBeenCalledWith(scopedThreadId("orion", "th_1"));
@@ -960,7 +988,7 @@ describe("controls only some computers use, under All computers", () => {
       own.memory = { atlas: { enabled: false } };
       const atlas = daemon("atlas", lifecycle({}));
       const orion = daemon("orion", lifecycle({}));
-      render(<MemorySettingsForm />);
+      renderOpen(<MemorySettingsForm />);
       const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
       expect(screen.getByText(/atlas doesn.t use this, so it keeps its own/)).toBeTruthy();
       fireEvent.click(toggle);
@@ -973,7 +1001,7 @@ describe("controls only some computers use, under All computers", () => {
       own.memory = { atlas: { automatic_retrieval: false } };
       const atlas = daemon("atlas", lifecycle({}));
       const orion = daemon("orion", lifecycle({}));
-      render(<MemorySettingsForm />);
+      renderOpen(<MemorySettingsForm />);
       const core = await screen.findByRole("combobox", { name: /Core notes/ });
       await waitFor(() => expect(core.hasAttribute("disabled")).toBe(false));
       openChip(core);
@@ -1005,7 +1033,7 @@ describe("a worktree setting a computer refuses", () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     refuseNext(orion, "set_worktree_settings");
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
     const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
     fireEvent.change(prefix, { target: { value: "team/" } });
     const save = within(prefix.closest(".q-group") as HTMLElement).getByRole("button", {
@@ -1026,7 +1054,7 @@ describe("a worktree setting a computer refuses", () => {
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     refuseNext(orion, "set_worktree_settings");
-    render(<WorktreeSettings />);
+    renderOpen(<WorktreeSettings />);
     const section = screen.getByRole("region", { name: "orion" });
     const field = (await within(section).findByLabelText("Location")) as HTMLInputElement;
     await waitFor(() => expect(field.value).toBe("/srv/worktrees"));
@@ -1060,7 +1088,7 @@ describe("a computer switched off and on again", () => {
     };
     daemon("atlas", lifecycle({}));
     const before = daemon("orion", lifecycle({}));
-    const first = render(<HarnessSettings />);
+    const first = renderOpen(<HarnessSettings />);
     const section = await screen.findByRole("region", { name: "orion" });
     expect(await within(section).findByText("Orion agent")).toBeTruthy();
     first.unmount();
@@ -1075,7 +1103,7 @@ describe("a computer switched off and on again", () => {
       notify();
     });
     const sentBefore = before.sent.length;
-    render(<HarnessSettings />);
+    renderOpen(<HarnessSettings />);
     const reopened = await screen.findByRole("region", { name: "orion" });
     expect(await within(reopened).findByText("Orion agent")).toBeTruthy();
     fireEvent.click(within(reopened).getByRole("button", { name: "Check" }));
@@ -1108,7 +1136,7 @@ describe("the lists behind who writes, across a change of the computer in front"
     }
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
-    const first = render(<TitleSettings />);
+    const first = renderOpen(<TitleSettings />);
     await waitFor(() =>
       expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
         "Orion gen",
@@ -1118,7 +1146,7 @@ describe("the lists behind who writes, across a change of the computer in front"
     // orion comes to the front: the app's own lists (atlas's until now) are
     // not orion's, whatever "the front" meant when they were read.
     bringToFront("orion");
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     await waitFor(() =>
       expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
         "Orion gen",
@@ -1134,7 +1162,7 @@ describe("the lists behind who writes, across a change of the computer in front"
     own.generators = { atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }] };
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    const first = render(<ProxySettings />);
+    const first = renderOpen(<ProxySettings />);
     await within(screen.getByRole("region", { name: "atlas" })).findByText("Atlas gen");
     first.unmount();
     // orion comes to the front, and its generators cannot be read.
@@ -1145,7 +1173,7 @@ describe("the lists behind who writes, across a change of the computer in front"
       return Promise.reject(new Error("orion did not answer"));
     };
     bringToFront("orion");
-    render(<ProxySettings />);
+    renderOpen(<ProxySettings />);
     const orionSection = screen.getByRole("region", { name: "orion" });
     const atlasSection = screen.getByRole("region", { name: "atlas" });
     expect(await within(orionSection).findByText("orion did not answer")).toBeTruthy();
@@ -1167,12 +1195,12 @@ describe("the lists behind who writes, across a change of the computer in front"
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
     // Threads first, with atlas in front: orion has no generator yet.
-    const first = render(<TitleSettings />);
+    const first = renderOpen(<TitleSettings />);
     expect(await screen.findByText(/No text generator on orion yet/)).toBeTruthy();
     first.unmount();
     // orion comes to the front and a generator is added on it in Providers.
     bringToFront("orion");
-    const providers = render(<ProxySettings />);
+    const providers = renderOpen(<ProxySettings />);
     const orionSection = await screen.findByRole("region", { name: "orion" });
     fireEvent.click(await within(orionSection).findByRole("button", { name: /Add generator/ }));
     fireEvent.change(within(orionSection).getByLabelText("Generator name"), {
@@ -1192,7 +1220,7 @@ describe("the lists behind who writes, across a change of the computer in front"
     providers.unmount();
     // Back to atlas in front: Threads lists orion's new generator under orion.
     bringToFront("atlas");
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     await waitFor(() =>
       expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
         "Orion new",
@@ -1211,7 +1239,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "coding_agent" });
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     await waitFor(() => expect(sets(orion, "list_harness_versions").length).toBeGreaterThan(0));
     await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
     const atlasAgent = await within(messagesIn("atlas")).findByRole("combobox", {
@@ -1223,7 +1251,7 @@ describe("who writes titles and messages: one section per computer", () => {
     });
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     cleanup();
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const orionAgent = await within(messagesIn("orion")).findByRole("combobox", {
       name: /Coding agent for messages/,
     });
@@ -1242,7 +1270,7 @@ describe("who writes titles and messages: one section per computer", () => {
       orion.sent.push(body);
       return Promise.reject(new Error("no answer"));
     };
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     expect(
       await within(await waitFor(() => messagesIn("orion"))).findByText(
         /Couldn.t read the harnesses on orion/,
@@ -1255,7 +1283,7 @@ describe("who writes titles and messages: one section per computer", () => {
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     refuseNext(orion, "set_text_generation_settings");
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     const box = within(group).getByRole("textbox", {
       name: /instructions/i,
@@ -1274,7 +1302,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "off" });
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
     const generator = await within(group).findByRole("combobox", { name: /^Generator on orion/ });
@@ -1295,7 +1323,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "text_generator", generator_id: "tg_o", model: "o-model" });
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     fireEvent.click(within(group).getByRole("radio", { name: "Off" }));
     fireEvent.click(within(group).getByRole("button", { name: "Save" }));
@@ -1311,7 +1339,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "coding_agent" });
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     const box = within(group).getByRole("textbox", { name: /instructions/i });
     fireEvent.change(box, { target: { value: "Short." } });
@@ -1336,7 +1364,7 @@ describe("who writes titles and messages: one section per computer", () => {
       atlas.sent.push(body);
       return Promise.reject(new Error("atlas did not answer"));
     };
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const atlasRegion = screen.getByRole("region", { name: "atlas" });
     expect(
       await within(atlasRegion).findByText(/Couldn.t read these settings on atlas/),
@@ -1359,7 +1387,7 @@ describe("who writes titles and messages: one section per computer", () => {
     };
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     const model = await within(await waitFor(() => titleIn("orion"))).findByRole("textbox", {
       name: "Model on orion",
     });
@@ -1383,7 +1411,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "text_generator", generator_id: "tg1", model: "original" });
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     await within(group).findByRole("combobox", { name: /^Generator on orion/ });
     // A phone moves orion to tg2/current while the page is open.
@@ -1413,7 +1441,7 @@ describe("who writes titles and messages: one section per computer", () => {
       orion.sent.push(body);
       return Promise.reject(new Error("no answer"));
     };
-    const first = render(<SourceControlSettings />);
+    const first = renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     expect(await within(group).findByText(/Couldn.t read the generators on orion/)).toBeTruthy();
     const save = within(group).getByRole("button", { name: "Save" });
@@ -1430,7 +1458,7 @@ describe("who writes titles and messages: one section per computer", () => {
     });
     first.unmount();
     const asked = sets(orion, "list_text_generators").length;
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     await waitFor(() => expect(sets(orion, "list_text_generators").length).toBeGreaterThan(asked));
   });
 
@@ -1438,7 +1466,7 @@ describe("who writes titles and messages: one section per computer", () => {
     messages("orion", { mode: "coding_agent", instructions: "Orion's words." });
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    const first = render(<SourceControlSettings />);
+    const first = renderOpen(<SourceControlSettings />);
     await waitFor(() =>
       expect(
         (
@@ -1455,7 +1483,7 @@ describe("who writes titles and messages: one section per computer", () => {
       orion.sent.push(body);
       return Promise.reject(new Error("orion did not answer"));
     };
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     const group = await waitFor(() => messagesIn("orion"));
     expect(await within(group).findByText(/Couldn.t read these settings on orion/)).toBeTruthy();
     expect(within(group).getByRole("button", { name: "Try again" })).toBeTruthy();
@@ -1472,7 +1500,7 @@ describe("who writes titles and messages: one section per computer", () => {
     };
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     const group = await waitFor(() => titleIn("orion"));
     await waitFor(() => expect(sets(orion, "list_harness_versions").length).toBeGreaterThan(0));
     openChip(await within(group).findByRole("combobox", { name: /Coding agent for titles/ }));
@@ -1507,7 +1535,7 @@ describe("who writes titles and messages: one section per computer", () => {
     };
     daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     const group = await waitFor(() => titleIn("orion"));
     fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
     openChip(await within(group).findByRole("combobox", { name: /^Generator on orion/ }));
@@ -1533,7 +1561,7 @@ describe("who writes titles and messages: one section per computer", () => {
     };
     const atlas = daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
-    render(<TitleSettings />);
+    renderOpen(<TitleSettings />);
     const group = await waitFor(() => titleIn("atlas"));
     await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
     // From Off: Coding agent and Claude Code, then Text generator instead.
@@ -1558,7 +1586,7 @@ describe("who writes titles and messages: one section per computer", () => {
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<SourceControlSettings />);
+    renderOpen(<SourceControlSettings />);
     // One computer: its group alone, orion's (on Text generator, with none of its own).
     expect(await screen.findByText(/No text generator on orion yet/)).toBeTruthy();
     expect(screen.getAllByRole("heading", { name: "Commit & PR messages" })).toHaveLength(1);
@@ -1571,7 +1599,7 @@ describe("a thread setting only some computers can take", () => {
     const atlas = daemon("atlas", lifecycle({ settle_on_merge: false }));
     const orion = daemon("orion", lifecycle({ settle_on_merge: false }));
     fake.lifecycle.orion = 3;
-    render(<AutoSettleSettings />);
+    renderOpen(<AutoSettleSettings />);
     const merged = await screen.findByRole("switch", {
       name: "Settle threads whose pull request merged",
     });
@@ -1594,7 +1622,7 @@ describe("a thread setting only some computers can take", () => {
       const orion = daemon("orion", lifecycle({ settle_on_merge: true }));
       fake.lifecycle.atlas = 3;
       try {
-        render(<AutoSettleSettings />);
+        renderOpen(<AutoSettleSettings />);
         const merged = await screen.findByRole("switch", {
           name: "Settle threads whose pull request merged",
         });
@@ -1633,7 +1661,7 @@ describe("a thread setting only some computers can take", () => {
       }
       return request(body);
     };
-    render(<SuggestionSettings />);
+    renderOpen(<SuggestionSettings />);
     const toggle = await screen.findByRole("switch", { name: "Suggest next prompt" });
     fireEvent.click(toggle);
     await waitFor(() => expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(1));
@@ -1685,7 +1713,7 @@ describe("a computer whose late answer does not let this device change the setti
       orion,
       (body) => body.type === "local_servers" && innerType(body) === "get_settings",
     );
-    render(<PreviewTunnelSetting />);
+    renderOpen(<PreviewTunnelSetting />);
     const toggle = await screen.findByRole("switch", { name: "Preview tunnel" });
     await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
     fireEvent.click(toggle);
@@ -1704,7 +1732,7 @@ describe("a computer whose late answer does not let this device change the setti
       orion,
       (body) => body.type === "memory" && innerType(body) === "get_settings",
     );
-    render(<MemorySettingsForm />);
+    renderOpen(<MemorySettingsForm />);
     const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
     await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
     fireEvent.click(toggle);
@@ -1720,7 +1748,7 @@ describe("a computer whose late answer does not let this device change the setti
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
     const release = holdFirstRead(orion, (body) => body.type === "get_account_limits_settings");
-    render(<AutoResumeSettings />);
+    renderOpen(<AutoResumeSettings />);
     const trigger = await screen.findByRole("combobox", { name: /Check account limits/ });
     await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
     openChip(trigger);
@@ -1744,7 +1772,7 @@ describe("a setting one computer does not let this device change", () => {
       try {
         const atlas = daemon("atlas", lifecycle({}));
         const orion = daemon("orion", lifecycle({}));
-        render(<AutoResumeSettings />);
+        renderOpen(<AutoResumeSettings />);
         const trigger = await screen.findByRole("combobox", { name: /Check account limits/ });
         await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
         expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
@@ -1765,7 +1793,7 @@ describe("a setting one computer does not let this device change", () => {
         const orion = daemon("orion", lifecycle({}));
         for (const client of [atlas, orion])
           (client as { localServers?: boolean }).localServers = true;
-        render(<PreviewTunnelSetting />);
+        renderOpen(<PreviewTunnelSetting />);
         const toggle = await screen.findByRole("switch", { name: "Preview tunnel" });
         await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
         expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
@@ -1787,7 +1815,7 @@ describe("a setting one computer does not let this device change", () => {
       try {
         const atlas = daemon("atlas", lifecycle({}));
         const orion = daemon("orion", lifecycle({}));
-        render(<MemorySettingsForm />);
+        renderOpen(<MemorySettingsForm />);
         const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
         await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
         expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
@@ -1809,12 +1837,12 @@ describe("Settings → Memory under the Settings scope", () => {
   it("offers the memory list only for the computer in front, and names it", async () => {
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));
-    const { unmount } = render(<MemorySettingsForm />);
+    const { unmount } = renderOpen(<MemorySettingsForm />);
     expect(await screen.findByText(/memories of atlas, the computer in use/)).toBeTruthy();
     unmount();
 
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
-    render(<MemorySettingsForm />);
+    renderOpen(<MemorySettingsForm />);
     await screen.findAllByRole("switch");
     // The list would be atlas's: it is not offered while orion is the one shown.
     expect(screen.queryByText(/the computer in use/)).toBeNull();

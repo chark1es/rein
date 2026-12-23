@@ -3,6 +3,7 @@ import "@/styles/secrets.css";
 import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
@@ -63,9 +64,11 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
         { timeoutMs: SECRET_STATUS_TIMEOUT_MS },
       );
       setStatus(response.status);
+      return true;
     } catch (caught) {
       setStatus(null);
       setError(words(caught));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -84,7 +87,10 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
       ) : null}
 
       <div className="q-group">
-        <h2>{t("settings.onePassword")}</h2>
+        <div className="q-group-head">
+          <h2>{t("settings.onePassword")}</h2>
+          <RefreshButton label={t("settings.refresh")} disabled={loading} onRefresh={load} />
+        </div>
         {loading && !status ? (
           <LoadingState label={t("settings.checking")}>
             <SkeletonFields rows={3} />
@@ -95,16 +101,6 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
         <div className="q-field">
           <div className="lab">
             <div className="s">{t("settings.headless")}</div>
-          </div>
-          <div className="ctl">
-            <button
-              type="button"
-              className="q-btn secondary"
-              disabled={loading}
-              onClick={() => void load()}
-            >
-              {t("settings.refresh")}
-            </button>
           </div>
         </div>
       </div>
@@ -252,12 +248,12 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
   };
 
   return (
-    <form className="q-field" onSubmit={test} style={{ flexWrap: "wrap" }}>
+    <form className="q-field" onSubmit={test}>
       <div className="lab">
         <div className="t">{t("settings.test")}</div>
         <div className="s">{t("settings.testHint")}</div>
       </div>
-      <div className="ctl q-secret-test" style={{ flex: "1 1 260px" }}>
+      <div className="ctl q-secret-test">
         <input
           className="q-input q-mono"
           aria-label={t("settings.test")}
@@ -279,7 +275,7 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
         </button>
       </div>
       {result ? (
-        <div role="status" style={{ flexBasis: "100%", marginTop: 8 }}>
+        <div role="status" style={{ gridColumn: "1 / -1", marginTop: 8 }}>
           <StatusValue ok={result.ok} start>
             {result.ok ? t("settings.testOk") : (result.problem ?? "")}
           </StatusValue>

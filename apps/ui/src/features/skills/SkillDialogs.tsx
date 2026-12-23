@@ -885,7 +885,7 @@ export function SkillDetailsDialog({
           <div className="flex flex-wrap items-center gap-2">
             <ChipSelect
               label={t("skills.details.fromVersion")}
-              className="w-50"
+              className="w-50 phone:w-0 phone:flex-1"
               value={from}
               options={[
                 { value: "", label: t("skills.details.newSkill") },
@@ -896,7 +896,7 @@ export function SkillDetailsDialog({
             <ArrowRightIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
             <ChipSelect
               label={t("skills.details.toVersion")}
-              className="w-50"
+              className="w-50 phone:w-0 phone:flex-1"
               value={to}
               options={versions.map((version) => ({ value: version, label: version.slice(0, 12) }))}
               onChange={setTo}
@@ -966,7 +966,7 @@ export function SkillDetailsDialog({
             </Button>
           )}
           <span className="grow" />
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose}>
             {t("common:close")}
           </Button>
         </DialogFooter>

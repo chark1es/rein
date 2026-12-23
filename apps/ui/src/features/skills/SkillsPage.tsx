@@ -1,3 +1,4 @@
+import "@/styles/settings.css";
 import {
   ChevronRightIcon,
   CloudOffIcon,
@@ -297,7 +298,6 @@ function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
       </div>
       <Button
         variant="secondary"
-        size="sm"
         disabled={pending || !keep}
         onClick={() => void resolveSkillDuplicate(duplicate.name, keep)}
       >
@@ -345,7 +345,7 @@ function SkeletonList({ label }: { label: string }) {
             <Skeleton width={`${62 - row * 8}%`} height={9} style={{ marginTop: 6 }} />
             <Skeleton width="38%" height={8} style={{ marginTop: 6 }} />
           </div>
-          <Skeleton shape="block" width={32} height={18} style={{ borderRadius: 9 }} />
+          <Skeleton shape="block" width={36} height={20} style={{ borderRadius: 10 }} />
         </div>
       ))}
     </LoadingState>
@@ -482,7 +482,7 @@ export function SkillsPage() {
                     {loading && !inventory ? <SummarySkeleton width={260} /> : summary}
                   </div>
                 </div>
-                <Button variant="ghost" onClick={() => setImportOpen(true)}>
+                <Button variant="secondary" onClick={() => setImportOpen(true)}>
                   <DownloadIcon className="q-icon s14" aria-hidden /> {t("skills.findExisting")}
                 </Button>
                 <Button onClick={() => setAddOpen(true)}>
@@ -536,7 +536,7 @@ export function SkillsPage() {
               )}
             </div>
 
-            <DisabledSkills />
+            <DisabledSkills key={localHost} />
 
             {inventory && inventory.harnesses.length > 0 ? <Folders inventory={inventory} /> : null}
           </div>

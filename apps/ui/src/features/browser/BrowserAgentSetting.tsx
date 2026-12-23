@@ -87,8 +87,7 @@ export function BrowserAgentSetting() {
 
   const value = setting && setting !== "unsupported" ? setting : null;
   return (
-    <div className="q-group">
-      <h2>{t("labs.browser")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.browserAgent")}</div>

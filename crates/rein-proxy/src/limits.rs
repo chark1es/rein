@@ -17,6 +17,25 @@ use crate::profiles::ResolvedProfile;
 
 const LIMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// What a person reads when the proxy refused the management key.
+const KEY_REJECTED: &str = "the management key was rejected while reading credential health";
+
+/// The answer for a key the proxy already refused, without asking again.
+pub(crate) fn rejected(profile: &ResolvedProfile) -> ProxyLimits {
+    ProxyLimits {
+        profile_id: profile.id.clone(),
+        available: false,
+        credentials: Vec::new(),
+        observed_at: Utc::now(),
+        note: Some(KEY_REJECTED.into()),
+    }
+}
+
+/// Whether `limits` says the proxy refused the key.
+pub(crate) fn is_rejected(limits: &ProxyLimits) -> bool {
+    !limits.available && limits.note.as_deref() == Some(KEY_REJECTED)
+}
+
 /// Reads credential health for one profile.
 pub async fn read_limits(
     http: &Client,
@@ -53,13 +72,7 @@ pub async fn read_limits(
         response.status(),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ) {
-        return Ok(ProxyLimits {
-            profile_id: profile.id.clone(),
-            available: false,
-            credentials: Vec::new(),
-            observed_at: Utc::now(),
-            note: Some("the management key was rejected while reading credential health".into()),
-        });
+        return Ok(rejected(profile));
     }
     if !response.status().is_success() {
         return Ok(ProxyLimits {

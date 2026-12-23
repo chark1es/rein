@@ -55,7 +55,6 @@ export function SyncSettings() {
             </div>
             <div className="ctl">
               <Button
-                size="sm"
                 variant="secondary"
                 onClick={() =>
                   navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
@@ -154,10 +153,18 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
             <div className="s" role="status">
               <StateText status={status} />
             </div>
+            {status.state === "waiting_for_key" ? (
+              <div className="s">{t("status.waitingForKeyHint")}</div>
+            ) : null}
+            {status.waiting > 0 ? (
+              <div className="s">{t("waiting", { count: status.waiting })}</div>
+            ) : null}
+            {status.account_on === true && !status.memory_on ? (
+              <div className="s">{t("memoryOff")}</div>
+            ) : null}
           </div>
           <div className="ctl">
             <Button
-              size="sm"
               variant="secondary"
               disabled={busy || status.account_on !== true}
               onClick={() => void act(() => syncNow(part.client))}
@@ -166,15 +173,6 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
             </Button>
           </div>
         </div>
-        {status.state === "waiting_for_key" ? (
-          <p className="q-field-note">{t("status.waitingForKeyHint")}</p>
-        ) : null}
-        {status.waiting > 0 ? (
-          <p className="q-field-note">{t("waiting", { count: status.waiting })}</p>
-        ) : null}
-        {status.account_on === true && !status.memory_on ? (
-          <p className="q-field-note">{t("memoryOff")}</p>
-        ) : null}
         {status.this_fingerprint ? (
           <div className="q-field">
             <div className="lab">
@@ -193,22 +191,27 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
 
       {status.notices.length > 0 ? (
         <div className="q-group">
-          {status.notices.map((notice) => (
-            <p key={notice.seq} className="q-field-note">
-              {t("restored", { title: notice.title, computer: notice.computer })}
-            </p>
-          ))}
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => {
-              const last = status.notices[status.notices.length - 1];
-              if (last) void act(() => dismissNotices(part.client, last.seq));
-            }}
-          >
-            {t("dismiss")}
-          </Button>
+          <div className="q-field">
+            <div className="lab">
+              {status.notices.map((notice) => (
+                <div key={notice.seq} className="s">
+                  {t("restored", { title: notice.title, computer: notice.computer })}
+                </div>
+              ))}
+            </div>
+            <div className="ctl">
+              <Button
+                variant="secondary"
+                disabled={busy}
+                onClick={() => {
+                  const last = status.notices[status.notices.length - 1];
+                  if (last) void act(() => dismissNotices(part.client, last.seq));
+                }}
+              >
+                {t("dismiss")}
+              </Button>
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -242,7 +245,6 @@ export function ComputerSync({ part }: { part: SettingsComputer }) {
             </div>
             <div className="ctl">
               <Button
-                size="sm"
                 variant="secondary"
                 disabled={busy}
                 onClick={() =>
@@ -324,12 +326,12 @@ function TrustAsk({
           {ask.fingerprint}
         </div>
         {here ? (
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button disabled={busy} onClick={() => onDecide(true)}>
-              {t("trust.yes")}
-            </Button>
+          <div className="q-acts">
             <Button variant="secondary" disabled={busy} onClick={() => onDecide(false)}>
               {t("trust.no")}
+            </Button>
+            <Button disabled={busy} onClick={() => onDecide(true)}>
+              {t("trust.yes")}
             </Button>
           </div>
         ) : (

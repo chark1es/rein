@@ -4,6 +4,7 @@ import {
   CopyIcon,
   DownloadIcon,
   LoaderCircleIcon,
+  MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -33,6 +34,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import {
   Popover,
   PopoverContent,
@@ -543,31 +545,39 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
             />
             {agent.installed ? t("harnesses.acp.check") : t("harnesses.checkAgain")}
           </button>
-          <button
-            type="button"
-            className="q-btn secondary"
-            onClick={onEdit}
-            aria-label={t("harnesses.acp.editLabel", { name: agent.name })}
-          >
-            <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {t("common:edit")}
-          </button>
-          <button
-            type="button"
-            className="q-btn danger"
-            disabled={removing}
-            aria-label={t("harnesses.acp.removeLabel", { name: agent.name })}
-            onClick={() => {
-              setRemoving(true);
-              void harnesses.removeAcpAgent(agent.id).then((message) => {
-                setRemoving(false);
-                setError(message);
-              });
-            }}
-          >
-            <Trash2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {t("common:remove")}
-          </button>
+          <Menu>
+            <MenuTrigger
+              className="q-ibtn"
+              aria-label={t("proxy.keys.actions", { label: agent.name })}
+            >
+              <MoreHorizontalIcon className="q-icon" aria-hidden />
+            </MenuTrigger>
+            <MenuContent align="end" className="w-44">
+              <MenuItem
+                icon={<PencilIcon />}
+                aria-label={t("harnesses.acp.editLabel", { name: agent.name })}
+                onSelect={onEdit}
+              >
+                {t("common:edit")}
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                icon={<Trash2Icon />}
+                destructive
+                disabled={removing}
+                aria-label={t("harnesses.acp.removeLabel", { name: agent.name })}
+                onSelect={() => {
+                  setRemoving(true);
+                  void harnesses.removeAcpAgent(agent.id).then((message) => {
+                    setRemoving(false);
+                    setError(message);
+                  });
+                }}
+              >
+                {t("common:remove")}
+              </MenuItem>
+            </MenuContent>
+          </Menu>
         </div>
       </div>
       <AgentProbeLine id={agent.id} />
@@ -731,7 +741,10 @@ function AgentForm({
           <div className="t">{t("harnesses.acp.arguments")}</div>
           <div className="s">{t("harnesses.acp.argumentsHint")}</div>
         </div>
-        <div className="ctl" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+        <div
+          className="ctl q-ctl-list"
+          style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
+        >
           {form.args.map((argument, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: rows are ordered form fields, not keyed data
             <div key={index} className="q-acp-row">
@@ -747,7 +760,7 @@ function AgentForm({
               />
               <button
                 type="button"
-                className="q-btn secondary"
+                className="q-btn ghost danger"
                 aria-label={t("harnesses.acp.removeArgument", { row: index + 1 })}
                 onClick={() => patch({ args: form.args.filter((_, at) => at !== index) })}
               >
@@ -772,7 +785,10 @@ function AgentForm({
           <div className="t">{t("harnesses.acp.environment")}</div>
           <div className="s">{t("harnesses.acp.environmentHint")}</div>
         </div>
-        <div className="ctl" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+        <div
+          className="ctl q-ctl-list"
+          style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
+        >
           {form.env.map((row, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: rows are ordered form fields, not keyed data
             <div key={index} className="q-acp-row">
@@ -799,7 +815,7 @@ function AgentForm({
               />
               <button
                 type="button"
-                className="q-btn secondary"
+                className="q-btn ghost danger"
                 aria-label={t("harnesses.acp.removeEnv", { row: index + 1 })}
                 disabled={form.env.length === 1 && row.key === "" && row.value === ""}
                 onClick={() => patch({ env: form.env.filter((_, at) => at !== index) })}
@@ -848,13 +864,12 @@ function AgentForm({
         </div>
       </div>
 
-      {error ? (
-        <p className="q-harness-manual" style={{ color: "var(--danger)" }} role="alert">
-          {error}
-        </p>
-      ) : null}
-
-      <div className="flex justify-end gap-2 mt-3">
+      <div className="q-savebar">
+        {error ? (
+          <span className="note err" role="alert">
+            {error}
+          </span>
+        ) : null}
         <button type="button" className="q-btn ghost" onClick={onDone} disabled={saving}>
           {t("common:cancel")}
         </button>
@@ -892,7 +907,7 @@ function UpdateAllButton({
   return (
     <button
       type="button"
-      className="q-btn ghost"
+      className="q-btn secondary"
       disabled={running || disabled}
       aria-label={running ? t("harnesses.updating") : t("harnesses.updateAll")}
       title={formatList(
@@ -1048,17 +1063,16 @@ function OtherMachineGroup({
         <h2>{titled ? machine.name : t("harnesses.cliVersions")}</h2>
         {reachable ? (
           <div className="q-harness-head">
+            <RefreshButton
+              label={t("harnesses.checkAgain")}
+              disabled={entry.loading}
+              onRefresh={() => loadMachine(machine.id)}
+            />
             <UpdateAllButton
               updatable={updatable}
               running={entry.updatingAll}
               disabled={!entry.online}
               onClick={() => void updateAllOnMachine(machine.id)}
-            />
-            <RefreshButton
-              variant="ghost"
-              label={t("harnesses.checkAgain")}
-              disabled={entry.loading}
-              onRefresh={() => loadMachine(machine.id)}
             />
           </div>
         ) : null}
@@ -1274,7 +1288,6 @@ function ClientVersions({ computer }: { computer: string }) {
         <h2>{t("harnesses.cliVersions")}</h2>
         <div className="q-harness-head">
           <RefreshButton
-            variant="ghost"
             label={t("harnesses.checkAgain")}
             disabled={loading}
             onRefresh={() => harnesses.loadHarnessVersions()}
@@ -1321,18 +1334,17 @@ function FrontVersions({
       <div className="q-group-head">
         <h2>{t("harnesses.cliVersions")}</h2>
         <div className="q-harness-head">
+          {/* Always offered: a front that could not be read is asked afresh. */}
+          <RefreshButton
+            label={t("harnesses.checkAgain")}
+            disabled={front?.loading === true}
+            onRefresh={() => loadMachine(key)}
+          />
           <UpdateAllButton
             updatable={updatable}
             running={front?.updatingAll === true}
             disabled={!frontOnline || skip !== null}
             onClick={() => void updateAllOnMachine(key)}
-          />
-          {/* Always offered: a front that could not be read is asked afresh. */}
-          <RefreshButton
-            variant="ghost"
-            label={t("harnesses.checkAgain")}
-            disabled={front?.loading === true}
-            onRefresh={() => loadMachine(key)}
           />
         </div>
       </div>

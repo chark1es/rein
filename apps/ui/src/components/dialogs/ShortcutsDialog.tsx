@@ -118,69 +118,76 @@ export function ShortcutsDialog() {
           </DialogDescription>
         </DialogHeader>
 
-        <DialogBody className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
-          {COMMAND_GROUPS.map((group) => (
-            <section key={group} className="flex flex-col gap-1">
+        {/* Newspaper columns: the groups differ a lot in length, and a grid
+            would leave a hole beside each short one. */}
+        <DialogBody>
+          <div className="gap-x-6 sm:columns-2 [&>section]:mb-5 [&>section]:break-inside-avoid">
+            {COMMAND_GROUPS.map((group) => (
+              <section key={group} className="flex flex-col gap-1">
+                <h3 className="m-0 text-xs font-medium text-muted-foreground">
+                  {commandGroupName(group)}
+                </h3>
+                <dl className="m-0 divide-y divide-border">
+                  {COMMANDS.filter((command) => command.group === group).map((command) => {
+                    const label = commandName(command.id);
+                    return (
+                      <div key={command.id} className="flex h-8 items-center justify-between gap-2">
+                        <dt className="truncate text-sm text-fg-2" title={label}>
+                          {label}
+                        </dt>
+                        <dd className="m-0 shrink-0">
+                          <ShortcutCaps
+                            command={command.id}
+                            unset={t("settings:shortcuts.notSet")}
+                          />
+                        </dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+              </section>
+            ))}
+            <section className="flex flex-col gap-1">
               <h3 className="m-0 text-xs font-medium text-muted-foreground">
-                {commandGroupName(group)}
+                {t("shortcutsDialog.whileTyping")}
               </h3>
               <dl className="m-0 divide-y divide-border">
-                {COMMANDS.filter((command) => command.group === group).map((command) => {
-                  const label = commandName(command.id);
+                {TYPING.map(([key, keys]) => {
+                  const label = t(`shortcutsDialog.typing.${key}`);
                   return (
-                    <div key={command.id} className="flex h-8 items-center justify-between gap-2">
+                    <div key={key} className="flex h-8 items-center justify-between gap-2">
                       <dt className="truncate text-sm text-fg-2" title={label}>
                         {label}
                       </dt>
                       <dd className="m-0 shrink-0">
-                        <ShortcutCaps command={command.id} unset={t("settings:shortcuts.notSet")} />
+                        <KeyCaps value={keys.join(" ")} />
                       </dd>
                     </div>
                   );
                 })}
               </dl>
             </section>
-          ))}
-          <section className="flex flex-col gap-1">
-            <h3 className="m-0 text-xs font-medium text-muted-foreground">
-              {t("shortcutsDialog.whileTyping")}
-            </h3>
-            <dl className="m-0 divide-y divide-border">
-              {TYPING.map(([key, keys]) => {
-                const label = t(`shortcutsDialog.typing.${key}`);
-                return (
-                  <div key={key} className="flex h-8 items-center justify-between gap-2">
-                    <dt className="truncate text-sm text-fg-2" title={label}>
-                      {label}
-                    </dt>
-                    <dd className="m-0 shrink-0">
-                      <KeyCaps value={keys.join(" ")} />
-                    </dd>
+            {captureShortcut ? (
+              <section className="flex flex-col gap-1">
+                <h3 className="m-0 text-xs font-medium text-muted-foreground">
+                  {t("shortcutsDialog.everywhere")}
+                </h3>
+                <dl className="m-0 divide-y divide-border">
+                  <div>
+                    <div className="flex h-8 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-sm text-fg-2">
+                        {t("shortcutsDialog.captureWindow")}
+                      </dt>
+                      <dd className="m-0 min-w-0 truncate text-right text-sm">
+                        <CaptureShortcutValue state={captureShortcut} />
+                      </dd>
+                    </div>
+                    <CaptureShortcutNote state={captureShortcut} />
                   </div>
-                );
-              })}
-            </dl>
-          </section>
-          {captureShortcut ? (
-            <section className="flex flex-col gap-1">
-              <h3 className="m-0 text-xs font-medium text-muted-foreground">
-                {t("shortcutsDialog.everywhere")}
-              </h3>
-              <dl className="m-0 divide-y divide-border">
-                <div>
-                  <div className="flex h-8 items-center justify-between gap-2">
-                    <dt className="shrink-0 text-sm text-fg-2">
-                      {t("shortcutsDialog.captureWindow")}
-                    </dt>
-                    <dd className="m-0 min-w-0 truncate text-right text-sm">
-                      <CaptureShortcutValue state={captureShortcut} />
-                    </dd>
-                  </div>
-                  <CaptureShortcutNote state={captureShortcut} />
-                </div>
-              </dl>
-            </section>
-          ) : null}
+                </dl>
+              </section>
+            ) : null}
+          </div>
         </DialogBody>
       </DialogContent>
     </Dialog>

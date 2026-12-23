@@ -145,7 +145,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
             </p>
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="secondary" onClick={closeMoveThread}>
+            <Button type="button" variant="ghost" onClick={closeMoveThread}>
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={!target || busy}>
@@ -234,7 +234,7 @@ function AskSideForm({ id }: { id: string }) {
             ) : null}
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="secondary" onClick={closeSideChatAsk}>
+            <Button type="button" variant="ghost" onClick={closeSideChatAsk}>
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={nothingFinished || busy || !question.trim()}>

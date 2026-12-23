@@ -268,7 +268,7 @@ export function PreviewFrame({
             />
           </span>
           <span className="grow" />
-          <button type="button" className="q-btn secondary" onClick={dismiss}>
+          <button type="button" className="q-btn ghost" onClick={dismiss}>
             {t("common:cancel")}
           </button>
           <button type="button" className="q-btn primary" onClick={open}>

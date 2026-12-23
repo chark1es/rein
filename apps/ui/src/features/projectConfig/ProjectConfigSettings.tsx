@@ -1,6 +1,7 @@
 import "./projectConfig.css";
 
-import { useEffect, useState } from "react";
+import { ChevronRightIcon, FolderIcon } from "lucide-react";
+import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
@@ -138,6 +139,10 @@ function ProjectGroup({
   const view = entry?.view ?? null;
   const [branch, setBranch] = useState("");
   const [saving, setSaving] = useState(false);
+  const [open, setOpen] = useState(false);
+  // Fields mount on the first open and stay, so a folded draft survives.
+  const [mounted, setMounted] = useState(false);
+  const bodyId = useId();
   const savedBranch = view?.overrides.base_branch ?? "";
 
   useEffect(() => {
@@ -191,124 +196,148 @@ function ProjectGroup({
   const branchDirty = branch.trim() !== savedBranch;
 
   return (
-    <div className="q-group">
-      <div className="q-group-head">
-        <h2 className="flex min-w-0 items-center gap-2">
-          {view?.icon ? <img className="q-pc-icon" src={view.icon} alt="" /> : null}
-          <span className="truncate">{project.name}</span>
-        </h2>
-      </div>
-      <p className="desc q-mono" title={project.path} style={{ overflowWrap: "anywhere" }}>
-        {tildePath(project.path)}
-      </p>
-      {!view ? (
-        entry?.error ? (
-          <p className="q-muted">{entry.error.message}</p>
+    <div className="q-pc">
+      <h2>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={() => {
+            setMounted(true);
+            setOpen(!open);
+          }}
+        >
+          {view?.icon ? (
+            <img className="q-pc-icon" src={view.icon} alt="" />
+          ) : (
+            <FolderIcon className="q-icon q-faint" strokeWidth={1.5} aria-hidden />
+          )}
+          <span className="q-pc-main">
+            <span className="q-pc-name">{project.name}</span>
+            <span className="q-pc-dir q-mono" title={project.path}>
+              {tildePath(project.path)}
+            </span>
+          </span>
+          {view ? (
+            <TrustStatus view={view} />
+          ) : entry?.error ? (
+            <span className="q-pc-status danger">{entry.error.message}</span>
+          ) : null}
+          <ChevronRightIcon className="q-icon s14 q-disclosure-chev" aria-hidden />
+        </button>
+      </h2>
+      <div id={bodyId} className="q-pc-body" hidden={!open}>
+        {!mounted ? null : !view ? (
+          entry?.error ? (
+            <p className="q-muted">{entry.error.message}</p>
+          ) : (
+            <LoadingState label={t("common:loading")}>
+              <SkeletonFields rows={2} />
+            </LoadingState>
+          )
         ) : (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={2} />
-          </LoadingState>
-        )
-      ) : (
-        <>
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">rein.json</div>
-              <div className="s">
-                <TrustStatus view={view} />
+          <>
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">rein.json</div>
+                <div className="s">
+                  <TrustStatus view={view} />
+                </div>
               </div>
-            </div>
-            <div className="ctl gap-2" style={{ justifyContent: "flex-end" }}>
-              {/* Every approval this computer keeps, not only the current
+              <div className="ctl gap-2" style={{ justifyContent: "flex-end" }}>
+                {/* Every approval this computer keeps, not only the current
                   file's: an older content still runs in a worktree that has
                   it, so it can go even when the file changed or is gone. */}
-              {view.has_approvals ? (
-                <button
-                  type="button"
-                  className="q-btn secondary"
-                  onClick={() => void revokeProjectConfig(view, client)}
-                >
-                  {t("projectConfig.withdraw")}
-                </button>
-              ) : null}
-              {view.present ? (
-                <button
-                  type="button"
-                  className="q-btn secondary"
-                  onClick={() => openReview({ host: view.host, path: view.path, client, computer })}
-                >
-                  {t("projectConfig.review")}
-                </button>
-              ) : null}
+                {view.has_approvals ? (
+                  <button
+                    type="button"
+                    className="q-btn ghost"
+                    onClick={() => void revokeProjectConfig(view, client)}
+                  >
+                    {t("projectConfig.withdraw")}
+                  </button>
+                ) : null}
+                {view.present ? (
+                  <button
+                    type="button"
+                    className="q-btn secondary"
+                    onClick={() =>
+                      openReview({ host: view.host, path: view.path, client, computer })
+                    }
+                  >
+                    {t("projectConfig.review")}
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
-          {project.git ? (
-            <>
-              <div className="q-field">
-                <div className="lab">
-                  <label className="t" htmlFor={`${id}-branch`}>
-                    {t("projectConfig.baseBranch.label")}
-                  </label>
-                  <div className="s">
-                    {view.resolved.base_branch_source === "default"
-                      ? t("projectConfig.usesDefault", {
-                          value: t("projectConfig.baseBranch.remoteDefault"),
-                        })
-                      : t("projectConfig.uses", {
-                          value: view.resolved.base_branch ?? "",
-                          source: sourceWords(view.resolved.base_branch_source),
-                        })}
+            {project.git ? (
+              <>
+                <div className="q-field">
+                  <div className="lab">
+                    <label className="t" htmlFor={`${id}-branch`}>
+                      {t("projectConfig.baseBranch.label")}
+                    </label>
+                    <div className="s">
+                      {view.resolved.base_branch_source === "default"
+                        ? t("projectConfig.usesDefault", {
+                            value: t("projectConfig.baseBranch.remoteDefault"),
+                          })
+                        : t("projectConfig.uses", {
+                            value: view.resolved.base_branch ?? "",
+                            source: sourceWords(view.resolved.base_branch_source),
+                          })}
+                    </div>
                   </div>
-                </div>
-                <div className="ctl gap-2">
-                  <input
-                    id={`${id}-branch`}
-                    className="q-input q-mono"
-                    value={branch}
-                    placeholder={inheritedBranch}
-                    spellCheck={false}
-                    disabled={saving}
-                    onChange={(event) => setBranch(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && branchDirty) {
-                        void save({ base_branch: branch.trim() });
-                      }
-                    }}
-                  />
-                  {branchDirty ? (
-                    <button
-                      type="button"
-                      className="q-btn primary"
+                  <div className="ctl gap-2">
+                    <input
+                      id={`${id}-branch`}
+                      className="q-input q-mono"
+                      value={branch}
+                      placeholder={inheritedBranch}
+                      spellCheck={false}
                       disabled={saving}
-                      onClick={() => void save({ base_branch: branch.trim() })}
-                    >
-                      {t("common:save")}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              <div className="q-field">
-                <div className="lab">
-                  <div className="t" id={`${id}-submodules`}>
-                    {t("projectConfig.submodules.label")}
+                      onChange={(event) => setBranch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && branchDirty) {
+                          void save({ base_branch: branch.trim() });
+                        }
+                      }}
+                    />
+                    {branchDirty ? (
+                      <button
+                        type="button"
+                        className="q-btn primary"
+                        disabled={saving}
+                        onClick={() => void save({ base_branch: branch.trim() })}
+                      >
+                        {t("common:save")}
+                      </button>
+                    ) : null}
                   </div>
-                  <div className="s">{t("projectConfig.submodules.hint")}</div>
                 </div>
-                <div className="ctl">
-                  <ChipSelect<SubmoduleChoice>
-                    block
-                    label={t("projectConfig.submodules.label")}
-                    value={view.overrides.submodules ?? "inherit"}
-                    options={submoduleOptions}
-                    disabled={saving}
-                    onChange={(value) => void save({ submodules: value })}
-                  />
+                <div className="q-field">
+                  <div className="lab">
+                    <div className="t" id={`${id}-submodules`}>
+                      {t("projectConfig.submodules.label")}
+                    </div>
+                    <div className="s">{t("projectConfig.submodules.hint")}</div>
+                  </div>
+                  <div className="ctl">
+                    <ChipSelect<SubmoduleChoice>
+                      block
+                      label={t("projectConfig.submodules.label")}
+                      value={view.overrides.submodules ?? "inherit"}
+                      options={submoduleOptions}
+                      disabled={saving}
+                      onChange={(value) => void save({ submodules: value })}
+                    />
+                  </div>
                 </div>
-              </div>
-            </>
-          ) : null}
-        </>
-      )}
+              </>
+            ) : null}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -389,13 +418,15 @@ function ComputerProjects({ part }: { part: SettingsComputer }) {
   ) : projects.length === 0 ? (
     <p className="q-muted">{t("projectConfig.empty")}</p>
   ) : (
-    projects.map((project) => (
-      <ProjectGroup
-        key={project.id}
-        project={project}
-        client={part.client}
-        computer={part.computer.name}
-      />
-    ))
+    <div className="q-list q-pc-list">
+      {projects.map((project) => (
+        <ProjectGroup
+          key={project.id}
+          project={project}
+          client={part.client}
+          computer={part.computer.name}
+        />
+      ))}
+    </div>
   );
 }

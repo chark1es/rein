@@ -49,7 +49,14 @@ describe("the phone control scale", () => {
 
   it("makes fields 16 px text and 44 px tall on a phone", () => {
     const fields = code(phone);
-    expect(rule(fields, ".q-issue-title-input,\n  .q-ac-input.q-mono")).toMatch(/font-size: 16px/);
+    expect(rule(fields, ".q-fb-bar .q-input,\n  .q-ac-input.q-mono")).toMatch(/font-size: 16px/);
+    // Issues loads its own sheet, so its fields say the same there.
+    const issues = code(
+      readFileSync(new URL("../features/issues/issues.css", import.meta.url), "utf8"),
+    );
+    expect(
+      rule(issues, ".q-issue-notes,\n  .q-issue-title-input", issues.indexOf("max-width: 639px")),
+    ).toMatch(/font-size: 16px/);
     expect(fields).toMatch(/\.q-input,\n\s+\.q-input\.q-mono,/);
     expect(rule(fields, 'input.q-input:not([type="checkbox"], [type="radio"])')).toMatch(
       /height: 44px/,

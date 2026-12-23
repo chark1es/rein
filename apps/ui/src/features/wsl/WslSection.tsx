@@ -190,10 +190,11 @@ export function WslSection() {
       <div className="q-group-head">
         <h2>{t("wsl.heading")}</h2>
         <div className="q-harness-head">
+          <RefreshButton onRefresh={async () => (await refreshWslState())?.available === true} />
           {snapshot.available && hasInstallable ? (
             <button
               type="button"
-              className="q-btn primary sm"
+              className="q-btn secondary sm"
               disabled={busy || anyInstalling}
               onClick={() => void installAllWsl()}
             >
@@ -212,7 +213,6 @@ export function WslSection() {
               {t("wsl.updateAll")}
             </button>
           ) : null}
-          <RefreshButton onRefresh={async () => (await refreshWslState())?.available === true} />
         </div>
       </div>
       <p className="desc">{t("wsl.lead")}</p>

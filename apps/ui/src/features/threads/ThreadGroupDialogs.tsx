@@ -171,7 +171,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
             ) : null}
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="secondary" onClick={closeGroupDialog}>
+            <Button type="button" variant="ghost" onClick={closeGroupDialog}>
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={busy || !name}>
@@ -237,7 +237,7 @@ function RenameForm({ group }: { group: MergedGroup }) {
             />
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="secondary" onClick={closeGroupDialog}>
+            <Button type="button" variant="ghost" onClick={closeGroupDialog}>
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={busy || !name}>

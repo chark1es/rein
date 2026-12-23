@@ -1,3 +1,4 @@
+import "@/styles/settings.css";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -113,6 +114,7 @@ import {
   bindingFor,
   COMMAND_GROUPS,
   COMMANDS,
+  type CommandGroup,
   type CommandId,
   type CommandSpec,
   chordFromEvent,
@@ -194,9 +196,7 @@ function GeneralForm() {
       <h1>{t("general.title")}</h1>
       <p className="lead">{t("general.lead")}</p>
       <StartupSettings />
-      <AboutSettings />
-      <div className="q-group">
-        <h2>{t("general.welcome")}</h2>
+      <AboutSettings>
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("general.welcome")}</div>
@@ -212,9 +212,6 @@ function GeneralForm() {
             </button>
           </div>
         </div>
-      </div>
-      <div className="q-group">
-        <h2>{t("general.daemon")}</h2>
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("general.dataDirectory")}</div>
@@ -236,7 +233,7 @@ function GeneralForm() {
             </Tip>
           </div>
         </div>
-      </div>
+      </AboutSettings>
     </div>
   );
 }
@@ -428,7 +425,7 @@ export function StartupSettings() {
         </div>
       </div>
       {error ? (
-        <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+        <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
           {error}
         </p>
       ) : null}
@@ -796,19 +793,19 @@ function NotificationsForm() {
             </div>
           ))}
           {hostOffline.kind === "no-links" || hostOffline.kind === "relay-too-old" ? (
-            <p className="s q-muted">
+            <p className="q-field-note q-muted">
               {hostOffline.kind === "relay-too-old"
                 ? t("notifications.relayTooOld")
                 : t("notifications.noLinks")}
             </p>
           ) : null}
           {channel.kind === "browser" && pageUnavailable ? (
-            <p className="s q-muted" role="status">
+            <p className="q-field-note q-muted" role="status">
               {t("notifications.pageUnavailable")}
             </p>
           ) : null}
           {error ? (
-            <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+            <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
               {error}
             </p>
           ) : null}
@@ -845,9 +842,9 @@ function NotificationsForm() {
             />
           </div>
         </div>
-        <p className="s q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
+        <p className="q-field-note q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
         {agentAlerts.error ? (
-          <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+          <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
             {agentAlerts.error}
           </p>
         ) : null}
@@ -910,17 +907,17 @@ function NotificationsForm() {
               </div>
             ) : null}
             {liveShell && !deviceLiveUpdatesUsable(device) ? (
-              <p className="s q-muted">{t("notifications.liveUpdatesNeedDevice")}</p>
+              <p className="q-field-note q-muted">{t("notifications.liveUpdatesNeedDevice")}</p>
             ) : null}
             {device?.permission === "denied" ? (
-              <p className="s q-muted">{t("notifications.deviceBlocked")}</p>
+              <p className="q-field-note q-muted">{t("notifications.deviceBlocked")}</p>
             ) : null}
             {device?.available === false ? (
-              <p className="s q-muted">{t("notifications.buildCannotReceive")}</p>
+              <p className="q-field-note q-muted">{t("notifications.buildCannotReceive")}</p>
             ) : null}
-            {availabilityNote ? <p className="s q-muted">{availabilityNote}</p> : null}
+            {availabilityNote ? <p className="q-field-note q-muted">{availabilityNote}</p> : null}
             {device?.error ? (
-              <p className="s" role="alert" style={{ color: "var(--danger)" }}>
+              <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
                 {device.error}
               </p>
             ) : null}
@@ -1052,6 +1049,32 @@ function ShortcutRow({
   );
 }
 
+/**
+ * The groups in two columns of about one length: the longest group alone if
+ * it outweighs the rest. The split is fixed rather than CSS columns, which
+ * would move a group across while a row grows to take a new shortcut.
+ */
+const SHORTCUT_COLUMNS = (() => {
+  // A heading and the gap over it take about two rows.
+  const size = (group: CommandGroup) =>
+    COMMANDS.filter((command) => command.group === group).length + 2;
+  const longest = [...COMMAND_GROUPS].sort((a, b) => size(b) - size(a))[0];
+  const left: CommandGroup[] = [];
+  const right: CommandGroup[] = [];
+  let balance = longest ? size(longest) : 0;
+  for (const group of COMMAND_GROUPS) {
+    if (group === longest) right.push(group);
+    else if (balance > 0) {
+      left.push(group);
+      balance -= size(group);
+    } else {
+      right.push(group);
+      balance += size(group);
+    }
+  }
+  return [left, right];
+})();
+
 function ShortcutsForm() {
   useKeybindingsVersion();
   const { t } = useTranslation(["settings", "common"]);
@@ -1074,19 +1097,25 @@ function ShortcutsForm() {
           </div>
         ) : null}
       </div>
-      {COMMAND_GROUPS.map((group) => (
-        <div className="q-group" key={group}>
-          <h2>{commandGroupName(group)}</h2>
-          {COMMANDS.filter((command) => command.group === group).map((command) => (
-            <ShortcutRow
-              key={command.id}
-              command={command}
-              recording={recording === command.id}
-              onRecord={setRecording}
-            />
-          ))}
-        </div>
-      ))}
+      <div className="q-keys">
+        {SHORTCUT_COLUMNS.map((groups) => (
+          <div key={groups[0]}>
+            {groups.map((group) => (
+              <div className="q-group" key={group}>
+                <h2>{commandGroupName(group)}</h2>
+                {COMMANDS.filter((command) => command.group === group).map((command) => (
+                  <ShortcutRow
+                    key={command.id}
+                    command={command}
+                    recording={recording === command.id}
+                    onRecord={setRecording}
+                  />
+                ))}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

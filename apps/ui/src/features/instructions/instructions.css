@@ -57,6 +57,7 @@
 }
 .q-ins-callout .acts {
   display: flex;
+  justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
 }
@@ -149,6 +150,52 @@
   color: var(--fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* In Settings an instructions editor is one card: the project's switch, the
+   text, then its count and actions. */
+.q-form .q-ins-editor {
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+}
+.q-form .q-ins-editor:has(textarea:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-form:not(.q-welcome) .q-ins-editor > .q-field {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 11px 11px 0 0;
+  background: none;
+}
+.q-form .q-ins-editor textarea {
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 11px;
+  outline: none;
+  background: none;
+  box-shadow: none;
+}
+.q-form .q-ins-editor > .q-ins-meta {
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+}
+.q-form .q-ins-editor > .q-ins-note {
+  padding: 10px 16px;
+}
+.q-form .q-ins-editor > .q-ins-callout {
+  margin: 4px 12px 12px;
+}
+.q-form .q-ins-history li {
+  padding: 8px 16px;
+}
+.q-form .q-ins-history li:last-child {
+  border-bottom: 0;
+}
+.q-form .q-list > .q-ins-block:first-of-type {
+  border-top: 0;
 }
 
 /* The thread's chip under the composer, beside memory's (same shape). */

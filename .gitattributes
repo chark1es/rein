@@ -3,6 +3,11 @@
 # would then refuse every database an LF build created.
 *.sql text eol=lf
 
+# The desktop app embeds `apps/site/public/install.sh` and pipes it to `sh`
+# inside each WSL distribution. A CRLF checkout would ship `set -eu\r`, which
+# dash refuses ("set: Illegal option -").
+*.sh text eol=lf
+
 # ts-rs writes the generated bindings with a space after each `{` and `,` that
 # precedes a doc comment, so their lines end in whitespace. They are rewritten
 # by `scripts/check-bindings.sh`, never by hand: whitespace checks skip them.

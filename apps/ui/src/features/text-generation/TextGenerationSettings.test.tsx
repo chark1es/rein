@@ -207,6 +207,18 @@ describe("the coding-agent choice", () => {
   });
 });
 
+/** The section's heading holds the button; the form is mounted only while open. */
+function OpenedFromHeading() {
+  const [open, setOpen] = useState(false);
+  return open ? (
+    <AddGenerator onClose={() => setOpen(false)} />
+  ) : (
+    <button type="button" onClick={() => setOpen(true)}>
+      Add generator
+    </button>
+  );
+}
+
 describe("the add-generator form", () => {
   beforeEach(() => {
     resetComputerStoresForTests();
@@ -224,7 +236,7 @@ describe("the add-generator form", () => {
           slice: () => undefined,
         }}
       >
-        <AddGenerator />
+        <OpenedFromHeading />
       </TextGenerationScope>,
     );
     fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
@@ -243,7 +255,7 @@ describe("the add-generator form", () => {
   }
 
   it("forgets the key, the fields and the errors on Cancel", () => {
-    render(<AddGenerator />);
+    render(<OpenedFromHeading />);
     fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save generator" }));
     expect(screen.getAllByRole("alert").length).toBeGreaterThan(0);
@@ -265,7 +277,7 @@ describe("the add-generator form", () => {
 
   it("forgets the key and a failed save's error on Cancel", async () => {
     mocks.request.mockRejectedValue(new Error("the daemon refused the generator"));
-    render(<AddGenerator />);
+    render(<OpenedFromHeading />);
     fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
     fill("Local", "https://example.com/v1", "tiny-model", ["not", "a", "real", "key"].join("-"));
     fireEvent.click(screen.getByRole("button", { name: "Save generator" }));
@@ -289,7 +301,7 @@ describe("the add-generator form", () => {
         has_api_key: true,
       },
     });
-    render(<AddGenerator />);
+    render(<OpenedFromHeading />);
     fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
     fill("Local", "https://example.com/v1", "tiny-model", ["not", "a", "real", "key"].join("-"));
     fireEvent.click(screen.getByRole("button", { name: "Save generator" }));
@@ -323,7 +335,7 @@ describe("the add-generator form", () => {
           slice: () => undefined,
         }}
       >
-        <AddGenerator />
+        <OpenedFromHeading />
       </TextGenerationScope>,
     );
     fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));

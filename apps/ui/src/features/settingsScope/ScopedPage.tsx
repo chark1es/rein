@@ -1,4 +1,5 @@
-import { createContext, type ReactNode, useContext } from "react";
+import { ChevronRightIcon } from "lucide-react";
+import { createContext, type ReactNode, useContext, useId, useState } from "react";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import type { ReinClient } from "@/lib/client/client";
@@ -49,8 +50,8 @@ export function useSettingsComputer(): SettingsComputer | null {
 
 /**
  * A computer's own contents (its harnesses, schedules, secrets, projects),
- * under the scope: grouped by computer under All computers, one section per
- * connected computer headed by its face and name, each reading and writing
+ * under the scope: grouped by computer under All computers, one foldable
+ * section per connected computer headed by its face and name, each reading and writing
  * its own computer; just the chosen computer's otherwise. Each section is
  * its own subtree, so nothing it holds carries to another computer.
  */
@@ -79,24 +80,57 @@ export function EachComputer({
   return (
     <>
       {parts.map((part) => (
-        <section
-          key={part.computer.key}
-          className="q-scope-section"
-          aria-label={part.computer.name}
-        >
-          <h3 className="q-scope-section-h">
-            <EntityAvatar
-              seed={machineSeed(part.computer.seed)}
-              kind="machine"
-              label={part.computer.name}
-              size={18}
-            />
-            <span className="truncate">{part.computer.name}</span>
-          </h3>
-          <ComputerContext.Provider value={part}>{children(part)}</ComputerContext.Provider>
-        </section>
+        <ComputerSection key={part.computer.key} part={part}>
+          {children}
+        </ComputerSection>
       ))}
     </>
+  );
+}
+
+/**
+ * One computer's row under All computers: its face and name, folding its
+ * contents. The computer in front starts open, the others folded. Contents
+ * mount on the first open and stay mounted, so a folded draft survives.
+ */
+function ComputerSection({
+  part,
+  children,
+}: {
+  part: SettingsComputer;
+  children: (computer: SettingsComputer) => ReactNode;
+}) {
+  const id = useId();
+  // Until the person folds or opens it, it follows which computer is in front.
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const open = chosen ?? part.computer.front;
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  return (
+    <section className="q-scope-section" aria-label={part.computer.name}>
+      <h3 className="q-scope-section-h">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={id}
+          onClick={() => setChosen(!open)}
+        >
+          <EntityAvatar
+            seed={machineSeed(part.computer.seed)}
+            kind="machine"
+            label={part.computer.name}
+            size={18}
+          />
+          <span className="truncate">{part.computer.name}</span>
+          <ChevronRightIcon className="q-icon s14 q-disclosure-chev" aria-hidden />
+        </button>
+      </h3>
+      <div id={id} className="q-scope-section-body" hidden={!open}>
+        {mounted || open ? (
+          <ComputerContext.Provider value={part}>{children(part)}</ComputerContext.Provider>
+        ) : null}
+      </div>
+    </section>
   );
 }
 

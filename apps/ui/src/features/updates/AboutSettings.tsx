@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { OtherMachinesField } from "@/features/hostUpdates/HostUpdates";
@@ -74,7 +75,8 @@ export function aboutStatus(
 }
 
 /** Settings → General → About: version, update state and the auto-check toggle. */
-export function AboutSettings() {
+/** `children` are more rows for the end of its card. */
+export function AboutSettings({ children }: { children?: ReactNode }) {
   const { t } = useTranslation(["settings", "common", "shell"]);
   const supported = useAppUpdate((view) => view.supported);
   const update = useAppUpdate((view) => view.update);
@@ -113,6 +115,7 @@ export function AboutSettings() {
         </div>
         {/* The phone and the web update other machines too (ADR-095). */}
         <OtherMachinesField desktop={false} />
+        {children}
       </div>
     );
   }
@@ -210,6 +213,7 @@ export function AboutSettings() {
         </div>
       </div>
       <OtherMachinesField desktop />
+      {children}
     </div>
   );
 }

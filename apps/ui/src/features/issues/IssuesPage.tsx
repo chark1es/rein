@@ -1,3 +1,4 @@
+import "./issues.css";
 import {
   CircleDotIcon,
   ExternalLinkIcon,
@@ -10,7 +11,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
+import { PhoneBackButton, PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import {
   Menu,
@@ -211,6 +212,10 @@ export function IssuesPage() {
     row: IssueRow;
     capabilities: ForgeIssueCapabilities;
   } | null>(null);
+  // A phone shows the list or the issue, one screen at a time. Both stay
+  // mounted, so going back keeps the list's place and a comment draft.
+  const [reading, setReading] = useState(false);
+  const onIssue = isPhone && reading && selected !== null;
   const [linked, setLinked] = useState<Set<string>>(new Set());
   const [refresh, setRefresh] = useState(0);
   // Bumped whenever the query changes, so a page that arrives late for a
@@ -702,7 +707,10 @@ export function IssuesPage() {
     <Menu>
       {/* On a phone, Projects is an icon in the nav bar, so the filters
           keep the whole width. */}
-      <MenuTrigger className={isPhone ? "navbtn" : "q-btn ghost"} aria-label={t("projects.label")}>
+      <MenuTrigger
+        className={isPhone ? "navbtn" : "q-btn ghost q-inline-end"}
+        aria-label={t("projects.label")}
+      >
         {isPhone ? (
           <FolderIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
         ) : (
@@ -755,8 +763,15 @@ export function IssuesPage() {
 
   return (
     <main className="q-main" aria-label={t("title")}>
-      {isPhone ? <PhoneLargeTitle title={t("title")} actions={projectsMenu} /> : null}
-      <header className="q-page-head q-issues-head">
+      {onIssue ? (
+        <div className="q-ph-nav">
+          <PhoneBackButton label={t("title")} onClick={() => setReading(false)} />
+          <span />
+        </div>
+      ) : isPhone ? (
+        <PhoneLargeTitle title={t("title")} actions={projectsMenu} />
+      ) : null}
+      <header className="q-page-head q-issues-head" hidden={onIssue}>
         {isPhone ? null : <h1>{t("title")}</h1>}
         <form
           className="q-issues-search"
@@ -815,7 +830,11 @@ export function IssuesPage() {
       <div className="q-issues-body">
         {/* Busy only while shown rows refresh; the first load is its own
             loading region, whose announcement an aria-busy ancestor would hold. */}
-        <div className="q-issues-list" aria-busy={(loading && groups.length > 0) || undefined}>
+        <div
+          className="q-issues-list"
+          hidden={onIssue}
+          aria-busy={(loading && groups.length > 0) || undefined}
+        >
           {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
           {accountsError ? (
             <div className="q-issues-note q-danger" role="alert">
@@ -876,7 +895,10 @@ export function IssuesPage() {
                   type="button"
                   className="q-issue-row"
                   aria-current={selected?.row.key === row.key ? "true" : undefined}
-                  onClick={() => setSelected({ row, capabilities: group.capabilities })}
+                  onClick={() => {
+                    setSelected({ row, capabilities: group.capabilities });
+                    setReading(true);
+                  }}
                 >
                   <CircleDotIcon
                     className={row.state === "closed" ? "q-icon s14 q-faint" : "q-icon s14 q-ok"}
@@ -885,11 +907,11 @@ export function IssuesPage() {
                   />
                   <span className="q-issue-num">{row.number}</span>
                   <span className="q-issue-title">{row.title}</span>
-                  {row.repository ? <span className="q-issue-repo">{row.repository}</span> : null}
-                  {row.assignees.length > 0 ? (
-                    <span className="q-issue-meta">{row.assignees[0]}</span>
-                  ) : null}
-                  <span className="q-issue-meta">{relativeIssueAge(row.updatedAt)}</span>
+                  <span className="q-issue-metas">
+                    {row.repository ? <span>{row.repository}</span> : null}
+                    {row.assignees.length > 0 ? <span>{row.assignees[0]}</span> : null}
+                    <span>{relativeIssueAge(row.updatedAt)}</span>
+                  </span>
                 </button>
               ))}
               {group.loading ? (
@@ -909,7 +931,7 @@ export function IssuesPage() {
             </section>
           ))}
         </div>
-        <div className="q-issues-detail">
+        <div className="q-issues-detail" hidden={isPhone && !onIssue}>
           {selected ? (
             <IssueDetail
               // The pane stays mounted for the same issue and account, so a
@@ -971,13 +993,15 @@ function IssueRowsSkeleton({ rows }: { rows: number }) {
   return (
     <>
       {ISSUE_TITLE_WIDTHS.slice(0, rows).map((width) => (
-        <div key={width} className="q-issue-row q-issue-row-skel">
+        <div key={width} className="q-issue-row">
           <Skeleton shape="circle" width={14} height={14} />
           <Skeleton width={26} height={9} />
           <span className="q-issue-title">
             <Skeleton width={width} height={10} />
           </span>
-          <Skeleton width={32} height={9} />
+          <span className="q-issue-metas">
+            <Skeleton width={32} height={9} />
+          </span>
         </div>
       ))}
     </>

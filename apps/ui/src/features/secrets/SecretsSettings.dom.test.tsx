@@ -112,7 +112,7 @@ describe("Settings → Secrets (ADR-151)", () => {
     expect(await screen.findByText("Not installed", {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Install the 1Password CLI" })).toBeTruthy();
     expect(screen.queryByText(/Signed in/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Check again/ }));
     await waitFor(() => expect(daemon.requests).toHaveLength(2));
   });
 

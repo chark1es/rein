@@ -549,7 +549,7 @@ export function UsagePricesDialog({
           )}
         </DialogBody>
         <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {editable ? t("prices.cancel") : t("prices.close")}
           </Button>
           {editable ? (

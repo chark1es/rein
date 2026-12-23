@@ -184,10 +184,18 @@ function Row({ computer }: { computer: SshComputer }) {
           </>
         ) : (
           <>
+            <button
+              type="button"
+              className="q-btn ghost danger sm"
+              disabled={busy}
+              onClick={() => setConfirming(true)}
+            >
+              {t("settings.remove")}
+            </button>
             {typeof computer.forward === "object" ? (
               <button
                 type="button"
-                className="q-btn ghost sm"
+                className="q-btn secondary sm"
                 onClick={() => void sshShell()?.reconnect(computer.id)}
               >
                 {t("settings.reconnect")}
@@ -196,21 +204,13 @@ function Row({ computer }: { computer: SshComputer }) {
             {status.refused ? (
               <button
                 type="button"
-                className="q-btn ghost sm"
+                className="q-btn secondary sm"
                 disabled={busy}
                 onClick={() => void again()}
               >
                 {t("settings.pairAgain")}
               </button>
             ) : null}
-            <button
-              type="button"
-              className="q-btn ghost sm"
-              disabled={busy}
-              onClick={() => setConfirming(true)}
-            >
-              {t("settings.remove")}
-            </button>
           </>
         )}
       </div>

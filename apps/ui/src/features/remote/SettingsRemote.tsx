@@ -227,7 +227,6 @@ export function MachineRows({
       <div className="q-group-head">
         <h2>{t("hosts.machines")}</h2>
         <div className="q-harness-head">
-          <UpdateAllButton list={fleet} target={target} />
           <RefreshButton
             onRefresh={async () => {
               const ok = await refresh();
@@ -236,9 +235,10 @@ export function MachineRows({
               return ok;
             }}
           />
+          <UpdateAllButton list={fleet} target={target} />
         </div>
       </div>
-      <table className="q-tbl q-tbl-pairs">
+      <table className="q-tbl q-tbl-pairs q-tbl-wide">
         <thead>
           <tr>
             <th>{t("hosts.table.machine")}</th>
@@ -265,6 +265,28 @@ export function MachineRows({
             const online = ownConnection ? ownConnection.status === "online" : machine.online;
             const asleep = !online && presenceOf(app, key) === "asleep";
             const main = mainHost(machine);
+            // A labelled button on the phone, where a bare pencil reads as
+            // decoration beside "This computer"; the desktop's table keeps the
+            // quiet icon, last in its cell so the pencils share one column.
+            const rename = (
+              <button
+                key="rename"
+                type="button"
+                className={isPhone ? "q-btn ghost q-host-rename" : "q-ibtn q-host-rename"}
+                aria-label={t("hosts.rename.button", { name: machine.name })}
+                title={isPhone ? undefined : t("hosts.rename.button", { name: machine.name })}
+                onClick={() =>
+                  setRenaming({
+                    key: own !== null ? key : null,
+                    machineId: machine.id,
+                    name: machine.name,
+                  })
+                }
+              >
+                <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {isPhone ? <span aria-hidden>{t("hosts.rename.label")}</span> : null}
+              </button>
+            );
             const rows = [
               <tr
                 key={machine.id}
@@ -324,25 +346,7 @@ export function MachineRows({
                 </td>
                 <td className="r">
                   <span className="q-tbl-actions">
-                    {/* A labelled button on the phone, where a bare pencil
-                        reads as decoration beside "This computer"; the
-                        desktop's table keeps the quiet icon. */}
-                    <button
-                      type="button"
-                      className={isPhone ? "q-btn ghost q-host-rename" : "q-ibtn q-host-rename"}
-                      aria-label={t("hosts.rename.button", { name: machine.name })}
-                      title={isPhone ? undefined : t("hosts.rename.button", { name: machine.name })}
-                      onClick={() =>
-                        setRenaming({
-                          key: own !== null ? key : null,
-                          machineId: machine.id,
-                          name: machine.name,
-                        })
-                      }
-                    >
-                      <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                      {isPhone ? <span aria-hidden>{t("hosts.rename.label")}</span> : null}
-                    </button>
+                    {isPhone ? rename : null}
                     {isPhone && facts && on ? (
                       <HostVersionAction machine={facts} target={target} />
                     ) : null}
@@ -359,7 +363,7 @@ export function MachineRows({
                     ) : own !== null || active ? (
                       <button
                         type="button"
-                        className="q-btn ghost"
+                        className="q-btn ghost danger"
                         onClick={() => removeMachine(machine.id)}
                       >
                         {t("hosts.removeHere")}
@@ -377,6 +381,7 @@ export function MachineRows({
                         {t("hosts.connect")}
                       </button>
                     )}
+                    {isPhone ? null : rename}
                   </span>
                 </td>
                 <td className="r pr-0">
@@ -642,7 +647,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
         <LoadingAnnouncement label={t("hosts.loadingHosts")} />
       ) : null}
       <table
-        className="q-tbl mb-9"
+        className="q-tbl q-tbl-wide mb-9"
         aria-busy={(rows.length === 0 && phase === "loading") || undefined}
       >
         <thead>
@@ -750,7 +755,18 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       {isSignedIn ? <PairedDevicesGroup /> : null}
 
       <div className="q-group">
-        <h2>{t("hosts.table.connection")}</h2>
+        <div className="q-group-head">
+          <h2>{t("hosts.table.connection")}</h2>
+          <RefreshButton
+            onRefresh={async () => {
+              const [latency, relayOk] = await Promise.all([
+                getClient().measureLatency(),
+                refresh(),
+              ]);
+              return latency !== null && relayOk;
+            }}
+          />
+        </div>
         {noComputer ? null : (
           <RelayLinkRow
             now={now}
@@ -779,15 +795,6 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
             ) : (
               <Health tone="danger">{t("hosts.offline")}</Health>
             )}
-            <RefreshButton
-              onRefresh={async () => {
-                const [latency, relayOk] = await Promise.all([
-                  getClient().measureLatency(),
-                  refresh(),
-                ]);
-                return latency !== null && relayOk;
-              }}
-            />
           </div>
         </div>
       </div>
@@ -982,6 +989,17 @@ export function DeviceRow({
             <>
               <button
                 type="button"
+                className="q-btn ghost danger"
+                disabled={busy}
+                onClick={(event) => {
+                  restoreFocus.current = rememberNeighbours(event.currentTarget);
+                  setConfirming(true);
+                }}
+              >
+                {current ? t("devices.signOut") : t("common:revoke")}
+              </button>
+              <button
+                type="button"
                 className="q-ibtn"
                 ref={renameButton}
                 aria-label={t("devices.rename", { name: device.name })}
@@ -992,17 +1010,6 @@ export function DeviceRow({
                 }}
               >
                 <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="q-btn danger"
-                disabled={busy}
-                onClick={(event) => {
-                  restoreFocus.current = rememberNeighbours(event.currentTarget);
-                  setConfirming(true);
-                }}
-              >
-                {current ? t("devices.signOut") : t("common:revoke")}
               </button>
             </>
           )}
@@ -1137,15 +1144,7 @@ function PairingConfirmations() {
           <div className="q-faint" style={{ fontSize: 12 }}>
             {t("devices.pairing.compare")}
           </div>
-          <div className="flex gap-2 mt-2.5">
-            <button
-              type="button"
-              className="q-btn primary"
-              data-testid="confirm-pairing"
-              onClick={() => void decidePairing(entry.device_id, true)}
-            >
-              {t("devices.pairing.confirm")}
-            </button>
+          <div className="q-acts">
             <button
               type="button"
               className="q-btn danger"
@@ -1153,6 +1152,14 @@ function PairingConfirmations() {
               onClick={() => void decidePairing(entry.device_id, false)}
             >
               {t("devices.pairing.reject")}
+            </button>
+            <button
+              type="button"
+              className="q-btn primary"
+              data-testid="confirm-pairing"
+              onClick={() => void decidePairing(entry.device_id, true)}
+            >
+              {t("devices.pairing.confirm")}
             </button>
           </div>
         </fieldset>
@@ -1235,26 +1242,26 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="q-group" id="pair-device">
-      <h2>
-        {t("hosts.pairThroughRelay")} <span className="grow" />
-        {pairing ? (
-          <span className="q-faint q-num" style={{ fontSize: 12, fontWeight: 400 }}>
-            <Trans
-              t={t}
-              i18nKey="devices.pairing.expiresIn"
-              values={{ time: remainingText }}
-              components={{ countdown: <span data-countdown="pair" /> }}
-            />
-          </span>
-        ) : null}
-        <button type="button" className="q-btn secondary ml-2" onClick={onClose}>
-          {t("common:done")}
-        </button>
-      </h2>
-      {/* Cancels the heading's bottom margin: the heading row is as tall as its
-          Done button, so the rule already sits a normal gap below the words. */}
-      <div className="-mt-1">
-        <div className="q-field" style={{ borderTop: "1px solid var(--line)" }}>
+      <div className="q-group-head">
+        <h2>{t("hosts.pairThroughRelay")}</h2>
+        <div className="q-harness-head">
+          {pairing ? (
+            <span className="q-faint q-num" style={{ fontSize: 12 }}>
+              <Trans
+                t={t}
+                i18nKey="devices.pairing.expiresIn"
+                values={{ time: remainingText }}
+                components={{ countdown: <span data-countdown="pair" /> }}
+              />
+            </span>
+          ) : null}
+          <button type="button" className="q-btn ghost" onClick={onClose}>
+            {t("common:done")}
+          </button>
+        </div>
+      </div>
+      <div>
+        <div className="q-field">
           <div className="lab">
             <div className="t">{t("hosts.table.machine")}</div>
             <div className="s">{t("devices.pairing.machineHint")}</div>

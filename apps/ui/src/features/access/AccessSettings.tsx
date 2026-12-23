@@ -82,7 +82,7 @@ function AgentRow({
   const { t } = useTranslation(["settings", "common"]);
   return (
     <div className="q-field">
-      <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
+      <div className="lab">
         <div className="t" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
           {agent.name}
         </div>
@@ -100,10 +100,10 @@ function AgentRow({
           </span>
         </div>
       </div>
-      <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+      <div className="ctl">
         <button
           type="button"
-          className="q-btn secondary"
+          className="q-btn ghost danger"
           disabled={busy}
           onClick={onRevoke}
           aria-label={t("access.revokeLabel", { name: agent.name })}
@@ -127,8 +127,8 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
   const [level, setLevel] = useState<OutsideAgentLevel | null>(null);
   const busy = store.useAccess((state) => Boolean(state.pending[signIn.request_id]));
   return (
-    <div className="q-field" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
-      <div className="lab" style={{ width: "auto" }}>
+    <div className="q-field q-field-block">
+      <div className="lab">
         <div className="t">{t("access.wantsToConnect", { name: signIn.client_name })}</div>
         <div className="s">
           <Trans
@@ -139,7 +139,11 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
           />
         </div>
       </div>
-      <div role="radiogroup" aria-label={t("access.mayDo", { name: signIn.client_name })}>
+      <div
+        role="radiogroup"
+        className="my-2"
+        aria-label={t("access.mayDo", { name: signIn.client_name })}
+      >
         {LEVELS.map((entry) => (
           <label key={entry} className="q-resolve-opt">
             <input
@@ -276,14 +280,18 @@ export function PreviewTunnelSetting() {
   return (
     <div className="q-group">
       <h2>{t("access.previewTunnel.title")}</h2>
-      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
+      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12, textWrap: "pretty" }}>
         {t("access.previewTunnel.hint")}
       </p>
       <div className="q-field">
         <div className="lab" style={{ flex: 1 }}>
-          <div className="t">{t("access.previewTunnel.label")}</div>
-          <div className="s">
-            {mixed ? "" : enabled ? t("access.previewTunnel.on") : t("access.previewTunnel.off")}
+          {/* The heading already names it; the row says how it stands. */}
+          <div>
+            {mixed
+              ? t("access.previewTunnel.label")
+              : enabled
+                ? t("access.previewTunnel.on")
+                : t("access.previewTunnel.off")}
           </div>
           {setting && !scoped.canEdit ? (
             <div className="q-faint" style={{ fontSize: 12 }}>
@@ -347,7 +355,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
             {t("access.outsideAgentsHint")}
           </p>
           <div className="q-field">
-            <div className="lab" style={{ flex: 1, minWidth: 0 }}>
+            <div className="lab">
               <div className="t">{t("access.mcpUrl")}</div>
               <div className="s">
                 <span className="q-mono" style={{ wordBreak: "break-all" }}>
@@ -355,7 +363,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
                 </span>
               </div>
             </div>
-            <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+            <div className="ctl">
               {remote ? null : <CopyButton value={mcpUrl} label={t("access.copyMcpUrlLabel")} />}
             </div>
           </div>

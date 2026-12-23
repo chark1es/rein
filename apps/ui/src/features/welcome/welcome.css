@@ -1,0 +1,215 @@
+/*
+ * The Welcome page (ADR-116): agents, the phone, projects. One narrow column
+ * of settings' cards; a running step opens its detail under its row. Loaded
+ * with the page, not at startup.
+ */
+.q-form.q-welcome {
+  max-width: 48rem;
+}
+.q-welcome .q-group {
+  margin-bottom: 32px;
+}
+.q-welcome-agents,
+.q-welcome-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+}
+.q-welcome-agents > * + *,
+.q-welcome-card > * + * {
+  border-top: 1px solid var(--line);
+}
+.q-welcome .q-welcome-agents .q-field,
+.q-welcome .q-welcome-account > .q-field {
+  padding-inline: 16px;
+  border-bottom: 0;
+}
+.q-welcome .q-welcome-agents .q-field:first-of-type,
+.q-welcome .q-welcome-account .q-field:first-of-type {
+  border-top: 0;
+}
+.q-welcome-ok {
+  display: inline-flex;
+  color: var(--ok);
+}
+.q-welcome-detail {
+  display: grid;
+  gap: 8px;
+  padding: 0 16px 14px;
+  min-width: 0;
+}
+.q-welcome-runs {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-welcome-runs > code {
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-welcome-log {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: calc(6 * 18px + 16px);
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-welcome-prompt {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+}
+.q-welcome-code {
+  display: grid;
+  gap: 4px;
+}
+.q-welcome-code-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-welcome-code-row > code {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.q-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.q-welcome-paste {
+  display: grid;
+  gap: 6px;
+}
+.q-welcome-paste-row {
+  display: flex;
+  gap: 8px;
+}
+.q-welcome .q-welcome-paste-row > .q-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.q-welcome-note {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-welcome-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.q-welcome-phone {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px;
+}
+.q-welcome .q-welcome-phone > svg {
+  flex: none;
+  border-radius: 8px;
+}
+.q-welcome-phone-text {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-welcome .q-welcome-phone-text p {
+  margin: 0;
+}
+.q-welcome .q-welcome-phone-text strong {
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-welcome .q-welcome-phone-text .q-icon {
+  vertical-align: -2px;
+  color: var(--fg-3);
+}
+.q-welcome .q-welcome-phone-text .q-link {
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.q-welcome-account {
+  display: grid;
+}
+.q-welcome-account > :not(.q-field) {
+  margin-inline: 16px;
+}
+.q-welcome .q-welcome-account > .q-group {
+  margin-block: 0;
+}
+.q-welcome .q-welcome-account > .q-group > .q-field:last-child {
+  border-bottom: 0;
+}
+.q-welcome-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 8px;
+}
+@media (max-width: 639px) {
+  /* 16px, or iOS zooms the page when the field takes focus. */
+  .q-welcome .q-welcome-paste-row > .q-input {
+    font-size: 16px;
+  }
+  .q-welcome-phone {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .q-welcome-foot .q-btn,
+  .q-welcome-actions .q-btn.primary {
+    min-height: 44px;
+  }
+  .q-welcome-foot .q-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+/* On a phone the person is holding the screen the QR would be on. */
+@media (max-width: 639px) {
+  .q-welcome .q-welcome-phone > svg {
+    display: none;
+  }
+}
+.q-welcome-account > .q-welcome-runs {
+  margin-top: 14px;
+}
+/* A row's one action stays on the agent's line when the page is narrow, at
+   the trailing edge, as in Settings. */
+@container (max-width: 36rem) {
+  .q-form.q-welcome .q-welcome-agents .q-field:has(> .lab + .ctl) {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    & > .lab {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+    & > .ctl {
+      flex: none;
+      width: auto;
+      margin: 0;
+    }
+  }
+}

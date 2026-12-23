@@ -448,30 +448,51 @@ async fn fetch_management_config(
 
 /// The proxy's management config, from `/v0` or `/v8`, when `key` opens it.
 pub(crate) async fn read_management_config(http: &Client, key: &str, base: &str) -> Option<Value> {
-    // Both management generations are asked at once; the older path wins
-    // when both answer, matching the previous sequential preference.
-    let v0_url = format!("{base}/v0/management/config");
-    let v8_url = format!("{base}/v8/management/config");
-    let (v0, v8) = tokio::join!(
-        management_config(http, key, &v0_url),
-        management_config(http, key, &v8_url),
-    );
-    v0.or(v8)
+    // The older path first; the newer one only when the key was not refused.
+    // The proxy locks an address out after five refused tries, so a wrong key
+    // is never sent twice for one read.
+    match management_config(http, key, &format!("{base}/v0/management/config")).await {
+        ConfigRead::Found(value) => Some(value),
+        ConfigRead::Refused => None,
+        ConfigRead::Missing => {
+            match management_config(http, key, &format!("{base}/v8/management/config")).await {
+                ConfigRead::Found(value) => Some(value),
+                ConfigRead::Refused | ConfigRead::Missing => None,
+            }
+        }
+    }
 }
 
-async fn management_config(http: &Client, key: &str, url: &str) -> Option<Value> {
-    let response = http
+enum ConfigRead {
+    Found(Value),
+    /// The proxy refused the key.
+    Refused,
+    Missing,
+}
+
+async fn management_config(http: &Client, key: &str, url: &str) -> ConfigRead {
+    let Ok(response) = http
         .get(url)
         .timeout(MODEL_TIMEOUT)
         .header(AUTHORIZATION, bearer(key))
         .send()
         .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+    else {
+        return ConfigRead::Missing;
+    };
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return ConfigRead::Refused;
     }
-    let value = response.json::<Value>().await.ok()?;
-    value.is_object().then_some(value)
+    if !response.status().is_success() {
+        return ConfigRead::Missing;
+    }
+    match response.json::<Value>().await {
+        Ok(value) if value.is_object() => ConfigRead::Found(value),
+        _ => ConfigRead::Missing,
+    }
 }
 
 fn merge_aliases(

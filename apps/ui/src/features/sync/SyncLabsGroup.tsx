@@ -24,8 +24,7 @@ export function SyncLabsGroup() {
     void loadVaultSwitch();
   }, []);
   return (
-    <div className="q-group">
-      <h2>{t("labs.vaultGroup")}</h2>
+    <div className="q-lab">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("labs.vaultSync")}</div>

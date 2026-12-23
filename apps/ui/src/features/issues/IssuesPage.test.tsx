@@ -539,6 +539,37 @@ async function openIssue() {
   await screen.findByLabelText("Issue title");
 }
 
+describe("Issues on a phone", () => {
+  const original = window.matchMedia;
+  beforeEach(() => {
+    window.matchMedia = ((query: string) => ({
+      matches: /max-width/.test(query),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia;
+  });
+  afterEach(() => {
+    window.matchMedia = original;
+  });
+
+  it("shows the list or the issue, never both, and keeps a comment draft on the way back", async () => {
+    render(<IssuesPage />);
+    const row = await screen.findByRole("button", { name: /Dark mode flickers/ });
+    // Nothing chosen: no "Select an issue" under the list.
+    expect(screen.queryByRole("heading", { name: "Select an issue" })).toBeNull();
+
+    fireEvent.click(row);
+    fireEvent.change(await screen.findByLabelText("New comment"), { target: { value: "On it" } });
+    expect(screen.queryByRole("button", { name: /Dark mode flickers/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Issues" }));
+    expect(screen.queryByRole("textbox", { name: "New comment" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("On it");
+  });
+});
+
 describe("the Issues page", () => {
   it("ends the skeleton on a cold offline launch that never lists projects", async () => {
     mock.state.loaded = false;

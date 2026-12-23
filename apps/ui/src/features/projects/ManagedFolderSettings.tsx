@@ -95,8 +95,20 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
               i18nKey="clonedRepos.locationHint"
               values={{ path: fallback }}
               components={{ code: <span className="q-mono" /> }}
-            />
+            />{" "}
+            <span className="q-faint" role="status">
+              {dirty
+                ? t("common:unsavedChanges")
+                : settings !== null
+                  ? t("clonedRepos.saved", { computer: computer.name })
+                  : ""}
+            </span>
           </div>
+          {error ? (
+            <div className="s q-danger" role="alert">
+              {cloneErrorText(error)}
+            </div>
+          ) : null}
         </div>
         <div className="ctl">
           <input
@@ -112,40 +124,25 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
               if (event.key === "Enter" && dirty) saveManagedRoot(draft);
             }}
           />
-        </div>
-      </div>
-      <div className="q-savebar">
-        {error ? (
-          <span className="note err" role="alert">
-            {cloneErrorText(error)}
-          </span>
-        ) : (
-          <span className="note" role="status">
-            {dirty
-              ? t("common:unsavedChanges")
-              : settings !== null
-                ? t("clonedRepos.saved", { computer: computer.name })
-                : ""}
-          </span>
-        )}
-        {!isDefault && settings !== null ? (
+          {!isDefault && settings !== null ? (
+            <button
+              type="button"
+              className="q-btn ghost"
+              disabled={disabled}
+              onClick={() => saveManagedRoot(null)}
+            >
+              {t("clonedRepos.reset")}
+            </button>
+          ) : null}
           <button
             type="button"
-            className="q-btn secondary"
-            disabled={disabled}
-            onClick={() => saveManagedRoot(null)}
+            className="q-btn primary"
+            disabled={disabled || !dirty}
+            onClick={() => saveManagedRoot(draft)}
           >
-            {t("clonedRepos.reset")}
+            {saving ? t("common:saving") : t("common:save")}
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={disabled || !dirty}
-          onClick={() => saveManagedRoot(draft)}
-        >
-          {saving ? t("common:saving") : t("common:save")}
-        </button>
+        </div>
       </div>
     </div>
   );

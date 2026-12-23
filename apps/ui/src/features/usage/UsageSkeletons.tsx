@@ -46,7 +46,7 @@ export function ChartSkeleton({ phone = false }: { phone?: boolean }) {
 /** "Active vs idle": the heading, the split bar, both figures and the note. */
 export function ActiveIdleSkeleton() {
   return (
-    <div className="q-sec q-skel-wait" style={{ margin: 0 }} aria-hidden>
+    <div className="q-sec q-skel-wait" aria-hidden>
       <div className="q-sec-h">
         <Skeleton className="h-3 w-24 rounded-sm" />
       </div>
@@ -55,8 +55,7 @@ export function ActiveIdleSkeleton() {
         <Skeleton className="h-3 w-28 rounded-sm" />
         <Skeleton className="h-3 w-16 rounded-sm" />
       </div>
-      <Skeleton className="mt-3 h-2.5 w-full rounded-sm" />
-      <Skeleton className="mt-1.5 h-2.5 w-3/5 rounded-sm" />
+      <Skeleton className="mt-3 h-2.5 w-3/5 rounded-sm" />
     </div>
   );
 }

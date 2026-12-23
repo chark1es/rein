@@ -328,7 +328,24 @@
       "deleteLinkBody": "Se quita el enlace que estaba en {{path}}. La carpeta a la que apuntaba se conserva.",
       "deleteConfirm": "Borrar",
       "imported": "En rein como {{name}}. Este original se guarda hasta que lo borres.",
-      "incomplete": "La copia de aquí está completa, pero no se pudo quitar del todo el original de {{path}}."
+      "incomplete": "La copia de aquí está completa, pero no se pudo quitar del todo el original de {{path}}.",
+      "bulk": {
+        "all": "Seleccionar todas las skills apartadas",
+        "imported_one": "{{count, number}} traída",
+        "imported_many": "{{count, number}} traídas",
+        "imported_other": "{{count, number}} traídas",
+        "restored_one": "{{count, number}} restaurada",
+        "restored_many": "{{count, number}} restauradas",
+        "restored_other": "{{count, number}} restauradas",
+        "deleted_one": "{{count, number}} borrada",
+        "deleted_many": "{{count, number}} borradas",
+        "deleted_other": "{{count, number}} borradas",
+        "confirm_one": "¿Borrar {{count, number}} skill apartada?",
+        "confirm_many": "¿Borrar {{count, number}} skills apartadas?",
+        "confirm_other": "¿Borrar {{count, number}} skills apartadas?",
+        "deleteBody": "Se borra lo que se apartó de {{names}}. No se puede deshacer.",
+        "linkNote": "Si era un enlace, solo se quita el enlace; la carpeta a la que apuntaba se conserva."
+      }
     },
     "summary_one": "{{count, number}} skill · para {{harnesses}}",
     "summary_many": "{{count, number}} skills · para {{harnesses}}",

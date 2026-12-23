@@ -242,7 +242,7 @@ function DirectDeviceRow({
       <td className="r pr-0">
         <button
           type="button"
-          className="q-btn danger"
+          className="q-btn ghost danger"
           disabled={busy}
           aria-label={t("access.revokeLabel", { name })}
           onClick={(event) => {

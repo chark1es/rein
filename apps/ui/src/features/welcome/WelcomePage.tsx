@@ -6,6 +6,7 @@
  * Every command runs on the computer, through the daemon; the page shows the
  * exact command, its output, and the sign-in link or code the CLI produced.
  */
+import "./welcome.css";
 import { CheckIcon, CopyIcon, ExternalLinkIcon, LoaderCircleIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -427,54 +428,56 @@ function PhoneSection() {
     <section className="q-group" aria-labelledby="welcome-phone">
       <h2 id="welcome-phone">{t("phone.title")}</h2>
       <p className="desc">{t("phone.lead")}</p>
-      <div className="q-welcome-phone">
-        <QrCode value={PHONE_RELEASES_URL} label={t("phone.qrLabel")} size={132} />
-        <div className="q-welcome-phone-text">
-          <p>
-            <strong>{t("phone.android")}</strong> {t("phone.androidBody")}{" "}
-            <button
-              type="button"
-              className="q-link"
-              onClick={() => void openExternalUrl(PHONE_RELEASES_URL)}
-            >
-              {t("phone.androidLink")}
-            </button>
-          </p>
-          <p>
-            <strong>{t("phone.iphone")}</strong> {t("phone.iphoneBody")}{" "}
-            {web ? (
-              <button type="button" className="q-link" onClick={() => void openExternalUrl(web)}>
-                {web.replace(/^https?:\/\//, "")}
+      <div className="q-welcome-card">
+        <div className="q-welcome-phone">
+          <QrCode value={PHONE_RELEASES_URL} label={t("phone.qrLabel")} size={132} />
+          <div className="q-welcome-phone-text">
+            <p>
+              <strong>{t("phone.android")}</strong> {t("phone.androidBody")}{" "}
+              <button
+                type="button"
+                className="q-link"
+                onClick={() => void openExternalUrl(PHONE_RELEASES_URL)}
+              >
+                {t("phone.androidLink")}
               </button>
-            ) : null}
-          </p>
-        </div>
-      </div>
-      {signedIn ? (
-        <div className="q-welcome-account">
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">
-                {t("phone.signedIn", { name: user.email ?? user.display_name ?? user.id })}
-              </div>
-              <div className="s">{t("phone.signedInBody")}</div>
-            </div>
+            </p>
+            <p>
+              <strong>{t("phone.iphone")}</strong> {t("phone.iphoneBody")}{" "}
+              {web ? (
+                <button type="button" className="q-link" onClick={() => void openExternalUrl(web)}>
+                  {web.replace(/^https?:\/\//, "")}
+                </button>
+              ) : null}
+            </p>
           </div>
-          {local ? (
-            <RelayLinkRow
-              now={now}
-              connectUrl={connectUrl}
-              signIn={computerSignIn}
-              accountTrusted={vouchedForByAccount(machines, daemonMachineId)}
-            />
-          ) : null}
         </div>
-      ) : (
-        <div className="q-welcome-account">
-          <p className="q-welcome-runs">{t("phone.signInFirst")}</p>
-          <ConnectSignIn />
-        </div>
-      )}
+        {signedIn ? (
+          <div className="q-welcome-account">
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">
+                  {t("phone.signedIn", { name: user.email ?? user.display_name ?? user.id })}
+                </div>
+                <div className="s">{t("phone.signedInBody")}</div>
+              </div>
+            </div>
+            {local ? (
+              <RelayLinkRow
+                now={now}
+                connectUrl={connectUrl}
+                signIn={computerSignIn}
+                accountTrusted={vouchedForByAccount(machines, daemonMachineId)}
+              />
+            ) : null}
+          </div>
+        ) : (
+          <div className="q-welcome-account">
+            <p className="q-welcome-runs">{t("phone.signInFirst")}</p>
+            <ConnectSignIn />
+          </div>
+        )}
+      </div>
     </section>
   );
 }

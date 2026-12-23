@@ -101,11 +101,6 @@
   .q-input,
   .q-input.q-mono,
   .q-fb-bar .q-input,
-  .q-welcome .q-welcome-paste-row > .q-input,
-  .q-issues-search input,
-  .q-issue-body-input,
-  .q-issue-notes,
-  .q-issue-title-input,
   .q-ac-input.q-mono {
     font-size: 16px;
   }
@@ -120,28 +115,11 @@
   textarea.q-input {
     border-radius: 8px;
   }
-  .q-issues-search {
-    height: 44px;
-    padding-inline: 12px;
-    border-radius: 8px;
-  }
   /* A button in the same row as a field matches the field's height, so the
      row lines up (Find computer, Add account, Save, Connect and test). */
   :has(> input.q-input) > .q-btn,
   :has(> input.q-input) > [data-variant] {
     height: 44px;
-  }
-}
-
-@media (max-width: 639px) {
-  /* A switch with a caption of its own (Auto-resume's "Failover first"):
-     the caption leads and the switch sits at the trailing edge, where every
-     other switch on a phone sits. */
-  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > [data-slot="switch"] {
-    margin-inline-start: auto;
-  }
-  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > .q-faint {
-    order: -1;
   }
 }
 
@@ -234,10 +212,6 @@
      phone". The code check's two answers share the row at full height. */
   .q-pair-foot > .q-btn.lg {
     width: 100%;
-  }
-  .q-pair-foot.q-pair-foot-row {
-    display: flex;
-    gap: 12px;
   }
   .q-pair-foot.q-pair-foot-row > .q-btn.lg {
     flex: 1;

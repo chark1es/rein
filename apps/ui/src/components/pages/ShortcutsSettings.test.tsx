@@ -25,7 +25,8 @@ describe("Settings → Shortcuts in another language", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "ショートカット" })).toBeTruthy();
     const groups = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-    expect(groups).toEqual(["一般", "ナビゲーション", "スレッド", "パネル"]);
+    // The longest group, Thread, has the second column to itself.
+    expect(groups).toEqual(["一般", "ナビゲーション", "パネル", "スレッド"]);
 
     expect(screen.getByText("新しいスレッド")).toBeTruthy();
     expect(screen.getByText("スレッドを整理／整理を解除")).toBeTruthy();

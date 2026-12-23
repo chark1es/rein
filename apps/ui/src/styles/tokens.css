@@ -111,8 +111,21 @@
   --destructive: var(--danger);
   --destructive-foreground: var(--bg-raised);
   --border: var(--line);
-  --input: var(--line-strong);
+  /* A control's resting edge is soft; --line-strong (3:1) comes back for
+     anyone who asks for more contrast (DESIGN.md, Controls). */
+  --input: var(--line-2);
+  --input-hover: color-mix(in oklch, var(--line-strong) 55%, var(--line-2));
   --ring: var(--focus);
+}
+
+:root[data-palette="contrast"] {
+  --input: var(--line-strong);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --input: var(--line-strong);
+  }
 }
 
 .dark {
@@ -298,8 +311,8 @@
 /* 13 px is the default UI size; line heights are fixed so rows don't drift. */
 @theme static {
   /* Settings: one column edge; form pages cap their content narrower inside it. */
-  --container-settings: 68rem;
-  --container-form: 55rem;
+  --container-settings: 62rem;
+  --container-form: 58rem;
   --header-height: 60px;
 
   --text-xs: 12px;

@@ -152,19 +152,19 @@ function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: bo
           {machine.fingerprint}
         </div>
         {local ? (
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button
-              disabled={busy}
-              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
-            >
-              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
-            </Button>
+          <div className="q-acts">
             <Button
               variant="secondary"
               disabled={busy}
               onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, false)}
             >
               {t("mcp.sync.confirmDecline")}
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
+            >
+              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
             </Button>
           </div>
         ) : (
@@ -264,7 +264,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   if (server.sync?.held_back) {
     const reason = server.sync.held_reason;
     return (
-      <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
+      <div className="q-banner wrap" role="status">
         <span className="ic">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
         </span>
@@ -285,7 +285,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   else if (confirmOn) text = t("mcp.sync.waitingConfirmOn", { machines: confirmOn });
   else text = t("mcp.sync.waitingBody");
   return (
-    <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
+    <div className="q-banner wrap" role="status">
       <span className="ic">
         <RotateCwIcon className="q-icon s14" aria-hidden />
       </span>
@@ -355,7 +355,7 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
             <span className="q-mono">{transportSummary(conflict.theirs)}</span>
           </div>
         ) : null}
-        <div className="mt-2 flex flex-wrap gap-2">
+        <div className="q-acts">
           <Button
             variant="secondary"
             disabled={busy}
