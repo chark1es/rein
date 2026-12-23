@@ -60,23 +60,66 @@ describe("Phone tab bar", () => {
     }
   });
 
-  it("counts threads that need you in the badge", () => {
+  it("leaves the badge off for unread finishes, old errors and work that can continue alone", () => {
     mock.state.threads = {
-      a: { section: "active", needs_attention: true, agent_state: "idle" },
-      b: { section: "active", needs_attention: false, agent_state: "error" },
-      c: { section: "active", needs_attention: false, agent_state: "idle" },
-      // An older daemon's Done-unread reads as Done, not as needing you.
-      d: { tab: "done", needs_attention: true, unread: true, agent_state: "idle" },
-      // A snoozed thread stays quiet until its wake time.
-      e: {
+      done: { section: "active", needs_attention: true, unread: true, agent_state: "done" },
+      legacy: { tab: "done", needs_attention: true, unread: true, agent_state: "idle" },
+      idle: { section: "active", needs_attention: true, unread: true, agent_state: "idle" },
+      working: { section: "working", working: true, agent_state: "thinking" },
+      scheduled: { section: "active", needs_attention: true, agent_state: "scheduled" },
+      resuming: {
+        tab: "done",
+        agent_state: "rate_limited",
+        resume_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+      cleared: { section: "active", needs_attention: false, agent_state: "error" },
+      seen: {
+        section: "active",
+        agent_state: "error",
+        needs_attention: true,
+        last_activity: "2026-01-01T12:00:00Z",
+        last_visited_at: "2026-01-01T12:01:00Z",
+      },
+      settled: {
+        section: "settled",
+        settled_override: "settled",
+        agent_state: "error",
+        needs_attention: true,
+      },
+      snoozed: {
         section: "active",
         needs_attention: true,
         snoozed_until: new Date(Date.now() + 60 * 60_000).toISOString(),
-        agent_state: "idle",
+        agent_state: "error",
       },
+      side: { section: "active", side_chat_of: "parent", agent_state: "awaiting_approval" },
+      child: { section: "active", parent_thread_id: "parent", agent_state: "awaiting_approval" },
     };
     render(<PhoneNav />);
-    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("2Inbox");
+    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("Inbox");
+  });
+
+  it("counts each actionable thread once and clears the badge when only unread work remains", () => {
+    const done = { section: "active", needs_attention: true, unread: true, agent_state: "done" };
+    mock.state.threads = {
+      approval: { section: "pinned", agent_state: "awaiting_approval", needs_attention: true },
+      guest: { ...done, pending_guest_requests: 2 },
+      failed: {
+        ...done,
+        agent_state: "error",
+        last_visited_at: "2026-01-01T12:00:00Z",
+        last_activity: "2026-01-01T12:01:00Z",
+      },
+      paused: { section: "active", agent_state: "rate_limited", needs_attention: true },
+      offline: { section: "active", agent_state: "unreachable", needs_attention: true },
+      done,
+    };
+    const { rerender } = render(<PhoneNav />);
+    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("5Inbox");
+
+    mock.state.threads = { guest: done, done };
+    rerender(<PhoneNav />);
+    expect(screen.getByRole("button", { current: "page" }).textContent).toBe("Inbox");
   });
 
   it("opens Hosts and Settings on different screens", () => {
