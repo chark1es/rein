@@ -162,17 +162,25 @@ not reached and nothing is written to it.
 
 ## Adding a computer over SSH
 
-The desktop app can add a computer you already reach with `ssh` (ADR-142). Open **Settings →
-Hosts → Add host**, then **Over SSH**, and type `user@host` or an alias from your SSH config. The
-phone and the web app don't offer this.
+In the desktop app, open **Settings → Hosts → Add host → Over SSH**. Enter the server's IP
+address or hostname and your username. You can also paste `user@host` or enter an SSH alias
+and leave the username blank. For a custom port, enter an address like `192.0.2.10:2222`.
+Select **Test connection** to check the server first or **Add computer** to install and connect.
+This option is available on desktop only.
 
-- **Your own SSH.** rein runs the system `ssh` with your config, keys and agent. It never asks for
-  or keeps a password, and never forwards your agent. A computer that would ask for a password or
-  a passphrase says **Signing in needs you**: add your key with `ssh-copy-id`. For a computer
-  behind 2FA, turn on `ControlMaster` in `~/.ssh/config` and open an SSH session to it in a
-  terminal first; rein reuses that connection, and stops using it when you remove the computer.
-  rein never opens a shared connection of its own, so ending one of its calls never closes a
-  session of yours.
+- **SSH key (recommended).** rein uses your system SSH client, configuration and agent. Keep
+  your private key on this computer and put the public key on the server. If you have a key
+  pair and the server accepts passwords, you can run `ssh-copy-id user@host` where available.
+  Load a passphrase-protected key into your SSH agent. rein never forwards the agent.
+- **Password.** Choose **Password** and enter the server account's password. The server must
+  allow SSH password authentication. rein holds the password in memory for this connection
+  so the tunnel can reconnect after sleep. It forgets the password when you quit, remove the
+  computer or the server rejects it. After a restart, rein tries your keys first. If you need
+  to sign in again, open **Settings → Hosts → Over SSH** and choose **Use a password**.
+  You can switch to a key by installing your public key and choosing **Try SSH key again**.
+- **Two-factor authentication.** Turn on `ControlMaster` in `~/.ssh/config` and open an SSH
+  session to the computer in a terminal first. Choose **SSH key** to reuse that connection.
+  Removing the computer stops rein from using it and leaves your terminal session open.
   Windows' built-in OpenSSH can't share a connection this way, so from a Windows desktop a
   computer that asks for a code each time can't be added over SSH: use a key the computer accepts
   without a code (with `ssh-agent` holding its passphrase), or pair it another way under **Add
@@ -213,7 +221,7 @@ phone and the web app don't offer this.
 - **The tunnel.** rein pairs over an SSH tunnel to the computer's own loopback port, which this
   app keeps open while it runs: network access on that computer stays off, the pairing works only
   through that tunnel (never over its LAN listener, if that is on), and the tunnel listens on
-  `127.0.0.1` here only. **Add** says the computer is added only once this app has paired with
+  `127.0.0.1` here only. **Add computer** says the computer is added only once this app has paired with
   it; if the computer refuses, it says so and nothing is left half-added. After sleep or a network change it reconnects by itself; **Reconnect**
   in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
   its threads in the one inbox.

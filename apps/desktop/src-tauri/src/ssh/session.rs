@@ -178,8 +178,10 @@ mod tests {
             let program = ssh.to_path_buf();
             Some(Forward::start(
                 0,
+                Default::default(),
                 Box::new(move |_port| {
                     Ok(ForwardCommand {
+                        password: None,
                         program: program.clone(),
                         args: Vec::new(),
                         hold_stdin: false,

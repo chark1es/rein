@@ -5,6 +5,12 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Install rein on a server with your username and IP address.** In the desktop app, go to
+  Settings → Hosts → Add host → Over SSH. Use your SSH key pair (recommended) or enter a
+  password for this session. You can also specify a port, such as `192.0.2.10:2222`.
+
 ### Changed
 
 - **The iPhone app is built with the iOS 27 SDK.** It adopts the scene lifecycle that SDK requires.

@@ -1,11 +1,27 @@
 {
   "title": "通过 SSH 添加",
   "back": "添加",
-  "lead": "使用一台你已经能用 ssh 连接的电脑。rein 会在那里安装自身，并通过 SSH 隧道连接。",
+  "lead": "rein 会在服务器上安装后台服务，并通过 SSH 连接。",
   "field": {
-    "label": "电脑",
-    "placeholder": "user@host 或 SSH 别名",
-    "hint": "rein 运行你自己的 ssh，使用你的配置和密钥。它从不询问或保存密码。"
+    "server": "服务器 IP 或主机名",
+    "serverPlaceholder": "192.0.2.10 或 SSH 别名",
+    "username": "用户名",
+    "usernamePlaceholder": "user",
+    "hint": "使用 SSH 别名时可以省略用户名。如需自定义端口，请使用 <code>{{example}}</code>。"
+  },
+  "auth": {
+    "label": "登录方式",
+    "key": "SSH 密钥",
+    "password": "密码",
+    "keyHint": "推荐使用 SSH 密钥对。私钥保留在这台电脑上。要把公钥添加到服务器，请运行 <code>{{command}}</code>。",
+    "keyHintWindows": "推荐使用 SSH 密钥对。将私钥保留在这台电脑上，把公钥追加到服务器的 <code>{{path}}</code> 文件中。",
+    "passwordLabel": "服务器密码",
+    "passwordHint": "在你退出 rein 之前，密码会保留在内存中。要在重启后自动重新连接，请使用 SSH 密钥。",
+    "usePassword": "使用密码",
+    "refused": {
+      "title": "服务器没有接受这个密码",
+      "hint": "请检查用户名并重新输入密码。有些服务器只允许用 SSH 密钥登录。"
+    }
   },
   "test": "测试连接",
   "testing": "正在测试…",
@@ -24,6 +40,7 @@
     "title": "测试结果",
     "ssh": "SSH",
     "sshOk": "已用你的密钥登录",
+    "sshOkPassword": "已用你的密码登录",
     "system": "系统",
     "unsupported": "rein 没有适用于这台电脑的版本",
     "harnesses": "Harness",
@@ -83,7 +100,7 @@
     },
     "auth_needed": {
       "title": "登录需要你的操作",
-      "hint": "rein 只用密钥登录，从不弹出提示。请用 ssh-copy-id 添加你的密钥；对于需要验证码的电脑，请先在终端中开启 ControlMaster 并打开一个 SSH 会话。"
+      "hint": "服务器没有接受这台电脑的 SSH 密钥。请把公钥添加到服务器，或使用密码。"
     },
     "host_not_found": {
       "title": "找不到这台电脑",
@@ -154,6 +171,9 @@
       "refused": "已拒绝此应用。请重新配对。"
     },
     "reconnect": "重新连接",
+    "tryKey": "重试 SSH 密钥",
+    "passwordFor": "{{target}} 的密码",
+    "signIn": "登录",
     "pairAgain": "重新配对",
     "pairedAgain": "已重新配对 {{name}}",
     "remove": "移除",

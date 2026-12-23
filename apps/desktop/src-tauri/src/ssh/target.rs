@@ -15,7 +15,10 @@ pub const MAX_TARGET_LEN: usize = 320;
 
 /// A destination `ssh` may be given.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SshTarget(String);
+pub struct SshTarget {
+    raw: String,
+    port: Option<u16>,
+}
 
 /// Why a destination was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,34 +64,67 @@ impl SshTarget {
         if let Some(bad) = value.chars().find(|ch| !allowed(*ch)) {
             return Err(TargetError::Invalid(bad));
         }
-        let mut parts = value.split('@');
-        let first = parts.next().unwrap_or_default();
-        match (parts.next(), parts.next()) {
-            (None, _) => {}
-            (Some(host), None) => {
-                if first.is_empty() || host.is_empty() || host.starts_with('-') {
-                    return Err(TargetError::Malformed);
-                }
-            }
-            (Some(_), Some(_)) => return Err(TargetError::Malformed),
+        let host = match value.split_once('@') {
+            Some((user, host)) if !user.is_empty() && !user.contains(':') => host,
+            Some(_) => return Err(TargetError::Malformed),
+            None => value,
+        };
+        if host.is_empty() || host.starts_with('-') || host.contains('@') {
+            return Err(TargetError::Malformed);
         }
-        Ok(Self(value.to_owned()))
+        // Only a single colon separates a port. A bare IPv6 address
+        // (including its last group of digits) goes to ssh unchanged.
+        let port = match host.split_once(':') {
+            None => None,
+            Some(_) if host.parse::<std::net::Ipv6Addr>().is_ok() => None,
+            Some((name, digits))
+                if !name.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Some(
+                    digits
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| *n != 0)
+                        .ok_or(TargetError::Malformed)?,
+                )
+            }
+            _ => return Err(TargetError::Malformed),
+        };
+        Ok(Self {
+            raw: value.to_owned(),
+            port,
+        })
     }
 
-    /// The destination as `ssh` receives it.
+    /// The original address for progress events and the store.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.raw
+    }
+
+    fn destination(&self) -> &str {
+        match self.port {
+            Some(_) => self.raw.rsplit_once(':').unwrap().0,
+            None => &self.raw,
+        }
+    }
+
+    /// Every call, including -G and the host key scan, uses the same port.
+    pub fn append_to(&self, args: &mut Vec<String>) {
+        if let Some(port) = self.port {
+            args.extend(["-p".to_owned(), port.to_string()]);
+        }
+        args.extend(["--".to_owned(), self.destination().to_owned()]);
     }
 
     /// The host part, for a name before the computer says its own.
     pub fn host(&self) -> &str {
-        self.0.rsplit('@').next().unwrap_or(&self.0)
+        self.destination().rsplit('@').next().unwrap_or_default()
     }
 }
 
 impl fmt::Display for SshTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.raw)
     }
 }
 

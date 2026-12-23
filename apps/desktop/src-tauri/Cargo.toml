@@ -49,6 +49,7 @@ tauri-plugin-window-state = "2.5.1"
 tokio = { version = "1.55.0", features = ["sync", "time", "net", "io-util"] }
 # Hosts in a browser tab's navigation policy (ADR-148); already in the tree through tauri.
 url = "2.5.9"
+zeroize = "1.9.2"
 
 [dev-dependencies]
 # The stall watchdog's tests drive their own runtime.

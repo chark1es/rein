@@ -92,7 +92,7 @@ pub enum ForwardState {
     Up,
     /// It ended; the next dial is after `retry_in_ms`.
     Waiting {
-        /// How long until the next dial.
+        /// How long until the next dial, or zero while waiting for sign-in.
         retry_in_ms: u64,
         /// What ended it the last time.
         reason: FailureKind,

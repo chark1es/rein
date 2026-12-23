@@ -1,7 +1,7 @@
 //! Adding a computer over SSH from the desktop app (ADR-142).
 //!
 //! The person types `user@host` or an SSH alias. The shell signs in with
-//! their own `ssh`, config and keys (never a password), reads the host,
+//! their own `ssh` using keys or a session password, reads the host,
 //! installs or keeps a signed reind there, starts it, mints a one-time
 //! pairing on it through reind, and opens an SSH local forward to its
 //! loopback listener. The view then pairs over that forward, like a direct
@@ -12,6 +12,7 @@
 //! beside it, which the tests cover with a fake `ssh`.
 
 pub mod args;
+pub mod askpass;
 pub mod errors;
 pub mod flow;
 pub mod forward;
@@ -33,6 +34,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::diagnostics;
+use askpass::Auth;
 use errors::{Failure, FailureKind};
 use flow::{Event, ForwardState, Stage};
 use forward::Forward;
@@ -112,6 +114,7 @@ fn ssh_for(app: &AppHandle) -> Result<Ssh, Failure> {
         .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > 0))
         .unwrap_or_else(|| PathBuf::from("reind"));
     Ok(Ssh {
+        auth: Auth::default(),
         programs: Programs {
             ssh: PathBuf::from("ssh"),
             keygen: PathBuf::from("ssh-keygen"),
@@ -182,12 +185,12 @@ struct ForwardChange {
 
 /// A forward for `computer`, kept up from now on. Its port moving (the kept
 /// one was taken) is written back, and every change goes to the view.
-fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
+fn new_forward(app: &AppHandle, computer: &SshComputer, auth: Auth) -> Option<Forward> {
     let Ok(target) = SshTarget::parse(&computer.target) else {
         diagnostics::warn("ignoring an SSH computer whose stored address is not valid");
         return None;
     };
-    let ssh = match ssh_for(app) {
+    let mut ssh = match ssh_for(app) {
         Ok(ssh) => ssh,
         Err(failure) => {
             diagnostics::warn(&format!(
@@ -197,6 +200,7 @@ fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
             return None;
         }
     };
+    ssh.auth = auth.clone();
     let remote_host = computer.remote_host.clone();
     let remote_port = computer.remote_port;
     let command_for: forward::CommandFor = Box::new(move |port| {
@@ -230,15 +234,21 @@ fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
             },
         );
     });
-    Some(Forward::start(computer.local_port, command_for, listener))
+    Some(Forward::start(
+        computer.local_port,
+        auth,
+        command_for,
+        listener,
+    ))
 }
 
 /// Starts keeping `computer`'s forward up, replacing one it had. Started
 /// under the registry's lock, so quitting or an update install either stops
 /// it or comes first, and then nothing starts.
-fn start_forward(app: &AppHandle, computer: &SshComputer) {
+fn start_forward(app: &AppHandle, computer: &SshComputer, auth: Auth) {
     let state = app.state::<SshState>();
-    let started = lock(&state.forwards).start_one(&computer.id, || new_forward(app, computer));
+    let started =
+        lock(&state.forwards).start_one(&computer.id, || new_forward(app, computer, auth));
     match started {
         session::StartOne::Started(Some(previous)) => previous.stop(),
         session::StartOne::Started(None) | session::StartOne::Failed => {}
@@ -256,7 +266,7 @@ pub async fn restore_forwards(app: AppHandle, generation: u64) -> Result<(), Fai
         let computers = load_store(&app);
         let state = app.state::<SshState>();
         let started = lock(&state.forwards).run_in(generation, &computers, |computer| {
-            new_forward(&app, computer)
+            new_forward(&app, computer, Auth::default())
         });
         if started > 0 {
             diagnostics::info(&format!("started {started} SSH forward(s) again"));
@@ -274,7 +284,9 @@ pub async fn ssh_forwards_run(app: AppHandle) -> Result<(), Failure> {
     blocking(move || {
         let computers = load_store(&app);
         let state = app.state::<SshState>();
-        let started = lock(&state.forwards).run(&computers, |computer| new_forward(&app, computer));
+        let started = lock(&state.forwards).run(&computers, |computer| {
+            new_forward(&app, computer, Auth::default())
+        });
         if started > 0 {
             diagnostics::info(&format!("started {started} SSH forward(s)"));
         }
@@ -359,9 +371,14 @@ pub enum CheckResult {
 
 /// Checks SSH, the host's OS and its harness CLIs (Test connection).
 #[tauri::command]
-pub async fn ssh_check(app: AppHandle, target: String) -> Result<CheckResult, Failure> {
+pub async fn ssh_check(
+    app: AppHandle,
+    target: String,
+    password: Option<String>,
+) -> Result<CheckResult, Failure> {
     let target = parse_target(&target)?;
     let ssh = ssh_for(&app)?;
+    ssh.auth.set(password)?;
     let state_app = app.clone();
     blocking(move || match ssh.probe(&target) {
         Ok(report) => Ok(CheckResult::Ready { report }),
@@ -633,7 +650,7 @@ fn add_blocking(
         },
     };
     edit_store(app, |computers| computers.push(computer.clone()))?;
-    start_forward(app, &computer);
+    start_forward(app, &computer, ssh.auth.clone());
     let port = match wait_for_forward(app, &computer.id) {
         Ok(port) => port,
         Err(failure) => {
@@ -657,7 +674,11 @@ fn add_blocking(
 
 /// Adds a computer over SSH. Progress goes out on [`PROGRESS_EVENT`].
 #[tauri::command]
-pub async fn ssh_add(app: AppHandle, target: String) -> Result<Added, Failure> {
+pub async fn ssh_add(
+    app: AppHandle,
+    target: String,
+    password: Option<String>,
+) -> Result<Added, Failure> {
     let target = parse_target(&target)?;
     if load_store(&app)
         .iter()
@@ -666,6 +687,7 @@ pub async fn ssh_add(app: AppHandle, target: String) -> Result<Added, Failure> {
         return Err(Failure::new(FailureKind::AlreadyAdded, target.as_str()));
     }
     let ssh = ssh_for(&app)?;
+    ssh.auth.set(password)?;
     blocking(move || {
         let state = app.state::<SshState>();
         let Some(_busy) = Busy::take(&state.busy) else {
@@ -699,13 +721,20 @@ pub async fn ssh_add(app: AppHandle, target: String) -> Result<Added, Failure> {
 /// Mints a new pairing for a computer already added (its first pairing did
 /// not finish, or it was revoked on the host). Returns the link.
 #[tauri::command]
-pub async fn ssh_pair_again(app: AppHandle, id: String) -> Result<String, Failure> {
+pub async fn ssh_pair_again(
+    app: AppHandle,
+    id: String,
+    password: Option<String>,
+) -> Result<String, Failure> {
     let computer = load_store(&app)
         .into_iter()
         .find(|computer| computer.id == id)
         .ok_or_else(|| Failure::new(FailureKind::NotFound, id.clone()))?;
     let target = parse_target(&computer.target)?;
-    let ssh = ssh_for(&app)?;
+    let mut ssh = ssh_for(&app)?;
+    if let Some(forward) = lock(&app.state::<SshState>().forwards).get(&id) {
+        ssh.auth = forward.auth();
+    }
     blocking(move || {
         let state = app.state::<SshState>();
         let Some(_busy) = Busy::take(&state.busy) else {
@@ -714,6 +743,10 @@ pub async fn ssh_pair_again(app: AppHandle, id: String) -> Result<String, Failur
                 "another computer is being added",
             ));
         };
+        let signing_in = password.is_some();
+        if signing_in {
+            ssh.auth.set(password)?;
+        }
         let binary = computer
             .binary
             .clone()
@@ -739,7 +772,10 @@ pub async fn ssh_pair_again(app: AppHandle, id: String) -> Result<String, Failur
                 .into_iter()
                 .find(|stored| stored.id == computer.id)
         {
-            start_forward(&app, &updated);
+            start_forward(&app, &updated, ssh.auth);
+        } else if signing_in && let Some(forward) = lock(&state.forwards).get(&id) {
+            // The tunnel may have gone down and paused for sign-in during pairing.
+            forward.reconnect();
         }
         Ok(offer.uri)
     })
@@ -759,12 +795,15 @@ pub fn ssh_computers(app: AppHandle) -> Vec<ComputerView> {
 
 /// Dials a computer's forward again now (the view woke, or the person asked).
 #[tauri::command]
-pub fn ssh_reconnect(app: AppHandle, id: String) -> Result<(), Failure> {
+pub fn ssh_reconnect(app: AppHandle, id: String, password: Option<String>) -> Result<(), Failure> {
     let state = app.state::<SshState>();
     let forwards = lock(&state.forwards);
     let forward = forwards
         .get(&id)
         .ok_or_else(|| Failure::new(FailureKind::NotFound, id.clone()))?;
+    if password.is_some() {
+        forward.auth().set(password)?;
+    }
     forward.reconnect();
     Ok(())
 }

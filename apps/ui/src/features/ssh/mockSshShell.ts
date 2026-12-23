@@ -5,8 +5,9 @@
  * constant: a release bundle never installs it.
  *
  * Scenarios: `ready` (tests fine, adds, reuses nothing), `hostkey` (a new
- * host key first), `missing` (some harnesses missing), `fail` (signing in
- * needs a password), `progress` (an add that stays on copying), `added`
+ * host key first), `missing` (some harnesses missing), `fail` (keys are
+ * refused; any password but `wrong` signs in), `signin` (one added that waits
+ * for a password, likewise), `progress` (an add that stays on copying), `added`
  * (one computer already added, for Settings → Hosts), `refused` (one added
  * that refused this app), `older` (an older reind is there), `busy` (that
  * older reind is running a turn, so the add stops before restarting it),
@@ -16,6 +17,7 @@ import { MOCK_ALLOWED } from "@/lib/client/config";
 import {
   type SshAdded,
   type SshComputer,
+  type SshForwardState,
   type SshHostReport,
   type SshShell,
   type SshStage,
@@ -66,7 +68,9 @@ export function mockSshActive(): boolean {
  * dials: in `refused`, the computer turned down this app's key.
  */
 export function mockSshConnection(id: string): { status: string; code: string | null } | undefined {
-  if (!installed || scenario() !== "refused" || id !== DEMO_COMPUTER.id) return undefined;
+  if (!installed || id !== DEMO_COMPUTER.id) return undefined;
+  if (scenario() === "signin") return { status: "online", code: null };
+  if (scenario() !== "refused") return undefined;
   return { status: "offline", code: "unauthorized" };
 }
 
@@ -77,15 +81,23 @@ export function installMockSshShell(): void {
   installed = true;
   let trusted = name !== "hostkey";
   const progress = new Set<(event: { target: string; stage: SshStage }) => void>();
+  const forwards = new Set<
+    (change: { id: string; port: number; forward: SshForwardState }) => void
+  >();
+  const waiting: SshForwardState = { waiting: { retry_in_ms: 30_000, reason: "auth_needed" } };
   const computers: SshComputer[] =
-    name === "added" || name === "refused" || name === "locked" ? [DEMO_COMPUTER] : [];
+    name === "added" || name === "refused" || name === "locked"
+      ? [DEMO_COMPUTER]
+      : name === "signin"
+        ? [{ ...DEMO_COMPUTER, forward: waiting }]
+        : [];
   const older = name === "older" || name === "busy";
   // The demo's key ledger: what a real shell keeps in its config folder.
   const ledger = new Map<string, string[]>();
   const shell: SshShell = {
-    async check(target) {
+    async check(target, password) {
       await wait(500);
-      if (name === "fail") {
+      if (name === "fail" && (password === undefined || password === "wrong")) {
         throw {
           kind: "auth_needed",
           detail: `${target}: Permission denied (publickey,password).`,
@@ -143,7 +155,20 @@ export function installMockSshShell(): void {
     async computers() {
       return computers;
     },
-    async reconnect() {},
+    async reconnect(id, password) {
+      const emit = (forward: SshForwardState) => {
+        for (const listener of forwards) listener({ id, port: DEMO_COMPUTER.port, forward });
+      };
+      emit("connecting");
+      await wait(600);
+      emit(
+        password === undefined
+          ? waiting
+          : password === "wrong"
+            ? { waiting: { retry_in_ms: 0, reason: "auth_needed" } }
+            : "up",
+      );
+    },
     async remove(id) {
       const index = computers.findIndex((computer) => computer.id === id);
       if (index >= 0) computers.splice(index, 1);
@@ -168,8 +193,9 @@ export function installMockSshShell(): void {
       progress.add(listener);
       return () => progress.delete(listener);
     },
-    async onForward() {
-      return () => undefined;
+    async onForward(listener) {
+      forwards.add(listener);
+      return () => forwards.delete(listener);
     },
   };
   setSshShellForTests(shell);

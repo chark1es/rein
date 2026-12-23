@@ -61,10 +61,12 @@ export function createSshClient(id: string): ReinClient {
     token: null,
     transportLabel: "encrypted",
     transportFactory: (context) => {
-      // A dial while the forward waits out a back-off asks the shell to
-      // dial it now: the app just woke, or the person is looking.
+      // A client dial can skip network back-off. Leave authentication to the
+      // shell: it retries keys on its own timer and waits for a new password
+      // after a rejection. Extra login attempts can trigger server limits.
       const forward = sshComputer(id)?.forward;
-      if (forward !== undefined && forward !== "up" && forward !== "connecting") {
+      const signIn = typeof forward === "object" && forward.waiting.reason === "auth_needed";
+      if (forward !== undefined && forward !== "up" && forward !== "connecting" && !signIn) {
         void sshShell()
           ?.reconnect(id)
           .catch(() => undefined);

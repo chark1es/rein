@@ -11,6 +11,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { formatList } from "@/lib/i18n";
 import {
   isSshFailure,
@@ -21,6 +22,7 @@ import {
   type SshStage,
   sshShell,
 } from "@/lib/platform/sshShell";
+import { windowPlatform } from "@/lib/platform/windowChrome";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -28,6 +30,7 @@ import { cn } from "@/lib/utils";
 import { installMockSshShell, mockSshActive } from "./mockSshShell";
 import { adoptAdded, openSshComputer } from "./sshActions";
 import { noteSshComputerAdded } from "./sshComputers";
+import { composeTarget, copyKeyCommand, splitServer } from "./target";
 
 /**
  * The command that prints the host's own fingerprint for the key type shown,
@@ -49,9 +52,21 @@ const LINGER_COMMAND = "loginctl enable-linger";
 /** The login-shell check the brief names. Not translated. */
 const PATH_COMMAND = "sh -lc 'command -v claude codex opencode'";
 
+/** How a port other than 22 is typed. Not translated. */
+const PORT_EXAMPLE = "host:2222";
+
 /** The stages an add walks, in order. */
 const STAGES = ["checking", "fetching", "uploading", "starting", "pairing", "forwarding"] as const;
 type StageName = (typeof STAGES)[number];
+
+type SignIn = "key" | "password";
+
+/**
+ * What one Test or Add sends: taken from the form when it starts and used to
+ * its end, so a password only ever goes to the server it was typed for.
+ * `password` is absent when signing in with keys.
+ */
+type Attempt = { target: string; password?: string };
 
 type Phase =
   | { kind: "idle" }
@@ -62,12 +77,18 @@ type Phase =
       host: string;
       fingerprints: SshFingerprint[];
       then: "test" | "add";
+      attempt: Attempt;
     }
   | { kind: "trusting"; host: string; fingerprints: SshFingerprint[] }
-  | { kind: "report"; report: SshHostReport }
+  | { kind: "report"; report: SshHostReport; target: string; withPassword: boolean }
   | { kind: "adding"; reached: StageName[] }
   | { kind: "done"; added: SshAdded; reached: StageName[] }
-  | { kind: "failed"; failure: SshFailure; reached: StageName[] | null };
+  | {
+      kind: "failed";
+      failure: SshFailure;
+      reached: StageName[] | null;
+      withPassword: boolean;
+    };
 
 function asFailure(error: unknown): SshFailure {
   if (isSshFailure(error)) return error;
@@ -88,14 +109,31 @@ function goBack(): void {
   navigate(ADD_COMPUTER_ROUTE);
 }
 
-function FailureNote({ failure, onRetry }: { failure: SshFailure; onRetry: () => void }) {
+function FailureNote({
+  failure,
+  withPassword,
+  onRetry,
+  onUsePassword,
+}: {
+  failure: SshFailure;
+  withPassword: boolean;
+  onRetry: () => void;
+  onUsePassword: () => void;
+}) {
   const { t } = useTranslation(["ssh", "common"]);
+  const signIn = failure.kind === "auth_needed";
+  // A refused password is cleared: the form asks for another, not a retry.
+  const refused = signIn && withPassword;
   return (
     <div className="q-ssh-failure" role="alert">
       <AlertCircleIcon className="q-icon s16 q-ssh-failure-icon" strokeWidth={1.5} aria-hidden />
       <div className="grow min-w-0">
-        <div className="q-ssh-failure-title">{t(`failure.${failure.kind}.title`)}</div>
-        <p className="q-ssh-failure-hint">{t(`failure.${failure.kind}.hint`)}</p>
+        <div className="q-ssh-failure-title">
+          {refused ? t("auth.refused.title") : t(`failure.${failure.kind}.title`)}
+        </div>
+        <p className="q-ssh-failure-hint">
+          {refused ? t("auth.refused.hint") : t(`failure.${failure.kind}.hint`)}
+        </p>
         {failure.detail ? (
           <Collapsible className="q-ssh-details">
             <CollapsibleTrigger className="q-ssh-details-trigger">
@@ -106,9 +144,18 @@ function FailureNote({ failure, onRetry }: { failure: SshFailure; onRetry: () =>
             </CollapsiblePanel>
           </Collapsible>
         ) : null}
-        <button type="button" className="q-btn secondary sm q-ssh-retry" onClick={onRetry}>
-          {t("retry")}
-        </button>
+        {refused ? null : (
+          <div className="q-ssh-retry">
+            <button type="button" className="q-btn secondary sm" onClick={onRetry}>
+              {t("retry")}
+            </button>
+            {signIn ? (
+              <button type="button" className="q-btn ghost sm" onClick={onUsePassword}>
+                {t("auth.usePassword")}
+              </button>
+            ) : null}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -200,7 +247,15 @@ function LingerNote({ host, className = "q-pair-note" }: { host: string; classNa
   );
 }
 
-function Report({ report, host }: { report: SshHostReport; host: string }) {
+function Report({
+  report,
+  host,
+  withPassword,
+}: {
+  report: SshHostReport;
+  host: string;
+  withPassword: boolean;
+}) {
   const { t } = useTranslation(["ssh"]);
   const titleId = useId();
   const kept = report.reind.find((existing) => existing.version !== null);
@@ -218,7 +273,11 @@ function Report({ report, host }: { report: SshHostReport; host: string }) {
         <h2 id={titleId}>{t("report.title")}</h2>
       </div>
       <ul className="q-ph-group q-ssh-list">
-        <ReportRow label={t("report.ssh")} value={t("report.sshOk")} ok />
+        <ReportRow
+          label={t("report.ssh")}
+          value={withPassword ? t("report.sshOkPassword") : t("report.sshOk")}
+          ok
+        />
         <ReportRow
           label={t("report.system")}
           value={
@@ -322,13 +381,21 @@ function Stages({
  * Add a computer over SSH (ADR-142): the desktop runs the person's own ssh,
  * installs or keeps a signed reind there, and connects through a tunnel it
  * owns. Test connection checks SSH, the system and the harnesses first.
+ *
+ * Signs in with the person's keys unless they choose a password. A password
+ * lives only in this page's state: it is cleared when the target or the
+ * sign-in changes, when the server refuses it and when the computer is added.
  */
 export function AddSshPage() {
   const { t } = useTranslation(["ssh", "common"]);
-  const [value, setValue] = useState("");
+  const [server, setServer] = useState("");
+  const [username, setUsername] = useState("");
+  const [signIn, setSignIn] = useState<SignIn>("key");
+  const [password, setPassword] = useState("");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const fieldId = useId();
-  const hintId = useId();
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const focusPassword = useRef(false);
   const reachedRef = useRef<StageName[]>([]);
   const targetRef = useRef("");
 
@@ -361,14 +428,60 @@ export function AddSshPage() {
   }, [shell]);
 
   const busy = phase.kind === "testing" || phase.kind === "adding" || phase.kind === "trusting";
-  const ready = value.trim().length > 0 && !busy;
+  const locked = !shell || busy || phase.kind === "done";
+  const target = composeTarget(server, username);
+  const confirmingHost = phase.kind === "hostKey" || phase.kind === "trusting";
+  const showProgress = phase.kind === "adding" || phase.kind === "done";
+  const ready =
+    target !== "" && (signIn === "key" || password !== "") && !locked && !confirmingHost;
 
-  const test = async (then: "test" | "add" = "test") => {
+  // Once the field is there and enabled: Use a password, or one refused.
+  useEffect(() => {
+    if (!focusPassword.current || locked || signIn !== "password") return;
+    focusPassword.current = false;
+    passwordRef.current?.focus();
+  }, [locked, signIn]);
+
+  const reset = () => {
+    if (phase.kind !== "idle") setPhase({ kind: "idle" });
+  };
+
+  const editTarget = (nextServer: string, nextUsername: string) => {
+    setServer(nextServer);
+    setUsername(nextUsername);
+    if (composeTarget(nextServer, nextUsername) === target) return;
+    // A password belongs to the server it was typed for.
+    setPassword("");
+    reset();
+  };
+
+  const chooseSignIn = (next: SignIn) => {
+    if (next === signIn) return;
+    setSignIn(next);
+    setPassword("");
+    reset();
+  };
+
+  const fail = (error: unknown, attempt: Attempt, reached: StageName[] | null) => {
+    const failure = asFailure(error);
+    const withPassword = attempt.password !== undefined;
+    if (withPassword && failure.kind === "auth_needed") {
+      setPassword("");
+      focusPassword.current = true;
+    }
+    setPhase({ kind: "failed", failure, reached, withPassword });
+  };
+
+  /** Starts a Test or an Add with what the form says now. */
+  const start = (then: "test" | "add") => {
+    if (ready) void test(signIn === "password" ? { target, password } : { target }, then);
+  };
+
+  const test = async (attempt: Attempt, then: "test" | "add") => {
     if (!shell) return;
-    const target = value.trim();
     setPhase({ kind: "testing" });
     try {
-      const result = await shell.check(target);
+      const result = await shell.check(attempt.target, attempt.password);
       if (result.kind === "host_key") {
         setPhase({
           kind: "hostKey",
@@ -376,51 +489,57 @@ export function AddSshPage() {
           host: result.host,
           fingerprints: result.fingerprints,
           then,
+          attempt,
         });
         return;
       }
       if (then === "add" && result.report.target !== null) {
-        await add();
+        await add(attempt);
         return;
       }
-      setPhase({ kind: "report", report: result.report });
+      setPhase({
+        kind: "report",
+        report: result.report,
+        target: attempt.target,
+        withPassword: attempt.password !== undefined,
+      });
     } catch (error) {
-      setPhase({ kind: "failed", failure: asFailure(error), reached: null });
+      fail(error, attempt, null);
     }
   };
 
-  const add = async () => {
+  const add = async (attempt: Attempt) => {
     if (!shell) return;
-    const target = value.trim();
-    targetRef.current = target;
+    targetRef.current = attempt.target;
     reachedRef.current = [];
     setPhase({ kind: "adding", reached: [] });
     try {
-      const added = await shell.add(target);
+      const added = await shell.add(attempt.target, attempt.password);
       // The dev mock's computer has no real pairing to keep.
       if (mockSshActive()) noteSshComputerAdded(added.computer);
       else await adoptAdded(added);
+      setPassword("");
       setPhase({ kind: "done", added, reached: reachedRef.current });
     } catch (error) {
-      setPhase({ kind: "failed", failure: asFailure(error), reached: reachedRef.current });
+      fail(error, attempt, reachedRef.current);
     }
   };
 
   const trust = async () => {
     if (!shell || phase.kind !== "hostKey") return;
-    const { token, host, fingerprints, then } = phase;
+    const { token, host, fingerprints, then, attempt } = phase;
     setPhase({ kind: "trusting", host, fingerprints });
     try {
       await shell.trustHostKey(token);
-      await test(then);
+      await test(attempt, then);
     } catch (error) {
-      setPhase({ kind: "failed", failure: asFailure(error), reached: null });
+      fail(error, attempt, null);
     }
   };
 
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
-    if (ready) void test("add");
+    start("add");
   };
 
   const name = phase.kind === "done" ? phase.added.computer.label : "";
@@ -439,63 +558,132 @@ export function AddSshPage() {
       </div>
       <div className="q-ph-body">
         <div className="q-ac-body">
-          <p className="q-ssh-lead">{t("lead")}</p>
+          <p className="q-ssh-lead">
+            {showProgress ? <span className="q-mono">{target}</span> : t("lead")}
+          </p>
           {shell ? null : (
             <p className="q-pair-note" role="status">
               {t("unavailable")}
             </p>
           )}
-          <section className="q-ac-sec" aria-labelledby={fieldId}>
-            <form className="q-ph-group q-ac-paste" onSubmit={onSubmit}>
-              <label className="sr-only" id={`${fieldId}-label`} htmlFor={fieldId}>
-                {t("field.label")}
-              </label>
-              <input
-                id={fieldId}
-                className="q-ac-input q-mono"
-                value={value}
-                placeholder={t("field.placeholder")}
-                autoCapitalize="none"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                disabled={!shell || busy || phase.kind === "done"}
-                aria-describedby={hintId}
-                onChange={(event) => {
-                  setValue(event.target.value);
-                  if (phase.kind !== "idle") setPhase({ kind: "idle" });
-                }}
+          <form className="q-ac-sec q-ssh-form" onSubmit={onSubmit} hidden={showProgress}>
+            <div className="q-ssh-target">
+              <div className="q-ssh-field">
+                <label htmlFor={`${fieldId}-server`}>{t("field.server")}</label>
+                <input
+                  id={`${fieldId}-server`}
+                  className="q-ac-input q-ac-boxed q-mono"
+                  value={server}
+                  placeholder={t("field.serverPlaceholder")}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={locked}
+                  aria-describedby={`${fieldId}-hint`}
+                  onChange={(event) => editTarget(event.target.value, username)}
+                  onBlur={() => {
+                    const split = splitServer(server);
+                    if (split) editTarget(split.server, split.username);
+                  }}
+                />
+              </div>
+              <div className="q-ssh-field">
+                <label htmlFor={`${fieldId}-username`}>{t("field.username")}</label>
+                <input
+                  id={`${fieldId}-username`}
+                  className="q-ac-input q-ac-boxed q-mono"
+                  value={username}
+                  placeholder={t("field.usernamePlaceholder")}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={locked}
+                  aria-describedby={`${fieldId}-hint`}
+                  onChange={(event) => editTarget(server, event.target.value)}
+                />
+              </div>
+            </div>
+            <p id={`${fieldId}-hint`} className="q-ssh-field-hint">
+              <Trans
+                t={t}
+                i18nKey="field.hint"
+                values={{ example: PORT_EXAMPLE }}
+                components={{ code: <span className="q-mono" /> }}
               />
-            </form>
-            <p id={hintId} className="q-pair-note">
-              {t("field.hint")}
             </p>
-            {phase.kind === "done" ? null : (
+
+            <div className="q-ssh-field q-ssh-signin">
+              <span id={`${fieldId}-signin`}>{t("auth.label")}</span>
+              <SegmentedControl
+                width="full"
+                aria-labelledby={`${fieldId}-signin`}
+                value={signIn}
+                disabled={locked}
+                onValueChange={(next) => {
+                  if (next) chooseSignIn(next as SignIn);
+                }}
+              >
+                <SegmentedControlItem value="key">{t("auth.key")}</SegmentedControlItem>
+                <SegmentedControlItem value="password">{t("auth.password")}</SegmentedControlItem>
+              </SegmentedControl>
+            </div>
+            {signIn === "password" ? (
+              <div className="q-ssh-field q-ssh-password">
+                <label htmlFor={`${fieldId}-password`}>{t("auth.passwordLabel")}</label>
+                <input
+                  ref={passwordRef}
+                  id={`${fieldId}-password`}
+                  type="password"
+                  className="q-ac-input q-ac-boxed"
+                  value={password}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={locked}
+                  aria-describedby={`${fieldId}-password-hint`}
+                  onChange={(event) => {
+                    setPassword(event.target.value);
+                    reset();
+                  }}
+                />
+                <p id={`${fieldId}-password-hint`} className="q-ssh-field-hint">
+                  {t("auth.passwordHint")}
+                </p>
+              </div>
+            ) : (
+              <p className="q-ssh-field-hint">
+                <Trans
+                  t={t}
+                  i18nKey={windowPlatform() === "windows" ? "auth.keyHintWindows" : "auth.keyHint"}
+                  values={{ command: copyKeyCommand(target), path: "~/.ssh/authorized_keys" }}
+                  components={{ code: <span className="q-mono" /> }}
+                />
+              </p>
+            )}
+            {confirmingHost || phase.kind === "done" ? null : (
               <div className="q-ssh-acts q-ssh-main-acts">
                 <button
                   type="button"
                   className="q-btn secondary"
-                  disabled={!ready || !shell}
-                  onClick={() => void test("test")}
+                  disabled={!ready}
+                  onClick={() => start("test")}
                 >
                   {phase.kind === "testing" ? (
                     <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
                   ) : null}
                   {phase.kind === "testing" ? t("testing") : t("test")}
                 </button>
-                <button
-                  type="button"
-                  className="q-btn primary"
-                  disabled={!ready || !shell}
-                  onClick={() => void test("add")}
-                >
+                <button type="submit" className="q-btn primary" disabled={!ready}>
                   {phase.kind === "adding" ? t("adding") : t("add")}
                 </button>
               </div>
             )}
-          </section>
+          </form>
 
-          {phase.kind === "hostKey" || phase.kind === "trusting" ? (
+          {confirmingHost ? (
             <HostKeyCard
               host={phase.host}
               fingerprints={phase.fingerprints}
@@ -505,11 +693,11 @@ export function AddSshPage() {
             />
           ) : null}
 
-          {phase.kind === "report" ? <Report report={phase.report} host={value.trim()} /> : null}
+          {phase.kind === "report" ? (
+            <Report report={phase.report} host={phase.target} withPassword={phase.withPassword} />
+          ) : null}
 
-          {phase.kind === "adding" ||
-          phase.kind === "done" ||
-          (phase.kind === "failed" && phase.reached !== null) ? (
+          {showProgress || (phase.kind === "failed" && phase.reached !== null) ? (
             <section className="q-ac-sec">
               <Stages
                 reached={phase.reached ?? []}
@@ -523,7 +711,12 @@ export function AddSshPage() {
             <section className="q-ac-sec">
               <FailureNote
                 failure={phase.failure}
-                onRetry={() => void test(phase.reached !== null ? "add" : "test")}
+                withPassword={phase.withPassword}
+                onRetry={() => start(phase.reached !== null ? "add" : "test")}
+                onUsePassword={() => {
+                  focusPassword.current = true;
+                  chooseSignIn("password");
+                }}
               />
             </section>
           ) : null}

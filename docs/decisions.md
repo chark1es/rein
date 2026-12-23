@@ -10694,14 +10694,20 @@ account, or network access and a QR code. T3 Code's desktop adds such a host fro
 ("Desktop-managed SSH"): it installs its runtime there, starts or reuses a server and forwards a
 port to it.
 
-**What happens.** Settings → Hosts → Add (the Add a computer page) → **Over SSH** opens a page with
-one field: `user@host` or an alias from the person's SSH config. Only the desktop shows it; the
-phone, the hosted web app and a daemon-served page have no SSH (the option is not shown).
+**What happens.** Settings → Hosts → Add host → **Over SSH** opens a desktop-only page
+with server and username fields. It also accepts a pasted `user@host` or an alias from the
+person's SSH config. An explicit port becomes `-p` on every call, including the host key scan.
 
 1. **SSH is the person's own.** The shell (`apps/desktop/src-tauri/src/ssh/`) runs the system
-   `ssh` with the person's config, keys and agent. It never asks for, stores or forwards a
-   password: every call is `BatchMode=yes`, so a host that would prompt fails at once with a kind
-   the page words (`auth_needed`: add a key, or open a ControlMaster session for a 2FA host).
+   `ssh`. The recommended key option uses the person's config and agent with `BatchMode=yes`.
+   An explicit password selects only the password method and disables connection sharing.
+   OpenSSH calls the desktop binary as `SSH_ASKPASS` before the normal Tauri startup path.
+   The helper answers one matching password prompt using a single-use random ticket on loopback.
+   The password stays out of arguments, environment variables, script input and saved records.
+   The forward keeps it in memory for reconnects and pairing again, bound to the resolved
+   username, host and port. A refused password clears it and pauses retries until the person
+   signs in again or the computer wakes. Keys keep retrying so an agent that unlocks later can
+   reconnect. On restart, the app tries the person's keys first.
    Every call also sets `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`,
    `RemoteCommand=none` (a `tmux attach` setup would otherwise refuse every command) and ends its
    options with `--`. The destination is checked before any process runs (`target.rs`): no

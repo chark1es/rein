@@ -1,11 +1,27 @@
 {
   "title": "Añadir por SSH",
   "back": "Añadir",
-  "lead": "Usa un ordenador al que ya llegas con ssh. rein se instala allí y se conecta por un túnel SSH.",
+  "lead": "rein instala su servicio en segundo plano en el servidor y se conecta por SSH.",
   "field": {
-    "label": "Ordenador",
-    "placeholder": "usuario@host o alias de SSH",
-    "hint": "rein usa tu propio ssh, con tu configuración y tus claves. Nunca pide ni guarda una contraseña."
+    "server": "IP o host del servidor",
+    "serverPlaceholder": "192.0.2.10 o alias de SSH",
+    "username": "Usuario",
+    "usernamePlaceholder": "usuario",
+    "hint": "Con un alias de SSH puedes omitir el usuario. Para otro puerto, usa <code>{{example}}</code>."
+  },
+  "auth": {
+    "label": "Iniciar sesión con",
+    "key": "Clave SSH",
+    "password": "Contraseña",
+    "keyHint": "Recomendamos un par de claves SSH. La clave privada se queda aquí. Para añadir tu clave pública al servidor, ejecuta <code>{{command}}</code>.",
+    "keyHintWindows": "Recomendamos un par de claves SSH. Conserva aquí la clave privada y añade la clave pública al final de <code>{{path}}</code> en el servidor.",
+    "passwordLabel": "Contraseña del servidor",
+    "passwordHint": "rein mantiene tu contraseña en memoria hasta que cierres la aplicación. Usa una clave SSH para reconectar automáticamente tras un reinicio.",
+    "usePassword": "Usar una contraseña",
+    "refused": {
+      "title": "El servidor no aceptó esa contraseña",
+      "hint": "Revisa el usuario y vuelve a escribir la contraseña. Algunos servidores solo permiten iniciar sesión con una clave SSH."
+    }
   },
   "test": "Probar conexión",
   "testing": "Probando…",
@@ -24,6 +40,7 @@
     "title": "Resultados de la prueba",
     "ssh": "SSH",
     "sshOk": "Sesión iniciada con tus claves",
+    "sshOkPassword": "Sesión iniciada con tu contraseña",
     "system": "Sistema",
     "unsupported": "rein no tiene una versión para este ordenador",
     "harnesses": "Harnesses",
@@ -83,7 +100,7 @@
     },
     "auth_needed": {
       "title": "Iniciar sesión necesita tu ayuda",
-      "hint": "rein inicia sesión solo con claves, nunca con avisos. Añade tu clave con ssh-copy-id; si el ordenador pide un código, abre antes una sesión SSH en una terminal con ControlMaster activado."
+      "hint": "El servidor no aceptó ninguna clave SSH de este ordenador. Añade tu clave pública al servidor o usa una contraseña."
     },
     "host_not_found": {
       "title": "No se encontró ese ordenador",
@@ -154,6 +171,9 @@
       "refused": "Rechazó esta app. Vuelve a emparejarla."
     },
     "reconnect": "Reconectar",
+    "tryKey": "Reintentar con clave SSH",
+    "passwordFor": "Contraseña de {{target}}",
+    "signIn": "Iniciar sesión",
     "pairAgain": "Emparejar de nuevo",
     "pairedAgain": "{{name}} emparejado de nuevo",
     "remove": "Quitar",

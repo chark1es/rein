@@ -7,11 +7,13 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::args::{self, KnownHosts, sh_quote};
+use super::askpass::{Askpass, Auth, Password};
 use super::errors::{Failure, FailureKind, classify};
 use super::hostkeys::{self, Fingerprint, Resolved};
 use super::probe::{self, HostReport};
@@ -70,7 +72,18 @@ pub fn run(
     stdin: Option<Vec<u8>>,
     timeout: Duration,
 ) -> std::io::Result<Output> {
+    run_with_password(program, arguments, stdin, timeout, None)
+}
+
+fn run_with_password(
+    program: &Path,
+    arguments: &[String],
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+    password: Option<Arc<Password>>,
+) -> std::io::Result<Output> {
     let mut command = Command::new(program);
+    let mut askpass = Askpass::prepare(&mut command, password)?;
     command
         .args(arguments)
         .stdin(if stdin.is_some() {
@@ -94,6 +107,7 @@ pub fn run(
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     loop {
+        Askpass::poll(&mut askpass);
         if let Some(code) = process::exit(&mut owned) {
             if code == Some(process::SSH_FAILED) {
                 // Before reaping: helpers in its group end too.
@@ -426,8 +440,8 @@ impl Busy {
 /// What a forward runs: the `ssh` command, whether its standard input must be
 /// held open (a mux client holding a session through a live master), and
 /// what ends the forward in that master when the command is gone.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardCommand {
+    pub password: Option<Arc<Password>>,
     /// The program, `ssh`.
     pub program: PathBuf,
     /// Its arguments.
@@ -450,8 +464,9 @@ pub fn loopback_host(host: &str) -> bool {
 }
 
 /// The SSH side of the flow, for one desktop.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Ssh {
+    pub auth: Auth,
     /// The programs it runs.
     pub programs: Programs,
     /// The file of host keys the person confirmed in rein.
@@ -461,24 +476,27 @@ pub struct Ssh {
 }
 
 impl Ssh {
-    fn ssh(
+    fn run_ssh(
         &self,
         arguments: &[String],
         stdin: Option<Vec<u8>>,
         timeout: Duration,
+        password: Option<Arc<Password>>,
     ) -> Result<Output, Failure> {
-        run(&self.programs.ssh, arguments, stdin, timeout).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Failure::new(FailureKind::SshMissing, error.to_string())
-            } else {
-                Failure::new(FailureKind::Other, error.to_string())
-            }
-        })
+        run_with_password(&self.programs.ssh, arguments, stdin, timeout, password).map_err(
+            |error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Failure::new(FailureKind::SshMissing, error.to_string())
+                } else {
+                    Failure::new(FailureKind::Other, error.to_string())
+                }
+            },
+        )
     }
 
     /// The person's config for `target`.
     pub fn resolve(&self, target: &SshTarget) -> Result<Resolved, Failure> {
-        let output = self.ssh(&args::resolve_args(target), None, QUICK_TIMEOUT)?;
+        let output = self.run_ssh(&args::resolve_args(target), None, QUICK_TIMEOUT, None)?;
         if output.code != Some(0) {
             return Err(Failure::new(classify(&output.stderr), output.stderr));
         }
@@ -504,10 +522,12 @@ impl Ssh {
         timeout: Duration,
     ) -> Result<Output, Failure> {
         let resolved = self.resolve(target)?;
-        let output = self.ssh(
-            &args::exec_args(target, &self.known(&resolved), remote),
+        let password = self.auth.for_host(&resolved)?;
+        let output = self.run_ssh(
+            &args::exec_args(target, &self.known(&resolved), remote, password.is_some()),
             stdin,
             timeout,
+            password.clone(),
         )?;
         if output.timed_out {
             return Err(Failure::new(
@@ -516,7 +536,13 @@ impl Ssh {
             ));
         }
         if output.code == Some(255) {
-            return Err(Failure::new(classify(&output.stderr), output.stderr));
+            let kind = classify(&output.stderr);
+            if kind == FailureKind::AuthNeeded
+                && let Some(password) = password
+            {
+                self.auth.clear_if(&Arc::downgrade(&password));
+            }
+            return Err(Failure::new(kind, output.stderr));
         }
         Ok(output)
     }
@@ -557,10 +583,11 @@ impl Ssh {
                 .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
             std::fs::write(&empty, b"")
                 .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
-            let output = self.ssh(
+            let output = self.run_ssh(
                 &args::scan_args(target, &scanned, &empty),
                 None,
                 QUICK_TIMEOUT,
+                None,
             )?;
             let lines =
                 hostkeys::trusted_lines(&std::fs::read_to_string(&scanned).unwrap_or_default());
@@ -869,12 +896,21 @@ impl Ssh {
         remote_port: u16,
     ) -> Result<ForwardCommand, Failure> {
         let resolved = self.resolve(target)?;
-        if let Some(control_path) = resolved.control_path.as_deref() {
+        let password = self.auth.for_host(&resolved)?;
+        if password.is_none()
+            && let Some(control_path) = resolved.control_path.as_deref()
+        {
             let live = self
-                .ssh(&args::check_args(target, control_path), None, QUICK_TIMEOUT)
+                .run_ssh(
+                    &args::check_args(target, control_path),
+                    None,
+                    QUICK_TIMEOUT,
+                    None,
+                )
                 .is_ok_and(|output| output.code == Some(0));
             if live {
                 return Ok(ForwardCommand {
+                    password: None,
                     program: self.programs.ssh.clone(),
                     args: args::mux_forward_args(
                         target,
@@ -902,7 +938,9 @@ impl Ssh {
                 local_port,
                 remote_host,
                 remote_port,
+                password.is_some(),
             ),
+            password,
             hold_stdin: false,
             cancel: None,
         })
@@ -991,6 +1029,7 @@ mod tests {
              *) echo '{\"version\":\"2.7.0\",\"target\":\"x86_64-unknown-linux-musl\"}';; esac",
         );
         Ssh {
+            auth: Auth::default(),
             programs: Programs { ssh, keygen, reind },
             rein_known_hosts: dir.join("rein_known_hosts"),
             scratch: dir.join("scratch"),
@@ -1331,6 +1370,7 @@ mod tests {
             ),
         );
         let ssh = Ssh {
+            auth: Auth::default(),
             programs: Programs {
                 ssh: ssh_bin,
                 keygen: PathBuf::from("ssh-keygen"),
