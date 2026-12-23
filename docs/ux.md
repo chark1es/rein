@@ -132,9 +132,13 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
 
 ### Phone (<768 px): one column, grouped inbox, sheets
 
-- The tab bar holds Inbox (with a badge), Pull requests, Usage, Hosts and Settings; Memory opens
+- The tab bar holds Inbox, Pull requests, Usage, Hosts and Settings. Memory opens
   from Settings → Memory (ADR-166). Settings opens a grouped list of every other Settings page, in the desktop
   sidebar's order, with MCP servers and Skills under Tools; each page has a **‹ Settings** back control.
+- The Inbox badge counts threads with a pending decision or guest request, including approvals
+  forwarded to settled parents. Failures and lost connections count until the person opens the
+  thread. The badge also counts pending MCP approvals. Unread completions keep their marker on
+  the row. The badge disappears when nothing needs attention.
 - The inbox has the same sections as the sidebar (one list by default, project folders when this
   device groups by project), with the folding Working, Snoozed and Settled headings in thumb
   reach at the bottom.

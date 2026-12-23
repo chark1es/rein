@@ -12,9 +12,10 @@ import { useTranslation } from "react-i18next";
 import { PhoneSelectBar } from "@/components/inbox/BulkThreadActions";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useSelectMode } from "@/features/threads/selection";
+import type { ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
-import { isSnoozed, needsAttention } from "@/lib/inbox";
+import { isLegacySummary, isSettled, isSnoozed, needsAttention } from "@/lib/inbox";
 import { type Route, SETTINGS_ROUTE } from "@/lib/router";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { everyThreadScoped } from "@/lib/store/machines";
@@ -80,6 +81,29 @@ export function PhoneNav() {
   return useSelectMode() ? <PhoneSelectBar /> : <PhoneTabs />;
 }
 
+/** Unread completions keep their row marker. The tab counts only work for the person. */
+function countsTowardInboxBadge(thread: ThreadSummary, now: number): boolean {
+  if (thread.parent_thread_id || thread.side_chat_of || isSnoozed(thread, now)) return false;
+  // A child can ask for approval through its parent after the parent was settled.
+  if (thread.agent_state === "awaiting_approval") return true;
+  if (isSettled(thread)) return false;
+  if (thread.pending_guest_requests > 0) return true;
+  if (thread.agent_state === "rate_limited" && thread.resume_at) return false;
+  if (isLegacySummary(thread)) return needsAttention(thread, now);
+  if (!thread.needs_attention) return false;
+
+  if (thread.agent_state === "error" || thread.agent_state === "unreachable") {
+    // Unrelated activity can follow a failed turn. Only fall back to activity
+    // when the current turn hasn't ended or the summary lacks its completion.
+    if (!thread.active_turn_id && thread.last_turn_completed_at) return thread.unread;
+    return (
+      !thread.last_visited_at ||
+      Date.parse(thread.last_activity) > Date.parse(thread.last_visited_at)
+    );
+  }
+  return thread.agent_state === "rate_limited";
+}
+
 function PhoneTabs() {
   const { t } = useTranslation("sidebar");
   const route = useApp((state) => state.ui.route);
@@ -88,9 +112,8 @@ function PhoneTabs() {
   const approvals = useMcp((state) => state.approvals);
   const now = useNow();
   const needsYou =
-    Object.values(threads).filter(
-      (thread) => !isSnoozed(thread, now) && needsAttention(thread, now),
-    ).length + pendingMcpApprovals(approvals).length;
+    Object.values(threads).filter((thread) => countsTowardInboxBadge(thread, now)).length +
+    pendingMcpApprovals(approvals).length;
 
   return (
     <nav className="q-ph-tabbar" aria-label={t("phoneNav.label")}>
