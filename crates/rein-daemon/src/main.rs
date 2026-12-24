@@ -1,9 +1,26 @@
 //! `reind` process entry point.
 
 use clap::Parser;
+use rein_daemon::update::BuildSettings;
 use rein_daemon::{Cli, init_tracing_to};
 
+/// The update settings, read here rather than in the library so that changing
+/// them recompiles only this file (see [`BuildSettings`]). rustc records the
+/// variables, so cargo rebuilds the binary when one changes. The `H4RN_*`
+/// names are the pre-rename ones (ADR-066).
+const BUILD_SETTINGS: BuildSettings = BuildSettings {
+    repository: match option_env!("REIN_REPOSITORY") {
+        Some(value) => Some(value),
+        None => option_env!("H4RN_REPOSITORY"),
+    },
+    public_key: match option_env!("REIN_UPDATER_PUBKEY") {
+        Some(value) => Some(value),
+        None => option_env!("H4RN_UPDATER_PUBKEY"),
+    },
+};
+
 fn main() -> anyhow::Result<()> {
+    rein_daemon::update::init_build_settings(BUILD_SETTINGS);
     rein_daemon::terminal::init_launcher(std::env::current_exe()?)?;
     // `H4RN_*` settings from 1.x become `REIN_*` ones (ADR-066). This mutates
     // the environment, so it runs before the async runtime starts threads.
