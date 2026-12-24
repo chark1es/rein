@@ -8,7 +8,8 @@
 //   node scripts/ota-fingerprint.mjs              # the fingerprint
 //   node scripts/ota-fingerprint.mjs --env        # KEY=value lines for $GITHUB_ENV
 //   node scripts/ota-fingerprint.mjs --self-test  # every native source the
-//                                                 # phone compiles is counted
+//                                                 # phone compiles is counted, a
+//                                                 # version bump alone is not
 //
 // Runs under node or bun with no packages, so the Linux and macOS release jobs
 // compute the same value.
@@ -29,10 +30,12 @@
 // What does not:
 //   apps/mobile/src-tauri/icons/**   artwork, not part of the JS<->native contract
 //   the app version in tauri.conf.json, Cargo.toml, Cargo.lock and package.json
-//   (and rein-port-forward's, which follows it):
+//   (and rein-port-forward's, which follows it), and the versionName fallback in
+//   the Android overlay's app/build.gradle.kts:
 //   a release bumps it without changing anything native, and phones that have
 //   not updated from the store should keep receiving interface updates.
 
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -52,6 +55,7 @@ const INCLUDE = [
   "crates/rein-port-forward",
 ];
 const EXCLUDE_PREFIXES = ["apps/mobile/src-tauri/icons/"];
+const ANDROID_GRADLE = "apps/mobile/native/android/app/build.gradle.kts";
 
 function git(...args) {
   return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" });
@@ -98,6 +102,17 @@ function cargoLockWithoutOwnVersion(text) {
     .join("\n[[package]]\n");
 }
 
+/**
+ * Blanks the app version a release writes as the `versionName` fallback. Only a
+ * plain version literal on that exact line: any other edit to it still counts.
+ */
+function gradleWithoutVersionName(text) {
+  return text.replace(
+    /^([ \t]*versionName = tauriProperties\.getProperty\("tauri\.android\.versionName", ")\d+(?:\.\d+){1,2}(?:[-+][0-9A-Za-z.+-]+)?("\)[ \t]*)$/m,
+    "$1<app version>$2",
+  );
+}
+
 function normalise(path, text) {
   const lf = text.replace(/\r\n/g, "\n");
   switch (path) {
@@ -109,6 +124,8 @@ function normalise(path, text) {
       return cargoTomlWithoutVersion(lf);
     case "apps/mobile/src-tauri/Cargo.lock":
       return cargoLockWithoutOwnVersion(lf);
+    case ANDROID_GRADLE:
+      return gradleWithoutVersionName(lf);
     default:
       return null;
   }
@@ -172,12 +189,27 @@ function pathModules(crateDir) {
   return found;
 }
 
+/** Exercise the actual overlay so a Gradle rewrite cannot silently break OTA. */
+function versionSelfTest() {
+  const original = readFileSync(join(ROOT, ANDROID_GRADLE), "utf8");
+  const bumped = original.replace(
+    /"tauri\.android\.versionName", "[^"]+"/,
+    '"tauri.android.versionName", "999.0.0-rc.1"',
+  );
+  const native = original.replace(/targetSdk = \d+/, "targetSdk = 999");
+  assert.notEqual(bumped, original, "expected the Android versionName fallback");
+  assert.notEqual(native, original, "expected a targetSdk declaration");
+  const current = normalise(ANDROID_GRADLE, original);
+  assert.equal(normalise(ANDROID_GRADLE, bumped), current, "a release changed the runtime");
+  assert.notEqual(normalise(ANDROID_GRADLE, native), current, "a target SDK change was ignored");
+}
+
 /**
  * Every native source the phone compiles from outside its own folder must be
  * counted, or a change there would ship an interface update to phones whose
  * shell lacks it.
  */
-function selfTest() {
+function outsideSourcesSelfTest() {
   const outside = [];
   const seen = new Set();
   const crates = ["apps/mobile/src-tauri"];
@@ -205,7 +237,8 @@ function selfTest() {
 
 function main() {
   if (process.argv.includes("--self-test")) {
-    selfTest();
+    outsideSourcesSelfTest();
+    versionSelfTest();
     return;
   }
   const value = fingerprint();

@@ -768,6 +768,8 @@ jobs:
       # phone's side reads the same cases in its Rust tests.
       - name: The publish-side inline-script check agrees with the phone
         run: node packaging/scripts/ota-html-check.mjs --self-test
+      - name: Mobile releases reuse only compatible builds
+        run: bash packaging/scripts/test-mobile-release.sh
       - name: Release manifests render from per-architecture DMGs
         run: bash packaging/scripts/test-release-scripts.sh
       - name: Test the one-line installer (ADR-121)
@@ -873,3 +875,17 @@ jobs:
                   and ($gate_of[.key] != null)
                   and ($gates[$gate_of[.key]] == "false")))
           ' >/dev/null
+
+  # Sign only the main push that passed Check. Pull requests never publish.
+  ota:
+    needs: check
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push'
+          && github.ref == 'refs/heads/main' && needs.check.result == 'success' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/ota.yml
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      REIN_UPDATER_PUBKEY: ${{ secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY }}

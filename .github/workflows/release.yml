@@ -6,6 +6,13 @@ name: Release
 # A stable tag also publishes the phone's over-the-air interface update to the
 # rolling `ota-<fingerprint>` pre-release (the `ota` job, ADR-120).
 #
+# A stable tag whose native phone runtime did not change since the previous
+# stable release skips the Android and iOS builds and both store uploads: the
+# interface update reaches those phones, and the release carries the previous
+# Android assets forward (packaging/scripts/mobile-release.sh). The repository
+# variable FORCE_MOBILE_BUILD (`true`, or the tag's name) forces the builds.
+# Dry runs and pre-release tags always build both apps.
+#
 # Required secrets and repository variables are listed in docs/release.md.
 #
 # Only a pushed `v*` tag publishes anything. A pull request that changes this
@@ -79,6 +86,11 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
       release_id: ${{ steps.release.outputs.release_id }}
       daemon_matrix: ${{ steps.version.outputs.daemon_matrix }}
+      # `true` unless a stable tag's plan says the phone builds can be skipped.
+      mobile_build: ${{ steps.mobile.outputs.mobile_build || 'true' }}
+      # Both empty except on a stable tag.
+      mobile_base: ${{ steps.mobile.outputs.mobile_base }}
+      mobile_runtime: ${{ steps.mobile.outputs.mobile_runtime }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve version
@@ -126,6 +138,14 @@ jobs:
             echo "Set both, or neither: a daemon release without a signed SHA256SUMS cannot update itself." >&2
             exit 1
           fi
+      - name: Plan the mobile builds
+        id: mobile
+        if: github.event_name == 'push' && steps.version.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_MOBILE_BUILD: ${{ vars.FORCE_MOBILE_BUILD }}
+          OTA_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.REIN_UPDATER_PUBKEY != '' || secrets.H4RN_UPDATER_PUBKEY != '') }}
+        run: bash packaging/scripts/mobile-release.sh plan
       - name: Create draft release
         id: release
         if: github.event_name == 'push'
@@ -546,6 +566,7 @@ jobs:
   android:
     name: Android release
     needs: prepare
+    if: needs.prepare.outputs.mobile_build == 'true'
     # Signing secrets live in the `release` environment, which only a `v*`
     # tag can use; a dry run takes no environment and sees no secret.
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
@@ -649,13 +670,11 @@ jobs:
           path: dist/android/*
           if-no-files-found: error
 
-  # Uploads the signed AAB to Google Play in parallel with `publish` so store
-  # submission does not sit on the serial path ahead of GitHub Release
-  # publication. Tag pushes only (`environment: release`).
+  # A release waits for configured uploads before advertising a reusable runtime.
   android-upload:
     name: Android Play upload
     needs: [prepare, android]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && needs.prepare.outputs.mobile_build == 'true'
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -702,6 +721,7 @@ jobs:
   ios:
     name: iOS
     needs: prepare
+    if: needs.prepare.outputs.mobile_build == 'true'
     # Signing secrets live in the `release` environment, which only a `v*`
     # tag can use; a dry run takes no environment and sees no secret.
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
@@ -925,14 +945,13 @@ jobs:
           path: dist/ios/*
           if-no-files-found: error
 
-  # Uploads the signed IPA to TestFlight (and waits for App Store Connect
-  # processing when REIN_TESTFLIGHT_EXTERNAL=true) in parallel with `publish`
-  # and `ota` so Apple's processing wait does not sit serially before the
-  # GitHub Release and OTA publication. Tag pushes only (`environment: release`).
+  # With external testing enabled this also waits for App Store Connect processing.
   ios-upload:
     name: iOS TestFlight upload
     needs: [prepare, ios]
-    if: github.event_name == 'push' && needs.ios.outputs.has_apple_signing == 'true'
+    if: >-
+      github.event_name == 'push' && needs.prepare.outputs.mobile_build == 'true'
+      && needs.ios.outputs.has_apple_signing == 'true'
     environment: release
     runs-on: macos-latest
     timeout-minutes: 100
@@ -1096,18 +1115,27 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [prepare, desktop, daemon, daemon-macos-arch, daemon-macos, daemon-macos-dry-run, android, ios, connect-image, connect-image-merge]
-    # On a tag push, every build and merge job must succeed (only
-    # daemon-macos-dry-run is skipped). On a dry run, daemon-macos-arch,
-    # daemon-macos and connect-image-merge are skipped while
+    needs: [prepare, desktop, daemon, daemon-macos-arch, daemon-macos, daemon-macos-dry-run, android, ios, android-upload, ios-upload, connect-image, connect-image-merge]
+    # Dry runs skip daemon-macos-arch, daemon-macos and connect-image-merge while
     # daemon-macos-dry-run produces the universal macOS daemon archive.
+    # `android` and `ios` must both succeed, or both be skipped because the
+    # plan said so: a failed, cancelled or unplanned skipped build never
+    # publishes.
     if: >-
       ${{ !cancelled()
           && needs.prepare.result == 'success'
           && needs.desktop.result == 'success'
           && needs.daemon.result == 'success'
-          && needs.android.result == 'success'
-          && needs.ios.result == 'success'
+          && ((needs.prepare.outputs.mobile_build == 'true'
+               && needs.android.result == 'success'
+               && needs.ios.result == 'success'
+               && (needs.prepare.outputs.mobile_runtime == ''
+                   || (needs.android-upload.result == 'success'
+                       && (needs.ios.outputs.has_apple_signing != 'true'
+                           || needs.ios-upload.result == 'success'))))
+              || (needs.prepare.outputs.mobile_build == 'false'
+                  && needs.android.result == 'skipped'
+                  && needs.ios.result == 'skipped'))
           && needs.connect-image.result == 'success'
           && ((github.event_name == 'push'
                && needs.daemon-macos-arch.result == 'success'
@@ -1120,8 +1148,8 @@ jobs:
     permissions:
       contents: write
     env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+      # Only "Sign checksums" gets the key itself.
+      HAS_SIGNING_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
@@ -1134,10 +1162,6 @@ jobs:
           pattern: daemon-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: android
-          path: dist
       - name: Download desktop assets from the draft release
         if: github.event_name == 'push'
         env:
@@ -1147,6 +1171,27 @@ jobs:
           # Written again below; a re-run must not checksum or keep the
           # previous attempt's copies.
           rm -f dist/latest.json dist/SHA256SUMS dist/SHA256SUMS.sig dist/packaging-manifests.tar.gz
+          rm -f dist/app-release.aab dist/app-release.apk dist/mobile-runtime.txt
+      # After the draft's assets, so a re-run never keeps the Android files of
+      # an attempt that planned differently.
+      - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.mobile_build == 'true'
+        with:
+          name: android
+          path: dist
+      - name: Carry the previous Android assets forward
+        if: needs.prepare.outputs.mobile_build == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_TAG: ${{ needs.prepare.outputs.mobile_base }}
+        run: bash packaging/scripts/mobile-release.sh carry "$BASE_TAG" dist
+      # Overwrite any marker left on the draft by a previous attempt,
+      # including when this attempt no longer has updater keys.
+      - name: Record the mobile runtime
+        if: github.event_name == 'push' && needs.prepare.outputs.prerelease == 'false'
+        env:
+          MOBILE_RUNTIME: ${{ needs.prepare.outputs.mobile_runtime || 'disabled' }}
+        run: printf '%s\n' "${MOBILE_RUNTIME}" >dist/mobile-runtime.txt
       - uses: actions/download-artifact@v8
         if: github.event_name != 'push'
         with:
@@ -1159,7 +1204,7 @@ jobs:
       # self-hosted mirror of the assets from offering it either. The file is
       # still generated and kept as a workflow artifact, so an rc tag tests it.
       - name: Generate the updater manifest
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        if: env.HAS_SIGNING_KEY == 'true'
         run: |
           out=dist/latest.json
           [[ "${PRERELEASE}" == "true" ]] && out="${RUNNER_TEMP}/latest.json"
@@ -1169,7 +1214,7 @@ jobs:
             --out "${out}"
           cp "${out}" "${RUNNER_TEMP}/latest.preview.json"
       - uses: actions/upload-artifact@v7
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        if: env.HAS_SIGNING_KEY == 'true'
         with:
           name: updater-manifest
           path: ${{ runner.temp }}/latest.preview.json
@@ -1190,14 +1235,17 @@ jobs:
           mv "$RUNNER_TEMP/sums.txt" SHA256SUMS
           cat SHA256SUMS
       - uses: oven-sh/setup-bun@v2
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        if: env.HAS_SIGNING_KEY == 'true'
         with:
           bun-version: 1.5.0
       - name: Install signing tooling
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        if: env.HAS_SIGNING_KEY == 'true'
         run: bun install --frozen-lockfile
       - name: Sign checksums
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        if: env.HAS_SIGNING_KEY == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           # Sign SHA256SUMS with the same minisign key the desktop updater
           # uses. `reind update` refuses a release without this signature.
@@ -1249,47 +1297,47 @@ jobs:
   # interface must not reach store users.
   ota:
     name: Publish the phone interface update
-    needs: [prepare, android, ios, publish]
-    # A tag skips publish's dry-run-only dependency. Check publication
-    # explicitly so that skipped ancestor doesn't suppress a stable update.
+    needs: [prepare, publish]
+    # A tag skips publish's dry-run-only dependency, and maybe both mobile
+    # builds. Check publication explicitly so those skipped ancestors don't
+    # suppress a stable update; publish itself checks every build's result.
     if: >-
       ${{ !cancelled() && github.event_name == 'push'
           && needs.prepare.outputs.prerelease == 'false'
+          && needs.prepare.outputs.mobile_runtime != ''
           && needs.publish.result == 'success' }}
-    environment: release
+    # One writer at a time per rolling `ota-<fingerprint>` release, whichever
+    # workflow it runs in.
+    concurrency:
+      group: ota-${{ needs.prepare.outputs.mobile_runtime }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # The key the store builds compile in; the publish script refuses a
       # signature that does not verify against it.
       REIN_UPDATER_PUBKEY: ${{ secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY }}
     steps:
       - uses: actions/checkout@v7
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
       # What `tauri android|ios build` runs as its beforeBuildCommand. The
       # interface reads no TAURI_ENV_* value, and vite.config.ts only uses
       # them for a Windows target or a debug build, so this is the same output.
       - name: Build the interface
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
         run: bun run --cwd apps/ui build
       - name: Sign the bundle
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bash packaging/scripts/ota-publish.sh build --dist apps/ui/dist --out "${RUNNER_TEMP}/ota"
       - name: Upload to the rolling pre-release
-        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash packaging/scripts/ota-publish.sh upload --out "${RUNNER_TEMP}/ota"
-      - name: No signing key
-        if: env.TAURI_SIGNING_PRIVATE_KEY == ''
-        run: echo "TAURI_SIGNING_PRIVATE_KEY is unset; no interface update is published."

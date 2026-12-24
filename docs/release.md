@@ -2,11 +2,11 @@
 
 A release is one semver tag. Pushing `v*` runs
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds
-every target, attaches artifacts and checksums to a GitHub release, and pushes
-the multi-arch relay image. Package-manager manifests are generated but **not**
-published; a maintainer submits them by hand.
+the desktop, daemon and any required mobile apps, attaches artifacts and
+checksums to a GitHub release, and pushes the multi-arch relay image.
+A maintainer submits the generated package-manager manifests by hand.
 
-Only a pushed tag publishes. The same workflow runs as a **dry run** on a pull
+Only a pushed tag publishes a full release. The same workflow runs as a **dry run** on a pull
 request that changes it, `deploy/Dockerfile` or `packaging/`, and from
 **Run workflow** (`workflow_dispatch`): it builds the whole matrix unsigned
 (no secret reaches a dry run, whichever branch it runs from), builds both relay
@@ -66,7 +66,22 @@ but refuses to self-update.
 
 Draft releases are created first, so a failed matrix leaves a draft rather than
 a half-public release. `publish` only flips the release to public after desktop,
-daemon, Android, iOS and relay-image jobs succeed.
+daemon, relay-image and any required mobile builds succeed. The job waits for
+store uploads. A failed upload blocks publication only when the release would
+record a reusable runtime. Stable builds without updater keys record `disabled` instead.
+
+### When the phone apps build
+
+Stable tags with the same `mobile-runtime.txt` fingerprint as the latest
+stable release skip both phone builds and store submissions. They keep the
+previous Android downloads and ship the new interface over the air. The first
+stable release with this workflow, native changes, or missing updater keys
+trigger full phone builds. To request one for a specific release, set the
+Actions repository variable `FORCE_MOBILE_BUILD` to the exact tag (such as
+`v2.9.0`) before pushing it. Pre-release tags and dry runs still build both apps.
+
+Compatible changes on `main` also publish after CI without a version bump
+or a release tag. See [phone interface updates](mobile-ota.md#publishing).
 
 ### Build time
 

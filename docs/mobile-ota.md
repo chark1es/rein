@@ -39,9 +39,10 @@ interface talks to:
 
 Only tracked files count, so `gen/`, `target/` and other generated files never
 do. The app version in `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` and
-`package.json` (and `rein-port-forward`'s, which follows it) is left out: a release bumps it without changing anything
-native, and a phone that has not taken a store update yet keeps getting
-interface updates.
+`package.json`, the Android Gradle `versionName` fallback and the matching
+`rein-port-forward` package version are left out. Bumping them alone keeps
+phones on the same runtime. Changes to SDK levels, dependencies and other
+native settings still change the fingerprint.
 
 The release jobs compile the fingerprint into the store builds
 (`REIN_OTA_RUNTIME`), with the built-in bundle's id (`REIN_OTA_EMBEDDED_ID`) and
@@ -160,37 +161,41 @@ the bundle; the next publish (a newer id) is taken again.
 
 ## Publishing
 
-- **With a release.** Every stable `v*` tag publishes the interface of that
-  commit after the release is published (the `ota` job in
-  `.github/workflows/release.yml`). A pre-release tag (`v1.2.3-rc.1`) never
-  does, so an rc's interface never reaches store users. Without
-  `TAURI_SIGNING_PRIVATE_KEY` the job only says so.
-- **On demand from main.** Actions → **Phone interface update** → Run workflow
-  on `main` (`.github/workflows/ota.yml`), with optional notes. It builds the
-  interface, computes main's fingerprint, signs and uploads. Phones on a store
-  build with that fingerprint get it; if main's native files changed since the
-  last store build, no phone has that fingerprint yet and nothing happens.
+- **Automatically on main.** A push changing `apps/ui`, `bun.lock`, the root
+  `package.json` or `patches/` calls [Phone interface update](../.github/workflows/ota.yml)
+  after CI's **Check** passes. It runs on the exact commit that passed.
+- **On demand.** In Actions, run **Phone interface update** on `main` with
+  optional notes. This skips the changed-path check. Both main paths skip
+  pre-release app versions and wait for a matching stable native runtime.
+  The job summary explains when a new store build is needed. If a compatible
+  store build was still running when the check skipped an update, run the
+  workflow on main again after the stable release is published.
+- **With a stable release.** The [release workflow](../.github/workflows/release.yml)
+  publishes the tag's interface after the GitHub release succeeds. Pre-release
+  tags build the apps for testing and never update the rolling bundle.
 
-Both use `packaging/scripts/ota-publish.sh` (`build`, then `upload`), and the
-same `bun run --cwd apps/ui build` the phone build runs before embedding the
-interface. Before uploading, the script verifies the signed manifest against
-`REIN_UPDATER_PUBKEY` (`packaging/scripts/ota-verify.mjs`), so a signing key
-that is not the pair of the key the phones carry fails the publish instead of
-every phone's check.
+Each OTA-enabled stable release includes `mobile-runtime.txt` in its checksums.
+[The release planner](../packaging/scripts/mobile-release.sh) reads the latest
+stable release's recorded fingerprint. A missing record (including the first
+release with this change) or a different fingerprint requires fresh Android and
+iOS builds. A match skips both builds and store uploads, carries the previous
+APK and AAB forward after checking their checksums, and delivers the interface
+over the air. To force new store builds, set the repository Actions variable
+`FORCE_MOBILE_BUILD` to the exact upcoming tag, including the `v`, before
+pushing it. Use this for app icon changes, which are excluded from the
+fingerprint. The value `true` forces every stable tag until cleared.
 
-**One-time setting for `ota.yml`.** The signing key lives in the `release`
-environment, whose deployment rule currently allows only `v*` tags, so the
-workflow cannot read it from `main`. The owner adds `main` once, under
-Settings → Environments → release → Deployment branches and tags → Add
-deployment branch or tag rule → Branch, `main`, or:
+All publishers use `packaging/scripts/ota-publish.sh` and the phone's
+`bun run --cwd apps/ui build`. They queue per runtime. An older CI run or
+tag cannot replace a newer bundle. If an upload is interrupted, rerun that
+publish or publish a newer commit for the same runtime.
 
-```sh
-gh api -X POST repos/chark1es/rein/environments/release/deployment-branch-policies \
-  -f name=main -f type=branch
-```
-
-This lets any workflow job on `main` that names the `release` environment read
-its secrets, which is already true of anyone who can push workflows to `main`.
+The updater key pair belongs in **repository** secrets, as for desktop and
+daemon updates (see [release setup](release.md#4-repository-secrets-and-variables)).
+The signing step reads `TAURI_SIGNING_PRIVATE_KEY` and its optional password.
+The script verifies the signed manifest against `REIN_UPDATER_PUBKEY`
+(falling back to `H4RN_UPDATER_PUBKEY`) before upload. Keep the `release`
+environment restricted to `v*` tags. Main needs no store credentials.
 
 **Testing the script.** `packaging/scripts/test-ota-publish.sh` makes a
 throwaway key, publishes a small bundle into a temp folder and verifies it with
