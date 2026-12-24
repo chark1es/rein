@@ -12,7 +12,9 @@ publish = false
 
 [lib]
 name = "rein_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Only what main.rs links. The static and shared libraries in Tauri's template
+# are for phone apps, which apps/mobile builds.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }

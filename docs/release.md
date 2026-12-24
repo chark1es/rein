@@ -14,7 +14,9 @@ image architectures without pushing, renders the package manifests and
 `SHA256SUMS` from the bundles, and keeps them as the `release-dry-run` workflow
 artifact. It creates no release and pushes, uploads or submits nothing. On a pull
 request it leaves out the phone apps, or the relay image, when the pull request
-touches none of their inputs; **Run workflow** always builds everything.
+touches none of their inputs, and leaves the iOS app to CI, which builds the same
+simulator app, unless the pull request changes how a release builds it.
+**Run workflow** always builds everything.
 
 The workflow and the scripts under [`packaging/`](../packaging/README.md) are the
 only release machinery. Nothing here needs a local toolchain except for the
