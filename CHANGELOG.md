@@ -31,6 +31,9 @@ All notable changes to rein are recorded here. The format follows
 
 - **A link that launches the iPhone app is no longer lost.** Opening a `rein://` link while the app
   was closed now reaches it (fixed in Tauri's window library).
+- **Dialogs opened in Settings look right again.** On wide windows, some stretched to the width of
+  the page and dimmed only part of the window, such as the one offering rein memory in place of
+  Claude's.
 
 ## 2.8.1 — 2026-12-23
 

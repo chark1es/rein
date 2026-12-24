@@ -6731,7 +6731,9 @@ dl.q-tool-io-in {
   margin: 0 auto;
   padding: 24px 32px 64px;
 }
-.q-form:not(.wide) > * {
+/* Not the dialogs, scrims and menus a page renders in place: they are in the
+   top layer and size themselves. */
+.q-form:not(.wide) > :where(:not([popover])) {
   max-width: var(--container-form);
 }
 /* "Settings for [All computers ▾]" over a computer-backed Settings page
@@ -9784,7 +9786,7 @@ html.q-scanning #root {
     max-width: 100%;
     padding: 16px 16px 32px;
   }
-  .q-form:not(.wide) > * {
+  .q-form:not(.wide) > :where(:not([popover])) {
     max-width: none;
   }
   .q-form-head {
