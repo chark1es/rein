@@ -1,22 +1,19 @@
 import "@/styles/appearance.css";
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import type { TFunction } from "i18next";
-import { CheckIcon, DownloadIcon, UploadIcon } from "lucide-react";
-import { type CSSProperties, useId, useMemo, useRef, useState } from "react";
+import { CheckIcon, DownloadIcon, PlusIcon, UploadIcon } from "lucide-react";
+import { type CSSProperties, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { HostFace } from "@/components/agent/HostFace";
 import { Input } from "@/components/ui/input";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import type { MachineColor } from "@/gen";
-import { machineName } from "@/hooks/use-inbox-input";
 import { machineSeed } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
 import { isPhoneApp } from "@/lib/platform/phoneStart";
-import { pushToast, resolvedTheme, setMachineColor, useApp } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, type MachineKey, machineIdOf } from "@/lib/store/machines";
+import { pushToast, resolvedTheme, useApp } from "@/lib/store/appStore";
 import {
   type CustomCssProblem,
   setCustomCss,
@@ -27,7 +24,6 @@ import {
   useAppearance,
 } from "@/lib/theme/appearance";
 import { contrast, isHex, parseColor } from "@/lib/theme/color";
-import { MACHINE_COLOR_ORDER, MACHINE_COLORS } from "@/lib/theme/machineColors";
 import {
   BUILT_IN_THEMES,
   type CustomTheme,
@@ -45,6 +41,7 @@ import {
   type Tokens,
 } from "@/lib/theme/palette";
 import { cn } from "@/lib/utils";
+import { type ColorRow, ColorSwatches, useColorChoice, useColorRows } from "./MachineColorPicker";
 import { downloadTheme, parseThemeJson } from "./themeFile";
 
 /** The colours a theme card draws: page, sidebar, text and accent. */
@@ -54,17 +51,21 @@ function swatch(id: PaletteId, mode: Mode, custom: CustomTheme | null): Seeds {
   return { bg: tokens.bg, side: tokens["bg-side"], fg: tokens.fg, accent: tokens.accent };
 }
 
-/** A small drawing of a theme: a sidebar strip, two text lines and an accent dot. */
-function ThemeSwatch({ seeds }: { seeds: Seeds }) {
+/** One mode of a theme, as its half of a card: sidebar, page, text and accent. */
+function ThemeHalf({ mode, seeds }: { mode: Mode; seeds: Seeds }) {
   return (
-    <span className="q-theme-sw" style={{ background: seeds.bg }} aria-hidden="true">
-      <span className="side" style={{ background: seeds.side }} />
-      <span className="lines">
-        <span style={{ background: seeds.fg }} />
-        <span style={{ background: seeds.fg, opacity: 0.45 }} />
-      </span>
-      <span className="dot" style={{ background: seeds.accent }} />
-    </span>
+    <span
+      className={`q-theme-half ${mode}`}
+      style={
+        {
+          "--h-bg": seeds.bg,
+          "--h-side": seeds.side,
+          "--h-fg": seeds.fg,
+          "--h-accent": seeds.accent,
+        } as CSSProperties
+      }
+      aria-hidden="true"
+    />
   );
 }
 
@@ -96,12 +97,22 @@ export function ThemePicker() {
           const selected = appearance.palette === id;
           const missing = id === "custom" && !appearance.custom;
           return (
-            <Radio key={id} value={id} className="q-theme-card">
+            <Radio
+              key={id}
+              value={id}
+              className="q-theme-card"
+              data-custom={id === "custom" || undefined}
+              data-create={missing || undefined}
+            >
               {/* Both halves, so a theme's light and dark read at a glance. */}
-              <span className="pair">
-                <ThemeSwatch seeds={swatch(missing ? "quiet" : id, "light", appearance.custom)} />
-                <ThemeSwatch seeds={swatch(missing ? "quiet" : id, "dark", appearance.custom)} />
-              </span>
+              {missing ? (
+                <PlusIcon size={15} aria-hidden />
+              ) : (
+                <span className="pair">
+                  <ThemeHalf mode="light" seeds={swatch(id, "light", appearance.custom)} />
+                  <ThemeHalf mode="dark" seeds={swatch(id, "dark", appearance.custom)} />
+                </span>
+              )}
               <span className="nm">
                 {id === "custom" && appearance.custom?.name
                   ? appearance.custom.name
@@ -453,93 +464,19 @@ export function CustomCssSection() {
   );
 }
 
-type ColorRow = {
-  key: MachineKey;
-  name: string;
-  seed: string;
-  color: MachineColor | null;
-  supported: boolean | undefined;
-};
-
-function useColorRows(): ColorRow[] {
-  const machines = useApp((state) => state.machines);
-  const focus = useApp((state) => state.focus);
-  const elsewhere = useApp((state) => state.elsewhere);
-  const own = useApp((state) =>
-    state.focus === LOCAL_MACHINE
-      ? state.daemonMachineId
-      : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null),
-  );
-  return useMemo(() => {
-    const connected = new Set<MachineKey>([...(focus ? [focus] : []), ...Object.keys(elsewhere)]);
-    return [...connected].map((key) => ({
-      key,
-      name: machineName(key, machines[key]?.name),
-      seed: machineIdOf(key) ?? own ?? key,
-      color: machines[key]?.color ?? null,
-      supported: machines[key]?.colorSupported,
-    }));
-  }, [machines, focus, elsewhere, own]);
-}
-
 /** One computer's colour: none, or one of the six. */
-function ColorPicker({ row }: { row: ColorRow }) {
-  const { t } = useTranslation("settings");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Only a computer that said it keeps a colour gets the picker: an older
-  // daemon, or one whose hello has not arrived yet, cannot store one.
-  const disabled = busy || row.supported !== true;
-  const choose = async (color: MachineColor | null) => {
-    if (color === row.color) return;
-    setBusy(true);
-    setError(null);
-    const result = await setMachineColor(row.key, color);
-    setBusy(false);
-    if (!result.ok) setError(result.error);
-  };
-  const options: Array<MachineColor | null> = [null, ...MACHINE_COLOR_ORDER];
+function ColorField({ row }: { row: ColorRow }) {
+  const choice = useColorChoice(row);
   return (
     <div className="q-field">
-      <div className="lab">
-        <div className="t q-mc-name">
-          <EntityAvatar seed={machineSeed(row.seed)} kind="machine" label={row.name} size={16} />
-          <span>{row.name}</span>
-        </div>
-        <div className={cn("s", error && "q-err-text")}>
-          {error ??
-            (row.supported === false
-              ? t("appearance.machineColors.update", { name: row.name })
-              : row.supported === undefined
-                ? t("appearance.machineColors.checking", { name: row.name })
-                : row.color
-                  ? t(`appearance.machineColors.names.${row.color}`)
-                  : t("appearance.machineColors.none"))}
+      <div className="lab q-mc-lab">
+        <HostFace seed={machineSeed(row.seed)} color={row.color} size={36} />
+        <div>
+          <div className="t">{row.name}</div>
+          <div className={cn("s", choice.error && "q-err-text")}>{choice.note}</div>
         </div>
       </div>
-      <RadioGroup<MachineColor | "none">
-        className="ctl q-mc-pick"
-        aria-label={t("appearance.machineColors.pickLabel", { name: row.name })}
-        value={row.color ?? "none"}
-        disabled={disabled}
-        onValueChange={(value) => void choose(!value || value === "none" ? null : value)}
-      >
-        {options.map((color) => {
-          const label = color
-            ? t(`appearance.machineColors.names.${color}`)
-            : t("appearance.machineColors.none");
-          return (
-            <Radio
-              key={color ?? "none"}
-              value={color ?? "none"}
-              aria-label={label}
-              title={label}
-              className={cn("q-mc-opt", !color && "none")}
-              style={(color ? { "--mc": MACHINE_COLORS[color] } : {}) as CSSProperties}
-            />
-          );
-        })}
-      </RadioGroup>
+      <ColorSwatches row={row} choice={choice} className="ctl" />
     </div>
   );
 }
@@ -556,7 +493,7 @@ export function MachineColorsSection() {
       {rows.length === 0 ? (
         <p className="desc">{t("appearance.machineColors.empty")}</p>
       ) : (
-        rows.map((row) => <ColorPicker key={row.key} row={row} />)
+        rows.map((row) => <ColorField key={row.key} row={row} />)
       )}
       <div className="q-field">
         <div className="lab">

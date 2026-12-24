@@ -15,6 +15,7 @@ import {
   runActive,
   runFromStage,
   skipReason,
+  versionStops,
 } from "./hostUpdateLogic";
 
 const updatable: SelfUpdate = {
@@ -290,5 +291,73 @@ describe("runs", () => {
         { machineId: "c", name: "c", running: null },
       ]).map((entry) => entry.machineId),
     ).toEqual(["b", "c"]);
+  });
+});
+
+describe("the line of versions", () => {
+  const on = (name: string, version: string | null, over: Partial<FleetMachine> = {}) =>
+    machine({
+      machineId: name,
+      name,
+      probe: version === null ? null : { version, selfUpdate: updatable },
+      ...over,
+    });
+  const read = (machines: FleetMachine[], target: string) =>
+    versionStops(machines, target).stops.map((stop) => [
+      stop.from === stop.to ? stop.to : `${stop.from}-${stop.to}`,
+      stop.machines.map((entry) => entry.name),
+    ]);
+
+  it("stands each machine on its version, oldest first, and ends where all should be", () => {
+    const fleet = [on("orion", "2.7.0"), on("vega", "2.10.0"), on("rigel", "2.7.0")];
+    expect(read(fleet, "2.11.0")).toEqual([
+      ["2.7.0", ["orion", "rigel"]],
+      ["2.10.0", ["vega"]],
+      ["2.11.0", []],
+    ]);
+    const { stops } = versionStops(fleet, "2.11.0");
+    expect(stops.map((stop) => stop.newest)).toEqual([false, false, true]);
+  });
+
+  it("draws only the newest target when update feeds differ, regardless of host order", () => {
+    const newer = on("vega", "2.7.0", {
+      probe: { version: "2.7.0", selfUpdate: { ...updatable, available_version: "2.9.0" } },
+    });
+    const older = on("orion", "2.6.0");
+    const expected = [
+      ["2.6.0", ["orion"]],
+      ["2.7.0", ["vega"]],
+      ["2.9.0", []],
+    ];
+    expect(read([older, newer], "2.8.0")).toEqual(expected);
+    expect(read([newer, older], "2.8.0")).toEqual(expected);
+  });
+
+  it("adds no empty end when a machine is already there, or past it", () => {
+    expect(read([on("orion", "2.8.0")], "2.8.0")).toEqual([["2.8.0", ["orion"]]]);
+    expect(read([on("orion", "2.9.0")], "2.8.0")).toEqual([["2.9.0", ["orion"]]]);
+  });
+
+  it("folds the oldest versions into one stop when there are many", () => {
+    const fleet = ["2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.5.0", "2.6.0"].map((v) => on(v, v));
+    expect(read(fleet, "2.6.0")).toEqual([
+      ["2.1.0-2.3.0", ["2.1.0", "2.2.0", "2.3.0"]],
+      ["2.4.0", ["2.4.0"]],
+      ["2.5.0", ["2.5.0"]],
+      ["2.6.0", ["2.6.0"]],
+    ]);
+  });
+
+  it("names a machine nobody has heard from, and leaves out one that is off or removed", () => {
+    const { stops, unheard } = versionStops(
+      [
+        on("quiet", null),
+        on("off", "2.0.0", { turnedOff: true }),
+        on("left", null, { removed: true }),
+      ],
+      "2.8.0",
+    );
+    expect(stops).toEqual([]);
+    expect(unheard.map((entry) => entry.name)).toEqual(["quiet"]);
   });
 });

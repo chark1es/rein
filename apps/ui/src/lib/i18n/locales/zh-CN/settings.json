@@ -7,7 +7,7 @@
   },
   "general": {
     "title": "通用",
-    "lead": "rein 如何启动，以及在哪里保存本地状态。",
+    "lead": "管理启动、更新和本地数据。",
     "dataDirectory": "数据目录",
     "welcome": "欢迎页面",
     "welcomeHint": "再次设置智能体、手机和项目",
@@ -62,7 +62,7 @@
   },
   "appearance": {
     "title": "外观",
-    "lead": "rein 默认跟随系统设置。主题和自定义 CSS 仅应用于此设备；电脑颜色保存在各自的电脑上。",
+    "lead": "为此设备选择主题，并为各台计算机设置颜色。",
     "theme": "主题",
     "colorScheme": "配色方案",
     "followsSystem": "跟随系统设置",
@@ -184,6 +184,10 @@
         "rose": "玫瑰",
         "copper": "铜色"
       }
+    },
+    "preview": {
+      "label": "此主题下打开的对话预览",
+      "text": "单次运行的失败概率为 $q$。运行 20 次，至少失败一次的概率如下。"
     }
   },
   "notifications": {
@@ -590,7 +594,7 @@
   },
   "hosts": {
     "title": "主机与设备",
-    "lead": "主机是运行智能体的机器；WSL 发行版是独立的主机，拥有各自的 harness 和凭据。设备是你用来监督它们的手机和电脑。",
+    "lead": "选择运行智能体的主机和可访问它们的设备。",
     "addHost": "添加主机",
     "addHostToast": "使用 reind login 添加机器。",
     "addHostToastHint": "在该机器上运行 `reind login --connect <url>`，然后刷新。",
@@ -622,7 +626,6 @@
       "confirm": "停用"
     },
     "loadingHosts": "正在加载主机…",
-    "noHostsYet": "还没有主机响应。请启动守护进程，或在上方连接远程机器。",
     "noneInstalled": "未安装",
     "transport": "传输方式",
     "transportHint": "由 Rust 传输层选择；TypeScript 仅负责显示。",
@@ -634,12 +637,9 @@
     "table": {
       "machine": "机器",
       "hosts": "主机",
-      "host": "主机",
       "system": "系统",
       "connection": "连接",
-      "presence": "在线状态",
       "harnesses": "Harness",
-      "latency": "延迟",
       "enabled": "启用"
     },
     "relayLink": {
@@ -697,7 +697,6 @@
     "asleep": "休眠中",
     "rename": {
       "button": "重命名 {{name}}…",
-      "label": "重命名",
       "title": "重命名 {{name}}",
       "field": "电脑名称",
       "everywhere": "你使用的所有设备都会显示新名称。",
@@ -712,6 +711,18 @@
       "save": "保存名称",
       "failed": "无法重命名 {{name}}",
       "olderRelay": "此 rein-connect 还不能重命名电脑。请更新 rein-connect，或在那台电脑上运行 reind name。"
+    },
+    "map": {
+      "label": "主机以及此设备如何连接它们",
+      "alone": "添加另一台电脑后，它会显示在这里。",
+      "updateReady": "有可用更新",
+      "connectTo": "连接到 {{name}}",
+      "wslOn": "{{name}} 上的 WSL",
+      "showLess": "收起",
+      "noThreads": "没有打开的对话",
+      "moreThreads_other": "还有 {{count, number}} 个",
+      "color": "颜色",
+      "connectForColor": "连接到 {{name}} 后才能更改颜色。"
     }
   },
   "network": {
@@ -1620,7 +1631,6 @@
     "update": "更新",
     "updateLabel": "更新 {{name}} 上的 rein",
     "updateAll": "全部更新",
-    "otherMachines": "其他机器",
     "behind_other": "有 {{count, number}} 台机器运行的 rein 早于 {{version}}。",
     "behindMixed_other": "有 {{count, number}} 台机器运行的 rein 早于其最新版本。",
     "current": "从这里能连接的机器都运行 {{version}} 或更新版本。",
@@ -1687,7 +1697,9 @@
       "restartTurns": "这台电脑上有线程正在运行。重启前会先询问是否停止它们。",
       "restart": "重启以更新",
       "dismiss": "关闭"
-    }
+    },
+    "unheard": "尚未获知 {{machines}} 的版本。",
+    "range": "{{from}} 至 {{to}}"
   },
   "threadRows": {
     "title": "会话行",

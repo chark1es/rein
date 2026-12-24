@@ -4,13 +4,26 @@
  * preview sets its own token values on its box.
  */
 
+.q-theme-options {
+  container: theme / inline-size;
+}
+.q-form:not(.q-welcome) .q-theme-options > .q-field {
+  border: 0;
+  border-radius: 0;
+  padding: 14px 18px;
+}
+.q-form:not(.q-welcome) .q-theme-options > .q-field + .q-field {
+  border-top: 1px solid var(--line);
+}
 .q-theme-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
   margin-top: 12px;
 }
 .q-theme-card {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -35,18 +48,44 @@
   color: var(--fg);
 }
 .q-theme-card .pair {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  position: relative;
+  display: block;
+  height: 48px;
   border-radius: 6px;
   overflow: hidden;
-  box-shadow: inset 0 0 0 1px var(--line);
+}
+.q-theme-card[data-custom] {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  padding: 8px;
+  gap: 4px;
+}
+.q-theme-card[data-custom] .pair {
+  width: 54px;
+  height: 30px;
+}
+.q-theme-card[data-create] {
+  border-style: dashed;
+  border-color: var(--line-2);
+  background: transparent;
+}
+/* Over the halves, so a white page still has an edge on a white card. */
+.q-theme-card .pair::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--fg) 12%, transparent);
 }
 .q-theme-card .nm {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 0 4px;
+  overflow-wrap: anywhere;
+  gap: 2px;
+  padding: 0 1px;
   font-weight: 500;
   font-size: 12px;
   line-height: 16px;
@@ -55,36 +94,65 @@
   color: var(--accent-tx);
   flex: none;
 }
-.q-theme-sw {
-  position: relative;
-  display: flex;
-  height: 44px;
-}
-.q-theme-sw .side {
-  width: 30%;
-}
-.q-theme-sw .lines {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 6px;
-}
-.q-theme-sw .lines > span {
-  height: 3px;
-  border-radius: 2px;
-  width: 80%;
-}
-.q-theme-sw .lines > span + span {
-  width: 55%;
-}
-.q-theme-sw .dot {
+/* One miniature window, split between the palette's light and dark modes. */
+.q-theme-half {
   position: absolute;
-  right: 6px;
-  bottom: 6px;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
+  inset: 0;
+  background: linear-gradient(90deg, var(--h-side) 25%, var(--h-bg) 25%);
+}
+.q-theme-half.dark {
+  clip-path: polygon(60% 0, 100% 0, 100% 100%, 40% 100%);
+}
+.q-theme-half::before,
+.q-theme-half::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+}
+.q-theme-half::before {
+  left: 33%;
+  top: 22%;
+  width: 54%;
+  height: 6%;
+  background: var(--h-fg);
+  box-shadow:
+    0 7px color-mix(in oklab, var(--h-fg) 36%, transparent),
+    0 13px color-mix(in oklab, var(--h-fg) 20%, transparent);
+}
+.q-theme-half::after {
+  bottom: 17%;
+  right: 13%;
+  height: 12%;
+  width: 22%;
+  background: var(--h-accent);
+}
+.q-theme-card[data-custom] .q-theme-half::before {
+  box-shadow: none;
+}
+.q-theme-card[data-checked]:not([data-custom]) .nm .q-icon {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  border-radius: 50%;
+  padding: 2px;
+  width: 16px;
+  height: 16px;
+  color: var(--bg-raised);
+  background: var(--accent-tx);
+}
+@container theme (min-width: 24rem) {
+  .q-form .q-theme-options .q-field:has(> .ctl > [data-slot="segmented-control"]) {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .q-form .q-theme-options .q-field:has(> .ctl > [data-slot="segmented-control"]) > .lab {
+    flex: 1 1 8rem;
+  }
+  .q-form .q-theme-options .q-field:has(> .ctl > [data-slot="segmented-control"]) > .ctl {
+    align-self: center;
+    max-width: 100%;
+  }
 }
 .q-theme-note {
   margin: 10px 0 0;
@@ -294,7 +362,7 @@
   color: var(--danger);
 }
 .q-css-risk {
-  margin-top: 14px;
+  margin-top: 24%;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--fill);
@@ -316,28 +384,111 @@
   color: var(--fg);
 }
 
-/* Computer colours: each computer with its six swatches and "none". */
-.q-mc-name {
+/* A live preview of the controls beside it. */
+.q-ap-stage {
+  display: grid;
+  align-content: center;
+  justify-content: center;
+  grid-template-columns: minmax(0, 420px);
+  gap: 10px;
+  padding: 26px;
+}
+.q-ap-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  text-align: center;
+}
+.q-ap {
+  box-shadow:
+    0 6px 16px -5px #00000016,
+    0 1px 3px #00000008;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.q-ap .bar {
+  background: var(--bg-side);
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
 }
-.q-mc-name > span:last-child {
+.q-ap .bar.tinted {
+  background: color-mix(in oklch, var(--mc) 9%, var(--bg));
+}
+.q-ap .bar .ttl {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.q-ap .bar .who {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-ap .bar .who > span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ap > .body {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+.q-ap > .body > p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  text-wrap: pretty;
+}
+/* The formula is given its typeset height, so the switch moves nothing. */
+.q-ap .formula {
+  display: flex;
+  min-height: 28px;
+  align-items: center;
+}
+.q-ap .term {
+  overflow: hidden;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 19px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Computer colours: each computer with its six swatches and "none". */
+.q-mc-lab.q-mc-lab {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.q-mc-lab > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .q-mc-pick {
+  display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 9px;
 }
 .q-mc-opt {
   position: relative;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
   background: var(--mc);
   box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.08);
   transition: box-shadow var(--duration-micro) var(--ease-enter);
@@ -346,7 +497,7 @@
   background: var(--bg);
   box-shadow: inset 0 0 0 1px var(--line-2);
 }
-/* "None" is a square with one diagonal stroke. */
+/* "None" is a circle with one diagonal stroke. */
 .q-mc-opt.none::before {
   content: "";
   position: absolute;
@@ -373,9 +524,6 @@
 }
 
 @media (max-width: 639px) {
-  .q-theme-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .q-theme-edit {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -385,12 +533,25 @@
     border-radius: 8px;
   }
   .q-mc-opt {
-    width: 34px;
-    height: 34px;
-    border-radius: 8px;
+    width: 32px;
+    height: 32px;
   }
   .q-mc-pick {
     justify-content: flex-start;
     gap: 10px;
+  }
+}
+
+@container theme (max-width: 23.5rem) {
+  .q-theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .q-form:not(.q-welcome) .q-theme-options > .q-field {
+    padding: 14px;
+  }
+}
+@container visual (max-width: 25rem) {
+  .q-ap-stage {
+    padding: 14px;
   }
 }

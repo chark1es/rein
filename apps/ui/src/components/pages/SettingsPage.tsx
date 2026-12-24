@@ -12,6 +12,7 @@ import { LoadingState, Skeleton, SwitchSkeleton } from "@/components/ui/skeleton
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AccessSettings } from "@/features/access/AccessSettings";
+import { AppearancePreview } from "@/features/appearance/AppearancePreview";
 import {
   CustomCssSection,
   CustomThemeEditor,
@@ -22,6 +23,7 @@ import { CaptureSettings } from "@/features/capture/CaptureSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
+import { FleetVersions } from "@/features/hostUpdates/FleetVersions";
 import { InstructionsSettings } from "@/features/instructions/InstructionsSettings";
 import { MemorySettingsForm } from "@/features/memory/MemorySettings";
 import {
@@ -87,6 +89,7 @@ import {
   SuggestionSettings,
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
+import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
 import { VoiceSettings } from "@/features/voice/VoiceSettings";
 import { WELCOME_ROUTE } from "@/features/welcome/welcome";
@@ -176,6 +179,7 @@ function describeError(error: unknown): string {
 
 function GeneralForm() {
   const { t } = useTranslation(["settings", "common"]);
+  const ownUpdate = useAppUpdate((view) => view.supported && view.update !== null);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
   useEffect(
@@ -195,6 +199,8 @@ function GeneralForm() {
     <div className="q-form">
       <h1>{t("general.title")}</h1>
       <p className="lead">{t("general.lead")}</p>
+      {/* The phone and the web update other machines too (ADR-095). */}
+      <FleetVersions desktop={ownUpdate} />
       <StartupSettings />
       <AboutSettings>
         <div className="q-field">
@@ -553,60 +559,69 @@ function AppearanceForm() {
     <div className="q-form">
       <h1>{t("appearance.title")}</h1>
       <p className="lead">{t("appearance.lead")}</p>
-      <div className="q-group">
+      <div className="q-group q-settings-visual">
         <h2>{t("appearance.theme")}</h2>
-        <ThemePicker />
-        <div className="q-field">
-          <div className="lab">
-            <div className="t" id="color-scheme-label">
-              {t("appearance.colorScheme")}
+        <div className="q-settings-split">
+          <AppearancePreview />
+          <div className="q-theme-options">
+            <ThemePicker />
+            <div className="q-field">
+              <div className="lab">
+                <div className="t" id="color-scheme-label">
+                  {t("appearance.colorScheme")}
+                </div>
+                <div className="s">
+                  {theme === "system"
+                    ? t("appearance.followsSystem")
+                    : theme === "light"
+                      ? t("appearance.alwaysLight")
+                      : t("appearance.alwaysDark")}
+                </div>
+              </div>
+              <div className="ctl">
+                <SegmentedControl
+                  aria-labelledby="color-scheme-label"
+                  value={theme}
+                  onValueChange={(value) => {
+                    if (value) setTheme(value as Theme);
+                  }}
+                >
+                  {SCHEMES.map((scheme) => (
+                    <SegmentedControlItem key={scheme} value={scheme}>
+                      {t(`appearance.schemes.${scheme}`)}
+                    </SegmentedControlItem>
+                  ))}
+                </SegmentedControl>
+              </div>
             </div>
-            <div className="s">
-              {theme === "system"
-                ? t("appearance.followsSystem")
-                : theme === "light"
-                  ? t("appearance.alwaysLight")
-                  : t("appearance.alwaysDark")}
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">{t("appearance.terminal")}</div>
+                <div className="s">
+                  {terminalMatches ? t("appearance.terminalMatches") : t("appearance.alwaysDark")}
+                </div>
+              </div>
+              <div className="ctl">
+                <Toggle
+                  checked={terminalMatches}
+                  label={t("appearance.terminalToggle")}
+                  onChange={setTerminalMatchesApp}
+                />
+              </div>
             </div>
-          </div>
-          <div className="ctl">
-            <SegmentedControl
-              aria-labelledby="color-scheme-label"
-              value={theme}
-              onValueChange={(value) => {
-                if (value) setTheme(value as Theme);
-              }}
-            >
-              {SCHEMES.map((scheme) => (
-                <SegmentedControlItem key={scheme} value={scheme}>
-                  {t(`appearance.schemes.${scheme}`)}
-                </SegmentedControlItem>
-              ))}
-            </SegmentedControl>
-          </div>
-        </div>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("appearance.terminal")}</div>
-            <div className="s">
-              {terminalMatches ? t("appearance.terminalMatches") : t("appearance.alwaysDark")}
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">{t("appearance.math")}</div>
+                <div className="s">{t("appearance.mathHint")}</div>
+              </div>
+              <div className="ctl">
+                <Toggle
+                  checked={renderMath}
+                  label={t("appearance.math")}
+                  onChange={setMathRendering}
+                />
+              </div>
             </div>
-          </div>
-          <div className="ctl">
-            <Toggle
-              checked={terminalMatches}
-              label={t("appearance.terminalToggle")}
-              onChange={setTerminalMatchesApp}
-            />
-          </div>
-        </div>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("appearance.math")}</div>
-            <div className="s">{t("appearance.mathHint")}</div>
-          </div>
-          <div className="ctl">
-            <Toggle checked={renderMath} label={t("appearance.math")} onChange={setMathRendering} />
           </div>
         </div>
       </div>
@@ -1201,7 +1216,7 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
   const scoped = SCOPED_SECTIONS.has(key);
 
   return (
-    <main className="q-main" aria-label={t("page.label")}>
+    <main className="q-main q-settings" aria-label={t("page.label")}>
       {/* Hosts & devices is a phone tab of its own; every other page opens from the Settings list. */}
       {isPhone && key !== "hosts" ? (
         <div className="q-ph-nav">

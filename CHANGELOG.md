@@ -13,6 +13,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Settings → Hosts & devices shows your computers as a live map.** Each computer shows its
+  connection status. Dashed lines mark computers that are asleep or offline.
+  Choose a computer or WSL distribution to see its details and open threads beside the map or, on a
+  narrow screen, below it.
+- **See what a theme does before you leave the page.** Settings → Appearance opens with a thread drawn
+  in your current theme, so palette, terminal, math and title bar changes show at once.
+- **See which computers are behind.** Settings → General lines up every computer by the rein version it
+  runs, with Update all beside it.
+- The Settings sidebar now uses text labels alone for navigation.
 - **The iPhone app is built with the iOS 27 SDK.** It adopts the scene lifecycle that SDK requires.
   It still runs on iOS 16.2 and later.
 - **Updated dependencies**, including Tauri 2.13, the Android libraries and the Rust and Bun

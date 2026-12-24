@@ -17856,6 +17856,40 @@ secret or a command could reach something the person never chose.
   an update. An embedder that never calls it keeps reading the variable as before. The terminal
   blocklist (WP17) stays as a second layer.
 
+## ADR-232: Settings draws hosts as a map, from their own state
+
+**Status:** Accepted (2026-12-23). Amends the static-avatar rule of ADR-014 for large host faces.
+
+**Problem.** Settings → Hosts & devices listed the same computers in two tables (the account's
+Machines, the daemon's Hosts) with different columns, and neither said at a glance what is connected
+to what. The owner chose a drawn map of the hosts over a tidier table.
+
+### Decision
+
+- **One model.** `hostMapModel` turns the app and rein-connect state into one node per host: this
+  computer, account computers, ones added over SSH, WSL distributions (inside their computer, once,
+  also when reached over loopback), and any host only the daemon lists. It decides nothing the stores
+  have not said. A computer rein-connect knows is off reads as offline while it is redialed.
+- **Connection lines.** Up to three hosts share a row below the current device. A filled point
+  marks a connection and a hollow point marks a reachable host. Larger groups and hosts with remote
+  WSL distributions use a column, with taut lines for connections and slack ones for reachable hosts.
+  Both layouts use dashed lines for sleeping or offline hosts and omit lines to disabled or removed
+  hosts. Each face has a written status. Assistive technology skips the lines and faces.
+- **One panel for the chosen host** shares a frame with the map and repeats the chosen face and name.
+  It moves below the map in narrow windows. The panel holds the switch, rename, version and update,
+  removal, threads and color. Connect and Add back stay on the map.
+- **Large faces are the same faces.** `HostFace` reads the figure from `blobatar/internal`
+  (pinned exactly, and a test compares it with `blobatar()`), so it can wear the computer's color,
+  look toward the chosen host and close its eyes. No idle motion.
+- **Computer colors.** A chosen color appears on the face, map and selection. Without one, the face
+  keeps its original color and the map uses a neutral background and selection.
+
+### Consequences
+
+- A long list keeps every host visible and grows downward; the map does not page or zoom.
+- The drawing measures the page after layout, so its lines exist only in a browser; the tests cover
+  the model, the line shapes and the actions.
+
 ## ADR-240: Memory model v2: two scopes, four kinds, derived handles, one secret pipeline and the 7-day lineage rule
 
 **Status:** Accepted (behind Settings → Labs → Memory). Amends ADR-085 (scopes, kinds), ADR-087

@@ -7,7 +7,7 @@
   },
   "general": {
     "title": "一般",
-    "lead": "rein の起動方法と、ローカルの状態を保存する場所です。",
+    "lead": "起動、アップデート、ローカルデータを管理します。",
     "dataDirectory": "データディレクトリ",
     "welcome": "ようこそページ",
     "welcomeHint": "エージェント、スマートフォン、プロジェクトをもう一度設定します",
@@ -62,7 +62,7 @@
   },
   "appearance": {
     "title": "外観",
-    "lead": "rein は既定でシステムの設定に従います。テーマとカスタム CSS はこのデバイスに適用され、コンピューターの色は各コンピューターに保存されます。",
+    "lead": "このデバイスのテーマと各コンピューターの色を選びます。",
     "theme": "テーマ",
     "colorScheme": "カラースキーム",
     "followsSystem": "システムの設定に従う",
@@ -184,6 +184,10 @@
         "rose": "ローズ",
         "copper": "カッパー"
       }
+    },
+    "preview": {
+      "label": "このテーマで開いたスレッドのプレビュー",
+      "text": "1 回の実行で失敗する確率は $q$ です。20 回のうち 1 回以上失敗する確率を求めます。"
     }
   },
   "notifications": {
@@ -590,7 +594,7 @@
   },
   "hosts": {
     "title": "ホストとデバイス",
-    "lead": "ホストはエージェントを実行するマシンです。WSL のディストリビューションは、それぞれ独自の harness と認証情報を持つ別のホストです。デバイスは、それらを監督するスマートフォンやコンピューターです。",
+    "lead": "エージェントを実行するホストと、接続を許可するデバイスを選びます。",
     "addHost": "ホストを追加",
     "addHostToast": "reind login でマシンを追加します。",
     "addHostToastHint": "そのマシンで `reind login --connect <url>` を実行してから更新してください。",
@@ -622,7 +626,6 @@
       "confirm": "無効にする"
     },
     "loadingHosts": "ホストを読み込み中…",
-    "noHostsYet": "応答しているホストはまだありません。デーモンを起動するか、上でリモートマシンに接続してください。",
     "noneInstalled": "インストールなし",
     "transport": "トランスポート",
     "transportHint": "Rust のトランスポートが選択し、TypeScript は表示するだけです。",
@@ -634,12 +637,9 @@
     "table": {
       "machine": "マシン",
       "hosts": "ホスト",
-      "host": "ホスト",
       "system": "システム",
       "connection": "接続",
-      "presence": "状態",
       "harnesses": "Harness",
-      "latency": "レイテンシ",
       "enabled": "有効"
     },
     "relayLink": {
@@ -697,7 +697,6 @@
     "asleep": "スリープ中",
     "rename": {
       "button": "{{name}} の名前を変更…",
-      "label": "名前を変更",
       "title": "{{name}} の名前を変更",
       "field": "コンピューター名",
       "everywhere": "使っているすべてのデバイスに新しい名前が表示されます。",
@@ -712,6 +711,18 @@
       "save": "名前を保存",
       "failed": "{{name}} の名前を変更できませんでした",
       "olderRelay": "この rein-connect はまだコンピューターの名前を変更できません。rein-connect を更新するか、そのコンピューターで reind name を実行してください。"
+    },
+    "map": {
+      "label": "ホストと、このデバイスからの接続状況",
+      "alone": "別のコンピューターを追加すると、ここに表示されます。",
+      "updateReady": "アップデートがあります",
+      "connectTo": "{{name}} に接続",
+      "wslOn": "{{name}} 上の WSL",
+      "showLess": "折りたたむ",
+      "noThreads": "開いているスレッドはありません",
+      "moreThreads_other": "ほか {{count, number}} 件",
+      "color": "色",
+      "connectForColor": "色を変えるには {{name}} に接続してください。"
     }
   },
   "network": {
@@ -1620,7 +1631,6 @@
     "update": "アップデート",
     "updateLabel": "{{name}} の rein をアップデート",
     "updateAll": "すべてアップデート",
-    "otherMachines": "ほかのマシン",
     "behind_other": "{{count, number}} 台のマシンが {{version}} より古い rein を実行しています。",
     "behindMixed_other": "{{count, number}} 台のマシンが最新リリースより古い rein を実行しています。",
     "current": "ここから接続できるマシンはすべて {{version}} 以降を実行しています。",
@@ -1687,7 +1697,9 @@
       "restartTurns": "このコンピューターでスレッドが実行中です。再起動の前に、停止してよいか確認します。",
       "restart": "再起動してアップデート",
       "dismiss": "閉じる"
-    }
+    },
+    "unheard": "{{machines}} のバージョンはまだ不明です。",
+    "range": "{{from}}〜{{to}}"
   },
   "threadRows": {
     "title": "スレッドの行",
