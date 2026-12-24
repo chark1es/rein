@@ -17,9 +17,9 @@
 //! The wire types here are between a daemon and rein-connect; the UI sees
 //! [`McpSyncStatus`], [`McpServerSync`] and the conflicts.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::mcp::{McpEnabledMatrix, McpTransportView};
 

@@ -11,9 +11,9 @@
 //! Credentials never cross this contract. [`ForgeAccount`] carries only public
 //! metadata; the token lives in the daemon's secret store (ADR-016).
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// A supported forge implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]

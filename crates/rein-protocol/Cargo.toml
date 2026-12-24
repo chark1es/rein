@@ -7,17 +7,26 @@ license.workspace = true
 repository.workspace = true
 description = "Wire contract shared by the rein daemon, clients and generated TypeScript"
 
+[features]
+# The real `ts_rs::TS` derives, for the test that writes apps/ui/src/gen.
+# Nothing that ships needs them, and they are most of this crate's compile time.
+ts = ["dep:ts-rs"]
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rein-ts-noop.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# This crate's own tests always have `ts`, so `cargo test -p rein-protocol`
+# generates the bindings without a flag.
+rein-protocol = { path = ".", features = ["ts"] }
 tempfile.workspace = true

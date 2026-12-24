@@ -74,6 +74,14 @@ mod subagents;
 mod terminal;
 mod text_generation;
 mod transport;
+/// The `TS` derive: `ts_rs`'s with the `ts` feature, otherwise one that
+/// generates nothing (see rein-ts-noop).
+mod ts {
+    #[cfg(not(feature = "ts"))]
+    pub use rein_ts_noop::TS;
+    #[cfg(feature = "ts")]
+    pub use ts_rs::TS;
+}
 mod usage;
 pub mod vault_status;
 pub mod vault_sync;

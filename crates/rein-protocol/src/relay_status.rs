@@ -6,9 +6,9 @@
 //! failed. Reasons are closed codes, never error text: a dial error can carry
 //! the relay URL, whose query string holds an access token.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Where the daemon's relay link stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -17,8 +17,8 @@
 //! Every write goes through the store's write path: credentials refused,
 //! exact duplicates skipped, notes the person deleted not brought back.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::memory::{MemoryId, MemoryScope, MemoryScopeInput, MemoryScopeKind, MemoryTier};
 

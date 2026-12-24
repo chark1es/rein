@@ -8,9 +8,9 @@
 //! daemon reports only `has_management_key` / `has_api_key` booleans and the
 //! ids and labels of the stored access keys.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 

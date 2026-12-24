@@ -16,9 +16,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// How the daemon reaches 1Password, read from its own environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]

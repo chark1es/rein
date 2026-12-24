@@ -5,8 +5,8 @@
 //! shows the same mark beside its rows and folders, and changes reach
 //! connected devices live on the `hosts` topic.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// One of the colours a computer can wear.
 ///

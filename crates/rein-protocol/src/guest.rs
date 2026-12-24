@@ -10,9 +10,9 @@
 //! terminal, and a guest message is a *request*: it reaches the harness only
 //! after the owner sends it.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 use crate::ids::ThreadId;

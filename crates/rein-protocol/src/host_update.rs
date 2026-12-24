@@ -15,8 +15,8 @@
 //! prepared, within a few minutes of it, and the daemon goes away; the update
 //! is proven only when the machine comes back reporting the new version.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// How this daemon can be updated from another rein.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

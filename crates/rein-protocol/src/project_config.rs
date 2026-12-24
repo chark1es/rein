@@ -14,9 +14,9 @@
 //! project override (this computer), computer setting, `rein.json`, built-in
 //! default.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::{HostId, TerminalId, ThreadId};
 use crate::terminal::TerminalExit;

@@ -3,9 +3,9 @@
 //! conflicted draft. The vault records themselves ([`crate::vault_sync`])
 //! never reach an app: phones and browsers never hold the vault key.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::instructions::{InstructionLayerRef, InstructionSecretKind};
 

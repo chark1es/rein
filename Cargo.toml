@@ -26,6 +26,7 @@ rein-shell-env = { path = "crates/rein-shell-env" }
 rein-proxy = { path = "crates/rein-proxy" }
 rein-skills = { path = "crates/rein-skills" }
 rein-transport = { path = "crates/rein-transport" }
+rein-ts-noop = { path = "crates/rein-ts-noop" }
 rein-vault = { path = "crates/rein-vault" }
 rein-vt = { path = "crates/rein-vt" }
 
