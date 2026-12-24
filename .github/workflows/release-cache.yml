@@ -9,20 +9,17 @@ name: Release cache
 #
 #   release-<target>       root workspace (the daemon, and the desktop sidecar)
 #   desktop-<target>       apps/desktop/src-tauri (the Tauri shell)
-#   mobile-android-release apps/mobile/src-tauri (all three Android release ABIs)
-#   mobile-ios-release     apps/mobile/src-tauri (aarch64-apple-ios device build)
 #
 # It also warms the Ruby/fastlane gem caches (`fastlane-android-*` and
 # `fastlane-ios-*`) so tag releases skip resolving and installing ~80 gems.
 #
 # rust-cache keys are `v0-rust-<shared-key>-<runner OS>-<arch>-<env hash>-<lock
 # hash>`. The env hash covers the toolchain and the CARGO*/CC*/RUST* variables,
-# so the jobs here mirror the release jobs' setup and environment exactly. The
-# version bump of a release changes the lock hash, so a tag misses the full key
-# and restores the newest entry with the same prefix, which holds every
-# dependency the release needs. rust-cache never saves workspace crates, so
-# nothing carrying a version or the updater key is kept; the release always
-# compiles rein itself.
+# so the jobs here mirror the release jobs' setup and environment exactly. A
+# release whose lock hash differs restores the newest entry with the same
+# prefix, which holds every dependency that did not change. rust-cache never
+# saves workspace crates, so nothing carrying a version or the updater key is
+# kept; the release always compiles rein itself.
 #
 # Because rust-cache deletes workspace crates before saving, the `daemon` and
 # `desktop` jobs stub out workspace source entry files before invoking Cargo.
@@ -30,15 +27,19 @@ name: Release cache
 # every third-party dependency with the same fingerprint, while skipping 6-16
 # minutes of compiling workspace code that would be discarded immediately.
 #
+# GitHub keeps 10 GB of caches per repository and evicts the least recently
+# used beyond that. When the entries did not fit, main's were evicted within a
+# day and these jobs rebuilt them from nothing each time, so an entry earns its
+# place here only if it saves more than it costs. Left out for that reason:
+#   - the phone apps' release builds (1 GB): only a tag whose native runtime
+#     changed uses the iOS one, and refreshing it took ten macOS minutes;
+#   - the arm64 relay image's layers (1 GB): they saved about 90 seconds.
+#
 # Dependencies change only with the manifests, the lock files and the
 # toolchain, so this runs on those (and on the workflows that must stay in
 # step), weekly so the entries are not evicted, and by hand. Source-only
-# changes to crates/ do not need it.
-#
-# It also builds the arm64 relay image into the `connect-arm64` layer cache
-# the release's native arm64 leg reads (ci.yml's docker job writes amd64). A
-# version bump touches Cargo.toml and Cargo.lock, so the release commit itself
-# is built here and a tag on that commit reuses every layer.
+# changes to crates/ do not need it. On a push, `plan` starts only the jobs
+# whose entry is missing or out of date.
 
 on:
   push:
@@ -51,10 +52,9 @@ on:
       - .cargo/**
       - apps/desktop/src-tauri/Cargo.toml
       - apps/desktop/src-tauri/Cargo.lock
-      - apps/mobile/src-tauri/Cargo.toml
-      - apps/mobile/src-tauri/Cargo.lock
       - packaging/fastlane/*/Gemfile
-      - deploy/Dockerfile
+      - packaging/scripts/install-cross-toolchain.sh
+      - scripts/release-cache-plan.py
       - .github/workflows/release.yml
       - .github/workflows/release-cache.yml
   # A change to this file runs it on the pull request too, saving nothing, so
@@ -62,6 +62,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release-cache.yml
+      - scripts/release-cache-plan.py
   schedule:
     # Mondays, off the hour.
     - cron: "23 5 * * 1"
@@ -86,37 +87,51 @@ env:
   REIN_SKIP_TYPECHECK: "1"
 
 jobs:
-  # Same runners, targets and build command as release.yml's `daemon` and
-  # `daemon-macos-arch` jobs. The desktop jobs restore these entries for the
-  # sidecar, which is the same build.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      daemon: ${{ steps.plan.outputs.daemon }}
+      daemon_record: ${{ steps.plan.outputs.daemon_record }}
+      desktop: ${{ steps.plan.outputs.desktop }}
+      desktop_record: ${{ steps.plan.outputs.desktop_record }}
+      gems: ${{ steps.plan.outputs.gems }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/release-cache-plan.py --self-test
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-cache-plan.py plan
+
+  # Same runners, targets and build command as release.yml: its `daemon` job
+  # builds two of these, and its `desktop` jobs the sidecar and the standalone
+  # daemon for the rest.
   daemon:
     name: Daemon deps (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.daemon != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            cross: true
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            musl: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
+        include: ${{ fromJSON(needs.plan.outputs.daemon) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - name: Exclude workspace and Cargo paths from Windows Defender
+      - name: Exclude build paths from Windows Defender and turn off short file names
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
+          # aws-lc-sys records its sources by their 8.3 short names, which
+          # Windows numbers afresh on every runner. A restored build then looks
+          # stale, and rustls, reqwest and sqlx rebuild with it. Without short
+          # names it records the real path.
+          fsutil 8dot3name set 1
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
@@ -130,11 +145,9 @@ jobs:
       # On an exact cache hit (unchanged lockfile) rust-cache skips saving and
       # restoring already refreshed GitHub's 7-day LRU timer, so skip building.
       # Pull requests to this workflow still build to verify the warm recipe.
-      - name: Install cross toolchain
-        if: (github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true') && (matrix.cross || matrix.musl)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
+      - name: Install the cross toolchain
+        if: (github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true') && runner.os == 'Linux'
+        run: bash packaging/scripts/install-cross-toolchain.sh "${{ matrix.target }}"
       - name: Add Rust target
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         run: rustup target add ${{ matrix.target }}
@@ -172,10 +185,10 @@ jobs:
           # Cargo 1.100 flags dependencies unused by the empty stubs. Keep
           # warnings visible and relax denial only for this cache build.
           CARGO_BUILD_WARNINGS: warn
-          CC_aarch64_unknown_linux_gnu: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
-          CC_x86_64_unknown_linux_musl: ${{ matrix.musl && 'musl-gcc' || '' }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.musl && 'musl-gcc' || '' }}
+          CC_aarch64_unknown_linux_gnu: ${{ contains(matrix.target, 'aarch64-unknown-linux') && 'aarch64-linux-gnu-gcc' || '' }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ contains(matrix.target, 'aarch64-unknown-linux') && 'aarch64-linux-gnu-gcc' || '' }}
+          CC_x86_64_unknown_linux_musl: ${{ contains(matrix.target, 'musl') && 'musl-gcc' || '' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ contains(matrix.target, 'musl') && 'musl-gcc' || '' }}
         run: cargo build --release --locked -p rein-daemon --target ${{ matrix.target }}
 
   # The Tauri shell's dependencies, as release.yml's `desktop` job compiles
@@ -185,26 +198,25 @@ jobs:
   # dependencies are the `daemon` entries above.
   desktop:
     name: Desktop deps (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.desktop != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+        include: ${{ fromJSON(needs.plan.outputs.desktop) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - name: Exclude workspace and Cargo paths from Windows Defender
+      - name: Exclude build paths from Windows Defender and turn off short file names
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
+          # aws-lc-sys records its sources by their 8.3 short names, which
+          # Windows numbers afresh on every runner. A restored build then looks
+          # stale, and rustls, reqwest and sqlx rebuild with it. Without short
+          # names it records the real path.
+          fsutil 8dot3name set 1
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
@@ -270,80 +282,33 @@ jobs:
             --config src-tauri/tauri.release.conf.json \
             --no-bundle
 
-  # Warms the Android release Rust dependencies for all three release ABIs
-  # (aarch64, armv7, x86_64) by running the release job's own unsigned
-  # `scripts/mobile-android.sh build-release`. Tauri compiles the Rust side
-  # from inside Gradle (`android-studio-script` needs a running `tauri android
-  # build`), so the whole build runs; it only happens when the mobile lock
-  # file or toolchain changes. Also warms the fastlane gem bundle for Play.
-  mobile-android:
-    name: Mobile Android deps
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  # The gem bundles of the store upload jobs. The Linux one also serves the
+  # TestFlight distribution job.
+  gems:
+    name: Fastlane gems (${{ matrix.lane }})
+    needs: plan
+    if: needs.plan.outputs.gems != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.gems) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache: false
-      - id: rust-cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: mobile-android-release
-          workspaces: apps/mobile/src-tauri
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          distribution: temurin
-          java-version: "21"
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          packages: ''
-      - uses: oven-sh/setup-bun@v2
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          bun-version: 1.5.0
-      # Read-only, like release.yml: ci.yml owns the Gradle cache entry.
-      - name: Restore Gradle cache
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.gradle/wrapper/dists
-            ~/.gradle/caches/modules-2
-          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
-          restore-keys: |
-            gradle-android-${{ runner.os }}-
-      - name: Install Android SDK packages
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006"
-      - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: bun install --frozen-lockfile
-      # Maven Central rate-limits hosted runners (429); see the script.
-      - name: Resolve Maven Central through Google's mirror
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: scripts/gradle-maven-mirror.sh
-      # Unsigned (debug-signed) and without the updater key: nothing built
-      # here is kept except third-party dependencies, which rust-cache saves.
-      - name: Build Android release Rust dependencies
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: scripts/mobile-android.sh build-release
+          sparse-checkout: packaging/fastlane
       - name: Restore fastlane gem cache
         id: fastlane-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packaging/fastlane/android/vendor/bundle
-          key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
+          path: packaging/fastlane/${{ matrix.lane }}/vendor/bundle
+          key: fastlane-${{ matrix.lane }}-${{ runner.os }}-${{ hashFiles(format('packaging/fastlane/{0}/Gemfile', matrix.lane)) }}
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
-        if: github.event_name == 'pull_request' || steps.fastlane-cache.outputs.cache-hit != 'true'
         with:
           ruby-version: "3.3"
-      - name: Warm fastlane gems
-        if: github.event_name == 'pull_request' || steps.fastlane-cache.outputs.cache-hit != 'true'
-        working-directory: packaging/fastlane/android
+      - name: Install the gems
+        working-directory: packaging/fastlane/${{ matrix.lane }}
         run: |
           bundle config set --local path vendor/bundle
           bundle install --jobs 4
@@ -351,104 +316,26 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.fastlane-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packaging/fastlane/android/vendor/bundle
-          key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
+          path: packaging/fastlane/${{ matrix.lane }}/vendor/bundle
+          key: fastlane-${{ matrix.lane }}-${{ runner.os }}-${{ hashFiles(format('packaging/fastlane/{0}/Gemfile', matrix.lane)) }}
 
-  # Warms the iOS release Rust dependencies (aarch64-apple-ios) and the
-  # fastlane gem bundle for TestFlight uploads. The release job archives a
-  # signed device build; Tauri compiles the Rust side from inside that
-  # `tauri ios build`, and this workflow never gets signing secrets (ADR-082).
-  # So the generated project has code signing switched off and the archive
-  # runs unsigned: the Rust build phase runs before signing would, and only
-  # the export after it is expected to fail.
-  mobile-ios:
-    name: Mobile iOS deps
-    # The same image and Xcode as release.yml's `ios` job (see ci.yml).
-    runs-on: xcode-27
-    timeout-minutes: 45
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  # Notes what the saved entries were built from, a few bytes each, for the
+  # next push's `plan`. Only for a group whose jobs all passed.
+  record:
+    name: Record
+    needs: [plan, daemon, desktop]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - run: date -u >release-cache-record.txt
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.daemon.result == 'success'
         with:
-          target: aarch64-apple-ios
-          cache: false
-      - id: rust-cache
-        uses: Swatinem/rust-cache@v2
+          path: release-cache-record.txt
+          key: ${{ needs.plan.outputs.daemon_record }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.desktop.result == 'success'
         with:
-          shared-key: mobile-ios-release
-          workspaces: apps/mobile/src-tauri
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: oven-sh/setup-bun@v2
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          bun-version: 1.5.0
-      - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: bun install --frozen-lockfile
-      - name: Initialise the iOS project without code signing
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          bun run --cwd apps/mobile tauri ios init --ci
-          python3 - apps/mobile/src-tauri/gen/apple/rein-mobile.xcodeproj/project.pbxproj <<'PY'
-          import re, sys
-          path = sys.argv[1]
-          text = open(path, encoding="utf-8").read()
-          off = 'CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; CODE_SIGN_IDENTITY = ""; '
-          text, n = re.subn(r"(buildSettings = \{[^}]*?)(\n\t+\};)", lambda m: m.group(1) + "\n\t\t\t\t" + off + m.group(2), text)
-          print(f"code signing switched off in {n} build configurations")
-          open(path, "w", encoding="utf-8").write(text)
-          PY
-      # Same command as release.yml's signed archive, minus the export method
-      # and build number. The archive's export step fails without signing,
-      # after the Rust build phase has filled the cache.
-      - name: Build iOS release Rust dependencies
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        run: bun run --cwd apps/mobile tauri ios build --ci --target aarch64
-      - name: Check the Rust build ran
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          # Not a fixed subfolder: cargo's layout for these is not stable.
-          out=apps/mobile/src-tauri/target/aarch64-apple-ios/release
-          count="$(find "${out}" -name '*.rlib' 2>/dev/null | wc -l | tr -d ' ')"
-          echo "${count} compiled iOS release dependencies"
-          [[ "${count}" -gt 0 ]]
-      - name: Restore fastlane gem cache
-        id: fastlane-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packaging/fastlane/ios/vendor/bundle
-          key: fastlane-ios-${{ runner.os }}-${{ hashFiles('packaging/fastlane/ios/Gemfile') }}
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
-        if: github.event_name == 'pull_request' || steps.fastlane-cache.outputs.cache-hit != 'true'
-        with:
-          ruby-version: "3.3"
-      - name: Warm fastlane gems
-        if: github.event_name == 'pull_request' || steps.fastlane-cache.outputs.cache-hit != 'true'
-        working-directory: packaging/fastlane/ios
-        run: |
-          bundle config set --local path vendor/bundle
-          bundle install --jobs 4
-      - name: Save fastlane gem cache
-        if: github.ref == 'refs/heads/main' && steps.fastlane-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packaging/fastlane/ios/vendor/bundle
-          key: fastlane-ios-${{ runner.os }}-${{ hashFiles('packaging/fastlane/ios/Gemfile') }}
-
-  relay-image-arm64:
-    name: Relay image layers (arm64)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/arm64
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=connect-arm64
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=connect-arm64' || '' }}
+          path: release-cache-record.txt
+          key: ${{ needs.plan.outputs.desktop_record }}

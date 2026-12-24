@@ -8,11 +8,13 @@ A maintainer submits the generated package-manager manifests by hand.
 
 Only a pushed tag publishes a full release. The same workflow runs as a **dry run** on a pull
 request that changes it, `deploy/Dockerfile` or `packaging/`, and from
-**Run workflow** (`workflow_dispatch`): it builds the whole matrix unsigned
+**Run workflow** (`workflow_dispatch`): it builds the matrix unsigned
 (no secret reaches a dry run, whichever branch it runs from), builds both relay
 image architectures without pushing, renders the package manifests and
 `SHA256SUMS` from the bundles, and keeps them as the `release-dry-run` workflow
-artifact. It creates no release and pushes, uploads or submits nothing.
+artifact. It creates no release and pushes, uploads or submits nothing. On a pull
+request it leaves out the phone apps, or the relay image, when the pull request
+touches none of their inputs; **Run workflow** always builds everything.
 
 The workflow and the scripts under [`packaging/`](../packaging/README.md) are the
 only release machinery. Nothing here needs a local toolchain except for the
@@ -67,7 +69,11 @@ but refuses to self-update.
 Draft releases are created first, so a failed matrix leaves a draft rather than
 a half-public release. `publish` only flips the release to public after desktop,
 daemon, relay-image and any required mobile builds succeed. The job waits for
-store uploads. A failed upload blocks publication only when the release would
+the stores to accept the uploads, but not for Apple to process the build: that
+takes 10 to 25 minutes, and `ios-distribute` waits for it on a Linux runner
+while the release goes out. If that job fails, re-run it; if Apple rejected the
+build itself, set `FORCE_MOBILE_BUILD` for the next tag, because this release
+has already recorded its runtime as reusable. A failed upload blocks publication only when the release would
 record a reusable runtime. Stable builds without updater keys record `disabled` instead.
 
 ### When the phone apps build
@@ -78,25 +84,37 @@ previous Android downloads and ship the new interface over the air. The first
 stable release with this workflow, native changes, or missing updater keys
 trigger full phone builds. To request one for a specific release, set the
 Actions repository variable `FORCE_MOBILE_BUILD` to the exact tag (such as
-`v2.9.0`) before pushing it. Pre-release tags and dry runs still build both apps.
+`v2.9.0`) before pushing it. Pre-release tags still build both apps, and so do
+dry runs that can affect them.
 
 Compatible changes on `main` also publish after CI without a version bump
 or a release tag. See [phone interface updates](mobile-ota.md#publishing).
 
 ### Build time
 
-The jobs run in parallel; the macOS desktop and daemon builds are split per
-architecture, and the relay image builds each architecture natively
+The jobs run in parallel; the macOS builds are split per architecture. Each
+`desktop` job builds the daemon twice from one target directory: the sidecar,
+without the updater key, and then the standalone daemon with it. Only
+`crates/rein-daemon/src/main.rs` reads the key, so the second build recompiles
+that file and links again. `check-updater-key.sh` fails the job if the key ends
+up in the wrong one. The `daemon` jobs build the two targets no desktop bundle
+ships (arm64 Linux and musl). The relay image builds each architecture natively
 (`ubuntu-24.04` and `ubuntu-24.04-arm`, no QEMU), pushes it by digest, and a
 merge job tags the multi-arch index. Release jobs restore Rust caches that
 [`release-cache.yml`](../.github/workflows/release-cache.yml) saves from main
-(a tag can only read its own and the default branch's caches); the relay legs
-restore layer caches written on main by CI (amd64) and `release-cache.yml`
-(arm64). `release-cache.yml` runs when the manifests, lock files or toolchain
-change on main, weekly, and by hand. The version-bump merge triggers it, so
-tagging after that run finishes gives the fastest release; tagging sooner only
-means more compiling. Release jobs never save caches, and no rein crate is ever
-cached, so nothing carrying a version or the updater key is reused.
+(a tag can only read its own and the default branch's caches); the amd64 relay
+leg restores the layer cache CI writes on main. `release-cache.yml` runs when the
+manifests, lock files or toolchain change on main, weekly, and by hand, and
+starts only the jobs whose entry is missing or out of date
+(`scripts/release-cache-plan.py`). If the merge before a tag changed
+dependencies, tagging after that run finishes gives the fastest release; tagging
+sooner only means more compiling. Release jobs never save caches, and no rein
+crate is ever cached, so nothing carrying a version or the updater key is reused.
+
+GitHub keeps 10 GB of caches per repository and evicts the least recently used
+beyond that. Check the total before adding one (`gh cache list --limit 200`):
+once main's entries no longer fit, they evict each other and every job that
+relies on them compiles from nothing.
 
 ## 2. Versioning and tagging
 
@@ -267,7 +285,7 @@ running, and one at another version is noted in the app's log.
 ### Daemon self-update
 
 `reind update` installs the daemon from the same GitHub release, and uses the
-same `REIN_UPDATER_PUBKEY`. The daemon jobs compile the key in and bake in the
+same `REIN_UPDATER_PUBKEY`. The release workflow compiles the key in and bakes in the
 release repository (`REIN_REPOSITORY`, defaulting to the workspace
 `repository`), so the binary knows where to look without a mock or local
 endpoint.
@@ -525,7 +543,7 @@ variables → Actions → Variables), not secrets:
 | `REIN_PLAY_TRACK` | `internal` | Play track the AAB goes to. `alpha` is Play's default closed track; a custom closed track goes by its name as shown in Play Console (rein uses `Alpha Track`). A `completed` release on a reviewed track is sent for review when the upload commits (unless managed publishing is on in Play Console). |
 | `REIN_PLAY_RELEASE_STATUS` | `completed` | Must be `draft` while the app has never been rolled out on any track; Play refuses anything else then. |
 | `REIN_TESTFLIGHT_GROUPS` | unset | Comma-separated TestFlight beta groups. |
-| `REIN_TESTFLIGHT_EXTERNAL` | unset | `true` waits for processing, adds the build to those (external) groups and submits it to Beta App Review. Otherwise the build is only uploaded, for internal testers. |
+| `REIN_TESTFLIGHT_EXTERNAL` | unset | `true` adds the processed build to those (external) groups and submits it to Beta App Review. Otherwise it only gets its notes, for internal testers. |
 | `REIN_IOS_USES_NON_EXEMPT_ENCRYPTION` | unset | The build's export-compliance answer (`true`/`false`). Unset leaves the question open in App Store Connect, and an external build cannot be submitted until it is answered. rein uses `false`: its Noise and TLS encryption is standard algorithms only, which needs no documentation outside France (App Store Connect refuses a declaration for that case). Before the App Store lists the app in France, upload a French encryption declaration. |
 
 The "What to Test" text links to the GitHub release. Beta App Review also needs the
@@ -579,8 +597,9 @@ artifact is collected. It is skipped when `PLAY_STORE_JSON_KEY` is empty.
 
 ### iOS
 
-`packaging/fastlane/ios` lane `beta` uploads `REIN_IPA_PATH` to TestFlight and
-is skipped unless `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`,
+`packaging/fastlane/ios` lane `beta` uploads `REIN_IPA_PATH` to TestFlight, and
+lane `distribute` waits for Apple to process it, then sets its notes and
+testers. Both are skipped unless `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`,
 `IOS_APP_PROFILE`, `IOS_NSE_PROFILE` and the three `APPLE_API_*` secrets all
 exist. The release build signs manually: the job imports the Apple Distribution
 certificate into a keychain of its own, installs both App Store profiles and
@@ -713,7 +732,8 @@ iOS requires macOS plus Xcode.
 ## 8a. Suites that run only through scripts
 
 CI runs the Postgres-only `#[ignore]`d suites (`rein-connect` `postgres` and
-`skills`) in the `connect-postgres` job against a `postgres:16` service. No
+`skills`) and `rein-daemon`'s `relay_ci` in the `rust-test-integration` job
+against a `postgres:16` service (`scripts/ci-postgres-tests.sh`). No other
 daemon test needs Postgres alone. These suites need a real OrbitID, which CI
 does not have, so they run only through scripts before a release:
 
@@ -733,7 +753,8 @@ Both need Docker and an OrbitID image (`REIN_ORBITID_SOURCE`, default `$HOME/.t3
    green. If the release PR changed the release workflow or `packaging/`, its
    **Release** dry run is green too.
 4. Required secrets from §4 are present; the updater key is backed up.
-5. For the fastest run, wait for the **Release cache** run on the merge commit.
+5. For the fastest run after a dependency change, wait for the **Release cache**
+   run on the merge commit.
    Push the tag. Watch the draft release until every matrix job is green.
    (A `v<version>-rc.N` tag first is a full rehearsal that moves no `latest`;
    see §2.)
