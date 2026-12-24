@@ -2,3 +2,11 @@
 self-hosted-runner:
   labels:
     - xcode-27
+# GitHub's concurrency.queue is newer than actionlint 1.7.12.
+# https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
+paths:
+  .github/workflows/ota.yml:
+    ignore: &queue
+      - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/release.yml:
+    ignore: *queue

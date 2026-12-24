@@ -4,7 +4,7 @@
 # archive's size and SHA-256, and a safe unpack with index.html at the root.
 # No key material is committed or kept.
 #
-# Needs bun (`bun install` done), node, GNU tar and cargo. The verifier runs
+# Needs bun (`bun install` done), node, jq, GNU tar and cargo. The verifier runs
 # the ignored test `a_published_fixture_verifies` in the phone crate; set
 # REIN_OTA_TEST_MANIFEST to run it from another Cargo.toml that includes the
 # same `ota` modules.
@@ -65,6 +65,7 @@ phone_verify() {
     --lib -- --ignored --exact ota::runtime::tests::a_published_fixture_verifies
 }
 phone_verify "${work}/out"
+bash "${REPO_ROOT}/packaging/scripts/test-ota-upload.sh" "${work}"
 
 # The node verifier the publish uses agrees with the phone's: it accepts the
 # pair, and refuses another key and a changed byte.

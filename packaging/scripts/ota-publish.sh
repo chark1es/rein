@@ -16,6 +16,13 @@
 #       and `reind update` (which follow the latest release) never see it.
 #       Needs GH_TOKEN with contents: write.
 #
+#       Never goes backwards: if the release already holds a newer bundle (in
+#       the phone's order: createdAt, then id) it uploads nothing and exits 0.
+#       The release notes name the newest bundle ever started, written before
+#       any file is replaced, so the order survives an upload that broke off;
+#       an older bundle then fails, and the same or a newer one repairs it.
+#       Callers must not run two uploads for one fingerprint at once.
+#
 # Runs on Linux (the CI runners): `build` needs GNU tar (--sort, --mtime) and
 # sha256sum for a reproducible archive. On macOS, run it in a Linux container.
 #
@@ -140,9 +147,75 @@ build() {
       if (env.REIN_OTA_NOTES) manifest.notes = env.REIN_OTA_NOTES;
       process.stdout.write(`${JSON.stringify(manifest, null, 2)}\n`);
     ' >"${out}/manifest.json"
+  # Match MAX_MANIFEST_BYTES in the phone, including JSON escaping of notes.
+  (( $(wc -c <"${out}/manifest.json") <= 16384 )) || die "manifest exceeds 16 KiB; shorten the notes"
   sign "${out}/manifest.json"
   check_key "${out}"
   echo "ota-publish: ${REIN_OTA_EMBEDDED_ID} for ${REIN_OTA_TAG} (${size} bytes)"
+}
+
+# Prints what to do with our bundle given what release `tag` holds, described
+# by ${live}/release.json: `publish`, `superseded ID` (a newer signed manifest
+# is live) or `unfinished ID` (a newer upload started, but is not usable).
+compare_live() {
+  local tag="$1" live="$2" names name verified=false
+  # A broken upload can leave an asset that is listed but not "uploaded".
+  names="$(node -p 'require(process.argv[1]).assets
+    .filter((a) => a.state === "uploaded" && /^manifest\.json(\.sig)?$/.test(a.name))
+    .map((a) => a.name).join("\n")' "${live}/release.json")" \
+    || die "could not read the assets of ${tag}"
+  for name in ${names}; do
+    if ! gh release download "${tag}" --pattern "${name}" --dir "${live}" >&2 || [[ ! -s "${live}/${name}" ]]; then
+      die "could not download ${name} from ${tag}; nothing was changed"
+    fi
+  done
+  if [[ -f "${live}/manifest.json" && -f "${live}/manifest.json.sig" ]]; then
+    if [[ -z "${REIN_UPDATER_PUBKEY:-}" ]] || node "${REPO_ROOT}/packaging/scripts/ota-verify.mjs" \
+      "${live}/manifest.json" "${live}/manifest.json.sig" "${REIN_UPDATER_PUBKEY}"; then
+      verified=true
+    else
+      echo "ota-publish: the live manifest of ${tag} does not verify" >&2
+    fi
+  fi
+  # Same order as `BundleRef` in apps/mobile/src-tauri/src/ota/manifest.rs.
+  node -e '
+    const { existsSync, readFileSync } = require("node:fs");
+    const [oursPath, live, verified] = process.argv.slice(1);
+    const json = (path) => JSON.parse(readFileSync(path, "utf8"));
+    const parse = (id) => {
+      const match = /^(\d+)-[\w.-]+$/.exec(id);
+      if (!match) throw new Error(`bad bundle id ${id}`);
+      return { id, createdAt: BigInt(match[1]) };
+    };
+    const bundle = (path) => {
+      const manifest = json(path);
+      const ref = parse(manifest.id);
+      if (ref.createdAt !== BigInt(manifest.createdAt)) throw new Error(`${ref.id} is not from ${manifest.createdAt}`);
+      return { ...manifest, ...ref };
+    };
+    const newer = (a, b) => (a.createdAt === b.createdAt ? a.id > b.id : a.createdAt > b.createdAt);
+
+    const ours = bundle(oursPath);
+    const release = json(`${live}/release.json`);
+    const started = /^Newest bundle: (\S+)\s*$/m.exec(release.body)?.[1];
+    let answer = started && newer(parse(started), ours) ? `unfinished ${started}` : "publish";
+    if (existsSync(`${live}/manifest.json`)) {
+      const current = bundle(`${live}/manifest.json`);
+      if (current.fingerprint !== ours.fingerprint) throw new Error("the live manifest is for another fingerprint");
+      const broken = started && newer(parse(started), current);
+      const archive = release.assets.find((a) => a.name === "bundle.tar.gz" && a.state === "uploaded");
+      const usable = verified === "true" && archive && archive.size === current.archiveSize
+        && (!archive.digest || archive.digest === "sha256:" + current.archiveSha256);
+      if (!broken && newer(current, ours)) {
+        answer = `${usable ? "superseded" : "unfinished"} ${current.id}`;
+      } else if (!broken && usable && current.id === ours.id
+        && readFileSync(oursPath).equals(readFileSync(`${live}/manifest.json`))) {
+        answer = "identical";
+      }
+    }
+    console.log(answer);
+  ' "${out}/manifest.json" "${live}" "${verified}" \
+    || die "could not compare this bundle with the one in ${tag}; nothing was changed"
 }
 
 upload() {
@@ -156,13 +229,42 @@ upload() {
   [[ "${fingerprint}" == "${REIN_OTA_RUNTIME}" ]] \
     || die "${out}/manifest.json is for another fingerprint than this checkout"
   check_key "${out}"
-  if ! gh release view "${tag}" >/dev/null 2>&1; then
+  local id release_notes live decision
+  id="$(node -p 'require(process.argv[1]).id' "${out}/manifest.json")"
+  release_notes="Over-the-air interface bundle for phone builds with runtime fingerprint ${REIN_OTA_RUNTIME}. Not an app release; see docs/mobile-ota.md.
+
+Newest bundle: ${id}"
+  live="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${live}'" EXIT
+  if gh release view "${tag}" --json assets,body >"${live}/release.json" 2>"${live}/error"; then
+    decision="$(compare_live "${tag}" "${live}")"
+    case "${decision}" in
+      publish) ;;
+      identical)
+        echo "ota-publish: ${tag} already has ${id}; nothing uploaded"
+        return 0
+        ;;
+      superseded\ *)
+        echo "ota-publish: ${tag} already has ${decision#* }, which is newer than ${id}; nothing uploaded"
+        return 0
+        ;;
+      unfinished\ *)
+        die "a newer upload to ${tag} (${decision#* }) did not finish; re-run that publish, or publish a newer commit, instead of ${id}"
+        ;;
+      *) die "unexpected answer comparing ${id} with ${tag}: ${decision}" ;;
+    esac
+    # Before any file is replaced: see "Never goes backwards" above.
+    gh release edit "${tag}" --notes "${release_notes}" >/dev/null
+  elif [[ "$(<"${live}/error")" == "release not found" ]]; then
     gh release create "${tag}" \
       --prerelease \
       --latest=false \
       --target "${REIN_OTA_COMMIT}" \
       --title "Phone interface update (${tag})" \
-      --notes "Over-the-air interface bundle for phone builds with runtime fingerprint ${REIN_OTA_RUNTIME}. Not an app release; see docs/mobile-ota.md."
+      --notes "${release_notes}"
+  else
+    die "could not read ${tag}; nothing was changed: $(<"${live}/error")"
   fi
   # The archive first: a phone that reads the new manifest finds its archive.
   gh release upload "${tag}" "${out}/bundle.tar.gz" --clobber

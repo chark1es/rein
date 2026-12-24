@@ -8017,8 +8017,9 @@ so expo-updates and EAS Update do not apply, and Tauri's updater plugin is deskt
 - **Publishing.** `packaging/scripts/ota-publish.sh` builds, signs, verifies the signature against
   `REIN_UPDATER_PUBKEY` when set (a node minisign verifier, so the runner needs no Rust), and
   uploads. A stable `v*` tag
-  publishes after the release is published; an rc tag never does. `ota.yml` publishes main on
-  demand and needs the `release` environment to allow `main` (one owner setting, documented).
+  publishes after the release is published. An rc tag never does. `ota.yml` publishes compatible
+  main interface changes after CI or on demand using the repository updater keys. The
+  `release` environment remains tag-only. See [mobile-ota.md](mobile-ota.md#publishing).
 
 **Rejected.** expo-updates or CodePush: not available to a Tauri app. Swapping the WebView's URL
 to a `file://` or custom-scheme copy: it would change the origin, so storage, IPC scope and CSP
