@@ -6,8 +6,9 @@ fn main() {
     // (glibc, musl and the Apple universal build differ).
     let target = std::env::var("TARGET").expect("Cargo always sets TARGET");
     println!("cargo:rustc-env=REIN_TARGET={target}");
-    // Keep this list to values the library itself needs: a build script that
-    // runs again recompiles the whole crate. `main.rs` reads the updater key
-    // and the repository on its own.
-    println!("cargo:rerun-if-env-changed=TARGET");
+    // Cargo runs this once per target by itself. Watch nothing else: a build
+    // script that runs again recompiles the whole crate, and watching TARGET
+    // did that whenever a caller's environment had a variable of that name.
+    // `main.rs` reads the updater key and the repository on its own.
+    println!("cargo:rerun-if-changed=build.rs");
 }

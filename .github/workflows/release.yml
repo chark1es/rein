@@ -277,18 +277,18 @@ jobs:
           REIN_VERSION: ${{ needs.prepare.outputs.version }}
           REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
           REIN_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
-          TARGET: ${{ matrix.target }}
+          DAEMON_TARGET: ${{ matrix.target }}
         run: |
           exe=""
-          [[ "${TARGET}" == *windows* ]] && exe=".exe"
+          [[ "${DAEMON_TARGET}" == *windows* ]] && exe=".exe"
           if [[ "${RUNNER_OS}" == "macOS" ]]; then
-            cargo build --release --locked -p rein-daemon --target "${TARGET}"
+            cargo build --release --locked -p rein-daemon --target "${DAEMON_TARGET}"
           else
-            bash packaging/scripts/build-daemon-archives.sh "${TARGET}" dist/daemon
+            bash packaging/scripts/build-daemon-archives.sh "${DAEMON_TARGET}" dist/daemon
           fi
           bash packaging/scripts/check-updater-key.sh \
-            "apps/desktop/src-tauri/binaries/reind-${TARGET}${exe}" \
-            "target/${TARGET}/release/reind${exe}"
+            "apps/desktop/src-tauri/binaries/reind-${DAEMON_TARGET}${exe}" \
+            "target/${DAEMON_TARGET}/release/reind${exe}"
       - uses: actions/upload-artifact@v7
         if: runner.os != 'macOS'
         with:

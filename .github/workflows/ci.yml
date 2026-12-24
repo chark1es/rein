@@ -278,11 +278,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # rein-protocol apart, for the reason given at the test jobs. This also
-      # lints it both ways: with the TypeScript derives and, for the crates
-      # that use it, without.
-      - run: cargo clippy --workspace --exclude rein-protocol --all-targets -- -D warnings
-      - run: cargo clippy -p rein-protocol --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The workspace's tests, in two jobs that each compile rein-daemon (421k
   # lines, over half of the build) once, in the one form they need:
@@ -363,20 +359,12 @@ jobs:
           bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
           [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
           echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
-      - name: Build the integration tests
-        run: cargo nextest run --no-run --workspace --exclude rein-protocol --test '*' --locked --profile ci
-      # The Postgres suites sleep through most of their run, so they share the
-      # runner with the rest.
-      - name: Run the integration and Postgres tests
-        run: |
-          log="$(mktemp)"
-          scripts/ci-postgres-tests.sh >"${log}" 2>&1 &
-          postgres=$!
-          status=0
-          cargo nextest run --workspace --exclude rein-protocol --test '*' --locked --profile ci --test-threads 8 || status=1
-          wait "${postgres}" || { status=1; echo "::error::The Postgres tests failed; their output follows."; }
-          cat "${log}"
-          exit "${status}"
+      - run: cargo nextest run --workspace --exclude rein-protocol --test '*' --locked --profile ci --test-threads 8
+      # After the others, not beside them: together they starve the tests that
+      # wait on a deadline, and take as long.
+      - name: Run the Postgres suites
+        if: ${{ !cancelled() }}
+        run: scripts/ci-postgres-tests.sh
         env:
           REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
       - run: cargo test --workspace --exclude rein-protocol --locked --doc

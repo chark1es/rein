@@ -81,6 +81,11 @@ mod ts {
     pub use rein_ts_noop::TS;
     #[cfg(feature = "ts")]
     pub use ts_rs::TS;
+
+    // Cargo cannot make a dependency depend on a feature being off, and it
+    // warns about one that nothing uses.
+    #[cfg(feature = "ts")]
+    use rein_ts_noop as _;
 }
 mod usage;
 pub mod vault_status;
