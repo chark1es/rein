@@ -128,8 +128,7 @@ binary and asks you to run `reind service restart` when the turn finishes.
 committed, and never edited by hand:
 
 ```sh
-cargo test -p rein-protocol      # regenerate
-./scripts/check-bindings.sh      # fail if the working tree differs
+./scripts/check-bindings.sh      # regenerate, and fail if that changed anything
 ```
 
 CI runs the same check on every push, and on every pull request that touches Rust or the generated

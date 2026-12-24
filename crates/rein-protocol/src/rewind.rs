@@ -6,8 +6,8 @@
 //! the turn snapshot taken before the message. The wire types here are shared
 //! by that request, its answer and the event every client folds.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// This machine's Labs switches for rewinding a thread.
 ///

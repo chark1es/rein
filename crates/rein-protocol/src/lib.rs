@@ -74,6 +74,25 @@ mod subagents;
 mod terminal;
 mod text_generation;
 mod transport;
+/// The `TS` derive: `ts_rs`'s with the `ts` feature, otherwise one that
+/// generates nothing (see rein-ts-noop).
+mod ts {
+    #[cfg(not(feature = "ts"))]
+    pub use rein_ts_noop::TS;
+    #[cfg(feature = "ts")]
+    pub use ts_rs::TS;
+
+    // Cargo cannot make a dependency depend on a feature being off, and it
+    // warns about one that nothing uses.
+    #[cfg(feature = "ts")]
+    use rein_ts_noop as _;
+
+    // Says in every plain test run that the bindings were not checked.
+    #[cfg(all(test, not(feature = "ts")))]
+    #[test]
+    #[ignore = "needs the `ts` feature: run scripts/check-bindings.sh"]
+    fn the_typescript_bindings_are_current() {}
+}
 mod usage;
 pub mod vault_status;
 pub mod vault_sync;

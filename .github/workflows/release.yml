@@ -11,13 +11,15 @@ name: Release
 # interface update reaches those phones, and the release carries the previous
 # Android assets forward (packaging/scripts/mobile-release.sh). The repository
 # variable FORCE_MOBILE_BUILD (`true`, or the tag's name) forces the builds.
-# Dry runs and pre-release tags always build both apps.
+# Pre-release tags always build both apps, and so do dry runs whose pull request
+# can affect them.
 #
 # Required secrets and repository variables are listed in docs/release.md.
 #
 # Only a pushed `v*` tag publishes anything. A pull request that changes this
 # file, the relay Dockerfile or packaging/, and a manual run, are dry runs:
-# they build the whole matrix unsigned and stop before every step that pushes,
+# they build the matrix unsigned (a pull request leaves out the phone apps or
+# the relay image when it touches none of their inputs) and stop before every step that pushes,
 # uploads or submits. Every secret below is read through
 # `github.event_name == 'push' && secrets.X || ''`, so a dry run never sees
 # one, whichever branch it runs from, and degrades exactly like a release
@@ -67,10 +69,10 @@ env:
 # branch's, so every release used to compile from nothing. release-cache.yml
 # builds the same targets on main and saves them under the `shared-key`s used
 # below (`release-<target>` for the root workspace, `desktop-<target>` for the
-# desktop shell). The full key ends in a hash of the lock files, which the
-# version bump changes, so a release misses it and falls back to the newest
-# main entry with the same prefix (shared-key, runner OS/arch, toolchain and
-# CARGO*/RUST* environment), which still holds every dependency. Workspace
+# desktop shell). The full key ends in a hash of the lock files; a release that
+# misses it falls back to the newest main entry with the same prefix
+# (shared-key, runner OS/arch, toolchain and CARGO*/RUST* environment), which
+# still holds every dependency that did not change. Workspace
 # crates are never cached, and release jobs only restore (`save-if` is false on
 # a tag), so no binary carrying a version or updater key outlives its run.
 
@@ -81,18 +83,76 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      pull-requests: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       release_id: ${{ steps.release.outputs.release_id }}
-      daemon_matrix: ${{ steps.version.outputs.daemon_matrix }}
-      # `true` unless a stable tag's plan says the phone builds can be skipped.
-      mobile_build: ${{ steps.mobile.outputs.mobile_build || 'true' }}
+      # `true` unless a stable tag's plan says the phone builds can be skipped,
+      # or this is a pull request that cannot affect them.
+      mobile_build: ${{ steps.mobile.outputs.mobile_build || (steps.affects.outputs.mobile == 'false' && 'false') || 'true' }}
+      # As `mobile_build`, but a pull request also leaves iOS to ci.yml unless
+      # it changes how a release builds it. Its paths are a subset.
+      ios_build: ${{ steps.mobile.outputs.mobile_build || (steps.affects.outputs.ios == 'false' && 'false') || 'true' }}
+      relay_build: ${{ (steps.affects.outputs.relay == 'false' && 'false') || 'true' }}
       # Both empty except on a stable tag.
       mobile_base: ${{ steps.mobile.outputs.mobile_base }}
       mobile_runtime: ${{ steps.mobile.outputs.mobile_runtime }}
     steps:
       - uses: actions/checkout@v7
+      # A dry run starts for any packaging change, but a systemd unit or a Helm
+      # value cannot change the phone apps, nor a DMG template the relay image.
+      # A pull request that touches none of a build's inputs leaves it as it is
+      # on main, so it is skipped, as ci.yml does. Fails open: without an
+      # answer everything builds. Tags and manual runs always do.
+      - name: Find the builds this pull request can affect
+        id: affects
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            workflow: &workflow
+              - '.github/workflows/release.yml'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
+            mobile:
+              - *workflow
+              - 'apps/mobile/**'
+              - 'apps/ui/**'
+              - 'apps/desktop/src-tauri/src/port_forward.rs'
+              - 'crates/rein-port-forward/**'
+              - 'package.json'
+              - 'bun.lock'
+              - 'apps/*/package.json'
+              - 'patches/**'
+              - 'scripts/mobile-*'
+              - 'scripts/gradle-maven-mirror.sh'
+              - 'scripts/ota-fingerprint.mjs'
+              - 'scripts/lib/**'
+              - 'packaging/fastlane/**'
+              - 'packaging/scripts/mobile-release.sh'
+            # The dry run builds the same debug simulator app as ci.yml's
+            # `mobile-ios` job, which runs for every change to the app itself.
+            # What is left to check here is the release's own steps.
+            ios:
+              - *workflow
+              - 'scripts/mobile-ios-*'
+              - 'scripts/ota-fingerprint.mjs'
+              - 'packaging/fastlane/ios/**'
+            relay:
+              - *workflow
+              - 'deploy/Dockerfile'
+              - '.dockerignore'
+              - 'rustfmt.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/*/Cargo.toml'
+              - 'crates/rein-connect/**'
+              - 'crates/rein-core/**'
+              - 'crates/rein-protocol/**'
+              - 'crates/rein-skills/**'
+              - 'crates/rein-ts-noop/**'
       - name: Resolve version
         id: version
         env:
@@ -114,16 +174,6 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]] && prerelease=true
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
-          # On tag pushes `daemon` builds every non-macOS target with
-          # REIN_UPDATER_PUBKEY baked in. On dry runs `desktop` already builds
-          # and archives the identical unsigned Linux x64 and Windows x64
-          # binaries, so `daemon` only needs the cross and musl targets.
-          if [[ "${EVENT}" == "push" ]]; then
-            daemon_matrix='{"include":[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","cross":false,"musl":false},{"os":"ubuntu-22.04","target":"aarch64-unknown-linux-gnu","cross":true,"musl":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-musl","cross":false,"musl":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cross":false,"musl":false}]}'
-          else
-            daemon_matrix='{"include":[{"os":"ubuntu-22.04","target":"aarch64-unknown-linux-gnu","cross":true,"musl":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-musl","cross":false,"musl":true}]}'
-          fi
-          echo "daemon_matrix=${daemon_matrix}" >> "$GITHUB_OUTPUT"
           echo "version ${version}, prerelease ${prerelease}, publishing $([[ "${EVENT}" == "push" ]] && echo yes || echo 'no (dry run)')"
       - name: Require the signing key when the updater key is configured
         env:
@@ -197,18 +247,23 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
     steps:
-      - name: Exclude workspace and Cargo paths from Windows Defender
+      - name: Exclude build paths from Windows Defender and turn off short file names
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
+          # aws-lc-sys records its sources by their 8.3 short names, which
+          # Windows numbers afresh on every runner. A restored build then looks
+          # stale, and rustls, reqwest and sqlx rebuild with it. Without short
+          # names it records the real path.
+          fsutil 8dot3name set 1
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: ${{ matrix.target }}
           cache: false
-      # The sidecar's dependencies (root workspace), shared with the daemon
-      # job for the same target. Build the sidecar immediately after restoring
+      # The root workspace's dependencies, for the sidecar and the standalone
+      # daemon. Build the sidecar immediately after restoring
       # this cache — before restoring the desktop shell's rust-cache, installing
       # Python/Bun or apt packages — so nothing alters ~/.cargo or PATH and
       # forces aws-lc-sys / rustls / sqlx to recompile.
@@ -216,39 +271,44 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
           save-if: false
-      # The sidecar is compiled here, not taken from the daemon job: on a tag
-      # push the standalone daemon has the updater key compiled in, while the
-      # bundled sidecar does not (the app updates it with the bundle).
+      # The sidecar carries no updater key: the app updates it with the bundle.
+      # It is copied out of target/ here, before the next step rebuilds `reind`.
       - name: Build the reind sidecar
         run: bash packaging/scripts/stage-sidecar.sh "${{ matrix.target }}"
         shell: bash
-      # On a dry run (pull_request / workflow_dispatch), REIN_UPDATER_PUBKEY is
-      # empty in both desktop and daemon, so the sidecar binary just built
-      # matches the standalone daemon apart from REIN_REPOSITORY, which only
-      # `daemon` sets (the daemon then falls back to the same workspace
-      # `repository`). Dry-run archives are never published. Package/upload it here so
-      # dry runs skip rebuilding rein-daemon a second time for all four desktop
-      # targets (and keep concurrent macOS runners at 3 instead of 5).
-      - name: Package standalone daemon archive (dry run)
-        if: github.event_name != 'push' && runner.os != 'macOS'
+      # The standalone daemon for the same target, from the same target
+      # directory. The updater key and the repository are read only by `reind`'s
+      # main.rs, so this recompiles that one file and links again instead of
+      # compiling rein-daemon a second time on another runner. A dry run takes
+      # the same path with an empty key. The key is public, but the sidecar must
+      # not have it, hence the check.
+      - name: Build the standalone daemon
         shell: bash
         env:
           REIN_VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
+          REIN_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
+          DAEMON_TARGET: ${{ matrix.target }}
         run: |
           exe=""
-          [[ "${TARGET}" == *windows* ]] && exe=".exe"
-          REIN_DAEMON_BINARY="target/${TARGET}/release/reind${exe}" \
-            bash packaging/scripts/build-daemon-archives.sh "${TARGET}" dist/daemon
+          [[ "${DAEMON_TARGET}" == *windows* ]] && exe=".exe"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            cargo build --release --locked -p rein-daemon --target "${DAEMON_TARGET}"
+          else
+            bash packaging/scripts/build-daemon-archives.sh "${DAEMON_TARGET}" dist/daemon
+          fi
+          bash packaging/scripts/check-updater-key.sh \
+            "apps/desktop/src-tauri/binaries/reind-${DAEMON_TARGET}${exe}" \
+            "target/${DAEMON_TARGET}/release/reind${exe}"
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'push' && runner.os != 'macOS'
+        if: runner.os != 'macOS'
         with:
           name: daemon-${{ matrix.target }}
           path: dist/daemon/*
           if-no-files-found: error
-          retention-days: 7
+      # Not `daemon-*`: publish attaches only the universal archive.
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'push' && runner.os == 'macOS'
+        if: runner.os == 'macOS'
         with:
           name: reind-bin-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/reind
@@ -404,13 +464,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The two targets without a desktop bundle. `desktop` builds the others.
   daemon:
     name: Daemon (${{ matrix.target }})
     needs: prepare
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.daemon_matrix) }}
-    runs-on: ${{ matrix.os }}
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            cross: true
+          - target: x86_64-unknown-linux-musl
+            musl: true
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
       # The updater key is compiled in so `reind update` can verify a release;
@@ -420,11 +486,6 @@ jobs:
       REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
       REIN_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
     steps:
-      - name: Exclude workspace and Cargo paths from Windows Defender
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
@@ -433,11 +494,8 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
           save-if: false
-      - name: Install cross toolchain
-        if: matrix.cross || matrix.musl
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
+      - name: Install the cross toolchain
+        run: bash packaging/scripts/install-cross-toolchain.sh "${{ matrix.target }}"
       - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
       - name: Build daemon archive
@@ -455,50 +513,13 @@ jobs:
           path: dist/daemon/*
           if-no-files-found: error
 
-  # The two halves of the universal macOS daemon, built side by side instead of
-  # one after the other. Both run on the arm64 runner; x86_64 is a cross-compile.
-  # Tag pushes only: dry runs reuse the identical unsigned binaries `desktop`
-  # builds, keeping macOS concurrency at 3 instead of 5.
-  daemon-macos-arch:
-    name: Daemon (${{ matrix.target }})
-    needs: prepare
-    if: github.event_name == 'push'
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
-      REIN_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          target: ${{ matrix.target }}
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-${{ matrix.target }}
-          save-if: false
-      - run: cargo build --release --locked -p rein-daemon --target ${{ matrix.target }}
-      # Not `daemon-*`: publish attaches only the universal archive.
-      - uses: actions/upload-artifact@v7
-        with:
-          name: reind-bin-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/reind
-          if-no-files-found: error
-          retention-days: 1
-
   # `reind update` on a Mac downloads `reind-v<version>-universal-apple-darwin.tar.gz`
   # (update.rs asset_target), so the archive keeps that name and its contents:
-  # the same build-daemon-archives.sh lipos the two binaries and adds README.txt
-  # and the launchd plist exactly as before.
+  # build-daemon-archives.sh lipos the binaries of the two macOS `desktop` jobs
+  # and adds README.txt and the launchd plist.
   daemon-macos:
     name: Daemon (universal-apple-darwin)
-    needs: [prepare, daemon-macos-arch]
-    if: github.event_name == 'push'
+    needs: [prepare, desktop]
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -528,41 +549,6 @@ jobs:
           path: dist/daemon/*
           if-no-files-found: error
 
-  # Dry-run counterpart of `daemon-macos`, lipoing the unsigned macOS binaries
-  # uploaded by `desktop` without delaying tag pushes' `daemon-macos` on
-  # `desktop`.
-  daemon-macos-dry-run:
-    name: Daemon (universal-apple-darwin, dry run)
-    needs: [prepare, desktop]
-    if: github.event_name != 'push'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: reind-bin-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release
-      - uses: actions/download-artifact@v8
-        with:
-          name: reind-bin-x86_64-apple-darwin
-          path: target/x86_64-apple-darwin/release
-      - name: Build the universal daemon archive
-        env:
-          REIN_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          chmod +x target/aarch64-apple-darwin/release/reind target/x86_64-apple-darwin/release/reind
-          bash packaging/scripts/build-daemon-archives.sh universal-apple-darwin dist/daemon
-          tar -xzOf dist/daemon/reind-v"${REIN_VERSION}"-universal-apple-darwin.tar.gz \
-            "reind-v${REIN_VERSION}-universal-apple-darwin/reind" >"${RUNNER_TEMP}/reind"
-          lipo "${RUNNER_TEMP}/reind" -verify_arch arm64 x86_64
-          lipo -info "${RUNNER_TEMP}/reind"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: daemon-universal-apple-darwin
-          path: dist/daemon/*
-          if-no-files-found: error
-
   android:
     name: Android release
     needs: prepare
@@ -577,12 +563,6 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
-      # Restores all three Android release ABIs warmed by release-cache.yml.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: mobile-android-release
-          workspaces: apps/mobile/src-tauri
-          save-if: false
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -721,7 +701,7 @@ jobs:
   ios:
     name: iOS
     needs: prepare
-    if: needs.prepare.outputs.mobile_build == 'true'
+    if: needs.prepare.outputs.ios_build == 'true'
     # Signing secrets live in the `release` environment, which only a `v*`
     # tag can use; a dry run takes no environment and sees no secret.
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
@@ -738,12 +718,19 @@ jobs:
         with:
           target: aarch64-apple-ios
           cache: false
-      # Restores the aarch64-apple-ios release dependencies warmed by
-      # release-cache.yml for the signed archive (dry runs build the
-      # simulator instead and gain little from it).
+      # A dry run builds the debug simulator app, the same build as ci.yml's
+      # `mobile-ios` job, so it restores that job's entry. The key hashes every
+      # non-empty CARGO_* variable, so the release profile ones (unused by a
+      # debug build) are blanked for this step, which leaves ci.yml's
+      # environment. A tag's signed build compiles its dependencies: see
+      # release-cache.yml for why they are not kept.
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'push'
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: ""
+          CARGO_PROFILE_RELEASE_LTO: ""
         with:
-          shared-key: mobile-ios-release
+          shared-key: mobile-ios
           workspaces: apps/mobile/src-tauri
           save-if: false
       - uses: oven-sh/setup-bun@v2
@@ -945,7 +932,8 @@ jobs:
           path: dist/ios/*
           if-no-files-found: error
 
-  # With external testing enabled this also waits for App Store Connect processing.
+  # Only hands the IPA to Apple, which needs macOS. `ios-distribute` does the
+  # waiting on a Linux runner, so publishing does not wait for processing.
   ios-upload:
     name: iOS TestFlight upload
     needs: [prepare, ios]
@@ -954,7 +942,10 @@ jobs:
       && needs.ios.outputs.has_apple_signing == 'true'
     environment: release
     runs-on: macos-latest
-    timeout-minutes: 100
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      build: ${{ steps.build.outputs.build }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -986,33 +977,93 @@ jobs:
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      # REIN_TESTFLIGHT_GROUPS (repository variable, comma-separated) names
-      # the beta groups. With REIN_TESTFLIGHT_EXTERNAL=true the build waits for
-      # processing, goes to those external groups and is submitted to Beta App
-      # Review; otherwise it is only uploaded, for internal testers.
+      # What App Store Connect lists the build as, for `ios-distribute`.
+      - name: Read the build's version
+        id: build
+        run: |
+          plist="${RUNNER_TEMP}/rein-info.plist"
+          unzip -p "dist/ios/rein-${GITHUB_RUN_NUMBER}.ipa" 'Payload/*.app/Info.plist' >"${plist}"
+          {
+            echo "version=$(plutil -extract CFBundleShortVersionString raw "${plist}")"
+            echo "build=$(plutil -extract CFBundleVersion raw "${plist}")"
+          } | tee -a "${GITHUB_OUTPUT}"
       - name: Upload to TestFlight
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           REIN_IPA_PATH: ${{ github.workspace }}/dist/ios/rein-${{ github.run_number }}.ipa
-          REIN_TESTFLIGHT_CHANGELOG: rein ${{ needs.prepare.outputs.version }}. Full notes at https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
-          REIN_TESTFLIGHT_GROUPS: ${{ vars.REIN_TESTFLIGHT_GROUPS }}
-          REIN_TESTFLIGHT_EXTERNAL: ${{ vars.REIN_TESTFLIGHT_EXTERNAL }}
-          REIN_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.REIN_IOS_USES_NON_EXEMPT_ENCRYPTION }}
         working-directory: packaging/fastlane/ios
         run: |
           bundle config set --local path vendor/bundle
           bundle install --jobs 4
           bundle exec fastlane beta
 
+  # Apple takes 10-25 minutes to process a build. `publish` does not wait for
+  # it: by then the build is accepted, and this job only sets its notes and
+  # testers. If it fails the release stays published; re-run this job, or, when
+  # Apple rejected the build itself, set FORCE_MOBILE_BUILD for the next tag.
+  ios-distribute:
+    name: iOS TestFlight distribution
+    needs: [prepare, ios-upload]
+    if: github.event_name == 'push'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/fastlane
+      - name: Write the App Store Connect API key
+        env:
+          ASC_KEY: ${{ secrets.APPLE_API_KEY }}
+          ASC_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          key="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+          (umask 077; printf '%s\n' "${ASC_KEY}" >"${key}")
+          {
+            echo "APPLE_API_KEY=${ASC_KEY_ID}"
+            echo "APPLE_API_KEY_ID=${ASC_KEY_ID}"
+            echo "APPLE_API_ISSUER=${ASC_ISSUER}"
+            echo "APPLE_API_KEY_PATH=${key}"
+          } >>"$GITHUB_ENV"
+      # The Android lane's gems: the same Gemfile, already cached for Linux.
+      - name: Restore fastlane gem cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packaging/fastlane/android/vendor/bundle
+          key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "3.3"
+      # REIN_TESTFLIGHT_GROUPS (repository variable, comma-separated) names
+      # the beta groups. With REIN_TESTFLIGHT_EXTERNAL=true the build goes to
+      # those external groups and is submitted to Beta App Review; otherwise
+      # it only gets its notes, for internal testers.
+      - name: Wait for processing and distribute
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          REIN_IOS_VERSION: ${{ needs.ios-upload.outputs.version }}
+          REIN_IOS_BUILD: ${{ needs.ios-upload.outputs.build }}
+          REIN_TESTFLIGHT_CHANGELOG: rein ${{ needs.prepare.outputs.version }}. Full notes at https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+          REIN_TESTFLIGHT_GROUPS: ${{ vars.REIN_TESTFLIGHT_GROUPS }}
+          REIN_TESTFLIGHT_EXTERNAL: ${{ vars.REIN_TESTFLIGHT_EXTERNAL }}
+          REIN_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.REIN_IOS_USES_NON_EXEMPT_ENCRYPTION }}
+        working-directory: packaging/fastlane/ios
+        run: |
+          bundle config set --local path "${GITHUB_WORKSPACE}/packaging/fastlane/android/vendor/bundle"
+          bundle install --jobs 4
+          bundle exec fastlane distribute
+
   # Each architecture builds natively on its own runner (the arm64 half used
   # to run under QEMU and took over an hour) and pushes its image by digest
-  # only; connect-image-merge then tags the multi-arch index. Layer caches are
-  # per architecture and written only from main (ci.yml's docker job for
-  # amd64, release-cache.yml for arm64), so a tag on a commit main already
-  # built reuses its layers. A dry run builds without pushing.
+  # only; connect-image-merge then tags the multi-arch index. The amd64 layer
+  # cache is written only from main, by ci.yml's docker job, so a tag on a
+  # commit main already built reuses its layers. arm64 keeps none (see
+  # release-cache.yml). A dry run builds without pushing.
   connect-image:
     name: Relay image (${{ matrix.arch }})
     needs: prepare
+    if: needs.prepare.outputs.relay_build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1050,7 +1101,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
-          cache-from: type=gha,scope=connect-${{ matrix.arch }}
+          cache-from: ${{ matrix.arch == 'amd64' && 'type=gha,scope=connect-amd64' || '' }}
       - name: Export the digest
         if: github.event_name == 'push'
         env:
@@ -1115,9 +1166,8 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [prepare, desktop, daemon, daemon-macos-arch, daemon-macos, daemon-macos-dry-run, android, ios, android-upload, ios-upload, connect-image, connect-image-merge]
-    # Dry runs skip daemon-macos-arch, daemon-macos and connect-image-merge while
-    # daemon-macos-dry-run produces the universal macOS daemon archive.
+    needs: [prepare, desktop, daemon, daemon-macos, android, ios, android-upload, ios-upload, connect-image, connect-image-merge]
+    # Dry runs skip connect-image-merge.
     # `android` and `ios` must both succeed, or both be skipped because the
     # plan said so: a failed, cancelled or unplanned skipped build never
     # publishes.
@@ -1126,9 +1176,12 @@ jobs:
           && needs.prepare.result == 'success'
           && needs.desktop.result == 'success'
           && needs.daemon.result == 'success'
+          && needs.daemon-macos.result == 'success'
           && ((needs.prepare.outputs.mobile_build == 'true'
                && needs.android.result == 'success'
-               && needs.ios.result == 'success'
+               && (needs.ios.result == 'success'
+                   || (needs.prepare.outputs.ios_build == 'false'
+                       && needs.ios.result == 'skipped'))
                && (needs.prepare.outputs.mobile_runtime == ''
                    || (needs.android-upload.result == 'success'
                        && (needs.ios.outputs.has_apple_signing != 'true'
@@ -1136,13 +1189,10 @@ jobs:
               || (needs.prepare.outputs.mobile_build == 'false'
                   && needs.android.result == 'skipped'
                   && needs.ios.result == 'skipped'))
-          && needs.connect-image.result == 'success'
-          && ((github.event_name == 'push'
-               && needs.daemon-macos-arch.result == 'success'
-               && needs.daemon-macos.result == 'success'
-               && needs.connect-image-merge.result == 'success')
-              || (github.event_name != 'push'
-                  && needs.daemon-macos-dry-run.result == 'success')) }}
+          && (needs.connect-image.result == 'success'
+              || (needs.prepare.outputs.relay_build == 'false'
+                  && needs.connect-image.result == 'skipped'))
+          && (github.event_name != 'push' || needs.connect-image-merge.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1179,8 +1229,9 @@ jobs:
         with:
           name: android
           path: dist
+      # Only a tag: a dry run that skipped the phone builds has no base release.
       - name: Carry the previous Android assets forward
-        if: needs.prepare.outputs.mobile_build == 'false'
+        if: github.event_name == 'push' && needs.prepare.outputs.mobile_build == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_TAG: ${{ needs.prepare.outputs.mobile_base }}

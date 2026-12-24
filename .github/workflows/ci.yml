@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Every job on main, Mondays off the hour: the backstop for pushes that
+    # reuse a pull request's results (`changes`) and for new runner images.
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,10 +34,12 @@ env:
 
 jobs:
   # Skips jobs a pull request cannot affect: a UI change runs no Rust, Windows,
-  # Postgres, wasm, Android or iOS job, and a Rust change runs the UI
+  # wasm, Android or iOS job, and a Rust change runs the UI
   # job only when it changes the generated bindings or wasm under apps/ui/src/gen.
-  # Pushes run every job. Detection fails open: if the diff cannot be read,
-  # every gate is `true` and everything runs. A change to this file runs
+  # A push to main skips what a pull request already ran on the identical git
+  # tree (scripts/ci-verified-tree.sh); otherwise it, the weekly run and a
+  # manual run take every job. Detection fails open: if the diff cannot be
+  # read, every gate is `true` and everything runs. A change to this file runs
   # everything too. The `Check` job at the end of the file passes only when
   # every job passed or was skipped because its gate was `false`.
   changes:
@@ -40,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -79,19 +87,24 @@ jobs:
               - '.config/nextest.toml'
               # Embedded by rein-daemon's service installer (include_str!).
               - 'packaging/daemon/**'
+              # Tests check the code against these documents (include_str!).
+              - 'docs/project-config.md'
+              - 'docs/rein.schema.json'
+              - 'docs/transport.md'
             # rein-protocol generates apps/ui/src/gen; a hand edit there must
             # fail the check as well.
             bindings:
               - *rust
               - 'apps/ui/src/gen/**'
               - 'scripts/check-bindings.sh'
-            # rein-transport-wasm depends only on rein-transport and
-            # rein-protocol; edits to other crates cannot change the wasm output.
+            # rein-transport-wasm depends only on rein-transport,
+            # rein-protocol and its derive stub; edits to other crates cannot change the wasm output.
             wasm:
               - *ci
               - 'crates/rein-transport-wasm/**'
               - 'crates/rein-transport/**'
               - 'crates/rein-protocol/**'
+              - 'crates/rein-ts-noop/**'
               - 'crates/*/Cargo.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -112,6 +125,14 @@ jobs:
               - *js
               - 'apps/ui/**'
               - 'apps/site/**'
+              - 'apps/web/**'
+              # Sources the interface's tests compare themselves with.
+              - 'apps/mobile/native/android/app/src/main/**'
+              - 'apps/mobile/src-tauri/src/lib.rs'
+              - 'crates/rein-daemon/src/harness_versions.rs'
+              - 'crates/rein-daemon/tests/fixtures/line_counts.json'
+              - 'crates/rein-harness/src/setup.rs'
+              - 'crates/rein-protocol/src/guest-page.html'
               # The website's image and the policy its /privacy/ page renders.
               - 'deploy/site.*'
               - 'PRIVACY.md'
@@ -122,6 +143,7 @@ jobs:
             # tauri-desktop tests both.
             desktop:
               - *ci
+              - *js
               - 'apps/desktop/**'
               - 'apps/mobile/**'
               - 'crates/rein-port-forward/**'
@@ -133,6 +155,8 @@ jobs:
               - 'packaging/scripts/*ota*'
               # The real interface is published and verified in this job.
               - 'apps/ui/**'
+              # Embedded by the desktop's WSL installer (include_str!).
+              - 'apps/site/public/install.sh'
               - 'rust-toolchain.toml'
               - '.cargo/**'
             android:
@@ -164,13 +188,20 @@ jobs:
               - 'packaging/**'
               - 'scripts/**'
               - 'deploy/*.yml'
+              # What the runtime fingerprint covers, and the installer it tests.
+              - 'apps/mobile/**'
+              - 'apps/desktop/src-tauri/src/port_forward.rs'
+              - 'crates/rein-port-forward/**'
+              - 'apps/site/public/install.sh'
             # Everything deploy/Dockerfile copies, plus the Dockerfile itself.
-            # rein-connect depends only on rein-protocol and rein-skills, so
+            # rein-connect depends only on the crates listed here, so
             # source edits in sibling crates cannot affect the relay image.
             docker:
               - *ci
               - 'crates/rein-connect/**'
               - 'crates/rein-protocol/**'
+              - 'crates/rein-ts-noop/**'
+              - 'crates/rein-core/**'
               - 'crates/rein-skills/**'
               - 'crates/*/Cargo.toml'
               - 'Cargo.toml'
@@ -184,17 +215,31 @@ jobs:
               - *ci
               - '**/*.md'
               - 'scripts/check-doc-links.mjs'
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          sparse-checkout: scripts
       - name: Resolve the job gates
         id: gate
         env:
           EVENT: ${{ github.event_name }}
           OUTCOME: ${{ steps.filter.outcome }}
           FILTERS: ${{ toJSON(steps.filter.outputs) }}
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
         run: |
-          for gate in rust bindings wasm ui desktop android ios packaging docker docs; do
+          gates=(rust bindings wasm ui desktop android ios packaging docker docs)
+          reused=""
+          if [[ "${EVENT}" == "push" ]]; then
+            reused="$(scripts/ci-verified-tree.sh gates "${gates[@]}")" || reused=""
+          fi
+          for gate in "${gates[@]}"; do
             value=true
             if [[ "${EVENT}" == "pull_request" && "${OUTCOME}" == "success" ]]; then
               value="$(jq -r --arg gate "${gate}" '.[$gate] // "true"' <<<"${FILTERS}")"
+            elif grep -qx "${gate}=false" <<<"${reused}"; then
+              value=false
             fi
             # Anything but an explicit `false` runs the job.
             [[ "${value}" == "false" ]] || value=true
@@ -235,52 +280,24 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # nextest runs every test binary's tests in one parallel pool instead of one
-  # binary after another. Split into three parallel jobs so the ~215k-LOC
-  # `rein-daemon` crate does not sit on the critical path behind every other
-  # crate and behind its own 28 integration test binaries:
-  #   1. `rust-test-crates`             all non-daemon workspace crates, doctests
-  #                                     and generated TypeScript bindings
-  #   2. `rust-test-daemon-unit`        rein-daemon lib/bin unit tests and doctests
-  #                                     (saves `shared-key: debug` on main: its
-  #                                     deps + dev-deps cover the whole workspace)
-  #   3. `rust-test-daemon-integration` rein-daemon integration tests, with
-  #                                     `agy-fixture` prebuilt once instead of
-  #                                     rebuilt per nextest process
-  rust-test-crates:
-    name: Rust crates and bindings
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.bindings != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: debug
-          save-if: false
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.154
-      - run: cargo nextest run --workspace --exclude rein-daemon --locked --profile ci
-      - run: cargo test --workspace --exclude rein-daemon --locked --doc
-      # rein-protocol's `bindings` test, which nextest just ran, regenerates
-      # apps/ui/src/gen. Any change it left behind means the committed
-      # bindings are stale (what scripts/check-bindings.sh checks locally).
-      - name: TypeScript bindings are current
-        run: |
-          if [ -n "$(git status --porcelain -- apps/ui/src/gen)" ]; then
-            git status --short -- apps/ui/src/gen
-            git diff --stat -- apps/ui/src/gen
-            echo "::error::Generated TypeScript bindings are out of date. Run 'cargo test -p rein-protocol' and commit the result."
-            exit 1
-          fi
-
-  rust-test-daemon-unit:
-    name: Rust daemon unit tests
+  # The workspace's tests, in two jobs that each compile rein-daemon (421k
+  # lines, over half of the build) once, in the one form they need:
+  #   1. `rust-test-unit`         every crate's unit tests, against rein-daemon
+  #                               built as a test
+  #   2. `rust-test-integration`  every integration test, the Postgres suites
+  #                               and the doctests, against rein-daemon built as
+  #                               a library, and the TypeScript bindings
+  # More jobs would compile it again; one job would run ten minutes.
+  #
+  # Both select the whole workspace, so they resolve the same features and share
+  # one cache of dependencies. The bindings test is on its own: it needs
+  # rein-protocol's `ts` feature, which in the same command would compile the
+  # code that generates TypeScript into every crate.
+  #
+  # Most tests wait on processes, timers and sockets rather than the CPU, so
+  # nextest runs twice as many at once as the runner has cores.
+  rust-test-unit:
+    name: Rust unit tests
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
@@ -290,8 +307,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
-      # Saved from main under `debug`; rust-test-crates,
-      # rust-test-daemon-integration and connect-postgres restore this entry.
+      # Saved from main under `debug`, which rust-test-integration restores.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
@@ -299,15 +315,29 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.154
-      - run: cargo nextest run -p rein-daemon --lib --bins --locked --profile ci
-      - run: cargo test -p rein-daemon --locked --doc
+      # The workspace's binaries hold no tests, so they are not built here.
+      - run: cargo nextest run --workspace --lib --locked --profile ci --test-threads 8
 
-  rust-test-daemon-integration:
-    name: Rust daemon integration tests
+  rust-test-integration:
+    name: Rust integration tests and bindings
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.bindings != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rein
+          POSTGRES_PASSWORD: rein-test-password
+          POSTGRES_DB: rein
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rein -d rein"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -329,9 +359,27 @@ jobs:
           bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
           [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
           echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
-      # `--test '*'` selects only the integration test binaries; `--tests`
-      # would also rebuild and rerun the lib/bin unit tests the job above runs.
-      - run: cargo nextest run -p rein-daemon --test '*' --locked --profile ci
+      - run: cargo nextest run --workspace --test '*' --locked --profile ci --test-threads 8
+      # After the others, not beside them: together they starve the tests that
+      # wait on a deadline, and take as long.
+      - name: Run the Postgres suites
+        if: ${{ !cancelled() }}
+        run: scripts/ci-postgres-tests.sh
+        env:
+          REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
+      - run: cargo test --workspace --locked --doc
+      # The `bindings` test regenerates apps/ui/src/gen. Any change it leaves
+      # behind means the committed bindings are stale (what
+      # scripts/check-bindings.sh checks locally).
+      - run: cargo nextest run -p rein-protocol --features ts --test bindings --locked --profile ci
+      - name: TypeScript bindings are current
+        run: |
+          if [ -n "$(git status --porcelain -- apps/ui/src/gen)" ]; then
+            git status --short -- apps/ui/src/gen
+            git diff --stat -- apps/ui/src/gen
+            echo "::error::Generated TypeScript bindings are out of date. Run 'scripts/check-bindings.sh' and commit the result."
+            exit 1
+          fi
 
   # The close path's Windows fallback (a cloned console handle), the `.cmd`
   # shim spawns and a workflow shell step's PowerShell default only run on
@@ -347,10 +395,15 @@ jobs:
       # otherwise only surface as a failure on this job.
       RUSTFLAGS: -D warnings
     steps:
-      - name: Exclude workspace and Cargo paths from Windows Defender
+      - name: Exclude build paths from Windows Defender and turn off short file names
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
+          # aws-lc-sys records its sources by their 8.3 short names, which
+          # Windows numbers afresh on every runner. A restored build then looks
+          # stale, and rustls, reqwest and sqlx rebuild with it. Without short
+          # names it records the real path.
+          fsutil 8dot3name set 1
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
@@ -363,17 +416,17 @@ jobs:
           tool: cargo-nextest@0.9.154
       # rein.json's tests run here too: Windows paths and cmd.exe quoting
       # (ADR-147) behave differently from every other platform.
-      # Run the harness and terminal tests in one Cargo invocation so
-      # rein-harness compiles alongside rein-daemon with unified features instead
-      # of sequentially after it. rein-port-forward's owner check (the TCP
-      # table and process tokens, ADR-216) runs only on Windows, so all of
-      # its tests run here too.
+      # Everything is one Cargo invocation, so features are unified once and
+      # the daemon's library (for its integration test) compiles beside its
+      # unit tests instead of after them. rein-port-forward's owner check (the
+      # TCP table and process tokens, ADR-216) runs only on Windows, so all of
+      # its tests run here too. rein-resources is only compiled here; the next
+      # step runs it.
       - run: >-
           cargo nextest run --locked --profile ci
-          -p rein-daemon -p rein-harness -p rein-port-forward --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files)) | package(rein-port-forward)'
-
-      - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
+          -p rein-daemon -p rein-harness -p rein-port-forward -p rein-resources
+          --lib --test terminal
+          -E '(package(rein-daemon) & kind(lib) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files)) | package(rein-port-forward) | (binary(terminal) & test(=windows_interrupt_keeps_the_packaged_terminal_alive))'
       - name: Measure nested job limits and verify Playwright workers
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -456,49 +509,6 @@ jobs:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/ui test -- --shard=${{ matrix.shard }}/2
-
-  connect-postgres:
-    name: Connect Postgres integration tests
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: rein
-          POSTGRES_PASSWORD: rein-test-password
-          POSTGRES_DB: rein
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U rein -d rein"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    env:
-      REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          cache: false
-      # rust-test's debug build; restored only, so it never saves a copy.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: debug
-          save-if: false
-      # The `#[ignore]`d suites that need only Postgres: rein-connect's
-      # `postgres` and `skills` suites plus rein-daemon's `relay_ci` suite
-      # (in-process rein-connect with sessions minted through its own store;
-      # full OrbitID e2e remains `scripts/test-remote.sh`). Running them in one
-      # Cargo invocation unifies features once instead of recompiling
-      # rein-protocol, rein-skills and rein-connect twice.
-      - run: >-
-          cargo test --locked -p rein-connect -p rein-daemon
-          --test postgres --test skills --test relay_ci
-          -- --ignored --test-threads=1
 
   tauri-desktop:
     name: Tauri desktop crate tests
@@ -776,6 +786,8 @@ jobs:
         run: bash packaging/scripts/test-install-sh.sh
       - name: Compose files keep an h4rn deployment on its database
         run: bash packaging/scripts/test-compose-legacy.sh
+      - name: Main skips only jobs a pull request ran on the same files
+        run: bash scripts/test-ci-verified-tree.sh
       - name: actionlint
         run: |
           docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
@@ -825,14 +837,12 @@ jobs:
       - changes
       - rust-fmt
       - rust-clippy
-      - rust-test-crates
-      - rust-test-daemon-unit
-      - rust-test-daemon-integration
+      - rust-test-unit
+      - rust-test-integration
       - rust-windows-terminal
       - wasm
       - ui
       - ui-test
-      - connect-postgres
       - tauri-desktop
       - mobile-android
       - mobile-ios
@@ -854,11 +864,9 @@ jobs:
             | {
                 "rust-fmt": "rust",
                 "rust-clippy": "rust",
-                "rust-test-crates": "bindings",
-                "rust-test-daemon-unit": "rust",
-                "rust-test-daemon-integration": "rust",
+                "rust-test-unit": "rust",
+                "rust-test-integration": "bindings",
                 "rust-windows-terminal": "rust",
-                "connect-postgres": "rust",
                 "wasm": "wasm",
                 "ui": "ui",
                 "ui-test": "ui",
@@ -875,6 +883,28 @@ jobs:
                   and ($gate_of[.key] != null)
                   and ($gates[$gate_of[.key]] == "false")))
           ' >/dev/null
+      # Records the tree this run tested (for a pull request, its merge with
+      # main), so the push that lands it can skip the same work. An artifact,
+      # not a cache: main cannot read a pull request's caches, and artifacts
+      # do not count against the cache limit. A missing record only means the
+      # next push runs everything. After a week the tree is tested again.
+      - name: Resolve the tested tree
+        id: tree
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${GITHUB_SHA}" --jq .tree.sha)"
+          echo "tree=${tree}" >>"${GITHUB_OUTPUT}"
+          echo "${GITHUB_SHA} ${tree}" >ci-tree.txt
+      - uses: actions/upload-artifact@v7
+        if: steps.tree.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: ci-tree-${{ steps.tree.outputs.tree }}
+          path: ci-tree.txt
+          retention-days: 7
+          overwrite: true
 
   # Sign only the main push that passed Check. Pull requests never publish.
   ota:

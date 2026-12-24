@@ -1,51 +1,72 @@
 default_platform(:ios)
 
 platform :ios do
-  desc "Upload a signed .ipa to TestFlight"
+  # The App Store Connect credentials both lanes use.
+  def rein_credentials
+    if ENV["APPLE_API_KEY_PATH"] && !ENV["APPLE_API_KEY_PATH"].empty?
+      # fastlane's own `api_key_path` option wants a JSON file, not the .p8,
+      # so build the key from its parts instead.
+      UI.user_error!("set APPLE_API_KEY_ID and APPLE_API_ISSUER with APPLE_API_KEY_PATH") if
+        ENV["APPLE_API_KEY_ID"].to_s.empty? || ENV["APPLE_API_ISSUER"].to_s.empty?
+      { api_key: app_store_connect_api_key(
+        key_id: ENV["APPLE_API_KEY_ID"],
+        issuer_id: ENV["APPLE_API_ISSUER"],
+        key_filepath: ENV["APPLE_API_KEY_PATH"],
+      ) }
+    elsif ENV["APPLE_ID"] && ENV["APPLE_PASSWORD"]
+      # pilot has no password option; fastlane reads this variable instead.
+      ENV["FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD"] = ENV["APPLE_PASSWORD"]
+      { username: ENV["APPLE_ID"] }
+    else
+      UI.user_error!("set APPLE_API_KEY_PATH (+ APPLE_API_KEY_ID/APPLE_API_ISSUER) or APPLE_ID/APPLE_PASSWORD")
+    end
+  end
+
+  desc "Upload a signed .ipa to TestFlight, without waiting for Apple to process it"
   lane :beta do
     ipa = ENV["REIN_IPA_PATH"]
     UI.user_error!("set REIN_IPA_PATH to the signed .ipa") if ipa.nil? || !File.exist?(ipa)
 
-    # External groups need Beta App Review, which needs a processed build, so
-    # an external release waits for processing and then submits; an internal
-    # one only uploads.
+    # No changelog here: with one, pilot waits for the build to appear so it
+    # can attach it, and that is most of the wait. `distribute` sets it.
+    upload_to_testflight(rein_credentials.merge(
+      ipa: ipa,
+      skip_waiting_for_build_processing: true,
+      skip_submission: true,
+    ))
+  end
+
+  desc "Wait for an uploaded build to be processed, then set its notes and testers"
+  lane :distribute do
+    version = ENV["REIN_IOS_VERSION"].to_s
+    build = ENV["REIN_IOS_BUILD"].to_s
+    UI.user_error!("set REIN_IOS_VERSION and REIN_IOS_BUILD to the uploaded build") if version.empty? || build.empty?
+
+    # External groups need Beta App Review, which needs a processed build. An
+    # internal release only gets its notes; Apple gives it to internal testers.
     external = ENV["REIN_TESTFLIGHT_EXTERNAL"] == "true"
     groups = ENV["REIN_TESTFLIGHT_GROUPS"].to_s.split(",").map(&:strip).reject(&:empty?)
     UI.user_error!("REIN_TESTFLIGHT_EXTERNAL=true needs REIN_TESTFLIGHT_GROUPS") if external && groups.empty?
 
-    options = {
-      ipa: ipa,
-      skip_waiting_for_build_processing: !external,
+    options = rein_credentials.merge(
+      distribute_only: true,
+      app_identifier: "dev.spwnd.rein",
+      app_platform: "ios",
+      app_version: version,
+      build_number: build,
+      skip_waiting_for_build_processing: false,
       skip_submission: !external,
       distribute_external: external,
       submit_beta_review: external,
       notify_external_testers: external,
       wait_processing_timeout_duration: 5400,
-    }
+    )
     options[:groups] = groups unless groups.empty?
     options[:changelog] = ENV["REIN_TESTFLIGHT_CHANGELOG"] if ENV["REIN_TESTFLIGHT_CHANGELOG"]
     # The export-compliance answer for each build. It is the operator's legal
     # call, so it is a repository variable rather than a value in the tree.
     encryption = ENV["REIN_IOS_USES_NON_EXEMPT_ENCRYPTION"].to_s
     options[:uses_non_exempt_encryption] = (encryption == "true") unless encryption.empty?
-
-    if ENV["APPLE_API_KEY_PATH"] && !ENV["APPLE_API_KEY_PATH"].empty?
-      # fastlane's own `api_key_path` option wants a JSON file, not the .p8,
-      # so build the key from its parts instead.
-      UI.user_error!("set APPLE_API_KEY_ID and APPLE_API_ISSUER with APPLE_API_KEY_PATH") if
-        ENV["APPLE_API_KEY_ID"].to_s.empty? || ENV["APPLE_API_ISSUER"].to_s.empty?
-      options[:api_key] = app_store_connect_api_key(
-        key_id: ENV["APPLE_API_KEY_ID"],
-        issuer_id: ENV["APPLE_API_ISSUER"],
-        key_filepath: ENV["APPLE_API_KEY_PATH"],
-      )
-    elsif ENV["APPLE_ID"] && ENV["APPLE_PASSWORD"]
-      options[:username] = ENV["APPLE_ID"]
-      # pilot has no password option; fastlane reads this variable instead.
-      ENV["FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD"] = ENV["APPLE_PASSWORD"]
-    else
-      UI.user_error!("set APPLE_API_KEY_PATH (+ APPLE_API_KEY_ID/APPLE_API_ISSUER) or APPLE_ID/APPLE_PASSWORD")
-    end
 
     upload_to_testflight(options)
   end

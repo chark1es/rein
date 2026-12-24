@@ -45,9 +45,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Base64 (URL-safe, no padding) for opaque byte payloads.
 pub mod relay_base64 {

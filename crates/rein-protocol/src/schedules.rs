@@ -6,9 +6,9 @@
 //! called. The daemon owns the timer and the journal; these types are the wire
 //! contract the Settings editor reads and writes.
 
+use crate::ts::TS;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::{HarnessKind, RuntimeMode};
 use crate::ids::{HostId, ScheduleTaskId, ThreadId};

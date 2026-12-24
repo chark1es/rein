@@ -528,8 +528,10 @@ Nothing in this repository can complete an App Store upload without account cred
 
 The release workflow uses the same `xcode-27` image and Xcode: when the Apple signing secrets are
 present it builds with `--export-method release-testing --build-number <run>`, copies the IPA
-to `dist/ios/` and runs `packaging/fastlane/ios` lane `beta` (`upload_to_testflight`). The lane
-accepts either `APPLE_API_KEY_PATH` (+ `APPLE_API_KEY_ID`/`APPLE_API_ISSUER`) or
+to `dist/ios/` and runs `packaging/fastlane/ios` lane `beta`, which only uploads. Lane
+`distribute` then waits for Apple to process that build (`REIN_IOS_VERSION`, `REIN_IOS_BUILD`)
+and sets its notes and testers; it needs no Mac. Both
+accept either `APPLE_API_KEY_PATH` (+ `APPLE_API_KEY_ID`/`APPLE_API_ISSUER`) or
 `APPLE_ID`/`APPLE_PASSWORD`; `REIN_TESTFLIGHT_GROUPS` and `REIN_TESTFLIGHT_CHANGELOG` are
 optional. Without Apple secrets the job still compiles the simulator build and uploads no IPA.
 Exact secret names are in [release.md](release.md).

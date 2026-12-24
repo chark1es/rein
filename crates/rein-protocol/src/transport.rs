@@ -12,9 +12,9 @@
 //! rather than an implication of `state`, because the status bar must be able
 //! to say "encrypted" without knowing anything about Noise.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Which kind of physical path carries the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]

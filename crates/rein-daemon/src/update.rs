@@ -3,8 +3,10 @@
 //! The release repository is configured at build time
 //! (`REIN_REPOSITORY`, falling back to the workspace `repository`), and the
 //! minisign public key is compiled in from `REIN_UPDATER_PUBKEY` — the same key
-//! the desktop updater uses. An unsigned build refuses to self-update: a
-//! downloaded binary without a verified signature is never installed.
+//! the desktop updater uses. Both are compiled into the `reind` binary, not this
+//! library, and handed over by `main` ([`init_build_settings`]). An unsigned
+//! build refuses to self-update: a downloaded binary without a verified
+//! signature is never installed.
 //!
 //! The archive is selected for this build's target triple and checked against
 //! `SHA256SUMS`; that checksum file must itself carry a minisign signature, so
@@ -33,6 +35,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -49,8 +52,32 @@ pub const DEFAULT_REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// The target this binary was built for, reported by `build.rs`.
 pub const TARGET_TRIPLE: &str = env!("REIN_TARGET");
 
-const REPOSITORY_OVERRIDE: Option<&str> = option_env!("REIN_REPOSITORY");
-const UPDATER_PUBKEY: Option<&str> = option_env!("REIN_UPDATER_PUBKEY");
+/// The update settings compiled into the running binary.
+///
+/// They are not read with `option_env!` here: a release builds the desktop
+/// sidecar (no key) and the standalone daemon (with the key) one after the
+/// other, and a value in this library would recompile all of it for the second
+/// one instead of only `main.rs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildSettings {
+    /// `REIN_REPOSITORY`; [`DEFAULT_REPOSITORY`] when unset or blank.
+    pub repository: Option<&'static str>,
+    /// `REIN_UPDATER_PUBKEY`; without it the build cannot self-update.
+    pub public_key: Option<&'static str>,
+}
+
+static BUILD_SETTINGS: OnceLock<BuildSettings> = OnceLock::new();
+
+/// Records the settings `main` was compiled with. The first call wins. A
+/// process that never calls it (a test) behaves as a build without them.
+pub fn init_build_settings(settings: BuildSettings) {
+    let _ = BUILD_SETTINGS.set(settings);
+}
+
+fn build_settings() -> BuildSettings {
+    BUILD_SETTINGS.get().copied().unwrap_or_default()
+}
+
 const PLACEHOLDER_PUBKEY: &str = "__REIN_UPDATER_PUBKEY__";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// How long a release metadata request may take end to end. Release JSON is
@@ -281,7 +308,8 @@ impl ReleaseRepository {
 
     /// The repository this build was configured to update from.
     pub fn configured() -> Result<Self> {
-        let url = REPOSITORY_OVERRIDE
+        let url = build_settings()
+            .repository
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(DEFAULT_REPOSITORY);
         Self::parse(url).with_context(|| {
@@ -874,7 +902,8 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 /// The public key compiled into this build, if any.
 pub fn configured_public_key() -> Option<&'static str> {
-    UPDATER_PUBKEY
+    build_settings()
+        .public_key
         .map(str::trim)
         .filter(|key| !key.is_empty() && *key != PLACEHOLDER_PUBKEY)
 }

@@ -16,9 +16,9 @@
 //! change. Each carries the whole record, which replaces the one with the
 //! same id.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::{ThreadId, TurnId};
 
