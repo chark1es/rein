@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
-import { OtherMachinesField } from "@/features/hostUpdates/HostUpdates";
 import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import type { AppUpdateState } from "@/lib/platform/appUpdate";
 import { updateShell } from "@/lib/platform/appUpdate";
@@ -98,7 +97,7 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
             <div className="t">{t("about.daemonVersion")}</div>
           </div>
           <div className="ctl">
-            <span className="q-mono q-muted">{daemonVersion ?? "—"}</span>
+            <span className="q-num q-muted">{daemonVersion ?? "—"}</span>
           </div>
         </div>
         <div className="q-field">
@@ -113,8 +112,6 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
             </div>
           </div>
         </div>
-        {/* The phone and the web update other machines too (ADR-095). */}
-        <OtherMachinesField desktop={false} />
         {children}
       </div>
     );
@@ -137,7 +134,7 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
           </div>
         </div>
         <div className="ctl">
-          <span className="q-mono q-muted">{update.currentVersion}</span>
+          <span className="q-num q-muted">{update.currentVersion}</span>
           {ready ? (
             // A downloaded update keeps the manual check: a newer release
             // may have shipped since, and the person may want to know.
@@ -209,10 +206,9 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
           <div className="t">{t("about.daemonVersion")}</div>
         </div>
         <div className="ctl">
-          <span className="q-mono q-muted">{daemonVersion ?? "—"}</span>
+          <span className="q-num q-muted">{daemonVersion ?? "—"}</span>
         </div>
       </div>
-      <OtherMachinesField desktop />
       {children}
     </div>
   );

@@ -7,7 +7,7 @@
   },
   "general": {
     "title": "General",
-    "lead": "Cómo se inicia rein y dónde guarda su estado local.",
+    "lead": "Gestiona el inicio, las actualizaciones y los datos locales.",
     "dataDirectory": "Directorio de datos",
     "welcome": "Página de bienvenida",
     "welcomeHint": "Vuelve a configurar agentes, tu teléfono y proyectos",
@@ -62,7 +62,7 @@
   },
   "appearance": {
     "title": "Apariencia",
-    "lead": "rein sigue la configuración del sistema de forma predeterminada. Los temas y el CSS personalizado se aplican a este dispositivo; los colores de cada equipo se guardan en ese equipo.",
+    "lead": "Elige un tema para este dispositivo y colores para tus equipos.",
     "theme": "Tema",
     "colorScheme": "Esquema de color",
     "followsSystem": "Sigue la configuración del sistema",
@@ -184,6 +184,10 @@
         "rose": "Rosa",
         "copper": "Cobre"
       }
+    },
+    "preview": {
+      "label": "Vista previa de un hilo abierto con este tema",
+      "text": "Cada ejecución tiene una probabilidad $q$ de fallar. Esta es la probabilidad de al menos un fallo en 20 ejecuciones."
     }
   },
   "notifications": {
@@ -604,7 +608,7 @@
   },
   "hosts": {
     "title": "Hosts y dispositivos",
-    "lead": "Los hosts son las máquinas que ejecutan agentes; las distribuciones de WSL son hosts separados con sus propios harnesses y credenciales. Los dispositivos son los teléfonos y ordenadores desde los que los supervisas.",
+    "lead": "Elige dónde se ejecutan los agentes y qué dispositivos pueden acceder a ellos.",
     "addHost": "Añadir host",
     "addHostToast": "Añade una máquina con reind login.",
     "addHostToastHint": "Ejecuta `reind login --connect <url>` en ella y luego actualiza.",
@@ -636,7 +640,6 @@
       "confirm": "Desactivar"
     },
     "loadingHosts": "Cargando hosts…",
-    "noHostsYet": "Ningún host responde todavía. Inicia el daemon o conecta una máquina remota arriba.",
     "noneInstalled": "Ninguno instalado",
     "transport": "Transporte",
     "transportHint": "Lo elige el transporte en Rust; TypeScript solo lo muestra.",
@@ -648,12 +651,9 @@
     "table": {
       "machine": "Máquina",
       "hosts": "Hosts",
-      "host": "Host",
       "system": "Sistema",
       "connection": "Conexión",
-      "presence": "Presencia",
       "harnesses": "Harnesses",
-      "latency": "Latencia",
       "enabled": "Activado"
     },
     "relayLink": {
@@ -711,7 +711,6 @@
     "asleep": "En reposo",
     "rename": {
       "button": "Cambiar el nombre de {{name}}…",
-      "label": "Cambiar nombre",
       "title": "Cambiar el nombre de {{name}}",
       "field": "Nombre del equipo",
       "everywhere": "Todos tus dispositivos mostrarán el nombre nuevo.",
@@ -726,6 +725,20 @@
       "save": "Guardar nombre",
       "failed": "No se pudo cambiar el nombre de {{name}}",
       "olderRelay": "Este rein-connect aún no puede cambiar el nombre de los equipos. Actualiza rein-connect o ejecuta reind name en el equipo."
+    },
+    "map": {
+      "label": "Hosts y cómo los alcanza este dispositivo",
+      "alone": "Añade otro equipo y aparecerá aquí.",
+      "updateReady": "Actualización disponible",
+      "connectTo": "Conectar a {{name}}",
+      "wslOn": "WSL en {{name}}",
+      "showLess": "Mostrar menos",
+      "noThreads": "Sin hilos abiertos",
+      "moreThreads_one": "{{count, number}} más",
+      "moreThreads_many": "{{count, number}} más",
+      "moreThreads_other": "{{count, number}} más",
+      "color": "Color",
+      "connectForColor": "Conecta con {{name}} para cambiar su color."
     }
   },
   "network": {
@@ -1664,7 +1677,6 @@
     "update": "Actualizar",
     "updateLabel": "Actualizar rein en {{name}}",
     "updateAll": "Actualizar todo",
-    "otherMachines": "Otras máquinas",
     "behind_one": "{{count, number}} máquina ejecuta un rein anterior a {{version}}.",
     "behind_many": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
     "behind_other": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
@@ -1737,7 +1749,9 @@
       "restartTurns": "Hay hilos en ejecución en este ordenador. Reiniciar pregunta antes de detenerlos.",
       "restart": "Reiniciar para actualizar",
       "dismiss": "Descartar"
-    }
+    },
+    "unheard": "Aún no se conoce la versión de {{machines}}.",
+    "range": "De {{from}} a {{to}}"
   },
   "threadRows": {
     "title": "Filas de hilos",

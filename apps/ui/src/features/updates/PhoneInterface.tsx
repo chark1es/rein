@@ -56,7 +56,7 @@ export function PhoneInterfaceRows() {
           <div className="t">{t("about.version")}</div>
         </div>
         <div className="ctl">
-          <span className="q-mono q-muted">{status.appVersion}</span>
+          <span className="q-num q-muted">{status.appVersion}</span>
         </div>
       </div>
       <div className="q-field">

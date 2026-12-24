@@ -1,13 +1,13 @@
 /**
- * Updating other machines in Settings (ADR-095): the version cell of the
- * Machines table, "Update all", and the question before running work stops.
+ * Updating other machines in Settings (ADR-095): a machine's version,
+ * "Update all", and the question before running work stops.
  */
 
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Skeleton } from "@/components/ui/skeleton";
 import { harnessResultText } from "@/features/harnesses/harnessText";
 import { useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
@@ -22,7 +22,6 @@ import {
   type FleetMachine,
   type HostRun,
   machineBehind,
-  machineTarget,
   runActive,
   skipReason,
 } from "./hostUpdateLogic";
@@ -102,31 +101,20 @@ function finishedRun(run: HostRun | undefined): boolean {
   return run !== undefined && (run.kind === "updated" || run.kind === "upToDate");
 }
 
-/** The Machines table's version cell: version, then an action or a reason. */
 /**
- * A machine's version cell: its version, a run's progress, and the action
- * that fits (Update, Retry, Dismiss). `withAction={false}` leaves the action
- * out, for a phone card that shows it in the row's action line instead
- * (`HostVersionAction`).
+ * A machine's version: the version, a run's progress, and the action that
+ * fits (Update, Retry, Dismiss) or why there is none.
  */
-export function HostVersionCell({
-  machine,
-  target,
-  withAction = true,
-}: {
-  machine: FleetMachine;
-  target: string;
-  withAction?: boolean;
-}) {
+export function HostVersionCell({ machine, target }: { machine: FleetMachine; target: string }) {
   const probing = useHostUpdates((state) => state.probing[machine.machineId] === true);
   const run = useHostUpdates((state) => state.runs[machine.machineId]);
   const version = machine.probe?.version ?? null;
-  const action = withAction ? <HostVersionAction machine={machine} target={target} /> : null;
+  const action = <HostVersionAction machine={machine} target={target} />;
 
   if (run && (runActive(run) || run.kind === "failed")) {
     return (
       <span className="q-host-ver">
-        {version ? <span className="q-mono q-muted">{version}</span> : null}
+        {version ? <span className="q-num q-muted">{version}</span> : null}
         <span
           className={run.kind === "failed" ? "q-host-ver-st q-danger" : "q-host-ver-st"}
           role="status"
@@ -157,7 +145,7 @@ export function HostVersionCell({
   const reason = behind ? skipReason(machine, target) : null;
   return (
     <span className="q-host-ver">
-      <span className="q-mono q-muted">{version}</span>
+      <span className="q-num q-muted">{version}</span>
       {note}
       {behind && reason !== null ? (
         <span className="q-host-ver-st q-muted">{skipText(reason)}</span>
@@ -169,7 +157,7 @@ export function HostVersionCell({
 }
 
 /** The button a machine's version offers now (Update, Retry or Dismiss), or nothing. */
-export function HostVersionAction({ machine, target }: { machine: FleetMachine; target: string }) {
+function HostVersionAction({ machine, target }: { machine: FleetMachine; target: string }) {
   const { t } = useTranslation("settings");
   const run = useHostUpdates((state) => state.runs[machine.machineId]);
   const version = machine.probe?.version ?? null;
@@ -315,96 +303,6 @@ export function HarnessRunNotice() {
         </button>
       </div>
     </div>
-  );
-}
-
-/**
- * Settings → About: how many other machines run an older rein, "Update all",
- * and each machine's progress while it runs. This app's own update stays in
- * the rows above and runs last.
- */
-export function OtherMachinesField({ desktop }: { desktop: boolean }) {
-  const machines = useRemote((state) => state.machines);
-  // Signed out, or no machine on the account: nothing to update.
-  if (machines.length === 0) return null;
-  return <OtherMachines machines={machines} desktop={desktop} />;
-}
-
-function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desktop: boolean }) {
-  const { t } = useTranslation("settings");
-  const { list, target } = useFleet(machines);
-  const runs = useHostUpdates((state) => state.runs);
-  const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
-  const { targets, skipped } = collectUpdateTargets(list, target);
-  // A machine removed on this device is not counted: nothing here updates it.
-  const behindMachines = list.filter(
-    (machine) => !machine.removed && machineBehind(machine, target),
-  );
-  const behind = behindMachines.length;
-  // Each machine is held to its own newest release (ADR-138); one version
-  // names them only when they share it.
-  const versions = new Set(behindMachines.map((machine) => machineTarget(machine, target)));
-  const running = list.filter((machine) => runs[machine.machineId] !== undefined);
-  const summary =
-    behind > 0
-      ? versions.size === 1
-        ? t("hostUpdate.behind", { count: behind, version: [...versions][0] })
-        : t("hostUpdate.behindMixed", { count: behind })
-      : probing
-        ? null
-        : t("hostUpdate.current", { version: target });
-  return (
-    <>
-      <div className="q-field">
-        <div className="lab">
-          <div className="t">{t("hostUpdate.otherMachines")}</div>
-          <div className="s">
-            {summary === null ? (
-              <LoadingState label={t("hostUpdate.checkingMachines")} inline>
-                <Skeleton width={180} height={9} />
-              </LoadingState>
-            ) : (
-              summary
-            )}
-            {desktop && targets.length > 0 ? ` ${t("hostUpdate.thisAppLast")}` : null}
-          </div>
-        </div>
-        <div className="ctl">
-          <UpdateAllButton list={list} target={target} />
-        </div>
-      </div>
-      {running.map((machine) => (
-        <div key={machine.machineId} className="q-field q-field-sub">
-          <div className="lab">
-            <div className="t">{machine.name}</div>
-          </div>
-          <div className="ctl">
-            <HostVersionCell machine={machine} target={target} />
-          </div>
-        </div>
-      ))}
-      {running.length === 0
-        ? skipped
-            .filter(
-              (entry) =>
-                entry.reason !== "offline" &&
-                entry.reason !== "turnedOff" &&
-                entry.reason !== "removed",
-            )
-            .map((entry) => (
-              <div key={entry.machineId} className="q-field q-field-sub">
-                <div className="lab">
-                  <div className="t">{entry.name}</div>
-                </div>
-                <div className="ctl">
-                  <span className="q-muted">{skipText(entry.reason)}</span>
-                </div>
-              </div>
-            ))
-        : null}
-      <HarnessRunNotice />
-      <HostUpdateConfirm />
-    </>
   );
 }
 

@@ -2,7 +2,6 @@ import {
   CheckIcon,
   CopyIcon,
   LaptopIcon,
-  LoaderIcon,
   MonitorIcon,
   PencilIcon,
   PlusIcon,
@@ -13,7 +12,6 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
@@ -21,42 +19,15 @@ import { SshComputersSection } from "@/components/shell/lazyPanes";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
-import {
-  HarnessRunNotice,
-  HostUpdateConfirm,
-  HostVersionAction,
-  HostVersionCell,
-  UpdateAllButton,
-  useFleet,
-} from "@/features/hostUpdates/HostUpdates";
-import { probeMachines } from "@/features/hostUpdates/hostUpdateStore";
 import { WslSection } from "@/features/wsl/WslSection";
-import type {
-  ConnectDevice,
-  HostSummary,
-  MachineHost,
-  MachineSummary,
-  PairingConfirmation,
-  PairScope,
-} from "@/gen";
-import { hostSeed } from "@/hooks/use-host-seed";
-import { useIsPhone } from "@/hooks/use-media-query";
+import type { ConnectDevice, PairingConfirmation, PairScope } from "@/gen";
 import { useNow } from "@/hooks/use-now";
-import { harnessLabel, machineSeed } from "@/lib/entities";
 import { rememberNeighbours } from "@/lib/focus";
-import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
-import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
-import {
-  getState as getAppState,
-  getClient,
-  navigate,
-  pushToast,
-  useApp,
-} from "@/lib/store/appStore";
-import { LOCAL_MACHINE } from "@/lib/store/machines";
+import { connectedMachines, getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import { vouchedForByAccount } from "./accountTrust";
@@ -71,8 +42,9 @@ import {
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { computerOfRow, entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
+import { HostMap } from "./HostMap";
+import { latencyText, pathLabel, relativeSeen } from "./hostText";
 import { UseThisMachineButton } from "./LocalMachineAction";
-import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
 import { machinesOverSsh, withoutSshTwins } from "./machineSync";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import { localClient } from "./networkAccessStore";
@@ -87,24 +59,18 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
-import { RenameComputerDialog, type RenameComputerTarget } from "./RenameComputerDialog";
 import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
-  activateMachine,
   createPairing,
   dismissPairing,
-  type RemoteBusy,
   refresh,
-  removeMachine,
   renameDevice,
   revokeDevice,
-  setHostEnabled,
   setLibrarySync,
   setRequireDeviceApproval,
   shellKind,
   useRemote,
 } from "./remoteStore";
-import { addMachineBack, useRemovedMachines } from "./removedMachines";
 
 /** A presence word after a 6px dot, so every state's word starts on one column. */
 function Health({ tone, children }: { tone: "on" | "off" | "danger"; children: React.ReactNode }) {
@@ -114,26 +80,6 @@ function Health({ tone, children }: { tone: "on" | "off" | "danger"; children: R
       {children}
     </span>
   );
-}
-
-function pathLabel(transport: string): string {
-  if (transport === "tailscale") return "Tailscale";
-  if (transport === "relay") return i18n.t("settings:hosts.path.relay");
-  return i18n.t("settings:hosts.path.direct");
-}
-
-function latencyText(ms: number | null | undefined): string {
-  return typeof ms === "number" && Number.isFinite(ms)
-    ? formatNumber(Math.round(ms), { style: "unit", unit: "millisecond", unitDisplay: "short" })
-    : "—";
-}
-
-function relativeSeen(iso: string | null | undefined, now: number): string {
-  if (!iso) return i18n.t("settings:about.never");
-  const then = Date.parse(iso);
-  if (!Number.isFinite(then)) return "—";
-  if (now - then < 60_000) return i18n.t("settings:about.justNow");
-  return formatRelativeTime(then, now);
 }
 
 function signedIn(user: unknown): boolean {
@@ -158,307 +104,40 @@ function RelayUnreachable({ connectUrl, error }: { connectUrl: string; error: Re
 // Hosts
 // ---------------------------------------------------------------------------
 
-/**
- * A host's account-wide switch (ADR-057). Its accessible name says which host;
- * the switch itself says on or off.
- */
-function HostSwitch({
-  host,
-  onChange,
-}: {
-  host: MachineHost;
-  onChange: (enabled: boolean) => void;
-}) {
-  const { t } = useTranslation(["settings", "common"]);
+/** The map's shape while the first host list is on its way. */
+function HostMapLoading() {
+  const { t } = useTranslation("settings");
   return (
-    <Switch
-      checked={hostEnabled(host)}
-      aria-label={t("hosts.switch.label", { name: host.name })}
-      onCheckedChange={onChange}
-    />
-  );
-}
-
-/**
- * Every host on the account, one row each: a machine's main host first, its
- * WSL distributions indented under it. Each row has its own switch; a host
- * switched off stays here, muted, so it can be switched back on.
- */
-export function MachineRows({
-  machines,
-  activeId,
-  connection,
-  busy,
-  now,
-}: {
-  machines: MachineSummary[];
-  activeId: string | null;
-  connection: { status: string; latencyMs: number | null; transport: string };
-  busy: RemoteBusy | null;
-  now: number;
-}) {
-  const { t } = useTranslation(["settings", "common"]);
-  // A phone card keeps every action on the row's action line, so Update
-  // leaves the Version stat and joins Connect there.
-  const isPhone = useIsPhone();
-  const [confirming, setConfirming] = useState<{
-    machineId: string;
-    hostId: string;
-    name: string;
-  } | null>(null);
-  const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
-  const toggle = (machine: MachineSummary, host: MachineHost, enabled: boolean) => {
-    // Switching off the machine this device is connected to ends the session,
-    // so it asks first. Everything else moves at once.
-    if (!enabled && machine.id === activeId && mainHost(machine)?.id === host.id) {
-      setConfirming({ machineId: machine.id, hostId: host.id, name: machine.name });
-      return;
-    }
-    void setHostEnabled(machine.id, host.id, enabled);
-  };
-  // Each machine's rein version, and updating it from here (ADR-095).
-  const { list: fleet, target } = useFleet(machines);
-  // Every computer connected here reports its own state (ADR-115).
-  useMachineStateSignature();
-  const removed = useRemovedMachines();
-  const app = getAppState();
-  return (
-    <div className="q-group">
-      <div className="q-group-head">
-        <h2>{t("hosts.machines")}</h2>
-        <div className="q-harness-head">
-          <RefreshButton
-            onRefresh={async () => {
-              const ok = await refresh();
-              // A manual refresh asks every machine for its version again.
-              if (ok) await probeMachines(true);
-              return ok;
-            }}
-          />
-          <UpdateAllButton list={fleet} target={target} />
+    <div className="q-group q-settings-visual">
+      <LoadingAnnouncement label={t("hosts.loadingHosts")} />
+      <h2>{t("hosts.table.hosts")}</h2>
+      <div className="q-settings-split q-skel-wait" aria-busy="true">
+        <div className="q-hm q-settings-plot" data-tree>
+          <div className="q-hm-hub">
+            <Skeleton shape="circle" width={72} height={72} />
+            <Skeleton width={88} height={12} />
+          </div>
+          <div className="q-hm-away">
+            {["55%", "68%", "61%"].map((width) => (
+              <div key={width} className="q-hm-host away">
+                <Skeleton shape="circle" width={48} height={48} />
+                <Skeleton width={width} height={10} />
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="q-hm-panel">
+          <header>
+            <Skeleton shape="circle" width={28} height={28} />
+            <Skeleton width={88} height={14} />
+          </header>
+          {["58%", "44%", "72%", "55%"].map((width) => (
+            <div className="py-2.5" key={width}>
+              <Skeleton width={width} height={11} />
+            </div>
+          ))}
         </div>
       </div>
-      <table className="q-tbl q-tbl-pairs q-tbl-wide">
-        <thead>
-          <tr>
-            <th>{t("hosts.table.machine")}</th>
-            <th>{t("hosts.table.connection")}</th>
-            <th>{t("hosts.table.presence")}</th>
-            <th>{t("hostUpdate.version")}</th>
-            <th className="r">{t("hosts.table.latency")}</th>
-            <th />
-            <th className="r">{t("hosts.table.enabled")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {machines.flatMap((machine, index) => {
-            const key = keyForMachine(app, machine.id);
-            const own = connectionOf(app, key);
-            const thisComputer = key === LOCAL_MACHINE;
-            // In front: its threads open with no switch, like every other
-            // connected computer's; this only marks the one last opened.
-            const active = key === app.focus || (own === null && machine.id === activeId);
-            const ownConnection = active && own === null ? connection : own;
-            const facts = fleet[index];
-            const on = machineEnabled(machine);
-            const removedHere = removed.has(machine.id);
-            const online = ownConnection ? ownConnection.status === "online" : machine.online;
-            const asleep = !online && presenceOf(app, key) === "asleep";
-            const main = mainHost(machine);
-            // A labelled button on the phone, where a bare pencil reads as
-            // decoration beside "This computer"; the desktop's table keeps the
-            // quiet icon, last in its cell so the pencils share one column.
-            const rename = (
-              <button
-                key="rename"
-                type="button"
-                className={isPhone ? "q-btn ghost q-host-rename" : "q-ibtn q-host-rename"}
-                aria-label={t("hosts.rename.button", { name: machine.name })}
-                title={isPhone ? undefined : t("hosts.rename.button", { name: machine.name })}
-                onClick={() =>
-                  setRenaming({
-                    key: own !== null ? key : null,
-                    machineId: machine.id,
-                    name: machine.name,
-                  })
-                }
-              >
-                <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {isPhone ? <span aria-hidden>{t("hosts.rename.label")}</span> : null}
-              </button>
-            );
-            const rows = [
-              <tr
-                key={machine.id}
-                className={cn("hov", !on && "q-host-off")}
-                aria-current={active ? "true" : undefined}
-              >
-                <td>
-                  <span className="q-cell-id">
-                    <span className="q-host-mark grid size-6 shrink-0 place-items-center">
-                      <EntityAvatar
-                        seed={machineSeed(machine.id)}
-                        kind="machine"
-                        label={machine.name}
-                        size={24}
-                      />
-                    </span>
-                    <span className="font-medium">{machine.name}</span>
-                  </span>
-                </td>
-                <td data-label={t("hosts.table.connection")} className="q-muted">
-                  {!on
-                    ? "—"
-                    : removedHere
-                      ? t("hosts.removedHere")
-                      : ownConnection && online
-                        ? pathLabel(ownConnection.transport)
-                        : machine.online
-                          ? t("hosts.reachable")
-                          : "—"}
-                </td>
-                <td data-label={t("hosts.table.presence")}>
-                  {!on ? (
-                    <Health tone="off">{t("hosts.disabled")}</Health>
-                  ) : online ? (
-                    <Health tone="on">{t("hosts.online")}</Health>
-                  ) : asleep ? (
-                    // Often offline while another computer is up: its usual
-                    // state, said quietly (T3's rule).
-                    <Health tone="off">
-                      {t("hosts.asleep")} · {relativeSeen(machine.last_seen, now)}
-                    </Health>
-                  ) : (
-                    <Health tone="danger">
-                      {t("hosts.offline")} · {relativeSeen(machine.last_seen, now)}
-                    </Health>
-                  )}
-                </td>
-                <td data-label={t("hostUpdate.version")}>
-                  {facts && on ? (
-                    <HostVersionCell machine={facts} target={target} withAction={!isPhone} />
-                  ) : (
-                    "—"
-                  )}
-                </td>
-                <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
-                  {ownConnection && online && on ? latencyText(ownConnection.latencyMs) : "—"}
-                </td>
-                <td className="r">
-                  <span className="q-tbl-actions">
-                    {isPhone ? rename : null}
-                    {isPhone && facts && on ? (
-                      <HostVersionAction machine={facts} target={target} />
-                    ) : null}
-                    {!on ? null : thisComputer ? (
-                      <span className="q-muted">{t("hosts.thisComputer")}</span>
-                    ) : removedHere ? (
-                      <button
-                        type="button"
-                        className="q-btn secondary"
-                        onClick={() => addMachineBack(machine.id)}
-                      >
-                        {t("hosts.addBack")}
-                      </button>
-                    ) : own !== null || active ? (
-                      <button
-                        type="button"
-                        className="q-btn ghost danger"
-                        onClick={() => removeMachine(machine.id)}
-                      >
-                        {t("hosts.removeHere")}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="q-btn secondary"
-                        disabled={!machine.online || busy !== null}
-                        onClick={() => void activateMachine(machine.id)}
-                      >
-                        {busy?.kind === "connecting" && busy.machineId === machine.id ? (
-                          <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                        ) : null}
-                        {t("hosts.connect")}
-                      </button>
-                    )}
-                    {isPhone ? null : rename}
-                  </span>
-                </td>
-                <td className="r pr-0">
-                  {main ? (
-                    <HostSwitch
-                      host={main}
-                      onChange={(enabled) => toggle(machine, main, enabled)}
-                    />
-                  ) : null}
-                </td>
-              </tr>,
-            ];
-            for (const host of machine.hosts) {
-              if (host.id === main?.id) continue;
-              const hostOn = hostEnabled(host);
-              rows.push(
-                <tr key={host.id} className={cn("hov", !hostOn && "q-host-off")}>
-                  <td>
-                    {/* A distro sits under its machine, its smaller avatar in
-                        the same 24px slot so the names line up. */}
-                    <span className="q-cell-id q-cell-sub">
-                      <span className="q-host-mark grid size-6 shrink-0 place-items-center">
-                        <EntityAvatar
-                          seed={machineSeed(host.id)}
-                          kind="machine"
-                          label={host.name}
-                          size={20}
-                        />
-                      </span>
-                      <span className="font-medium">{host.name}</span>
-                    </span>
-                  </td>
-                  <td data-label={t("hosts.table.connection")} className="q-muted">
-                    —
-                  </td>
-                  <td data-label={t("hosts.table.presence")}>
-                    {hostOn ? (
-                      <span className="q-muted">—</span>
-                    ) : (
-                      <Health tone="off">{t("hosts.disabled")}</Health>
-                    )}
-                  </td>
-                  <td data-label={t("hostUpdate.version")} className="q-muted">
-                    —
-                  </td>
-                  <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
-                    —
-                  </td>
-                  <td />
-                  <td className="r pr-0">
-                    <HostSwitch
-                      host={host}
-                      onChange={(enabled) => toggle(machine, host, enabled)}
-                    />
-                  </td>
-                </tr>,
-              );
-            }
-            return rows;
-          })}
-        </tbody>
-      </table>
-      <HarnessRunNotice />
-      <ConfirmDialog
-        open={confirming !== null}
-        title={t("hosts.switch.confirmTitle", { name: confirming?.name ?? "" })}
-        description={t("hosts.switch.confirmBody")}
-        confirmLabel={t("hosts.switch.confirm")}
-        onOpenChange={(open) => {
-          if (!open) setConfirming(null);
-        }}
-        onConfirm={() => {
-          if (confirming) void setHostEnabled(confirming.machineId, confirming.hostId, false);
-        }}
-      />
-      <HostUpdateConfirm />
-      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
     </div>
   );
 }
@@ -469,7 +148,6 @@ export function MachineRows({
  */
 export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolean }) {
   const { t } = useTranslation(["settings", "common", "sidebar", "shell"]);
-  const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection);
   const phase = useRemote((state) => state.phase);
   const machines = useRemote((state) => state.machines);
@@ -485,16 +163,6 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
   const computerSignIn = useComputerSignInControls();
-  const rows = useMemo(
-    () =>
-      Object.values(hosts).sort(
-        (a, b) =>
-          Number(b.online) - Number(a.online) ||
-          a.platform.localeCompare(b.platform) ||
-          a.name.localeCompare(b.name),
-      ),
-    [hosts],
-  );
   const isSignedIn = signedIn(user);
   // A computer on the account that this desktop also added over SSH is
   // listed once, as the SSH one (ADR-142).
@@ -505,7 +173,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   // daemon does not say so, and the code stays on offer.
   const daemonMachineId = useApp((state) => state.daemonMachineId);
   const thisComputerTrusted = vouchedForByAccount(machines, daemonMachineId);
-  const hostId = rows[0]?.host_id;
+  // Something to draw: a computer on the account, or one connected without it.
+  const connected = useApp((state) => connectedMachines(state).length > 0);
+  const named = useApp((state) => Object.keys(state.hosts).length > 0);
+  const mapped = accountMachines.length > 0 || (connected && named);
   const [pairOpen, setPairOpen] = useState(pairFirst);
   useEffect(() => setPairOpen(pairFirst), [pairFirst]);
   const openPairing = () => {
@@ -563,11 +234,6 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
         </button>
       </div>
 
-      <NetworkAccessSettings />
-
-      {!phoneApp && sshAvailable() ? <SshComputersSection /> : null}
-      {!phoneApp ? <WslSection /> : null}
-
       {active ? (
         <div className="q-group">
           <h2>{t("hosts.connectedMachine")}</h2>
@@ -608,149 +274,33 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       {isSignedIn && pairOpen ? <PairDeviceGroup onClose={() => setPairOpen(false)} /> : null}
       {isSignedIn ? <PairingConfirmations /> : null}
 
-      {isSignedIn ? (
-        accountMachines.length > 0 ? (
-          <>
-            {error ? <RelayUnreachable connectUrl={connectUrl} error={error} /> : null}
-            <MachineRows
-              machines={accountMachines}
-              activeId={activeId}
-              connection={connection}
-              busy={busy}
-              now={now}
-            />
-          </>
-        ) : (
-          <div className="q-group">
-            <h2>{t("hosts.machines")}</h2>
-            {error ? (
-              <RelayUnreachable connectUrl={connectUrl} error={error} />
-            ) : (
-              <p className="desc">
-                <Trans
-                  t={t}
-                  i18nKey="hosts.noMachines"
-                  values={{ command: `reind login --connect ${connectUrl}` }}
-                  components={{ code: <span className="q-mono" /> }}
-                />
-              </p>
-            )}
-          </div>
-        )
+      {isSignedIn && error ? <RelayUnreachable connectUrl={connectUrl} error={error} /> : null}
+      {mapped ? (
+        <HostMap
+          machines={accountMachines}
+          activeId={activeId}
+          connection={connection}
+          busy={busy}
+          now={now}
+        />
+      ) : phase === "loading" ? (
+        <HostMapLoading />
+      ) : null}
+      {isSignedIn && accountMachines.length === 0 && phase !== "loading" && !error ? (
+        <p className="q-hm-none">
+          <Trans
+            t={t}
+            i18nKey="hosts.noMachines"
+            values={{ command: `reind login --connect ${connectUrl}` }}
+            components={{ code: <span className="q-mono" /> }}
+          />
+        </p>
       ) : null}
 
-      <div className="q-group" style={{ marginBottom: 0 }}>
-        <h2>{t("hosts.table.hosts")}</h2>
-      </div>
-      {/* Announced beside the busy table, not from a hidden row inside it. */}
-      {rows.length === 0 && phase === "loading" ? (
-        <LoadingAnnouncement label={t("hosts.loadingHosts")} />
-      ) : null}
-      <table
-        className="q-tbl q-tbl-wide mb-9"
-        aria-busy={(rows.length === 0 && phase === "loading") || undefined}
-      >
-        <thead>
-          <tr>
-            <th>{t("hosts.table.host")}</th>
-            <th>{t("hosts.table.system")}</th>
-            <th>{t("hosts.table.connection")}</th>
-            <th>{t("hosts.table.presence")}</th>
-            <th>{t("hosts.table.harnesses")}</th>
-            <th className="r">{t("hosts.table.latency")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 && phase === "loading" ? (
-            ["40%", "56%"].map((width) => (
-              <tr key={width} className="q-skel-wait">
-                <td>
-                  <span className="q-cell-id">
-                    <Skeleton shape="circle" width={18} height={18} />
-                    <Skeleton width={96} height={10} />
-                  </span>
-                </td>
-                <td>
-                  <Skeleton width={72} height={9} />
-                </td>
-                <td>
-                  <Skeleton width={56} height={9} />
-                </td>
-                <td>
-                  <Skeleton width={52} height={9} />
-                </td>
-                <td>
-                  <Skeleton width={width} height={9} />
-                </td>
-                <td className="r">
-                  <Skeleton width={32} height={9} style={{ marginLeft: "auto" }} />
-                </td>
-              </tr>
-            ))
-          ) : rows.length === 0 ? (
-            <tr>
-              <td colSpan={6} className="q-muted py-4 px-0">
-                {t("hosts.noHostsYet")}
-              </td>
-            </tr>
-          ) : null}
-          {rows.map((host: HostSummary) => {
-            // The daemon keeps its own host listed when it is switched off,
-            // marked so; Machines above has its switch.
-            const on = hostEnabled(host);
-            const online = on && host.online && connection.status === "online";
-            const isActiveHost = host.host_id === hostId;
-            return (
-              <tr key={host.host_id} className={cn("hov", !on && "q-host-off")}>
-                <td>
-                  <span className="q-cell-id">
-                    {/* A WSL host's smaller avatar sits in the same 24px slot, so
-                        every name starts on one column. */}
-                    <span className="q-host-mark grid size-6 shrink-0 place-items-center">
-                      <EntityAvatar
-                        seed={hostSeed(host, machines)}
-                        kind="machine"
-                        label={host.name}
-                        size={host.platform.startsWith("wsl:") ? 20 : 24}
-                      />
-                    </span>
-                    <span className="font-medium">{host.name}</span>
-                  </span>
-                </td>
-                <td data-label={t("hosts.table.system")} className="q-muted">
-                  {host.platform}
-                </td>
-                <td data-label={t("hosts.table.connection")} className="q-muted">
-                  {online ? pathLabel(host.path ?? connection.transport) : "—"}
-                </td>
-                <td data-label={t("hosts.table.presence")}>
-                  {!on ? (
-                    <Health tone="off">{t("hosts.disabled")}</Health>
-                  ) : online ? (
-                    <Health tone="on">{t("hosts.online")}</Health>
-                  ) : (
-                    <Health tone="off">
-                      {connection.status === "connecting"
-                        ? t("hosts.connecting")
-                        : t("hosts.offline")}
-                    </Health>
-                  )}
-                </td>
-                <td data-label={t("hosts.table.harnesses")} className="q-muted">
-                  {host.harnesses.length === 0
-                    ? t("hosts.noneInstalled")
-                    : formatList(host.harnesses.map(harnessLabel), "conjunction", "narrow")}
-                </td>
-                <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
-                  {online
-                    ? latencyText(host.latency_ms ?? (isActiveHost ? connection.latencyMs : null))
-                    : "—"}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      <NetworkAccessSettings />
+
+      {!phoneApp && sshAvailable() ? <SshComputersSection /> : null}
+      {!phoneApp ? <WslSection /> : null}
 
       {isSignedIn ? <PairedDevicesGroup /> : null}
 
@@ -1427,10 +977,7 @@ function PairedDevicesGroup() {
   return (
     <div className="q-group">
       <h2>
-        {t("devices.title")}{" "}
-        <span className="q-faint q-num" style={{ fontSize: 12, fontWeight: 400 }}>
-          {entries.length}
-        </span>
+        {t("devices.title")} <span className="q-hm-count q-num">{entries.length}</span>
       </h2>
       <p className="desc">{t("devices.hint")}</p>
       <table className="q-tbl">

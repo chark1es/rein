@@ -1,7 +1,6 @@
 import type { TFunction } from "i18next";
 import type { LucideIcon } from "lucide-react";
 import {
-  BlocksIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -19,14 +18,12 @@ import {
   PanelLeftCloseIcon,
   PanelLeftIcon,
   PencilIcon,
-  PlugIcon,
   QrCodeIcon,
   SearchIcon,
   ServerIcon,
   SettingsIcon,
   SquarePenIcon,
   WifiOffIcon,
-  WorkflowIcon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -1140,7 +1137,6 @@ function SettingsSidebar() {
           }
           onClick={() => go(settingsPath(item.key))}
         >
-          <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
           <span className="lbl">{t(`settingsNav.sections.${item.key}`)}</span>
           {item.key === "harnesses" && harnessUpdates > 0 ? (
             <Tip label={t("settingsNav.harnessUpdates")}>
@@ -1231,7 +1227,6 @@ function SettingsSidebar() {
                     goLibrary("/library");
                   }}
                 >
-                  <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                   <span className="lbl">{t("settingsNav.mcpServers")}</span>
                   <span className="ct q-num">{mcpServers.length}</span>
                 </button>
@@ -1270,7 +1265,6 @@ function SettingsSidebar() {
                   goLibrary("/library/skills");
                 }}
               >
-                <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                 <span className="lbl">{t("settingsNav.skills")}</span>
                 <span className="ct q-num">{skills.length}</span>
               </button>
@@ -1282,7 +1276,6 @@ function SettingsSidebar() {
                 aria-current={workflowsActive ? "page" : undefined}
                 onClick={() => goLibrary("/library/workflows")}
               >
-                <WorkflowIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                 <span className="lbl">{t("settingsNav.workflows")}</span>
                 {/* Questions waiting are the person's: the count is the accent. */}
                 {workflowAsks > 0 ? (

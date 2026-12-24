@@ -1,0 +1,35 @@
+/* A host's face where the host is the subject (ADR-232). */
+.q-face {
+  display: block;
+  flex: none;
+  overflow: visible;
+}
+.q-face .body {
+  fill: var(--face);
+}
+.q-face .eyes {
+  fill: var(--eye);
+  /* Where it looks, set by the host map in the drawing's own units. */
+  transform: translate(var(--look-x, 0px), var(--look-y, 0px));
+  transition: transform var(--duration-modal) var(--ease-enter);
+}
+.q-face .lid {
+  fill: none;
+  stroke: var(--eye);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+}
+.q-face[data-mood="asleep"] .body {
+  fill: color-mix(in oklab, var(--face) 45%, var(--fill-2));
+}
+.q-face[data-mood="asleep"] .lid {
+  stroke: var(--fg-2);
+}
+/* Switched off: only its outline is left. The seams of a many-part shape
+   would show in a stroke, so it is a dim silhouette instead. */
+.q-face[data-mood="off"] .body {
+  fill: var(--fill-2);
+}
+.q-face[data-mood="off"] .lid {
+  stroke: var(--fg-3);
+}

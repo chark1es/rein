@@ -1,0 +1,560 @@
+/* The map and its inspector share a frame. Size them to the space left
+   after the sidebar, including when the sidebar is resized. */
+.q-hm-group .q-group-head {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+/* A single caption style for the heading count, map and inspector. */
+.q-hm-count,
+.q-hm-group :is(.st, .on, .note, .sts, .q-hm-more, .q-host-ver-st) {
+  font-size: var(--text-xs);
+  line-height: var(--text-sm--line-height);
+  @media (max-width: 639px) {
+    font-size: var(--text-sm);
+  }
+}
+.q-hm-count {
+  font-weight: 400;
+  letter-spacing: normal;
+  color: var(--fg-3);
+}
+.q-hm-none {
+  margin: 0 0 32px;
+  max-width: 48rem;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-hm {
+  --peer-size: 54px;
+  --hub-size: 104px;
+  --label-gap: 10px;
+  position: relative;
+  display: grid;
+  grid-template-columns: 38% minmax(0, 1fr);
+  column-gap: 14%;
+  align-items: center;
+  padding: 28px 18px;
+}
+.q-hm[data-dense] {
+  align-items: start;
+  --peer-size: 38px;
+}
+.q-hm-cords {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.q-hm-cords path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+.q-hm-cords g {
+  color: var(--fg-2);
+}
+.q-hm-cords g[data-tied] path {
+  stroke: currentColor;
+}
+.q-hm-cords g:is([data-link="asleep"], [data-link="offline"]) path:first-child {
+  stroke: var(--fg-3);
+  stroke-dasharray: 3 6;
+  stroke-width: 2;
+  opacity: 0.6;
+}
+.q-hm-cords g:is([data-link="disabled"], [data-link="removed"]) path {
+  stroke: transparent;
+}
+.q-hm-cords path.pulse {
+  stroke: var(--fg);
+  stroke-width: 4.5;
+  stroke-dasharray: 0.001 1.2;
+  opacity: 0;
+}
+.q-hm-cords g[data-busy] path.pulse {
+  opacity: 1;
+  animation: q-hm-pulse 1.1s var(--ease-enter) infinite alternate;
+}
+@keyframes q-hm-pulse {
+  from {
+    stroke-dashoffset: -0.16;
+  }
+  to {
+    stroke-dashoffset: -0.84;
+  }
+}
+.q-hm-hub,
+.q-hm-away,
+.q-hm-subs {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 32px;
+}
+.q-hm-hub {
+  justify-items: center;
+  gap: 16px;
+}
+.q-hm ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-hm[data-dense] .q-hm-away {
+  gap: 14px;
+}
+.q-hm-host {
+  --mc: var(--fg-3);
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--label-gap);
+  border-radius: 9px;
+  text-align: start;
+}
+.q-hm-host:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
+}
+.q-hm-host.hub {
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+.q-hm-host .fc {
+  position: relative;
+  flex: none;
+  width: var(--peer-size);
+}
+.q-hm-host.hub .fc {
+  width: var(--hub-size);
+}
+.q-hm-host.sub .fc {
+  width: 29px;
+}
+.q-hm-host.sub {
+  gap: 7px;
+}
+.q-hm-host .q-face {
+  width: 100%;
+  height: auto;
+  transition: transform var(--duration-micro) var(--ease-enter);
+}
+.q-hm-host .tx {
+  display: grid;
+  grid-template-columns: minmax(0, max-content);
+  min-width: 0;
+  max-width: 100%;
+  justify-items: start;
+  gap: 3px;
+}
+.q-hm-host.hub .tx {
+  justify-items: center;
+}
+.q-hm-hub .q-hm-subs {
+  padding-block-start: 10px;
+}
+.q-hm-hub .q-hm-subs::before {
+  content: "";
+  position: absolute;
+  inset-block-start: -11px;
+  inset-inline-start: 50%;
+  height: 16px;
+  border-inline-start: 1px solid var(--line-strong);
+}
+.q-hm-host[aria-current="true"] .fc::before {
+  content: "";
+  position: absolute;
+  inset: -5%;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--mc) 10%, var(--bg));
+  box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--mc) 75%, transparent);
+  z-index: -1;
+}
+
+.q-hm-host .nm {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  border-radius: 5px;
+}
+.q-hm-host .nm > span:first-child {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-hm-host .nm > .q-icon {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-hm-host .st {
+  color: var(--fg-2);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) {
+  button.q-hm-host:hover .q-face {
+    transform: translateY(-2px);
+  }
+  button.q-hm-host:hover .nm {
+    color: var(--accent-tx);
+  }
+}
+.q-hm-device {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border: 1px solid var(--line-2);
+  border-radius: 14px;
+  background: var(--bg-raised);
+  color: var(--fg-2);
+}
+.q-hm-device > svg {
+  width: 36px;
+  height: 36px;
+}
+.q-hm-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.q-hm-row > .q-btn {
+  margin-inline-start: calc(var(--peer-size) + var(--label-gap));
+  max-width: calc(100% - var(--peer-size) - var(--label-gap));
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: 28px;
+  padding-block: 4px;
+}
+.q-hm .q-hm-subs {
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.q-hm-away .q-hm-subs {
+  margin: 12px 0 0 30px;
+}
+.q-hm-alone {
+  max-width: 22ch;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-hm-panel {
+  padding: 18px 20px;
+}
+.q-hm-panel > header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.q-hm-panel h3 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.q-hm-panel > header > .q-ibtn {
+  flex: none;
+}
+.q-hm-panel > header > .on {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  margin-inline-start: auto;
+  color: var(--fg-2);
+}
+.q-hm-panel dl {
+  margin: 0;
+}
+.q-hm-panel dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 27%) minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 6px 0;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  overflow-wrap: anywhere;
+}
+.q-hm-panel dt {
+  color: var(--fg-2);
+}
+.q-hm-panel dd {
+  min-width: 0;
+  margin: 0;
+}
+.q-hm-panel .note {
+  margin: 4px 0 0;
+  color: var(--fg-2);
+}
+.q-hm-panel .note.q-danger {
+  color: var(--danger);
+}
+.q-hm-conn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.q-hm-conn > .q-btn.ghost {
+  margin-inline: -10px;
+  max-width: calc(100% + 20px);
+  height: auto;
+  min-height: 28px;
+  white-space: normal;
+  text-align: start;
+}
+.q-hm-panel dl > div:has(.q-mc-pick) {
+  align-items: center;
+}
+.q-hm-panel .q-mc-pick {
+  justify-content: flex-start;
+}
+.q-hm-panel dl > .q-hm-work {
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 12px;
+  padding: 14px 0 0;
+  border-top: 1px solid var(--line);
+  gap: 5px;
+}
+.q-hm-work dt {
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-hm-threads ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.q-hm-threads button {
+  display: flex;
+  width: calc(100% + 12px);
+  min-height: 29px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-inline: -6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  text-align: start;
+}
+.q-hm-threads button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .q-hm-threads button:hover {
+    background: var(--hover);
+  }
+}
+.q-hm-threads .ttl {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-hm-threads .sts {
+  flex: none;
+  color: var(--fg-2);
+}
+.q-hm-threads .sts.you {
+  color: var(--accent-tx);
+}
+.q-hm-threads .sts.warn {
+  color: var(--warn);
+}
+.q-hm-threads .sts.danger {
+  color: var(--danger);
+}
+.q-hm-threads .q-hm-more {
+  justify-content: flex-start;
+  gap: 4px;
+  color: var(--fg-2);
+}
+.q-hm-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+@container visual (min-width: 49rem) {
+  .q-hm {
+    min-height: 414px;
+  }
+}
+@container visual (max-width: 25rem) {
+  .q-hm-group .q-group-head > h2 {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+  .q-hm {
+    padding: 22px 12px;
+    column-gap: 11%;
+    --peer-size: 38px;
+    --hub-size: 72px;
+    --label-gap: 6px;
+  }
+  .q-hm-panel {
+    padding: 14px;
+  }
+  .q-hm-threads button:not(.q-hm-more) {
+    flex-wrap: wrap;
+    gap: 0 8px;
+  }
+  .q-hm-threads .ttl {
+    white-space: normal;
+  }
+  .q-hm-panel dl > div:has(.q-mc-pick) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+@media (max-width: 639px) {
+  .q-hm-conn > .q-btn.ghost {
+    min-height: 34px;
+    margin-inline: -12px;
+  }
+  .q-hm-threads button {
+    min-height: 44px;
+  }
+  .q-hm-row > .q-btn {
+    min-height: 34px;
+  }
+  .q-hm-panel dl > div {
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+  }
+}
+
+/* A small map puts the faces, names and states on shared baselines. */
+.q-hm[data-tree] {
+  --hub-size: 76px;
+  --peer-size: 56px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-content: center;
+  --branch-gap: 72px;
+  row-gap: var(--branch-gap);
+  padding: 26px 12px;
+}
+.q-hm[data-tree] .q-hm-away {
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 8px;
+  width: 100%;
+  max-width: 540px;
+  justify-self: center;
+}
+.q-hm[data-tree] .away {
+  flex-direction: column;
+  text-align: center;
+  gap: 9px;
+}
+/* Long names stay available on the button and in the details heading. */
+.q-hm[data-tree] .away .nm > span:first-child {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-hm[data-tree] .tx {
+  justify-items: center;
+  gap: 2px;
+}
+.q-hm[data-tree] .q-hm-row {
+  align-items: center;
+}
+.q-hm[data-tree] .q-hm-row > .q-btn {
+  margin-inline-start: 0;
+  max-width: 100%;
+}
+.q-hm[data-tree] .q-hm-alone {
+  margin: 0 auto;
+  text-align: center;
+}
+.q-hm[data-tree]:has(.q-hm-alone) {
+  row-gap: 24px;
+}
+.q-hm[data-tree] .q-hm-cords path:first-child {
+  stroke-width: 2;
+}
+/* Let update icons sit beside the text without moving its centre. */
+.q-hm[data-tree] .nm:has(.q-icon) {
+  position: relative;
+  padding-inline: 17px;
+}
+.q-hm[data-tree] .nm > .q-icon {
+  position: absolute;
+  inset-inline-end: 0;
+}
+.q-hm[data-tree]:has(.q-hm-cords g:not([data-link="disabled"], [data-link="removed"])) .q-hm-hub {
+  &::before,
+  &::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(var(--branch-gap) / -2);
+    background: var(--line-strong);
+  }
+  &::before {
+    width: 2px;
+    height: calc(var(--branch-gap) / 2 - 8px);
+  }
+  &::after {
+    width: 7px;
+    height: 7px;
+    margin-bottom: -3.5px;
+    border-radius: 50%;
+    background: var(--fg-2);
+  }
+}
+.q-hm[data-tree] .away:is([data-link="connected"], [data-link="reachable"]) .fc::after {
+  content: "";
+  position: absolute;
+  top: -11px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: var(--bg);
+}
+.q-hm[data-tree] .away[data-link="connected"] .fc::after {
+  border-color: var(--mc);
+  background: var(--mc);
+}
+@container visual (max-width: 25rem) {
+  .q-hm[data-tree] {
+    --hub-size: 58px;
+    --peer-size: 42px;
+    padding: 18px 6px;
+    --branch-gap: 54px;
+  }
+  .q-hm[data-tree] .q-hm-away {
+    gap: 4px;
+  }
+  .q-hm[data-tree] .last-seen {
+    display: block;
+  }
+  .q-hm[data-tree] .last-seen span {
+    display: none;
+  }
+}

@@ -103,7 +103,12 @@ moved up or down yet.
 
 The hosts menu at the bottom of the sidebar and Settings → Hosts show each computer's own
 connection: how it is reached (Direct, Tailscale, Relay), its round trip, and whether it is
-online. Choosing a connected computer in the hosts menu makes it the one in use at once, with
+online. On a small map, a filled dot above a computer means connected and an open dot means
+reachable. Larger groups appear in a column with each connection state beside the computer.
+A dashed line means asleep or offline. Select a computer or WSL distribution to see its details beside the map
+or, on a narrow screen, below it. You can expand the thread list and open a thread there.
+
+Choosing a connected computer in the hosts menu makes it the one in use at once, with
 nothing read again: the hosts menu marks it, new chats start on it and Add project adds to it. A
 thread or a draft you have open on another computer stays open and keeps working on its own
 computer; the computer you chose takes over the rest of the app (settings, the start screen) as
@@ -263,8 +268,8 @@ This option is available on desktop only.
 
 ## Naming a computer
 
-A computer goes by its host name until you name it (ADR-141). To rename it, use the pencil on its
-row in **Settings → Hosts**, **Rename …** in the hosts menu (for the computer in use), or its row
+A computer goes by its host name until you name it (ADR-141). To rename it, choose it in
+**Settings → Hosts** and use the pencil beside its name, **Rename …** in the hosts menu (for the computer in use), or its row
 in Settings → Devices, or run this on the computer itself:
 
 ```sh
@@ -295,10 +300,10 @@ belong to its host, which keeps its host name underneath.
 
 ## Removing a computer on this device
 
-Settings → Hosts → **Remove from this device** stops connecting to a computer here and forgets the
+Choose the computer in Settings → Hosts; **Remove from this device** stops connecting to a computer here and forgets the
 threads this device saved from it. It stays on your account and on your other devices. This
-device no longer updates rein or its harnesses there either: Settings → Harnesses and the version
-column say it was removed here, and Update all leaves it out. **Add back** in the same row connects
+device no longer updates rein or its harnesses there either: Settings → Harnesses and the host
+map say it was removed here, and Update all leaves it out. **Add back** beside it on the map connects
 to it again. Signing out forgets the list.
 
 A computer wiped or reinstalled without `reind logout` first shows up as a new computer; remove

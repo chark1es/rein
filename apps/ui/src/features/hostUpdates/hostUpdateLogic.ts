@@ -131,6 +131,62 @@ export type FleetMachine = {
   running: boolean;
 };
 
+/** One version on the line of versions, or the oldest few folded into one. */
+export type VersionStop = {
+  from: string;
+  to: string;
+  /** Nothing on the line is newer. */
+  newest: boolean;
+  machines: FleetMachine[];
+};
+
+/** More versions than this and the oldest share one stop. */
+const STOPS = 4;
+
+/**
+ * The fleet by version, oldest first, ending at the newest version any of
+ * them runs or should reach. Machines whose version nobody has said yet are
+ * `unheard`; one removed on this device, or switched off, is in neither.
+ */
+export function versionStops(
+  machines: ReadonlyArray<FleetMachine>,
+  target: string,
+): { stops: VersionStop[]; unheard: FleetMachine[] } {
+  const shown = machines.filter((machine) => !machine.removed && !machine.turnedOff);
+  const heard = shown.filter((machine) => machine.probe !== null);
+  const unheard = shown.filter((machine) => machine.probe === null);
+  if (heard.length === 0) return { stops: [], unheard };
+  const by = new Map<string, FleetMachine[]>();
+  for (const machine of heard) {
+    const version = machine.probe?.version ?? "";
+    by.set(version, [...(by.get(version) ?? []), machine]);
+  }
+  const goal = fleetTargetVersion(
+    target,
+    heard.map((machine) => machine.probe?.selfUpdate?.available_version),
+  );
+  if (![...by.keys()].some((version) => compareVersions(version, goal) >= 0)) by.set(goal, []);
+  const order = [...by.keys()].sort(compareVersions);
+  const last = order[order.length - 1];
+  const stops = order.map((version) => ({
+    from: version,
+    to: version,
+    newest: version === last,
+    machines: by.get(version) ?? [],
+  }));
+  const extra = stops.length - STOPS;
+  if (extra > 0) {
+    const old = stops.splice(0, extra + 1);
+    stops.unshift({
+      from: (old[0] as VersionStop).from,
+      to: (old[old.length - 1] as VersionStop).to,
+      newest: false,
+      machines: old.flatMap((stop) => stop.machines),
+    });
+  }
+  return { stops, unheard };
+}
+
 /** Why a machine is not updated from here. */
 export type SkipReason =
   | "removed"

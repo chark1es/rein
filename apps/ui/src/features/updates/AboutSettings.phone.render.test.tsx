@@ -17,7 +17,6 @@ vi.mock("@/lib/platform/appUpdate", async (original) => ({
   ...(await original<typeof import("@/lib/platform/appUpdate")>()),
   updateShell: () => "mobile",
 }));
-vi.mock("@/features/hostUpdates/HostUpdates", () => ({ OtherMachinesField: () => null }));
 
 import { AboutSettings } from "./AboutSettings";
 import { resetPhoneOtaForTests, startPhoneOta } from "./phoneOtaStore";

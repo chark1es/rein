@@ -5072,19 +5072,6 @@ dl.q-tool-io-in {
     color: var(--fg-3);
   }
 }
-/* A WSL distribution's row, indented under its machine. */
-.q-cell-sub {
-  padding-inline-start: 24px;
-}
-/* A host switched off (ADR-057): still listed, so it can be switched back on,
-   but quieter than the hosts in use. The switch keeps full strength. */
-.q-tbl tr.q-host-off .q-cell-id {
-  color: var(--fg-3);
-}
-.q-tbl tr.q-host-off .q-host-mark {
-  opacity: 0.5;
-}
-
 /* States */
 .q-banner {
   display: flex;
@@ -11395,8 +11382,8 @@ button.q-upd-notes {
   }
 }
 /* Settings tables turn into cards a little earlier than fields stack: their
-   columns need more room (Spanish headers pass a 38rem area). */
-@container (max-width: 40rem) {
+   columns need room for translated labels and the device actions. */
+@container (max-width: 48rem) {
   .q-form .q-tbl,
   .q-form .q-tbl tbody {
     display: block;
@@ -12074,7 +12061,6 @@ button.q-upd-notes {
 .q-btn.q-host-ver-btn {
   height: 24px;
   padding: 0 8px;
-  font-size: 12px;
 }
 .q-field.q-field-sub > .lab > .t {
   font-weight: 400;

@@ -7,7 +7,7 @@
   },
   "general": {
     "title": "General",
-    "lead": "How rein starts and where it keeps its local state.",
+    "lead": "Manage startup, updates and local data.",
     "dataDirectory": "Data directory",
     "welcome": "Welcome page",
     "welcomeHint": "Set up agents, your phone and projects again",
@@ -62,7 +62,7 @@
   },
   "appearance": {
     "title": "Appearance",
-    "lead": "rein follows your system by default. Themes and custom CSS apply to this device; computer colors are saved on each computer.",
+    "lead": "Choose a theme for this device and colors for your computers.",
     "theme": "Theme",
     "colorScheme": "Color scheme",
     "followsSystem": "Follows your system setting",
@@ -184,6 +184,10 @@
         "rose": "Rose",
         "copper": "Copper"
       }
+    },
+    "preview": {
+      "label": "Preview of an open thread in this theme",
+      "text": "Each run has a chance $q$ of failing. Here’s the chance of at least one failure in 20 runs."
     }
   },
   "notifications": {
@@ -597,7 +601,7 @@
   },
   "hosts": {
     "title": "Hosts & devices",
-    "lead": "Hosts are machines that run agents; WSL distros are separate hosts with their own harnesses and credentials. Devices are the phones and computers you supervise them from.",
+    "lead": "Choose where agents run and which devices can reach them.",
     "addHost": "Add host",
     "addHostToast": "Add a machine with reind login.",
     "addHostToastHint": "Run `reind login --connect <url>` on it, then refresh.",
@@ -629,7 +633,6 @@
       "confirm": "Disable"
     },
     "loadingHosts": "Loading hosts…",
-    "noHostsYet": "No hosts answer yet. Start the daemon, or connect a remote machine above.",
     "noneInstalled": "None installed",
     "transport": "Transport",
     "transportHint": "Chosen by the Rust transport; TypeScript only renders it.",
@@ -641,12 +644,9 @@
     "table": {
       "machine": "Machine",
       "hosts": "Hosts",
-      "host": "Host",
       "system": "System",
       "connection": "Connection",
-      "presence": "Presence",
       "harnesses": "Harnesses",
-      "latency": "Latency",
       "enabled": "Enabled"
     },
     "relayLink": {
@@ -704,7 +704,6 @@
     "asleep": "Asleep",
     "rename": {
       "button": "Rename {{name}}…",
-      "label": "Rename",
       "title": "Rename {{name}}",
       "field": "Computer name",
       "everywhere": "Every device you use shows the new name.",
@@ -719,6 +718,19 @@
       "save": "Save name",
       "failed": "Couldn't rename {{name}}",
       "olderRelay": "This rein-connect can't rename computers yet. Update rein-connect, or run reind name on the computer."
+    },
+    "map": {
+      "label": "Hosts and how this device reaches them",
+      "alone": "Add another computer and it shows up here.",
+      "updateReady": "Update available",
+      "connectTo": "Connect to {{name}}",
+      "wslOn": "WSL on {{name}}",
+      "showLess": "Show less",
+      "noThreads": "No open threads",
+      "moreThreads_one": "{{count, number}} more",
+      "moreThreads_other": "{{count, number}} more",
+      "color": "Color",
+      "connectForColor": "Connect to {{name}} to change its color."
     }
   },
   "network": {
@@ -1642,9 +1654,8 @@
     "update": "Update",
     "updateLabel": "Update rein on {{name}}",
     "updateAll": "Update all",
-    "otherMachines": "Other machines",
-    "behind_one": "{{count, number}} machine runs an older rein than {{version}}.",
-    "behind_other": "{{count, number}} machines run an older rein than {{version}}.",
+    "behind_one": "{{count, number}} machine is running a version older than {{version}}.",
+    "behind_other": "{{count, number}} machines are running versions older than {{version}}.",
     "behindMixed_one": "{{count, number}} machine runs an older rein than its newest release.",
     "behindMixed_other": "{{count, number}} machines run an older rein than their newest release.",
     "current": "Every machine reachable from here runs {{version}} or newer.",
@@ -1712,7 +1723,9 @@
       "restartTurns": "Threads are running on this computer. Restarting asks before it stops them.",
       "restart": "Restart to update",
       "dismiss": "Dismiss"
-    }
+    },
+    "unheard": "Waiting for version information from {{machines}}.",
+    "range": "{{from}} to {{to}}"
   },
   "threadRows": {
     "title": "Thread rows",
