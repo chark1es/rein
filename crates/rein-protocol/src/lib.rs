@@ -86,6 +86,12 @@ mod ts {
     // warns about one that nothing uses.
     #[cfg(feature = "ts")]
     use rein_ts_noop as _;
+
+    // Says in every plain test run that the bindings were not checked.
+    #[cfg(all(test, not(feature = "ts")))]
+    #[test]
+    #[ignore = "needs the `ts` feature: run scripts/check-bindings.sh"]
+    fn the_typescript_bindings_are_current() {}
 }
 mod usage;
 pub mod vault_status;

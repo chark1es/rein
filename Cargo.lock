@@ -3726,7 +3726,6 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chrono",
- "rein-protocol",
  "rein-ts-noop",
  "serde",
  "serde_json",

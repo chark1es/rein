@@ -30,7 +30,7 @@ pids=()
 for ((i = 1; i <= WORKERS; i++)); do
   psql "${BASE}" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE rein_ci_${i}"
   REIN_TEST_DATABASE_URL="${BASE%/*}/rein_ci_${i}" \
-    cargo nextest run --workspace --exclude rein-protocol --test '*' --locked --profile ci \
+    cargo nextest run --workspace --test '*' --locked --profile ci \
     --run-ignored only --partition "count:${i}/${WORKERS}" --test-threads 1 \
     -E 'binary(=postgres) | binary(=skills) | binary(=relay_ci)' >"${LOGS}/${i}" 2>&1 &
   pids+=("$!")

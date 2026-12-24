@@ -289,10 +289,10 @@ jobs:
   #                               a library, and the TypeScript bindings
   # More jobs would compile it again; one job would run ten minutes.
   #
-  # Both leave rein-protocol to its own command: its tests turn on its `ts`
-  # feature, which in the same command would compile the generated TypeScript
-  # code into every crate. Otherwise both select the whole workspace, so they
-  # resolve the same features and share one cache of dependencies.
+  # Both select the whole workspace, so they resolve the same features and share
+  # one cache of dependencies. The bindings test is on its own: it needs
+  # rein-protocol's `ts` feature, which in the same command would compile the
+  # code that generates TypeScript into every crate.
   #
   # Most tests wait on processes, timers and sockets rather than the CPU, so
   # nextest runs twice as many at once as the runner has cores.
@@ -316,7 +316,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       # The workspace's binaries hold no tests, so they are not built here.
-      - run: cargo nextest run --workspace --exclude rein-protocol --lib --locked --profile ci --test-threads 8
+      - run: cargo nextest run --workspace --lib --locked --profile ci --test-threads 8
 
   rust-test-integration:
     name: Rust integration tests and bindings
@@ -359,7 +359,7 @@ jobs:
           bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
           [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
           echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
-      - run: cargo nextest run --workspace --exclude rein-protocol --test '*' --locked --profile ci --test-threads 8
+      - run: cargo nextest run --workspace --test '*' --locked --profile ci --test-threads 8
       # After the others, not beside them: together they starve the tests that
       # wait on a deadline, and take as long.
       - name: Run the Postgres suites
@@ -367,20 +367,17 @@ jobs:
         run: scripts/ci-postgres-tests.sh
         env:
           REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
-      - run: cargo test --workspace --exclude rein-protocol --locked --doc
-      - name: rein-protocol's tests
-        run: |
-          cargo nextest run -p rein-protocol --locked --profile ci --test-threads 8
-          cargo test -p rein-protocol --locked --doc
-      # rein-protocol's `bindings` test, which nextest just ran, regenerates
-      # apps/ui/src/gen. Any change it left behind means the committed
-      # bindings are stale (what scripts/check-bindings.sh checks locally).
+      - run: cargo test --workspace --locked --doc
+      # The `bindings` test regenerates apps/ui/src/gen. Any change it leaves
+      # behind means the committed bindings are stale (what
+      # scripts/check-bindings.sh checks locally).
+      - run: cargo nextest run -p rein-protocol --features ts --test bindings --locked --profile ci
       - name: TypeScript bindings are current
         run: |
           if [ -n "$(git status --porcelain -- apps/ui/src/gen)" ]; then
             git status --short -- apps/ui/src/gen
             git diff --stat -- apps/ui/src/gen
-            echo "::error::Generated TypeScript bindings are out of date. Run 'cargo test -p rein-protocol' and commit the result."
+            echo "::error::Generated TypeScript bindings are out of date. Run 'scripts/check-bindings.sh' and commit the result."
             exit 1
           fi
 
