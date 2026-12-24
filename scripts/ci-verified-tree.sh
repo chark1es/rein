@@ -15,7 +15,9 @@
 #   - CI passed on the commit main was at before, because the pull request
 #     skipped the jobs it could not affect relative to that commit;
 #   - the push changes nothing the gate's caches are keyed on. Only main saves
-#     caches, so a new key has to be built here once.
+#     caches, so a new key has to be built here once;
+#   - main still has the gate's caches. GitHub evicts entries past 10 GB, and
+#     pull requests would compile from nothing until a run on main saves them.
 #
 # Needs GH_TOKEN (actions: read), GITHUB_REPOSITORY, BEFORE and AFTER.
 set -euo pipefail
@@ -53,9 +55,31 @@ done
 files="$(gh api "${repo}/compare/${BEFORE}...${AFTER}" --jq '.files[].filename')" || all true "cannot list the changed files"
 [[ "$(grep -c . <<<"${files}")" -lt 300 ]] || all true "too many changed files to check"
 
+saved="$(gh api "${repo}/actions/caches?ref=refs/heads/main&per_page=100" --jq '.actions_caches[].key' --paginate)" \
+  || all true "cannot list main's caches"
+
 echo "tree ${tree} passed CI in run ${verified}" >&2
 toolchain='rust-toolchain\.toml|\.cargo/.*'
 for gate in "${gates[@]}"; do
+  # The entries this gate's jobs save, by the start of their keys.
+  caches=()
+  case "${gate}" in
+    rust) caches=(v0-rust-debug-Linux- v0-rust-rust-clippy-Linux- v0-rust-rust-windows-terminal-Windows) ;;
+    wasm) caches=(v0-rust-wasm-Linux-) ;;
+    desktop) caches=(v0-rust-tauri-desktop-Linux-) ;;
+    ios) caches=(v0-rust-mobile-ios-Darwin-) ;;
+    android) caches=(v0-rust-mobile-android-Linux- gradle-android-Linux-) ;;
+    docker) caches=(index-connect-amd64-) ;;
+  esac
+  evicted=""
+  for cache in "${caches[@]}"; do
+    grep -q "^${cache}" <<<"${saved}" || evicted="${cache}"
+  done
+  if [[ -n "${evicted}" ]]; then
+    echo "${gate}: runs, main has no ${evicted}* cache" >&2
+    echo "${gate}=true"
+    continue
+  fi
   case "${gate}" in
     rust | bindings | wasm) keyed="Cargo\.toml|Cargo\.lock|crates/[^/]+/Cargo\.toml|${toolchain}" ;;
     desktop) keyed="apps/(desktop|mobile)/src-tauri/Cargo\.(toml|lock)|${toolchain}" ;;
