@@ -31,6 +31,8 @@ pub struct ActedPr {
 /// A merge is checked against what the forge allows first, so a client that
 /// asks anyway cannot use an administrator's right to pass over the branch
 /// rules. A head that moved is a [`ForgeError::Conflict`] and nothing is sent.
+/// A write that may have gone through without the forge saying so is
+/// [`ForgeError::Unanswered`], and no other error is.
 pub async fn act_on_pr(
     client: &dyn Forge,
     repo: &ForgeRepoRef,
@@ -64,14 +66,22 @@ pub async fn act_on_pr(
     }
     let notice = match client.act_on_pr(repo, number, head_sha, action).await {
         Ok(notice) => notice,
-        // A merge whose answer was lost may have gone through.
-        Err(error @ ForgeError::Network(_)) if merging => {
-            return match client.get_pr(repo, number).await {
-                Ok(pr) if pr.summary.state == ForgePrState::Merged => Ok(ActedPr {
-                    pr: Some(pr),
-                    notice: None,
-                }),
-                _ => Err(error),
+        // A merge whose answer was lost may have gone through. It did when
+        // the commit it named is what was merged; with another one, someone
+        // else pushed and merged, and this attempt stays an open question.
+        Err(error @ ForgeError::Unanswered(_)) if merging => {
+            let pr = client.get_pr(repo, number).await.ok();
+            return match pr.filter(|pr| pr.summary.state == ForgePrState::Merged) {
+                Some(pr) if same_head(pr.summary.head_sha.as_deref(), head_sha).is_ok() => {
+                    Ok(ActedPr {
+                        pr: Some(pr),
+                        notice: None,
+                    })
+                }
+                Some(_) => Err(ForgeError::Unanswered(
+                    "the pull request is merged now, but not with the commit you looked at".into(),
+                )),
+                None => Err(error),
             };
         }
         // Forges word a stale pin in their own ways, some like a conflict

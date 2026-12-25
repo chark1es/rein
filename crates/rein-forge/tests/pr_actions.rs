@@ -1070,11 +1070,16 @@ async fn azure_refuses_a_head_that_moved() {
     refuses_a_moved_head(&client, &azure_repo(&server), &server).await;
 }
 
-/// A merge whose answer was lost is looked up, not reported as a failure.
+/// A merge whose answer was lost is looked up, not reported as a failure. It
+/// counts only for the commit it named.
 #[tokio::test]
 async fn a_merge_with_a_lost_answer_is_checked() {
     let route = format!("{GITLAB}/merge_requests/7");
-    for (after, merged) in [("merged", true), ("opened", false)] {
+    for (after, head, merged) in [
+        ("merged", SEEN, true),
+        ("merged", MOVED, false),
+        ("opened", SEEN, false),
+    ] {
         let server = MockServer::start().await;
         // The two reads before the merge, then the one that looks it up.
         Mock::given(method("GET"))
@@ -1087,7 +1092,7 @@ async fn a_merge_with_a_lost_answer_is_checked() {
             &server,
             "GET",
             &route,
-            gitlab_mr(SEEN, json!({"state": after})),
+            gitlab_mr(head, json!({"state": after})),
         )
         .await;
         on(&server, "GET", GITLAB, json!({"merge_method": "merge"})).await;
@@ -1103,7 +1108,69 @@ async fn a_merge_with_a_lost_answer_is_checked() {
             assert_eq!(pr.summary.state, ForgePrState::Merged);
         } else {
             let error = result.unwrap_err();
-            assert!(matches!(error, ForgeError::Network(_)), "{error:?}");
+            assert!(matches!(error, ForgeError::Unanswered(_)), "{error:?}");
+            let told = error.to_string();
+            assert_eq!(told.contains("merged now"), after == "merged", "{told}");
         }
     }
+}
+
+/// Only a write that may have arrived leaves its outcome open.
+#[tokio::test]
+async fn a_failure_before_the_write_is_not_an_open_question() {
+    let route = format!("{GITLAB}/merge_requests/7");
+    let close = ForgePrAction::Close;
+
+    // The read before the write fails.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&server)
+        .await;
+    let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    let target = repo(ForgeKind::GitLab, &server);
+    let error = act_on_pr(&client, &target, 7, SEEN, &close)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Network(_)), "{error:?}");
+    assert!(writes(&server).await.is_empty());
+
+    // The write is answered with something that is no answer.
+    for answer in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_string("<html>gateway</html>"),
+    ] {
+        let server = MockServer::start().await;
+        on(&server, "GET", &route, gitlab_mr(SEEN, json!({}))).await;
+        Mock::given(method("PUT"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+        let target = repo(ForgeKind::GitLab, &server);
+        let error = act_on_pr(&client, &target, 7, SEEN, &close)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ForgeError::Unanswered(_)), "{error:?}");
+    }
+
+    // Nothing listens: a write that found no connection never left.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http = rein_forge::ForgeHttp::new(
+        ForgeKind::GitLab,
+        &format!("http://127.0.0.1:{port}"),
+        None,
+        "",
+        600,
+    )
+    .unwrap();
+    let error = http
+        .post_json(&format!("http://127.0.0.1:{port}/x"), &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Network(_)), "{error:?}");
 }

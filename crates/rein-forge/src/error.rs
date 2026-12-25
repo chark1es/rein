@@ -65,9 +65,14 @@ pub enum ForgeError {
     /// The forge does not support the operation.
     #[error("{0}")]
     Unsupported(String),
-    /// The network request failed.
+    /// The network request failed, or the forge could not answer it. Nothing
+    /// was changed: a write that may have arrived is [`Self::Unanswered`].
     #[error("could not reach the forge: {0}")]
     Network(String),
+    /// A write was sent, and no usable answer came back. It may have gone
+    /// through.
+    #[error("the forge did not confirm it, so it may have gone through: {0}")]
+    Unanswered(String),
     /// The forge answered with an unexpected status.
     #[error("the forge returned HTTP {status}: {message}")]
     Http {
@@ -98,7 +103,8 @@ fn retry_suffix(retry_after_secs: Option<u64>) -> String {
 pub type Result<T> = std::result::Result<T, ForgeError>;
 
 impl ForgeError {
-    /// Whether a retry later could succeed without changing the request.
+    /// Whether a retry later could succeed without changing the request. Not
+    /// said of [`Self::Unanswered`]: it could do the same thing twice.
     pub fn retryable(&self) -> bool {
         matches!(
             self,
