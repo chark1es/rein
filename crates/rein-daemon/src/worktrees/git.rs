@@ -4181,13 +4181,18 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// warning, not reported as a failure): a partial answer must never make a
 /// listed branch look deleted. Bounded by [`OBSERVATION_GIT_TIMEOUT`].
 pub fn rein_branches(repo: &Path) -> Result<HashSet<String>, String> {
+    rein_branch_tips(repo).map(|tips| tips.into_keys().collect())
+}
+
+/// [`rein_branches`], each with the commit it is at.
+pub fn rein_branch_tips(repo: &Path) -> Result<HashMap<String, String>, String> {
     // Branches a 1.x daemon created are listed too (ADR-066).
     let legacy = format!("refs/heads/{}", rein_protocol::legacy::LEGACY_BRANCH_PREFIX);
     let (out, stderr) = run_capture_with_timeout(
         repo,
         [
             "for-each-ref",
-            "--format=%(refname)",
+            "--format=%(objectname) %(refname)",
             "refs/heads/rein/",
             legacy.as_str(),
         ],
@@ -4198,10 +4203,11 @@ pub fn rein_branches(repo: &Path) -> Result<HashSet<String>, String> {
     }
     Ok(out
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| line.strip_prefix("refs/heads/"))
-        .map(str::to_owned)
+        .filter_map(|line| {
+            let (commit, name) = line.trim().split_once(' ')?;
+            let name = name.strip_prefix("refs/heads/")?;
+            Some((name.to_owned(), commit.to_owned()))
+        })
         .collect())
 }
 

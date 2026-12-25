@@ -468,7 +468,13 @@ describe("forceCanFix", () => {
     expect(forceCanFix("branch rein/sa-x has unmerged commits")).toBe(true);
     expect(forceCanFix("checkout is no longer on rein/sa-x")).toBe(true);
     expect(forceCanFix("detached HEAD has commits on no branch")).toBe(true);
-    expect(forceCanFix("could not check for nested checkouts")).toBe(false);
+    expect(forceCanFix("could not check for nested checkouts")).toBe(true);
+    expect(forceCanFix("could not read the refs it has of its own")).toBe(true);
+    expect(forceCanFix("could not read every worktree registration")).toBe(true);
+    expect(forceCanFix("has a ref of its own: refs/worktree/keep")).toBe(true);
+    expect(forceCanFix("contains another git checkout at /code/api/.build/lib")).toBe(true);
+    expect(forceCanFix("contains another worktree at /code/api/.claude/child")).toBe(true);
+    expect(forceCanFix("git timed out after 30s")).toBe(true);
     expect(forceCanFix("branch rein/sa-x changed during the clear")).toBe(true);
     expect(forceCanFix("contains submodules")).toBe(true);
     expect(forceCanFix("could not read the registration's HEAD")).toBe(true);
@@ -480,21 +486,20 @@ describe("forceCanFix", () => {
       "in use by Fix it",
       "not tracked",
       "checkout removed, but branch rein/sa-x could not be deleted: busy",
-      "contains another worktree at /code/api/.claude/worktrees/child",
-      "contains another git checkout at /code/api/vendor/lib",
+      "contains a locked worktree at /code/api/.claude/child; run `git worktree unlock /code/api/.claude/child` in the repository first",
+      "contains the repository itself at /code/api/main; move that out first",
       "checkout removed, but branch rein/sa-x could not be checked: fatal: bad ref",
       "is the repository's main worktree",
       "is locked; unlock it first",
       "its repository could not be found",
-      "git timed out after 30s",
       "registration left in place: fatal: not a working tree",
       "branch rein/sa-sym is a symbolic ref",
       "checkout removed, but branch rein/sa-x was left in place",
       "branch rein/sa-x could not be checked: warning: ignoring broken ref",
-      "the checkout was recreated during the clear",
+      "the checkout was recreated during the clear; reload this page, look at it again, then remove it",
+      "could not confirm the folder is this worktree's checkout; reload this page, or move or delete the folder yourself",
       "not a registered worktree",
       "is a thread workspace",
-      "could not read every worktree registration",
       "checkout removed, but branch rein/sa-x could not be checked: the worktree list is incomplete",
     ]) {
       expect(forceCanFix(blocked), blocked).toBe(false);
@@ -551,6 +556,7 @@ describe("forceRemoveDescription", () => {
     expect(text).toContain(
       "Any rebase, merge, cherry-pick or bisect in progress — including its autostash — and staged changes are lost.",
     );
+    expect(text).toContain("including other repositories and worktrees inside them");
     expect(text).toContain("This can't be undone.");
     expect(forceRemoveDescription(" Note.").endsWith("undone. Note.")).toBe(true);
   });

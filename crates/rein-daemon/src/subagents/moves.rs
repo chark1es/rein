@@ -275,6 +275,7 @@ impl Inner {
         })
         .await
         .map_err(|_| Failure::Interrupted)??;
+        self.threads.check_moved_files(id).await?;
         if let Err(reason) = self.upload(id, attempt, &bytes).await {
             // No Publish was sent. Resolve consumes any partial upload,
             // including a final chunk whose acknowledgement was lost.

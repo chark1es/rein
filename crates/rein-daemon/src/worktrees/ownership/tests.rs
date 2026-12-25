@@ -310,7 +310,18 @@ fn any_sign_of_somebody_elses_work_keeps_a_checkout() {
         run(path, &["clone", "-q", url, "."]);
     };
     type Sign<'a> = &'a dyn Fn(&Path);
-    let signs: [(&str, &str, Sign<'_>); 8] = [
+    let signs: [(&str, &str, Sign<'_>); 11] = [
+        ("own-ref", "a ref of its own: refs/worktree/keep", &|path| {
+            run(path, &["update-ref", "refs/worktree/keep", "HEAD"]);
+        }),
+        ("own-name", "a ref of its own: WIP_HEAD", &|path| {
+            run(path, &["update-ref", "WIP_HEAD", "HEAD"]);
+        }),
+        ("broken-ref", "could not read the refs", &|path| {
+            let refs = admin(path).join("refs/bisect");
+            std::fs::create_dir_all(&refs).expect("folder");
+            std::fs::write(refs.join("bad"), "garbage\n").expect("ref");
+        }),
         ("clone", "another git checkout at", &|path| {
             clone(&path.join("scratch.log/deep/clone"));
         }),
@@ -422,45 +433,162 @@ fn a_file_where_a_submodule_belongs_keeps_a_checkout() {
     assert!(error.contains("library"), "{error}");
 }
 
-/// The lock of a git that was killed goes, only from a submodule that was never
-/// checked out, and not while a git that runs may hold it.
+/// What a killed git left goes, only of the submodule that is to be made: not the
+/// lock in one inside another, nor in one that was removed from the checkout, nor
+/// while a git that runs may hold it.
 #[test]
-fn only_a_dead_gits_lock_on_an_unmade_submodule_is_removed() {
+fn only_what_a_dead_git_left_of_the_unmade_submodule_is_removed() {
+    let inner = Fixture::new();
+    let library = Fixture::new();
+    let allow = "protocol.file.allow=always";
+    let add = |to: &Path, from: &Fixture, name: &str, at: &str| {
+        let url = from.repo.to_str().expect("path");
+        let add = ["-c", allow, "submodule", "--quiet", "add", "--name", name];
+        run(to, &[&add[..], &[url, at]].concat());
+    };
+    add(&library.repo, &inner, "inner", "inner");
+    run(&library.repo, &["commit", "-q", "-m", "inner"]);
     let fixture = Fixture::new();
     let path = fixture.whole("locks");
+    // Its name is not its path.
+    for (name, at) in [
+        ("made", "made"),
+        ("named", "libs/unmade"),
+        ("removed", "removed"),
+    ] {
+        add(&path, &library, name, at);
+    }
+    run(&path, &["rm", "-q", "--cached", "removed"]);
+    std::fs::remove_dir_all(path.join("removed")).expect("remove");
+    let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+    run(&path.join("made"), &update);
     let modules = admin(&path).join("modules");
-    let repository = |name: &str, made: bool| {
-        let at = modules.join(name);
-        std::fs::create_dir_all(&at).expect("folder");
-        std::fs::write(at.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
-        std::fs::write(at.join("index.lock"), "").expect("lock");
-        if made {
-            std::fs::write(at.join("index"), "").expect("index");
-        }
-        at.join("index.lock")
+    let lock = |repository: &str| {
+        let repository = modules.join(repository);
+        std::fs::remove_file(repository.join("index")).expect("never written");
+        std::fs::write(repository.join("index.lock"), "half").expect("lock");
+        repository.join("index.lock")
     };
-    let made = repository("made", true);
-    let unmade = repository("libs/unmade", false);
-    let nested = repository("made/modules/nested", false);
+    let nested = lock("made/modules/inner");
+    let removed = lock("removed");
+    let unmade = lock("named");
+    let name = Path::new("libs/unmade");
+    // As the message about its files says; git's own link to it went, too.
+    std::fs::remove_dir_all(path.join(name)).expect("remove");
+    let untouched = || {
+        for lock in [&nested, &removed] {
+            assert_eq!(std::fs::read(lock).expect("kept"), b"half");
+        }
+    };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // As git runs: in the submodule's folder.
+        // As git runs: in the checkout.
         let mut git = std::process::Command::new("sleep")
             .arg("60")
             .current_dir(path.join("b"))
             .spawn()
             .expect("sleep");
-        let refused = release_unmade(&modules, &path);
+        let refused = release_unmade(&path, name, &path);
         git.kill().expect("kill");
         git.wait().expect("wait");
-        assert!(refused.expect_err("held").contains("index.lock"));
-        assert!(made.exists() && unmade.exists() && nested.exists());
+        assert!(refused.expect_err("held").contains("Close it"));
+        assert!(unmade.exists());
+        untouched();
     }
 
-    release_unmade(&modules, &path).expect("nobody holds them");
-    assert!(made.exists() && !unmade.exists() && !nested.exists());
-    release_unmade(&fixture.beside("nowhere"), &path).expect("nothing there");
+    release_unmade(&path, name, &path).expect("nobody holds it");
+    assert!(!unmade.exists() && modules.join("named/HEAD").is_file());
+    untouched();
+    release_unmade(&path, Path::new("nowhere"), &path).expect("nothing there");
+    release_unmade(&path, Path::new("made"), &path).expect("it was made");
+    untouched();
+    assert!(modules.join("made/index").is_file());
+
+    // One whose clone never came to its end goes, unless somebody has a branch
+    // there.
+    let half = modules.join("named");
+    std::fs::write(half.join("HEAD"), "ref: refs/heads/.invalid\n").expect("HEAD");
+    let refused = release_unmade(&path, name, &path).expect_err("a branch");
+    assert!(refused.contains(&half.display().to_string()), "{refused}");
+    std::fs::remove_dir_all(half.join("refs/heads")).expect("refs");
+    std::fs::create_dir(half.join("refs/heads")).expect("refs");
+    release_unmade(&path, name, &path).expect("nobody's");
+    assert!(!half.exists());
+    untouched();
+}
+
+/// A commit that only a ref of the worktree itself names stays with it, with the
+/// folder or without, in both formats git keeps refs in. Once the ref is gone,
+/// the empty folders git leaves for it keep nothing.
+#[test]
+fn a_ref_only_the_worktree_has_keeps_its_registration() {
+    for format in ["files", "reftable"] {
+        let fixture = Fixture::new();
+        // Before git 2.45 there is only one format.
+        let migrated = git::run(
+            &fixture.repo,
+            ["refs", "migrate", &format!("--ref-format={format}")],
+        );
+        if format != "files" && migrated.is_err() {
+            continue;
+        }
+        let path = fixture.whole("refs");
+        run(&path, &["checkout", "-q", "--detach"]);
+        run(&path, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let commit = git::run(&path, ["rev-parse", "HEAD"]).expect("HEAD");
+        let refused = fixture.remove(&path, Content::Clean).expect_err("detached");
+        assert!(
+            refused.to_string().contains("on no branch"),
+            "{format}: {refused}"
+        );
+        for name in ["refs/worktree/keep", "WIP_HEAD"] {
+            run(&path, &["update-ref", name, &commit]);
+            run(&path, &["checkout", "-q", "refs"]);
+            let admin = admin(&path);
+            let kept = || {
+                let git_dir = format!("--git-dir={}", admin.display());
+                git::run(&fixture.repo, [git_dir.as_str(), "rev-parse", name]).expect("resolves")
+            };
+            let away = fixture.beside("away");
+            for gone in [false, true] {
+                if gone {
+                    std::fs::rename(&path, &away).expect("away");
+                }
+                for content in [UNFINISHED, Content::Clean, Content::Discarded] {
+                    let refused = fixture
+                        .remove(&path, content)
+                        .expect_err("kept")
+                        .to_string();
+                    assert!(refused.contains(name), "{format}, gone {gone}: {refused}");
+                }
+                assert_eq!(kept(), commit, "{format}, gone {gone}");
+            }
+            std::fs::rename(&away, &path).expect("back");
+            run(&path, &["update-ref", "-d", name]);
+        }
+        fixture.remove(&path, Content::Clean).expect("nothing left");
+        fixture.assert_gone(&path);
+    }
+}
+
+/// Git makes the folders above a submodule's repository first, and leaves them
+/// when the clone fails. They are no repository.
+#[test]
+fn the_folders_a_failed_clone_leaves_are_no_submodule() {
+    let fixture = Fixture::new();
+    for content in [UNFINISHED, Content::Clean, Content::Discarded] {
+        let path = fixture.whole("empty-modules");
+        let modules = admin(&path).join("modules");
+        std::fs::create_dir_all(modules.join("vendor/deep")).expect("folders");
+        std::fs::create_dir_all(modules.join("third/lib/objects")).expect("a repository");
+        let refused = fixture.remove(&path, content).expect_err("a repository");
+        assert!(refused.to_string().contains("submodules"), "{refused}");
+        std::fs::remove_dir(modules.join("third/lib/objects")).expect("remove");
+        fixture.remove(&path, content).expect("only folders");
+        fixture.assert_gone(&path);
+        run(&fixture.repo, &["branch", "-q", "-D", "empty-modules"]);
+    }
 }
 
 /// Only the registration that was asked about is dropped, not against a lock,
@@ -498,7 +626,7 @@ fn a_registration_is_dropped_only_for_its_owner_and_without_a_folder() {
         assert!(fixture.registered_at(&path));
         std::fs::rename(&path, &away).expect("away");
     }
-    std::fs::create_dir_all(modules.join("library")).expect("a submodule's");
+    std::fs::create_dir_all(modules.join("library/objects")).expect("a submodule's");
     for content in [Content::Clean, Content::Discarded] {
         let refused = forget(true, content).expect_err("its commits");
         assert!(refused.to_string().contains("submodules"), "{refused}");

@@ -503,11 +503,12 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   why it was kept. When rein cannot confirm that the folder is the child's checkout,
   the result says that instead, and lists no changed files unless it is on the
   child's branch. A
-  follow-up works there again, and **Settings → Worktrees** lists it as orphaned,
-  to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
+  follow-up works there again, and **Settings → Worktrees** lists it as orphaned.
+  Removing it there names what is in it, such as a clone your build tool made, and
+  **Remove anyway** then removes all of it. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,
-  they delete the worktree and its branch, unless something still runs there or
-  another repository is in it.
+  they delete the worktree and its branch, unless something still runs there,
+  another repository is in it, or a ref only it has (`refs/worktree`, a bisect).
   A Stop or a cancel ends the wait for the child's background work, not always
   the work itself, so rein looks at what really runs: tasks the harness reports,
   whether the child marked them or not, commands left running, open terminals,
@@ -835,7 +836,8 @@ selection does no filesystem work at all.
   that another registration has by then is skipped (`may not be the worktree you
   were shown…`, not forceable), before the clear starts, in prepare and right
   before the removal. With `force`, a path that is not in `seen` is skipped the
-  same way, so an older client has to reload.
+  same way, so an older client has to reload. For an owned row the identity also
+  covers its branch: the repository, the full ref and its commit.
 - Active worktrees are never removed, even with `force`. Each target is handled
   in a fixed order: a blocking preflight (repository and main-worktree checks, a
   nested worktree, dirtiness, whether the checkout is still on its listed
@@ -1070,9 +1072,10 @@ selection does no filesystem work at all.
   snapshot are refused when the snapshot is incomplete (an admin entry that
   could not be read, or that `-z` omitted): containment for an existing checkout (and
   its exact registration) is skipped as
-  `could not read every worktree registration` (not forceable); so is a missing
+  `could not read every worktree registration` (forceable when its own
+  registration can be read); so is a missing
   checkout whose own registration is not in the snapshot, since "nothing
-  remains" cannot be shown; and before deleting an owned branch, an
+  remains" cannot be shown (force does not help there); and before deleting an owned branch, an
   incomplete snapshot with no holder is reported as
   `checkout removed, but branch <b> could not be checked: the worktree list is incomplete`
   (not forceable), and the branch stays. The same holds when any registration's
@@ -1081,21 +1084,22 @@ selection does no filesystem work at all.
   repository's main registration is the exception: it has no working tree and
   never holds a branch, so its always-unknown `HEAD` does not block the
   delete.
-- An existing checkout that contains another registered worktree is never
-  removed, with or without force: it is skipped as
-  `contains another worktree at <path>` (not forceable). Git would otherwise
-  remove the parent and leave the nested registration pointing at a directory
-  that no longer exists. The check applies only while the selected directory
+- An existing checkout that contains another registered worktree is skipped as
+  `contains another worktree at <path>` (forceable). With `force` both go, and
+  so does the nested registration, which would otherwise point at a directory
+  that no longer exists and hold its branch. A locked one inside (`contains a locked
+  worktree at …`) and the repository itself (`contains the repository itself at
+  …`) are never removed with it. The check applies only while the selected directory
   exists: a registration whose checkout is already gone has no nested working
   tree to protect, and removing that registration must leave the nested
   registration alone.
-- Before an existing checkout is removed (force or not), its tree is scanned,
+- Before an existing checkout is removed without force, its tree is scanned,
   without following symlinks, for a nested `.git` file or directory (matched
   case-insensitively, since `.GIT` is a working git dir on a case-insensitive
   volume) other than the checkout's own top-level one (the exact `.git`, or a
   case variant that is the very same entry), so an ignored clone of any repository (not
   only a registered worktree) is found. One is skipped as
-  `contains another git checkout at <path>` (never forceable). Only a real
+  `contains another git checkout at <path>` (forceable). Only a real
   submodule checkout of this repository is exempt, and only when both hold: its
   directory, relative to its superproject, is a gitlink (mode `160000`) in that
   superproject's index (`git ls-files -s -z`, run once per superproject the first
@@ -1108,7 +1112,7 @@ selection does no filesystem work at all.
   make it a linked worktree *of* the submodule, a separate checkout). Git's own
   non-forced `git worktree remove` then refuses a checkout holding submodules,
   reported as `contains submodules` (forceable); with `force` git removes it.
-  Any other nested `.git` is the never-forceable reason above: a linked
+  Any other nested `.git` is the reason above: a linked
   worktree of a submodule placed inside the checkout, a gitfile at a path that
   is not a gitlink, a gitfile pointing elsewhere, one that cannot be read, is
   not a regular file, or is larger than 4 KiB (only a regular `.git` file is
@@ -1117,8 +1121,7 @@ selection does no filesystem work at all.
   30-second per-command deadline, checked for every directory entry and once
   more before answering "nothing found"; running out of time, or a directory
   that cannot be read, is skipped as `could not check for nested checkouts`
-  (not forceable: the scan must finish even for a forced clear), never read as
-  clean.
+  (forceable), never read as clean.
 - Without `force`, prepare, and the final verification immediately before
   removal, also run `git ls-files -v` in an existing checkout, bounded like
   every other call. An
@@ -1194,8 +1197,8 @@ selection does no filesystem work at all.
   `checkout removed, but branch <b> could not be deleted: <why>`. A symbolic
   owned ref is never deleted: the checkout still goes, and the path is skipped
   as `branch <b> is a symbolic ref` with the symref and its target intact. A
-  forced clear uses git's own `git branch -D <b>` (git still refuses a branch
-  checked out in any worktree). Any other refusal after the checkout is gone is
+  forced clear makes the same checks except the ancestry, and deletes the commit
+  the row's `identity` was made for, never another one. Any other refusal after the checkout is gone is
   reported as
   `checkout removed, but branch <b> could not be deleted: <git's message>` so
   the leftover branch is not mistaken for a clean removal.

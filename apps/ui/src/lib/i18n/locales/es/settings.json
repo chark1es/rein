@@ -1172,7 +1172,7 @@
       "title_one": "¿Quitar {{count}} worktree de todos modos?",
       "title_many": "¿Quitar {{count}} worktrees de todos modos?",
       "title_other": "¿Quitar {{count}} worktrees de todos modos?",
-      "description": "Se pierden los cambios sin confirmar y los commits sin fusionar de estos worktrees. Se pierde cualquier rebase, merge, cherry-pick o bisect en curso, incluido su autostash, y los cambios preparados. Se elimina cualquier copia que esté ahora en estas rutas. No se puede deshacer.",
+      "description": "Se pierden los cambios sin confirmar y los commits sin fusionar de estos worktrees. Se pierde cualquier rebase, merge, cherry-pick o bisect en curso, incluido su autostash, y los cambios preparados. Se elimina todo lo que hay en estas carpetas, incluidos otros repositorios y worktrees que contengan. No se puede deshacer.",
       "threadNote_one": "Uno de ellos es un espacio de trabajo de hilo que creaste tú u otra herramienta.",
       "threadNote_many": "{{count}} de ellos son espacios de trabajo de hilo que creaste tú u otra herramienta.",
       "threadNote_other": "{{count}} de ellos son espacios de trabajo de hilo que creaste tú u otra herramienta."
