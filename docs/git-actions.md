@@ -328,10 +328,18 @@ unstaged is one choice.
   file that is only partly staged is marked, and the panel says so when it
   would be committed.
 - A staged rename commits both its names (status `staged_renames`).
-- A new file at the old path of a chosen rename, or of a chosen deletion while
-  unstaged changes are off, cannot be left out: git would commit it in place of the
-  deletion. The panel names it and offers neither **Commit** nor **Generate**, and the
-  daemon refuses both. Commit every staged file without unstaged changes, or everything.
+- Only what is ticked is committed. Some files cannot be separated: a new file at the
+  old path of a chosen rename, or of a chosen deletion while unstaged changes are off
+  (git would commit it in place of the deletion), and a file and a folder that took each
+  other's place (git takes everything in the folder for the file, and a file drops what
+  the folder held). The panel names the file that would come along and offers neither
+  **Commit** nor **Generate**. Tick it too, commit every staged file without unstaged
+  changes, or everything.
+- The daemon checks this itself, whatever the panel knew: before the commit it asks git
+  what exactly would be recorded, and refuses, with the staging put back, when that holds
+  a file that was not chosen. **Generate** describes only chosen files, by the same check.
+- A file that a `pre-commit` hook stages is committed as well, chosen or not, as with git
+  in a terminal.
 - When a list is cut at 100 paths, files cannot be chosen: the ones not shown
   would silently stay behind. The panel says so.
 - Files taken out stay out across a refresh and a failed commit. A file that
@@ -378,7 +386,8 @@ longer makes a commit that landed look failed (ADR-208). An app from before this
 change still gives up after 200 seconds; a commit can still land after that, and
 the next refresh shows it.
 
-A request that names `paths` commits only those paths: rein stages nothing else,
+A request that names `paths` commits only those files (a folder's name chooses none of
+the files in it): rein stages nothing else,
 uses `git commit --only`, and leaves work staged for other paths in the index. Its
 "nothing to commit" answer and the diff sent to a model cover exactly the paths
 named, never a change staged elsewhere. The message input compares `HEAD` with
@@ -395,8 +404,7 @@ too, and 256 KiB elsewhere. A longer one goes to `git add` and
 `git commit --only` on their input as NUL-separated pathspecs
 (`--pathspec-from-file`, git 2.26 or later), still literal, and the diffs that
 check and describe it are read in batches that each fit, merged back into one
-answer with each file once in git's order (a folder in one batch and a file
-under it in another describe that file once). rein reads the git version once.
+answer with each file once in git's order. rein reads the git version once.
 On an older git, a selection that long is staged in batches and committed as
 the whole index when nothing outside it is staged; with other changes staged
 the commit is refused before anything is staged, naming the git version.

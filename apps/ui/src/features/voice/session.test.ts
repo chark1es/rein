@@ -125,9 +125,10 @@ afterEach(() => {
 describe("a recording in the making", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("ends with a reason once the microphone stays muted", async () => {
+  it("transcribes what was said before the microphone was muted, and says so", async () => {
     vi.useFakeTimers();
-    const out = callbacks();
+    mocks.request.mockResolvedValue({ type: "transcription", text: "ship it" });
+    const out = { ...callbacks(), onCut: vi.fn() };
     startDictation("host", "en", out);
     await settle();
     const [track] = tracks;
@@ -136,17 +137,42 @@ describe("a recording in the making", () => {
     vi.advanceTimersByTime(500);
     track?.onunmute?.(new Event("unmute"));
     vi.advanceTimersByTime(5_000);
-    expect(out.onFailure).not.toHaveBeenCalled();
+    expect(out.onCut).not.toHaveBeenCalled();
+    expect(FakeRecorder.last?.state).toBe("recording");
 
+    FakeRecorder.last?.ondataavailable?.({ data: new Blob(["ten minutes, "]) });
     track?.onmute?.(new Event("mute"));
     vi.advanceTimersByTime(1_100);
-    expect(out.onFailure).toHaveBeenCalledWith({ kind: "muted" });
+    expect(out.onCut).toHaveBeenCalledExactlyOnceWith("muted");
+    expect(out.onPhase).toHaveBeenLastCalledWith("transcribing");
     expect(track?.stopped).toBe(true);
     await settle();
-    expect(mocks.uploads).toHaveLength(0);
+    expect(mocks.uploads).toHaveLength(1);
+    mocks.uploads[0]?.resolve({ id: "blob-recording" });
+    await settle();
+    expect(out.onText).toHaveBeenCalledExactlyOnceWith("ship it");
+    expect(out.onFailure).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    expect(await mocks.uploads[0]?.file.text()).toBe("ten minutes, audio");
   });
 
-  it("ends the same way for a microphone muted from the start", async () => {
+  it("keeps a muted recording the host could not transcribe", async () => {
+    vi.useFakeTimers();
+    mocks.request.mockRejectedValueOnce(new Error("the relay connection dropped"));
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    tracks[0]?.onmute?.(new Event("mute"));
+    vi.advanceTimersByTime(1_100);
+    await settle();
+    mocks.uploads[0]?.resolve({ id: "blob-recording" });
+    await settle();
+    vi.useRealTimers();
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind === "host" ? await failure.recording?.text() : null).toBe("audio");
+  });
+
+  it("ends with a reason, sending nothing, for a microphone muted from the start", async () => {
     vi.useFakeTimers();
     const [track] = tracks;
     if (track) track.muted = true;
@@ -155,6 +181,25 @@ describe("a recording in the making", () => {
     await settle();
     vi.advanceTimersByTime(1_100);
     expect(out.onFailure).toHaveBeenCalledWith({ kind: "muted" });
+    expect(track?.stopped).toBe(true);
+    await settle();
+    expect(mocks.uploads).toHaveLength(0);
+  });
+
+  it("transcribes the words between two mutes", async () => {
+    vi.useFakeTimers();
+    const [track] = tracks;
+    if (track) track.muted = true;
+    const out = { ...callbacks(), onCut: vi.fn() };
+    startDictation("host", "en", out);
+    await settle();
+    track?.onunmute?.(new Event("unmute"));
+    vi.advanceTimersByTime(60_000);
+    track?.onmute?.(new Event("mute"));
+    vi.advanceTimersByTime(1_100);
+    await settle();
+    expect(out.onCut).toHaveBeenCalledExactlyOnceWith("muted");
+    expect(mocks.uploads).toHaveLength(1);
   });
 
   it("goes on while the host is away, and is kept if it still is when stopped", async () => {
@@ -180,35 +225,35 @@ describe("a recording in the making", () => {
 
   it("transcribes what it has at its longest, and says so", async () => {
     vi.useFakeTimers();
-    const out = { ...callbacks(), onLimit: vi.fn() };
+    const out = { ...callbacks(), onCut: vi.fn() };
     startDictation("host", "en", out);
     await settle();
     vi.advanceTimersByTime(MAX_RECORDING_MS);
     await settle();
-    expect(out.onLimit).toHaveBeenCalledTimes(1);
+    expect(out.onCut).toHaveBeenCalledExactlyOnceWith("limit");
     expect(mocks.uploads).toHaveLength(1);
   });
 
   it("stops just under the size the host takes", async () => {
-    const out = { ...callbacks(), onLimit: vi.fn() };
+    const out = { ...callbacks(), onCut: vi.fn() };
     startDictation("host", "en", out);
     await settle();
     const data = new Blob([new Uint8Array(MAX_DICTATION_BYTES - 1024)], { type: "audio/webm" });
     FakeRecorder.last?.ondataavailable?.({ data });
     await settle();
-    expect(out.onLimit).toHaveBeenCalledTimes(1);
+    expect(out.onCut).toHaveBeenCalledExactlyOnceWith("limit");
     expect(mocks.uploads).toHaveLength(1);
     expect(mocks.uploads[0]?.file.size).toBeLessThanOrEqual(MAX_DICTATION_BYTES);
   });
 
   it("does not report a limit for one the person stopped", async () => {
     vi.useFakeTimers();
-    const out = { ...callbacks(), onLimit: vi.fn() };
+    const out = { ...callbacks(), onCut: vi.fn() };
     const session = startDictation("host", "en", out);
     await settle();
     session.finish();
     vi.advanceTimersByTime(MAX_RECORDING_MS);
-    expect(out.onLimit).not.toHaveBeenCalled();
+    expect(out.onCut).not.toHaveBeenCalled();
   });
 });
 
@@ -388,7 +433,8 @@ describe("a recording the host transcribes", () => {
     await settle();
     FakeRecorder.last?.onerror?.();
     await settle();
-    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted" });
+    // It failed before it recorded anything.
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted", recording: null });
     expect(out.onText).not.toHaveBeenCalled();
     expect(mocks.uploads).toHaveLength(0);
     expect(tracks[0]?.stopped).toBe(true);
@@ -416,14 +462,17 @@ describe("a recording the host transcribes", () => {
     }
   });
 
-  it("ends with a message when the recorder stops by itself", async () => {
+  it("keeps what was recorded when the recorder stops by itself", async () => {
     const out = callbacks();
     startDictation("host", "en", out);
     await settle();
     // The microphone went away: the recorder stops without being asked.
     FakeRecorder.last?.stop();
     await settle();
-    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted" });
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind).toBe("interrupted");
+    // Never sent as if the person had finished, and never lost.
+    expect(failure?.kind === "interrupted" ? await failure.recording?.text() : null).toBe("audio");
     expect(mocks.uploads).toHaveLength(0);
     expect(tracks[0]?.stopped).toBe(true);
   });
@@ -460,6 +509,7 @@ describe("a recording the host transcribes", () => {
 
 describe("the browser's speech engine", () => {
   type Recognition = {
+    onresult: ((event: unknown) => void) | null;
     onerror: ((event: { error: string }) => void) | null;
     onend: (() => void) | null;
   };
@@ -493,4 +543,20 @@ describe("the browser's speech engine", () => {
     expect(out.onFailure).toHaveBeenCalledWith({ kind: "noMicrophone" });
     expect(out.onText).not.toHaveBeenCalled();
   });
+
+  it.each(["audio-capture", "network", "not-allowed"])(
+    "delivers the words that came before it fails with %s",
+    (error) => {
+      const out = { ...callbacks(), onCut: vi.fn() };
+      startDictation("browser", "en", out);
+      const heard = (transcript: string, isFinal: boolean) =>
+        Object.assign([{ transcript }], { isFinal });
+      last?.onresult?.({ resultIndex: 0, results: [heard("ship", true), heard("it", false)] });
+      last?.onerror?.({ error });
+      last?.onend?.();
+      expect(out.onCut).toHaveBeenCalledExactlyOnceWith("interrupted");
+      expect(out.onText).toHaveBeenCalledExactlyOnceWith("ship it");
+      expect(out.onFailure).not.toHaveBeenCalled();
+    },
+  );
 });

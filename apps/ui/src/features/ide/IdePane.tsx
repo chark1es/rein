@@ -273,15 +273,15 @@ export function IdePane() {
     if (!tab) return;
     setClosing(true);
     try {
-      await session.saveTab(tab.path);
-      session.confirmClose(tab.path);
+      // A refused save leaves the tab open and asks about the conflict instead.
+      await session.saveAndCloseTab(tab.path);
       setPendingClose(null);
     } catch (error) {
       toastError(error);
     } finally {
       setClosing(false);
     }
-  }, [pendingClose, session.saveTab, session.confirmClose, toastError]);
+  }, [pendingClose, session.saveAndCloseTab, toastError]);
 
   const openDiff = useCallback(
     (path: string, source: DiffSource) => {

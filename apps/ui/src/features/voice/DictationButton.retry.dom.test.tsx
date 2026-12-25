@@ -313,6 +313,26 @@ describe("a dictation the host failed to transcribe", () => {
     }
   });
 
+  it("says why a recording was cut short, and keeps one that stopped by itself", () => {
+    render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => mocks.started[0]?.onCut?.("muted"));
+    expect(mocks.toast.mock.calls.at(-1)?.[0]).toMatchObject({
+      title: "The microphone was muted",
+      description: expect.stringContaining("What you said so far"),
+    });
+    act(() => mocks.started[0]?.onText("so far"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const recording = new Blob(["audio"], { type: "audio/webm" });
+    act(() => mocks.started[1]?.onFailure({ kind: "interrupted", recording }));
+    expect(failedRecordingScope()).toBe("host/a");
+    expect(mocks.toast.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: { label: "Try again" },
+      description: expect.stringContaining("sends what was recorded"),
+    });
+  });
+
   it("points at Voice settings, keeping nothing, for a settings or size failure", () => {
     render(<ThreadComposer thread="a" />);
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));

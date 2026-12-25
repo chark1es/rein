@@ -1279,7 +1279,7 @@ function IssueDetail({
           current ? { ...current, comments: [...current.comments, posted] } : current,
         );
       }
-      draft.write("");
+      draft.posted(comment);
     });
 
   const toggleLink = () =>

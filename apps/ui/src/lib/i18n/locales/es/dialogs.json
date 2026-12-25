@@ -184,7 +184,7 @@
     "partlyStaged": "preparado en parte",
     "tooManyToChoose": "Hay demasiados cambios para elegir archivos sueltos aquí.",
     "noneChosen": "Elige al menos un archivo para el commit.",
-    "replaced": "Hay un archivo nuevo en {{path}}, cuyo archivo anterior está preparado como renombrado o eliminado. Un commit de archivos elegidos no puede distinguirlos. Marca todos los archivos, o desactiva «Incluir cambios sin preparar» y marca todos los preparados.",
+    "unchosen": "Estos archivos no se pueden incluir en un commit sin {{path}}: un archivo nuevo o una carpeta ocupa ahí el lugar de un archivo anterior. Marca todos los archivos, o desactiva «Incluir cambios sin preparar» y marca todos los preparados.",
     "takesWhole_one": "{{count, number}} archivo elegido está preparado solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
     "takesWhole_many": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
     "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios."

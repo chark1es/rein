@@ -214,6 +214,113 @@ async fn a_folder_in_the_worktrees_place_is_never_worked_in() {
     fixture.manager.shutdown().await;
 }
 
+/// A link to another checkout of the same repository, in the worktree's place
+/// or in that of a folder above it, is not the thread's: nothing runs there,
+/// and nothing about it is recorded.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_another_checkout_is_never_worked_in() {
+    use std::os::unix::fs::symlink;
+
+    let mut fixture = Fixture::new().await;
+    fixture.clear();
+    let path = fixture.path.clone();
+    let repo = fixture.repo.path().to_path_buf();
+    let started = fixture.starts.get().len();
+    // The same last name: git gives it the removed checkout's record name.
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let sibling = elsewhere.path().join(path.file_name().expect("name"));
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sibling",
+            sibling.to_str().expect("path"),
+        ],
+    );
+    let parent = path.parent().expect("parent").to_path_buf();
+    let aside = parent.with_extension("aside");
+    for above in [false, true] {
+        if above {
+            std::fs::rename(&parent, &aside).expect("aside");
+            symlink(elsewhere.path(), &parent).expect("link");
+        } else {
+            symlink(&sibling, &path).expect("link");
+        }
+        assert!(path.join(".git").is_file(), "the sibling shows there");
+
+        let missing = fixture
+            .manager
+            .missing_worktree(&fixture.thread_id)
+            .await
+            .unwrap_or_else(|| panic!("above {above}: the link passed for the worktree"));
+        assert!(
+            matches!(&missing.restore, WorktreeRestore::Blocked { reason }
+                if reason.contains("something else is at")),
+            "above {above}: {missing:?}"
+        );
+        fixture
+            .manager
+            .restore_worktree(&fixture.thread_id, None)
+            .await
+            .expect_err("nothing is restored through it");
+        fixture.manager.note_checkout(&fixture.thread_id).await;
+        assert_eq!(fixture.send().await, TurnStatus::Failed, "above {above}");
+        assert_eq!(fixture.starts.get().len(), started, "above {above}");
+        assert!(!sibling.join("work.txt").exists());
+
+        if above {
+            std::fs::remove_file(&parent).expect("unlink");
+            std::fs::rename(&aside, &parent).expect("back");
+        } else {
+            std::fs::remove_file(&path).expect("unlink");
+        }
+    }
+    // Its own branch, not the sibling's.
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    assert!(path.join("work.txt").is_file());
+    fixture.manager.shutdown().await;
+}
+
+/// A worktrees folder that moved to another disk behind a link still holds the
+/// thread's checkout, whether or not git was told of the move.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktrees_folder_behind_a_link_keeps_working() {
+    let mut fixture = Fixture::new().await;
+    let parent = fixture.path.parent().expect("parent").to_path_buf();
+    let disk = tempfile::tempdir().expect("disk");
+    let moved = disk.path().join("worktrees");
+    let status = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&parent, &moved])
+        .status()
+        .expect("cp");
+    assert!(status.success());
+    std::fs::remove_dir_all(&parent).expect("remove");
+    std::os::unix::fs::symlink(&moved, &parent).expect("link");
+    let real = moved.join(fixture.path.file_name().expect("name"));
+
+    for repaired in [false, true] {
+        if repaired {
+            let real = real.to_str().expect("path");
+            git(fixture.repo.path(), &["worktree", "repair", real]);
+        }
+        let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+        assert_eq!(missing, None, "repaired {repaired}");
+        assert_eq!(fixture.send().await, TurnStatus::Completed);
+        fixture.manager.note_checkout(&fixture.thread_id).await;
+    }
+    // Recorded as it is now, so another branch there is the thread's too.
+    git(&fixture.path, &["checkout", "-q", "-b", "feat/y"]);
+    let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+    assert_eq!(missing, None);
+    fixture.manager.shutdown().await;
+}
+
 /// The checkout is the thread's on any branch: one the agent switched to, or
 /// none.
 #[tokio::test]

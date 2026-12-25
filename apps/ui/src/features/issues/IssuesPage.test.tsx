@@ -760,6 +760,27 @@ describe("the Issues page", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("");
   });
 
+  it("keeps what is typed while a comment is on its way", async () => {
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await openIssue();
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment_issue") await answered;
+      return mock.defaultRequest(request);
+    });
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(comment, { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(requestsOfType("forge_comment_issue")).toHaveLength(1));
+    fireEvent.change(comment, { target: { value: "First\nSecond" } });
+    await act(async () => answer());
+    // The posted words go, the later ones stay.
+    await waitFor(() => expect(comment.value).toBe("Second"));
+    expect(requestsOfType("forge_comment_issue")).toMatchObject([{ body: "First" }]);
+  });
+
   it("names a project whose repository no connected account serves", async () => {
     resetTracker({
       accounts: [

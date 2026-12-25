@@ -568,7 +568,7 @@ const other: ForgeRepoRef = { ...repo, repo: "gadget" };
  */
 function withThreads(
   threads: Partial<ThreadSummary>[],
-  extra: (request: ClientRequest) => ResponseBody | null = () => null,
+  extra: (request: ClientRequest) => ResponseBody | Promise<ResponseBody> | null = () => null,
 ) {
   mock.state.threads = Object.fromEntries(threads.map((item) => [item.thread_id, item]));
   mock.client.request.mockImplementation(async (request: ClientRequest) => {
@@ -762,6 +762,81 @@ describe("an unsent comment", () => {
     await waitFor(() => expect(requestsOfType("forge_comment")).toBe(2));
     back();
     expect((await reopen()).value).toBe("");
+  });
+
+  it.each([
+    ["the comment", "posted"],
+    ["the comment", "refused"],
+    ["a reply", "posted"],
+    ["a reply", "refused"],
+  ])("what is typed while %s is on its way survives when it is %s", async (what, end) => {
+    const reply = what === "a reply";
+    const conversation: ForgeReviewThread = {
+      thread_id: "PRRT_1",
+      path: "src/lib.rs",
+      line: 12,
+      side: "right",
+      resolved: false,
+      outdated: false,
+      comments: [],
+    };
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    withThreads([], (request) => {
+      if (request.type === "forge_list_pr_comments") {
+        return {
+          type: "forge_comments",
+          page: {
+            repo,
+            number: 7,
+            comments: [],
+            threads: [conversation],
+            reviews: [],
+            has_more: false,
+          },
+        };
+      }
+      if (request.type !== "forge_comment" && request.type !== "forge_reply") return null;
+      return answered.then(() => {
+        if (end === "refused") throw new Error("GitHub returned HTTP 502");
+        const comment = {
+          comment_id: "1",
+          author: "alice",
+          body: request.body,
+          created_at: "2026-01-02T00:00:00Z",
+          updated_at: null,
+          web_url: null,
+        };
+        return (
+          reply
+            ? {
+                type: "forge_review_comment_posted",
+                comment: {
+                  ...comment,
+                  thread_id: conversation.thread_id,
+                  path: conversation.path,
+                  line: conversation.line,
+                  side: conversation.side,
+                  in_reply_to: null,
+                },
+              }
+            : { type: "forge_comment_posted", comment }
+        ) as ResponseBody;
+      });
+    });
+    await openPr();
+    if (reply) fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    const field = () =>
+      reply ? screen.findByLabelText<HTMLTextAreaElement>("Reply to src/lib.rs") : box();
+    fireEvent.change(await field(), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: reply ? "Send reply" : "Comment" }));
+    await waitFor(() => expect(requestsOfType(reply ? "forge_reply" : "forge_comment")).toBe(1));
+    fireEvent.change(await field(), { target: { value: "Second" } });
+    await act(async () => answer());
+    const left = end === "posted" ? "Second" : "First\n\nSecond";
+    await waitFor(async () => expect((await field()).value).toBe(left));
   });
 });
 

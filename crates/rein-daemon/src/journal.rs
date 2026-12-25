@@ -118,6 +118,10 @@ pub struct ThreadCheckout {
     /// The commit checked out there; `None` until a turn has ended.
     #[serde(default)]
     pub head: Option<String>,
+    /// Where the thread's folder was, with the links above it followed, so a
+    /// link put there later is noticed. `None` when it was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// The provider's own id for one delivered prompt.
@@ -8808,6 +8812,7 @@ mod tests {
             common_dir: "/code/api/.git".into(),
             branch: Some("feat/x".into()),
             head: Some("abc".into()),
+            location: Some("/disk/worktrees/api/feat-x".into()),
         });
         journal.upsert_thread(&one).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap(), vec![one]);

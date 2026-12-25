@@ -10098,6 +10098,9 @@ impl ThreadManager {
                 common_dir: identity.common_dir.clone(),
                 branch: Some(created.branch.clone()),
                 head: None,
+                location: Some(crate::worktrees::create::restore::location_of(
+                    std::path::Path::new(&meta.workspace_path),
+                )),
             });
         let title_workspace = meta.workspace_path.clone();
 
@@ -11503,7 +11506,10 @@ impl ThreadManager {
             // The path must still be the checkout this thread was created in:
             // a moved worktree whose old path now holds another checkout must
             // never receive its files.
-            let current = crate::worktrees::git::linked_identity(&workspace);
+            let current = crate::worktrees::create::restore::identity_now(
+                crate::worktrees::create::restore::Target::of(&record.meta).as_ref(),
+                &workspace,
+            );
             match (&record.meta.worktree_identity, current) {
                 (Some(expected), Some(actual)) if expected == &actual => {}
                 (Some(_), _) => {
@@ -11800,9 +11806,11 @@ impl ThreadManager {
         if files_available {
             let workspace = std::path::PathBuf::from(&record.meta.workspace_path);
             files_available = record.meta.worktree_identity.is_some()
-                && crate::worktrees::git::linked_identity(&workspace).is_some_and(|current| {
-                    record.meta.worktree_identity.as_ref() == Some(&current)
-                });
+                && crate::worktrees::create::restore::identity_now(
+                    crate::worktrees::create::restore::Target::of(&record.meta).as_ref(),
+                    &workspace,
+                )
+                .is_some_and(|current| record.meta.worktree_identity.as_ref() == Some(&current));
             if files_available {
                 match self.inner.snapshots.get() {
                     Some(store) => {
@@ -17443,10 +17451,13 @@ impl ThreadManager {
             // The journal's folder must still be the checkout the thread was
             // created in: the same git dir and common dir. A moved worktree
             // whose old path holds another checkout must never be written to.
-            let expected = match self.inner.handle(&thread_id).await {
+            let (expected, target) = match self.inner.handle(&thread_id).await {
                 Ok(handle) => {
                     let record = handle.lock().await;
-                    record.meta.worktree_identity.clone()
+                    (
+                        record.meta.worktree_identity.clone(),
+                        crate::worktrees::create::restore::Target::of(&record.meta),
+                    )
                 }
                 Err(error) => {
                     tracing::error!(
@@ -17464,7 +17475,10 @@ impl ThreadManager {
                     continue;
                 }
             };
-            let current = crate::worktrees::git::linked_identity(pending.workspace());
+            let current = crate::worktrees::create::restore::identity_now(
+                target.as_ref(),
+                pending.workspace(),
+            );
             if expected.is_none() || expected.as_ref() != current.as_ref() {
                 tracing::error!(
                     %restore_id,

@@ -429,6 +429,9 @@ impl ThreadManager {
             common_dir: identity.common_dir.clone(),
             branch: request.branch().map(str::to_owned),
             head: None,
+            location: Some(crate::worktrees::create::restore::location_of(
+                std::path::Path::new(&workspace_path),
+            )),
         };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),

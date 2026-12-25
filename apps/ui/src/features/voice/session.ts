@@ -43,9 +43,12 @@ export type DictationFailure =
   | { kind: "permission" }
   /** This device has no microphone to record from. */
   | { kind: "noMicrophone" }
-  /** The recording stopped by itself (the microphone went away). */
-  | { kind: "interrupted" }
-  /** The system or a hardware switch muted the microphone: only silence comes. */
+  /**
+   * The recording stopped by itself (the microphone went away). `recording`
+   * is what came before that, kept for Try again; `null` when nothing did.
+   */
+  | { kind: "interrupted"; recording: Blob | null }
+  /** The microphone was muted all along: only silence came. */
   | { kind: "muted" }
   /** The browser's speech service did not answer. */
   | { kind: "service" }
@@ -65,13 +68,22 @@ export type DictationFailure =
    */
   | { kind: "disconnected"; recording: Blob };
 
+/** Why a session ended before the person stopped it, with words to show for it. */
+export type DictationCut =
+  /** It reached its longest length or its largest size. */
+  | "limit"
+  /** The system or a hardware switch muted the microphone. */
+  | "muted"
+  /** The browser's speech service stopped answering. */
+  | "interrupted";
+
 export type DictationCallbacks = {
   onPhase: (phase: DictationPhase) => void;
   /** The finished transcript; empty when nothing was said. */
   onText: (text: string) => void;
   onFailure: (failure: DictationFailure) => void;
-  /** The recording reached its limit: it is transcribed, later words were not heard. */
-  onLimit?: () => void;
+  /** The session ended early: what was said until then is delivered, later words were not heard. */
+  onCut?: (why: DictationCut) => void;
 };
 
 /** One recording, from the press to the transcript. */
@@ -131,8 +143,8 @@ function guard(callbacks: DictationCallbacks) {
     phase(phase: DictationPhase) {
       if (!over) callbacks.onPhase(phase);
     },
-    limit() {
-      if (!over) callbacks.onLimit?.();
+    cut(why: DictationCut) {
+      if (!over) callbacks.onCut?.(why);
     },
     text(text: string) {
       if (over) return;
@@ -177,16 +189,26 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
     }
     out.phase("listening");
   };
+  /** The words that came before the failure are never lost with it. */
+  const fail = (failure: DictationFailure) => {
+    const said = words();
+    if (!said) {
+      out.fail(failure);
+      return;
+    }
+    out.cut("interrupted");
+    out.text(said);
+  };
   recognition.onerror = (event) => {
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      out.fail({ kind: "permission" });
+      fail({ kind: "permission" });
     } else if (event.error === "audio-capture") {
-      out.fail({ kind: "noMicrophone" });
+      fail({ kind: "noMicrophone" });
     } else if (event.error === "network" || event.error === "language-not-supported") {
       // The page has the API but nothing answers it; Auto moves on to the
       // host for the rest of this session.
       markBrowserSpeechBroken();
-      out.fail({ kind: "service" });
+      fail({ kind: "service" });
     }
     // "no-speech" and "aborted" end the session through onend.
   };
@@ -201,7 +223,7 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
     queueMicrotask(() => out.fail({ kind: "service" }));
   }
   timer = setTimeout(() => {
-    out.limit();
+    out.cut("limit");
     out.phase("transcribing");
     recognition.stop();
   }, MAX_RECORDING_MS);
@@ -357,6 +379,9 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
   let finished: Blob | null = null;
   const chunks: Blob[] = [];
   let recorded = 0;
+  let mimeType: string | null = null;
+  /** The microphone was open at some point: there may be words to transcribe. */
+  let heard = false;
 
   const release = () => {
     if (timer) clearTimeout(timer);
@@ -383,20 +408,24 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     else release();
   };
 
-  /** The recording may not grow any further: what was said so far is transcribed. */
-  const limit = () => {
+  /** Nothing more can be recorded: what was said so far is transcribed. */
+  const cut = (why: DictationCut) => {
     if (stopRequested) return;
-    out.limit();
+    out.cut(why);
     out.phase("transcribing");
     stop();
   };
 
+  const recording = () =>
+    new Blob(chunks, { type: recorder?.mimeType || mimeType || "audio/webm" });
+
   // The recorder failed, or stopped without being asked (the microphone was
   // unplugged, the OS took it): a part-recording is never sent as if the
-  // person had finished; the session ends with a message instead.
+  // person had finished; the session ends with a message instead, which offers
+  // to send what there is.
   const interrupted = () => {
     release();
-    out.fail({ kind: "interrupted" });
+    out.fail({ kind: "interrupted", recording: recorded > 0 && heard ? recording() : null });
   };
 
   void (async () => {
@@ -416,7 +445,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       out.text("");
       return;
     }
-    const mimeType = recordingMimeType();
+    mimeType = recordingMimeType();
     let active: MediaRecorder;
     try {
       active = new MediaRecorder(stream, {
@@ -435,7 +464,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       chunks.push(event.data);
       recorded += event.data.size;
       // A recorder may ignore the bit rate asked for.
-      if (recorded >= MAX_DICTATION_BYTES - SIZE_MARGIN) limit();
+      if (recorded >= MAX_DICTATION_BYTES - SIZE_MARGIN) cut("limit");
     };
     active.onerror = () => {
       if (out.over) return;
@@ -450,14 +479,13 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       }
     };
     active.onstop = () => {
-      const type = active.mimeType || mimeType || "audio/webm";
       release();
       if (out.over) return;
       if (!stopRequested) {
         interrupted();
         return;
       }
-      void transcribe(new Blob(chunks, { type }));
+      void transcribe(recording());
     };
     try {
       active.start(1000);
@@ -469,17 +497,23 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       return;
     }
     out.phase("listening");
-    timer = setTimeout(limit, MAX_RECORDING_MS);
+    timer = setTimeout(() => cut("limit"), MAX_RECORDING_MS);
+    heard = stream.getTracks().some((track) => !track.muted);
     for (const track of stream.getTracks()) {
       track.onmute = () => {
         if (mutedTimer) clearTimeout(mutedTimer);
         mutedTimer = setTimeout(() => {
           if (stopRequested || out.over) return;
+          if (heard) {
+            cut("muted");
+            return;
+          }
           out.fail({ kind: "muted" });
           stop();
         }, MUTED_GRACE_MS);
       };
       track.onunmute = () => {
+        heard = true;
         if (mutedTimer) clearTimeout(mutedTimer);
         mutedTimer = null;
       };

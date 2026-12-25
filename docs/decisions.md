@@ -6701,9 +6701,12 @@ The leftovers are found by executable, so a daemon that holds the port but does 
 skipped, never taken for "none".
 `takeover::decide`:
 
-- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
-  the background once the last turn finishes (polled every 15 s), so a restart never stops a
-  turn; the old daemon is used meanwhile. A missed answer is never taken for idle, at the first
+- a leftover is stopped and this app's own daemon started: at once when it is idle, else in the
+  background once it is (polled every 15 s); the old daemon is used meanwhile. Idle means no turn, no
+  harness install and no terminal whose shell still runs, because only its tab's X ends a terminal
+  (ADR-258); a daemon that does not report one of them is judged by the others. A dev server therefore
+  keeps an old daemon until it is stopped or the app quits, which is better than ending it unasked. An
+  update of a daemon in WSL checks the same before its restart. A missed answer is never taken for idle, at the first
   check or later: only an idle answer, a free port, or four silent checks in a row with the port
   still held (wedged) lets it go ahead. It is done once per launch, so a bundled binary that is itself old
   cannot cause a loop;
@@ -6714,7 +6717,7 @@ skipped, never taken for "none".
 **Rejected:** killing a child's tree by walking descendants after the fact (racy, and the
 launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` after every normal
 run); `PROC_THREAD_ATTRIBUTE_JOB_LIST` (needs an unstable standard-library API); asking before
-replacing a leftover (no turn is ever stopped, so there is nothing to ask); restarting another
+replacing a leftover (nothing running is ever stopped, so there is nothing to ask); restarting another
 install's daemon.
 
 ## ADR-100: Sessions survive a restart; one computer is one device; any app of the account removes devices
@@ -13173,8 +13176,9 @@ parent; what has not loaded yet is left out.
   is refused with their ids. This computer's own name or machine id as `host` means here, and the
   capabilities list it by name.
 - *Worktree reuse.* A follow-up reuses, and finalization removes, a worktree only when git has it
-  registered for the child's repository on its branch at the path rein keeps it; anything else
-  there is refused and left as it is.
+  registered for the child's repository at the path rein keeps it; anything else there is refused
+  and left as it is. The branch does not matter, since a child may switch it. No folder below
+  `subagents/` may be a link or junction: one there leads out, or to another child's checkout.
 - *A follow-up's result* is that run's only: the record keeps the child thread's journal position
   where the run began, and the answer and usage are read after it, an empty answer included.
 - *Descendants.* A finished child's cleanup takes down only its own requests. A remote child that
@@ -19297,7 +19301,8 @@ family shared one price, wrong by up to several times.
    unnoticed. WebSocket servers are not imported, and `skipped` names them.
 6. **List prices match an exact model id,** ignoring only a snapshot date, Claude Code's `[1m]` and a
    Gemini effort suffix. A model its maker's page does not price is unknown. The table cites its
-   pages and date; there is no live feed.
+   pages and date; there is no live feed. A change those pages announce for a later day is a dated row
+   of its own, and a turn costs what held when it ended (days start at 00:00 UTC).
 
 ### Consequences
 
@@ -19335,12 +19340,28 @@ staging.
   merge, both must be the same and no operation may have started; otherwise nothing moves. Two branches
   can name one commit, so the commit alone proves nothing. The merge names the commit that was compared,
   not the tracking ref.
-- **A chosen file is never one somebody else put there.** A staged rename commits both its names, so the
-  app sends the old one along. When a new file has that name by now, or is where a chosen deletion took
-  one away, git would record the new file (`commit --only` reads the disk). The app says so and offers
-  neither Commit nor Generate, and the daemon refuses both, for older apps and for a file that appears in
-  between. Recording such a deletion alone would need an index of rein's own, which the hooks would not
-  see (below). Committing the index, or everything, still works.
+- **Only a chosen file is committed, and the daemon checks the result.** Git reads a chosen path as that
+  file or as everything in a folder of that name, takes it as it is on disk, and gives the place of a
+  file to a folder (or back) by dropping what was there. Rules for each case kept missing one. So after
+  staging, and again before every retry, the daemon asks git what the very commit it is about to make
+  would record (`commit --dry-run`, renames taken apart), and compares that byte for byte with the
+  choice. Anything else refuses the commit, names the path and puts the index back. A choice names
+  files: a folder's name chooses nothing in it.
+  - Generate and its fallback describe only chosen files, by the same comparison of what they read.
+  - The app says early what its lists show, and offers neither Commit nor Generate then: a new file
+    where a chosen rename or deletion took one away, and a file and a folder in each other's place. The
+    daemon refuses untracked files that would come along before it stages anything.
+  - A file and chosen files in the folder that replaced it commit together. Git refuses a path that is a
+    folder by now, so the file is left out of the command: the files in the folder remove it.
+  - The app sends *Include unstaged changes* as it is set, so the daemon knows whether a chosen deletion
+    can also mean the new file there.
+  - **What a hook stages is committed too**, chosen or not, as `git commit --only` does everywhere. A hook
+    is the project's own program, and staging a formatted or generated file is what such hooks do;
+    refusing it afterwards would mean undoing a commit. The dry run runs no hook.
+  - Between the last check and git's own lock another process could still stage a file under a chosen
+    path that turned into a folder in that moment. That is left as it is.
+  - Recording a deletion alone while something new is at its path would need an index of rein's own,
+    which the hooks would not see (below). Committing the index, or everything, still works.
 - **Neither moves files under an agent.** A pull is refused while any turn runs in the checkout, a new
   branch while another thread's does; workspaces are compared by checkout, not by path. A turn that
   starts between the check and the write is not covered.
@@ -19560,6 +19581,10 @@ user agent names no browser, which some sign-in pages refuse.
   Downloads folder, a name made safe (no folder, hidden file, control or text-reordering character, or
   Windows device name) and never one that is taken. The tab's navigation policy is checked again,
   because macOS asks no navigation rule about a link marked `download`, and at most eight run at once.
+  A tab downloads an address once at a time: the engines name a download that ended by its address, and
+  only Windows adds the file, only for one that was saved. Two at once could swap their results, and with
+  them the file **Show in folder** opens. A refused download ends as a failed one of the same address,
+  which is counted, so it is not taken for the one still running.
   The view hears a name and an id, never a path, and `browser_show_download` takes only that id. On a Mac
   the shell sets the quarantine mark itself, so Gatekeeper checks what is opened.
 - **The shell takes keys, not the page.** The view sends the chords it wants (`browser_keys`), resolved
@@ -19628,6 +19653,11 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
 5. **A recording needs the host only at Stop.** Going offline no longer discards it; stopped while still
    offline, it is kept for Try again. Switching threads still discards. The limit is 20 minutes at about
    32 kbit/s, or just under the host's 25 MiB: the provider call still has one 120 s deadline.
+   **Whatever ends a recording early, what was said stays.** A limit, or a microphone muted for more than a
+   second, ends it as Stop does: the words so far are transcribed and a note says why it ended. Only a
+   microphone that was muted all along has nothing to transcribe. A recorder that stopped by itself may
+   have been cut off mid-sentence, so its recording is not sent unasked but kept for Try again. The
+   browser's speech service that fails delivers the words it had.
 6. **Sharing a file goes through the app's cache.** `share_file` takes base64 (Android's IPC is text), builds the
    file name itself in a folder of its own, and hands the sheet that copy. Copies over a day old go at the next
    start. No storage permission; iOS adds `NSPhotoLibraryAddUsageDescription` for Save Image.
@@ -19825,11 +19855,12 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 
 ### Decision
 
-- **The thread records its checkout.** `ThreadMeta::checkout` holds the repository's common git dir, the
-  branch and the commit. It is written when the worktree is made, after every turn, and once more just
-  before a clear removes the folder. It is one nullable column added by `ensure_columns`, which an older
-  daemon ignores (no sqlx migration, ADR-220). A fork or side chat copies it, since it shares the folder.
-  When git fails or runs out of time, the record stays as it was.
+- **The thread records its checkout.** `ThreadMeta::checkout` holds the repository's common git dir,
+  the branch, the commit and where the path led with its links followed. It is written when the
+  worktree is made, after every turn, and once more just before a clear removes the folder. It is one
+  nullable column added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
+  ADR-220). A fork or side chat copies it, since it shares the folder. When git fails or runs out of
+  time, the record stays as it was.
 - **Only worktrees rein made.** A thread opened in a person's own linked worktree has no record and is
   left as it was. A subagent's checkout belongs to its supervisor (ADR-250).
 - **The session start restores it**, before the harness launches, outside every lock and before the
@@ -19842,6 +19873,12 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
     thread recorded, and that record names this path. The branch does not matter, since agents switch.
     The strip, **Restore now** and the session start ask the same question; it is a few small reads, no
     git process, so every status can ask it;
+  - a link or junction at the path is not the worktree, even when it leads to one: that is another
+    thread's folder, or could be. Links above it are fine when the record names the path as written, since
+    a worktrees folder may be one, or move to another disk behind one. When the record names the place
+    they lead to, that must be the place the thread recorded or hold the thread's branch; a link put there
+    later could lead to another checkout. The name of git's record does not decide, because git gives a
+    cleared worktree's name to the next folder called the same;
   - a branch checked out in any other worktree, the main checkout included, or held by a rebase or bisect,
     is refused, and the refusal names where;
   - `git worktree add` never gets `--force`, so git checks the same again.

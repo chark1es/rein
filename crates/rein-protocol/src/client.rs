@@ -2152,9 +2152,11 @@ pub enum ClientRequest {
     /// Stage what was asked and commit it.
     ///
     /// Without `paths` the commit records the index. `include_unstaged` stages
-    /// tracked changes and new files first. With `paths`, only those paths are
+    /// tracked changes and new files first. With `paths`, only those files are
     /// committed (`git commit --only`): other staged work stays staged, and the
-    /// "nothing to commit" answer covers exactly the named paths. A detached
+    /// "nothing to commit" answer covers exactly the named paths. When git
+    /// would record any other file with them, the commit is refused; only what
+    /// a hook stages is added. A detached
     /// `HEAD`, an in-progress rebase, merge or cherry-pick, or an empty index is
     /// refused with a message that names the reason.
     GitCommit {
@@ -2165,7 +2167,8 @@ pub enum ClientRequest {
         /// Stage unstaged changes before committing.
         #[serde(default)]
         include_unstaged: bool,
-        /// Workspace-relative paths to stage; `None` stages everything.
+        /// Workspace-relative files to commit; `None` commits everything. A
+        /// folder's name chooses none of the files in it.
         #[serde(default)]
         paths: Option<Vec<String>>,
         /// The branch and remote the client decided from; the daemon refuses
@@ -2258,7 +2261,8 @@ pub enum ClientRequest {
         /// included. Does not stage anything.
         #[serde(default)]
         include_unstaged: bool,
-        /// Workspace-relative paths the commit would include.
+        /// Workspace-relative files the commit would include, as in
+        /// `GitCommit`.
         #[serde(default)]
         paths: Option<Vec<String>>,
         /// When no model can write the text (generation is off, the thread's

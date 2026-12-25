@@ -30,6 +30,7 @@ import {
 } from "./engine";
 import { insertTranscript } from "./insert";
 import {
+  type DictationCut,
   type DictationFailure,
   type DictationPhase,
   type DictationSession,
@@ -73,9 +74,6 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
   if (failure.kind === "noMicrophone") {
     return pushToast({ variant: "error", title: t("failed"), description: t("noMicrophone") });
   }
-  if (failure.kind === "interrupted") {
-    return pushToast({ variant: "error", title: t("failed"), description: t("interrupted") });
-  }
   if (failure.kind === "muted") {
     return pushToast({ variant: "error", title: t("failed"), description: t("muted") });
   }
@@ -84,6 +82,14 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
   }
   if (failure.kind === "tooLarge") {
     return pushToast({ variant: "error", title: t("failed"), description: t("tooLarge") });
+  }
+  if (failure.kind === "interrupted") {
+    return pushToast({
+      variant: "error",
+      title: t("failed"),
+      description: t(retry ? "interruptedKept" : "interrupted"),
+      ...(retry ? { action: { label: t("tryAgain"), onClick: retry } } : {}),
+    });
   }
   const description =
     failure.kind === "disconnected"
@@ -211,16 +217,15 @@ export function DictationButton({
     (startedScope: string) => ({
       onPhase: setPhase,
       onText: insert,
-      onLimit: () =>
+      onCut: (why: DictationCut) =>
         pushToast({
           variant: "info",
-          title: i18n.t("composer:dictation.limit"),
-          description: i18n.t("composer:dictation.limitHint"),
+          title: i18n.t(`composer:dictation.cut.${why}`),
+          description: i18n.t("composer:dictation.cut.hint"),
         }),
       onFailure: (failure: DictationFailure) => {
         end();
-        const recording =
-          failure.kind === "disconnected" || failure.kind === "host" ? failure.recording : null;
+        const recording = "recording" in failure ? failure.recording : null;
         const id = recording ? keepFailedRecording(recording, startedScope) : null;
         if (id === null) {
           reportFailure(failure);

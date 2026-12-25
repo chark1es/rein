@@ -18,7 +18,7 @@ mod add;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{add_worktree, is_checkout_of};
+pub(crate) use add::{CheckoutAt, add_worktree, checkout_at};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{

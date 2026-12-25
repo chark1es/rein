@@ -27,6 +27,9 @@ pub(crate) struct Target {
     common_dir: PathBuf,
     branch: Option<String>,
     head: Option<String>,
+    /// Where `path` led, and git's record of the checkout, as last recorded.
+    location: Option<PathBuf>,
+    admin: Option<PathBuf>,
 }
 
 impl Target {
@@ -38,12 +41,18 @@ impl Target {
             return None;
         }
         let path = PathBuf::from(&meta.workspace_path);
+        let admin = meta
+            .worktree_identity
+            .as_ref()
+            .map(|identity| PathBuf::from(&identity.git_dir));
         if let Some(checkout) = &meta.checkout {
             return Some(Self {
                 path,
                 common_dir: PathBuf::from(&checkout.common_dir),
                 branch: checkout.branch.clone(),
                 head: checkout.head.clone(),
+                location: checkout.location.as_ref().map(PathBuf::from),
+                admin,
             });
         }
         // A row from before the record: the repository is known, and the
@@ -61,14 +70,51 @@ impl Target {
                 .filter(|branch| !branch.is_empty())
                 .map(str::to_owned),
             head: None,
+            location: None,
+            admin,
         })
     }
 
     /// Whether the thread's checkout is not at its path. Another folder there,
     /// an empty one or another repository's, is not it; another branch is.
+    /// Nor is a link to another checkout, at the path or above it.
     pub(crate) fn is_missing(&self) -> bool {
-        !git::is_checkout_of(&self.path, &self.common_dir)
+        match git::checkout_at(&self.path, &self.common_dir) {
+            None => true,
+            Some(git::CheckoutAt::Exactly) => false,
+            Some(git::CheckoutAt::ThroughLink { location, admin }) => {
+                !self.is_led_to(&location, &admin)
+            }
+        }
     }
+
+    /// Whether the checkout a link above `path` leads to is the thread's: the
+    /// worktrees folder may be a link, and may move behind one.
+    ///
+    /// The record's name alone does not tell once a location is known: git
+    /// gives a removed checkout's name to the next folder called the same.
+    fn is_led_to(&self, location: &Path, admin: &Path) -> bool {
+        if self.location.as_deref() == Some(location) {
+            return true;
+        }
+        if self.location.is_none() && self.admin.as_deref() == Some(admin) {
+            return true;
+        }
+        self.branch.as_ref().is_some_and(|branch| {
+            git::read_head(&admin.join("HEAD")) == git::Head::Branch(branch.clone())
+        })
+    }
+}
+
+/// Which worktree is at `path` now, for whoever writes a thread's files back
+/// only while it is the one the thread recorded. `None` when it is not
+/// `target`, the thread's own: git gives a removed worktree's record name to
+/// another one, so a link there could lead to the same identity.
+pub(crate) fn identity_now(target: Option<&Target>, path: &Path) -> Option<WorktreeIdentity> {
+    if target.is_some_and(Target::is_missing) {
+        return None;
+    }
+    git::linked_identity(path)
 }
 
 /// What is checked out at `path` now, for the thread's record. Blocking.
@@ -99,7 +145,13 @@ pub(crate) fn checked_out(
         branch,
         head,
         common_dir: now.common_dir,
+        location: Some(location_of(path)),
     })
+}
+
+/// Where the checkout at `path` is, for [`ThreadCheckout::location`].
+pub(crate) fn location_of(path: &Path) -> String {
+    git::norm_listed(path).display().to_string()
 }
 
 /// A worktree that is back.
@@ -288,6 +340,7 @@ impl WorktreeCreator {
                     common_dir: target.common_dir.display().to_string(),
                     branch: Some(created.branch),
                     head: None,
+                    location: Some(location_of(&created.path)),
                 }),
                 identity,
                 path: created.path,

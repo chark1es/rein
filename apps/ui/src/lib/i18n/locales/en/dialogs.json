@@ -180,7 +180,7 @@
     "partlyStaged": "partly staged",
     "tooManyToChoose": "Too many changes to choose single files here.",
     "noneChosen": "Choose at least one file to commit.",
-    "replaced": "A new file is at {{path}}, whose old file is staged as renamed or deleted. A commit of chosen files cannot tell the two apart. Check every file, or turn off Include unstaged changes and check every staged file.",
+    "unchosen": "These files cannot be committed without {{path}}: a new file, or a folder, has taken an old file's place there. Check every file, or turn off Include unstaged changes and check every staged file.",
     "takesWhole_one": "{{count, number}} chosen file is partly staged. A commit of chosen files takes all its changes.",
     "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes."
   },

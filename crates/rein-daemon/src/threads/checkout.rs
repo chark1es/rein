@@ -29,16 +29,22 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return;
         };
-        let (path, identity) = {
+        let (target, identity) = {
             let record = handle.lock().await;
             let Some(target) = Target::of(&record.meta) else {
                 return;
             };
-            (target.path, record.meta.worktree_identity.clone())
+            (target, record.meta.worktree_identity.clone())
         };
-        let read = path.clone();
-        let Ok(Some(checkout)) =
-            tokio::task::spawn_blocking(move || checked_out(&read, identity.as_ref())).await
+        let path = target.path.clone();
+        let Ok(Some(checkout)) = tokio::task::spawn_blocking(move || {
+            // Another checkout's branch is not the one to bring back.
+            if target.is_missing() {
+                return None;
+            }
+            checked_out(&target.path, identity.as_ref())
+        })
+        .await
         else {
             return;
         };

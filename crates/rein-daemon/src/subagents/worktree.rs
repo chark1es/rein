@@ -159,6 +159,7 @@ pub fn remove(
     // child's own is dropped, never another worktree's.
     if verified.is_err()
         && gone
+        && contained(&data_dir.join("subagents"), dest).is_ok()
         && let Err(reason) = crate::worktrees::drop_missing_registration(repo, dest, discard)
     {
         tracing::warn!(path = %dest.display(), %reason, "left a subagent's worktree registration in place");
@@ -339,7 +340,8 @@ pub fn worktree_path(data_dir: &Path, subagent_id: &str) -> Result<PathBuf, Stri
 
 /// Checks `path` lies strictly inside `base`: by its parts (only plain
 /// names below `base`, no `..`, root or drive), and, for the part of it
-/// that exists, after links are resolved.
+/// that exists, without a link or junction below `base`: one there leads out,
+/// or to another child's folder. `base` itself may be reached through one.
 pub fn contained(base: &Path, path: &Path) -> Result<(), String> {
     use std::path::Component;
     let outside = || format!("{} is outside {}", path.display(), base.display());
@@ -362,6 +364,15 @@ pub fn contained(base: &Path, path: &Path) -> Result<(), String> {
             let real = std::fs::canonicalize(existing).map_err(|error| error.to_string())?;
             if !real.starts_with(&real_base) {
                 return Err(outside());
+            }
+            if let Ok(below) = existing.strip_prefix(base)
+                && real != real_base.join(below)
+            {
+                return Err(format!(
+                    "{} is a link to {}, not a folder of its own",
+                    existing.display(),
+                    real.display()
+                ));
             }
         }
     }
@@ -769,5 +780,66 @@ mod tests {
         std::fs::create_dir_all(&base).expect("base");
         std::os::unix::fs::symlink(outside.path(), base.join("sa_link")).expect("link");
         assert!(contained(&base, &base.join("sa_link").join("worktree")).is_err());
+    }
+
+    /// A link to another child's checkout, at the folder or above it, is
+    /// never taken for this child's: not reused, not read, not removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_childs_checkout_is_not_the_childs() {
+        use std::os::unix::fs::symlink;
+
+        for above in [false, true] {
+            let repo = repo_with_a_commit();
+            let data = tempfile::tempdir().expect("data");
+            let one = worktree_path(data.path(), ONE).expect("path");
+            let two = worktree_path(data.path(), TWO).expect("path");
+            create(repo.path(), &two, "rein/sa-two").expect("create");
+            if above {
+                symlink(two.parent().unwrap(), one.parent().unwrap()).expect("link");
+            } else {
+                std::fs::create_dir_all(one.parent().unwrap()).expect("folder");
+                symlink(&two, &one).expect("link");
+            }
+
+            worktree_path(data.path(), ONE).expect_err("the path");
+            let reason = verify(data.path(), repo.path(), &one).expect_err("the link");
+            assert!(reason.contains("is a link to"), "{reason}");
+            let settled = settle(data.path(), repo.path(), &one, "rein/sa-one", false, false);
+            assert!(settled.kept.is_some());
+            assert_eq!(settled.on, None);
+            remove(data.path(), repo.path(), &one, "rein/sa-one", true).expect_err("kept");
+            verify(data.path(), repo.path(), &two).expect("the other child's is untouched");
+            assert!(one.symlink_metadata().is_ok());
+
+            // Nor is the other child's record dropped through it.
+            if above {
+                std::fs::remove_dir_all(&two).expect("remove");
+                let _ = remove(data.path(), repo.path(), &one, "rein/sa-one", false);
+                let snapshot = crate::worktrees::git::registrations(repo.path()).expect("list");
+                assert!(
+                    snapshot
+                        .iter()
+                        .any(|entry| entry.branch() == Some("rein/sa-two"))
+                );
+            }
+        }
+    }
+
+    /// The data folder may be reached through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_in_a_linked_data_folder_is_the_childs() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let real = data.path().join("real");
+        std::fs::create_dir(&real).expect("folder");
+        let linked = data.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).expect("link");
+        let dest = worktree_path(&linked, ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        verify(&linked, repo.path(), &dest).expect("the child's");
+        remove(&linked, repo.path(), &dest, "rein/sa-one", false).expect("removed");
+        assert!(!dest.exists());
     }
 }

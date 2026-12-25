@@ -18,6 +18,8 @@
 //!   has no side effects and cannot block or slow the open;
 //! - a push is never forced.
 
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -718,9 +720,15 @@ fn commit_changes_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
-    if let Some(paths) = &paths {
-        refuse_replaced_paths(workspace, paths, include_unstaged, INPUT_TIMEOUT)?;
-    }
+    let chosen = paths;
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, INPUT_TIMEOUT)?;
+            Some(paths)
+        }
+        None => None,
+    };
     let base;
     let mut read_index = None;
     let mut args = vec!["--literal-pathspecs"];
@@ -764,6 +772,10 @@ fn commit_changes_blocking(
         )?);
     }
     let output = merge_batched_diffs(outputs, DiffRecords::HeaderThenPath);
+    if let Some(chosen) = &chosen {
+        let found = diff_records(&output, DiffRecords::HeaderThenPath);
+        refuse_unchosen(chosen, found.into_iter().map(|(path, _)| path))?;
+    }
     let mut changes = Vec::new();
     if let Some(index) = &read_index {
         for record in git::content_changes(workspace, index, &output) {
@@ -791,12 +803,9 @@ fn commit_changes_blocking(
             &["ls-files", "--others", "--exclude-standard", "-z"],
             INPUT_TIMEOUT,
         )?);
-        if let Some(paths) = &paths {
-            untracked.retain(|path| {
-                paths
-                    .iter()
-                    .any(|wanted| path == wanted || path.starts_with(&format!("{wanted}/")))
-            });
+        if let Some(chosen) = &chosen {
+            let chosen: HashSet<&String> = chosen.iter().collect();
+            untracked.retain(|path| chosen.contains(path));
         }
         changes.extend(
             untracked
@@ -1036,9 +1045,23 @@ fn git_write_input(
     args: &[&str],
     input: Option<&[u8]>,
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
-    mut recheck: impl FnMut() -> Result<(), GitActionError>,
+    recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
+    let output = git_write_output(workspace, args, input, retry_on, recheck, budget)?;
+    git::into_text(output).map_err(GitActionError::Git)
+}
+
+/// [`git_write_input`] with git's own exit status and output, whatever they
+/// are; only a held lock is an error.
+fn git_write_output(
+    workspace: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
+    mut recheck: impl FnMut() -> Result<(), GitActionError>,
+    budget: &CommitBudget,
+) -> Result<git::RawOutput, GitActionError> {
     let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
         // Checked again before every run: a recheck may have used up the
@@ -1067,7 +1090,7 @@ fn git_write_input(
     if let Some(lock) = retry_on(&output).or_else(|| git::died_on_lock(&output)) {
         return Err(locked_error(lock));
     }
-    git::into_text(output).map_err(GitActionError::Git)
+    Ok(output)
 }
 
 fn locked_error(lock: git::HeldLock) -> GitActionError {
@@ -1748,12 +1771,17 @@ pub(crate) fn commit_blocking(
             "the workspace has a detached HEAD; check out a branch before committing".into(),
         ));
     }
-    let paths = paths
+    let chosen = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
-    if let Some(paths) = &paths {
-        refuse_replaced_paths(workspace, paths, include_unstaged, budget.read()?)?;
-    }
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, budget.read()?)?;
+            Some(paths)
+        }
+        None => None,
+    };
     // What a rerun after a held lock must still find (ADR-194).
     let target = commit_target(workspace, &budget)?;
 
@@ -1776,6 +1804,7 @@ pub(crate) fn commit_blocking(
         workspace,
         message,
         include_unstaged,
+        chosen: chosen.as_deref(),
         paths: paths.as_deref(),
         route,
         target: &target,
@@ -1851,6 +1880,8 @@ struct CommitPlan<'a> {
     message: &'a str,
     include_unstaged: bool,
     /// The validated selection; `None` commits the index.
+    chosen: Option<&'a [String]>,
+    /// The selection as git is asked for it ([`selection_pathspecs`]).
     paths: Option<&'a [String]>,
     /// How the selection reaches git; `Some` with `paths`.
     route: Option<SelectionRoute>,
@@ -1907,6 +1938,7 @@ fn stage_and_commit(
         workspace,
         message,
         include_unstaged,
+        chosen,
         paths,
         route,
         target,
@@ -2078,12 +2110,25 @@ fn stage_and_commit(
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
+    // Whatever the paths matched, only a chosen file is committed.
+    let only_chosen = || match chosen {
+        Some(chosen) => {
+            let recorded =
+                would_commit(workspace, &args, input.as_deref(), &index, &recheck, budget)?;
+            refuse_unchosen(chosen, recorded.iter().map(Vec::as_slice))
+        }
+        None => Ok(()),
+    };
+    only_chosen()?;
     if let Err(error) = git_write_input(
         workspace,
         &args,
         input.as_deref(),
         |output| git::died_on_index_lock(output, &index),
-        recheck,
+        || {
+            recheck()?;
+            only_chosen()
+        },
         budget,
     ) {
         let GitActionError::Git(message) = error else {
@@ -2097,6 +2142,135 @@ fn stage_and_commit(
     Ok(())
 }
 
+/// The selection as the pathspecs git gets. A pathspec that names a folder
+/// takes everything in it, so a chosen file that a folder has replaced is left
+/// out when chosen files are in that folder: committing them removes the file
+/// anyway, and `git commit --only` refuses a path that is a folder.
+fn selection_pathspecs(workspace: &Path, chosen: &[String]) -> Vec<String> {
+    let names: BTreeSet<&str> = chosen.iter().map(String::as_str).collect();
+    chosen
+        .iter()
+        .filter(|path| {
+            let folder = format!("{}/", path.trim_end_matches('/'));
+            let replaced = names
+                .range::<str, _>((Bound::Excluded(folder.as_str()), Bound::<&str>::Unbounded))
+                .next()
+                .is_some_and(|next| next.starts_with(&folder))
+                && workspace
+                    .join(path)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir());
+            !replaced
+        })
+        .cloned()
+        .collect()
+}
+
+/// Refuses `found`, the paths a commit of the chosen files records or a
+/// message about them describes, when one of them was not chosen.
+///
+/// A choice names files, one by one. Git reads a path as that file or as
+/// everything under a folder of that name, and gives the place of a file to a
+/// folder (or the other way round) by dropping what was there. So the result
+/// is compared, whatever led to it. A nested repository is listed as `name/`
+/// and recorded as `name`.
+fn refuse_unchosen<'a>(
+    chosen: &[String],
+    found: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), GitActionError> {
+    let chosen: HashSet<&[u8]> = chosen
+        .iter()
+        .map(|path| path.trim_end_matches('/').as_bytes())
+        .collect();
+    match found.into_iter().find(|path| !chosen.contains(path)) {
+        Some(path) => Err(unchosen_error(&String::from_utf8_lossy(path))),
+        None => Ok(()),
+    }
+}
+
+fn unchosen_error(path: &str) -> GitActionError {
+    GitActionError::Conflict(format!(
+        "the chosen files cannot be committed without {path}, which is not one of them (a file and a folder may have taken each other's place there). Choose it too, or commit everything"
+    ))
+}
+
+/// The paths `commit`, a whole `git commit` command line, would record,
+/// relative to `workspace`. Git answers itself (`--dry-run`), with the index it
+/// would commit and without running a hook.
+///
+/// What a `pre-commit` hook stages is not in it, and is committed: that is
+/// what such a hook is for, and git does the same everywhere.
+fn would_commit(
+    workspace: &Path,
+    commit: &[&str],
+    input: Option<&[u8]>,
+    index: &Path,
+    recheck: impl FnMut() -> Result<(), GitActionError>,
+    budget: &CommitBudget,
+) -> Result<Vec<Vec<u8>>, GitActionError> {
+    // Both sides of a rename are named, each by itself.
+    let mut args = vec!["-c", "status.renames=false", "-c", "diff.renames=false"];
+    for arg in commit {
+        args.push(*arg);
+        if *arg == "commit" && !args.contains(&"--dry-run") {
+            args.extend(["--dry-run", "--porcelain", "-z", "--untracked-files=no"]);
+        }
+    }
+    let output = git_write_output(
+        workspace,
+        &args,
+        input,
+        |output| git::died_on_index_lock(output, index),
+        recheck,
+        budget,
+    )?;
+    // Exit 1 says that there is nothing to commit.
+    if !matches!(output.0.code(), Some(0 | 1)) {
+        return Err(
+            git::into_text(output).map_or_else(GitActionError::Git, |_| {
+                GitActionError::Git("git could not say what it would commit".into())
+            }),
+        );
+    }
+    let mut prefix =
+        git::run_bytes_with_timeout(workspace, ["rev-parse", "--show-prefix"], budget.read()?)
+            .map_err(|error| budget.read_error(error))?;
+    if prefix.last() == Some(&b'\n') {
+        prefix.pop();
+    }
+    Ok(porcelain_staged(&output.1)
+        .into_iter()
+        // A path outside the workspace keeps its full name: no chosen path
+        // starts with a slash.
+        .map(|path| match path.strip_prefix(prefix.as_slice()) {
+            Some(inside) => inside.to_vec(),
+            None => [b"/".as_slice(), path].concat(),
+        })
+        .collect())
+}
+
+/// The paths `git status --porcelain -z` lists as staged.
+fn porcelain_staged(output: &[u8]) -> Vec<&[u8]> {
+    let mut staged = Vec::new();
+    let mut records = output.split(|byte| *byte == 0);
+    while let Some(record) = records.next() {
+        // `XY <path>`; `X` is the index against `HEAD`.
+        let (Some(state), Some(path)) = (record.first(), record.get(3..)) else {
+            continue;
+        };
+        if !matches!(state, b' ' | b'?' | b'!') {
+            staged.push(path);
+        }
+        // The old name follows, should git report a rename all the same.
+        if record[..2].iter().any(|state| matches!(state, b'R' | b'C'))
+            && let Some(old) = records.next()
+        {
+            staged.push(old);
+        }
+    }
+    staged
+}
+
 /// Refuses chosen files among which one is staged as gone while something new
 /// is at its path. Git takes a chosen path as it is on disk, so the commit
 /// would record the new file instead of the staged deletion.
@@ -2104,7 +2278,11 @@ fn stage_and_commit(
 /// The old name of a staged rename comes along with the new one (the app adds
 /// it), so it is no choice of the file that has that name now. A plain
 /// deletion is only named by who chose the path: with `include_unstaged` that
-/// means the new file.
+/// means the new file. A folder in the place of a chosen file is never meant:
+/// its files are listed, and chosen, by themselves.
+///
+/// This is the early answer, before anything is staged or read for a model;
+/// [`would_commit`] has the last word on a commit.
 fn refuse_replaced_paths(
     workspace: &Path,
     paths: &[String],
@@ -2140,6 +2318,24 @@ fn refuse_replaced_paths(
             && paths.contains(&path)
         {
             gone.push(path);
+        }
+    }
+    if include_unstaged {
+        let chosen: HashSet<&String> = paths.iter().collect();
+        for batch in path_batches(Some(paths)).into_iter().flatten() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(batch.iter().map(String::as_str));
+            let found = nul_paths(git_bytes(workspace, &args, limit)?);
+            if let Some(path) = found.iter().find(|path| !chosen.contains(path)) {
+                return Err(unchosen_error(path));
+            }
         }
     }
     if gone.is_empty() {
@@ -3892,9 +4088,15 @@ fn commit_input_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
-    if let Some(paths) = &paths {
-        refuse_replaced_paths(workspace, paths, include_unstaged, INPUT_TIMEOUT)?;
-    }
+    let chosen = paths;
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, INPUT_TIMEOUT)?;
+            Some(paths)
+        }
+        None => None,
+    };
     let mut args = vec!["--literal-pathspecs"];
     // A named path is committed with `--only`, which records its working-tree
     // content whether or not it was staged. Describe that, not just the index.
@@ -3946,7 +4148,12 @@ fn commit_input_blocking(
         );
     }
     // Each file once, in git's order, before anything is counted or planned.
-    let plan = plan_diff(&merge_batched_diffs(numstat_outputs, DiffRecords::Numstat));
+    let numstat = merge_batched_diffs(numstat_outputs, DiffRecords::Numstat);
+    if let Some(chosen) = &chosen {
+        let found = diff_records(&numstat, DiffRecords::Numstat);
+        refuse_unchosen(chosen, found.into_iter().map(|(path, _)| path))?;
+    }
+    let plan = plan_diff(&numstat);
     let diff = if plan.read.is_empty() {
         String::new()
     } else {
@@ -4004,12 +4211,9 @@ fn commit_input_blocking(
             &["ls-files", "--others", "--exclude-standard", "-z"],
             INPUT_TIMEOUT,
         )?);
-        if let Some(paths) = &paths {
-            untracked.retain(|path| {
-                paths
-                    .iter()
-                    .any(|wanted| path == wanted || path.starts_with(&format!("{wanted}/")))
-            });
+        if let Some(chosen) = &chosen {
+            let chosen: HashSet<&String> = chosen.iter().collect();
+            untracked.retain(|path| chosen.contains(path));
         }
         if !untracked.is_empty() {
             diff.push_str("\n\nUntracked files (names only):\n");

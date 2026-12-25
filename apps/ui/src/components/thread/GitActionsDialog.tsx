@@ -180,8 +180,6 @@ export function GitActionsDialog({
     ? commitSelection(status, includeUnstaged, draft.excluded)
     : null;
   const paths = selection?.paths ?? null;
-  // New files among chosen paths are only added with this on.
-  const stageAll = includeUnstaged || paths !== null;
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -216,7 +214,7 @@ export function GitActionsDialog({
     setError(null);
     setGenerationOff(false);
     try {
-      const generated = await api.generateCommitMessage(threadId, stageAll, paths);
+      const generated = await api.generateCommitMessage(threadId, includeUnstaged, paths);
       if (generated) write(generated);
       // Off never touches what the person typed; it only says why nothing
       // was written.
@@ -233,7 +231,7 @@ export function GitActionsDialog({
     setBusy("commit");
     setError(null);
     try {
-      const result = await api.commit(threadId, message, stageAll, paths);
+      const result = await api.commit(threadId, message, includeUnstaged, paths);
       setStatus(result.status);
       clearCommitDraft(threadId);
       pushToast({
@@ -273,7 +271,7 @@ export function GitActionsDialog({
     setBusy("both");
     setError(null);
     try {
-      const committed = await api.commit(threadId, message, stageAll, paths);
+      const committed = await api.commit(threadId, message, includeUnstaged, paths);
       setStatus(committed.status);
       clearCommitDraft(threadId);
       pushToast({
@@ -298,17 +296,17 @@ export function GitActionsDialog({
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
   const canPush = busy === null && !loading && !detached && branch !== null;
-  const replaced = selection?.replaced ?? null;
+  const unchosen = selection?.unchosen ?? null;
   const canCommit =
     message.trim().length > 0 &&
     busy === null &&
     !loading &&
     !detached &&
     !selection?.none &&
-    replaced === null;
+    unchosen === null;
   const runChain = () => {
     dropCommitMessage(threadId);
-    chain?.run(message.trim(), stageAll, paths);
+    chain?.run(message.trim(), includeUnstaged, paths);
   };
 
   const choice = (offered: boolean) =>
@@ -430,9 +428,9 @@ export function GitActionsDialog({
                 </div>
                 {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
                 {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
-                {replaced !== null ? (
+                {unchosen !== null ? (
                   <p className="q-git-note" role="status">
-                    {t("git.replaced", { path: replaced })}
+                    {t("git.unchosen", { path: unchosen })}
                   </p>
                 ) : null}
                 {selection && selection.whole.length > 0 ? (
@@ -450,7 +448,7 @@ export function GitActionsDialog({
                   type="button"
                   className="q-btn ghost"
                   onClick={() => void generate()}
-                  disabled={generating || loading || busy !== null || replaced !== null}
+                  disabled={generating || loading || busy !== null || unchosen !== null}
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   {generating ? t("git.generating") : t("git.generate")}

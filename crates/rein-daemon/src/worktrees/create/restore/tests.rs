@@ -64,6 +64,8 @@ impl Fixture {
                 common_dir: PathBuf::from(checkout.common_dir),
                 branch: checkout.branch,
                 head: checkout.head,
+                location: checkout.location.map(PathBuf::from),
+                admin: None,
             },
             repo,
             data,
@@ -367,4 +369,36 @@ async fn threads_that_share_a_folder_restore_it_once() {
     assert_eq!(restored[0].checkout.branch.as_deref(), Some("feat/x"));
     assert_eq!(creator.missing(fixture.target.clone()).await, None);
     fixture.assert_back();
+}
+
+/// Git gives a cleared worktree's record name to the next one of the same
+/// folder name, so a link at the old path shows the very identity the thread
+/// recorded. Its files are still another worktree's, never to be rewound.
+#[cfg(unix)]
+#[test]
+fn a_link_with_the_recorded_identity_is_not_the_threads_worktree() {
+    let fixture = Fixture::new();
+    let path = &fixture.target.path;
+    let recorded = git::linked_identity(path).expect("identity");
+    assert_eq!(
+        identity_now(Some(&fixture.target), path).as_ref(),
+        Some(&recorded)
+    );
+    fixture.clear();
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let other = elsewhere.path().join(path.file_name().expect("name"));
+    run(
+        fixture.repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().expect("path"),
+        ],
+    );
+    std::os::unix::fs::symlink(&other, path).expect("link");
+    assert_eq!(git::linked_identity(path).as_ref(), Some(&recorded));
+    assert_eq!(identity_now(Some(&fixture.target), path), None);
 }

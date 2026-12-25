@@ -50,7 +50,13 @@ const mock = vi.hoisted(() => {
     }>,
     phone: false,
     /** What the editor surface was last drawn with. */
-    editor: null as { path: string; revealLine: number | null | undefined } | null,
+    editor: null as {
+      path: string;
+      revealLine: number | null | undefined;
+      type?: (content: string) => void;
+    } | null,
+    /** The next save finds this on disk instead of what the tab was read from. */
+    conflict: null as string | null,
     /** Makes the commit list empty, as a branch with nothing beyond its base. */
     emptyCommits: false,
     /** Adds a file the reopened Branch list should notice. */
@@ -141,6 +147,27 @@ vi.mock("@/lib/store/appStore", async () => {
               type: "fs_branches",
               branches: { branches: ["main", "release"], default_base: "main" },
             };
+          case "fs_write": {
+            const theirs = mock.conflict;
+            mock.conflict = null;
+            return {
+              type: "fs_written",
+              result: {
+                path: request.path ?? "",
+                etag: "etag-written",
+                size_bytes: 1,
+                modified_at: null,
+                conflict:
+                  theirs === null
+                    ? null
+                    : {
+                        expected_etag: "etag-a.ts",
+                        current_etag: "etag-theirs",
+                        current_content: theirs,
+                      },
+              },
+            };
+          }
           case "fs_search":
             return { type: "fs_search_started", search_id: "search-1" };
           case "fs_search_cancel":
@@ -183,8 +210,12 @@ vi.mock("@/features/terminal/TerminalPanel", () => ({
   ),
 }));
 vi.mock("./CodeEditor", () => ({
-  CodeEditor: (props: { path: string; revealLine?: number | null }) => {
-    mock.editor = { path: props.path, revealLine: props.revealLine };
+  CodeEditor: (props: {
+    path: string;
+    revealLine?: number | null;
+    onChange: (content: string) => void;
+  }) => {
+    mock.editor = { path: props.path, revealLine: props.revealLine, type: props.onChange };
     return null;
   },
 }));
@@ -516,6 +547,7 @@ beforeEach(() => {
   mock.requests = [];
   mock.phone = false;
   mock.editor = null;
+  mock.conflict = null;
   mock.state.ui.pendingIdePath = null;
   mock.state.ui.pendingIdeLine = null;
   mock.emptyCommits = false;
@@ -562,6 +594,34 @@ describe("the terminal panel", () => {
   });
 });
 
+describe("Save and close", () => {
+  const dialog = () => screen.queryByRole("dialog", { name: "Save a.ts before closing?" });
+
+  /** Types into a.ts, closes its tab and chooses Save and close. */
+  async function saveAndClose() {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    act(() => mock.editor?.type?.("mine\n"));
+    fireEvent.click(screen.getByRole("button", { name: "Close a.ts" }));
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Save and close" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+  }
+
+  it("closes the tab once the text is on disk", async () => {
+    await saveAndClose();
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull());
+  });
+
+  it("keeps the tab and asks about the conflict when the save was refused", async () => {
+    mock.conflict = "theirs\n";
+    await saveAndClose();
+    expect(await screen.findByRole("dialog", { name: "a.ts changed on disk." })).toBeTruthy();
+    // Its name says that it is unsaved as well.
+    expect(screen.getByRole("tab", { name: /^a\.ts/, hidden: true })).toBeTruthy();
+  });
+});
+
 describe("the new-device card's room", () => {
   it("marks the editor bar and its tabs on the root, and clears them on unmount", async () => {
     // The card floats under them: quiet.css reads these attributes instead
@@ -592,11 +652,11 @@ describe("a file reference opened before the workspace is ready (ADR-128)", () =
       mock.notify();
     });
     await waitFor(() => expect(screen.getByRole("tab", { name: "b.ts" })).toBeTruthy());
-    await waitFor(() => expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 }));
+    await waitFor(() => expect(mock.editor).toMatchObject({ path: "b.ts", revealLine: 7 }));
     // Let the workspace listing and any auto-open finish.
     await waitFor(() => expect(mock.requests.some((r) => r.type === "fs_list")).toBe(true));
     for (let tick = 0; tick < 5; tick += 1) await settle();
-    expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 });
+    expect(mock.editor).toMatchObject({ path: "b.ts", revealLine: 7 });
     expect(mock.state.ui.ideActivePath).toBe("b.ts");
     expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull();
     expect(mock.state.ui.pendingIdePath).toBeNull();

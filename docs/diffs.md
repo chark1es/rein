@@ -229,6 +229,9 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   **Reload** and **Keep mine**.
 - Saving twice quickly saves twice: the second save waits for the first and is based on it, so it is
   never a conflict with yourself.
+- A file counts as unsaved until the computer confirms the save. **Save and close** closes the tab only
+  then: after a conflict or a failed save it stays open with your text, and a conflict's **mine** is
+  everything you typed, also after you pressed save.
 - `⌘F` (`Ctrl+F`) finds in the file, and replaces: `↵` or `F3` goes to the next match, `⇧↵` or `⇧F3`
   to the previous one, `Esc` closes. The panel and its text stay when you switch tabs or an agent
   changes the file. `⌘⇧F` searches the whole workspace.

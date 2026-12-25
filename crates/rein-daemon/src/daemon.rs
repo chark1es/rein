@@ -2359,6 +2359,7 @@ async fn proxy_usage_ingest_loop(
                         let model = call.model.clone().unwrap_or_default();
                         let estimate = meter.prices().estimate(
                             &model,
+                            call.completed_at(),
                             call.output_tokens
                                 .saturating_mul(rein_meter::PROXY_INPUT_PER_OUTPUT),
                             call.output_tokens,

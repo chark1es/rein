@@ -50,7 +50,7 @@
     "saving": "Guardando {{name}}…",
     "saved": "{{name}} se guardó en Descargas.",
     "failed": "{{name}} no terminó de descargarse.",
-    "refused": "{{name}} no se guardó. Una página no puede descargar desde una dirección que esta pestaña no puede abrir, ni más de 8 archivos a la vez.",
+    "refused": "{{name}} no se guardó. Una página no puede descargar desde una dirección que esta pestaña no puede abrir o de la que aún está descargando, ni más de 8 archivos a la vez.",
     "refusedAgent": "La página intentó descargar {{name}}. Las pestañas de los agentes no guardan archivos.",
     "show": "Mostrar en la carpeta"
   },

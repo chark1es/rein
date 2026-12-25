@@ -259,7 +259,7 @@ describe("GitActionsDialog", () => {
     expect(button("Commit").disabled).toBe(false);
 
     fireEvent.click(box("Untracked", "src/old.ts"));
-    expect(screen.getByText(/A new file is at src\/old.ts/)).toBeTruthy();
+    expect(screen.getByText(/cannot be committed without src\/old.ts/)).toBeTruthy();
     for (const name of ["Commit", "Commit & push", "Generate"]) {
       expect(button(name).disabled).toBe(true);
     }

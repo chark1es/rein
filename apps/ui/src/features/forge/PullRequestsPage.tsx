@@ -1417,7 +1417,7 @@ function PrDetail({
             }
           : current,
       );
-      drafts.write(body, thread.thread_id);
+      drafts.restore(body, thread.thread_id);
       pushToast({
         title: t("toast.replyFailed"),
         description: cause instanceof Error ? cause.message : String(cause),
@@ -1461,7 +1461,7 @@ function PrDetail({
       setComments((current) =>
         current ? { ...current, comments: removeComment(current.comments, temporaryId) } : current,
       );
-      drafts.write(body);
+      drafts.restore(body);
       pushToast({
         title: t("toast.commentFailed"),
         description: cause instanceof Error ? cause.message : String(cause),

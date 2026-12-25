@@ -42,8 +42,9 @@ All notable changes to rein are recorded here. The format follows
   git menu or come back to the window, so "behind" is current. That check never changes what an agent's
   `git push --force-with-lease` compares with.
 - **Choose which files to commit.** Each file in the Commit, push and PR panel has a checkbox, and
-  Generate describes only the files you keep. If a new file sits where a renamed or deleted one was, rein
-  says so instead of committing it unasked.
+  Generate describes only the files you keep. rein checks what git is about to record: if a file you left
+  out would come along, for example because a folder took a deleted file's place, it names the file and
+  commits nothing. Files your own hooks stage are still committed.
 - **Find any file by name.** `@` in the composer and the filter in the Files tab (`⌘P`) now look
   through the whole workspace, however deep, instead of the first 3,000 files or the folders you had
   open. Needs this version on the computer the files are on.
@@ -104,7 +105,8 @@ All notable changes to rein are recorded here. The format follows
 - **The thread history grows more slowly.** A finished tool call no longer keeps several copies of its
   input, and an agent that repeats the same report writes it once.
 - **Cost estimates use current list prices.** Prices for Claude, GPT and Gemini models come from each
-  maker's price page as of 25 December 2026. A model without a published price now shows no
+  maker's price page as of 25 December 2026. Changes those pages announce apply from their day on:
+  Gemini 3.8 Flash costs half until 1 January 2027. A model without a published price now shows no
   estimate instead of a similar model's price. You can set your own under Usage → Prices.
 - **OpenCode's Full access no longer stops to ask.** It now allows every action your `opencode.json`
   does not deny. What you deny there, for all agents or for one, is refused in every mode, also
@@ -155,8 +157,9 @@ All notable changes to rein are recorded here. The format follows
 - **An unsaved edit of a queued message opens again** after you visit another thread or reload. If the
   message is gone and you have a draft, the edit is stashed.
 - **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
-- **Dictation explains silence.** It says when nothing was heard or the microphone is muted, keeps the
-  screen on, and no longer throws a recording away when the connection drops.
+- **Dictation explains silence, and keeps what you said.** It says when nothing was heard or the
+  microphone is muted, and keeps the screen on. When the microphone is muted partway, the words before
+  that are transcribed. When it is unplugged or the connection drops, the recording is kept for Try again.
 - **Find in thread marks matches in coloured code** and across bold or linked words.
 - **Wide tables scroll** instead of breaking words into slivers.
 - **The phone keyboard no longer capitalizes or corrects** commands, paths, names and searches.
@@ -182,6 +185,9 @@ All notable changes to rein are recorded here. The format follows
 - **Agents find your tools after a slow login shell.** A shell that takes more than five seconds after a
   boot is asked again, and rein uses its last answer meanwhile. A terminal you opened in the meantime
   keeps running.
+- **Replacing an old daemon no longer ends your terminals.** After a crash or an update, the app waited
+  for turns before it replaced the daemon left running, but not for a dev server in a terminal. It now
+  waits for terminals too, also for a daemon in WSL.
 - **A steer that comes back after its turn ended starts the next turn** instead of waiting for you to send
   something else. One the agent may have read says **May have been delivered** and is not sent again.
 - **Switches, ticks and the selected thread are visible in Windows contrast themes.**
@@ -199,7 +205,8 @@ All notable changes to rein are recorded here. The format follows
 - **Gitea and Forgejo:** drafts no longer read as having conflicts, inline comments keep their own
   file, line and side, resolved ones show as resolved, and a failed read no longer brings back old
   comments as new.
-- **A half-written pull request or issue comment stays** when you look at something else. Saving an
+- **A half-written pull request or issue comment stays** when you look at something else, and so does
+  text you type while the last comment is being posted. Saving an
   issue's title no longer discards an unsaved description.
 - **GitHub issue lists are no longer nearly empty** in repositories with many pull requests.
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
@@ -222,6 +229,9 @@ All notable changes to rein are recorded here. The format follows
   read the agent's change was lost and could not be undone. Changed files also no longer jump in
   front of the tab you are reading.
 - **Saving a file twice quickly no longer reports a conflict with your own save.**
+- **Save and close keeps the tab when the save did not go through.** After a conflict or a failed save the
+  tab closed anyway and your last edit was gone. A file now also counts as unsaved until your computer
+  confirms the save, and resolving a conflict covers everything you typed.
 - **A file or folder read for one workspace no longer lands in another** when you switch threads while
   it loads.
 - **Project search no longer hangs on some non-English text.** Results also show the match when it is

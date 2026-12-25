@@ -44,6 +44,8 @@ const state = vi.hoisted(() => ({
   holds: [] as Array<{ type: string; promise: Promise<void> }>,
   /** The next request of this type fails after being recorded. */
   fail: null as { type: string; error: Error } | null,
+  /** The next writes each find this text on disk instead of what they were based on. */
+  conflicts: [] as string[],
   /** A file's text on disk, when a test needs more than `<path>\n`. */
   files: {} as Record<string, string>,
   /** Daemon events the hook listens to. */
@@ -108,6 +110,24 @@ vi.mock("@/lib/store/appStore", () => ({
         case "fs_search_cancel":
           return { type: "ack" };
         case "fs_write":
+          if (state.conflicts.length > 0) {
+            const theirs = state.conflicts.shift() as string;
+            state.files[request.path ?? ""] = theirs;
+            return {
+              type: "fs_written",
+              result: {
+                path: request.path ?? "",
+                etag: "",
+                size_bytes: 0,
+                modified_at: null,
+                conflict: {
+                  expected_etag: request.base_etag ?? null,
+                  current_etag: `etag-theirs-${theirs}`,
+                  current_content: theirs,
+                },
+              },
+            };
+          }
           state.files[request.path ?? ""] = request.content ?? "";
           return {
             type: "fs_written",
@@ -319,6 +339,7 @@ beforeEach(() => {
   state.requests = [];
   state.holds = [];
   state.fail = null;
+  state.conflicts = [];
   state.files = {};
   state.listeners = [];
   state.branches = { branches: ["main", "feature"], default_base: "main" };
@@ -1660,8 +1681,8 @@ describe("watcher batches and searches (ADR-209)", () => {
     await openA("one\n");
     await act(async () => latest?.setTabContent("a.ts", "two\n"));
     const release = holdNext("fs_write");
-    let first: Promise<void> | undefined;
-    let second: Promise<void> | undefined;
+    let first: Promise<boolean> | undefined;
+    let second: Promise<boolean> | undefined;
     await act(async () => {
       first = latest?.saveTab("a.ts");
     });
@@ -1690,7 +1711,7 @@ describe("watcher batches and searches (ADR-209)", () => {
     const release = holdNext("fs_write");
     failNext("fs_write");
     let first: Promise<unknown> | undefined;
-    let second: Promise<void> | undefined;
+    let second: Promise<boolean> | undefined;
     await act(async () => {
       first = latest?.saveTab("a.ts").catch((error: unknown) => error);
     });
@@ -1709,6 +1730,164 @@ describe("watcher batches and searches (ADR-209)", () => {
         .map((request) => request.base_etag),
     ).toEqual(["etag-a.ts", "etag-a.ts"]);
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+
+  describe("a save that is not confirmed", () => {
+    const content = () => tab("a.ts")?.content;
+    const dirty = () => isDirtyTab(tab("a.ts") ?? null);
+
+    /** Types `text`, and starts a save of it that waits for the returned release. */
+    async function saveHeld(text: string): Promise<{
+      release: () => void;
+      saved: Promise<unknown>;
+    }> {
+      await act(async () => latest?.setTabContent("a.ts", text));
+      const release = holdNext("fs_write");
+      let saved: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        saved = (latest?.saveTab("a.ts") ?? saved).catch((error: unknown) => error);
+      });
+      return { release, saved };
+    }
+
+    it("closes a tab only once its latest text is on disk", async () => {
+      await openA("one\n");
+      await act(async () => latest?.setTabContent("a.ts", "two\n"));
+      let closed: boolean | undefined;
+      await act(async () => {
+        closed = await latest?.saveAndCloseTab("a.ts");
+      });
+      expect(closed).toBe(true);
+      expect(tab("a.ts")).toBeUndefined();
+      expect(state.files["a.ts"]).toBe("two\n");
+    });
+
+    it("keeps the latest text when the save before it meets a conflict", async () => {
+      await openA("one\n");
+      state.conflicts = ["theirs\n"];
+      const { release, saved } = await saveHeld("two\n");
+      await act(async () => latest?.setTabContent("a.ts", "three\n"));
+      let closed: Promise<boolean> | undefined;
+      await act(async () => {
+        closed = latest?.saveAndCloseTab("a.ts");
+      });
+      await releaseHold(release);
+      expect(await saved).toBe(false);
+      expect(await closed).toBe(false);
+      expect(content()).toBe("three\n");
+      expect(dirty()).toBe(true);
+      // The person decides about all they typed, not about the older save.
+      expect(latest?.state.conflict).toMatchObject({ mine: "three\n", theirs: "theirs\n" });
+      await act(async () => latest?.resolveConflictKeepMine());
+      expect(state.files["a.ts"]).toBe("three\n");
+      expect(latest?.state.conflict).toBeNull();
+      expect(dirty()).toBe(false);
+    });
+
+    it("asks again when the file changed once more before Keep mine", async () => {
+      await openA("one\n");
+      state.conflicts = ["theirs\n", "theirs again\n"];
+      await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+      await act(async () => {
+        expect(await latest?.saveTab("a.ts")).toBe(false);
+      });
+      await act(async () => latest?.resolveConflictKeepMine());
+      expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "theirs again\n" });
+      expect(dirty()).toBe(true);
+      await act(async () => latest?.resolveConflictKeepMine());
+      expect(state.files["a.ts"]).toBe("mine\n");
+      expect(dirty()).toBe(false);
+    });
+
+    it("leaves the tab open when the save fails", async () => {
+      await openA("one\n");
+      await act(async () => latest?.setTabContent("a.ts", "two\n"));
+      failNext("fs_write");
+      await act(async () => {
+        await expect(latest?.saveAndCloseTab("a.ts")).rejects.toThrow("offline");
+      });
+      expect(content()).toBe("two\n");
+      expect(dirty()).toBe(true);
+    });
+
+    it("counts as unsaved until the answer is there", async () => {
+      await openA("one\n");
+      failNext("fs_write");
+      const { release, saved } = await saveHeld("two\n");
+      expect(dirty()).toBe(true);
+      // Closing now asks, instead of dropping text that may never land.
+      let asked: unknown;
+      await act(async () => {
+        asked = latest?.requestClose("a.ts");
+      });
+      expect(asked).toMatchObject({ dirty: true });
+      await releaseHold(release);
+      expect(await saved).toBeInstanceOf(Error);
+      expect(content()).toBe("two\n");
+      expect(dirty()).toBe(true);
+    });
+
+    it("does not write the same text twice", async () => {
+      await openA("one\n");
+      const { release, saved } = await saveHeld("two\n");
+      let closed: Promise<boolean> | undefined;
+      await act(async () => {
+        closed = latest?.saveAndCloseTab("a.ts");
+      });
+      await releaseHold(release);
+      expect(await saved).toBe(true);
+      expect(await closed).toBe(true);
+      expect(state.requests.filter((request) => request.type === "fs_write")).toHaveLength(1);
+      expect(tab("a.ts")).toBeUndefined();
+    });
+
+    it("stays open when something was typed after the save was asked for", async () => {
+      await openA("one\n");
+      await act(async () => latest?.setTabContent("a.ts", "two\n"));
+      const release = holdNext("fs_write");
+      let closed: Promise<boolean> | undefined;
+      await act(async () => {
+        closed = latest?.saveAndCloseTab("a.ts");
+      });
+      await act(async () => latest?.setTabContent("a.ts", "three\n"));
+      await releaseHold(release);
+      expect(await closed).toBe(true);
+      expect(content()).toBe("three\n");
+      expect(dirty()).toBe(true);
+    });
+
+    it("answers in the workspace it was asked in", async () => {
+      const home = workspace.path;
+      await openBoth();
+      await act(async () => latest?.setTabContent("a.ts", "two\n"));
+      const release = holdNext("fs_write");
+      await act(async () => {
+        void latest?.saveAndCloseTab("a.ts");
+      });
+      await switchWorkspace(`${home}-away`);
+      await act(async () => latest?.openFile("a.ts"));
+      await waitFor(() => tab("a.ts")?.loading === false);
+      await releaseHold(release);
+      expect(tab("a.ts"), "the other workspace's file of that name").toBeDefined();
+      await switchWorkspace(home);
+      expect(tab("a.ts")).toBeUndefined();
+    });
+
+    it.each([
+      ["fails", true],
+      ["lands", false],
+    ])("is remembered as it ended when it %s after the IDE was left", async (_how, fails) => {
+      await openA("one\n");
+      if (fails) failNext("fs_write");
+      const { release, saved } = await saveHeld("two\n");
+      for (const root of roots) act(() => root.unmount());
+      roots = [];
+      await releaseHold(release);
+      await saved;
+      await mount();
+      expect(content()).toBe("two\n");
+      expect(dirty()).toBe(fails);
+    });
   });
 
   describe("the open diff", () => {

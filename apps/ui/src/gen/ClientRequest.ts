@@ -1983,7 +1983,8 @@ message: string,
  */
 include_unstaged: boolean, 
 /**
- * Workspace-relative paths to stage; `None` stages everything.
+ * Workspace-relative files to commit; `None` commits everything. A
+ * folder's name chooses none of the files in it.
  */
 paths: Array<string> | null, 
 /**
@@ -2049,7 +2050,8 @@ thread_id: ThreadId,
  */
 include_unstaged: boolean, 
 /**
- * Workspace-relative paths the commit would include.
+ * Workspace-relative files the commit would include, as in
+ * `GitCommit`.
  */
 paths: Array<string> | null, 
 /**

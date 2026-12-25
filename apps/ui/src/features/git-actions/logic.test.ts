@@ -638,7 +638,7 @@ describe("commitSelection", () => {
       paths: ["a.ts", "new.ts", "b.ts", "old.ts"],
       none: false,
       whole: [],
-      replaced: null,
+      unchosen: null,
     });
     expect(commitSelection(given, false, ["new.ts"])).toMatchObject({
       paths: ["a.ts"],
@@ -656,17 +656,75 @@ describe("commitSelection", () => {
       staged_renames: [{ from: "old.ts", to: "new.ts" }],
     });
     const found = (includeUnstaged: boolean, ...out: string[]) =>
-      commitSelection(replaced, includeUnstaged, out).replaced;
+      commitSelection(replaced, includeUnstaged, out).unchosen;
     expect(found(true, "old.ts/index.ts")).toBe("old.ts/index.ts");
-    // Its box is checked, but the rename brings the path along all the same.
-    expect(found(true, "a.ts")).toBe("old.ts/index.ts");
-    expect(found(true, "new.ts")).toBeNull();
+    // Its box is checked, and the folder stands for the file it replaced.
+    expect(found(true, "a.ts")).toBeNull();
+    // Without the rename, the folder still removes the old file.
+    expect(found(true, "new.ts")).toBe("old.ts");
     // With unstaged changes a deleted path's box is the new file's as well.
     expect(found(false, "a.ts", "new.ts")).toBe("gone.ts");
-    expect(found(true, "a.ts", "new.ts")).toBeNull();
+    expect(found(true, "a.ts", "new.ts", "old.ts/index.ts")).toBeNull();
     // Everything on offer is a commit of the index or of the whole workspace.
     expect(found(true)).toBeNull();
     expect(found(false)).toBeNull();
+  });
+
+  it("points out what a file and a folder in each other's place take along", () => {
+    const found = (of: Partial<GitThreadStatus>, chosen: string[], includeUnstaged = true) => {
+      const one = status({
+        staged: list(),
+        unstaged: list(),
+        untracked: list(),
+        staged_renames: [],
+        ...of,
+      });
+      const rows = [one.staged, one.unstaged, one.untracked].flatMap((set) => set.paths);
+      return commitSelection(
+        one,
+        includeUnstaged,
+        rows.filter((path) => !chosen.includes(path)),
+      ).unchosen;
+    };
+
+    // The file `config` became a folder with two new files.
+    for (const deletion of ["staged", "unstaged"] as const) {
+      const folder = {
+        [deletion]: list("config"),
+        untracked: list("config/local.txt", "config/kept.txt"),
+      };
+      expect(found(folder, ["config"])).toBe("config/local.txt");
+      expect(found(folder, ["config/kept.txt"])).toBe("config");
+      expect(found(folder, ["config", "config/kept.txt"])).toBeNull();
+    }
+    // Staged too, and with unstaged changes off.
+    const stagedFolder = { staged: list("config", "config/local.txt") };
+    expect(found(stagedFolder, ["config"])).toBe("config/local.txt");
+    expect(found(stagedFolder, ["config"], false)).toBe("config/local.txt");
+    // One of its files is chosen: left to the daemon, which sees the disk.
+    const both = { staged: list("config", "config/local.txt", "config/kept.txt") };
+    expect(found(both, ["config", "config/kept.txt"], false)).toBeNull();
+
+    // The folder `dir` became a file.
+    const file = { unstaged: list("dir/a", "dir/b"), untracked: list("dir") };
+    expect(found(file, ["dir"])).toBe("dir/a");
+    expect(found(file, ["dir", "dir/a"])).toBe("dir/b");
+    expect(found(file, ["dir/a"])).toBeNull();
+
+    // A folder in the place of a file whose rename was not chosen.
+    const renamed = {
+      staged: list("new"),
+      untracked: list("old/x"),
+      staged_renames: [{ from: "old", to: "new" }],
+    };
+    expect(found(renamed, ["old/x"])).toBe("old");
+
+    // A nested repository where a file was: one choice, recorded at `dep`.
+    const nested = { staged: list("a.ts", "dep"), untracked: list("dep/") };
+    expect(found(nested, ["dep"])).toBe("dep/");
+    expect(found(nested, ["dep/"])).toBeNull();
+    // A name that only starts the same is another file.
+    expect(found({ staged: list("config"), untracked: list("config.ts") }, ["config"])).toBeNull();
   });
 
   it("offers no choice when a list was cut short or the daemon is older", () => {

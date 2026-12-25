@@ -432,13 +432,24 @@ fn on_download<R: Runtime>(
                     true
                 }
                 None => {
+                    browsers
+                        .downloads()
+                        .refuse(tab, url.as_str(), std::time::Instant::now());
                     report(DownloadState::Refused, safe_name(&suggested), None);
                     false
                 }
             }
         }
-        DownloadEvent::Finished { url, success, .. } => {
-            let ended = browsers.downloads().end(tab, url.as_str());
+        DownloadEvent::Finished {
+            url, success, path, ..
+        } => {
+            let ended = browsers.downloads().end(
+                tab,
+                url.as_str(),
+                success,
+                path,
+                std::time::Instant::now(),
+            );
             // A refused one ends too; the view has heard of it already.
             if let Some(path) = ended {
                 let name = shown(&path);

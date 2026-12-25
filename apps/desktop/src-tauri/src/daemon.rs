@@ -1132,19 +1132,18 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
             stop_leftovers(&identity, &leftovers, port);
             outcome(false)
         }
-        Takeover::ReplaceWhenIdle {
-            active_turns: Some(active_turns),
-        } => {
+        Takeover::ReplaceWhenIdle { busy: Some(busy) } => {
             diagnostics::info(&format!(
-                "reind {theirs} left by an earlier launch runs {active_turns} turn(s); it \
-                 is replaced with this app's {version} once they finish"
+                "reind {theirs} left by an earlier launch runs {} turn(s), {} install(s) and {} \
+                 terminal(s); it is replaced with this app's {version} once they end",
+                busy.active_turns, busy.running_installs, busy.open_terminals
             ));
             TakeoverOutcome {
                 deferred: Some(0),
                 in_use: true,
             }
         }
-        Takeover::ReplaceWhenIdle { active_turns: None } => {
+        Takeover::ReplaceWhenIdle { busy: None } => {
             diagnostics::info(&format!(
                 "reind left by an earlier launch holds the local port but does not answer; \
                  it is replaced with this app's {version} if it stays silent"
@@ -1157,7 +1156,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
     }
 }
 
-/// Waits until the leftover daemon runs no turn, then replaces it and starts
+/// Waits until the leftover daemon is idle, then replaces it and starts
 /// this app's own. Gives up when a quit or an install begins: both stop it.
 ///
 /// `silent_polls` counts the checks in a row it did not answer so far.

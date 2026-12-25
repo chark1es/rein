@@ -317,6 +317,13 @@ export function useIdeSession(
   );
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   /** Every accepted edit also refreshes the project's remembered tabs. */
   const setState = useCallback((next: IdeState | ((current: IdeState) => IdeState)) => {
@@ -330,12 +337,12 @@ export function useIdeSession(
 
   /**
    * Applies a reply to the workspace it was asked for. The person may have
-   * moved to another one since, where the same path is another file; the
-   * remembered state takes the reply then.
+   * moved to another one since, where the same path is another file, or have
+   * left the IDE; the remembered state takes the reply then.
    */
   const setStateFor = useCallback(
     (key: string, next: (current: IdeState) => IdeState) => {
-      if (loadedKeyRef.current === key) {
+      if (mountedRef.current && loadedKeyRef.current === key) {
         setState(next);
         return;
       }
@@ -522,13 +529,15 @@ export function useIdeSession(
    * what that one left on disk: two quick saves are two edits of one file, not
    * a conflict with oneself. A write that was refused (a conflict the person
    * now decides on) takes the ones behind it with it.
+   *
+   * Resolves to what this write left on disk, or to null when it wrote nothing.
    */
   const queueWrite = useCallback(
     async (
       file: string,
       start: DiskBase,
       write: (base: DiskBase) => Promise<DiskBase | null>,
-    ): Promise<void> => {
+    ): Promise<DiskBase | null> => {
       const before = writesRef.current.get(file);
       let base = start;
       const attempt = async () => {
@@ -543,7 +552,7 @@ export function useIdeSession(
       const settled = writing.catch(() => base);
       writesRef.current.set(file, settled);
       try {
-        await writing;
+        return await writing;
       } finally {
         if (writesRef.current.get(file) === settled) writesRef.current.delete(file);
       }
@@ -551,25 +560,28 @@ export function useIdeSession(
     [],
   );
 
+  /**
+   * Writes a tab's text to disk. True only once the daemon confirmed that the
+   * file holds the text the tab had when this was asked; false when it does not
+   * (a conflict, which the person now decides on, or a tab that cannot be
+   * saved). A write that failed throws.
+   *
+   * The tab stays unsaved until then: whatever closes a tab or drops a buffer
+   * asks {@link isDirty}, and a write that is still out can fail.
+   */
   const saveTab = useCallback(
-    async (path: string) => {
+    async (path: string): Promise<boolean> => {
       const target = workspaceRef.current;
       const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
-      if (!target || !tab || tab.loading || tab.binary || tab.truncated || tab.error) return;
-      if (!isDirty(tab)) return;
+      if (!target || !tab || tab.loading || tab.binary || tab.truncated || tab.error) return false;
+      if (!isDirty(tab)) return true;
       const key = projectKey(target.host, target.path);
       const content = tab.content;
-      await queueWrite(fileKey(key, path), tab, async (base) => {
-        setStateFor(key, (current) => ({
-          ...current,
-          saveState: "saving",
-          tabs: updateTab(current.tabs, path, { savedContent: content }),
-        }));
-        const failed = (current: IdeState): IdeState => ({
-          ...current,
-          saveState: "idle",
-          tabs: updateTab(current.tabs, path, { savedContent: base.savedContent }),
-        });
+      const landed = await queueWrite(fileKey(key, path), tab, async (base) => {
+        // The save before this one wrote the same text.
+        if (base.savedContent === content) return base;
+        setStateFor(key, (current) => ({ ...current, saveState: "saving" }));
+        const idle = (current: IdeState): IdeState => ({ ...current, saveState: "idle" });
         try {
           const response = await getClient().request({
             type: "fs_write",
@@ -579,11 +591,19 @@ export function useIdeSession(
             content,
             base_etag: base.etag,
           });
-          if (response.type !== "fs_written") return null;
+          if (response.type !== "fs_written") {
+            setStateFor(key, idle);
+            return null;
+          }
           const result = response.result;
           if (result.conflict) {
-            const conflict = conflictFromWrite(path, content, result.conflict as FsWriteConflict);
-            setStateFor(key, (current) => ({ ...failed(current), conflict }));
+            const refused = result.conflict as FsWriteConflict;
+            setStateFor(key, (current) => {
+              // What was typed since is the person's side as well.
+              const now = current.tabs.tabs.find((entry) => entry.path === path);
+              const conflict = conflictFromWrite(path, now?.content ?? content, refused);
+              return { ...idle(current), conflict };
+            });
             return null;
           }
           setStateFor(key, (current) => ({
@@ -598,12 +618,33 @@ export function useIdeSession(
           }));
           return { savedContent: content, etag: result.etag };
         } catch (error) {
-          setStateFor(key, failed);
+          setStateFor(key, idle);
           throw error;
         }
       });
+      return landed !== null;
     },
     [queueWrite, setStateFor],
+  );
+
+  /**
+   * Saves a tab and closes it, in the workspace it was asked in. It stays open
+   * when the save was refused or the text changed since; false then says that
+   * the text is not on disk.
+   */
+  const saveAndCloseTab = useCallback(
+    async (path: string): Promise<boolean> => {
+      const target = workspaceRef.current;
+      if (!target) return false;
+      const key = projectKey(target.host, target.path);
+      if (!(await saveTab(path))) return false;
+      setStateFor(key, (current) => {
+        const tab = current.tabs.tabs.find((entry) => entry.path === path);
+        return !tab || isDirty(tab) ? current : { ...current, tabs: closeTab(current.tabs, path) };
+      });
+      return true;
+    },
+    [saveTab, setStateFor],
   );
 
   /** Writes `content` over the file the diff showed as "before". */
@@ -648,7 +689,16 @@ export function useIdeSession(
           content: conflict.mine,
           base_etag: base.etag,
         });
-        if (response.type !== "fs_written" || response.result.conflict) return null;
+        if (response.type !== "fs_written") return null;
+        if (response.result.conflict) {
+          // The file changed again: the person decides on what is there now.
+          const refused = response.result.conflict as FsWriteConflict;
+          setStateFor(key, (current) => ({
+            ...current,
+            conflict: conflictFromWrite(conflict.path, conflict.mine, refused),
+          }));
+          return null;
+        }
         const { etag } = response.result;
         setStateFor(key, (current) => ({
           ...current,
@@ -1746,6 +1796,7 @@ export function useIdeSession(
     activateTab,
     setTabContent,
     saveTab,
+    saveAndCloseTab,
     revertTo,
     resolveConflictKeepMine,
     resolveConflictTakeTheirs,

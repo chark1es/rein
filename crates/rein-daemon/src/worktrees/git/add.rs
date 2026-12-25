@@ -107,24 +107,65 @@ where
     })
 }
 
-/// Whether `path` is a linked checkout that the repository with the common
-/// dir `common` has registered there, on whatever branch.
+/// How a checkout found at a path is registered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CheckoutAt {
+    /// Under this path as it is written.
+    Exactly,
+    /// Under the path its folders lead to: a link or junction is among them.
+    /// It may have been put there since, and lead to another checkout.
+    ThroughLink {
+        /// The path without links.
+        location: PathBuf,
+        /// The checkout's record in the repository.
+        admin: PathBuf,
+    },
+}
+
+/// The linked checkout at `path` that the repository with the common dir
+/// `common` has registered there, on whatever branch.
 ///
 /// Read from git's own files, which must name each other: the checkout's
 /// `.git` its record, and the record both the repository and `path`. So
 /// neither a folder inside another checkout, nor a copy of one, nor another
-/// repository counts. No git runs, so a status can ask.
-pub(crate) fn is_checkout_of(path: &Path, common: &Path) -> bool {
-    let Some(admin) = super::gitfile_target(&path.join(".git")) else {
-        return false;
+/// repository counts. `path` itself must be the folder: a link or junction
+/// there is another checkout's folder under this name, or could be. No git
+/// runs, so a status can ask.
+pub(crate) fn checkout_at(path: &Path, common: &Path) -> Option<CheckoutAt> {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    let gitfile = path.join(".git");
+    let admin = super::gitfile_target(&gitfile)?;
+    let named = |file: &str| {
+        let bytes = super::read_bounded_following(&admin.join(file))?;
+        Some(admin.join(super::path_from_bytes(bytes.trim_ascii_end())))
     };
-    let names = |file: &str, wanted: &Path| {
-        super::read_bounded_following(&admin.join(file)).is_some_and(|bytes| {
-            let target = super::path_from_bytes(bytes.trim_ascii_end());
-            super::norm(&admin.join(target)) == super::norm(wanted)
-        })
-    };
-    names("commondir", common) && names("gitdir", &path.join(".git"))
+    if super::norm(&named("commondir")?) != super::norm(common) {
+        return None;
+    }
+    // As git wrote it: a folder moved with a link left in its place keeps it.
+    let registered = super::fold(named("gitdir")?);
+    if registered == gitfile {
+        return Some(CheckoutAt::Exactly);
+    }
+    if registered.file_name() != gitfile.file_name() {
+        return None;
+    }
+    let location = super::norm_listed(path);
+    if super::norm_listed(registered.parent()?) != location {
+        return None;
+    }
+    Some(if location == path {
+        CheckoutAt::Exactly
+    } else {
+        CheckoutAt::ThroughLink { location, admin }
+    })
+}
+
+/// Whether [`checkout_at`] finds a checkout at `path`.
+fn is_checkout_of(path: &Path, common: &Path) -> bool {
+    checkout_at(path, common).is_some()
 }
 
 /// Whether git gave up on the half-written record of a worktree being added
@@ -235,5 +276,49 @@ mod tests {
         assert!(!is_checkout_of(&copy, &common), "a copy of a checkout");
         let other = self::repo();
         assert!(!is_checkout_of(&linked, &other.path().join(".git")));
+    }
+
+    /// A link says where another folder is. At the checkout's own path it is
+    /// never the checkout; among the folders above it, it is named.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_the_checkout_and_one_above_it_is_named() {
+        use std::os::unix::fs::symlink;
+
+        let repo = repo();
+        let common = repo.path().join(".git");
+        let dir = tempfile::tempdir().expect("dir");
+        let dir = dir.path().canonicalize().expect("dir");
+        let limit = Duration::from_secs(30);
+        let real = dir.join("real");
+        std::fs::create_dir(&real).expect("dir");
+        let linked = real.join("one");
+        let path = linked.to_str().expect("path");
+        add_worktree(repo.path(), &linked, ["-b", "one", path], limit).expect("add");
+        assert_eq!(checkout_at(&linked, &common), Some(CheckoutAt::Exactly));
+
+        for (name, target) in [
+            ("absolute", linked.clone()),
+            ("relative", "real/one".into()),
+        ] {
+            let link = dir.join(name);
+            symlink(target, &link).expect("link");
+            assert_eq!(checkout_at(&link, &common), None, "{name}");
+        }
+        symlink(&real, dir.join("above")).expect("link");
+        let through = dir.join("above").join("one");
+        assert!(matches!(
+            checkout_at(&through, &common),
+            Some(CheckoutAt::ThroughLink { location, .. }) if location == linked
+        ));
+
+        // Moved, with a link left behind: git's record still names the old
+        // path, which leads to the folder it is in now.
+        let moved = dir.join("moved");
+        std::fs::rename(&real, &moved).expect("move");
+        symlink(&moved, &real).expect("link");
+        assert_eq!(checkout_at(&linked, &common), Some(CheckoutAt::Exactly));
+        let now = moved.join("one");
+        assert_eq!(checkout_at(&now, &common), Some(CheckoutAt::Exactly));
     }
 }

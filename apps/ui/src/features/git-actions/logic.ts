@@ -570,12 +570,52 @@ export type CommitSelection = {
    */
   whole: string[];
   /**
-   * A new file at the path of a chosen staged rename or deletion. Git takes a
-   * chosen path as it is on disk, so the commit would record this file, which
-   * was not chosen; nothing is described or committed until the choice changes.
+   * A file git would commit along with the chosen ones although it was not
+   * chosen: a new file at the path of a chosen staged rename or deletion, or
+   * one side of a file and a folder that took each other's place. Nothing is
+   * described or committed until the choice changes. The daemon checks the
+   * commit itself; this only says so early, for what the lists show.
    */
-  replaced: string | null;
+  unchosen: string | null;
 };
+
+/**
+ * The file a commit of `paths` would take along unasked, as far as the lists
+ * show (see `CommitSelection.unchosen`). `deleted` are the chosen paths that
+ * stand for the old file only.
+ */
+function takenAlong(
+  status: GitThreadStatus,
+  paths: readonly string[],
+  deleted: readonly string[],
+): string | null {
+  const chosen = new Set(paths);
+  const untracked = new Set(status.untracked.paths);
+  const replacement = deleted.find((path) => untracked.has(path));
+  if (replacement !== undefined) return replacement;
+  // A renamed file's old name is on no list, but its deletion is committed too.
+  const others = [
+    ...untracked,
+    ...status.staged.paths,
+    ...status.unstaged.paths,
+    ...(status.staged_renames ?? []).map((rename) => rename.from),
+  ].filter((path) => !chosen.has(path));
+  // A nested repository is listed as `name/`: another file at `name`, but
+  // nothing inside it.
+  const inside = (path: string, folder: string) =>
+    path.length > folder.length + 1 && path.startsWith(`${folder}/`);
+  for (const path of paths) {
+    // A folder's own chosen files stand for the file it replaced. Where the
+    // lists do not say whether a file or a folder is there now, the daemon does.
+    if (!untracked.has(path) && paths.some((other) => inside(other, path))) continue;
+    const along = others.find((other) => other.startsWith(`${path}/`));
+    if (along !== undefined) return along;
+  }
+  // A new file in a folder removes the file the folder replaced.
+  return (
+    others.find((other) => paths.some((path) => untracked.has(path) && inside(path, other))) ?? null
+  );
+}
 
 /**
  * What a commit takes, from the files taken out of it (`excluded`). Without
@@ -589,7 +629,7 @@ export function commitSelection(
   const { staged, unstaged, untracked, staged_renames: renames } = status;
   const selectable =
     renames !== undefined && !staged.truncated && !unstaged.truncated && !untracked.truncated;
-  const all = { selectable, paths: null, none: false, whole: [], replaced: null };
+  const all = { selectable, paths: null, none: false, whole: [], unchosen: null };
   if (!selectable) return all;
   const offered = new Set([
     ...staged.paths,
@@ -602,23 +642,20 @@ export function commitSelection(
   const renamedFrom = renames
     .filter((rename) => chosenSet.has(rename.to))
     .map((rename) => rename.from);
-  // A deletion that is on offer without unstaged changes is only the deletion;
-  // with them, the one row stands for the new file too.
-  const gone = [
-    ...renamedFrom,
-    ...(includeUnstaged ? [] : staged.paths.filter((path) => chosenSet.has(path))),
-  ];
+  const paths = [...chosen, ...renamedFrom];
   return {
     selectable,
-    paths: [...chosen, ...renamedFrom],
+    paths,
     none: chosen.length === 0,
     whole: includeUnstaged
       ? []
       : unstaged.paths.filter((path) => staged.paths.includes(path) && chosenSet.has(path)),
-    replaced:
-      untracked.paths.find((path) =>
-        gone.some((old) => path === old || path.startsWith(`${old}/`)),
-      ) ?? null,
+    // A deletion that is on offer without unstaged changes is only the
+    // deletion; with them, the one row stands for the new file too.
+    unchosen: takenAlong(status, paths, [
+      ...renamedFrom,
+      ...(includeUnstaged ? [] : staged.paths.filter((path) => chosenSet.has(path))),
+    ]),
   };
 }
 

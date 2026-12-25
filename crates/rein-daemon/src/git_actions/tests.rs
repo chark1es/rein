@@ -522,23 +522,37 @@ fn changed_folder(repo: &Repo) {
     }
 }
 
-/// A folder and a file under it in different batches, either way round:
-/// each file is described once, in git's order, as one command would.
+/// A choice names files: a folder's name chooses none of the files in it, for
+/// a commit and for what a model reads alike.
 #[test]
-fn overlapping_selections_across_a_batch_boundary_count_each_file_once() {
+fn a_folder_is_no_choice_of_the_files_in_it() {
+    let repo = Repo::new();
+    changed_folder(&repo);
+    let head = repo.head();
+    let before = porcelain(&repo);
+    let chosen = ["src".to_owned()];
+    refused_everywhere(&repo, &chosen, "src/");
+    assert_eq!(repo.head(), head);
+    assert_eq!(porcelain(&repo), before);
+}
+
+/// Chosen files in different batches are each described once, in git's order,
+/// as one command would.
+#[test]
+fn selections_across_a_batch_boundary_count_each_file_once() {
     let repo = Repo::new();
     changed_folder(&repo);
     let one = commit_changes_blocking(
         repo.path(),
         true,
-        Some(&["src".to_owned(), "src/a".to_owned()]),
+        Some(&["src/a".to_owned(), "src/b".to_owned(), "src/c".to_owned()]),
     )
     .expect("changes");
     let one: Vec<String> = one.into_iter().map(|(_, path)| path).collect();
     assert_eq!(one, ["src/a", "src/b", "src/c"]);
 
-    for (first, last) in [("src", "src/a"), ("src/a", "src")] {
-        let mut selection = vec![first.to_owned()];
+    for (first, last) in [("src/a", "src/c"), ("src/c", "src/a")] {
+        let mut selection = vec![first.to_owned(), "src/b".to_owned()];
         selection.extend(filler("x"));
         selection.push(last.to_owned());
         let batches = path_batches(Some(selection.as_slice()));
@@ -3798,6 +3812,280 @@ fn a_new_file_at_a_renamed_files_old_path_is_never_taken_along() {
     );
     assert_eq!(porcelain(&repo), "?? old.txt\n");
     assert_eq!(repo.read("old.txt"), "private\n");
+}
+
+/// Commit, Generate and its fallback all refuse `chosen`, naming `path`.
+fn refused_everywhere(repo: &Repo, chosen: &[String], path: &str) {
+    for (what, error) in [
+        (
+            "commit",
+            commit_blocking(repo.path(), "Chosen", true, Some(chosen)).expect_err("commit"),
+        ),
+        (
+            "input",
+            commit_input_blocking(repo.path(), true, Some(chosen)).expect_err("input"),
+        ),
+        (
+            "fallback",
+            commit_changes_blocking(repo.path(), true, Some(chosen)).expect_err("fallback"),
+        ),
+    ] {
+        assert!(
+            matches!(&error, GitActionError::Conflict(message) if message.contains(path)),
+            "{what}: {error:?}"
+        );
+    }
+}
+
+/// What the last commit recorded, one `<status>\t<path>` a line, renames taken
+/// apart.
+fn recorded(repo: &Repo) -> String {
+    repo.git(&["show", "--name-status", "--no-renames", "--format=", "HEAD"])
+}
+
+/// A file's name is also the name of the folder that replaced it, and git
+/// takes everything in there for it.
+#[test]
+fn a_chosen_deletion_never_takes_a_folders_files_along() {
+    for staged_deletion in [true, false] {
+        for staged_child in [true, false] {
+            let repo = Repo::new();
+            repo.write("config", "tracked\n");
+            repo.git(&["add", "config"]);
+            repo.git(&["commit", "-m", "Add config"]);
+            if staged_deletion {
+                repo.git(&["rm", "-q", "config"]);
+            } else {
+                std::fs::remove_file(repo.path().join("config")).expect("remove");
+            }
+            repo.write("config/local.txt", "private\n");
+            repo.write("config/kept.txt", "shared\n");
+            if staged_child {
+                repo.git(&["add", "config/local.txt"]);
+            }
+            let head = repo.head();
+            let before = porcelain(&repo);
+            refused_everywhere(&repo, &["config".to_owned()], "config/");
+            assert_eq!(repo.head(), head);
+            assert_eq!(porcelain(&repo), before, "the index is put back");
+
+            // A file of the folder without the deletion it stands for: only
+            // the commit's own result shows it.
+            let error = commit_blocking(
+                repo.path(),
+                "Child",
+                true,
+                Some(&["config/kept.txt".to_owned()]),
+            )
+            .expect_err("the deletion was not chosen");
+            assert!(
+                matches!(&error, GitActionError::Conflict(message) if message.contains("without config,")),
+                "{error:?}"
+            );
+            assert_eq!(repo.head(), head);
+            assert_eq!(porcelain(&repo), before, "the index is put back");
+
+            // Both of them, and still not the third.
+            let chosen = ["config".to_owned(), "config/kept.txt".to_owned()];
+            let input = commit_input_blocking(repo.path(), true, Some(&chosen)).expect("input");
+            assert!(!input.diff.contains("local.txt"), "{}", input.diff);
+            commit_blocking(repo.path(), "Folder", true, Some(&chosen)).expect("commit");
+            assert_eq!(recorded(&repo), "D\tconfig\nA\tconfig/kept.txt");
+            let left = if staged_child { "A " } else { "??" };
+            assert_eq!(porcelain(&repo), format!("{left} config/local.txt\n"));
+        }
+    }
+}
+
+/// The other way round: a file in a folder's place drops the files the folder
+/// had. One of those deletions can be chosen alone; the new file cannot.
+#[test]
+fn a_chosen_file_never_takes_the_deletions_of_the_folder_it_replaced() {
+    let repo = Repo::new();
+    for name in ["dir/a", "dir/b"] {
+        repo.write(name, "tracked\n");
+    }
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Add dir"]);
+    std::fs::remove_dir_all(repo.path().join("dir")).expect("remove");
+    repo.write("dir", "a file now\n");
+    let head = repo.head();
+    let before = porcelain(&repo);
+    for chosen in [
+        vec!["dir".to_owned()],
+        vec!["dir".to_owned(), "dir/a".to_owned()],
+    ] {
+        refused_everywhere(&repo, &chosen, "dir/");
+        assert_eq!(repo.head(), head);
+        assert_eq!(porcelain(&repo), before, "the index is put back");
+    }
+
+    commit_blocking(repo.path(), "One", true, Some(&["dir/a".to_owned()])).expect("one deletion");
+    assert_eq!(recorded(&repo), "D\tdir/a");
+    commit_blocking(
+        repo.path(),
+        "Rest",
+        true,
+        Some(&["dir".to_owned(), "dir/b".to_owned()]),
+    )
+    .expect("the file and the last deletion");
+    assert_eq!(recorded(&repo), "A\tdir\nD\tdir/b");
+    assert_eq!(porcelain(&repo), "");
+}
+
+/// A link in a folder's place: git reads a file of the folder through it, so
+/// a chosen deletion would commit what the link points at.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_folders_place_brings_nothing_unchosen() {
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("a"), "private\n").expect("write");
+    let repo = Repo::new();
+    repo.write("dir/a", "tracked\n");
+    repo.write("dir/b", "tracked\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Add dir"]);
+    std::fs::remove_dir_all(repo.path().join("dir")).expect("remove");
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("dir")).expect("link");
+    let head = repo.head();
+    for staged in [false, true] {
+        if staged {
+            repo.git(&["add", "-A"]);
+        }
+        let before = porcelain(&repo);
+        refused_everywhere(&repo, &["dir".to_owned()], "dir/");
+        commit_blocking(repo.path(), "Through", true, Some(&["dir/a".to_owned()]))
+            .expect_err("never read through the link");
+        assert_eq!(repo.head(), head);
+        assert_eq!(porcelain(&repo), before, "the index is put back");
+    }
+    commit_blocking(repo.path(), "Everything", true, None).expect("commit");
+    assert_eq!(recorded(&repo), "A\tdir\nD\tdir/a\nD\tdir/b");
+}
+
+/// A nested repository is listed with a slash and recorded without one. It is
+/// one choice; the file it replaced is another.
+#[test]
+fn a_nested_repository_is_committed_only_when_it_is_chosen() {
+    let repo = Repo::new();
+    repo.git(&["rm", "-q", "b.txt"]);
+    let nested = repo.path().join("b.txt");
+    let init = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&nested)
+            .args([
+                "-c",
+                "user.name=n",
+                "-c",
+                "user.email=n@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "git {args:?}");
+    };
+    std::fs::create_dir(&nested).expect("folder");
+    init(&["init", "-q", "-b", "main"]);
+    init(&["commit", "-q", "--allow-empty", "-m", "Nested"]);
+    assert_eq!(
+        status_blocking(repo.path())
+            .expect("status")
+            .untracked
+            .paths,
+        vec!["b.txt/".to_owned()]
+    );
+    let head = repo.head();
+    refused_everywhere(&repo, &["b.txt".to_owned()], "b.txt/");
+    assert_eq!(repo.head(), head);
+
+    // `diff.ignoreSubmodules` does not hide it from the check.
+    repo.git(&["config", "diff.ignoreSubmodules", "all"]);
+    commit_blocking(repo.path(), "Nested", true, Some(&["b.txt/".to_owned()])).expect("commit");
+    assert_eq!(recorded(&repo), "T\tb.txt");
+}
+
+/// A name that differs only in case, and one that looks like a pattern, is
+/// another file.
+#[test]
+fn a_choice_is_compared_byte_for_byte() {
+    let chosen = ["Foo.txt".to_owned(), "[a].txt".to_owned()];
+    refuse_unchosen(&chosen, [b"Foo.txt".as_slice(), b"[a].txt"]).expect("chosen");
+    for path in [
+        b"foo.txt".as_slice(),
+        b"a.txt",
+        b"Foo.txt/x",
+        b"Foo",
+        b"\xff",
+    ] {
+        refuse_unchosen(&chosen, [path]).expect_err("not chosen");
+    }
+}
+
+#[test]
+fn a_porcelain_listing_names_every_staged_path() {
+    let listing = b"D  config\0A  config/a b\0 M edited\0?? new\0R  to\0from\0MD both\0";
+    assert_eq!(
+        porcelain_staged(listing),
+        [b"config".as_slice(), b"config/a b", b"to", b"from", b"both"]
+    );
+}
+
+/// In a workspace below the repository's root the paths are its own, and a
+/// path above it is never one of them.
+#[test]
+fn a_choice_in_a_subfolder_never_drops_a_file_above_it() {
+    let repo = Repo::new();
+    repo.write("sub", "a file\n");
+    repo.git(&["add", "sub"]);
+    repo.git(&["commit", "-m", "Add sub"]);
+    std::fs::remove_file(repo.path().join("sub")).expect("remove");
+    repo.write("sub/sub", "new\n");
+    let head = repo.head();
+    let before = porcelain(&repo);
+    let error = commit_blocking(
+        &repo.path().join("sub"),
+        "Inside",
+        true,
+        Some(&["sub".to_owned()]),
+    )
+    .expect_err("the file above was not chosen");
+    assert!(
+        matches!(&error, GitActionError::Conflict(message) if message.contains("without /sub,")),
+        "{error:?}"
+    );
+    assert_eq!(repo.head(), head);
+    assert_eq!(porcelain(&repo), before);
+
+    repo.git(&["rm", "-q", "--cached", "sub"]);
+    repo.git(&["commit", "-m", "Drop the file"]);
+    commit_blocking(
+        &repo.path().join("sub"),
+        "Inside",
+        true,
+        Some(&["sub".to_owned()]),
+    )
+    .expect("commit");
+    assert_eq!(recorded(&repo), "A\tsub/sub");
+}
+
+/// A hook that stages files does so for the commit, as with git itself: its
+/// files are the project's choice, not a slip of rein's.
+#[cfg(unix)]
+#[test]
+fn a_file_a_hook_stages_is_part_of_a_commit_of_chosen_files() {
+    let repo = Repo::new();
+    install_hook(
+        &repo,
+        "pre-commit",
+        "echo generated > generated.txt; git add generated.txt",
+    );
+    repo.write("a.txt", "chosen\n");
+    repo.write("b.txt", "not chosen\n");
+    commit_blocking(repo.path(), "Chosen", true, Some(&["a.txt".to_owned()])).expect("commit");
+    assert_eq!(recorded(&repo), "M\ta.txt\nA\tgenerated.txt");
 }
 
 /// Without unstaged changes a chosen deletion means the deletion, which a

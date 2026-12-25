@@ -49,7 +49,8 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
 - A link that opens a new window opens a new tab instead.
 - A file a page sends is saved to your Downloads folder, and the tab says so with **Show in folder**.
   It never replaces a file that is there (`report (1).csv`), and its name is made safe first. A page
-  can't download from an address its tab may not open, or more than 8 files at once.
+  can't download from an address its tab may not open, from one it is still downloading, or more than 8
+  files at once.
 - **Viewport** (the square, phone, tablet or monitor icon): Fill the panel, Phone (390 × 844), Tablet
   (820 × 1180) or Desktop (1440 × 900). A preset larger than the panel is shrunk with page zoom, so the
   page still lays out at the preset's width.

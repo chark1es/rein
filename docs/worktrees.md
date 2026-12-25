@@ -340,7 +340,9 @@ rein only takes what is free. Otherwise the turn fails and the strip says why:
 - **Something else is at the path.** rein never writes to a path that exists, not
   even to an empty folder, and never starts an agent there. Only a worktree that git
   has registered at that path for the thread's repository is the thread's, on
-  whatever branch it is.
+  whatever branch it is. A link there is not, even to another worktree of the
+  repository. The folder that holds your worktrees may be a link, or move to
+  another disk behind one.
 - **The branch is checked out elsewhere**, the main checkout included. It stays
   there; switch that checkout to another branch, then send again.
 - **The branch was deleted.** rein does not make it again by itself. When the

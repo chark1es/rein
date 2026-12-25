@@ -37,10 +37,22 @@ export function useCommentDrafts(place: readonly string[]) {
   const key = JSON.stringify(place);
   return useMemo(() => {
     const parts = JSON.parse(key) as string[];
+    const read = (reviewThread = "") => drafts.read([...parts, reviewThread]) ?? "";
+    const write = (text: string, reviewThread = "") =>
+      drafts.write([...parts, reviewThread], text === "" ? null : text);
     return {
-      read: (reviewThread = "") => drafts.read([...parts, reviewThread]) ?? "",
-      write: (text: string, reviewThread = "") =>
-        drafts.write([...parts, reviewThread], text === "" ? null : text),
+      read,
+      write,
+      /** `text` was posted: it goes, and what was typed since stays. */
+      posted: (text: string, reviewThread = "") => {
+        const now = read(reviewThread);
+        if (now.startsWith(text)) write(now.slice(text.length).trimStart(), reviewThread);
+      },
+      /** `text` was not posted after all: it comes back before what was typed since. */
+      restore: (text: string, reviewThread = "") => {
+        const now = read(reviewThread);
+        write(now.trim() === "" ? text : `${text}\n\n${now}`, reviewThread);
+      },
     };
   }, [key]);
 }
