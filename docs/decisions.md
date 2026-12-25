@@ -20367,3 +20367,49 @@ app's own find nor a browser's reaches it.
 - The match on a Mac is the page's selection, drawn as WebKit draws one in a view without the keyboard.
 - A tab an agent is using is not searched: that would move the selection its keys act on.
 - Demo mode has no find on page.
+
+## ADR-272: Mermaid blocks are drawn in a worker and shown as images
+
+**Status:** Accepted (2026-12-25). Extends ADR-114 (rendering replies), ADR-128 (SVG only through `<img>`)
+and ADR-149 (heavy rendering loads lazily). Ports t3code #15067 and #56497.
+
+**Problem.** Agents explain flows with Mermaid, and rein showed only the source. The library is large,
+the text comes from an agent or a stranger's pull request, and a hostile or huge diagram can keep a
+layout busy for seconds.
+
+### Decision
+
+- **Mermaid runs in a web worker.** `mermaid` 13 (MIT, pinned to 13.0.0, all its packages MIT) draws without a
+  DOM. The thread view never waits for a layout, and a time limit can really stop one: five seconds of
+  drawing ends the worker. Fetching the code has its own limit of 30 seconds. An idle worker ends after 30
+  seconds and gives its memory back.
+- **It loads when a finished block is shown.** Not at startup and not for the block still streaming.
+  `forbiddenInStartup` names it. The worker is built as ES modules (`worker.format`), so it fetches only
+  the kinds of diagram it draws.
+- **The source is the fallback for everything.** It shows until the drawing is ready and stays on any
+  failure, without a message: the source is what the agent wrote. A source Mermaid refused, or that ran
+  out of time, is not tried again in the session; code that did not load is.
+- **Untrusted text, three layers.** `securityLevel: "strict"`, which a diagram's own settings cannot
+  change; limits on source (20,000 characters), output (1,000,000) and size (10,000 pixels a side); and
+  an `<img>` with a blob URL, where scripts never run, links do nothing and nothing is fetched. The
+  markup never enters the page, so no sanitizer is needed.
+- **Colours are written out.** Mermaid's CSS variables use `color(from …)`, which Safari 15 and Chrome 105
+  do not know; there text would be black in the dark theme. Fonts are the system's, because an SVG in an
+  `<img>` cannot use the page's.
+- **Drawings are kept per theme,** up to 100 or 4 MB, so a row scrolled back does not jump. A theme change
+  keeps the old drawing until the new one is ready.
+- **Find in thread shows the source while it matches,** since a match inside an image cannot be marked.
+
+### Consequences
+
+- The startup bundle is unchanged (482.9 KB gzip). The worker is 286 KB (103 KB gzip) before the chunks of
+  the diagram's kind.
+- All kinds of diagram ship in the phone's interface update, which has no network to fetch them from later:
+  it grows from 5.67 MB to 6.61 MB, against a 50 MB cap.
+- Where a page may not start workers (the website's sandboxed demo), diagrams stay source.
+
+**Rejected.** Drawing on the main thread (no time limit can interrupt it); putting the SVG in the page
+behind a sanitizer, as t3code does (ADR-128); drawing in the daemon (an older one could not, and the theme
+is the device's); an error message above a block that failed (noise in the reply).
+
+**Follow-ups.** Opening a diagram in the image viewer, which today shows only files the daemon holds.

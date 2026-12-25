@@ -274,6 +274,12 @@
   "code": {
     "copy": "Copy code"
   },
+  "diagram": {
+    "label": "Diagram",
+    "alt": "Mermaid diagram. Choose Code to read its source.",
+    "view": "Show as",
+    "code": "Code"
+  },
   "context": {
     "copyBranch": "Copy branch name"
   },
