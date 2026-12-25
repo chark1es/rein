@@ -34,6 +34,13 @@
     "choiceHold": "Mantén pulsado para En cola o Dirigir",
     "waiting": "Se enviará cuando terminen las subidas"
   },
+  "unsent": {
+    "title": "No enviado: {{thread}}",
+    "unreachable": "El equipo siguió fuera de alcance. Tu mensaje se conserva como borrador.",
+    "upload": "Un archivo no se subió. Tu mensaje se conserva como borrador.",
+    "other": "Tu mensaje se conserva como borrador.",
+    "open": "Abrir hilo"
+  },
   "edit": {
     "title": "Editando un mensaje en cola",
     "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno",

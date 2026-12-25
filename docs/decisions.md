@@ -14538,6 +14538,9 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
     end it releases. The daemon puts the message back at the queue front as an ordinary
     row, never as **May have been delivered**: the model never read it. Under a Stop's
     hold it waits there.
+  - **Back on an idle thread.** A steer can come back after its turn settled: it was still being
+    written then, so the settlement left it alone and promoted nothing. The message then starts the
+    next turn at once, unless a hold (ADR-182, ADR-251) or an armed resume keeps the queue.
   - An echo of a steer, read or declined, is never counted as one of rein's waiting
     prompts. Before this, a late echo could settle the next promoted prompt's turn. An
     echo of a declined steer opens nothing, so if Claude runs it anyway it shows as a turn
@@ -14550,7 +14553,10 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   still waiting, at the queue front. Neither provider persists an unread queued steer, so a
   new session would not have it. Claude reports `started` before the model reads the
   message, so the only window where it could have been read is a crash between those two
-  steps, which the next turn would show. A daemon restart is different: it keeps the
+  steps, which the next turn would show. A steer whose turn settled during its write, and
+  which the transport then took, has no such answer: it becomes **May have been delivered** and
+  is not started. An OpenCode steer after the execution's end is not sent at all, since OpenCode
+  would run it as a turn of its own. A daemon restart is different: it keeps the
   durable `sending` claim, which becomes **May have been delivered**, because the daemon
   cannot tell what the provider read.
 - Antigravity ACP from 1.5.0 accepts another `session/prompt`. Drain the replies in
@@ -19590,8 +19596,10 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
 3. **A press on Send during an upload is the send.** The snapshot is still taken at the press and still names
    chips by id. Only the thread that was sent from waits. The wait belongs to that thread's tray, not to the
    composer on screen (`features/attachments/pendingSends.ts`), so a composer opened again shows it, can cancel
-   it and cannot send a second time. Going out of reach ends the wait, whichever page is open: a message leaving
-   minutes later, unseen, would surprise. The new-thread draft keeps its rule, since a saved start has its own.
+   it and cannot send a second time. A connection that is back within 30 s changes nothing, since the uploader
+   resumes by itself. Staying out of reach longer ends the wait, whichever page is open: a message leaving
+   minutes later, unseen, would surprise. Whatever ends the wait but the person's own Cancel raises a notice
+   that names the thread, opens it, and stays until it is closed or the thread sends again. The new-thread draft keeps its rule, since a saved start has its own.
 4. **Unsent words that are not a draft have one store** (`lib/sideDrafts.ts`): queued-message edits and
    approval answers, by host and thread, with the drafts' age limit and flush rules. An `approval_resolved`
    with neither an option nor a device means nobody answered, so its typed words join the draft. A local
@@ -19652,7 +19660,9 @@ without a word.
    connection and gets no token. The app loads when the endpoint is known.
 6. **A slow login shell is asked twice**, 5 s and then 20 s. The daemon starts meanwhile with the last
    good answer (`login-env`, 0600, the allow-list only, for the same `$SHELL`, without an agent socket
-   that is gone). A late answer with another `PATH` restarts an idle sidecar once.
+   that is gone). A late answer with another `PATH` restarts an idle sidecar once. Idle means no turn, no
+   install and no running terminal (ADR-258), which `/healthz` counts as `open_terminals`; a daemon that
+   does not say is judged by the other two.
 7. **Downloads.** `reind update`: no answer is brief while bytes are held, else tried once more. The app
    resumes with `Range`/`If-Range`, keeps a verified file across launches, and leaves a bundle that
    arrived but could not be used alone for 24 h in the background. A broken connection does not count.

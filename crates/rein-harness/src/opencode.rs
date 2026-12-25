@@ -596,10 +596,18 @@ impl HarnessSession for OpenCodeSession {
         if !files.is_empty() {
             body["files"] = Value::Array(files);
         }
-        // Registered before the POST: the SSE receipt can precede its reply.
-        lock(&self.parser)
-            .admission
-            .begin(id.clone(), steer_id.to_owned());
+        {
+            let mut parser = lock(&self.parser);
+            if parser.turn_ended() {
+                return Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: "OpenCode already ended the turn".into(),
+                });
+            }
+            // Registered before the POST: the SSE receipt can precede its
+            // reply.
+            parser.admission.begin(id.clone(), steer_id.to_owned());
+        }
         let response = self
             .http
             .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
@@ -2526,6 +2534,30 @@ mod tests {
         );
         assert_eq!(cancelled[0], receipt(false));
         assert!(completes(&cancelled), "the held end settles the turn");
+    }
+
+    /// OpenCode would run it as a turn of its own, which the daemon would
+    /// then send a second time.
+    #[tokio::test]
+    async fn a_steer_after_the_turns_end_is_not_sent() {
+        let mut session = test_session("http://127.0.0.1:9".into());
+        lock(&session.parser).push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        let written = session
+            .steer_tagged(
+                UserInput {
+                    text: "left".into(),
+                    attachments: vec![],
+                },
+                "qm_steer",
+            )
+            .await;
+        // A request would have failed as `Transport`: nothing listens there.
+        assert!(
+            matches!(written, Err(HarnessError::NotSent { .. })),
+            "{written:?}"
+        );
     }
 
     #[tokio::test]

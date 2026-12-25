@@ -397,6 +397,40 @@ async fn host_id_for(daemon: &TestDaemon) -> HostId {
     }
 }
 
+/// The desktop reads this before it restarts its daemon, which ends every
+/// terminal.
+#[cfg(unix)]
+#[tokio::test]
+async fn healthz_counts_the_terminals_that_run() {
+    let daemon = boot().await;
+    let open_terminals = async || {
+        let health: serde_json::Value = reqwest::get(format!("http://{}/healthz", daemon.addr))
+            .await
+            .expect("fetch healthz")
+            .json()
+            .await
+            .expect("parse healthz");
+        health["open_terminals"].clone()
+    };
+    assert_eq!(open_terminals().await, 0);
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let host = host_id_for(&daemon).await;
+    let cwd = daemon.dir.path().to_string_lossy().to_string();
+    let terminal = client
+        .open(host, &cwd, Some("/bin/sh"), Vec::new(), 80, 24)
+        .await;
+    assert_eq!(open_terminals().await, 1, "nobody has to view it");
+    client
+        .request(ClientRequest::TerminalClose {
+            terminal_id: terminal.terminal_id,
+        })
+        .await
+        .expect("close");
+    assert_eq!(open_terminals().await, 0);
+    daemon.stop().await;
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_interrupt_keeps_the_packaged_terminal_alive() {

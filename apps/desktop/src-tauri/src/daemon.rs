@@ -300,8 +300,9 @@ impl LoginEnv {
 
 /// Starts this shell's own daemon again with the environment the login shell
 /// gave late, seconds after the launch: agents would otherwise miss their
-/// tools until the app restarts. Only while it answers and runs nothing;
-/// otherwise its next start has the environment. Synchronous.
+/// tools until the app restarts. Only while it answers and runs nothing, an
+/// open terminal included; otherwise its next start has the environment.
+/// Synchronous.
 fn restart_with_login_env(app: &AppHandle) {
     let state = app.state::<DaemonState>();
     let started = lock(&state.sidecar)
@@ -312,7 +313,7 @@ fn restart_with_login_env(app: &AppHandle) {
     }
     let idle = matches!(
         probe_health(state.port(), TAKEOVER_HEALTH_TIMEOUT),
-        HealthProbe::Healthy(health) if health.active_turns == 0 && health.running_installs == 0
+        HealthProbe::Healthy(health) if health.is_idle()
     );
     if !idle {
         diagnostics::info(

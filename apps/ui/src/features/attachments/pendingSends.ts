@@ -2,8 +2,10 @@ import { useSyncExternalStore } from "react";
 
 import type { ComposerReference } from "@/lib/composerReferences";
 import { type DraftRevision, onThreadDraftDiscarded, onThreadDraftMoved } from "@/lib/drafts";
-import { sliceFor, store } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { i18n } from "@/lib/i18n";
+import { openThread, pushToast, sliceFor, store } from "@/lib/store/appStore";
+import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
+import { dismissToast } from "@/lib/toast";
 
 import { threadTrayKey } from "./persistence";
 
@@ -16,22 +18,45 @@ import { threadTrayKey } from "./persistence";
 /** Waiting for its files to upload, or on its way to the daemon. */
 export type SendPhase = "uploads" | "sending";
 
-/** The computer a waiting send needs: its connection, and the thread's host there. */
-type SendTarget = { machine: MachineKey | null; host: string };
+/** The thread a waiting send is for, and the computer it needs: its connection, and the host there. */
+export type SendTarget = {
+  machine: MachineKey | null;
+  host: string;
+  threadId: string;
+  title: string;
+};
+
+/** Why a wait was called off; the wait's signal carries it as its reason. */
+type WaitEnd = "cancelled" | "unreachable" | "moved";
 
 type PendingSend =
   | { phase: "sending" }
-  | { phase: "uploads"; abort: AbortController; target: SendTarget };
+  | {
+      phase: "uploads";
+      abort: AbortController;
+      target: SendTarget;
+      /** Runs while the computer is out of reach. */
+      grace: ReturnType<typeof setTimeout> | null;
+    };
+
+/**
+ * How long a waiting send outlives its connection. A phone that changes
+ * networks is back within seconds, and the uploads go on by themselves; a
+ * message that left minutes later, unseen, would surprise.
+ */
+export const RECONNECT_GRACE_MS = 30_000;
 
 const sends = new Map<string, PendingSend>();
 const listeners = new Set<() => void>();
 let stopWatching: (() => void) | null = null;
 
 function set(trayKey: string, send: PendingSend | null): void {
+  const previous = sends.get(trayKey);
+  if (previous?.phase === "uploads" && previous.grace !== null) clearTimeout(previous.grace);
   if (send) sends.set(trayKey, send);
   else sends.delete(trayKey);
   const waiting = [...sends.values()].some((item) => item.phase === "uploads");
-  if (waiting && !stopWatching) stopWatching = store.subscribe(endUnreachable);
+  if (waiting && !stopWatching) stopWatching = store.subscribe(watchReach);
   if (!waiting && stopWatching) {
     stopWatching();
     stopWatching = null;
@@ -44,14 +69,21 @@ function reachable({ machine, host }: SendTarget): boolean {
   return slice?.connection.status === "online" && (slice.hosts[host]?.online ?? false);
 }
 
-/**
- * Out of reach, a wait ends and the draft stays, whichever page is open: the
- * uploads go on by themselves, but the send would leave at a moment nobody sees.
- */
-function endUnreachable(): void {
-  for (const send of [...sends.values()]) {
-    if (send.phase === "uploads" && !reachable(send.target)) send.abort.abort();
+/** Ends each wait whose computer stays out of reach, whichever page is open. */
+function watchReach(): void {
+  for (const send of sends.values()) {
+    if (send.phase !== "uploads") continue;
+    if (!reachable(send.target)) {
+      send.grace ??= setTimeout(() => endWait(send, "unreachable"), RECONNECT_GRACE_MS);
+    } else if (send.grace !== null) {
+      clearTimeout(send.grace);
+      send.grace = null;
+    }
   }
+}
+
+function endWait(send: PendingSend | undefined, why: WaitEnd): void {
+  if (send?.phase === "uploads") send.abort.abort(why);
 }
 
 export function sendPhase(trayKey: string): SendPhase | null {
@@ -70,22 +102,54 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
+const unsentNotice = (trayKey: string) => `unsent:${trayKey}`;
+
 /** Marks the tray's send as on its way; also once its uploads are done. */
 export function beginSend(trayKey: string): void {
+  dismissToast(unsentNotice(trayKey));
   set(trayKey, { phase: "sending" });
 }
 
 /** The send now waits for its uploads; the signal aborts when the wait is called off. */
 export function waitForUploads(trayKey: string, target: SendTarget): AbortSignal {
   const abort = new AbortController();
-  set(trayKey, { phase: "uploads", abort, target });
+  set(trayKey, { phase: "uploads", abort, target, grace: null });
+  watchReach();
   return abort.signal;
 }
 
-/** Calls off a wait for uploads. A send already on its way is not stopped. */
+/** The person calls off a wait for uploads. A send already on its way is not stopped. */
 export function cancelUploadWait(trayKey: string): void {
-  const send = sends.get(trayKey);
-  if (send?.phase === "uploads") send.abort.abort();
+  endWait(sends.get(trayKey), "cancelled");
+}
+
+/**
+ * Says that a send which waited for its uploads did not go, unless the person
+ * called it off: they may be on another page, or have put the phone down,
+ * believing it went. It stays until it is closed or the thread sends again.
+ */
+export function noticeUnsent(signal: AbortSignal, target: SendTarget, stage: "uploads" | "send") {
+  if (signal.reason === "cancelled") return;
+  const { machine, threadId } = target;
+  const why =
+    signal.reason === "unreachable" || !reachable(target)
+      ? "unreachable"
+      : stage === "uploads" && !signal.aborted
+        ? "upload"
+        : "other";
+  pushToast({
+    variant: "error",
+    id: unsentNotice(threadTrayKey(target.host, threadId)),
+    title: i18n.t("composer:unsent.title", {
+      thread: target.title.trim() || i18n.t("sidebar:untitledThread"),
+    }),
+    description: i18n.t(`composer:unsent.${why}`),
+    ttlMs: Number.POSITIVE_INFINITY,
+    action: {
+      label: i18n.t("composer:unsent.open"),
+      onClick: () => openThread(machine === null ? threadId : scopedThreadId(machine, threadId)),
+    },
+  });
 }
 
 export function endSend(trayKey: string): void {
@@ -93,8 +157,13 @@ export function endSend(trayKey: string): void {
 }
 
 // The tray a wait names is gone (a start got its real id, or failed): its
-// files are no longer there, and the words must not leave without them.
-onThreadDraftMoved((host, from) => cancelUploadWait(threadTrayKey(host, from)));
+// files are no longer there, and the words must not leave without them. A
+// start that failed says so itself, and leaves no thread to open.
+onThreadDraftMoved((host, from, to) => {
+  const send = sends.get(threadTrayKey(host, from));
+  if (send?.phase === "uploads") send.target.threadId = to;
+  endWait(send, "moved");
+});
 onThreadDraftDiscarded((host, threadId) => cancelUploadWait(threadTrayKey(host, threadId)));
 
 /**

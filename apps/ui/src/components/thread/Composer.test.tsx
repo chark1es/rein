@@ -12,7 +12,7 @@ import {
 } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetPendingSends } from "@/features/attachments/pendingSends";
+import { RECONNECT_GRACE_MS, resetPendingSends } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import type { Attachment, MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
@@ -108,6 +108,7 @@ const mock = vi.hoisted(() => {
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
     pushToast: vi.fn(),
+    openThread: vi.fn(),
     restoreAttachments,
     addFiles,
     discarded,
@@ -196,6 +197,7 @@ vi.mock("@/lib/store/appStore", () => ({
   openNewThread: mock.openNewThread,
   consumeComposerRestore: mock.consumeComposerRestore,
   pushToast: mock.pushToast,
+  openThread: mock.openThread,
   getClient: () => ({ request: mock.request }),
   threadTarget: (threadId: string) => ({
     key: mock.front.key,
@@ -596,22 +598,62 @@ describe("a send whose files still upload", () => {
     expect(mock.prepare.calls).toEqual([threadTrayKey(HOST, THREAD)]);
   });
 
-  it("is called off with Cancel, and by losing the computer, keeping the draft", async () => {
-    const view = renderComposer();
+  /** The computer in the store's state goes out of reach, or comes back. */
+  const connection = (status: "online" | "offline") => {
+    mock.state.connection.status = status;
+    act(() => {
+      for (const listener of [...mock.storeListeners]) listener();
+    });
+  };
+
+  /** The one notice raised, checked to name the thread. */
+  const notice = () => {
+    expect(mock.pushToast).toHaveBeenCalledTimes(1);
+    const toast = mock.pushToast.mock.calls[0]?.[0];
+    expect(toast).toMatchObject({ title: "Not sent: A thread", ttlMs: Number.POSITIVE_INFINITY });
+    return toast;
+  };
+
+  it("is called off with Cancel, without a notice, keeping the draft", async () => {
+    renderComposer();
     typeInto(textarea(), "Look at this");
     fireEvent.keyDown(textarea(), { key: "Enter" });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByText("Sending when uploads finish")).toBeNull());
     expect(textarea().value).toBe("Look at this");
-
-    fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(screen.getByText("Sending when uploads finish")).toBeTruthy();
-    mock.state.connection.status = "offline";
-    for (const listener of [...mock.storeListeners]) listener();
-    view.rerender(composer({}));
-    await waitFor(() => expect(screen.queryByText("Sending when uploads finish")).toBeNull());
-    expect(textarea().value).toBe("Look at this");
     expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(mock.pushToast).not.toHaveBeenCalled();
+  });
+
+  it("survives a short drop, however often it comes", async () => {
+    vi.useFakeTimers();
+    renderComposer();
+    typeInto(textarea(), "Look at this");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    for (let drop = 0; drop < 3; drop += 1) {
+      connection("offline");
+      await act(() => vi.advanceTimersByTimeAsync(RECONNECT_GRACE_MS - 1_000));
+      connection("online");
+    }
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_GRACE_MS * 2));
+    vi.useRealTimers();
+    expect(screen.getByText("Sending when uploads finish")).toBeTruthy();
+    release();
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.pushToast).not.toHaveBeenCalled();
+  });
+
+  it("says so when an upload fails while another thread is open", async () => {
+    const view = renderComposer();
+    typeInto(textarea(), "Look at this");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    view.rerender(composer({ thread_id: "thread_other", title: "Another" }));
+    mock.prepare.gone = true;
+    release();
+    await waitFor(() => expect(mock.pushToast).toHaveBeenCalled());
+    expect(notice().description).toBe("A file did not upload. Your message is kept as a draft.");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(readThreadDraft(HOST, THREAD)).toBe("Look at this");
   });
 
   it("clears the thread it was sent from, and leaves another one free to send", async () => {
@@ -685,7 +727,9 @@ describe("a send whose files still upload", () => {
     expect(mock.sendMessage.mock.calls[0]?.[0]).toBe(`${THREAD}@@machine_a`);
   });
 
-  it("ends when the computer goes out of reach with no composer open", async () => {
+  it("ends, and says so, when the computer stays out of reach with no composer open", async () => {
+    mock.front.key = "machine_a";
+    vi.useFakeTimers();
     const first = renderComposer();
     typeInto(textarea(), "Look at this");
     fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -693,7 +737,13 @@ describe("a send whose files still upload", () => {
 
     mock.state.hosts.host_ui = { online: false, name: "atlas" };
     for (const listener of [...mock.storeListeners]) listener();
-    await settleSends();
+    await vi.advanceTimersByTimeAsync(RECONNECT_GRACE_MS);
+    vi.useRealTimers();
+    mock.front.key = null;
+    const { description, action } = notice();
+    expect(description).toBe("The computer stayed out of reach. Your message is kept as a draft.");
+    action.onClick();
+    expect(mock.openThread).toHaveBeenCalledWith(`${THREAD}@@machine_a`);
     mock.state.hosts.host_ui = { online: true, name: "atlas" };
     release();
     await settleSends();

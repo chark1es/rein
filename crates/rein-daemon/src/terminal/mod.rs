@@ -334,6 +334,12 @@ impl TerminalManager {
         lock(&self.sessions).len()
     }
 
+    /// Terminals whose shell or command still runs, watched or not: what a
+    /// restart of this daemon would end.
+    pub fn running_count(&self) -> usize {
+        self.sessions_where(Session::is_alive).len()
+    }
+
     /// Shells installed on `host`, default first (ADR-063).
     ///
     /// A list detected within [`SHELLS_TTL`] is reused, and callers that

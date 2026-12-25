@@ -32,6 +32,16 @@ pub struct Health {
     pub active_turns: u64,
     /// Harness installs running right now; 0 from a daemon that does not say.
     pub running_installs: u64,
+    /// Terminals whose shell still runs; 0 from a daemon that does not say.
+    pub open_terminals: u64,
+}
+
+impl Health {
+    /// Whether a restart now would end nothing: no turn, no install and no
+    /// terminal, which only its tab's X closes (ADR-258).
+    pub fn is_idle(&self) -> bool {
+        self.active_turns == 0 && self.running_installs == 0 && self.open_terminals == 0
+    }
 }
 
 /// What to do about the daemon that answers on the local port.
@@ -132,6 +142,10 @@ pub fn parse_health(response: &str) -> Option<Health> {
             .get("running_installs")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0),
+        open_terminals: value
+            .get("open_terminals")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -144,6 +158,7 @@ mod tests {
             version: Some(version.to_owned()),
             active_turns,
             running_installs: 0,
+            open_terminals: 0,
         }
     }
 
@@ -225,7 +240,8 @@ mod tests {
                 Some(&Health {
                     version: None,
                     active_turns: 0,
-                    running_installs: 0
+                    running_installs: 0,
+                    open_terminals: 0
                 }),
                 0,
                 "2.3.0"
@@ -252,8 +268,24 @@ mod tests {
             Some(Health {
                 version: None,
                 active_turns: 0,
-                running_installs: 0
+                running_installs: 0,
+                open_terminals: 0
             })
         );
+    }
+
+    #[test]
+    fn an_open_terminal_keeps_the_daemon_from_a_restart() {
+        let health = |fields: &str| {
+            parse_health(&format!(
+                "HTTP/1.1 200 OK\r\n\r\n{{\"version\":\"2.3.0\",\"active_turns\":0{fields}}}"
+            ))
+            .expect("a health report")
+        };
+        assert!(!health(",\"open_terminals\":1").is_idle());
+        assert!(health(",\"open_terminals\":0").is_idle());
+        assert!(!health(",\"running_installs\":1").is_idle());
+        // A daemon from before the field is judged by what it does say.
+        assert!(health("").is_idle());
     }
 }

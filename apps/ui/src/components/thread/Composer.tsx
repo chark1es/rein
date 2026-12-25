@@ -30,6 +30,8 @@ import {
   beginSend,
   cancelUploadWait,
   endSend,
+  noticeUnsent,
+  type SendTarget,
   sendPhase,
   unclearSends,
   useSendPhase,
@@ -966,13 +968,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // the chips still there: one removed during the check is not sent. Files
     // still uploading are waited for first: the press is the send, and only
     // this thread's box waits with it.
-    const signal = attachments.uploading
-      ? waitForUploads(trayKey, { machine, host: submittedHost })
-      : undefined;
+    const target: SendTarget = {
+      machine,
+      host: submittedHost,
+      threadId: submittedThread,
+      title: summary.title,
+    };
+    const signal = attachments.uploading ? waitForUploads(trayKey, target) : undefined;
     const submission = await prepareSubmit(signal ? { signal } : {});
     // Cancelled, out of reach, a failed upload or a file that is gone: the
-    // draft stays.
-    if (submission === null) return;
+    // draft stays, and a wait nobody may be watching says so.
+    if (submission === null) {
+      if (signal) noticeUnsent(signal, target, "uploads");
+      return;
+    }
     if (signal) beginSend(trayKey);
     // The chips as they are now, not as the press rendered them: one added
     // during the check goes with this send (and leaves the box with it), one
@@ -989,7 +998,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
     // person's text is never lost while they decide.
-    if (outcome === "failed") return;
+    if (outcome === "failed") {
+      if (signal) noticeUnsent(signal, target, "send");
+      return;
+    }
     if (outcome === "unclear") {
       // Remember the copy this send left behind: the row that restores it
       // clears exactly this draft, never newer typing.

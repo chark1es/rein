@@ -985,6 +985,7 @@ pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "threads": threads,
         "active_turns": active_turns,
         "running_installs": running_installs,
+        "open_terminals": state.terminals.running_count(),
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
 }

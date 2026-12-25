@@ -348,6 +348,13 @@ impl OpenCodeParser {
         self.turn_generation
     }
 
+    /// Whether the turn's end was reported and nothing holds it back: a steer
+    /// written now would not join it, and OpenCode would run it as a turn of
+    /// its own.
+    pub(super) fn turn_ended(&self) -> bool {
+        self.turn_done && !self.admission.holds()
+    }
+
     /// The open turn, if any.
     pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
         self.turn_open.then_some(TurnProbe {

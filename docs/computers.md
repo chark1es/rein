@@ -57,7 +57,8 @@ prints (a banner, a terminal title) and options such as `set -e` don't get in th
 start waits up to about five seconds for a slow shell. A slower one, usual right after a boot, gets
 another 20 seconds in the background; meanwhile the daemon starts with what the shell said last
 time, which the app keeps in `login-env` in its data folder, readable by you only. If the late
-answer has another `PATH` and nothing is running, the daemon starts again once with it. A launchd
+answer has another `PATH` and nothing is running (no turn, no install, no open terminal), the daemon
+starts again once with it. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 

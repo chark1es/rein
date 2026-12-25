@@ -34,6 +34,13 @@
     "choiceHold": "Hold for Queue or Steer",
     "waiting": "Sending when uploads finish"
   },
+  "unsent": {
+    "title": "Not sent: {{thread}}",
+    "unreachable": "The computer stayed out of reach. Your message is kept as a draft.",
+    "upload": "A file did not upload. Your message is kept as a draft.",
+    "other": "Your message is kept as a draft.",
+    "open": "Open thread"
+  },
   "edit": {
     "title": "Editing a queued message",
     "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn",

@@ -78,7 +78,9 @@ All notable changes to rein are recorded here. The format follows
 - **Photos from a phone upload faster.** A picture larger than a model can use is fitted on the phone
   first. HEIC photos go up as JPEG where the device can read them, so the agent sees them.
 - **Press Send while files are still uploading.** The message goes once they are up, also when you
-  open another page meanwhile; Cancel calls it off and keeps your draft.
+  open another page meanwhile or the connection drops for a few seconds. If an upload fails or the
+  computer stays out of reach, a notice names the thread and opens it. Cancel calls the send off. Your
+  draft is kept either way.
 - **Dictate for up to 20 minutes** instead of five. A note says when the limit was reached.
 - **The desktop window opens at once.** It says rein is starting until this computer's daemon answers,
   instead of showing nothing while a slow shell profile, a data upgrade or WSL holds it up.
@@ -177,7 +179,10 @@ All notable changes to rein are recorded here. The format follows
   no longer stops the agent. A shortcut you recorded on such a layout was saved by the key's place on a
   US keyboard: record it again in Settings → Shortcuts if it moved.
 - **Agents find your tools after a slow login shell.** A shell that takes more than five seconds after a
-  boot is asked again, and rein uses its last answer meanwhile.
+  boot is asked again, and rein uses its last answer meanwhile. A terminal you opened in the meantime
+  keeps running.
+- **A steer that comes back after its turn ended starts the next turn** instead of waiting for you to send
+  something else. One the agent may have read says **May have been delivered** and is not sent again.
 - **Switches, ticks and the selected thread are visible in Windows contrast themes.**
 - **Two windows no longer undo each other's collapsed folders and pane widths.**
 - Searching Settings, files, models, skills and groups finds accented names typed without the accent.
