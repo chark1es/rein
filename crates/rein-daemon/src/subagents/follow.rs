@@ -246,6 +246,35 @@ fn descendants_active(view: &SubagentView) -> bool {
     })
 }
 
+impl Record {
+    /// Starts this record over for a follow-up on the child's computer:
+    /// working again while the request is out, so the link stays up for it;
+    /// the answer fills in the rest. A `watch` must not ask for it meanwhile:
+    /// that computer may still report the earlier finish.
+    fn replace_remote_run(&mut self, grant: Option<&rein_protocol::WorkGrant>) {
+        self.replaced_run = self.view.started_at;
+        self.view.state = SubagentState::Starting;
+        self.view.agent_state = AgentState::Queued;
+        self.view.finished_at = None;
+        self.wake_owed = false;
+        // A stop asked for the earlier run (perhaps while that computer was
+        // offline) belongs to that run: the new one starts unstopped, or its
+        // computer's confirmation of the grant would be refused.
+        self.cancel_requested = false;
+        self.sent_family = grant.map(|grant| grant.family.clone());
+        self.wake_grant = grant.cloned();
+        self.grant_recorded = true;
+    }
+
+    /// Whether `reported` is late news of the run a follow-up replaced. After
+    /// a path came back an ending is told twice, pushed and as the answer to
+    /// `watch`, and a follow-up sent after the first meets the second. Each
+    /// run has its own start on the child's computer.
+    fn is_replaced_run(&self, reported: &SubagentView) -> bool {
+        self.replaced_run.is_some() && self.replaced_run == reported.started_at
+    }
+}
+
 impl Inner {
     /// The computer `host` names: by host id, machine id or name.
     fn resolve_peer(&self, wanted: &HostId) -> Result<Peer, SubagentError> {
@@ -537,6 +566,7 @@ impl Inner {
                     run_since: None,
                     run_grant: None,
                     sent_family: admission.grant.as_ref().map(|grant| grant.family.clone()),
+                    replaced_run: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
@@ -764,21 +794,8 @@ impl Inner {
                 )));
             }
             let previous = record.clone();
-            // Working again while the request is out, so the link stays up for
-            // it; the answer fills in the rest. A `watch` must not ask for it
-            // meanwhile: that computer may still report the earlier finish.
-            record.view.state = SubagentState::Starting;
-            record.view.agent_state = AgentState::Queued;
-            record.view.finished_at = None;
-            record.wake_owed = false;
-            // A stop asked for the earlier run (perhaps while that computer
-            // was offline) belongs to that run: the new one starts unstopped,
-            // or its computer's confirmation of the grant would be refused.
-            // A rollback below puts the earlier record back, flag and all.
-            record.cancel_requested = false;
-            record.sent_family = authority.grant.as_ref().map(|grant| grant.family.clone());
-            record.wake_grant = authority.grant.clone();
-            record.grant_recorded = true;
+            // A rollback below puts the earlier record back, flags and all.
+            record.replace_remote_run(authority.grant.as_ref());
             (record.view.host.clone(), name, previous)
         };
         // As for a spawn: a revoke now is seen here, or when that computer
@@ -868,7 +885,11 @@ impl Inner {
                 )))
             }
             Err(CallError::Lost(reason)) => {
-                // It may have reached that computer; the next `watch` says.
+                // It may have reached that computer; the next `watch` says, and
+                // when it did not, the earlier run is that computer's word.
+                if let Some(record) = self.records.lock().await.get_mut(id.as_str()) {
+                    record.replaced_run = None;
+                }
                 self.persist_id(id.as_str()).await;
                 Err(SubagentError::Conflict(format!(
                     "lost the link to {name} while it took the follow-up ({reason}); \
@@ -998,7 +1019,9 @@ impl Inner {
     /// Takes a state the child's computer reported.
     async fn apply_remote_state(&self, state: RemoteState) {
         let id = state.view.subagent_id.clone();
-        self.apply_remote_view(state.view, state.nested).await;
+        if !self.apply_remote_view(state.view, state.nested).await {
+            return;
+        }
         self.apply_remote_approvals(RemoteApprovals {
             subagent_id: id,
             approvals: state.approvals,
@@ -1007,17 +1030,25 @@ impl Inner {
     }
 
     /// Folds the child's record on its computer into this one, with the
-    /// subagents it runs itself when that computer reported them.
-    async fn apply_remote_view(&self, reported: SubagentView, nested: Option<RemoteNested>) {
+    /// subagents it runs itself when that computer reported them. `false` for
+    /// one that says nothing about the current run.
+    async fn apply_remote_view(
+        &self,
+        reported: SubagentView,
+        nested: Option<RemoteNested>,
+    ) -> bool {
         let id = reported.subagent_id.clone();
         let (view, finished, settled_after) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id.as_str()) else {
-                return;
+                return false;
             };
+            if record.is_replaced_run(&reported) {
+                return false;
+            }
             let was_terminal = record.view.is_terminal();
             let Some(remote) = record.view.remote.as_mut() else {
-                return;
+                return false;
             };
             remote.reachable = true;
             remote.last_seen = Some(Utc::now());
@@ -1031,6 +1062,8 @@ impl Inner {
                 // settles the stop it owed.
                 if reported.is_terminal() {
                     record.stop_owed = false;
+                    // Which run that was, for a follow-up to it.
+                    record.view.started_at = reported.started_at.or(record.view.started_at);
                 }
                 // Its own subagents may still be running and asking; once
                 // the last one ends, their cards come down.
@@ -1078,6 +1111,7 @@ impl Inner {
         } else if settled_after {
             let _ = self.threads.sync_remote_approvals(&parent, &id, &[]).await;
         }
+        true
     }
 
     /// Shows the child's waiting hands on the parent's card.
@@ -1755,6 +1789,7 @@ mod tests {
                 run_since: None,
                 run_grant: None,
                 sent_family: Some(family.to_owned()),
+                replaced_run: None,
                 run_from: None,
                 wake_owed: false,
                 continuing_until: None,
@@ -1869,6 +1904,72 @@ mod tests {
                 .confirm_for_peer(&studio(), &asked(&id, "family-c"))
                 .await
         );
+    }
+
+    /// After a path came back Studio tells a run's end twice. The second
+    /// telling, met by a follow-up, is not the follow-up's end: it stays the
+    /// parent's running child, its grant is confirmed, and its own result is
+    /// the one the parent gets.
+    #[tokio::test]
+    async fn a_late_report_of_the_replaced_run_does_not_end_the_follow_up() {
+        let grants = Arc::new(Grants::default());
+        grants.allow("family-a");
+        let manager = parent_computer(&grants).await;
+        let inner = &manager.inner;
+        let id = sent(&manager, "family-a").await;
+        let grant = rein_protocol::WorkGrant {
+            client_id: "client".into(),
+            family: "family-a".into(),
+            ceiling: None,
+        };
+        let running = manager.get(&id).await.expect("view");
+        let first = Utc::now();
+        let report = |started_at, state, error: Option<&str>| RemoteState {
+            view: SubagentView {
+                started_at: Some(started_at),
+                state,
+                result: error.map(|error| rein_protocol::SubagentResult {
+                    error: Some(error.into()),
+                    ..Default::default()
+                }),
+                ..running.clone()
+            },
+            approvals: Vec::new(),
+            nested: None,
+        };
+        let refused = || report(first, SubagentState::Failed, Some("the link dropped"));
+        inner.apply_remote_state(refused()).await;
+        assert_eq!(manager.get(&id).await.unwrap().state, SubagentState::Failed);
+
+        edit(&manager, &id, |record| {
+            record.replace_remote_run(Some(&grant))
+        })
+        .await;
+        // Before Studio's answer to the follow-up, and after it.
+        inner.apply_remote_state(refused()).await;
+        let view = manager.get(&id).await.unwrap();
+        assert_eq!(view.state, SubagentState::Starting, "{view:?}");
+        let second = first + chrono::Duration::seconds(1);
+        inner
+            .apply_remote_state(report(second, SubagentState::Running, None))
+            .await;
+        inner.apply_remote_state(refused()).await;
+        let view = manager.get(&id).await.unwrap();
+        assert_eq!(view.state, SubagentState::Running, "{view:?}");
+        assert!(
+            inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await,
+            "Studio may run the follow-up"
+        );
+
+        inner
+            .apply_remote_state(report(second, SubagentState::Completed, None))
+            .await;
+        inner.apply_remote_state(refused()).await;
+        let view = manager.get(&id).await.unwrap();
+        assert_eq!(view.state, SubagentState::Completed, "{view:?}");
+        assert!(view.result.is_none(), "{view:?}");
     }
 
     /// The `confirm_grant` request, as Studio sends it over the link, is

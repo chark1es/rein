@@ -135,6 +135,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A follow-up to a subagent on another computer survives a dropped connection.** Sent right after the
+  link came back, it could end at once with the earlier run's error, and the other computer then refused
+  to run it.
 - **Command output in a thread reads as it would in a terminal.** Colours show as colours, not codes, and
   a progress bar shows its last state instead of every step. Copy and find use the same plain text.
 - **An agent hears when its typing or click did nothing** in a browser tab: a disabled or read-only

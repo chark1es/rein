@@ -323,6 +323,11 @@ struct Record {
     /// travels), so that computer's confirmation asks after this grant
     /// (ADR-157). Never stored: after a restart here, nothing is confirmed.
     sent_family: Option<String>,
+    /// On the parent's computer, when the run a follow-up replaced began, by
+    /// the other computer's clock: a report that names it is late news of
+    /// that run, never the new one's. Never stored: a restart opens a new
+    /// link, which asks for the state afresh.
+    replaced_run: Option<chrono::DateTime<Utc>>,
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
@@ -990,6 +995,7 @@ impl Inner {
                 run_since: stored.run_since_ms,
                 run_grant: None,
                 sent_family: None,
+                replaced_run: None,
                 run_from: stored.run_from_seq,
                 wake_owed: stored.wake_owed,
                 continuing_until: None,
@@ -1345,6 +1351,7 @@ impl Inner {
                     run_since: None,
                     run_grant: None,
                     sent_family: None,
+                    replaced_run: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
@@ -3700,6 +3707,7 @@ mod tests {
             run_since: None,
             run_grant: None,
             sent_family: None,
+            replaced_run: None,
             run_from: None,
             wake_owed: false,
             continuing_until: None,
