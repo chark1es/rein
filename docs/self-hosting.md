@@ -471,7 +471,9 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 - **Muted finished turns (ADR-269):** migration `0023_push_finished.sql` adds
   `push_devices.finished` (on by default). A phone that turns it off gets no alert for a
   completed turn. While relays of both versions share the database, one from before the
-  migration still sends that phone every alert.
+  migration still sends that phone every alert. Migration `0024_push_clears.sql` adds
+  `push_devices.clears` (off by default): an Android app that sets it has the thread's old
+  notification removed by a muted finish.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded, and so is a replayed refresh token that revoked
   its session family; a routine token refresh is not (it happens every ten minutes per device).

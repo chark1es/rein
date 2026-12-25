@@ -216,6 +216,9 @@ pub struct PushDeviceRow {
     pub token_strikes: i32,
     /// Whether it is alerted when a turn completes (ADR-269).
     pub finished: bool,
+    /// Whether its build handles the quiet frame that removes one thread's
+    /// notification (ADR-269).
+    pub clears: bool,
 }
 
 /// One alert claimed from the push outbox (ADR-219), with the registration it
@@ -260,8 +263,9 @@ pub struct NewPushRow {
     pub push_device_id: Uuid,
     /// This copy's APNs collapse id, or empty.
     pub thread_key: String,
-    /// The transitions this copy announces: the alert's own, or only the
-    /// failures among them for a phone that muted finished turns (ADR-269).
+    /// The transitions this copy is for: the alert's own or, for a phone that
+    /// muted finished turns, its failures or the one finish it clears the
+    /// thread's notification for (ADR-269).
     pub members: Vec<PushAlertMember>,
     /// The alert's fields, sealed for this row.
     pub sealed: SealedSecret,
@@ -278,7 +282,8 @@ pub struct NewPushAlert<'a> {
     pub members: &'a [PushAlertMember],
     /// When the relay stops trying.
     pub expires_at: DateTime<Utc>,
-    /// One row per registration it goes to.
+    /// One row per registration it goes to; one that muted finished turns can
+    /// have several (ADR-269).
     pub rows: Vec<NewPushRow>,
     /// The relay process writing it, which clears the finish it marked
     /// pending for these threads (see [`Store::claim_push_transition`]).
@@ -2185,7 +2190,8 @@ impl Store {
     /// The upsert is keyed by `(user_id, device_id)`: registering again
     /// replaces the token instead of creating a second deliverable row.
     /// `finished` is whether the phone is alerted when a turn completes
-    /// (ADR-269).
+    /// and `clears` whether its build can remove a thread's notification
+    /// quietly (ADR-269).
     #[allow(clippy::too_many_arguments)]
     pub async fn register_push_device(
         &self,
@@ -2196,6 +2202,7 @@ impl Store {
         package_name: Option<&str>,
         app_version: Option<&str>,
         finished: bool,
+        clears: bool,
     ) -> Result<PushDeviceRow> {
         if device_id.trim().is_empty() || token.trim().is_empty() {
             return Err(AppError::bad_request(
@@ -2222,13 +2229,14 @@ impl Store {
         .await?;
         let row = sqlx::query_as::<_, PushDeviceRow>(
             "INSERT INTO push_devices
-             (id, user_id, device_id, token, platform, package_name, app_version, finished)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+             (id, user_id, device_id, token, platform, package_name, app_version, finished,
+              clears)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
              ON CONFLICT (user_id, device_id) DO UPDATE SET
                  token = $4, platform = $5, package_name = $6, app_version = $7, finished = $8,
-                 updated_at = now(), token_strikes = 0, first_strike_at = NULL, dead_at = NULL
+                 clears = $9, updated_at = now(), token_strikes = 0, first_strike_at = NULL, dead_at = NULL
              RETURNING id, user_id, device_id, token, platform, package_name, app_version,
-                       created_at, updated_at, token_strikes, finished",
+                       created_at, updated_at, token_strikes, finished, clears",
         )
         .bind(Uuid::now_v7())
         .bind(user_id)
@@ -2238,6 +2246,7 @@ impl Store {
         .bind(package_name)
         .bind(app_version)
         .bind(finished)
+        .bind(clears)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2285,7 +2294,8 @@ impl Store {
     pub async fn push_devices(&self, user_id: Uuid) -> Result<Vec<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT p.id, p.user_id, p.device_id, p.token, p.platform, p.package_name,
-                    p.app_version, p.created_at, p.updated_at, p.token_strikes, p.finished
+                    p.app_version, p.created_at, p.updated_at, p.token_strikes, p.finished,
+                    p.clears
              FROM push_devices p
              JOIN devices d ON d.id::text = p.device_id
              WHERE p.user_id = $1 AND d.revoked_at IS NULL AND p.dead_at IS NULL
@@ -2307,7 +2317,7 @@ impl Store {
     ) -> Result<Option<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT id, user_id, device_id, token, platform, package_name, app_version,
-                    created_at, updated_at, token_strikes, finished
+                    created_at, updated_at, token_strikes, finished, clears
              FROM push_devices WHERE user_id = $1 AND device_id = $2 AND dead_at IS NULL",
         )
         .bind(user_id)
@@ -2609,7 +2619,7 @@ impl Store {
                        o.nonce, o.ciphertext, o.attempts, o.expires_at,
                        p.id AS p_id, p.user_id AS p_user_id, p.device_id, p.token, p.platform,
                        p.package_name, p.app_version, p.created_at, p.updated_at,
-                       p.token_strikes, p.finished"
+                       p.token_strikes, p.finished, p.clears"
         ))
         .bind(scope)
         .bind(platforms)
@@ -2644,6 +2654,7 @@ impl Store {
                     updated_at: row.try_get("updated_at")?,
                     token_strikes: row.try_get("token_strikes")?,
                     finished: row.try_get("finished")?,
+                    clears: row.try_get("clears")?,
                 },
             });
         }

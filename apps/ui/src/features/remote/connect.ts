@@ -794,6 +794,8 @@ export class ConnectClient {
     appVersion?: string;
     /** `false` mutes alerts for completed turns only; an older relay ignores it. */
     finished?: boolean;
+    /** This build can remove one thread's notification quietly; unset means no. */
+    clears?: boolean;
   }): Promise<void> {
     await this.authorized("PUT", "/v1/push/devices", {
       device_id: input.deviceId,
@@ -802,6 +804,7 @@ export class ConnectClient {
       package_name: input.packageName ?? null,
       app_version: input.appVersion ?? null,
       finished: input.finished ?? null,
+      clears: input.clears ?? null,
     });
   }
 

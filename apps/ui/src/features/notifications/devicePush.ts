@@ -59,6 +59,11 @@ export type DeviceAlertsState = {
   configured: boolean | null;
   /** The relay can mute finished turns; `null` when it did not answer. */
   canMuteFinished: boolean | null;
+  /**
+   * A muted finish removes the thread's notification: this build handles the
+   * frame and the relay sends it. `null` when the relay did not answer.
+   */
+  clearsMuted: boolean | null;
   token: string | null;
   error: string | null;
 };
@@ -244,8 +249,8 @@ function rememberRemovedWhileDenied(removed: boolean): void {
 
 /**
  * The last registration Connect accepted, as a digest of everything it
- * carried (account, device, token, platform, app version, finished alerts) and
- * when. The push token itself is never stored here.
+ * carried (account, device, token, platform, app version, finished alerts,
+ * whether the build clears notifications) and when. The push token itself is never stored here.
  */
 type LastRegistration = { fingerprint: string; at: number };
 
@@ -305,6 +310,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
       registered: false,
       configured: null,
       canMuteFinished: null,
+      clearsMuted: null,
       token: null,
       error: null,
     };
@@ -317,6 +323,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
   let error = result.kind === "failed" ? result.error : null;
   let configured: boolean | null = null;
   let canMuteFinished: boolean | null = null;
+  let clearsMuted: boolean | null = null;
   let registered = lastRegistered;
   const client = currentConnectClient();
   if (client) {
@@ -328,6 +335,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
       configured = relay.platform_configured ?? relay.configured;
       // A relay from before ADR-269 does not send the field and mutes nothing.
       canMuteFinished = typeof relay.finished === "boolean";
+      clearsMuted = relay.clears === true;
       // The relay answers about this device's own row. The account's other
       // phones say nothing about whether this one can receive an alert.
       registered = relay.registered === true;
@@ -346,6 +354,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
     registered,
     configured,
     canMuteFinished,
+    clearsMuted,
     token: status?.token ?? null,
     error,
   };
@@ -406,6 +415,7 @@ export async function registerDeviceAlerts({
     result.status.appVersion,
     PACKAGE_NAME,
     finished ? "finished" : "finished-muted",
+    result.status.clears ? "clears" : "",
   ]);
   const last = readLastRegistration();
   if (
@@ -430,6 +440,7 @@ export async function registerDeviceAlerts({
     // serves this app and h4rn 1.x's (ADR-066).
     packageName: PACKAGE_NAME,
     finished,
+    clears: result.status.clears,
   });
   // The switch, or the whole session, may have been turned off while the PUT
   // was in flight. A fresh registration must not revive a phone the person

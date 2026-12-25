@@ -980,7 +980,11 @@ function NotificationsForm() {
                 </div>
               </div>
             ) : null}
-            {liveShell && deviceOn && liveUpdates && !finishedShown ? (
+            {liveShell &&
+            deviceOn &&
+            liveUpdates &&
+            !finishedShown &&
+            device.clearsMuted === false ? (
               <p className="q-field-note q-muted">{t("notifications.finishedAlertsLive")}</p>
             ) : null}
             {liveShell && !deviceLiveUpdatesUsable(device) ? (

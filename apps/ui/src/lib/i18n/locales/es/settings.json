@@ -229,7 +229,7 @@
     "finishedAlertsLabel": "Avisos de turnos terminados",
     "finishedAlertsHint": "Desactívalo para silenciarlos en este teléfono. Las aprobaciones, preguntas, fallos y límites siguen avisando.",
     "finishedAlertsRelayTooOld": "Este servidor de Connect aún no puede silenciar los turnos terminados, así que llegan todos los avisos. Su operador debe actualizarlo.",
-    "finishedAlertsLive": "Mientras los turnos terminados están silenciados, la notificación en vivo de un agente que ha terminado permanece hasta que vuelvas a abrir rein.",
+    "finishedAlertsLive": "Mientras los turnos terminados están silenciados, la notificación en vivo de un agente que ha terminado permanece hasta que vuelvas a abrir rein. Con la última versión de la app y del servidor de Connect desaparece sola.",
     "liveUpdates": "Mostrar los agentes en curso como notificaciones en vivo",
     "liveUpdatesHint": "Una notificación persistente indica el hilo y el proyecto mientras un agente trabaja, espera una aprobación o te pregunta algo. La reemplaza el aviso de terminado, fallido o de límite.",
     "liveUpdatesNeedDevice": "Activa Notificaciones del dispositivo para usar las notificaciones en vivo.",

@@ -38,4 +38,12 @@ platform_configured: boolean | null,
  * Older relays omit it: they cannot mute those alerts, so unset means
  * every alert arrives whatever the phone asked for.
  */
-finished: boolean | null, };
+finished: boolean | null, 
+/**
+ * Whether a muted finish removes the thread's notification from the
+ * caller's own device (ADR-269): the relay can send that frame and the
+ * device registered a build that handles it.
+ *
+ * Older relays omit it; unset means the notification stays.
+ */
+clears: boolean | null, };

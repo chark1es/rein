@@ -19866,9 +19866,30 @@ either.
 - **The choice is checked again before a send**, beside the sign-in check. A waiting finish is dropped when
   the phone muted finishes since. The sealed alert's own state decides, so the outbox needs no new column;
   a group that holds a failure has the state `failed` and goes.
-- **The app clears the Live Update.** A muted finish sends nothing, so the entry stays until the app next
-  receives that computer's thread list and removes it, as after a Stop. The settings page says so. No frame
-  an installed Android build understands clears an entry without showing an alert.
+- **A muted finish clears the thread's notification on Android.** The phone gets a clear in place of the
+  finish: a data message with the thread, its computer and the time of the finish, and no title, project or
+  words. The phone removes the thread's notification without a sound and shows nothing. A muted group sends
+  one clear per finished thread.
+- **Only a build that asked gets one.** An older build would show the frame as an alert. The native shell
+  reports `clears` and the registration carries it (`PushDeviceRegistration.clears`, unset means no; stored
+  in `push_devices.clears`, migration 0024). The interface cannot answer for the shell, because an update
+  can put a newer interface in an older one. The relay checks again before each send. Other phones keep the
+  entry until the app next receives that computer's thread list, as after a Stop, and the settings page
+  says so there (`ConnectPushStatus.clears`).
+- **A clear never removes something newer.** Single alerts now carry `at`, the daemon's time of the
+  transition, and the phone keeps it inside the notification. A clear removes only an older Working, Needs
+  approval, question or limit of the same thread on the same computer. A turn that started again stays. So
+  does an unread failure, which is news of its own, and an entry with no time, from an older relay.
+- **In the outbox a clear is the finish** (ADR-219): same kind, transition, expiry and retries, written in
+  the same transaction and sent before the next turn's start. A finish muted while it waits becomes a clear.
+- **FCM gets it at normal priority and holds it for an hour**, where an alert is high priority with 5
+  minutes. Android demotes an app whose high-priority messages show nothing, which would delay approvals. A
+  sleeping phone gets the clear when it next wakes, and the time check makes late safe. Longer would risk
+  FCM's limit of 100 waiting messages, past which it drops them all.
+- **An iPhone needs none.** Its Live Activity is drawn by the app from the thread list; the relay never
+  updates it, so muting leaves nothing behind there. An answered "Needs approval" can stay in Notification
+  Centre. Removing it takes a background push, which the app does not declare, which iOS may delay or drop,
+  and which it does not deliver to an app the person closed.
 - **`ConnectPushStatus.finished` says the relay can do this.** An older relay omits it. The switch then
   shows on, is disabled and names the reason, because every alert does arrive.
 - **The choice is part of the registration's fingerprint** (ADR-221), so a change is sent at once, and one
@@ -19876,11 +19897,11 @@ either.
 
 ### Consequences
 
-- Between a muted finish and the next time the app is open, Android can show "Working" for an agent that is
-  done. Closing that gap takes a quiet frame that a later Android build handles, sent only to builds that
-  say they do.
-- An alert that the finish would have replaced, such as an answered "Needs approval", stays in the tray.
-- A relay from before this version that shares the database still sends every alert.
+- The clear needs the new store build and a relay with migration 0024. Without both, "Working" stays until
+  the app is next open, and an answered "Needs approval" stays in the tray.
+- A clear can be lost: FCM timed out, the phone was unreachable for over an hour, or the computer's clock
+  was set back during the turn. The entry then stays until the app is open, as before.
+- A relay from before this version that shares the database still sends every alert, and no clears.
 
 **Rejected.** Sending the finish and letting the phone hide it (installed builds would show it, and iOS
 shows an alert without asking the app); withholding `working` from a muted phone (it would lose Live Updates

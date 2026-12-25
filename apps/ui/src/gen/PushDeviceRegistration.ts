@@ -32,4 +32,13 @@ app_version: string | null,
  * `false` mutes only those: approvals, questions, failures and limits
  * always alert. Older clients omit it; unset means yes.
  */
-finished: boolean | null, };
+finished: boolean | null, 
+/**
+ * Whether this phone's build handles the quiet frame that removes one
+ * thread's notification (ADR-269).
+ *
+ * The native shell says so, not the interface, which can be newer than
+ * the shell it runs in. Older clients omit it; unset means no, and the
+ * relay never sends the frame.
+ */
+clears: boolean | null, };

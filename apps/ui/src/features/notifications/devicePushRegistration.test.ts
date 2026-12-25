@@ -13,7 +13,7 @@ import {
   setDeviceFinishedAlerts,
 } from "./devicePush";
 
-type Shell = { permission: string; token: string; appVersion: string };
+type Shell = { permission: string; token: string; appVersion: string; clears?: boolean };
 
 /** An Android shell whose permission, token and version a test can change. */
 function stubShell(initial: Partial<Shell> = {}): Shell {
@@ -31,6 +31,7 @@ function stubShell(initial: Partial<Shell> = {}): Shell {
         token: shell.token,
         channel: true,
         appVersion: shell.appVersion,
+        clears: shell.clears,
       };
     }),
   });
@@ -258,6 +259,23 @@ describe("muting finished alerts (ADR-269)", () => {
     expect(relay.registerPushDevice).toHaveBeenCalledTimes(3);
     expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
       expect.objectContaining({ finished: false }),
+    );
+  });
+
+  it("tells Connect the build clears notifications only when the shell says so", async () => {
+    const shell = stubShell();
+    signedIn();
+    const relay = connect();
+    // A newer interface in an older shell, which would show the frame.
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ clears: false }),
+    );
+    shell.clears = true;
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ clears: true }),
     );
   });
 

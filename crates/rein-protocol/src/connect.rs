@@ -1623,6 +1623,14 @@ pub struct PushDeviceRegistration {
     /// always alert. Older clients omit it; unset means yes.
     #[serde(default)]
     pub finished: Option<bool>,
+    /// Whether this phone's build handles the quiet frame that removes one
+    /// thread's notification (ADR-269).
+    ///
+    /// The native shell says so, not the interface, which can be newer than
+    /// the shell it runs in. Older clients omit it; unset means no, and the
+    /// relay never sends the frame.
+    #[serde(default)]
+    pub clears: Option<bool>,
 }
 
 /// What this relay can do about push, and how many devices this account has.
@@ -1656,6 +1664,13 @@ pub struct ConnectPushStatus {
     /// every alert arrives whatever the phone asked for.
     #[serde(default)]
     pub finished: Option<bool>,
+    /// Whether a muted finish removes the thread's notification from the
+    /// caller's own device (ADR-269): the relay can send that frame and the
+    /// device registered a build that handles it.
+    ///
+    /// Older relays omit it; unset means the notification stays.
+    #[serde(default)]
+    pub clears: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1672,6 +1687,7 @@ mod tests {
         }))
         .expect("an older phone's registration still parses");
         assert_eq!(phone.finished, None);
+        assert_eq!(phone.clears, None);
         let relay: ConnectPushStatus = serde_json::from_value(serde_json::json!({
             "configured": true,
             "devices": 1,
@@ -1680,6 +1696,7 @@ mod tests {
         }))
         .expect("an older relay's status still parses");
         assert_eq!(relay.finished, None);
+        assert_eq!(relay.clears, None);
     }
 
     #[test]

@@ -46,7 +46,7 @@ function stubAndroidShell(): ReturnType<typeof vi.fn> {
 }
 
 /** Signed in to Connect, with this phone's Device notifications on. */
-function signInWithDeviceAlerts(relay: { finished?: boolean } = {}) {
+function signInWithDeviceAlerts(relay: { finished?: boolean; clears?: boolean } = {}) {
   window.localStorage.setItem("rein.push.deviceAlerts", "1");
   const registerPushDevice = vi.fn(async () => undefined);
   setConnectClient({
@@ -202,6 +202,18 @@ describe("notification settings", () => {
       ),
     );
     expect(screen.getByText(/stays until you next open rein/)).toBeTruthy();
+  });
+
+  it("does not warn about a Live Update that Connect clears", async () => {
+    stubAndroidShell();
+    signInWithDeviceAlerts({ finished: false, clears: true });
+    window.localStorage.setItem("rein.push.liveUpdates", "1");
+    window.localStorage.setItem("rein.push.finishedMuted", "1");
+    render(<SettingsPage section="notifications" />);
+    const toggle = await screen.findByRole("switch", { name: "Finished turn alerts" });
+    await vi.waitFor(() => expect(toggle.getAttribute("aria-disabled")).toBeNull());
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByText(/stays until you next open rein/)).toBeNull();
   });
 
   it("says an older Connect server cannot mute finished turns", async () => {

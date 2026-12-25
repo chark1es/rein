@@ -229,7 +229,7 @@
     "finishedAlertsLabel": "Finished turn alerts",
     "finishedAlertsHint": "Turn off to mute them on this phone. Approvals, questions, failures and limits still alert.",
     "finishedAlertsRelayTooOld": "This Connect server cannot mute finished turns yet, so every alert arrives. Its operator has to update it.",
-    "finishedAlertsLive": "While finished turns are muted, a finished agent's live notification stays until you next open rein.",
+    "finishedAlertsLive": "While finished turns are muted, a finished agent's live notification stays until you next open rein. The latest rein app and Connect server remove it on their own.",
     "liveUpdates": "Show running agents as live notifications",
     "liveUpdatesHint": "An ongoing notification names the thread and project while an agent works, waits for an approval or asks you something. The finish, failure or limit alert replaces it.",
     "liveUpdatesNeedDevice": "Turn on Device notifications to use live notifications.",

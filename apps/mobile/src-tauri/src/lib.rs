@@ -212,6 +212,10 @@ struct PushStatusValue {
     token: Option<String>,
     #[allow(dead_code)]
     channel: bool,
+    /// Whether this build handles the frame that removes one thread's
+    /// notification (ADR-269); iOS does not say, which means no.
+    #[serde(default)]
+    clears: bool,
     /// Filled by the shell from its own crate version.
     #[serde(default, rename = "appVersion")]
     app_version: String,
@@ -392,6 +396,7 @@ fn push_status(app: tauri::AppHandle) -> Result<PushStatusValue, String> {
             permission: "default".into(),
             token: None,
             channel: false,
+            clears: false,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
@@ -1118,9 +1123,11 @@ mod tests {
             permission: "granted".to_string(),
             token: None,
             channel: true,
+            clears: true,
             app_version: "1.2.3".to_string(),
         };
         let json = serde_json::to_value(&value).expect("serialise push status");
+        assert_eq!(json["clears"], true);
         assert_eq!(json["appVersion"], "1.2.3");
         assert!(
             json.get("app_version").is_none(),
