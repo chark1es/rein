@@ -436,6 +436,18 @@ impl Client {
         }
     }
 
+    /// The next event of the journal. The host list, sent again once the
+    /// installed harnesses are known, is not one: it carries the sequence the
+    /// connection is at.
+    async fn next_journal_event(&mut self) -> (u64, Event) {
+        loop {
+            let (seq, event) = self.next_event().await;
+            if !matches!(event, Event::HostsChanged { .. }) {
+                return (seq, event);
+            }
+        }
+    }
+
     async fn wait_event(&mut self, predicate: impl Fn(&Event) -> bool) -> (u64, Event) {
         self.wait_event_within(EVENT_TIMEOUT, predicate).await
     }
@@ -863,10 +875,26 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             assert!(usage_model_merges, "this daemon merges models");
             assert!(hosts[0].online);
             assert_eq!(hosts[0].host_id, host);
+            // The daemon answers while it still asks each installed CLI for
+            // its version (ADR-178). It says so, and sends the list once it
+            // knows.
+            let harnesses = if hosts[0].harnesses_detecting {
+                assert!(hosts[0].harnesses.is_empty(), "{:?}", hosts[0]);
+                let (_, event) = client
+                    .wait_event(|event| matches!(event, Event::HostsChanged { .. }))
+                    .await;
+                let Event::HostsChanged { hosts, .. } = event else {
+                    unreachable!()
+                };
+                assert!(!hosts[0].harnesses_detecting, "{:?}", hosts[0]);
+                hosts[0].harnesses.clone()
+            } else {
+                hosts[0].harnesses.clone()
+            };
             // The fake harness stands in for Claude Code. The host lists only
             // CLIs actually installed (#139), so Codex or Antigravity appear
             // only on a machine that has them; a CI runner does not.
-            assert!(hosts[0].harnesses.contains(&HarnessKind::ClaudeCode));
+            assert!(harnesses.contains(&HarnessKind::ClaudeCode));
         }
         other => panic!("unexpected hello: {other:?}"),
     }
@@ -1069,7 +1097,7 @@ async fn reconnecting_with_since_seq_replays_without_gaps() {
     let mut live_seqs = Vec::new();
     let mut saw_delta = false;
     loop {
-        let (seq, event) = client.next_event().await;
+        let (seq, event) = client.next_journal_event().await;
         live_seqs.push(seq);
         saw_delta |=
             matches!(&event, Event::MessageDelta { text, .. } if text.contains("replay me"));
@@ -1289,15 +1317,13 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
 
     assert!(inventory.apply_switches(&switch(false)));
     let (_, event) = client
-        .wait_event(|event| matches!(event, Event::HostsChanged { .. }))
+        .wait_event(|event| listed(event) == Some(false))
         .await;
     // The daemon's own host stays listed, marked off, so the client hides it.
     assert_eq!(listed(&event), Some(false), "{event:?}");
 
     assert!(inventory.apply_switches(&switch(true)));
-    let (_, event) = client
-        .wait_event(|event| matches!(event, Event::HostsChanged { .. }))
-        .await;
+    let (_, event) = client.wait_event(|event| listed(event) == Some(true)).await;
     assert_eq!(listed(&event), Some(true), "{event:?}");
 
     daemon.stop().await;
@@ -1576,12 +1602,14 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
     // A first connect starts at the live edge: everything the new thread emits
     // after the subscribe answer is above the boundary the daemon named.
     create_with_host(&mut client, host, "boundary", HarnessKind::ClaudeCode).await;
+    let mut reached = replay_through;
     let last_seq = loop {
-        let (seq, event) = client.next_event().await;
+        let (seq, event) = client.next_journal_event().await;
         assert!(
-            seq > replay_through,
-            "live sequence {seq} must be above the served head {replay_through}"
+            seq > reached,
+            "live sequence {seq} must be above {reached}; the served head is {replay_through}"
         );
+        reached = seq;
         if matches!(event, Event::TurnCompleted { .. }) {
             break seq;
         }
