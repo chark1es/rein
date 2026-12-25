@@ -763,6 +763,7 @@ async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
         .request(ClientRequest::CommitHostUpdate {
             request_id: "r1".into(),
             stop_running_turns: false,
+            stop_terminals: None,
         })
         .await
         .expect("answered");

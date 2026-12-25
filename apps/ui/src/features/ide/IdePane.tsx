@@ -34,11 +34,11 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
-import type { FsDiffCommit, ThreadSummary } from "@/gen";
+import type { FsDiff, FsDiffCommit, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agent";
-import { toProtoError } from "@/lib/client/errors";
+import { errorWords, toProtoError } from "@/lib/client/errors";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
@@ -293,6 +293,35 @@ export function IdePane() {
       void session.openDiff(path, source);
     },
     [diffTabPath, session.openDiff],
+  );
+
+  /** Undoes the change on screen, or says why not and shows the file as it is. */
+  const revert = useCallback(
+    async (diff: FsDiff) => {
+      const { path } = diff;
+      try {
+        const end = await session.revertTo(diff);
+        if (end !== "reverted") {
+          pushToast({
+            title: i18n.t(end === "unsaved" ? "ide:diff.revertUnsaved" : "ide:diff.revertChanged", {
+              path,
+            }),
+            description: i18n.t(
+              end === "unsaved" ? "ide:diff.revertUnsavedBody" : "ide:diff.revertChangedBody",
+            ),
+          });
+          if (end === "unsaved") return;
+        }
+        void session.rereadDiff(diff);
+      } catch (error) {
+        pushToast({
+          title: i18n.t("ide:diff.revertFailed", { path }),
+          description: errorWords(toProtoError(error)).message,
+          variant: "error",
+        });
+      }
+    },
+    [session.revertTo, session.rereadDiff],
   );
 
   /** Adds every pending comment to the thread's draft; sending stays manual. */
@@ -777,7 +806,7 @@ export function IdePane() {
                   session.openFile(path);
                   setPanel(null);
                 }}
-                onRevert={(path, content) => void session.revertTo(path, content)}
+                onRevert={(diff) => void revert(diff)}
                 onSendComments={sendReviewComments}
                 onCompareHead={() => void session.selectDiffSource("head")}
                 onRefresh={() => void session.refreshDiffLists()}

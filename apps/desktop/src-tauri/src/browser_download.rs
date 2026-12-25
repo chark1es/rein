@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 const MAX_RUNNING: usize = 8;
 
 /// How long the end of a refused download is waited for. The engine cancels
-/// it at once and reports that like any failed download.
+/// it at once and reports that like any failed download, or not at all.
 const REFUSAL_ENDS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Saved downloads the shell can still show.
@@ -101,6 +101,17 @@ struct Running {
     tab: String,
     url: String,
     path: PathBuf,
+    /// A failure was reported that may have been this one's or a refused
+    /// one's. From then on it no longer keeps its address or its place, but
+    /// its file is still known should it be saved after all.
+    doubtful_from: Option<Instant>,
+}
+
+impl Running {
+    /// Whether it still keeps the page from another download.
+    fn holds(&self, now: Instant) -> bool {
+        self.doubtful_from.is_none_or(|from| now < from)
+    }
 }
 
 /// A download that was refused and whose end has not been reported yet.
@@ -110,11 +121,20 @@ struct Refused {
     at: Instant,
 }
 
+impl Refused {
+    /// Whether its end should have come by `now`.
+    fn is_late(&self, now: Instant) -> bool {
+        now.duration_since(self.at) >= REFUSAL_ENDS_WITHIN
+    }
+}
+
 /// The tabs' downloads: those running, and those saved that can be shown.
 ///
 /// The engines name a download that ended by its tab and address. Only Windows
 /// adds the file, and only when it was saved. So a tab downloads an address
-/// once at a time, and the end of a refused one is told apart from it.
+/// once at a time. A failure while a refused one's end is still to come can be
+/// either's: nothing is said of it, and the next event decides. When none
+/// comes, the address is free again, since the running one may have ended.
 #[derive(Default)]
 pub struct Downloads {
     running: Vec<Running>,
@@ -125,10 +145,30 @@ pub struct Downloads {
 
 impl Downloads {
     /// Where `tab`'s file from `url` goes in `dir`; none while too many run, or
-    /// while the tab still downloads that address.
-    pub fn start(&mut self, tab: &str, url: &str, dir: &Path, suggested: &str) -> Option<PathBuf> {
-        if self.running.len() >= MAX_RUNNING || self.position(tab, url).is_some() {
+    /// while the tab still downloads that address at `now`.
+    pub fn start(
+        &mut self,
+        tab: &str,
+        url: &str,
+        dir: &Path,
+        suggested: &str,
+        now: Instant,
+    ) -> Option<PathBuf> {
+        let same = |running: &Running| running.tab == tab && running.url == url;
+        let holding = self.running.iter().filter(|running| running.holds(now));
+        if holding.clone().count() >= MAX_RUNNING || holding.clone().any(same) {
             return None;
+        }
+        // An older refusal's end is not coming any more, and must not hide this
+        // one's. Of the doubtful ones before it only the last is remembered.
+        self.refused
+            .retain(|refused| refused.tab != tab || refused.url != url || !refused.is_late(now));
+        if let Some(last) = self.running.iter().rposition(same) {
+            let mut at = 0;
+            self.running.retain(|running| {
+                at += 1;
+                at > last || !same(running)
+            });
         }
         // One that runs may not have made its file yet.
         let path = unique(dir, &safe_name(suggested), |path| {
@@ -138,19 +178,22 @@ impl Downloads {
             tab: tab.to_owned(),
             url: url.to_owned(),
             path: path.clone(),
+            doubtful_from: None,
         });
         Some(path)
     }
 
-    fn position(&self, tab: &str, url: &str) -> Option<usize> {
-        self.running
-            .iter()
-            .position(|running| running.tab == tab && running.url == url)
-    }
-
     /// `tab` was not let save `url`, for whatever reason, at `now`.
     pub fn refuse(&mut self, tab: &str, url: &str, now: Instant) {
-        self.drop_settled(now);
+        // One whose address nothing downloads any more has nothing to be
+        // mistaken for.
+        let running = &self.running;
+        self.refused.retain(|refused| {
+            !refused.is_late(now)
+                || running
+                    .iter()
+                    .any(|running| running.tab == refused.tab && running.url == refused.url)
+        });
         self.refused.push(Refused {
             tab: tab.to_owned(),
             url: url.to_owned(),
@@ -158,14 +201,9 @@ impl Downloads {
         });
     }
 
-    /// Forgets refusals whose end the engine never reported.
-    fn drop_settled(&mut self, now: Instant) {
-        self.refused
-            .retain(|refused| now.duration_since(refused.at) < REFUSAL_ENDS_WITHIN);
-    }
-
     /// `tab`'s download of `url` ended at `now`: its file, or none for one that
-    /// was refused. `file` is where the engine says it saved it.
+    /// was refused, or may have been. `file` is where the engine says it saved
+    /// it.
     pub fn end(
         &mut self,
         tab: &str,
@@ -174,7 +212,7 @@ impl Downloads {
         file: Option<PathBuf>,
         now: Instant,
     ) -> Option<PathBuf> {
-        self.drop_settled(now);
+        let same = |running: &Running| running.tab == tab && running.url == url;
         // A refused download never succeeds. When the running one fails too,
         // either order of the two ends leaves one failure to report.
         if !success
@@ -183,10 +221,27 @@ impl Downloads {
                 .iter()
                 .position(|refused| refused.tab == tab && refused.url == url)
         {
-            self.refused.remove(at);
-            return None;
+            let late = self.refused.remove(at).is_late(now);
+            let running = self
+                .running
+                .iter_mut()
+                .rfind(|running| same(running) && running.doubtful_from.is_none())?;
+            // So late it is most likely the running one's: the view hears it,
+            // and hears better if the file is saved after all.
+            running.doubtful_from = Some(if late { now } else { now + REFUSAL_ENDS_WITHIN });
+            return late.then(|| running.path.clone());
         }
-        let at = self.position(tab, url)?;
+        // A doubtful one and a later one from the same address: the engine's
+        // file, or the one that is there, says which was saved.
+        let saved = |path: &Path| match &file {
+            Some(file) => file == path,
+            None => path.exists(),
+        };
+        let at = self
+            .running
+            .iter()
+            .position(|running| success && same(running) && saved(&running.path))
+            .or_else(|| self.running.iter().rposition(same))?;
         let chosen = self.running.remove(at).path;
         Some(file.unwrap_or(chosen))
     }
@@ -285,7 +340,7 @@ mod tests {
         let mut start = |name: &str| {
             address += 1;
             let url = format!("http://localhost/{address}");
-            let path = downloads.start("t1", &url, dir.path(), name);
+            let path = downloads.start("t1", &url, dir.path(), name, Instant::now());
             shown(&path.unwrap())
         };
         assert_eq!(start("data.csv"), "data (1).csv");
@@ -300,7 +355,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut downloads = Downloads::default();
         let now = Instant::now();
-        let mut start = |tab: &str, url: &str| downloads.start(tab, url, dir.path(), "x");
+        let mut start = |tab: &str, url: &str| downloads.start(tab, url, dir.path(), "x", now);
         let first = start("t1", "http://a/x").unwrap();
         let second = start("t1", "http://a/y").unwrap();
         let other = start("t2", "http://a/x").unwrap();
@@ -328,8 +383,8 @@ mod tests {
         for refused_first in [true, false] {
             for success in [true, false] {
                 let mut downloads = Downloads::default();
-                let path = downloads.start("t1", URL, dir.path(), "x").unwrap();
-                assert_eq!(downloads.start("t1", URL, dir.path(), "x"), None);
+                let path = downloads.start("t1", URL, dir.path(), "x", now).unwrap();
+                assert_eq!(downloads.start("t1", URL, dir.path(), "x", now), None);
                 downloads.refuse("t1", URL, now);
                 let ends = if refused_first {
                     [false, success]
@@ -341,16 +396,65 @@ mod tests {
                     .filter_map(|success| downloads.end("t1", URL, success, None, now))
                     .collect();
                 assert_eq!(ended, [path], "{refused_first} {success}");
-                assert!(downloads.start("t1", URL, dir.path(), "x").is_some());
+                assert!(downloads.start("t1", URL, dir.path(), "x", now).is_some());
             }
         }
 
         // An engine that never reports a refused one's end hides no failure.
         let mut downloads = Downloads::default();
-        let path = downloads.start("t1", URL, dir.path(), "x").unwrap();
+        let path = downloads.start("t1", URL, dir.path(), "x", now).unwrap();
         downloads.refuse("t1", URL, now);
         let later = now + REFUSAL_ENDS_WITHIN;
-        assert_eq!(downloads.end("t1", URL, false, None, later), Some(path));
+        assert_eq!(
+            downloads.end("t1", URL, false, None, later),
+            Some(path.clone())
+        );
+        // Nor does one that reports it late hide that the file was saved.
+        assert_eq!(downloads.end("t1", URL, true, None, later), Some(path));
+    }
+
+    /// The only failure that is reported may be the running one's, on an engine
+    /// that says nothing of a refused one. The page can try again.
+    #[test]
+    fn a_failure_that_may_be_a_refusals_never_blocks_the_address() {
+        const URL: &str = "http://a/x";
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut downloads = Downloads::default();
+        let mut start =
+            |downloads: &mut Downloads, at| downloads.start("t1", URL, dir.path(), "x", at);
+        let first = start(&mut downloads, now).unwrap();
+        assert_eq!(start(&mut downloads, now), None);
+        downloads.refuse("t1", URL, now);
+        assert_eq!(downloads.end("t1", URL, false, None, now), None);
+        assert_eq!(start(&mut downloads, now), None, "it may still run");
+
+        let later = now + REFUSAL_ENDS_WITHIN;
+        let second = start(&mut downloads, later).unwrap();
+        assert_ne!(second, first);
+        // The first ran all the while, and both are saved.
+        std::fs::write(&first, "first").unwrap();
+        assert_eq!(
+            downloads.end("t1", URL, true, None, later),
+            Some(first.clone())
+        );
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(downloads.end("t1", URL, true, None, later), Some(second));
+
+        // Again and again, without filling the places other downloads need.
+        let mut at = later;
+        for _ in 0..MAX_RUNNING * 2 {
+            let path = start(&mut downloads, at).unwrap();
+            downloads.refuse("t1", URL, at);
+            assert_eq!(downloads.end("t1", URL, false, None, at), None);
+            at += REFUSAL_ENDS_WITHIN;
+            assert!(downloads.running.len() <= 2, "{}", path.display());
+        }
+        assert!(
+            downloads
+                .start("t1", "http://a/y", dir.path(), "y", at)
+                .is_some()
+        );
     }
 
     #[test]
@@ -358,7 +462,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut downloads = Downloads::default();
         downloads
-            .start("t1", "http://a/x", dir.path(), "x")
+            .start("t1", "http://a/x", dir.path(), "x", Instant::now())
             .unwrap();
         let file = dir.path().join("elsewhere");
         let ended = downloads.end("t1", "http://a/x", true, Some(file.clone()), Instant::now());
@@ -368,23 +472,24 @@ mod tests {
     #[test]
     fn a_page_cannot_start_downloads_without_end() {
         let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
         let mut downloads = Downloads::default();
         for address in 0..MAX_RUNNING {
             assert!(
                 downloads
-                    .start("t1", &format!("http://a/{address}"), dir.path(), "x")
+                    .start("t1", &format!("http://a/{address}"), dir.path(), "x", now)
                     .is_some()
             );
         }
         assert!(
             downloads
-                .start("t2", "http://a/x", dir.path(), "x")
+                .start("t2", "http://a/x", dir.path(), "x", now)
                 .is_none()
         );
         downloads.forget("t1");
         assert!(
             downloads
-                .start("t2", "http://a/x", dir.path(), "x")
+                .start("t2", "http://a/x", dir.path(), "x", now)
                 .is_some()
         );
     }

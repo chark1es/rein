@@ -9,8 +9,11 @@
 //! Shapes and paths are those of `@opencode/protocol` and `@opencode/schema`
 //! 2.2.6 (rein's minimum) through 2.6.7, which define them identically.
 
+use std::sync::Arc;
+
 use rein_protocol::{ApprovalOption, ApprovalQuestion, ApprovalQuestionOption};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
 /// The owner OpenCode names for a form that belongs to no session (a question
 /// from an MCP server). rein runs one server per thread, so it is the
@@ -38,12 +41,27 @@ pub(super) struct Form {
 }
 
 /// A form rein cannot show, to be cancelled with `message`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct DeclinedForm {
     pub(super) session: String,
     pub(super) id: String,
+    /// What about it rein cannot show.
+    pub(super) reason: String,
     /// Told to the agent.
     pub(super) message: String,
+    /// Told when OpenCode names the form again, or says how it ended.
+    pub(super) news: Arc<Notify>,
+}
+
+/// What is known of a form rein is cancelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Declining {
+    /// OpenCode still waits for it, as far as rein knows.
+    Open,
+    /// OpenCode no longer has it open, as after a cancel.
+    Closed,
+    /// It went some other way: it was answered elsewhere, or its turn ended.
+    Gone,
 }
 
 #[derive(Clone, Debug)]

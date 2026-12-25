@@ -164,6 +164,12 @@
     "bannerSince": "{{harness}} 自 {{time}} 起在 <b>{{title}}</b> 中的更改",
     "thisTurn": "此回合",
     "revertFile": "还原文件",
+    "revertUnavailable": "无法还原此文件：此处无法比较两个版本。",
+    "revertChanged": "读取此差异后，{{path}} 已更改",
+    "revertChangedBody": "未还原任何内容。差异现在显示文件的当前内容。请查看后再次还原。",
+    "revertUnsaved": "{{path}} 有未保存的编辑",
+    "revertUnsavedBody": "未还原任何内容。请先保存或放弃这些编辑。",
+    "revertFailed": "{{path}} 未还原",
     "accept": "接受"
   },
   "files": {

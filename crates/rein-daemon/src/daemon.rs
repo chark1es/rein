@@ -1322,6 +1322,10 @@ impl DaemonBuilder {
             Arc::new(crate::host_update::RestartWork {
                 turns: Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
                 installs: harness_versions.machine_installs(),
+                terminals: {
+                    let terminals = Arc::clone(&terminals);
+                    Arc::new(move || terminals.running_count())
+                },
             }),
         )
         .await;

@@ -258,6 +258,13 @@ impl ThreadManager {
             return Err(MoveFailure::Busy);
         }
         let meta = &record.meta;
+        // What stands in a removed worktree's place is not this thread's to
+        // send (ADR-264).
+        if crate::worktrees::create::restore::Target::of(meta)
+            .is_some_and(|target| target.is_missing())
+        {
+            return Err(MoveFailure::Repository);
+        }
         let messages = self
             .inner
             .journaled_history(id)
@@ -415,6 +422,7 @@ impl ThreadManager {
             .await
             .map_err(|_| MoveFailure::Git)?;
         let path = created.path.clone();
+        let owner = created.owner();
         let guard = WorktreeRollback(Some(created));
         let workspace_path = path.to_str().ok_or(MoveFailure::Git)?.to_owned();
         let identity = tokio::task::spawn_blocking(move || {
@@ -426,12 +434,12 @@ impl ThreadManager {
         let thread_id = ThreadId::new_uuid_v7();
         let now = self.now();
         let checkout = crate::journal::ThreadCheckout {
+            path: workspace_path.clone(),
             common_dir: identity.common_dir.clone(),
             branch: request.branch().map(str::to_owned),
             head: None,
-            location: Some(crate::worktrees::create::restore::location_of(
-                std::path::Path::new(&workspace_path),
-            )),
+            owner,
+            restoring: None,
         };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),

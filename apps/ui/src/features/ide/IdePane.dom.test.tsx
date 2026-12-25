@@ -49,6 +49,10 @@ const mock = vi.hoisted(() => {
       search_id?: string;
     }>,
     phone: false,
+    /** Titles of the notices shown. */
+    toasts: [] as string[],
+    /** A file's text on disk, when it is not what {@link after} says. */
+    disk: {} as Record<string, string>,
     /** What the editor surface was last drawn with. */
     editor: null as {
       path: string;
@@ -181,7 +185,7 @@ vi.mock("@/lib/store/appStore", async () => {
     ensureThread: () => undefined,
     navigate: () => undefined,
     openNewThread: () => undefined,
-    pushToast: () => undefined,
+    pushToast: (toast: { title: string }) => mock.toasts.push(toast.title),
     setIdeActivePath: (path: string | null) => {
       mock.state.ui.ideActivePath = path;
     },
@@ -274,7 +278,7 @@ function listing(path: string, workspace?: string): FsListing {
 }
 
 function file(path: string): FsFileContent {
-  const content = after(path);
+  const content = mock.disk[path] ?? after(path);
   return {
     path,
     content,
@@ -548,6 +552,8 @@ beforeEach(() => {
   mock.phone = false;
   mock.editor = null;
   mock.conflict = null;
+  mock.toasts = [];
+  mock.disk = {};
   mock.state.ui.pendingIdePath = null;
   mock.state.ui.pendingIdeLine = null;
   mock.emptyCommits = false;
@@ -690,6 +696,37 @@ describe("the diff pane stays on the file the person picked", () => {
       turn_id: turn,
     });
     expect(within(diffLines()).queryByRole("button", { name: /Line 1: anew/ })).toBeNull();
+  });
+
+  it("reverts a picked file that has no tab, once it is still what the diff shows", async () => {
+    mock.phone = true;
+    await mount();
+    await openDiff();
+    openChip(screen.getByRole("combobox", { name: "Diff source: Uncommitted" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Turn/ }));
+    openChip(await screen.findByRole("combobox", { name: "File: a.ts" }));
+    fireEvent.click(await screen.findByRole("option", { name: /b\.ts/ }));
+    await waitFor(() =>
+      expect(within(diffLines()).getByRole("button", { name: /Line 1: bnew/ })).toBeTruthy(),
+    );
+    const revert = () => fireEvent.click(screen.getByRole("button", { name: "Revert file" }));
+    const writes = () => mock.requests.filter((request) => request.type === "fs_write");
+
+    mock.disk["b.ts"] = "somebody's\n";
+    revert();
+    await waitFor(() => expect(mock.toasts).toEqual(["b.ts changed since this diff was read"]));
+    expect(writes()).toEqual([]);
+
+    mock.disk["b.ts"] = "bnew turn\n";
+    await waitFor(() => expect(screen.getByRole("button", { name: "Revert file" })).toBeTruthy());
+    revert();
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toMatchObject({
+      path: "b.ts",
+      content: "bold turn\n",
+      base_etag: "etag-b.ts",
+    });
+    expect(mock.toasts).toHaveLength(1);
   });
 
   it("follows the editor tab in a Branch review", async () => {

@@ -5,6 +5,12 @@
 //! back at the path the thread recorded, on the branch it recorded, and
 //! through the same claim, recovery record and rollback as a new worktree.
 //!
+//! A daemon can be killed at any step. So [`WorktreeCreator::look`] says what
+//! will be checked out and under which token, the thread records that, and only
+//! then does [`WorktreeCreator::restore`] change anything. The next look clears
+//! a checkout whose files are not whole and starts over, and finishes one whose
+//! hook, submodules or setup were cut short.
+//!
 //! Nothing is taken from anyone: a path that exists is never written to, a
 //! branch checked out elsewhere stays there, and a registration that still
 //! holds work git would delete is left alone. Each of those is a refusal that
@@ -13,13 +19,35 @@
 use rein_protocol::{MissingWorktree, WorktreeRestore};
 
 use super::super::{
-    branch_in_progress, branch_tip, drop_registration, verify_missing_registration,
-    verify_no_operation, verify_nothing_staged,
+    OPERATION_STATE, branch_in_progress, branch_tip, drop_registration, own_admin_dirs,
+    verify_missing_registration, verify_no_operation, verify_nothing_staged,
 };
 use super::*;
 use crate::journal::{ThreadCheckout, ThreadMeta, WorktreeIdentity};
 
+/// How long after its thread a worktree older versions made can have been
+/// registered: a fetch and git's own steps come before it.
+const CREATE_SLACK: i64 = 15 * 60;
+
 /// The worktree a thread recorded: what to check out, and where.
+///
+/// # Whose worktree it is
+///
+/// Every adoption of a folder or a branch, and every registration dropped
+/// here, asks [`Self::standing`]. A path does not prove anything by itself: a
+/// link can lead it to another checkout, and git gives a removed worktree's
+/// name to the next one called the same. What proves a registration is the
+/// token rein wrote into it, which goes with it.
+///
+/// - The token the thread recorded, or that of a restore it began: it is the
+///   thread's, wherever it is, on any branch, with or without its folder.
+/// - A row from before the token was recorded: git's name for the
+///   registration, a token that the last create in the thread's folder left,
+///   and one minted when the thread was.
+/// - Another registration that names the thread's path as it is written, on
+///   the thread's branch: the thread can go on there. Its files are not the
+///   ones the thread left, so nothing is rewound in them.
+/// - Anything else is another worktree. It is refused, with what to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     /// The thread's workspace.
@@ -27,9 +55,56 @@ pub(crate) struct Target {
     common_dir: PathBuf,
     branch: Option<String>,
     head: Option<String>,
-    /// Where `path` led, and git's record of the checkout, as last recorded.
-    location: Option<PathBuf>,
-    admin: Option<PathBuf>,
+    /// The token in the registration rein made for the thread.
+    owner: Option<String>,
+    /// The token of a restore that began and is not finished.
+    restoring: Option<String>,
+    /// What tells that registration in a row without the token.
+    made: Option<Made>,
+}
+
+/// What a row without its registration's token knows of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Made {
+    admin: PathBuf,
+    /// The latest second it can have been registered.
+    by: i64,
+}
+
+impl Made {
+    fn of(meta: &ThreadMeta) -> Option<Self> {
+        let identity = meta.worktree_identity.as_ref()?;
+        // A thread moved here from another computer keeps its age, but its id
+        // is as old as its worktree.
+        let id = meta.thread_id.as_str().rsplit('_').next();
+        let made = id.and_then(minted).unwrap_or(0);
+        Some(Self {
+            admin: PathBuf::from(&identity.git_dir),
+            by: made.max(meta.created_at.timestamp()) + CREATE_SLACK,
+        })
+    }
+
+    /// Whether the registration `admin`, with the token `owner`, is this one.
+    fn is(&self, path: &Path, admin: &Path, owner: &str) -> bool {
+        self.admin == admin
+            && minted(owner).is_some_and(|at| at <= self.by)
+            && claim_names_owner(path, owner)
+    }
+}
+
+/// The second a UUID v7 was made.
+fn minted(id: &str) -> Option<i64> {
+    let (seconds, _) = uuid::Uuid::parse_str(id).ok()?.get_timestamp()?.to_unix();
+    i64::try_from(seconds).ok()
+}
+
+/// How a registration is the thread's; see [`Target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// The one rein made for it.
+    Own,
+    /// Another one in its place, on its branch.
+    InPlace,
 }
 
 impl Target {
@@ -41,18 +116,15 @@ impl Target {
             return None;
         }
         let path = PathBuf::from(&meta.workspace_path);
-        let admin = meta
-            .worktree_identity
-            .as_ref()
-            .map(|identity| PathBuf::from(&identity.git_dir));
         if let Some(checkout) = &meta.checkout {
             return Some(Self {
                 path,
                 common_dir: PathBuf::from(&checkout.common_dir),
                 branch: checkout.branch.clone(),
                 head: checkout.head.clone(),
-                location: checkout.location.as_ref().map(PathBuf::from),
-                admin,
+                owner: checkout.owner.clone(),
+                restoring: checkout.restoring.clone(),
+                made: Made::of(meta),
             });
         }
         // A row from before the record: the repository is known, and the
@@ -70,48 +142,212 @@ impl Target {
                 .filter(|branch| !branch.is_empty())
                 .map(str::to_owned),
             head: None,
-            location: None,
-            admin,
+            owner: None,
+            restoring: None,
+            made: Made::of(meta),
         })
     }
 
-    /// Whether the thread's checkout is not at its path. Another folder there,
-    /// an empty one or another repository's, is not it; another branch is.
-    /// Nor is a link to another checkout, at the path or above it.
-    pub(crate) fn is_missing(&self) -> bool {
-        match git::checkout_at(&self.path, &self.common_dir) {
-            None => true,
-            Some(git::CheckoutAt::Exactly) => false,
-            Some(git::CheckoutAt::ThroughLink { location, admin }) => {
-                !self.is_led_to(&location, &admin)
-            }
-        }
-    }
-
-    /// Whether the checkout a link above `path` leads to is the thread's: the
-    /// worktrees folder may be a link, and may move behind one.
+    /// How the registration `admin` is the thread's; `None` when it is not.
+    /// `in_place` says whether it names the thread's path as it is written.
     ///
-    /// The record's name alone does not tell once a location is known: git
-    /// gives a removed checkout's name to the next folder called the same.
-    fn is_led_to(&self, location: &Path, admin: &Path) -> bool {
-        if self.location.as_deref() == Some(location) {
-            return true;
+    /// The one place that decides it. A few small reads and no git, so a
+    /// status can ask.
+    fn standing(&self, admin: &Path, in_place: bool) -> Option<Standing> {
+        let own = registration_owner(admin).is_some_and(|token| {
+            [&self.owner, &self.restoring].contains(&&Some(token.clone()))
+                || (self.owner.is_none()
+                    && self
+                        .made
+                        .as_ref()
+                        .is_some_and(|made| made.is(&self.path, admin, &token)))
+        });
+        if own {
+            return Some(Standing::Own);
         }
-        if self.location.is_none() && self.admin.as_deref() == Some(admin) {
-            return true;
+        let branch = self.branch.as_ref()?;
+        (in_place && git::read_head(&admin.join("HEAD")) == git::Head::Branch(branch.clone()))
+            .then_some(Standing::InPlace)
+    }
+
+    /// The checkout at the thread's path, when it is the thread's.
+    fn present(&self) -> Option<(Standing, PathBuf)> {
+        let found = git::checkout_at(&self.path, &self.common_dir)?;
+        let standing = self.standing(&found.admin, found.in_place)?;
+        Some((standing, found.admin))
+    }
+
+    /// Whether the thread has no checkout at its path. Another folder there,
+    /// an empty one or another repository's, is not it; another branch in its
+    /// own is.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.present().is_none()
+    }
+
+    /// Whether the checkout at the path is the very one rein made for the
+    /// thread, so that its files are the ones the thread left.
+    pub(crate) fn is_own(&self) -> bool {
+        matches!(self.present(), Some((Standing::Own, _)))
+    }
+
+    /// Whether `other` is the same worktree: forks and side chats share their
+    /// source's. Another thread's may have had the same path.
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.common_dir == other.common_dir
+            && match (&self.owner, &other.owner) {
+                (Some(own), Some(theirs)) => own == theirs,
+                _ => self.branch == other.branch,
+            }
+    }
+
+    /// The thread's record of this worktree.
+    fn record(&self) -> ThreadCheckout {
+        ThreadCheckout {
+            path: self.path.display().to_string(),
+            common_dir: self.common_dir.display().to_string(),
+            branch: self.branch.clone(),
+            head: self.head.clone(),
+            owner: self.owner.clone(),
+            restoring: self.restoring.clone(),
         }
-        self.branch.as_ref().is_some_and(|branch| {
-            git::read_head(&admin.join("HEAD")) == git::Head::Branch(branch.clone())
+    }
+
+    /// The same worktree with what `record` says of it.
+    pub(crate) fn recorded(self, record: &ThreadCheckout) -> Self {
+        Self {
+            branch: record.branch.clone(),
+            head: record.head.clone(),
+            owner: record.owner.clone(),
+            restoring: record.restoring.clone(),
+            ..self
+        }
+    }
+
+    /// Whether the checkout there is one that the restore `restoring` made:
+    /// its hook, submodules or setup may be missing.
+    fn is_unfinished(&self) -> bool {
+        self.restoring.is_some()
+            && self
+                .present()
+                .is_some_and(|(_, admin)| registration_owner(&admin) == self.restoring)
+    }
+
+    /// Removes what the restore `token` left when it was killed before its
+    /// files were whole. Git writes a checkout's index last, so nobody can
+    /// have worked in one without it.
+    fn clear_half_made(&self, token: &str) -> Result<(), String> {
+        let dest = &self.path;
+        let Some((_, location, project)) = folders_of(dest) else {
+            return Ok(());
+        };
+        let entries = |dir: &Path| -> Vec<PathBuf> {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            entries.map(|entry| entry.path()).collect()
+        };
+        let gitfile = dest.join(".git");
+        let half: Vec<PathBuf> = entries(&self.common_dir.join("worktrees"))
+            .into_iter()
+            .filter(|admin| {
+                git::names(admin, dest).is_some()
+                    && !admin.join("index").exists()
+                    && match registration_owner(admin) {
+                        Some(owner) => owner == token,
+                        // Killed before the token was written there: the claim
+                        // has it, and there is no file yet.
+                        None => {
+                            claim_names_owner(dest, token)
+                                && entries(dest).iter().all(|entry| *entry == gitfile)
+                        }
+                    }
+            })
+            .map(|admin| git::norm(&admin))
+            .collect();
+        let empty = dest.is_dir() && entries(dest).is_empty();
+        if half.is_empty() && !empty {
+            return Ok(());
+        }
+        let _claim = ClaimLock::acquire(location, project, dest)?;
+        let removed = |path: &Path, result: std::io::Result<()>| match result {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("could not remove {}: {error}", path.display()))
+            }
+            _ => Ok(()),
+        };
+        // The folder first: its registration is what says it is ours.
+        if worktree_gitdir(dest).is_some_and(|admin| half.contains(&admin)) {
+            removed(dest, std::fs::remove_dir_all(dest))?;
+        } else if empty {
+            removed(dest, std::fs::remove_dir(dest))?;
+        }
+        for admin in &half {
+            removed(admin, std::fs::remove_dir_all(admin))?;
+        }
+        Ok(())
+    }
+
+    /// The record of the checkout that stands in the thread's place, once the
+    /// thread goes on in it: from here on it is the thread's on any branch.
+    /// `None` when it was all along.
+    fn adopt(&self) -> Option<ThreadCheckout> {
+        let Some((Standing::InPlace, admin)) = self.present() else {
+            return None;
+        };
+        let owner = registration_owner(&admin).or_else(|| {
+            let owner = new_token();
+            mark_registration(&admin, &owner).then_some(owner)
+        })?;
+        Some(ThreadCheckout {
+            owner: Some(owner),
+            restoring: None,
+            ..self.record()
         })
+    }
+
+    /// The registration that outlived the thread's folder at `listed`, if any.
+    /// An error says that it is another worktree's, or could be: dropping it
+    /// would take it from them, and so would their branch.
+    fn left_behind<'a>(
+        &self,
+        snapshot: &'a git::RegistrationSnapshot,
+        listed: &Path,
+    ) -> Result<Option<(&'a git::Registration, &'a Path)>, String> {
+        let Some(found) = snapshot
+            .iter()
+            .find(|registration| registration.path == listed)
+        else {
+            return Ok(None);
+        };
+        let admins = own_admin_dirs(
+            snapshot,
+            listed,
+            "git's record of a worktree there could not be read",
+        )?;
+        // Git drops one by its path, so two that name it are not told apart.
+        if let [admin] = admins
+            && self
+                .standing(admin, git::names(admin, &self.path) == Some(true))
+                .is_some()
+        {
+            return Ok(Some((found, admin.as_path())));
+        }
+        let on = match found.branch() {
+            Some(branch) => format!(" on branch `{branch}`"),
+            None => String::new(),
+        };
+        let at = listed.display();
+        Err(format!(
+            "git has another worktree{on} registered at {at}, and its folder is missing too. If it is gone for good, run `git worktree remove {at}` in the repository"
+        ))
     }
 }
 
 /// Which worktree is at `path` now, for whoever writes a thread's files back
 /// only while it is the one the thread recorded. `None` when it is not
-/// `target`, the thread's own: git gives a removed worktree's record name to
-/// another one, so a link there could lead to the same identity.
+/// `target`, the very one rein made for the thread: git gives a removed
+/// worktree's record name to another one, which then has the same identity.
 pub(crate) fn identity_now(target: Option<&Target>, path: &Path) -> Option<WorktreeIdentity> {
-    if target.is_some_and(Target::is_missing) {
+    if target.is_some_and(|target| !target.is_own()) {
         return None;
     }
     git::linked_identity(path)
@@ -142,16 +378,26 @@ pub(crate) fn checked_out(
         _ => return None,
     };
     Some(ThreadCheckout {
+        path: path.display().to_string(),
         branch,
         head,
         common_dir: now.common_dir,
-        location: Some(location_of(path)),
+        owner: registration_owner(Path::new(&now.git_dir)),
+        restoring: None,
     })
 }
 
-/// Where the checkout at `path` is, for [`ThreadCheckout::location`].
-pub(crate) fn location_of(path: &Path) -> String {
-    git::norm_listed(path).display().to_string()
+/// What [`WorktreeCreator::look`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The thread's checkout is there.
+    There,
+    /// Another checkout of its branch is in its place, and is the thread's
+    /// from now on.
+    Adopted(ThreadCheckout),
+    /// There is something to restore, or to finish. The thread records this
+    /// before [`WorktreeCreator::restore`] does it.
+    Begin(ThreadCheckout),
 }
 
 /// A worktree that is back.
@@ -243,6 +489,9 @@ fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
+/// Nobody else checks this folder out again, or adopts what is there.
+pub(crate) type FolderHold = tokio::sync::OwnedMutexGuard<()>;
+
 /// One lock per folder being checked out again, so threads that share it
 /// restore it once and none starts in half a checkout.
 #[derive(Default)]
@@ -251,7 +500,7 @@ pub(super) struct Folders(
 );
 
 impl Folders {
-    async fn hold(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn hold(&self, path: &Path) -> FolderHold {
         let folder = {
             let mut folders = lock(&self.0);
             folders.retain(|_, folder| Arc::strong_count(folder) > 1);
@@ -269,9 +518,10 @@ impl Folders {
 }
 
 impl WorktreeCreator {
-    /// Waits until nobody is checking `path` out again.
-    pub(crate) async fn wait_for_restore(&self, path: &Path) {
-        drop(self.restoring.hold(path).await);
+    /// Waits until nobody is checking `path` out again, and is the one who may
+    /// until the answer is dropped.
+    pub(crate) async fn hold_folder(&self, path: &Path) -> FolderHold {
+        self.restoring.hold(path).await
     }
 
     /// How `target` can come back; `None` while its checkout is there.
@@ -292,19 +542,63 @@ impl WorktreeCreator {
         Some(missing)
     }
 
-    /// Checks `target` out again; `Ok(None)` when its checkout is there.
+    /// What a thread that goes on in `target` has to do first. Changes nothing
+    /// but what an earlier restore left half done.
+    ///
+    /// `target` is read under the hold on its path ([`Self::hold_folder`]),
+    /// which is kept until the outcome is recorded: a thread that shares the
+    /// folder then knows the new registration for its own.
     ///
     /// With `commit`, a branch that was deleted is made again at it, if that
     /// is still the commit [`Self::missing`] offers.
-    pub(crate) async fn restore(
+    pub(crate) async fn look(
         &self,
         target: Target,
         commit: Option<String>,
-    ) -> Result<Option<Restored>, RestoreError> {
-        let folder = self.restoring.hold(&target.path).await;
-        if !target.is_missing() {
-            return Ok(None);
-        }
+    ) -> Result<Look, RestoreError> {
+        let data_dir = self.data_dir.clone();
+        // This daemon finished the checkout, and runs the setup now.
+        let setting_up = target
+            .restoring
+            .as_ref()
+            .is_some_and(|token| lock(&self.setting_up).contains(token));
+        tokio::task::spawn_blocking(move || {
+            if let Some(token) = target.restoring.as_ref().filter(|_| !setting_up) {
+                target.clear_half_made(token).map_err(RestoreError::early)?;
+                if target.is_unfinished() {
+                    return Ok(Look::Begin(target.record()));
+                }
+            }
+            if !target.is_missing() {
+                return Ok(target.adopt().map_or(Look::There, Look::Adopted));
+            }
+            let plan = plan(&target, &data_dir);
+            if !plan.comes_back(commit.as_deref()) {
+                return Err(RestoreError::Refused(plan.describe(&target)));
+            }
+            Ok(Look::Begin(ThreadCheckout {
+                head: match &plan.restore {
+                    WorktreeRestore::BranchGone { commit } => commit.clone(),
+                    _ => target.head.clone(),
+                },
+                branch: plan.branch,
+                owner: plan.token.or_else(|| target.owner.clone()),
+                restoring: Some(new_token()),
+                ..target.record()
+            }))
+        })
+        .await
+        .map_err(|error| RestoreError::early(format!("the worktree check failed: {error}")))?
+    }
+
+    /// Does what [`Self::look`] said has to begin, for a `target` that is
+    /// recorded so. The hold comes back with it.
+    pub(crate) async fn restore(
+        &self,
+        folder: FolderHold,
+        target: Target,
+        commit: Option<String>,
+    ) -> Result<(Restored, FolderHold), RestoreError> {
         let admission = self.admit().map_err(RestoreError::early)?;
         let running = self.pending.running();
         let cancel = running.cancel.clone();
@@ -313,44 +607,108 @@ impl WorktreeCreator {
         let restored = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
-            let _held = (folder, admission);
-            let created = restore_blocking(
-                &target,
-                commit.as_deref(),
-                &data_dir,
-                |project| {
-                    project_config
-                        .map(|store| ProjectWorktreeOptions::resolve(&store, project).submodules)
-                        .unwrap_or_default()
+            let (folder, _admission) = (folder, admission);
+            let submodules = |project: &Path| {
+                project_config
+                    .map(|store| ProjectWorktreeOptions::resolve(&store, project).submodules)
+                    .unwrap_or_default()
+            };
+            let branch = if target.is_unfinished() {
+                finish_blocking(&target, submodules, &cancel)?;
+                target.branch.clone()
+            } else {
+                let created =
+                    restore_blocking(&target, commit.as_deref(), &data_dir, submodules, &cancel)?;
+                if cancel.is_cancelled() {
+                    created.rollback();
+                    return Err(RestoreError::Failed {
+                        error: "the checkout was cancelled".to_owned(),
+                        branch: Some(created.branch),
+                    });
+                }
+                // The thread has owned this path all along.
+                created.keep();
+                Some(created.branch)
+            };
+            let checkout = checked_out(&target.path, None).unwrap_or(ThreadCheckout {
+                branch,
+                owner: target.restoring.clone(),
+                ..target.record()
+            });
+            let restored = Restored {
+                checkout: ThreadCheckout {
+                    restoring: target.restoring.clone(),
+                    ..checkout
                 },
-                &cancel,
-            )?;
-            if cancel.is_cancelled() {
-                created.rollback();
-                return Err(RestoreError::Failed {
-                    error: "the checkout was cancelled".to_owned(),
-                    branch: Some(created.branch),
-                });
-            }
-            // The thread has owned this path all along.
-            created.keep();
-            let identity = git::linked_identity(&created.path);
-            Ok(Restored {
-                checkout: checked_out(&created.path, None).unwrap_or(ThreadCheckout {
-                    common_dir: target.common_dir.display().to_string(),
-                    branch: Some(created.branch),
-                    head: None,
-                    location: Some(location_of(&created.path)),
-                }),
-                identity,
-                path: created.path,
-            })
+                identity: git::linked_identity(&target.path),
+                path: target.path,
+            };
+            Ok((restored, folder))
         })
         .await
         .map_err(|error| RestoreError::early(format!("the checkout task failed: {error}")))??;
         drop(running);
-        Ok(Some(restored))
+        Ok(restored)
     }
+
+    /// The restore `token` is done but for the project's setup, which this
+    /// daemon runs now: nobody else has to finish it.
+    pub(crate) fn runs_setup(&self, token: String) {
+        lock(&self.setting_up).insert(token);
+    }
+
+    /// Forgets the setups this daemon runs, as one that was killed does.
+    #[cfg(test)]
+    pub(crate) fn forget_setups(&self) {
+        lock(&self.setting_up).clear();
+    }
+}
+
+/// The token a create or restore writes into its registration.
+pub(super) fn new_token() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
+/// `<location>/<project>/<branch>` of a checkout rein made: its parent, the
+/// location, and the project's folder name.
+fn folders_of(dest: &Path) -> Option<(&Path, &Path, &str)> {
+    let parent = dest.parent()?;
+    Some((parent, parent.parent()?, parent.file_name()?.to_str()?))
+}
+
+/// The folder whose settings say how `common`'s submodules are checked out.
+fn project_folder(common: &Path) -> PathBuf {
+    git::repo_of(common).unwrap_or_else(|| common.to_path_buf())
+}
+
+/// Does what a restore that was killed after its files were written still
+/// owed: the checkout hook, which may have been cut short, and the submodules.
+///
+/// Nothing is removed when it fails, since a person may have worked there.
+/// Where they did (another branch, a merge), the hook is left out: git would
+/// refuse, or change what they have.
+fn finish_blocking(
+    target: &Target,
+    submodules: impl FnOnce(&Path) -> rein_protocol::WorktreeSubmodules,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<(), RestoreError> {
+    let dest = &target.path;
+    tracing::info!(path = %dest.display(), "finishing a restore that was cut short");
+    if let Some((_, admin)) = target.present()
+        && let Some(branch) = &target.branch
+        && git::read_head(&admin.join("HEAD")) == git::Head::Branch(branch.clone())
+        && OPERATION_STATE
+            .iter()
+            .all(|name| admin.join(name).symlink_metadata().is_err())
+    {
+        checkout(dest, branch, cancel).map_err(RestoreError::early)?;
+    }
+    let submodules = submodules(&project_folder(&target.common_dir));
+    if submodules != rein_protocol::WorktreeSubmodules::None && dest.join(".gitmodules").is_file() {
+        init_submodules(dest, submodules, cancel).map_err(RestoreError::early)?;
+    }
+    git::refresh_new_checkout(dest, CREATE_TIMEOUT);
+    Ok(())
 }
 
 /// What git says about a removed worktree.
@@ -359,10 +717,22 @@ struct Plan {
     branch: Option<String>,
     /// Where git still has it registered, as its registrations name it.
     registered: Option<PathBuf>,
+    /// The token in that registration.
+    token: Option<String>,
     restore: WorktreeRestore,
 }
 
 impl Plan {
+    /// Whether it can be done now. `commit` is the one a person agreed to make
+    /// the deleted branch at.
+    fn comes_back(&self, commit: Option<&str>) -> bool {
+        match &self.restore {
+            WorktreeRestore::Ready => true,
+            WorktreeRestore::BranchGone { commit: Some(last) } => commit == Some(last.as_str()),
+            _ => false,
+        }
+    }
+
     fn describe(self, target: &Target) -> MissingWorktree {
         MissingWorktree {
             path: target.path.display().to_string(),
@@ -378,6 +748,7 @@ fn plan(target: &Target, data_dir: &Path) -> Plan {
     let mut plan = Plan {
         branch: target.branch.clone(),
         registered: None,
+        token: None,
         restore: WorktreeRestore::Ready,
     };
     plan.restore = read(target, data_dir, &mut plan)
@@ -391,6 +762,11 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
     let common = &target.common_dir;
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // The folder a restore made last thing before it was killed.
+        Ok(meta)
+            if target.restoring.is_some()
+                && meta.is_dir()
+                && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()) => {}
         Ok(_) => {
             return Err(format!(
                 "something else is at {} now, not this thread's checkout",
@@ -414,9 +790,9 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
     let snapshot = git::registrations(common)
         .map_err(|error| format!("git could not list the repository's worktrees: {error}"))?;
     let listed = git::norm_listed(path);
-    let own = snapshot
-        .iter()
-        .find(|registration| registration.path == listed);
+    let left = target.left_behind(&snapshot, &listed)?;
+    plan.token = left.and_then(|(_, admin)| registration_owner(admin));
+    let own = left.map(|(registration, _)| registration);
     let mut head = target.head.clone();
     if let Some(own) = own {
         plan.registered = Some(listed.clone());
@@ -508,23 +884,14 @@ fn restore_blocking(
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, RestoreError> {
     let refused = |plan: Plan| RestoreError::Refused(plan.describe(target));
-    let comes_back = |plan: &Plan| match &plan.restore {
-        WorktreeRestore::Ready => true,
-        WorktreeRestore::BranchGone { commit: Some(last) } => commit == Some(last.as_str()),
-        _ => false,
-    };
     // Looked at before the claim, which makes folders of its own.
     let before = plan(target, data_dir);
-    if !comes_back(&before) {
+    if !before.comes_back(commit) {
         return Err(refused(before));
     }
     // `<location>/<project>/<branch>`, as for every checkout rein makes.
     let dest = target.path.clone();
-    let folders = dest.parent().and_then(|parent| {
-        let project = parent.file_name()?.to_str()?;
-        Some((parent, parent.parent()?, project))
-    });
-    let Some((parent, location, project)) = folders else {
+    let Some((parent, location, project)) = folders_of(&dest) else {
         return Err(RestoreError::early(format!(
             "{} is not a folder rein puts worktrees in",
             dest.display()
@@ -533,7 +900,7 @@ fn restore_blocking(
     let claim_lock = ClaimLock::acquire(location, project, &dest).map_err(RestoreError::early)?;
     // And again under it: a create may have used the folder or the branch.
     let now = plan(target, data_dir);
-    if !comes_back(&now) {
+    if !now.comes_back(commit) {
         return Err(refused(now));
     }
     let start = match &now.restore {
@@ -549,8 +916,12 @@ fn restore_blocking(
     let Some(branch) = now.branch.clone() else {
         return Err(refused(now));
     };
-    // Only this path's own registration, which the plan found to hold
-    // nothing; never a prune of the repository.
+    if target.restoring.is_some() {
+        // The plan took an empty folder for an earlier restore's.
+        let _ = std::fs::remove_dir(&dest);
+    }
+    // Only the thread's own registration, which the plan proved and found to
+    // hold nothing; never a prune of the repository.
     if let Some(registered) = &now.registered {
         drop_registration(&target.common_dir, registered, false).map_err(RestoreError::early)?;
     }
@@ -559,6 +930,8 @@ fn restore_blocking(
         error,
         branch: Some(kept),
     };
+    #[cfg(test)]
+    test_hooks::killed(&dest, "registration dropped").map_err(RestoreError::early)?;
     let claimed = std::fs::create_dir_all(parent)
         .map_err(|error| format!("could not create {}: {error}", parent.display()))
         .and_then(|()| claim_folder(claim_lock, &dest));
@@ -567,8 +940,8 @@ fn restore_blocking(
         Ok(None) => return Err(refused(plan(target, data_dir))),
         Err(error) => return Err(failed(error)),
     };
-    let project_folder =
-        git::repo_of(&target.common_dir).unwrap_or_else(|| target.common_dir.clone());
+    #[cfg(test)]
+    test_hooks::killed(&dest, "folder made").map_err(RestoreError::early)?;
     add_claimed(
         Adding {
             data_dir,
@@ -578,7 +951,8 @@ fn restore_blocking(
             created_branch: start.is_some(),
             claim,
             origin: start.as_ref(),
-            submodules: submodules(&project_folder),
+            submodules: submodules(&project_folder(&target.common_dir)),
+            owner: target.restoring.clone().unwrap_or_else(new_token),
             moving: false,
             restoring: true,
         },

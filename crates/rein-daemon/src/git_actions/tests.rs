@@ -4109,6 +4109,29 @@ fn a_chosen_deletion_never_commits_the_file_that_replaced_it() {
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one");
 }
 
+/// A file taken out of git, ignored and kept on disk cannot be part of a
+/// commit of chosen files, which says so instead of git's words about an
+/// ignored path. The rest of the choice commits, and so does everything.
+#[test]
+fn a_file_taken_out_of_git_but_kept_says_how_to_commit_it() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "b.txt\n");
+    repo.git(&["rm", "-q", "--cached", "b.txt"]);
+    repo.write("a.txt", "changed\n");
+    let head = repo.head();
+    let staged = repo.git(&["diff", "--cached", "--name-status"]);
+    let chosen = [".gitignore".to_owned(), "b.txt".to_owned()];
+    refused_everywhere(&repo, &chosen, "b.txt was taken out of git");
+    assert_eq!(repo.head(), head);
+    assert_eq!(repo.git(&["diff", "--cached", "--name-status"]), staged);
+
+    commit_blocking(repo.path(), "Ignore", true, Some(&chosen[..1])).expect("the rest");
+    assert_eq!(recorded(&repo), "A\t.gitignore");
+    commit_blocking(repo.path(), "All", true, None).expect("everything");
+    assert_eq!(recorded(&repo), "M\ta.txt\nD\tb.txt");
+    assert!(repo.path().join("b.txt").is_file(), "it stays on disk");
+}
+
 /// A branch that shares its name with a tag is read by its own name, so it is
 /// pushed, pinned and named correctly (t3code #24258).
 #[tokio::test]

@@ -231,7 +231,13 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   never a conflict with yourself.
 - A file counts as unsaved until the computer confirms the save. **Save and close** closes the tab only
   then: after a conflict or a failed save it stays open with your text, and a conflict's **mine** is
-  everything you typed, also after you pressed save.
+  everything you typed, also after you pressed save. A text you undo while a save is on its way is
+  unsaved too, since the other one may land: save again, and it is written after it. That holds when you
+  leave the IDE meanwhile. When a save's answer is lost with the connection, the file stays unsaved until
+  rein knows what the disk holds.
+- **Revert file** in an agent's diff puts the file back to the earlier side, whether or not it is open. It
+  reverts only what is on screen: a file that changed since the diff was read is left alone, and the diff
+  is read again. A tab with unsaved edits is left alone too, until you save or discard them.
 - `⌘F` (`Ctrl+F`) finds in the file, and replaces: `↵` or `F3` goes to the next match, `⇧↵` or `⇧F3`
   to the previous one, `Esc` closes. The panel and its text stay when you switch tabs or an agent
   changes the file. `⌘⇧F` searches the whole workspace.

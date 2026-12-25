@@ -72,7 +72,8 @@ All notable changes to rein are recorded here. The format follows
 - **A thread goes on after its worktree was removed.** The next message checks the same branch out in the
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
-  the repository, it offers **Recreate branch**.
+  the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
+  restore that a crash or a power cut interrupts is finished by the next message.
 
 ### Changed
 
@@ -159,7 +160,8 @@ All notable changes to rein are recorded here. The format follows
 - **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
 - **Dictation explains silence, and keeps what you said.** It says when nothing was heard or the
   microphone is muted, and keeps the screen on. When the microphone is muted partway, the words before
-  that are transcribed. When it is unplugged or the connection drops, the recording is kept for Try again.
+  that are transcribed. When it is unplugged or the connection drops, the recording is kept for Try again,
+  up to the last word.
 - **Find in thread marks matches in coloured code** and across bold or linked words.
 - **Wide tables scroll** instead of breaking words into slivers.
 - **The phone keyboard no longer capitalizes or corrects** commands, paths, names and searches.
@@ -187,7 +189,8 @@ All notable changes to rein are recorded here. The format follows
   keeps running.
 - **Replacing an old daemon no longer ends your terminals.** After a crash or an update, the app waited
   for turns before it replaced the daemon left running, but not for a dev server in a terminal. It now
-  waits for terminals too, also for a daemon in WSL.
+  waits for terminals too, also for a daemon in WSL. Updating another computer now asks before it ends
+  the terminals open there.
 - **A steer that comes back after its turn ended starts the next turn** instead of waiting for you to send
   something else. One the agent may have read says **May have been delivered** and is not sent again.
 - **Switches, ticks and the selected thread are visible in Windows contrast themes.**
@@ -228,10 +231,14 @@ All notable changes to rein are recorded here. The format follows
 - **An agent's edit no longer replaces what you are typing.** Text typed in an open file while rein
   read the agent's change was lost and could not be undone. Changed files also no longer jump in
   front of the tab you are reading.
-- **Saving a file twice quickly no longer reports a conflict with your own save.**
+- **Saving a file twice quickly no longer reports a conflict with your own save,** also when you leave the
+  IDE and come back in between.
 - **Save and close keeps the tab when the save did not go through.** After a conflict or a failed save the
   tab closed anyway and your last edit was gone. A file now also counts as unsaved until your computer
-  confirms the save, and resolving a conflict covers everything you typed.
+  confirms the save, also when you undo while a save is on its way, and resolving a conflict covers
+  everything you typed.
+- **Revert file in an agent's diff works for files that are not open.** It did nothing there, and said
+  nothing when the file had changed. It now says why it left a file alone.
 - **A file or folder read for one workspace no longer lands in another** when you switch threads while
   it loads.
 - **Project search no longer hangs on some non-English text.** Results also show the match when it is

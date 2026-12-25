@@ -7,7 +7,8 @@ import type { LineEnding } from "./lineEndings";
  * The tab owns the buffer, not the editor: CodeMirror instances are cheap and
  * the buffer must survive remounts (phone sheet -> full pane) and optimistic
  * saves. `savedContent` is the last text the daemon acknowledged; `etag` is the
- * optimistic-concurrency token that text was read or written with.
+ * optimistic-concurrency token that text was read or written with. `unsettled`
+ * says that another text was sent since, so the disk may not hold it any more.
  */
 export type IdeTab = {
   path: string;
@@ -15,6 +16,8 @@ export type IdeTab = {
   content: string;
   savedContent: string;
   etag: string | null;
+  /** A save is out, or its answer never came (see `fileWrites`). */
+  unsettled: boolean;
   encoding: string;
   loading: boolean;
   binary: boolean;
@@ -60,6 +63,7 @@ export function createTab(path: string): IdeTab {
     content: "",
     savedContent: "",
     etag: null,
+    unsettled: false,
     encoding: "utf-8",
     loading: true,
     binary: false,
@@ -73,8 +77,13 @@ export function createTab(path: string): IdeTab {
   };
 }
 
+/**
+ * Whether the buffer may not be what the disk holds. Whatever closes a tab,
+ * drops a buffer or skips a save asks this: a text undone to the acknowledged
+ * one is still unsaved while another one is on its way to the disk.
+ */
 export function isDirty(tab: IdeTab): boolean {
-  return !tab.loading && !tab.error && tab.content !== tab.savedContent;
+  return !tab.loading && !tab.error && (tab.unsettled || tab.content !== tab.savedContent);
 }
 
 /** Opens a tab or focuses the existing one. Never duplicates a path. */
@@ -124,6 +133,7 @@ function sameTab(left: IdeTab, right: IdeTab): boolean {
     left.content === right.content &&
     left.savedContent === right.savedContent &&
     left.etag === right.etag &&
+    left.unsettled === right.unsettled &&
     left.loading === right.loading &&
     left.binary === right.binary &&
     left.truncated === right.truncated &&

@@ -918,6 +918,16 @@ impl HarnessSession for OpenCodeSession {
             // The reply's response was lost (a timeout, a reset), but OpenCode
             // said on its stream that it took the answer.
             Err(_) if in_transit && confirmed => {}
+            // OpenCode refused this answer and said meanwhile that it has one:
+            // somebody else's. Nothing would take the card down later.
+            Err(_) if confirmed => {
+                lock(&self.subagents).note_answered(approval_id);
+                lock(&self.parser).note_answered(approval_id);
+                return Err(HarnessError::Withdrawn {
+                    harness: self.kind,
+                    message: "OpenCode already has an answer to this request".into(),
+                });
+            }
             Err(error) => return Err(error),
         }
         // OpenCode confirms on its event stream; until then, remember
@@ -2045,6 +2055,9 @@ fn route_value(
             events
         }
         subagents::Route::Child { mut events, asks } => {
+            if let Some(kind) = value["type"].as_str() {
+                lock(parser).note_form_ended(kind, &value["data"]);
+            }
             // A question that went away with its subagent keeps no form.
             for event in &events {
                 if let HarnessEvent::ApprovalWithdrawn { approval_id } = event {
@@ -2778,6 +2791,38 @@ mod tests {
 
         let late = replied(&parser, &subagents, "per_2");
         assert_eq!(withdrawn(&late), ["per_2"]);
+    }
+
+    /// OpenCode refuses the reply because the request was answered elsewhere,
+    /// and says so on its stream while the reply is out: the card comes down
+    /// instead of being offered for an answer nothing waits for.
+    #[tokio::test]
+    async fn a_reply_refused_for_one_answered_elsewhere_withdraws_the_card() {
+        let (url, listener) = silent_server().await;
+        let mut session = test_session(url);
+        ask(&session, "per_3");
+        let (parser, subagents) = (session.parser.clone(), session.subagents.clone());
+        let answering = tokio::spawn(async move {
+            let answered = session
+                .respond_approval("per_3", ApprovalDecision::Approve, None)
+                .await;
+            (session, answered)
+        });
+        let (mut socket, _) = listener.accept().await.expect("the reply arrives");
+        let mut request = [0_u8; 1_024];
+        let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+        replied(&parser, &subagents, "per_3");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut socket,
+            b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .expect("refuse");
+        let (_session, answered) = answering.await.expect("answer task");
+        assert!(
+            matches!(answered, Err(HarnessError::Withdrawn { .. })),
+            "{answered:?}"
+        );
     }
 
     /// A reply that never left (nothing listens) is definitely not sent.
