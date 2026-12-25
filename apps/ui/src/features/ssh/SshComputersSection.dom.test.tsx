@@ -76,6 +76,7 @@ function shell(computer: SshComputer): void {
     add: vi.fn(),
     pairAgain: vi.fn(),
     computers: vi.fn(async () => [computer]),
+    suggestions: vi.fn(async () => []),
     reconnect: bridge.reconnect,
     remove: vi.fn(async () => undefined),
     keys: vi.fn(async () => []),

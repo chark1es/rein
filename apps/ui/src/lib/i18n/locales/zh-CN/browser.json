@@ -8,6 +8,7 @@
   "back": "后退",
   "forward": "前进",
   "reload": "重新加载",
+  "find": "在页面中查找",
   "address": "地址",
   "addressPlaceholder": "localhost:5173 或 example.com",
   "frame": "{{title}} 中的页面",

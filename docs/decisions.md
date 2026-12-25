@@ -20308,3 +20308,62 @@ It needs no new permission, and Android itself warns when such an authority is i
 read it with rein's rights); keeping shares in the cache folder, which Android may empty; putting text
 straight into the last draft; forcing certificate transparency on, which refuses exactly the private
 certificates this is for; a switch in the app, since the config is fixed at build time.
+
+## ADR-271: Adding a computer suggests the hosts of the SSH config, and a browser tab can find text on its page
+
+**Status:** Accepted (2026-12-25). Extends ADR-142 (adding a computer over SSH), ADR-148 (the built-in
+browser) and ADR-259 (the keys the shell takes from a page), whose "`⌘F` stays the page's" it replaces.
+Ports t3code #9171, #21396, #35771 and #22960.
+
+**Problem.** The server field took an SSH alias but offered none, so people had to remember what their own
+config calls a computer. And a Browser tab had no find: the page is a native webview, so neither the
+app's own find nor a browser's reaches it.
+
+### Decision
+
+**Hosts of the SSH config**
+
+- **The shell reads the config; it never asks `ssh`.** `ssh_suggestions` returns the literal `Host` names of
+  `~/.ssh/config` and its `Include`s. `ssh -G` cannot list hosts, and it evaluates `Match exec`, so opening
+  a form would run commands.
+- **Reading is bounded.** Regular files only, asked before opening and again of the open file, without
+  blocking on a pipe. Each real path once, so a loop ends; 16 levels deep, as in OpenSSH; at most 128 files,
+  1 MiB of each and 500 names. On Windows an `Include` on a file server is skipped. What cannot be read is
+  left out in silence, since nothing depends on it.
+- **An `Include` inside a block counts for that block only**, as in `ssh`: a name in the included file is
+  offered when it matches the `Host` patterns around the `Include` too. Under a `Match` other than `Match
+  all`, only `ssh` could tell, so nothing from there is offered. Offering it would suggest names that then
+  do not resolve.
+- **Names only.** Patterns, names the form would refuse or read as a user or a port, and computers already
+  added are left out. `known_hosts` is not read: it is hashed on many systems, and is mostly noise.
+- **Any text stays valid.** The field is the shared `SuggestInput`. Without suggestions (an older desktop app,
+  no config) it has no button and is the plain field it was.
+
+**Find on page**
+
+- **The webview's own search**: `WKWebView.find` (macOS 11) and `ICoreWebView2Find` (Windows, where the
+  runtime has it), with the default WebView2 bar turned off. Elsewhere the page's `window.find`. A search
+  script of rein's own was declined: it would change the page, miss frames of other origins, and answer in
+  the page's words.
+- **Nothing a page says does anything.** The view hears a yes or no, or two numbers. The page may have
+  replaced `window.find`; anything but `true` is no.
+- **`⌘F` is taken from the page, through ADR-259's list.** The view asks for it only while the tab in front
+  can be searched, and for `⌘G` and `⇧⌘G` only while the bar is open; the last two leave the keyboard in the
+  page. A page with a find of its own loses the key. The shell must decide before the page sees a key, so
+  "the page first" is not possible, and most pages have none.
+- **Only WebView2 counts**, after the call has returned, so its counts come as `found` events. A zero is held
+  back for 200 ms, because a search that just began can report one.
+- **The view sends one question at a time**, always the newest, and says whether it starts a search. A
+  page load forgets the old one, so the next Enter starts again and never steps through a search that is
+  gone.
+- **On a Mac the selection is collapsed before a new text**, because WebKit goes on from the selection's end:
+  typing "ab" after "a" would skip the match in front.
+- **The bar is a line under the address bar**, since a native page draws over anything floating on it.
+
+### Consequences
+
+- `browser_capabilities` has `find`. An interface update on an older shell shows no button and leaves `⌘F`
+  to the page.
+- The match on a Mac is the page's selection, drawn as WebKit draws one in a view without the keyboard.
+- A tab an agent is using is not searched: that would move the selection its keys act on.
+- Demo mode has no find on page.

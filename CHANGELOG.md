@@ -107,6 +107,12 @@ All notable changes to rein are recorded here. The format follows
   "Needs approval"; that part needs the new app from the store. A self-hosted Connect server needs this
   version (ADR-269).
 
+- **Find on page in the Browser tab.** `⌘F` (`Ctrl+F` on Windows) or the magnifier searches the page as
+  you type; Enter and Shift+Enter, or `⌘G` and `⇧⌘G`, go through the matches. On Windows it also counts
+  them (ADR-271).
+- **Adding a computer over SSH suggests your hosts.** The server field offers the hosts of your
+  `~/.ssh/config`, including the files it includes. You can still type any host (ADR-271).
+
 ### Changed
 
 - **The Android app works with a self-hosted rein-connect behind a private certificate authority** that you
