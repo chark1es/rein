@@ -45,6 +45,25 @@
       "syncedHint": "Leaves this computer only encrypted to your other approved computers",
       "notHereYet": "Not on this computer yet"
     },
+    "signIn": {
+      "title": "Sign-in",
+      "needed": "{{name}} needs you to sign in",
+      "start": "Sign in",
+      "starting": "Finding the sign-in page…",
+      "at": "Sign in at <b>{{site}}</b>",
+      "open": "Open sign-in page",
+      "copy": "Copy link",
+      "paste": "Paste address",
+      "back": "A browser on {{host}} finishes by itself. On another device the last page does not load: copy its address and paste it here.",
+      "address": "Address of the last page",
+      "finish": "Finish",
+      "finishing": "Finishing…",
+      "again": "Start again",
+      "signedIn": "Signed in. The sign-in stays on {{host}}; your other computers sign in themselves.",
+      "signOut": "Sign out",
+      "confirmSignOut": "Confirm sign-out",
+      "signOutFailed": "Couldn't sign out of {{name}}."
+    },
     "where": {
       "title": "Where it runs",
       "turnOn": "Turn on {{name}} for {{harness}} on {{host}}",

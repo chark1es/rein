@@ -10,10 +10,10 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::forge::{ForgeChecksUpdate, ForgeServiceError};
-use crate::server::Connection;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
 };
+use crate::server::{AppState, Connection, SessionOrigin, record_audit};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -34,6 +34,8 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ForgeListChecks { .. }
             | ClientRequest::ForgeListPrCommits { .. }
             | ClientRequest::ForgeRerunChecks { .. }
+            | ClientRequest::ForgePrActions { .. }
+            | ClientRequest::ForgeActOnPr { .. }
             | ClientRequest::ForgeReply { .. }
             | ClientRequest::ForgeComment { .. }
             | ClientRequest::ForgeOpenPr { .. }
@@ -62,6 +64,65 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::UnlinkIssue { .. }
             | ClientRequest::ListThreadIssues { .. }
     )
+}
+
+/// Whether the request answers from its own task: each is several requests to
+/// the forge, and a merge can take the forge many seconds (ADR-266).
+pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::ForgePrActions { .. } | ClientRequest::ForgeActOnPr { .. }
+    )
+}
+
+/// Handles one deferred forge request (see [`defers_reply`]).
+pub(crate) async fn handle_deferred(
+    state: &AppState,
+    origin: &SessionOrigin,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ForgePrActions {
+            account_id,
+            repo,
+            number,
+        } => state
+            .forge
+            .pr_actions(account_id.as_deref(), &repo, number)
+            .await
+            .map(|actions| ResponseBody::ForgePrActions { actions })
+            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::ForgeActOnPr {
+            account_id,
+            repo,
+            number,
+            head_sha,
+            action,
+        } => {
+            let acted = state
+                .forge
+                .act_on_pr(account_id.as_deref(), &repo, number, &head_sha, &action)
+                .await
+                .map_err(ForgeServiceError::into_proto)?;
+            record_audit(
+                state,
+                origin,
+                "forge.act_on_pr",
+                Some("forge_pr"),
+                Some(&format!("{}#{number}", repo.full_name())),
+                json!({"action": crate::forge::action_name(&action), "head": head_sha}),
+            );
+            if let Some(pr) = &acted.pr {
+                state.pr_links.note_acted(&pr.summary).await;
+                state.manager.sweep_settled_soon();
+            }
+            Ok(ResponseBody::ForgePrActed {
+                pr: acted.pr,
+                notice: acted.notice,
+            })
+        }
+        other => Err(crate::server::not_implemented(&other)),
+    }
 }
 
 /// Handles one forge request.
@@ -672,7 +733,8 @@ pub(super) async fn handle(
                     .map_err(ForgeServiceError::into_proto)
             }
         }
-        other => Err(crate::server::not_implemented(&other)),
+        // The read loop defers these; handling one here is the same work.
+        other => handle_deferred(&conn.state, &conn.origin, other).await,
     }
 }
 

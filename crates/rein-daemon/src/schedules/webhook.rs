@@ -1,4 +1,5 @@
-//! Rendering a webhook delivery into the task's prompt.
+//! Rendering a webhook delivery into the task's prompt, and the filters that
+//! say whether it starts a run at all.
 //!
 //! Placeholders pull values out of the request. Every value that reaches the
 //! agent is wrapped in a `<webhook-data>` element and the prompt opens with a
@@ -6,9 +7,13 @@
 //! from the person's own instructions. This helps; it is not a guarantee, and
 //! anyone holding the URL can put text in the body.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rein_protocol::MAX_WEBHOOK_PLACEHOLDERS;
+use rein_protocol::{
+    MAX_WEBHOOK_FILTER_PATH_CHARS, MAX_WEBHOOK_FILTER_VALUE_CHARS, MAX_WEBHOOK_FILTERS,
+    MAX_WEBHOOK_PLACEHOLDERS, WebhookFilter, WebhookFilterOp,
+};
 use serde_json::Value;
 
 /// The parts of an HTTP request a prompt may read.
@@ -68,6 +73,134 @@ pub fn render_prompt(template: &str, request: &WebhookRequest) -> Result<String,
         ));
     }
     Ok(rendered)
+}
+
+/// The path of the first filter `request` does not pass, or `None` when it
+/// passes them all (ADR-268).
+///
+/// Filters read what the placeholders read: the sanitized request, by the
+/// same paths. The work is bounded: there are at most
+/// [`MAX_WEBHOOK_FILTERS`] of them, the body is capped and parsed once, and a
+/// test is one walk down a short path and one plain text comparison.
+pub(super) fn failed_filter(filters: &[WebhookFilter], request: &WebhookRequest) -> Option<String> {
+    if filters.is_empty() {
+        return None;
+    }
+    let safe = sanitize(request);
+    // Read once, and only for a filter that needs it.
+    let mut body: Option<Value> = None;
+    filters
+        .iter()
+        .find(|filter| {
+            let path = filter.path.as_str();
+            let passed = if let Some(path) = path.strip_prefix("body.") {
+                let body = body
+                    .get_or_insert_with(|| serde_json::from_str(&safe.body).unwrap_or(Value::Null));
+                body_value(path, body).is_some_and(|value| passes(filter, value))
+            } else {
+                let text = if let Some(name) = path.strip_prefix("headers.") {
+                    safe.headers.get(&name.to_ascii_lowercase())
+                } else {
+                    path.strip_prefix("query.")
+                        .and_then(|name| safe.query.get(name))
+                };
+                text.is_some_and(|text| passes_text(filter, text))
+            };
+            !passed
+        })
+        .map(|filter| filter.path.clone())
+}
+
+/// Whether a JSON value the delivery has passes `filter`.
+fn passes(filter: &WebhookFilter, value: &Value) -> bool {
+    match (filter.op, value) {
+        (WebhookFilterOp::Exists, _) => true,
+        (WebhookFilterOp::Contains, Value::Array(items)) => items
+            .iter()
+            .filter_map(scalar_text)
+            .any(|text| text == filter.value),
+        _ => scalar_text(value).is_some_and(|text| passes_text(filter, &text)),
+    }
+}
+
+fn passes_text(filter: &WebhookFilter, text: &str) -> bool {
+    match filter.op {
+        WebhookFilterOp::Equals => text == filter.value,
+        WebhookFilterOp::NotEquals => text != filter.value,
+        WebhookFilterOp::Contains => text.contains(&filter.value),
+        WebhookFilterOp::Exists => true,
+    }
+}
+
+/// A string, number or boolean as the text a filter compares.
+fn scalar_text(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::String(text) => Some(Cow::Borrowed(text)),
+        Value::Number(number) => Some(Cow::Owned(number.to_string())),
+        Value::Bool(flag) => Some(Cow::Borrowed(if *flag { "true" } else { "false" })),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// Filters as they are stored, or why they cannot be saved.
+pub(super) fn checked_filters(filters: Vec<WebhookFilter>) -> Result<Vec<WebhookFilter>, String> {
+    if filters.len() > MAX_WEBHOOK_FILTERS {
+        return Err(format!(
+            "A webhook task may have at most {MAX_WEBHOOK_FILTERS} filters."
+        ));
+    }
+    filters
+        .into_iter()
+        .enumerate()
+        .map(|(index, filter)| {
+            checked_filter(filter).map_err(|why| format!("Filter {}: {why}", index + 1))
+        })
+        .collect()
+}
+
+fn checked_filter(filter: WebhookFilter) -> Result<WebhookFilter, String> {
+    let path = filter.path.trim();
+    if path.chars().count() > MAX_WEBHOOK_FILTER_PATH_CHARS {
+        return Err(format!(
+            "a path is at most {MAX_WEBHOOK_FILTER_PATH_CHARS} characters."
+        ));
+    }
+    let header = path.strip_prefix("headers.");
+    let named = path
+        .strip_prefix("body.")
+        .is_some_and(|rest| rest.split('.').all(|segment| !segment.is_empty()))
+        || header
+            .or_else(|| path.strip_prefix("query."))
+            .is_some_and(|name| !name.is_empty());
+    if !named {
+        return Err(
+            "name a value such as `body.action`, `headers.x-github-event` or `query.ref`.".into(),
+        );
+    }
+    // Its value is redacted before a filter reads it, so it could never match.
+    if header.is_some_and(is_credential_header) {
+        return Err("a header that carries a credential cannot be tested.".into());
+    }
+    if filter.op == WebhookFilterOp::Exists {
+        return Ok(WebhookFilter {
+            path: path.to_owned(),
+            op: filter.op,
+            value: String::new(),
+        });
+    }
+    if filter.value.trim().is_empty() {
+        return Err("write the text to compare with.".into());
+    }
+    if filter.value.chars().count() > MAX_WEBHOOK_FILTER_VALUE_CHARS {
+        return Err(format!(
+            "the text to compare with is at most {MAX_WEBHOOK_FILTER_VALUE_CHARS} characters."
+        ));
+    }
+    Ok(WebhookFilter {
+        path: path.to_owned(),
+        op: filter.op,
+        value: filter.value,
+    })
 }
 
 /// Replaces secrecy-bearing parts of a request with inert text.
@@ -174,22 +307,24 @@ fn placeholder_value(name: &str, request: &WebhookRequest) -> Option<String> {
 
 /// A dotted path such as `pull_request.html_url` inside a JSON body.
 fn body_path(path: &str, body: &str) -> Option<String> {
-    let mut value: Value = serde_json::from_str(body).ok()?;
+    let body: Value = serde_json::from_str(body).ok()?;
+    Some(match body_value(path, &body)? {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// The value a dotted path names in a parsed body; `null` counts as missing.
+fn body_value<'a>(path: &str, body: &'a Value) -> Option<&'a Value> {
+    let mut value = body;
     for segment in path.split('.') {
         value = match value {
-            Value::Object(mut map) => map.remove(segment)?,
-            Value::Array(items) => {
-                let index: usize = segment.parse().ok()?;
-                items.into_iter().nth(index)?
-            }
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
             _ => return None,
         };
     }
-    Some(match value {
-        Value::String(text) => text,
-        Value::Null => return None,
-        other => other.to_string(),
-    })
+    (!value.is_null()).then_some(value)
 }
 
 fn request_summary(request: &WebhookRequest) -> String {
@@ -382,5 +517,107 @@ mod tests {
         request.body = "plain text".to_owned();
         let rendered = render_prompt("{{body.action}}|{{body}}", &request).expect("render");
         assert!(rendered.ends_with("|<webhook-data name=\"body\">plain text</webhook-data>"));
+    }
+
+    /// The first filter of `filters` the test request fails, each written as
+    /// path, test and text.
+    fn failed(filters: &[(&str, WebhookFilterOp, &str)]) -> Option<String> {
+        let filters: Vec<WebhookFilter> = filters
+            .iter()
+            .map(|(path, op, value)| WebhookFilter {
+                path: (*path).to_owned(),
+                op: *op,
+                value: (*value).to_owned(),
+            })
+            .collect();
+        let mut request = request();
+        request.body = r#"{"action":"opened","number":7,"draft":false,"closed_at":null,
+            "labels":["bug","agent"],"label":{"name":"agent:review"}}"#
+            .to_owned();
+        failed_filter(&filters, &request)
+    }
+
+    #[test]
+    fn a_filter_compares_text_numbers_flags_and_list_entries() {
+        use WebhookFilterOp::{Contains, Equals, Exists, NotEquals};
+        for passes in [
+            ("body.action", Equals, "opened"),
+            ("body.number", Equals, "7"),
+            ("body.draft", Equals, "false"),
+            ("body.action", NotEquals, "closed"),
+            ("body.label.name", Contains, "agent:"),
+            ("body.labels", Contains, "agent"),
+            ("body.labels.0", Equals, "bug"),
+            ("body.label", Exists, ""),
+            ("headers.X-GitHub-Event", Equals, "pull_request"),
+            ("query.ref", Equals, "main"),
+        ] {
+            assert_eq!(failed(&[passes]), None, "{passes:?}");
+        }
+        for fails in [
+            ("body.action", Equals, "Opened"),
+            ("body.action", NotEquals, "opened"),
+            // A list's entry is compared whole, and an object has no text.
+            ("body.labels", Contains, "age"),
+            ("body.label", Contains, "agent"),
+            ("body.label", NotEquals, "x"),
+            // Text is compared as it is: nothing in it is a pattern.
+            ("body.action", Contains, "o.*"),
+        ] {
+            assert_eq!(failed(&[fails]), Some(fails.0.to_owned()), "{fails:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_value_passes_no_filter() {
+        use WebhookFilterOp::{Contains, Equals, Exists, NotEquals};
+        for path in [
+            "body.nope",
+            "body.closed_at",
+            "body.action.deeper",
+            "body.labels.9",
+            "headers.x-none",
+            "query.none",
+        ] {
+            for op in [Equals, NotEquals, Contains, Exists] {
+                assert_eq!(failed(&[(path, op, "x")]), Some(path.to_owned()), "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_filter_must_pass_and_the_first_failure_is_named() {
+        use WebhookFilterOp::{Equals, Exists};
+        assert_eq!(failed(&[]), None);
+        assert_eq!(
+            failed(&[
+                ("headers.x-github-event", Equals, "pull_request"),
+                ("body.action", Equals, "closed"),
+                ("body.nope", Exists, ""),
+            ])
+            .as_deref(),
+            Some("body.action")
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_still_passes_header_filters() {
+        let mut request = request();
+        request.body = "action=opened".to_owned();
+        let filter = |path: &str| {
+            [WebhookFilter {
+                path: path.to_owned(),
+                op: WebhookFilterOp::Exists,
+                value: String::new(),
+            }]
+        };
+        assert_eq!(
+            failed_filter(&filter("headers.x-github-event"), &request),
+            None
+        );
+        assert!(failed_filter(&filter("body.action"), &request).is_some());
+        // Deeper than the parser goes: refused, not followed.
+        request.body = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(failed_filter(&filter("body.0"), &request).is_some());
     }
 }

@@ -2273,6 +2273,8 @@ async fn a_revoked_phone_loses_its_push_rows() {
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.1"),
+            true,
+            false,
         )
         .await
         .expect("register");
@@ -2599,6 +2601,8 @@ async fn alert_service_drops_stale_completions_groups_and_deletes_a_dead_token()
             "android",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register kept phone");
@@ -2611,6 +2615,8 @@ async fn alert_service_drops_stale_completions_groups_and_deletes_a_dead_token()
             "android",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register gone phone");
@@ -2752,6 +2758,8 @@ async fn the_window_timer_sends_an_ingested_alert() {
             "android",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register phone");
@@ -2855,6 +2863,8 @@ async fn a_working_update_is_deduped_and_goes_to_android_only() {
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.2"),
+            true,
+            false,
         )
         .await
         .expect("register the Android phone");
@@ -2868,6 +2878,8 @@ async fn a_working_update_is_deduped_and_goes_to_android_only() {
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.1"),
+            true,
+            false,
         )
         .await
         .expect("register the older Android phone");
@@ -2880,6 +2892,8 @@ async fn a_working_update_is_deduped_and_goes_to_android_only() {
             "ios",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register the iPhone");
@@ -2997,6 +3011,8 @@ async fn a_queued_turn_start_arrives_after_the_previous_turns_finish() {
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.2"),
+            true,
+            false,
         )
         .await
         .expect("register the Android phone");
@@ -3100,6 +3116,8 @@ async fn a_slow_push_provider_never_holds_up_ingest() {
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.2"),
+            true,
+            false,
         )
         .await
         .expect("register the Android phone");
@@ -3214,6 +3232,8 @@ async fn slow_android_alerts(
             "android",
             Some("dev.spwnd.rein"),
             Some("1.0.2"),
+            true,
+            false,
         )
         .await
         .expect("register the Android phone");
@@ -3514,6 +3534,8 @@ async fn an_alert_goes_to_each_phones_own_transport() {
             "android",
             Some("dev.spwnd.rein"),
             None,
+            true,
+            false,
         )
         .await
         .expect("register the Android phone");
@@ -3526,6 +3548,8 @@ async fn an_alert_goes_to_each_phones_own_transport() {
             "ios",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register the iPhone");
@@ -5018,6 +5042,8 @@ async fn a_switched_off_machine_takes_no_relay_sessions_and_sends_no_alerts() {
             "android",
             None,
             None,
+            true,
+            false,
         )
         .await
         .expect("register phone");
@@ -5301,6 +5327,8 @@ async fn fill_account(state: &AppState, daemon: &Actor, phone: &Actor, marker: &
             "android",
             Some("dev.spwnd.rein"),
             Some("2.1.0"),
+            true,
+            false,
         )
         .await
         .unwrap();
@@ -9890,6 +9918,8 @@ async fn register_phone(state: &AppState, phone: &Actor, token: &str, platform: 
             platform,
             (platform == "android").then_some("dev.spwnd.rein"),
             Some("1.1.0"),
+            true,
+            false,
         )
         .await
         .expect("register the phone");
@@ -11882,4 +11912,463 @@ async fn a_late_unregistered_answer_keeps_the_registration_made_since() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Registers through the API, as an app does; `finished` is left out when
+/// `None`, as by an app from before ADR-269.
+async fn register_over_http(
+    state: &AppState,
+    phone: &Actor,
+    token: &str,
+    platform: &str,
+    finished: Option<bool>,
+) {
+    let choices = match finished {
+        Some(finished) => serde_json::json!({ "finished": finished }),
+        None => serde_json::json!({}),
+    };
+    register_with(state, phone, token, platform, choices).await;
+}
+
+/// Registers through the API with `choices` added to the request.
+async fn register_with(
+    state: &AppState,
+    phone: &Actor,
+    token: &str,
+    platform: &str,
+    choices: serde_json::Value,
+) {
+    let mut body = serde_json::json!({
+        "device_id": phone.device.id.to_string(),
+        "token": token,
+        "platform": platform,
+        "package_name": "dev.spwnd.rein",
+        "app_version": "1.1.0",
+    });
+    for (key, value) in choices.as_object().expect("choices") {
+        body[key.as_str()] = value.clone();
+    }
+    let (status, answer) = send(
+        state,
+        request(Method::PUT, "/v1/push/devices", Some(phone), Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phone_that_muted_finished_turns_still_gets_everything_else() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(fcm_send_path())
+        .respond_with(fcm_ok())
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(apns_path())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let muted = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let muted_iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let older = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let user = muted.user.id;
+    let iphone_token = apns_device_token();
+    register_over_http(&state, &muted, "muted-fcm-token", "android", Some(false)).await;
+    register_over_http(&state, &muted_iphone, &iphone_token, "ios", Some(false)).await;
+    register_over_http(&state, &older, "older-fcm-token", "android", None).await;
+    for (phone, finished) in [(&muted, false), (&older, true)] {
+        let (status, body) = send(
+            &state,
+            request(Method::GET, "/v1/push/status", Some(phone), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["finished"], finished, "{body}");
+    }
+    let service = outbox_service(&state, &config, Duration::from_secs(5));
+
+    // One thread at a time: every state but the finish reaches every phone.
+    let states = [
+        AgentAlertState::Approval,
+        AgentAlertState::Input,
+        AgentAlertState::Limit,
+        AgentAlertState::Failed,
+        AgentAlertState::Completed,
+    ];
+    for state in states {
+        service
+            .ingest(
+                user,
+                alert_activity(&ThreadId::new_uuid_v7(), state, Utc::now(), state.as_str()),
+            )
+            .await;
+        service.flush(user).await;
+    }
+    assert_eq!(
+        fcm_states_for(&server, "older-fcm-token").await,
+        ["approval", "input", "limit", "failed", "completed"]
+    );
+    assert_eq!(
+        fcm_states_for(&server, "muted-fcm-token").await,
+        ["approval", "input", "limit", "failed"]
+    );
+    assert_eq!(apns_requests_for(&server, &iphone_token).await, 4);
+
+    // A failure that lands with two finishes: the group for one phone, the
+    // failure's own alert for the others.
+    let failed = ThreadId::new_uuid_v7();
+    for (thread, state, label) in [
+        (
+            &ThreadId::new_uuid_v7(),
+            AgentAlertState::Completed,
+            "mix-a",
+        ),
+        (&failed, AgentAlertState::Failed, "mix-b"),
+        (
+            &ThreadId::new_uuid_v7(),
+            AgentAlertState::Completed,
+            "mix-c",
+        ),
+    ] {
+        service
+            .ingest(user, alert_activity(thread, state, Utc::now(), label))
+            .await;
+    }
+    service.flush(user).await;
+    let group = fcm_requests_for(&server, "older-fcm-token").await;
+    assert_eq!(group.last().unwrap()["message"]["data"]["count"], "3");
+    let own = fcm_requests_for(&server, "muted-fcm-token").await;
+    assert_eq!(own.len(), 5, "the grouped failure was muted with the group");
+    let data = &own.last().unwrap()["message"]["data"];
+    assert_eq!(data["count"], "1");
+    assert_eq!(data["state"], "failed");
+    assert_eq!(data["thread_id"], failed.to_string());
+    assert_eq!(apns_requests_for(&server, &iphone_token).await, 5);
+    assert_eq!(outbox_rows(&state, user).await, 0);
+
+    // The person turns them on again.
+    register_over_http(&state, &muted, "muted-fcm-token", "android", Some(true)).await;
+    service
+        .ingest(
+            user,
+            alert_activity(
+                &ThreadId::new_uuid_v7(),
+                AgentAlertState::Completed,
+                Utc::now(),
+                "on-again",
+            ),
+        )
+        .await;
+    service.flush(user).await;
+    let states = fcm_states_for(&server, "muted-fcm-token").await;
+    assert_eq!(states.last().map(String::as_str), Some("completed"));
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_finish_waiting_when_the_phone_mutes_them_is_never_sent() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    // FCM turns the finish away, for longer than this test runs.
+    Mock::given(method("POST"))
+        .and(fcm_send_path())
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "60"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(fcm_send_path())
+        .respond_with(fcm_ok())
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let user = phone.user.id;
+    register_phone(&state, &phone, "late-mute-fcm-token", "android").await;
+    let service = outbox_service(&state, &config, Duration::from_secs(5));
+    // The finish is refused and waits; the failure queues behind it.
+    for (state, label) in [
+        (AgentAlertState::Completed, "waiting-finish"),
+        (AgentAlertState::Failed, "waiting-failure"),
+    ] {
+        service
+            .ingest(
+                user,
+                alert_activity(&ThreadId::new_uuid_v7(), state, Utc::now(), label),
+            )
+            .await;
+        service.flush(user).await;
+    }
+    assert_eq!(outbox_rows(&state, user).await, 2);
+
+    register_over_http(
+        &state,
+        &phone,
+        "late-mute-fcm-token",
+        "android",
+        Some(false),
+    )
+    .await;
+    make_due(&state, user).await;
+    service.retry_due_for(user).await;
+    assert_eq!(
+        fcm_states_for(&server, "late-mute-fcm-token").await,
+        ["completed", "failed"],
+        "only the first, refused attempt carried the finish"
+    );
+    assert_eq!(outbox_rows(&state, user).await, 0);
+}
+
+/// What FCM was sent for `token`, in order: a clear, or an alert's state.
+async fn fcm_frames_for(server: &MockServer, token: &str) -> Vec<String> {
+    fcm_requests_for(server, token)
+        .await
+        .iter()
+        .map(|body| {
+            let data = &body["message"]["data"];
+            if data["rein_alert"] == "clear" {
+                "clear".to_string()
+            } else {
+                data["state"].as_str().unwrap_or_default().to_string()
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_muted_finish_clears_the_thread_only_on_a_build_that_handles_it() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(fcm_send_path())
+        .respond_with(fcm_ok())
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(apns_path())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let clearing = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let older = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let iphone = push_actor(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let user = clearing.user.id;
+    let iphone_token = apns_device_token();
+    let muted = serde_json::json!({ "finished": false, "clears": true });
+    register_with(
+        &state,
+        &clearing,
+        "clearing-fcm-token",
+        "android",
+        muted.clone(),
+    )
+    .await;
+    register_over_http(&state, &older, "older-fcm-token", "android", Some(false)).await;
+    // An iPhone is never sent one, whatever it says.
+    register_with(&state, &iphone, &iphone_token, "ios", muted).await;
+    for (phone, clears) in [(&clearing, true), (&older, false), (&iphone, false)] {
+        let (status, body) = send(
+            &state,
+            request(Method::GET, "/v1/push/status", Some(phone), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["clears"], clears, "{body}");
+    }
+
+    // A turn that asks, finishes, and starts again at once.
+    let service = outbox_service(&state, &config, Duration::from_secs(5));
+    let thread = ThreadId::new_uuid_v7();
+    let start = Utc::now();
+    let finished_at = start + chrono::Duration::milliseconds(20);
+    for (state, at, label) in [
+        (AgentAlertState::Working, start, "first"),
+        (AgentAlertState::Completed, finished_at, "finish"),
+        (
+            AgentAlertState::Working,
+            start + chrono::Duration::milliseconds(30),
+            "second",
+        ),
+    ] {
+        service
+            .ingest(user, alert_activity(&thread, state, at, label))
+            .await;
+        if label == "first" {
+            // Sent before the finish arrives, which would replace it.
+            service.flush(user).await;
+        }
+    }
+    service.flush(user).await;
+    assert_eq!(
+        fcm_frames_for(&server, "clearing-fcm-token").await,
+        ["working", "clear", "working"]
+    );
+    assert_eq!(
+        fcm_frames_for(&server, "older-fcm-token").await,
+        ["working", "working"]
+    );
+    assert_eq!(apns_requests_for(&server, &iphone_token).await, 0);
+    let sent = fcm_requests_for(&server, "clearing-fcm-token").await;
+    assert_eq!(
+        sent[1]["message"]["data"],
+        serde_json::json!({
+            "rein_alert": "clear",
+            "thread_id": thread.to_string(),
+            "at": finished_at.timestamp_micros().to_string(),
+        })
+    );
+    // The phone orders the clear between the two turns by the same stamp.
+    let at = |index: usize| -> i64 {
+        sent[index]["message"]["data"]["at"]
+            .as_str()
+            .expect("at")
+            .parse()
+            .expect("microseconds")
+    };
+    assert!(at(0) < at(1) && at(1) < at(2));
+
+    // Two finishes and a failure together: the failure's alert and one clear
+    // per finished thread.
+    for (state, label) in [
+        (AgentAlertState::Completed, "group-a"),
+        (AgentAlertState::Failed, "group-b"),
+        (AgentAlertState::Completed, "group-c"),
+    ] {
+        service
+            .ingest(
+                user,
+                alert_activity(&ThreadId::new_uuid_v7(), state, Utc::now(), label),
+            )
+            .await;
+    }
+    service.flush(user).await;
+    assert_eq!(
+        fcm_frames_for(&server, "clearing-fcm-token").await[3..],
+        ["failed", "clear", "clear"]
+    );
+    assert_eq!(
+        fcm_frames_for(&server, "older-fcm-token").await[2..],
+        ["failed"]
+    );
+    assert_eq!(outbox_rows(&state, user).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_waiting_clear_follows_the_outbox_rules() {
+    use rein_protocol::{AgentAlertState, ThreadId};
+
+    let server = MockServer::start().await;
+    fcm_token_ok(&server).await;
+    // FCM turns each phone's first attempt away, for longer than this test runs.
+    for token in [
+        "retried-token",
+        "downgraded-token",
+        "late-token",
+        "expired-token",
+    ] {
+        Mock::given(method("POST"))
+            .and(fcm_send_path())
+            .and(body_string_contains(token))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "60"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(fcm_send_path())
+        .respond_with(fcm_ok())
+        .mount(&server)
+        .await;
+    let config = push_config(&server);
+    let state = test_state().await;
+    let service = outbox_service(&state, &config, Duration::from_secs(5));
+    let muted = serde_json::json!({ "finished": false, "clears": true });
+    // Each phone is its own account, so one's rows never wait for another's.
+    let finish = |token: &'static str, choices: serde_json::Value| {
+        let (state, service) = (&state, &service);
+        async move {
+            let phone = actor(state, ConnectDeviceKind::Mobile, None).await;
+            register_with(state, &phone, token, "android", choices).await;
+            let activity = alert_activity(
+                &ThreadId::new_uuid_v7(),
+                AgentAlertState::Completed,
+                Utc::now(),
+                token,
+            );
+            service.ingest(phone.user.id, activity).await;
+            service.flush(phone.user.id).await;
+            assert_eq!(outbox_rows(state, phone.user.id).await, 1, "{token}");
+            phone
+        }
+    };
+
+    // Refused, then taken on the next attempt.
+    let retried = finish("retried-token", muted.clone()).await;
+    make_due(&state, retried.user.id).await;
+    service.retry_due_for(retried.user.id).await;
+    assert_eq!(
+        fcm_frames_for(&server, "retried-token").await,
+        ["clear", "clear"]
+    );
+
+    // An older build registered while it waited: it would show the frame.
+    let downgraded = finish("downgraded-token", muted.clone()).await;
+    register_over_http(
+        &state,
+        &downgraded,
+        "downgraded-token",
+        "android",
+        Some(false),
+    )
+    .await;
+    make_due(&state, downgraded.user.id).await;
+    service.retry_due_for(downgraded.user.id).await;
+    assert_eq!(
+        fcm_frames_for(&server, "downgraded-token").await,
+        ["clear"],
+        "only the attempt from before"
+    );
+
+    // A finish the phone muted while it waited goes as a clear.
+    let late = finish("late-token", serde_json::json!({ "clears": true })).await;
+    register_with(&state, &late, "late-token", "android", muted.clone()).await;
+    make_due(&state, late.user.id).await;
+    service.retry_due_for(late.user.id).await;
+    assert_eq!(
+        fcm_frames_for(&server, "late-token").await,
+        ["completed", "clear"]
+    );
+
+    // Past the finish's expiry it is dropped unsent.
+    let expired = finish("expired-token", muted).await;
+    sqlx::query("UPDATE push_outbox SET expires_at = now() WHERE user_id = $1")
+        .bind(expired.user.id)
+        .execute(state.store.pool())
+        .await
+        .expect("expire the clear");
+    make_due(&state, expired.user.id).await;
+    service.retry_due_for(expired.user.id).await;
+    assert_eq!(fcm_frames_for(&server, "expired-token").await, ["clear"]);
+
+    for phone in [&retried, &downgraded, &late, &expired] {
+        assert_eq!(outbox_rows(&state, phone.user.id).await, 0);
+    }
 }

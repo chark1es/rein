@@ -3,6 +3,7 @@ import { startDevicePush } from "@/features/notifications/devicePush";
 import { startGlance } from "@/features/notifications/glance";
 import { startNotifications } from "@/features/notifications/runtime";
 import { startComputerSignIn } from "@/features/remote/computerSignIn";
+import { startShareInbox } from "@/features/share/listener";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
@@ -18,6 +19,8 @@ export function startBootWatchers(): void {
   startDevicePush();
   // The iPhone's widget and Live Activity (ADR-118); inert elsewhere.
   startGlance();
+  // What other Android apps share into rein (ADR-270); inert elsewhere.
+  startShareInbox();
   startUsageWatch();
   // Harness model lists load as soon as the daemon is online, not when a
   // picker first opens.

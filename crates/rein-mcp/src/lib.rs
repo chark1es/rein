@@ -14,6 +14,8 @@
 //! - [`upstream`] manages user-configured stdio, streamable-HTTP and legacy SSE
 //!   servers: lazy start, health, restart with backoff, capability caching,
 //!   list-changed propagation, timeouts and output caps.
+//! - [`oauth`] signs in to HTTP servers that need OAuth, and keeps and
+//!   refreshes the tokens in the secret store.
 //! - [`registry`] persists the configuration in the daemon's SQLite database;
 //!   secrets live only in a [`secrets::SecretStore`], never in SQLite.
 //! - [`import`] reads the native MCP configuration of every harness and reports
@@ -35,6 +37,7 @@ pub mod hub;
 pub mod import;
 pub mod jsonrpc;
 pub mod names;
+pub mod oauth;
 pub mod provider;
 pub mod references;
 pub mod registry;

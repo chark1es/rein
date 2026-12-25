@@ -280,6 +280,12 @@
   "code": {
     "copy": "Copiar código"
   },
+  "diagram": {
+    "label": "Diagrama",
+    "alt": "Diagrama de Mermaid. Elige Código para leer su fuente.",
+    "view": "Mostrar como",
+    "code": "Código"
+  },
   "context": {
     "copyBranch": "Copiar nombre de la rama"
   },

@@ -50,6 +50,30 @@ A computer running an older rein only knows the old save. There rein reads the l
 saving and refuses a save to a server that is gone or changed, and the name is read-only, because
 that rein would copy the server under the new name without its credentials.
 
+### Signing in to a server
+
+Some hosted servers want you to sign in instead of taking a token. When one refuses rein, its row says
+**Needs sign-in** and opens on a card with a **Sign in** button (ADR-265):
+
+1. **Sign in** asks the server where to sign in and shows that site's name. Check it, then press **Open
+   sign-in page**, or **Copy link** to use another browser.
+2. Approve rein there.
+3. A browser on the computer the server runs on finishes by itself, and the server starts. On a phone or
+   another computer the last page does not load, because its address belongs to that first computer
+   (`http://127.0.0.1:…`). Copy the whole address from the browser's address bar, paste it into the card
+   and press **Finish**. If your phone reloaded rein meanwhile, **Paste address** opens the field again.
+
+A sign-in waits ten minutes, and starting another ends it. rein renews it by itself. If the server stops
+accepting it, the row asks again. **Sign out** in the row forgets it on this computer; to end it on the
+server's side too, remove rein in that service's settings.
+
+- Every computer signs in for itself, also for a synced server. A shared server is signed in to on the
+  computer that runs it, and the computers it is shared with need nothing.
+- A server with an `Authorization` header uses that header and is never offered a sign-in.
+- The server's URL must be `https://`, or be on this computer.
+- Some services do not let apps register themselves. rein says so; create a token in that service's
+  settings and add it as an `Authorization` header instead.
+
 ## The endpoint
 
 - `POST /mcp` implements MCP revision `2025-06-18` (with `2025-03-26` and `2024-11-05` accepted for
@@ -129,6 +153,26 @@ The registry persists stdio, streamable-HTTP and legacy HTTP+SSE servers in `mcp
 Both HTTP transports follow a redirect only while it stays on the same origin. A redirect to
 another host stops with an error naming that host, so a configured header such as `X-API-Key`
 never reaches it; update the server's URL if it really moved (ADR-231).
+
+A server that answers 401 may want a sign-in (ADR-265). rein follows the MCP authorization
+specification of 2026-07-28 (`crates/rein-mcp/src/oauth.rs`):
+
+- **Discovery.** The `resource_metadata` address of the `WWW-Authenticate` header, or else the well-known
+  ones, gives the protected-resource metadata, which must be about this server. The authorization
+  server's metadata is read from the RFC 8414 and OpenID places, must state exactly the issuer it was
+  looked up by, and must offer PKCE with `S256`. A server without resource metadata is taken as its own
+  authorization server, as in MCP 2025-03-26.
+- **Registration and scopes.** Each sign-in registers rein as a native client (RFC 7591). It asks for the
+  scopes the 401 named, or else the ones the metadata lists. A call refused with `insufficient_scope`
+  makes the row ask for a sign-in that adds the missing scope.
+- **The answer.** `state` must match, and `iss` is checked before the code is sent or an error shown.
+- **Addresses are untrusted.** Everything a server names must be `https` and may be only as near as the
+  server itself: one on the internet cannot send rein to an address in your network or on your computer,
+  also when a name resolves to one. Link-local addresses are always refused, and no redirect is followed.
+- **Tokens** go only where the server's configured headers go, are cut out of its answers and errors, and
+  are renewed about a minute before they expire. One renewal runs at a time, survives the call that
+  started it, and is saved before it is used. After a 401 the token is renewed and the request sent once
+  more.
 
 Shared behaviour:
 
@@ -213,6 +257,10 @@ through the `SecretStore` trait. When no keychain is available (headless Linux, 
 is an encrypted file (`mcp-secrets`, ChaCha20-Poly1305 with a `0600` sibling key). Neither the
 protocol views nor `Debug` output nor status messages include values. A secret is deleted when it
 is removed from a server or the server itself is removed.
+
+A sign-in (its tokens and rein's registration) is kept in the same store under
+`mcp/srv_<id>/oauth/grant`, in several entries because Windows limits their size. It is deleted when you
+sign out, remove the server, change its URL or give it an `Authorization` header. It never syncs.
 
 A value can also be a 1Password reference such as `op://Private/GitHub/token`. The reference is
 what is stored; the daemon reads the value with `op` only when the server starts or connects, and
@@ -499,7 +547,8 @@ switches. An older daemon sends no switch, and the page hides it.
 `ListServers`, `Upsert`, `Create`, `Update`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`,
 `ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
-`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, and for MCP Apps
+`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SignIn`,
+`FinishSignIn`, `SignOut`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
 four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
 need `view`; `CallAppTool` and `ReadAppResource` need `approve`).
@@ -512,6 +561,11 @@ and with `conflict` when the server's name, transport view or `revision` no long
 write. Both are sent only to a daemon whose `hello` sets `mcp_edits`; the editor uses `Upsert`, with
 the client-side checks above, on older ones. `McpServerView.revision` is the opaque upstream
 revision (ADR-149) the editor sends back.
+
+`SignIn { name }` answers `McpSignIn` with the page to open, its host, the redirect address and when it
+stops waiting; `FinishSignIn { name, address }` takes the address a browser elsewhere ended on. They are
+for servers whose view has `sign_in` (`needed` or `signed_in`), which `McpServerStatus` events carry too.
+An older daemon never sends it, so a client offers nothing there.
 
 The legacy `McpList`, `McpUpsert` and `McpRemove` requests are mapped onto `ListServers`, `Upsert`
 and `Remove` for older clients. Responses use `McpServers`, `McpServer`, `McpImportPreview`,
@@ -619,6 +673,9 @@ its own process, so ending the process ends them. rein keeps that in mind:
   server is started again, and stops a hanging call to check the server hears of the cancel;
   `crates/rein-mcp/tests/mcp_stdio_tree.rs` (Linux) checks a stop ends a process the server
   started and the ledger record.
+- `crates/rein-mcp/src/oauth_tests.rs` signs in against a fake authorization server: discovery,
+  registration, PKCE, the issuer checks, one refresh for many calls, rotation, a cancelled call, a store
+  that fails, and tokens that never leave the server's origin.
 - `crates/rein-mcp/tests/mcp_apps.rs` runs the fixture with `--apps` and covers `_meta`
   forwarding, app-only tools, remembering a call per thread, the document in parts, which tools an
   app may call, and the per-server switch.

@@ -89,7 +89,7 @@ pub struct TrackedWorktree {
     pub last_seen: DateTime<Utc>,
 }
 
-/// This machine's settings for new thread worktrees.
+/// This machine's worktree settings.
 ///
 /// Read and written by the daemon that would create the worktree, so the
 /// location is a path on that machine. Existing worktrees are never moved.
@@ -104,6 +104,12 @@ pub struct WorktreeSettings {
     /// absent, while an explicit empty string is kept.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
+    /// The automatic cleanup (ADR-267). A daemon that has it always sends it,
+    /// so its absence says an older daemon; a save without it, from an older
+    /// app, keeps what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cleanup: Option<WorktreeCleanup>,
 }
 
 impl Default for WorktreeSettings {
@@ -111,8 +117,98 @@ impl Default for WorktreeSettings {
         Self {
             location: None,
             branch_prefix: default_branch_prefix(),
+            cleanup: Some(WorktreeCleanup::default()),
         }
     }
+}
+
+/// Whether rein removes finished thread worktrees by itself (ADR-267).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeCleanup {
+    /// Days a worktree's threads must have been settled and unused before it
+    /// is removed, 1 to [`MAX_CLEANUP_DAYS`]. `None`, the default, is off.
+    #[serde(default)]
+    pub after_days: Option<u16>,
+}
+
+/// The longest the automatic cleanup can wait, in days.
+pub const MAX_CLEANUP_DAYS: u16 = 365;
+
+/// What the automatic cleanup removed, and what its last check left in place
+/// (ADR-267).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeCleanupReport {
+    /// When the last check ended; `None` before the first one.
+    #[serde(default)]
+    pub checked_at: Option<DateTime<Utc>>,
+    /// The latest removals, newest first, from earlier checks too.
+    #[serde(default)]
+    pub removed: Vec<CleanedWorktree>,
+    /// The worktrees rein made that the last check kept, with the reasons.
+    #[serde(default)]
+    pub kept: Vec<KeptWorktree>,
+}
+
+/// One worktree the automatic cleanup removed. Its branch is kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CleanedWorktree {
+    /// Where the checkout was.
+    pub path: String,
+    /// The branch that was checked out there.
+    pub branch: String,
+    /// The title of the thread that worked there.
+    pub title: String,
+    /// When it was removed.
+    pub removed_at: DateTime<Utc>,
+}
+
+/// One worktree the automatic cleanup kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct KeptWorktree {
+    /// Absolute worktree path.
+    pub path: String,
+    /// Checked-out branch, when known.
+    pub branch: Option<String>,
+    /// The title of the thread that decided it; empty when none did.
+    pub title: String,
+    /// Why it stays.
+    pub reason: WorktreeKept,
+    /// What git or the forge said, in English, when that is the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
+}
+
+/// Why the automatic cleanup kept a worktree. A client shows `detail`, or a
+/// general text, for a reason it does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeKept {
+    /// A thread that works there is not settled.
+    NotSettled,
+    /// A thread that works there is pinned.
+    Pinned,
+    /// A thread that works there is running, queued, snoozed, moving to
+    /// another computer, or waiting on something that wakes it.
+    Busy,
+    /// A scheduled task runs there.
+    Scheduled,
+    /// A thread that works there was used less than the chosen days ago.
+    UsedRecently,
+    /// Its thread was deleted, so nothing could bring the worktree back.
+    ThreadDeleted,
+    /// rein could not prove it can check the worktree out again.
+    NotRestorable,
+    /// The folder is, or holds, one of the person's projects.
+    Project,
+    /// Its last commit is not in the remote's default branch, nor the head of
+    /// a merged pull request linked to its threads; or a linked one is still
+    /// open, which `detail` then names.
+    NotMerged,
+    /// A linked pull request could not be read.
+    MergeUnknown,
+    /// A check before the removal refused it; `detail` says which.
+    Refused,
 }
 
 fn default_branch_prefix() -> String {
@@ -129,4 +225,24 @@ pub struct SkippedWorktree {
     pub path: String,
     /// Human-readable reason.
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_without_the_cleanup_say_nothing_about_it() {
+        let old: WorktreeSettings =
+            serde_json::from_str(r#"{"location":null,"branch_prefix":"rein/"}"#).expect("old");
+        assert_eq!(old.cleanup, None);
+        assert_eq!(
+            serde_json::to_value(&old).expect("json"),
+            serde_json::json!({"location": null, "branch_prefix": "rein/"})
+        );
+        assert_eq!(
+            serde_json::to_value(WorktreeSettings::default()).expect("json")["cleanup"],
+            serde_json::json!({"after_days": null})
+        );
+    }
 }

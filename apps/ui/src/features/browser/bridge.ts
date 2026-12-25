@@ -35,7 +35,9 @@ export type TabEvent =
   /** The page sent a file (ADR-259); `id` names it once the shell saves it. */
   | { kind: "download"; tab: string; state: TabDownload["state"]; name: string; id: number | null }
   /** The person pressed one of the chords `keys` asked for while the page had the keyboard. */
-  | { kind: "key"; tab: string; chord: string };
+  | { kind: "key"; tab: string; chord: string }
+  /** How many matches `find`'s text has now, and which one shows, from 1 (Windows, ADR-271). */
+  | { kind: "found"; tab: string; current: number | null; total: number };
 
 /**
  * Where a tab's pages may go, held and enforced by the shell on every
@@ -68,6 +70,8 @@ export type BrowserCapabilities = {
    * proves); any other loads as `localhost`. Absent: every loopback name.
    */
   socks_hosts?: string[] | null;
+  /** Whether `find` works (ADR-271); an older shell and demo mode have none. */
+  find?: boolean;
 };
 
 /** How a tab opens: whose it is, where its pages may go, and its document-start script. */
@@ -95,6 +99,17 @@ export interface BrowserBridge {
   /** Calls the page runtime (`pageRuntime.ts`) in the tab; resolves to its answer. */
   call(tab: string, method: PageMethod, args?: unknown): Promise<unknown>;
   screenshot(tab: string): Promise<Blob>;
+  /**
+   * Finds `text` in the tab's page with the webview's own search (ADR-271): a
+   * new search when `fresh`, else the next match, or with `back` the one
+   * before; empty text ends it. Answers whether there is one, or null when
+   * `found` events tell.
+   */
+  find(
+    tab: string,
+    text: string,
+    options: { back: boolean; fresh: boolean },
+  ): Promise<boolean | null>;
   /**
    * The chords (`formatChord`) the shell takes from a page that has the
    * keyboard and reports as `key` events (ADR-259); true gives the keyboard
@@ -178,6 +193,8 @@ export function nativeBrowserBridge(): BrowserBridge | null {
       const data = Array.isArray(bytes) ? Uint8Array.from(bytes) : new Uint8Array(bytes);
       return new Blob([data], { type: "image/png" });
     },
+    find: async (tab, text, { back, fresh }) =>
+      shell.invoke<boolean | null>("browser_find", { tab, text, back, fresh }),
     keys: async (chords) => {
       await shell.invoke("browser_keys", { chords });
     },

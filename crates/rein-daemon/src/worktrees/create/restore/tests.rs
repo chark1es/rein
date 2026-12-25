@@ -46,7 +46,7 @@ impl Fixture {
             "",
             &rein_protocol::WorktreeSettings {
                 branch_prefix: "rein/".into(),
-                location: None,
+                ..rein_protocol::WorktreeSettings::default()
             },
             data.path(),
             None,

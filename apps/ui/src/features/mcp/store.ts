@@ -22,6 +22,7 @@ import type {
   McpServerView,
   McpShareApproval,
   McpSharePolicy,
+  McpSignIn,
   McpSyncResolution,
   McpSyncStatus,
   McpTestCallResult,
@@ -128,9 +129,12 @@ export function mcpEditsSupported(): boolean {
   }
 }
 
-async function send(request: McpRequest): Promise<ResponseBody> {
+async function send(
+  request: McpRequest,
+  options: { timeoutMs?: number } = {},
+): Promise<ResponseBody> {
   if (requester) return requester(request);
-  return getClient().request({ type: "mcp", request });
+  return getClient().request({ type: "mcp", request }, options);
 }
 
 export function resetMcpStore(): void {
@@ -610,6 +614,72 @@ export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise
   }
 }
 
+/**
+ * How long a sign-in request may take: the daemon talks to the server and
+ * its sign-in site for up to 25 seconds before it answers.
+ */
+const SIGN_IN_TIMEOUT_MS = 30_000;
+
+/** What went wrong, in one text for the place that asked. */
+function errorText(error: unknown): string {
+  const proto = toProtoError(error);
+  return joinSentences([proto.message, proto.hint]);
+}
+
+/**
+ * Starts signing in to one server (ADR-265). A failure comes back as words
+ * for the sign-in card, not as a toast: the card is where it is fixed.
+ */
+export async function startMcpSignIn(
+  name: string,
+): Promise<{ ok: true; signIn: McpSignIn } | { ok: false; message: string }> {
+  try {
+    const response = await send({ type: "sign_in", name }, { timeoutMs: SIGN_IN_TIMEOUT_MS });
+    if (response.type !== "mcp_sign_in") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not a sign-in.`);
+    }
+    return { ok: true, signIn: response.sign_in };
+  } catch (error) {
+    return { ok: false, message: errorText(error) };
+  }
+}
+
+/**
+ * Finishes a sign-in with the address a browser on another device ended on.
+ * Answers `null`, or what was wrong with it.
+ */
+export async function finishMcpSignIn(name: string, address: string): Promise<string | null> {
+  try {
+    const response = await send(
+      { type: "finish_sign_in", name, address },
+      { timeoutMs: SIGN_IN_TIMEOUT_MS },
+    );
+    if (response.type === "mcp_server") {
+      set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    }
+    return null;
+  } catch (error) {
+    return errorText(error);
+  }
+}
+
+/** Forgets this computer's sign-in to one server. */
+export async function signOutMcpServer(name: string): Promise<void> {
+  try {
+    const response = await send({ type: "sign_out", name });
+    if (response.type === "mcp_server") {
+      set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    }
+  } catch (error) {
+    pushToast({
+      title: await translateNamespace("library", "mcp.signIn.signOutFailed", { name }),
+      description: errorText(error),
+      variant: "error",
+    });
+  }
+}
+
 /** One harness's answer when every harness is scanned at once. */
 export type McpHarnessScan =
   | { harness: HarnessKind; preview: McpImportPreview; error?: undefined }
@@ -986,12 +1056,14 @@ export function applyMcpEvent(event: Event): void {
   if (event.type === "mcp_server_status") {
     const server = state.servers.find((entry) => entry.name === event.server);
     if (!server) return;
+    const { sign_in: _, ...rest } = server;
     set({
       servers: replaceServer({
-        ...server,
+        ...rest,
         status: event.status,
         tool_count: event.tool_count,
         last_error: event.message,
+        ...(event.sign_in ? { sign_in: event.sign_in } : {}),
       }),
       checkedAt: Date.parse(event.at) || Date.now(),
     });

@@ -10,6 +10,7 @@ import {
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
+import { SuggestInput } from "@/components/ui/autocomplete";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { formatList } from "@/lib/i18n";
@@ -390,6 +391,8 @@ export function AddSshPage() {
   const { t } = useTranslation(["ssh", "common"]);
   const [server, setServer] = useState("");
   const [username, setUsername] = useState("");
+  // Hosts of the person's SSH config, for the server field (ADR-271).
+  const [hosts, setHosts] = useState<readonly string[]>([]);
   const [signIn, setSignIn] = useState<SignIn>("key");
   const [password, setPassword] = useState("");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -401,6 +404,24 @@ export function AddSshPage() {
 
   installMockSshShell();
   const shell = sshShell();
+
+  const hasShell = shell !== null;
+  useEffect(() => {
+    if (!hasShell) return;
+    let gone = false;
+    // An older desktop app has none to offer; the field works all the same.
+    sshShell()
+      ?.suggestions()
+      .then(
+        (names) => {
+          if (!gone) setHosts(names);
+        },
+        () => undefined,
+      );
+    return () => {
+      gone = true;
+    };
+  }, [hasShell]);
 
   // Each stage the shell reports for this add.
   useEffect(() => {
@@ -570,18 +591,18 @@ export function AddSshPage() {
             <div className="q-ssh-target">
               <div className="q-ssh-field">
                 <label htmlFor={`${fieldId}-server`}>{t("field.server")}</label>
-                <input
+                <SuggestInput
                   id={`${fieldId}-server`}
-                  className="q-ac-input q-ac-boxed q-mono"
+                  className="q-ssh-server"
+                  inputClassName="q-ac-input q-ac-boxed q-mono"
                   value={server}
+                  suggestions={hosts}
+                  showLabel={t("common:showSuggestions")}
                   placeholder={t("field.serverPlaceholder")}
-                  autoCapitalize="none"
-                  autoComplete="off"
-                  autoCorrect="off"
-                  spellCheck={false}
+                  mono
                   disabled={locked}
                   aria-describedby={`${fieldId}-hint`}
-                  onChange={(event) => editTarget(event.target.value, username)}
+                  onValueChange={(next) => editTarget(next, username)}
                   onBlur={() => {
                     const split = splitServer(server);
                     if (split) editTarget(split.server, split.username);

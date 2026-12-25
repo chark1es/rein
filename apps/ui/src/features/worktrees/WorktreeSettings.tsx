@@ -20,6 +20,8 @@ import type { TrackedWorktree, WorktreeSettings as WorktreeSettingsValue } from 
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 
+import { WorktreeCleanup } from "./WorktreeCleanup";
+import { MiddlePath } from "./WorktreePath";
 import {
   type ClearConfirmation,
   clearAllDescription,
@@ -30,7 +32,6 @@ import {
   inUseWorktrees,
   removeDescription,
   settledWorktrees,
-  splitMiddlePath,
   worktreePage,
   worktreeSettingsResource,
   worktreeSubline,
@@ -41,19 +42,6 @@ function worktreeTitle(row: TrackedWorktree): string {
   if (row.branch) return row.branch;
   const parts = row.path.split(/[\\/]/).filter(Boolean);
   return parts.at(-1) ?? row.path;
-}
-
-/** A path that keeps its last two folders when the row is narrow. */
-function MiddlePath({ path }: { path: string }) {
-  const [head, tail] = splitMiddlePath(tildePath(path));
-  return (
-    <span className="q-wt-path q-mono q-muted" title={path}>
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-        {head}
-      </span>
-      <span className="flex-none whitespace-nowrap">{tail}</span>
-    </span>
-  );
 }
 
 function WorktreeRow({
@@ -331,6 +319,8 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
 
       {/* The other folder rein manages on this machine: where clones go. */}
       <ManagedFolderSettings computer={part.computer} />
+
+      <WorktreeCleanup computer={part.computer} />
 
       {page.kind === "groups" && inUse.length > 0 ? (
         <div className="q-group">

@@ -7,6 +7,26 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Share into rein from other Android apps.** Pick rein in the share sheet for a link, text, a screenshot or
+  up to 10 files, then pick a project: it lands in a new thread's draft, and nothing is sent until you
+  press Start. A share waits while no computer is connected, and survives the app being closed. Needs
+  the new app from the store. iPhone comes later (ADR-270).
+- **Share or save an image from the viewer.** On a phone it opens the system's share sheet, which includes
+  Save Image. On a desktop, images an agent showed now have Download too.
+- **Take a photo while attaching on Android.** The attach button offers Take photo beside Photos and files.
+- **Finished worktrees can clean themselves up.** Settings → Worktrees → Clean up finished worktrees
+  removes the folder of a worktree rein made, once its threads have been settled and unused for the days
+  you choose and its last commit is merged, squash merges included. It is off by default and set per
+  computer. Files git ignores, such as `.env.local`, are lost with the folder; the branch stays, and a
+  message in the thread checks it out again. The page lists what was removed and why the rest was kept
+  (ADR-267).
+- **Sign in to MCP servers that need it.** A hosted server that wants a sign-in instead of a token now says
+  Needs sign-in in Settings → Tools → MCP servers. Sign in once there and every agent on that computer can
+  use it; rein renews the sign-in by itself. It works from your phone or another computer too: paste the
+  address your browser ends on. The sign-in stays on the computer that runs the server (ADR-265).
+- **Mermaid diagrams in replies.** A finished `mermaid` block is drawn as its diagram, in light or dark.
+  Diagram and Code switch between the drawing and its source, which stays when a block cannot be
+  drawn (ADR-272).
 - **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
   to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
 - **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)
@@ -28,6 +48,14 @@ All notable changes to rein are recorded here. The format follows
 - **A pull request your agent opens is linked to its thread.** When an agent runs `gh pr create`,
   `glab mr create` or `tea pr create`, the thread shows the pull request and can watch it. Before,
   only rein's own button did this.
+- **Merge, approve and close pull requests from rein**, on the desktop and on the phone. A pull request's
+  page can merge it, approve it or request changes, close and reopen it, mark a draft ready and resolve
+  review conversations. It offers the merge methods your repository allows, and says in words why
+  something is unavailable. A merge asks for a second click, and nothing happens when new commits
+  arrived since you looked. Agents cannot use any of this (ADR-266).
+- **Start work on an existing pull request.** **Work on this PR** starts a thread at the pull request's
+  commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
+  and code from a fork runs nothing by itself (ADR-266).
 - **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
   state shows on GitHub, Bitbucket and Azure DevOps.
 - **Hand one review conversation to an agent.** The button on a conversation now sends that
@@ -62,6 +90,9 @@ All notable changes to rein are recorded here. The format follows
 - **Choose the reasoning effort of a scheduled task.** Settings → Scheduled tasks offers the levels the
   task's model has, and Fast where the model has it. Leave the effort at Not set and a thread keeps its
   own level.
+- **Filters for webhook tasks.** Choose which deliveries start a run, such as `body.action` is `opened`,
+  so a GitHub hook no longer starts an agent for every label and push. Everything else is answered and
+  ignored, and the task shows how many. Needs this version on the computer that runs the task (ADR-268).
 - **Send terminal output to the agent.** Select it and choose **Add to chat**: it lands in the thread's
   draft as a code block.
 - **File positions in terminal output are links.** Click `src/app.ts:12:5` to open that line in the IDE.
@@ -73,9 +104,24 @@ All notable changes to rein are recorded here. The format follows
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**.
+- **Mute finished turns on your phone.** Turn off **Finished turns** in Settings → Notifications on the
+  phone, and it only alerts for approvals, questions, failures and limits. Your other phones keep their
+  own choice. On Android, a muted finish quietly removes the thread's live notification or answered
+  "Needs approval"; that part needs the new app from the store. A self-hosted Connect server needs this
+  version (ADR-269).
+
+- **Find on page in the Browser tab.** `⌘F` (`Ctrl+F` on Windows) or the magnifier searches the page as
+  you type; Enter and Shift+Enter, or `⌘G` and `⇧⌘G`, go through the matches. On Windows it also counts
+  them (ADR-271).
+- **Adding a computer over SSH suggests your hosts.** The server field offers the hosts of your
+  `~/.ssh/config`, including the files it includes. You can still type any host (ADR-271).
 
 ### Changed
 
+- **The Android app works with a self-hosted rein-connect behind a private certificate authority** that you
+  installed on the phone. Whoever holds such an authority's key can intercept the app's connection to
+  rein-connect, sign-in included, so install only one you control (ADR-270).
+- The Android app can be installed on tablets and Chromebooks without a rear camera or a microphone.
 - **Attach any file from the picker,** not only images, PDFs and text.
 - **Photos from a phone upload faster.** A picture larger than a model can use is fitted on the phone
   first. HEIC photos go up as JPEG where the device can read them, so the agent sees them.
@@ -112,6 +158,11 @@ All notable changes to rein are recorded here. The format follows
   does not deny. What you deny there, for all agents or for one, is refused in every mode, also
   when you add it while a thread runs. The other modes always ask before reading or writing outside
   the project folder.
+- **A scheduled task waits while you use its thread.** One that continues a thread was skipped until
+  its next slot when you happened to be chatting there. It now queues behind your turn, at most once,
+  and your turn keeps its own model (ADR-268).
+- **A skipped run says the real reason**, such as a usage limit or an approval waiting for you, instead
+  of always "The previous run is still working".
 - **A subagent finishes when the work it started does.** One that starts its own helper or background
   agent and ends its turn now shows as working, and the parent agent gets its final answer instead of
   "I started two helpers". Waiting counts against the subagent's time budget (15 minutes unless the
@@ -130,6 +181,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft
+  closes instead of leaving the thread or the app.
+- **A closed GitHub draft shows as closed**, not as a draft.
 - **Command output in a thread reads as it would in a terminal.** Colours show as colours, not codes, and
   a progress bar shows its last state instead of every step. Copy and find use the same plain text.
 - **An agent hears when its typing or click did nothing** in a browser tab: a disabled or read-only

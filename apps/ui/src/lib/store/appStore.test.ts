@@ -860,6 +860,30 @@ describe("new-thread draft starts", () => {
     expect(fake.request.mock.calls[1]?.[0]).not.toHaveProperty("chat");
   });
 
+  it("starts on a pull request with a request an older daemon refuses", async () => {
+    fake.request.mockRejectedValueOnce(new ReinRequestError(protoError("internal", "no")));
+    const repo = {
+      forge: "github" as const,
+      base_url: "https://github.com",
+      owner: "acme",
+      repo: "widget",
+    };
+    await startThread({
+      ...input,
+      worktree: true,
+      pull: { repo, number: 7, headSha: "abc1234", title: "Fix the widget" },
+    });
+    const [request, options] = fake.request.mock.calls[0] ?? [];
+    expect(request).toMatchObject({
+      type: "start_on_pull_request",
+      repo,
+      number: 7,
+      head_sha: "abc1234",
+      thread: { type: "create_thread", prompt: input.prompt, worktree: true },
+    });
+    expect(options).toEqual({ timeoutMs: WORKTREE_START_TIMEOUT_MS });
+  });
+
   it("gives a worktree start the daemon's fetch budget, not the 10 s default", async () => {
     fake.request.mockRejectedValueOnce(new ReinRequestError(protoError("internal", "no")));
     await startThread({ ...input, worktree: true, startFromOrigin: true });

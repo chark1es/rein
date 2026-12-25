@@ -225,6 +225,11 @@
     "agentAlertsPaired": "Cada aviso incluye el id del hilo, su título, el nombre del proyecto, el estado y la hora. Nunca el texto de los mensajes, la salida de las herramientas, rutas de archivos ni credenciales. La entrega pasa por Connect, no por una conexión directa.",
     "agentAlertsUnpaired": "Vincula esta máquina con Connect para enviar avisos a un teléfono.",
     "deviceNotifications": "Notificaciones del dispositivo",
+    "finishedAlerts": "Turnos terminados",
+    "finishedAlertsLabel": "Avisos de turnos terminados",
+    "finishedAlertsHint": "Desactívalo para silenciarlos en este teléfono. Las aprobaciones, preguntas, fallos y límites siguen avisando.",
+    "finishedAlertsRelayTooOld": "Este servidor de Connect aún no puede silenciar los turnos terminados, así que llegan todos los avisos. Su operador debe actualizarlo.",
+    "finishedAlertsLive": "Mientras los turnos terminados están silenciados, la notificación en vivo de un agente que ha terminado permanece hasta que vuelvas a abrir rein. Con la última versión de la app y del servidor de Connect desaparece sola.",
     "liveUpdates": "Mostrar los agentes en curso como notificaciones en vivo",
     "liveUpdatesHint": "Una notificación persistente indica el hilo y el proyecto mientras un agente trabaja, espera una aprobación o te pregunta algo. La reemplaza el aviso de terminado, fallido o de límite.",
     "liveUpdatesNeedDevice": "Activa Notificaciones del dispositivo para usar las notificaciones en vivo.",
@@ -423,7 +428,7 @@
       },
       "continue_thread": {
         "label": "Un hilo, continuando",
-        "hint": "Las ejecuciones siguientes publican en la misma conversación."
+        "hint": "Las ejecuciones siguientes publican en la misma conversación. Si toca una mientras la usas, espera su turno."
       },
       "fresh_session": {
         "label": "Un hilo, sesión nueva",
@@ -487,6 +492,24 @@
       "placeholdersHint": "Ningún valor queda vacío. Cada valor se envuelve como datos de petición no confiables.",
       "tunnel": "Una URL pública necesita un túnel hasta este daemon (el relay de Connect transporta el socket tipado, no HTTP simple). Apunta Tailscale Funnel, Cloudflare Tunnel u otro proxy inverso al puerto de loopback de este daemon y conserva la ruta."
     },
+    "filters": {
+      "title": "Filtros",
+      "hint": "Solo las entregas que cumplen todos los filtros inician una ejecución. Nombra un valor como un marcador, sin las llaves.",
+      "path": "Valor del filtro {{row}}",
+      "test": "Condición del filtro {{row}}",
+      "value": "Texto del filtro {{row}}",
+      "remove": "Quitar el filtro {{row}}",
+      "add": "Añadir filtro",
+      "ops": {
+        "equals": "es",
+        "not_equals": "no es",
+        "contains": "contiene",
+        "exists": "existe"
+      },
+      "ignored_one": "{{count}} entrega no cumplió los filtros. Última {{when}}: {{path}}",
+      "ignored_many": "{{count}} de entregas no cumplieron los filtros. Última {{when}}: {{path}}",
+      "ignored_other": "{{count}} entregas no cumplieron los filtros. Última {{when}}: {{path}}"
+    },
     "task": {
       "toggleFailed": "La tarea no cambió.",
       "runFailed": "La ejecución no se inició.",
@@ -547,7 +570,9 @@
       "dateTime": "Elige una fecha y una hora válidas.",
       "intervalRange": "Elige entre 1 y 10080 unidades.",
       "time": "Elige una hora del día válida.",
-      "weekday": "Elige al menos un día de la semana."
+      "weekday": "Elige al menos un día de la semana.",
+      "filterPath": "Filtro {{row}}: nombra un valor de body, headers o query, como body.action.",
+      "filterValue": "Filtro {{row}}: escribe el texto con el que comparar."
     },
     "cron": {
       "fiveFields": "Usa cinco campos: minuto hora día-del-mes mes día-de-la-semana.",
@@ -1190,7 +1215,43 @@
     "otherConnection": {
       "list": "Esta lista pertenece a otra conexión. Actualízala primero."
     },
-    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora."
+    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora.",
+    "cleanup": {
+      "title": "Limpiar los worktrees terminados",
+      "hint": "Una vez al día, quita la carpeta de un worktree que rein creó para un hilo cuando todos sus hilos llevan este tiempo resueltos y sin usar y su último commit está fusionado. La rama se conserva, y un mensaje nuevo en el hilo la vuelve a extraer.",
+      "ignoredLost": "Los archivos que Git ignora, como .env.local, node_modules y los resultados de compilación, se eliminan con la carpeta y no vuelven.",
+      "off": "Desactivado",
+      "after_one": "Tras {{count}} día",
+      "after_many": "Tras {{count}} días",
+      "after_other": "Tras {{count}} días",
+      "confirmTitle": "¿Limpiar los worktrees terminados en {{computer}}?",
+      "confirm_one": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} día resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_many": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_other": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "turnOn": "Limpiar",
+      "checked": "Última comprobación: {{when}}.",
+      "notChecked": "Aún no se ha comprobado. La primera comprobación empieza en unos minutos.",
+      "removed_one": "Quitados: {{count}} worktree",
+      "removed_many": "Quitados: {{count}} worktrees",
+      "removed_other": "Quitados: {{count}} worktrees",
+      "removedAt": "Se quitó {{when}}; la rama se conserva",
+      "kept_one": "Conservados: {{count}} worktree",
+      "kept_many": "Conservados: {{count}} worktrees",
+      "kept_other": "Conservados: {{count}} worktrees",
+      "reason": {
+        "notSettled": "Su hilo no está resuelto",
+        "pinned": "Su hilo está fijado",
+        "busy": "Su hilo está trabajando o esperando",
+        "scheduled": "Una tarea programada se ejecuta ahí",
+        "usedRecently": "Se usó hace muy poco",
+        "threadDeleted": "Su hilo se eliminó, así que nada podría recuperarlo",
+        "notRestorable": "rein no pudo asegurarse de poder recuperarlo",
+        "project": "Es, o contiene, uno de tus proyectos",
+        "notMerged": "No consta que su último commit esté fusionado",
+        "mergeUnknown": "No se pudo leer su pull request",
+        "refused": "Una comprobación previa lo impidió"
+      }
+    }
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",

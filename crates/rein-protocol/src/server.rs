@@ -573,6 +573,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         journal_space: bool,
+        /// Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+        /// daemon omits it and would run the task for every delivery, so a
+        /// client offers no filters there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_filters: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -611,6 +617,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         idempotent_actions: bool,
+        /// Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+        /// `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+        /// client offers none of them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pr_actions: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -1146,6 +1158,20 @@ pub enum ResponseBody {
         /// The new review comment.
         comment: crate::forge::ForgeReviewComment,
     },
+    /// What the account can do on a pull request.
+    ForgePrActions {
+        /// The answer, read now.
+        actions: crate::forge::ForgePrActions,
+    },
+    /// An action on a pull request went through.
+    ForgePrActed {
+        /// The pull request after it; `None` when that read failed.
+        pr: Option<crate::forge::ForgePullRequest>,
+        /// Something the person should know about it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        notice: Option<crate::forge::ForgePrNotice>,
+    },
     /// A pull request was opened.
     ForgePrOpened {
         /// The new PR.
@@ -1301,6 +1327,11 @@ pub enum ResponseBody {
     McpServer {
         /// Current view.
         server: crate::mcp::McpServerView,
+    },
+    /// A sign-in to an MCP server, waiting for the person (ADR-265).
+    McpSignIn {
+        /// The page to open and where it leads back to.
+        sign_in: crate::mcp::McpSignIn,
     },
     /// Preview of a harness's native MCP configuration.
     McpImportPreview {
@@ -1698,6 +1729,11 @@ pub enum ResponseBody {
     WorktreeSettings {
         /// Current settings, as saved.
         settings: crate::WorktreeSettings,
+    },
+    /// What the automatic worktree cleanup did (ADR-267).
+    WorktreeCleanup {
+        /// The latest removals, and what the last check kept.
+        report: crate::WorktreeCleanupReport,
     },
     /// This machine's auto-settle settings (ADR-056).
     ThreadLifecycleSettings {
@@ -2470,6 +2506,11 @@ pub enum Event {
         tool_count: u32,
         /// Redacted failure or restart reason.
         message: Option<String>,
+        /// Where the server's sign-in stands, as in
+        /// [`crate::mcp::McpServerView::sign_in`] (ADR-265).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sign_in: Option<crate::mcp::McpSignInState>,
         /// When the hub observed it.
         at: DateTime<Utc>,
     },
@@ -2778,11 +2819,15 @@ mod tests {
                 fs_find_files,
                 fs_download,
                 journal_space,
+                schedule_filters,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
+                pr_actions,
                 ..
             } => {
+                // ... and cannot act on a pull request (ADR-266).
+                assert!(!pr_actions);
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
                 // ... and would refuse a repeated approval answer and stop
@@ -2798,6 +2843,8 @@ mod tests {
                 assert!(!fs_download);
                 // ... or `GetJournalSpace` (ADR-263).
                 assert!(!journal_space);
+                // ... and drops a webhook task's filters (ADR-268).
+                assert!(!schedule_filters);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

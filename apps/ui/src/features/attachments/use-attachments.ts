@@ -182,6 +182,39 @@ const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function notifyTrays(): void {
   for (const listener of [...trayListeners]) listener();
+  settleKept();
+}
+
+/** Callers of {@link whenAttachmentKept} still waiting; each checks again when called. */
+const keptWaits = new Set<() => void>();
+
+function settleKept(): void {
+  for (const wait of [...keptWaits]) wait();
+}
+
+/** Whether a reload could not lose this item: it is stored, or there is nothing to lose. */
+function isKept(trayKey: string, itemKey: string): boolean {
+  const task = draftsByThread.get(trayKey)?.find((candidate) => candidate.key === itemKey);
+  if (!task || task.invalid) return true;
+  return store.read(trayKey)?.items.some((item) => item.key === itemKey) ?? false;
+}
+
+/**
+ * Resolves once the tray no longer needs the file's source: storage has the
+ * item (its bytes while small, else its reference once it is uploaded), or it
+ * was sent or removed. A file whose upload keeps failing never gets there, so
+ * its source (a share's copy on the phone, ADR-270) stays for the next start.
+ */
+export function whenAttachmentKept(trayKey: string, itemKey: string): Promise<void> {
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!isKept(trayKey, itemKey)) return;
+      keptWaits.delete(check);
+      resolve();
+    };
+    keptWaits.add(check);
+    check();
+  });
 }
 
 function trayOf(task: DraftTask): string | null {
@@ -233,6 +266,7 @@ function persistNow(key: string): void {
     if (item) items.push(item);
   }
   store.write(key, items);
+  settleKept();
 }
 
 /**

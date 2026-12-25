@@ -19918,3 +19918,502 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
+
+## ADR-265: rein signs in to MCP servers itself, once per computer, and trusts no address they name
+
+**Status:** Accepted (2026-12-25). Extends ADR-016 (secret store), ADR-037 (MCP secrets) and ADR-231
+(headers stay on the server's origin). Ports t3code #47943, #39921 and #53654, and part of #54955.
+
+**Problem.** An HTTP MCP server could only be given fixed headers. A hosted server that offers nothing but
+OAuth answered 401, and the row said so with no way forward. Claude threads run with
+`--strict-mcp-config`, so a sign-in made inside Claude Code did not help either.
+
+### Decision
+
+- **The hub is the OAuth client**, following the MCP authorization specification of 2026-07-28. One
+  sign-in serves every harness, and no harness, client, event or log sees a token.
+- **One object per server owns its sign-in** (`ServerAuth`), kept by server id across restarts, renames and
+  edits, and bound to the exact URL. Another URL is another server, so the sign-in is deleted. A
+  configured `Authorization` header wins, and such a server has none.
+- **The browser returns to a loopback listener that lives as long as the sign-in**, on a free port of the
+  daemon's computer. From a phone or another computer the person pastes the address the browser ended on.
+  That needs no relay, no account and no public address, works against every authorization server that
+  takes native clients, and gives nobody in between the code. PKCE makes the code useless to whatever
+  answers on that port elsewhere. The page shows nothing from the request.
+- **Each sign-in registers rein again** (dynamic client registration), because the redirect address holds
+  the port and many servers compare it exactly. The registration is stored with the tokens it belongs to.
+- **Addresses may be only as near as the server.** Every URL from a header or a document must be `https`,
+  without a user name, and no nearer than the address the server itself answered from (internet, private
+  network, this computer). The resolver applies the same rule to the addresses it hands to the connection,
+  so a second DNS answer gains nothing. Link-local is always refused, and no redirect is followed. A
+  self-hosted server and its authorization server in the same network still work.
+- **Issuers are compared as strings.** The metadata's issuer must be the one it was looked up by, and the
+  answer's `iss` must be that one, before the code is sent or an error is believed. A missing `iss` is
+  refused when the server says it sends one. Metadata without `S256` stops the sign-in.
+- **A refresh is a task of its own, one at a time per server.** Cancelling the call that waits for it
+  changes nothing. New tokens are saved before use; if the store refuses, they stay in memory and the next
+  call saves them first, so a rotated refresh token is never spent twice or lost. A counter makes a
+  sign-out, a new sign-in or a removed server win over a refresh still running.
+- **A server that needs the person is not retried in the background.** Its status stays `error` with the
+  reason, which older clients show, and the optional `sign_in` field carries the state for newer ones. No
+  new status value and no `hello` flag are needed.
+- **Sign-ins do not sync.** Refresh tokens rotate, so two computers with one sign-in would sign each other
+  out.
+- **No migration.** Everything is in the secret store, cut into entries of 1000 characters, since Windows
+  holds 2560 bytes in one.
+
+### Consequences
+
+- Behind an HTTP proxy the proxy resolves names, so only addresses written as numbers are checked, and the
+  server counts as being on the internet.
+- A person who signs in often leaves several registrations of rein at a service.
+- A crash between a server's answer to a refresh and the save loses that sign-in, and rein asks again.
+
+**Rejected.** A redirect through rein-connect (needs an account and the relay, and puts the code there); a
+`rein://` redirect (refused by many servers, and it would open the app on the wrong computer); holding
+tokens in the process-wide list of live 1Password values (each hourly renewal would mark every older
+transcript as possibly unmasked).
+
+**Left out.** Client ID Metadata Documents, which the specification now prefers, need a public document
+that rein-connect would host; registration works until the specification drops it, at the earliest a year
+after 2026-07-28. Client ids registered by hand, and telling the server to revoke a token on sign-out.
+
+## ADR-266: A person merges, reviews and starts on a pull request from rein, for the commit they saw
+
+**Status:** Accepted (2026-12-25). Extends ADR-001 and ADR-002 (one forge model), ADR-022 (thread worktrees),
+ADR-056 (settling on merge) and ADR-257 (links). Ports t3code #4849, #53235, #41761, #54922, #30575 and #15036.
+
+**Problem.** A pull request could be read in rein but not acted on: with everything green, a person on a phone
+had to leave for the forge's site. And an agent could only get someone else's pull request as text, in a
+checkout of something else.
+
+### Decision
+
+- **Three requests, one flag.** `ForgePrActions` reads what the account can do, `ForgeActOnPr` does one thing
+  (merge, review, close, reopen, mark ready, resolve a thread) and `StartOnPullRequest` wraps a
+  `create_thread`. `hello.pr_actions` announces them, and a client offers nothing without it. The start is a
+  request of its own because an older daemon ignores an unknown field, and would then start the agent in the
+  project's own checkout.
+- **Every write names the head commit on the person's screen.** The forge checks it where its API can: a merge
+  everywhere but Bitbucket, an approval on GitLab, a review on GitHub, Gitea and Forgejo. For the rest the
+  daemon reads the head again right before the write, which leaves a gap of one request. A moved head is a
+  `conflict` that says new commits were pushed, and nothing is sent. The page also compares: while the forge
+  has a newer head than the page shows, it offers a reload and no action.
+- **What is offered comes from the forge.** Methods are what the repository and the base branch's rules leave;
+  permissions, token scopes, drafts, conflicts, checks and rules become one reason each
+  (`ForgeActionBlock`), which clients word. An action that makes no sense in the current state is left out;
+  one that is blocked stays, disabled, with its reason as text, since a phone has no tooltip. What a forge does
+  not tell beforehand (a fine-grained GitHub token's permissions, Bitbucket's conflicts) is offered, and the
+  forge's refusal is shown.
+- **rein never passes over a rule.** The daemon reads the same answer again before a merge and refuses a
+  blocked one, because an administrator's token would otherwise merge past GitHub's branch protection. Azure's
+  `bypassPolicy` is always sent as false.
+- **A merge takes a second click** in the same place, after a sentence that says what it does. A double click
+  is one click, and any change in between (the head, the method, a new reason) takes the first one back.
+  Closing asks the same way only where it is final (Bitbucket).
+- **A person's own act.** Both writes need the `approve` scope from a paired device, and no agent tool offers
+  them: an agent that may merge would turn "won't push without approval" into a sentence nobody can rely on.
+  Each attempt is one line in `forge-audit.jsonl` with the commit and its outcome (`done`, `refused`, or
+  `unknown` when the answer was lost), and one entry in the remote audit trail when it went through.
+- **An answer that was lost is looked up.** After a network failure during a merge the pull request is read
+  once more. If it is merged, that is the answer. The pull request read after any action is stored on its
+  thread links at once, so a merge settles its threads on the next sweep.
+- **A review comment that is not posted is a notice.** GitLab, Bitbucket and Azure DevOps take the verdict and
+  its text in two requests. When the second fails, the verdict counts, so the text stays in the box.
+- **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
+  (`refs/pull/N/head`, `refs/merge-requests/N/head`, else the source branch) with an explicit refspec into a
+  private ref, proves it is the commit the person saw, and makes `<prefix>/pr-N` there, or `pr-N-2` when that
+  name is taken. No local branch is read, reset or reused, whatever its name. A second start makes a second
+  worktree; the first thread is under **Linked threads**.
+- **A fork's code does not run by itself.** Its checkout runs no hook (with a relative `core.hooksPath` the hook
+  would be the fork's), no submodule update (its `.gitmodules` can name any address) and no `rein.json` setup.
+  The agent is told so, and its own commands ask as usual.
+
+### Consequences
+
+- Reading the actions is five to seven requests on GitHub, most answered with `304`. It happens when a pull
+  request opens, after an action, and when its checks change.
+- The branch of a started thread does not track the pull request. The agent is told to push to the pull
+  request's own branch by name; rein's git button would push a new branch.
+- Bitbucket Cloud and Azure DevOps have no ref for a fork's head, so a thread cannot start on one there.
+- GitLab's REST API cannot request changes, and Gitea's and Forgejo's cannot resolve threads. rein says so.
+- A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
+- A worktree brought back after its folder was removed (ADR-264) checks out like any other, a fork's too. The
+  automatic cleanup (ADR-267) only removes one whose commit was merged.
+
+**Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
+checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
+enables auto-merge or a merge queue (both act later, on commits nobody looked at); a confirmation dialog (the
+second click is in the same place and names the effect); agent tools for any of this.
+
+## ADR-267: Worktrees of finished threads go by themselves, once a person asks for it
+
+**Status:** Accepted (2026-12-25). Extends ADR-022 (thread worktrees), ADR-208 (clearing through the
+trash) and ADR-264 (a removed worktree comes back), and uses the auto-settle facts of ADR-056. Ports
+t3code #11598, #15208 and #14847.
+
+**Problem.** Every thread worktree holds its own `node_modules` or `target`. They were removed one by one
+in Settings, **Clear all** leaves thread workspaces out on purpose, and nobody clears a folder they forgot.
+Since ADR-264 a removal can be undone, except for the files git ignores.
+
+### Decision
+
+- **Off, per computer.** `WorktreeSettings.cleanup.after_days` is `None` until a person picks a number of
+  days, and the app asks before turning it on or shortening the wait. The text says that ignored files are
+  lost. The daemon always sends `cleanup`; its absence says an older daemon, and the app then offers
+  nothing. A save without it, from an older app, keeps what is stored.
+- **Once a day, one worktree at a time.** The report's `checked_at` is on disk, so a restart does not
+  check again. Turning the setting off or changing it stops a check between two worktrees, and during a
+  removal.
+- **Only worktrees rein made for a thread**, by the record ADR-264 restores from. Not a person's own
+  worktree, not a subagent's checkout (ADR-250), not one an agent made.
+- **Every thread in the folder must be finished**: settled, not pinned, not snoozed, nothing running,
+  queued, waiting or moving, and not used for the chosen days. "Used" is the latest of its messages, its
+  turns, its settling and the last time a person opened it, because the auto-settle sweep dates
+  `settled_at` back. A schedule there, paused or not, and a project there keep the folder.
+- **It must be able to come back.** Every thread's record has to equal the branch and commit checked out
+  now. A deleted thread, a detached `HEAD` or a thread rein did not make the folder for keeps it.
+- **Merged is proven by a commit, not by a name.** Either a remote's default branch, as last fetched,
+  holds the last commit, or a pull request linked to one of the threads is merged and its head is exactly
+  that commit; a squash merge leaves no other trace. The forge is read then, not from the cached outcome.
+  A pushed branch is not a merged one, and a commit made after the merge keeps the worktree.
+- **An open pull request keeps its threads' worktree**, whatever the default branch holds, and so does a
+  linked one that cannot be read. A thread started on a pull request from the default branch to a release
+  branch (ADR-266) is at a merged commit from its first minute.
+- **The checks of a plain clear run too, without force**: uncommitted and untracked files, hidden files,
+  submodules, nested checkouts, an unfinished operation, a lock, a program working in the folder.
+- **The last look comes after the move.** The folder is held against a restore, everything is proven
+  again, and the folder moves aside (ADR-208), where nothing works in it any more. Then its `HEAD`, the
+  branch's commit, the threads and the setting are read once more, and only then does git forget it. Any
+  difference puts it back. A message sent meanwhile waits for the folder and then finds it, or brings it
+  back.
+- **No move, no removal.** A checkout outside rein's worktree folders, or whose trash is on another
+  drive, could only be deleted in place, with no last look and no way back. It stays.
+- **The branch is never deleted**, and nothing is fetched or pushed.
+- **Settings shows both sides**: the last 50 removals, and every worktree the last check kept with its
+  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`.
+
+### Consequences
+
+- A thread that committed nothing is "merged": its commit is the default branch's own.
+- A merge is seen when this computer fetched it, or when the pull request is linked to the thread. Work
+  merged into a local branch only is kept, and so is a squash merge on a forge that reports a short
+  commit id (Bitbucket Cloud).
+- A program that has the folder open without working in it, such as an editor started elsewhere, is not
+  seen. Its ignored files go too.
+- A check reads each linked pull request of the threads that passed everything before it, in the
+  background share of the rate limit.
+- A removal's folder is really deleted five minutes later, and not if something wrote to it.
+
+**Rejected.** On by default (it deletes files nobody can bring back); counting a pushed branch as merged;
+matching a pull request by branch name (the branch may have moved on); forcing past any refusal; deleting
+the branch as well; fetching during the check, which would touch the network for every project each day.
+
+## ADR-268: A scheduled run waits behind the person's turn, once, and webhook tasks choose their deliveries
+
+**Status:** Accepted (2026-12-25). Amends ADR-078 (which runs queue behind a turn). Extends ADR-250 and
+ADR-251, whose hold rules stay. Ports t3code #23609 and #22194.
+
+**Problem.** A slot of a task that continues a thread was skipped whenever that thread was busy. When the
+busy turn was the person's own, a daily run was lost until the next day, and the history said "The
+previous run is still working", which was not true. And a webhook task ran for every event its sender
+posted: a GitHub `pull_request` hook fires for labels, edits and pushes, each a paid turn. Of two
+events close together the second was a skip, so the one that mattered could be the one dropped.
+
+### Decision
+
+1. **A clock run queues behind somebody else's turn** in the thread its task continues. The task's own
+   run still working, an approval or question waiting for the person, and a usage limit still skip: the
+   last because a message sent into a pause releases it early. Webhook deliveries, new-thread and
+   fresh-session tasks skip as before.
+2. **At most one run of a task waits.** The queue row and the running turn name their task
+   (`StoredQueuedMessage::scheduled`, `ActiveTurn::schedule`), which is how the person's turn is told
+   from the task's. A slot that finds a waiting run is skipped. A Run now or a wake-up, which is never
+   skipped, takes the waiting row's place and id, so an edited prompt is the one that runs. A row that may
+   already have been delivered does not count, since it never starts by itself.
+3. **A held queue keeps ADR-251's rule**: the run joins it, a later one reuses its row, and nothing
+   starts. The match is by task first, so an edited prompt no longer adds a second row, and then by the
+   same text and files, as before.
+4. **The run carries its model, effort and speed, and the thread takes them when its turn starts.** They
+   used to be set just before the send. On a live session that acts on the turn it is running, so a
+   waiting run would have moved the person's own turn, and the messages ahead of it, to the task's
+   model. They are applied in the append that starts the turn and undone if it is refused. The delivery
+   then replaces a session that runs something else, as for any setting a live session did not take. An
+   idle thread with nothing waiting still switches in place.
+5. **A skip says its real reason**, and a run that queued says so in its history entry. The outcome stays
+   `started`: a new outcome would not parse in an older client.
+6. **A webhook task may carry filters** (`webhook_filters`): a path in placeholder syntax, a test (is, is
+   not, contains, exists) and a text. All must match. A value that is missing or `null` matches no test,
+   "is not" included: a filter that guesses wrong should cost a run, not start one.
+7. **The work per delivery is bounded.** At most 16 filters, paths of 200 and texts of 500 characters, one
+   parse of a body already capped at 64 KiB, and plain comparisons. There are no patterns of any kind, so
+   no request can make one expensive. Filters read the sanitized request, as placeholders do, so a
+   credential header is refused when saved rather than never matching.
+8. **The task is reserved after the body is read and matches**, for every webhook task. The reservation
+   used to be taken before the body, so an ignored or slow delivery would have turned a matching one
+   away. The path is still checked and a rate slot taken first. Edited filters or a rotated URL are
+   checked again under the reservation.
+9. **An ignored delivery answers 202** (`ignored`), so senders do not retry. It takes none of the 30 runs
+   a minute; reading has its own bound of 300 a minute per task with filters. It leaves no history entry,
+   which would push out the 100 real ones. The task counts them in memory with the path that failed,
+   which is the person's own text and nothing from the request. The count is not broadcast as it grows,
+   because whoever holds the URL decides how often that happens.
+10. **Older versions.** The filters are one nullable column added by `ensure_columns` (no sqlx migration,
+    ADR-220) and optional on the wire: absent on an update keeps them, an empty list clears them.
+    `hello.schedule_filters` gates the editor, since an older daemon would drop them and run for
+    everything. The queue row's new field is optional too; an older daemon runs a waiting run on the
+    thread's own model.
+
+### Consequences
+
+- A turn that goes on after a restart or a usage limit names no task. If it was the task's own run, the
+  next slot waits behind it instead of being skipped, still at most once.
+- A model that a waiting run brings starts a new session for the thread, which resumes the conversation.
+- The thread stays on the task's model afterwards, as after any run of it.
+- Pausing or deleting a task leaves a run that already waits; the person removes it in the queue.
+- A webhook delivery that is going to be skipped now has its body read first, within the rate limit.
+- After a downgrade, the older daemon ignores stored filters and runs the task for every delivery.
+
+**Rejected.** Queueing webhook deliveries behind a turn (each carries its own payload, so one waiting run
+could not stand for them); putting the filters inside `ScheduleSpec::Webhook` (an older client's edit would
+clear them unsaid); regular expressions; history entries for ignored deliveries; and dropping deliveries
+the sender repeats, which is left for later.
+
+## ADR-269: A phone can mute finished turns and keep every other alert
+
+**Status:** Accepted (2026-12-25). Extends ADR-051 and ADR-052 (phone alerts), ADR-053 (Live Updates),
+ADR-219 (the outbox) and ADR-221 (registration). Ports the idea of t3code #53147.
+
+**Problem.** A phone had one switch for all alerts. Somebody running many threads took a buzz for every
+finished turn or missed approvals. Android puts all alerts in one channel, so the system cannot split them
+either.
+
+### Decision
+
+- **The choice is the phone's and the relay applies it.** `PushDeviceRegistration.finished` is optional,
+  and unset means yes. It is stored in `push_devices.finished` (migration 0023, default true). The daemon
+  does not change: it reports a transition once, for all phones.
+- **Only `completed` is muted.** Failures, limits, approvals, questions, sign-ins and Android's `working`
+  frame always go.
+- **A mixed group is split for a muted phone.** Finishes and failures that land together are one "N agents
+  finished" alert. A muted phone gets an alert built from the failures alone. Each phone's outbox row
+  therefore carries its own thread key and transitions, and all rows of an alert are still written in the
+  transaction that marks the transitions delivered.
+- **The choice is checked again before a send**, beside the sign-in check. A waiting finish is dropped when
+  the phone muted finishes since. The sealed alert's own state decides, so the outbox needs no new column;
+  a group that holds a failure has the state `failed` and goes.
+- **A muted finish clears the thread's notification on Android.** The phone gets a clear in place of the
+  finish: a data message with the thread, its computer and the time of the finish, and no title, project or
+  words. The phone removes the thread's notification without a sound and shows nothing. A muted group sends
+  one clear per finished thread.
+- **Only a build that asked gets one.** An older build would show the frame as an alert. The native shell
+  reports `clears` and the registration carries it (`PushDeviceRegistration.clears`, unset means no; stored
+  in `push_devices.clears`, migration 0024). The interface cannot answer for the shell, because an update
+  can put a newer interface in an older one. The relay checks again before each send. Other phones keep the
+  entry until the app next receives that computer's thread list, as after a Stop, and the settings page
+  says so there (`ConnectPushStatus.clears`).
+- **A clear never removes something newer.** Single alerts now carry `at`, the daemon's time of the
+  transition, and the phone keeps it inside the notification. A clear removes only an older Working, Needs
+  approval, question or limit of the same thread on the same computer. A turn that started again stays. So
+  does an unread failure, which is news of its own, and an entry with no time, from an older relay.
+- **In the outbox a clear is the finish** (ADR-219): same kind, transition, expiry and retries, written in
+  the same transaction and sent before the next turn's start. A finish muted while it waits becomes a clear.
+- **FCM gets it at normal priority and holds it for an hour**, where an alert is high priority with 5
+  minutes. Android demotes an app whose high-priority messages show nothing, which would delay approvals. A
+  sleeping phone gets the clear when it next wakes, and the time check makes late safe. Longer would risk
+  FCM's limit of 100 waiting messages, past which it drops them all.
+- **An iPhone needs none.** Its Live Activity is drawn by the app from the thread list; the relay never
+  updates it, so muting leaves nothing behind there. An answered "Needs approval" can stay in Notification
+  Centre. Removing it takes a background push, which the app does not declare, which iOS may delay or drop,
+  and which it does not deliver to an app the person closed.
+- **`ConnectPushStatus.finished` says the relay can do this.** An older relay omits it. The switch then
+  shows on, is disabled and names the reason, because every alert does arrive.
+- **The choice is part of the registration's fingerprint** (ADR-221), so a change is sent at once, and one
+  that failed is sent on the next visit.
+
+### Consequences
+
+- The clear needs the new store build and a relay with migration 0024. Without both, "Working" stays until
+  the app is next open, and an answered "Needs approval" stays in the tray.
+- A clear can be lost: FCM timed out, the phone was unreachable for over an hour, or the computer's clock
+  was set back during the turn. The entry then stays until the app is open, as before.
+- A relay from before this version that shares the database still sends every alert, and no clears.
+
+**Rejected.** Sending the finish and letting the phone hide it (installed builds would show it, and iOS
+shows an alert without asking the app); withholding `working` from a muted phone (it would lose Live Updates
+altogether); a separate Android channel (needs a store build and does nothing for an iPhone); muting in the
+daemon (its setting covers all phones); a second alert for muted phones in its own transaction (a failure
+between the two would mark the transition delivered with one phone never told).
+
+## ADR-270: Android shares land in a draft through a private inbox, and the app trusts CAs the person installed
+
+**Status:** Accepted (2026-12-25). Extends ADR-154 (the chooser wait), ADR-221 (replayed intents) and ADR-260 (the
+share sheet); amends the mobile note of ADR-010. Ports t3code #4021, #47252 and #25730. The owner approved
+the certificate change.
+
+**Problem.** A screenshot, link or log on the phone could not be sent to rein from another app. And a
+self-hosted rein-connect behind a private certificate authority worked in Chrome on an Android phone, but
+not in the app, which trusted only the system's authorities.
+
+### Decision: shares
+
+- **Everything in the intent is the other app's word.** Any app can send one, and can skip the manifest's
+  type filters by naming the activity. `ShareRules` therefore checks again: at most 10 files, 50 MiB each and
+  100 MiB in the inbox, five shares waiting, 256 Ki characters of text, and images, text, PDFs, archives and
+  plain data only. Sizes are counted while copying, never believed. Names are for display; files are
+  stored under numbers chosen here.
+- **Only another app's `content:` address is read.** `file:` and rein's own providers would hand rein its own
+  private files, because the read happens with rein's rights. The authority is compared without its
+  user-id prefix, and the system is asked who owns the provider. rein also leaves itself out of its own
+  share sheet.
+- **Copied at once, off the main thread, into `no_backup/share-inbox`.** The read grant ends with the
+  activity. A share is written as `<id>.part` and renamed when whole. One cut short by a kill keeps its
+  words and says its files are missing. Two copy threads and a two-minute limit keep an app that never
+  answers from stopping the next share.
+- **The inbox lets go last.** The page marks the words done once they are saved in the draft, and each file
+  once the tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
+  after the upload). An app killed before that asks again at the next start, for what is left. A share
+  nobody placed goes after seven days.
+- **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
+  window capture uses. The words go under what the draft holds. Nothing is sent. Closing the chooser
+  offers it again for ten seconds, then drops the share.
+- **A replay is not a share.** A launch from Recents (ADR-221) and an activity Android made again both carry
+  the intent that first opened the app, so a share is taken only from a fresh launch or `onNewIntent`.
+
+### Decision: certificates
+
+The release network config lists `user` beside `system`. The trade-off, plainly:
+
+- Whoever holds the key of an authority installed on the phone (an employer, a school, a debugging proxy,
+  someone who talked the person into installing one) and sits on its network path can read and change the
+  app's HTTPS to rein-connect, **sign-in tokens included**.
+- They can then do what ADR-097 says whoever controls the relay can: use the account, and give the phone
+  another key for one of its computers. Sessions stay end-to-end encrypted between the keys the two
+  sides hold. A computer paired directly (`reind pair --direct`) is not affected: its key came from
+  the QR code and rein-connect is not involved.
+- Naming `user` also turns off Android's certificate transparency check, on by default from Android 17, for
+  every host. A certificate wrongly issued by a public authority is no longer refused for that reason.
+- Interface updates are not affected. They use compiled-in roots and are signed (ADR-120).
+
+It needs no new permission, and Android itself warns when such an authority is installed. A
+`<domain-config>` cannot narrow it: the person types the server's address at run time.
+
+### Consequences
+
+- The native files change the phone's OTA fingerprint: both need a store build. An older shell has no inbox
+  and the page asks it nothing.
+- **iPhone is the next step for shares.** It needs a share extension target, an App Group and a provisioning
+  profile only the owner can make (docs/mobile.md). The page's side is ready for it. Certificates need
+  nothing there: iOS already trusts an installed root once the person turns on full trust for it.
+- Video and audio are not offered: the agents rein drives take pictures and files.
+- A share goes to a new thread's draft. Adding to an existing thread is left out until someone asks.
+
+**Rejected.** Handing the page the `content:` address (the grant dies with the activity, and the page would
+read it with rein's rights); keeping shares in the cache folder, which Android may empty; putting text
+straight into the last draft; forcing certificate transparency on, which refuses exactly the private
+certificates this is for; a switch in the app, since the config is fixed at build time.
+
+## ADR-271: Adding a computer suggests the hosts of the SSH config, and a browser tab can find text on its page
+
+**Status:** Accepted (2026-12-25). Extends ADR-142 (adding a computer over SSH), ADR-148 (the built-in
+browser) and ADR-259 (the keys the shell takes from a page), whose "`⌘F` stays the page's" it replaces.
+Ports t3code #9171, #21396, #35771 and #22960.
+
+**Problem.** The server field took an SSH alias but offered none, so people had to remember what their own
+config calls a computer. And a Browser tab had no find: the page is a native webview, so neither the
+app's own find nor a browser's reaches it.
+
+### Decision
+
+**Hosts of the SSH config**
+
+- **The shell reads the config; it never asks `ssh`.** `ssh_suggestions` returns the literal `Host` names of
+  `~/.ssh/config` and its `Include`s. `ssh -G` cannot list hosts, and it evaluates `Match exec`, so opening
+  a form would run commands.
+- **Reading is bounded.** Regular files only, asked before opening and again of the open file, without
+  blocking on a pipe. Each real path once, so a loop ends; 16 levels deep, as in OpenSSH; at most 128 files,
+  1 MiB of each and 500 names. On Windows an `Include` on a file server is skipped. What cannot be read is
+  left out in silence, since nothing depends on it.
+- **An `Include` inside a block counts for that block only**, as in `ssh`: a name in the included file is
+  offered when it matches the `Host` patterns around the `Include` too. Under a `Match` other than `Match
+  all`, only `ssh` could tell, so nothing from there is offered. Offering it would suggest names that then
+  do not resolve.
+- **Names only.** Patterns, names the form would refuse or read as a user or a port, and computers already
+  added are left out. `known_hosts` is not read: it is hashed on many systems, and is mostly noise.
+- **Any text stays valid.** The field is the shared `SuggestInput`. Without suggestions (an older desktop app,
+  no config) it has no button and is the plain field it was.
+
+**Find on page**
+
+- **The webview's own search**: `WKWebView.find` (macOS 11) and `ICoreWebView2Find` (Windows, where the
+  runtime has it), with the default WebView2 bar turned off. Elsewhere the page's `window.find`. A search
+  script of rein's own was declined: it would change the page, miss frames of other origins, and answer in
+  the page's words.
+- **Nothing a page says does anything.** The view hears a yes or no, or two numbers. The page may have
+  replaced `window.find`; anything but `true` is no.
+- **`⌘F` is taken from the page, through ADR-259's list.** The view asks for it only while the tab in front
+  can be searched, and for `⌘G` and `⇧⌘G` only while the bar is open; the last two leave the keyboard in the
+  page. A page with a find of its own loses the key. The shell must decide before the page sees a key, so
+  "the page first" is not possible, and most pages have none.
+- **Only WebView2 counts**, after the call has returned, so its counts come as `found` events. A zero is held
+  back for 200 ms, because a search that just began can report one.
+- **The view sends one question at a time**, always the newest, and says whether it starts a search. A
+  page load forgets the old one, so the next Enter starts again and never steps through a search that is
+  gone.
+- **On a Mac the selection is collapsed before a new text**, because WebKit goes on from the selection's end:
+  typing "ab" after "a" would skip the match in front.
+- **The bar is a line under the address bar**, since a native page draws over anything floating on it.
+
+### Consequences
+
+- `browser_capabilities` has `find`. An interface update on an older shell shows no button and leaves `⌘F`
+  to the page.
+- The match on a Mac is the page's selection, drawn as WebKit draws one in a view without the keyboard.
+- A tab an agent is using is not searched: that would move the selection its keys act on.
+- Demo mode has no find on page.
+
+## ADR-272: Mermaid blocks are drawn in a worker and shown as images
+
+**Status:** Accepted (2026-12-25). Extends ADR-114 (rendering replies), ADR-128 (SVG only through `<img>`)
+and ADR-149 (heavy rendering loads lazily). Ports t3code #15067 and #56497.
+
+**Problem.** Agents explain flows with Mermaid, and rein showed only the source. The library is large,
+the text comes from an agent or a stranger's pull request, and a hostile or huge diagram can keep a
+layout busy for seconds.
+
+### Decision
+
+- **Mermaid runs in a web worker.** `mermaid` 13 (MIT, pinned to 13.0.0, all its packages MIT) draws without a
+  DOM. The thread view never waits for a layout, and a time limit can really stop one: five seconds of
+  drawing ends the worker. Fetching the code has its own limit of 30 seconds. An idle worker ends after 30
+  seconds and gives its memory back.
+- **It loads when a finished block is shown.** Not at startup and not for the block still streaming.
+  `forbiddenInStartup` names it. The worker is built as ES modules (`worker.format`), so it fetches only
+  the kinds of diagram it draws.
+- **The source is the fallback for everything.** It shows until the drawing is ready and stays on any
+  failure, without a message: the source is what the agent wrote. A source Mermaid refused, or that ran
+  out of time, is not tried again in the session; code that did not load is.
+- **Untrusted text, three layers.** `securityLevel: "strict"`, which a diagram's own settings cannot
+  change; limits on source (20,000 characters), output (1,000,000) and size (10,000 pixels a side); and
+  an `<img>` with a blob URL, where scripts never run, links do nothing and nothing is fetched. The
+  markup never enters the page, so no sanitizer is needed.
+- **Colours are written out.** Mermaid's CSS variables use `color(from …)`, which Safari 15 and Chrome 105
+  do not know; there text would be black in the dark theme. Fonts are the system's, because an SVG in an
+  `<img>` cannot use the page's.
+- **Drawings are kept per theme,** up to 100 or 4 MB, so a row scrolled back does not jump. A theme change
+  keeps the old drawing until the new one is ready.
+- **Find in thread shows the source while it matches,** since a match inside an image cannot be marked.
+
+### Consequences
+
+- The startup bundle is unchanged (482.9 KB gzip). The worker is 286 KB (103 KB gzip) before the chunks of
+  the diagram's kind.
+- All kinds of diagram ship in the phone's interface update, which has no network to fetch them from later:
+  it grows from 5.67 MB to 6.61 MB, against a 50 MB cap.
+- Where a page may not start workers (the website's sandboxed demo), diagrams stay source.
+
+**Rejected.** Drawing on the main thread (no time limit can interrupt it); putting the SVG in the page
+behind a sanitizer, as t3code does (ADR-128); drawing in the daemon (an older one could not, and the theme
+is the device's); an error message above a block that failed (noise in the reply).
+
+**Follow-ups.** Opening a diagram in the image viewer, which today shows only files the daemon holds.

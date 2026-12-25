@@ -198,6 +198,7 @@ function shell(overrides: Partial<SshShell> = {}): SshShell {
     add: vi.fn(),
     pairAgain: vi.fn(async () => "rein://pair?again"),
     computers: vi.fn(async () => [computer(ID), computer(OTHER)]),
+    suggestions: vi.fn(async () => []),
     reconnect: vi.fn(),
     remove: vi.fn(async () => undefined),
     keys: vi.fn(async (id: string) => {

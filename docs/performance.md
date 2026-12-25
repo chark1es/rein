@@ -217,7 +217,7 @@ first paint stays fast across desktop, phone and `/app/`:
 4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
    Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
    `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`
-   in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, `parse5`, `react-markdown`,
+   in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, Mermaid, `parse5`, `react-markdown`,
    `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator` and
    `lib/client/mock.ts`), and rejects every locale catalogue other than the four startup English
    files, even one imported without a `t()` call. The startup budget sits at **520 KB gzip**

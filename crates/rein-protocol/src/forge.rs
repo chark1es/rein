@@ -765,6 +765,182 @@ pub struct ForgeRepoParent {
     pub default_branch: Option<String>,
 }
 
+/// How a pull request's commits land on its base branch (ADR-266).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeMergeMethod {
+    /// Every commit, joined by a merge commit.
+    Merge,
+    /// One new commit with all the changes.
+    Squash,
+    /// Every commit replayed onto the base, without a merge commit.
+    Rebase,
+    /// Replayed onto the base, then joined by a merge commit.
+    RebaseMerge,
+    /// The base branch moves to the head commit; no commit is made.
+    FastForward,
+}
+
+/// A decision on a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeReviewVerdict {
+    /// The changes may merge.
+    Approve,
+    /// Something must change first; it needs a body saying what.
+    RequestChanges,
+}
+
+/// One action a person takes on a pull request (ADR-266).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ForgePrAction {
+    /// Merge it.
+    Merge {
+        /// One of [`ForgePrActions::merge_methods`].
+        method: ForgeMergeMethod,
+    },
+    /// Submit a review.
+    Review {
+        /// The decision.
+        verdict: ForgeReviewVerdict,
+        /// Markdown body; may be empty for an approval.
+        #[serde(default)]
+        body: String,
+    },
+    /// Close it without merging.
+    Close,
+    /// Open a closed one again.
+    Reopen,
+    /// Take a draft out of draft.
+    MarkReady,
+    /// Resolve a review thread, or open it again.
+    ResolveThread {
+        /// [`ForgeReviewThread::thread_id`].
+        thread_id: String,
+        /// `false` opens the thread again.
+        resolved: bool,
+    },
+}
+
+/// Why an action on a pull request is unavailable now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeActionBlock {
+    /// It makes no sense in the pull request's state (reopening an open
+    /// one); a client leaves the action out.
+    NotApplicable,
+    /// The forge's API, or this kind of pull request there, cannot do it.
+    Unsupported,
+    /// The account may not do it on this repository.
+    NotPermitted,
+    /// The account's token lacks the scope.
+    TokenScope,
+    /// The account opened the pull request, and the forge takes no review
+    /// from its author.
+    OwnPullRequest,
+    /// The account already approved it.
+    AlreadyApproved,
+    /// It is a draft.
+    Draft,
+    /// It conflicts with its base branch.
+    Conflicts,
+    /// The forge is still working out whether it can merge.
+    Checking,
+    /// A required check has not passed.
+    RequiredChecks,
+    /// The branch rules ask for something that is still missing (a review, a
+    /// check, a resolved thread); the forge does not say which.
+    Rules,
+    /// The branch must be brought up to date with its base first.
+    Behind,
+    /// The base branch merges only through a merge queue.
+    MergeQueue,
+    /// The forge says it cannot merge now and gives no reason.
+    NotMergeable,
+    /// A reason a newer daemon added.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether one action is available, and why not when it is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeActionSupport {
+    /// The action can be sent.
+    pub available: bool,
+    /// Why it cannot. `None` when it can.
+    pub block: Option<ForgeActionBlock>,
+}
+
+impl ForgeActionSupport {
+    /// The action can be sent.
+    pub const YES: Self = Self {
+        available: true,
+        block: None,
+    };
+
+    /// The action cannot be sent, for `block`.
+    pub const fn no(block: ForgeActionBlock) -> Self {
+        Self {
+            available: false,
+            block: Some(block),
+        }
+    }
+
+    /// Available unless there is a block.
+    pub fn unless(block: Option<ForgeActionBlock>) -> Self {
+        block.map_or(Self::YES, Self::no)
+    }
+}
+
+/// What the account can do on a pull request now (ADR-266).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgePrActions {
+    /// Repository.
+    pub repo: ForgeRepoRef,
+    /// PR number.
+    pub number: u32,
+    /// The head commit this answer was read for.
+    pub head_sha: String,
+    /// The repository the head branch lives in when it is another one (a
+    /// fork), as the forge names it.
+    pub head_repo: Option<String>,
+    /// The methods the repository and the base branch's rules allow, the
+    /// forge's default first.
+    pub merge_methods: Vec<ForgeMergeMethod>,
+    /// Merging.
+    pub merge: ForgeActionSupport,
+    /// Approving.
+    pub approve: ForgeActionSupport,
+    /// Requesting changes.
+    pub request_changes: ForgeActionSupport,
+    /// Closing.
+    pub close: ForgeActionSupport,
+    /// Reopening. `unsupported` on an open pull request means that closing
+    /// it is final.
+    pub reopen: ForgeActionSupport,
+    /// Taking it out of draft.
+    pub mark_ready: ForgeActionSupport,
+    /// Resolving review threads and opening them again.
+    pub resolve_threads: ForgeActionSupport,
+    /// Starting a thread on it in its own worktree.
+    pub start: ForgeActionSupport,
+}
+
+/// Something the person should know about an action that went through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgePrNotice {
+    /// The review counts, but the forge did not take the comment that goes
+    /// with it.
+    CommentNotPosted,
+    /// The forge accepted the merge and is still completing it.
+    StillMerging,
+    /// A notice a newer daemon added.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A title/body pair for a new pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ForgeNewPr {
@@ -1067,6 +1243,31 @@ mod tests {
         .unwrap();
         assert_eq!(value["type"], "by_branch");
         assert_eq!(value["branch"], "rein/fix");
+    }
+
+    #[test]
+    fn a_pr_action_is_tagged_and_an_unknown_block_still_parses() {
+        let action = ForgePrAction::Merge {
+            method: ForgeMergeMethod::RebaseMerge,
+        };
+        let value = serde_json::to_value(&action).unwrap();
+        assert_eq!(value["type"], "merge");
+        assert_eq!(value["method"], "rebase_merge");
+        assert_eq!(
+            serde_json::from_value::<ForgePrAction>(serde_json::json!({
+                "type": "review", "verdict": "approve"
+            }))
+            .unwrap(),
+            ForgePrAction::Review {
+                verdict: ForgeReviewVerdict::Approve,
+                body: String::new(),
+            }
+        );
+        let support: ForgeActionSupport = serde_json::from_value(serde_json::json!({
+            "available": false, "block": "a_later_reason"
+        }))
+        .unwrap();
+        assert_eq!(support.block, Some(ForgeActionBlock::Unknown));
     }
 
     #[test]

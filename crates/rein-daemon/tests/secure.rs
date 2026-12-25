@@ -3352,6 +3352,7 @@ fn webhook_task(daemon: &TestDaemon) -> ScheduleDraft {
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review {{body.ref}}".into(),
         schedule: ScheduleSpec::Webhook,
+        webhook_filters: None,
         timezone: "UTC".into(),
         destination: ScheduleDestination::NewThread,
         enabled: true,

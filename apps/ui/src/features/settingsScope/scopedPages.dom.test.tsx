@@ -125,7 +125,14 @@ const own = {
   readOnly: new Set<string>(),
   textGeneration: {} as Record<string, unknown>,
   generators: {} as Record<string, { id: string; name: string; model: string }[]>,
-  worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
+  worktrees: {} as Record<
+    string,
+    {
+      location: string | null;
+      branch_prefix: string;
+      cleanup?: { after_days: number | null };
+    }
+  >,
   accounts: {} as Record<string, string[]>,
 };
 
@@ -182,6 +189,15 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
         }
         case "get_worktree_settings":
           return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
+        case "get_worktree_cleanup":
+          return Promise.resolve({
+            type: "worktree_cleanup",
+            report: {
+              checked_at: new Date().toISOString(),
+              removed: [],
+              kept: [{ path: "/wt/api/a", branch: "rein/a", title: "A", reason: "not_merged" }],
+            },
+          });
         case "set_worktree_settings":
           own.worktrees[key] = body.settings as (typeof own.worktrees)[string];
           return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
@@ -709,6 +725,44 @@ describe("Settings → Worktrees under the Settings scope", () => {
       location: "/data/wt",
     });
     expect(sets(atlas, "set_worktree_settings")).toHaveLength(0);
+  });
+
+  it("cleans up on one computer, once it was confirmed, and says what stays", async () => {
+    own.worktrees.orion = {
+      location: "/srv/worktrees",
+      branch_prefix: "orion/",
+      cleanup: { after_days: null },
+    };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    renderOpen(<WorktreeSettings />);
+
+    const orionSection = screen.getByRole("region", { name: "orion" });
+    const choice = await within(orionSection).findByRole("combobox", {
+      name: /Clean up finished worktrees/,
+    });
+    expect(within(orionSection).getByText(/\.env\.local.*do not come back/)).toBeTruthy();
+    expect(within(orionSection).queryByText(/Last checked/)).toBeNull();
+    // A daemon from before the cleanup is not offered it, nor asked about it.
+    const atlasSection = screen.getByRole("region", { name: "atlas" });
+    expect(within(atlasSection).queryByText("Clean up finished worktrees")).toBeNull();
+    expect(sets(atlas, "get_worktree_cleanup")).toHaveLength(0);
+
+    fireEvent.click(choice);
+    fireEvent.click(await screen.findByRole("option", { name: "After 14 days" }));
+    const confirm = await screen.findByRole("button", { name: "Clean up" });
+    expect(sets(orion, "set_worktree_settings")).toHaveLength(0);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toMatchObject({
+      branch_prefix: "orion/",
+      cleanup: { after_days: 14 },
+    });
+    expect(sets(atlas, "set_worktree_settings")).toHaveLength(0);
+    expect(await within(orionSection).findByText("Kept: 1 worktree")).toBeTruthy();
+    expect(
+      within(orionSection).getByText("Its last commit is not known to be merged"),
+    ).toBeTruthy();
   });
 
   it("reads and writes only the chosen computer, never the one in front", async () => {

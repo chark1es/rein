@@ -8,6 +8,7 @@
   "back": "Atrás",
   "forward": "Adelante",
   "reload": "Recargar",
+  "find": "Buscar en la página",
   "address": "Dirección",
   "addressPlaceholder": "localhost:5173 o example.com",
   "frame": "Página en {{title}}",

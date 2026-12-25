@@ -19,6 +19,11 @@
       "reason": "Shiki syntax highlighting loads on demand when a code block settles"
     },
     {
+      "id": "mermaid",
+      "modules": ["node_modules/mermaid/", "node_modules/@mermaid-js/", "src/lib/mermaid/draw.ts"],
+      "reason": "Mermaid loads in its own worker, when a finished diagram block is shown (ADR-272)"
+    },
+    {
       "id": "parse5",
       "modules": ["node_modules/parse5/"],
       "reason": "rehype-raw/parse5 belongs in ForgeMarkdown for Pull requests and Issues"

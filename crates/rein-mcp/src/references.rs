@@ -223,7 +223,7 @@ pub fn redact_values<'a, S: AsRef<str>>(values: &[S], text: &'a str) -> std::bor
     output
 }
 
-fn walk_json(value: &mut serde_json::Value, text: &impl Fn(&mut String)) {
+pub(crate) fn walk_json(value: &mut serde_json::Value, text: &impl Fn(&mut String)) {
     match value {
         serde_json::Value::String(string) => text(string),
         serde_json::Value::Array(items) => items.iter_mut().for_each(|item| walk_json(item, text)),

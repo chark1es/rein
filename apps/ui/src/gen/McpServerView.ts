@@ -3,6 +3,7 @@ import type { HostId } from "./HostId";
 import type { McpEnabledMatrix } from "./McpEnabledMatrix";
 import type { McpServerStatusKind } from "./McpServerStatusKind";
 import type { McpServerSync } from "./McpServerSync";
+import type { McpSignInState } from "./McpSignInState";
 import type { McpTransportView } from "./McpTransportView";
 
 /**
@@ -77,4 +78,11 @@ apps_enabled: boolean,
  * is refused when the server changed elsewhere since the editor opened.
  * Older daemons omit it.
  */
-revision?: string, };
+revision?: string, 
+/**
+ * Where signing in to the server stands on the computer it runs on
+ * (ADR-265). Absent when it asked for no sign-in, and from an older
+ * daemon, which knows none of the sign-in requests: a client offers them
+ * only where this is present.
+ */
+sign_in?: McpSignInState, };
