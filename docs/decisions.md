@@ -20357,9 +20357,10 @@ checkout of something else.
   else's code; the question names the agent configuration. It needs the `terminal` scope, as running a project
   action does. It runs the checkout hook with `git hook run`, and never a checkout: that would end a merge in
   progress and forget its second parent. The index, `HEAD` and `MERGE_HEAD` stay as they are. Then come the
-  submodules, the Git LFS files and the `rein.json` setup, which still needs its own approval (ADR-147). Then
-  the mark goes, and every thread of that worktree, told by its token (ADR-264), is recorded as the project's
-  own, for later restores too; one that only had the same path keeps its hold. A session from before is replaced
+  submodules that were never checked out and the Git LFS files. When that worked the mark goes, every thread
+  of that worktree, told by its token (ADR-264), is recorded as the project's own, for later restores too, and
+  the `rein.json` setup starts, which still needs its own approval (ADR-147). A thread that only had the same
+  path keeps its hold. A session from before is replaced
   at the next message. A folder that was gone comes back first, still held. When a step fails, nothing is
   recorded and it can be chosen again. One action from the actions menu is that one command, and leaves the
   rest held back.
