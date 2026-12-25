@@ -29,6 +29,9 @@ remote cannot be reached, nothing is created and the daemon answers
 `origin_unavailable`; the draft keeps your text and offers **Try again** and
 **Start from local branch**.
 
+A thread can also start on an existing pull request, on a new branch at its head commit: see
+[forges.md](forges.md#work-on-this-pr).
+
 The daemon creates the worktree before the first session starts, then makes
 that checkout the thread's workspace. Files,
 Changes, terminals and every later turn use it. The thread header and sidebar

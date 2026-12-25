@@ -58,9 +58,9 @@ const MAX_LINKS: usize = 256;
 
 /// A hooks directory that cannot exist: no repository hook runs.
 #[cfg(not(windows))]
-const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+pub(crate) const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 #[cfg(windows)]
-const NO_HOOKS: &str = "core.hooksPath=NUL";
+pub(crate) const NO_HOOKS: &str = "core.hooksPath=NUL";
 
 /// Config for every refresh, after the daemon's own ([`super::NO_MONITOR_CONFIG`]
 /// turns the untracked cache off, and a later `-c` wins):

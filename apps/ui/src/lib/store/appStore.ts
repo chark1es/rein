@@ -32,6 +32,7 @@ import type {
   ClientRequest,
   DroppedSetting,
   Event,
+  ForgeRepoRef,
   HarnessKind,
   HostId,
   HostSummary,
@@ -1392,6 +1393,14 @@ export function closeShortcuts(): void {
  * thread already ran in), or a chat, which has no project and gets its own
  * new folder on the host.
  */
+/** The pull request a new thread starts on, at the commit the person saw. */
+export type PullRequestStart = {
+  repo: ForgeRepoRef;
+  number: number;
+  headSha: string;
+  title: string;
+};
+
 export type NewThreadTarget = (
   | { host: string; workspace: string; chat?: false }
   | { host: string; workspace?: undefined; chat: true }
@@ -1407,6 +1416,8 @@ export type NewThreadTarget = (
   project?: string;
   /** Text typed in the draft before it moved here, shown when this slot is empty. */
   carry?: string;
+  /** **Work on this PR** (ADR-266): the thread starts on this pull request. */
+  pull?: PullRequestStart;
   /**
    * The computer the draft is for (ADR-134). `openNewThread` always sets it
    * on the draft it opens; a caller may leave it out and let the host say.
@@ -7747,6 +7758,8 @@ export type CreateThreadInput = {
   worktree?: WorktreeRequest | null;
   /** Base a new worktree's branch on the remote's fetched default branch. */
   startFromOrigin?: boolean;
+  /** The pull request to start on, in its own worktree at its head (ADR-266). */
+  pull?: PullRequestStart;
   /** A chat: no project; the daemon makes its folder and ignores `workspacePath`. */
   chat?: boolean;
   /** The thread group the thread starts in (ADR-145, **New thread in group**). */
@@ -8178,26 +8191,36 @@ async function runStart(
 
   for (;;) {
     try {
+      const create: ClientRequest = {
+        type: "create_thread",
+        host: input.host,
+        harness: input.harness,
+        agent_id: input.agentId ?? null,
+        workspace_path: input.workspacePath,
+        model: input.model,
+        prompt: input.prompt,
+        attachments: (input.attachments ?? []).map((attachment) => attachment.id),
+        runtime_mode: input.runtimeMode ?? "approval_required",
+        reasoning_effort: input.reasoningEffort ?? null,
+        fast: input.fast ?? false,
+        worktree: input.worktree ?? null,
+        ...(input.startFromOrigin ? { start_from_origin: true } : {}),
+        ...(input.chat ? { chat: true } : {}),
+        ...(startId ? { start_id: startId } : {}),
+        ...(input.group ? { group: input.group } : {}),
+      };
       const response = await app.request(
-        {
-          type: "create_thread",
-          host: input.host,
-          harness: input.harness,
-          agent_id: input.agentId ?? null,
-          workspace_path: input.workspacePath,
-          model: input.model,
-          prompt: input.prompt,
-          attachments: (input.attachments ?? []).map((attachment) => attachment.id),
-          runtime_mode: input.runtimeMode ?? "approval_required",
-          reasoning_effort: input.reasoningEffort ?? null,
-          fast: input.fast ?? false,
-          worktree: input.worktree ?? null,
-          ...(input.startFromOrigin ? { start_from_origin: true } : {}),
-          ...(input.chat ? { chat: true } : {}),
-          ...(startId ? { start_id: startId } : {}),
-          ...(input.group ? { group: input.group } : {}),
-        },
-        input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
+        input.pull
+          ? {
+              type: "start_on_pull_request",
+              account_id: null,
+              repo: input.pull.repo,
+              number: input.pull.number,
+              head_sha: input.pull.headSha,
+              thread: create,
+            }
+          : create,
+        input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);

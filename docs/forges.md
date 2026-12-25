@@ -289,6 +289,7 @@ read-only.
 | Forge | Scopes |
 | --- | --- |
 | GitHub (fine-grained token, read-only PR checks) | Checks: read, Commit statuses: read, Pull requests: read |
+| GitHub (fine-grained token, acting on PRs) | the three above, Pull requests: write, Contents: write (merging) |
 | GitHub (classic token, private repos) | `repo`, `read:user` |
 | GitHub (classic token, public repos only) | `public_repo`, `read:user` |
 | GitLab | `api` (or `read_api` + `read_user` for a read-only account) |
@@ -302,7 +303,7 @@ read permissions is missing, the Checks tab and badge show an error. On a
 classic token, `repo` covers check runs and commit statuses.
 
 A read-only account cannot use
-`ForgeReply`, `ForgeComment` or `ForgeOpenPr`; the forge will return 403 and the
+`ForgeReply`, `ForgeComment`, `ForgeOpenPr` or `ForgeActOnPr`; the forge will return 403 and the
 daemon reports it as an auth error instead of retrying.
 
 Bitbucket API tokens are sent as HTTP Basic with the Atlassian account email as
@@ -397,7 +398,13 @@ means Linear is simply not offered.
 | --- | --- | --- | --- | --- | --- | --- |
 | OAuth device flow | yes | no | no | no | no | no |
 | Review threads | yes | yes | yes | yes | yes | yes |
-| Resolve threads | yes | yes | no | no | no (read only) | no (read only) |
+| Resolve threads | yes | yes | no | no | yes | yes |
+| Merge | yes | yes | yes | yes | yes | yes |
+| Approve | yes | yes | yes | yes | yes | yes |
+| Request changes | yes | no | yes | yes | yes | yes |
+| Close | yes | yes | yes | yes | yes (final) | yes |
+| Reopen | yes | yes | yes | yes | no | yes |
+| Start a thread on a fork's PR | yes | yes | yes | yes | no | no |
 | Nested replies | yes | yes | no | no | yes | yes |
 | Inline review comments | yes | yes | yes | yes | yes | yes |
 | Checks / statuses | yes | yes (pipelines/jobs) | yes | yes | yes (build statuses) | yes (statuses + policies) |
@@ -708,6 +715,9 @@ daemon:
 - `ForgeListPrComments { repo, number }` — general comments, review threads
   (path/line/side/resolved) and reviews
 - `ForgeListChecks { repo, number }`
+- `ForgePrActions { repo, number }`, `ForgeActOnPr { repo, number, head_sha, action }` and
+  `StartOnPullRequest { repo, number, head_sha, thread }` — see
+  [Acting on a pull request](#acting-on-a-pull-request)
 - `ForgeReply { repo, number, thread_id, comment_id, body }`
 - `ForgeComment { repo, number, body }`
 - `ForgeOpenPr { thread_id, title, body, base }` — the daemon detects the
@@ -741,10 +751,51 @@ the PR's own branch; the person can pick any other thread of that repository,
 and none is assumed. **Open PR** offers the threads that are on another branch
 than the default one, and the base starts as the repository's default branch.
 
-Writes (`reply`, `comment`, `open_pr`, and follow-up messages from
+Writes (`reply`, `comment`, `open_pr`, every action on a pull request, and follow-up messages from
 `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file
 is local and append-only.
+
+## Acting on a pull request
+
+A daemon whose `hello` reports `pr_actions` lets a person act on a pull request
+([ADR-266](decisions.md)). A paired device needs the `approve` scope. Agents have no tool for it.
+
+- **What is offered.** `ForgePrActions` answers which merge methods the repository and the base
+  branch's rules allow (the forge's default first) and, for each action, whether it is available or
+  why not: a missing permission or token scope, a draft, conflicts, a required check, another branch
+  rule, a branch behind its base, a merge queue. The page shows the reason as text. While GitHub is
+  still working out whether a pull request can merge, the page asks again every few seconds.
+- **What cannot be told beforehand.** GitHub does not say what a fine-grained token may do, and
+  Bitbucket says nothing about conflicts, checks or permissions. There the action is offered, and
+  the forge's own refusal is shown.
+- **The commit you saw.** Every action carries the head commit on screen. If new commits were pushed
+  since, nothing is sent and the page offers to show them. The forge checks the commit itself for a
+  merge (except on Bitbucket), for an approval on GitLab, and for a review on GitHub, Gitea and
+  Forgejo; for the rest rein reads the head right before it writes.
+- **Merging** asks for a second click, which says what it does. rein refuses a merge the branch
+  rules block, also for an administrator, and never sends Azure DevOps' policy bypass.
+- **Reviews** take their text from the comment box. Requesting changes needs one. On GitLab,
+  Bitbucket and Azure DevOps the text is posted as a comment after the verdict.
+- **Closing on Bitbucket is final**, so it asks for a second click too.
+
+### Work on this PR
+
+**Work on this PR** opens the new-thread draft for the project that is a checkout of the repository.
+The thread starts in its own worktree, on a new branch at the commit you saw: `rein/pr-7`, or
+`rein/pr-7-2` when that name is taken (the prefix is the one in Settings → Worktrees). No local
+branch is reset or reused, even one named like the pull request's. The daemon fetches
+`refs/pull/N/head` (GitHub, Gitea, Forgejo), `refs/merge-requests/N/head` (GitLab) or the source
+branch (Bitbucket, Azure DevOps) with an explicit refspec, so a clone that fetches only some branches
+works. The agent gets your words, then the same context as **Hand PR to agent**, and the pull request
+is linked to the thread.
+
+The branch does not track the pull request. The agent is told to push to the pull request's own
+branch by name; the git button would push the new branch instead.
+
+A pull request from a fork is somebody else's code: its checkout runs no git hook, checks out no
+submodules and runs no `rein.json` setup. Bitbucket Cloud and Azure DevOps offer no ref for a fork's
+commits, so there a thread cannot start on one.
 
 ## Thread links and watching
 

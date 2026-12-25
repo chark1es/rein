@@ -118,6 +118,10 @@
       "retry": "Try again",
       "local": "Start from local branch"
     },
+    "pull": {
+      "note": "Starts on #{{number}}, {{title}}",
+      "remove": "Start without this pull request"
+    },
     "chooser": {
       "title": "New thread in…",
       "description": "Choose the project for the new thread, start a chat with no project, or add a project.",

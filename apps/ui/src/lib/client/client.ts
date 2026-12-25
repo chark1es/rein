@@ -1293,6 +1293,8 @@ export class ReinClient {
   private fsSearchCancelSupported = false;
   private fsFindFilesSupported = false;
   private fsDownloadSupported = false;
+  /** Whether a person can act on pull requests from here (`hello.pr_actions`, ADR-266). */
+  private prActionsSupported = false;
   /** Whether the daemon says how much space its history takes (`hello.journal_space`, ADR-263). */
   private journalSpaceSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
@@ -1756,6 +1758,15 @@ export class ReinClient {
    */
   get fsDownload(): boolean {
     return this.fsDownloadSupported;
+  }
+
+  /**
+   * Whether the daemon last reached merges, reviews and starts work on pull
+   * requests (ADR-266). `false` before the first hello and for an older
+   * daemon, which cannot parse the requests: nothing is offered there.
+   */
+  get prActions(): boolean {
+    return this.prActionsSupported;
   }
 
   /**
@@ -2383,6 +2394,7 @@ export class ReinClient {
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.fsFindFilesSupported = hello.fs_find_files ?? false;
       this.fsDownloadSupported = hello.fs_download ?? false;
+      this.prActionsSupported = hello.pr_actions ?? false;
       this.journalSpaceSupported = hello.journal_space ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;

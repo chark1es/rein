@@ -28,6 +28,14 @@ All notable changes to rein are recorded here. The format follows
 - **A pull request your agent opens is linked to its thread.** When an agent runs `gh pr create`,
   `glab mr create` or `tea pr create`, the thread shows the pull request and can watch it. Before,
   only rein's own button did this.
+- **Merge, approve and close pull requests from rein**, on the desktop and on the phone. A pull request's
+  page can merge it, approve it or request changes, close and reopen it, mark a draft ready and resolve
+  review conversations. It offers the merge methods your repository allows, and says in words why
+  something is unavailable. A merge asks for a second click, and nothing happens when new commits
+  arrived since you looked. Agents cannot use any of this (ADR-266).
+- **Start work on an existing pull request.** **Work on this PR** starts a thread at the pull request's
+  commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
+  and code from a fork runs nothing by itself (ADR-266).
 - **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
   state shows on GitHub, Bitbucket and Azure DevOps.
 - **Hand one review conversation to an agent.** The button on a conversation now sends that
@@ -125,6 +133,7 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A closed GitHub draft shows as closed**, not as a draft.
 - **Command output in a thread reads as it would in a terminal.** Colours show as colours, not codes, and
   a progress bar shows its last state instead of every step. Copy and find use the same plain text.
 - **An agent hears when its typing or click did nothing** in a browser tab: a disabled or read-only

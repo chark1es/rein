@@ -2671,6 +2671,48 @@ describe("NewThreadView drafts", () => {
     });
   });
 
+  it("starts on a pull request in a worktree, unless the person takes it out", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    };
+    const preset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE, pull };
+    mock.state.ui.newThreadPreset = preset;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByText("Starts on #7, Fix the widget")).toBeTruthy();
+    // Where it runs is not a choice: always its own worktree, at that commit.
+    expect(screen.queryByRole("switch", { name: /remote's default branch/ })).toBeNull();
+    expect(screen.queryByText("Local")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "review it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+      worktree: true,
+      startFromOrigin: false,
+      pull,
+    });
+
+    cleanup();
+    mock.createThread.mockClear();
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Start without this pull request" }));
+    expect(screen.queryByText("Starts on #7, Fix the widget")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "something else" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ worktree: null });
+    expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("pull");
+  });
+
   it("remembers a worktree that starts from the local branch", async () => {
     mock.createThread.mockResolvedValue(true);
     mock.state.hosts = { host_a: host("host_a", "atlas") };

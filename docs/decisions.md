@@ -19842,3 +19842,70 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
+
+## ADR-266: A person merges, reviews and starts on a pull request from rein, for the commit they saw
+
+**Status:** Accepted (2026-12-25). Extends ADR-001 and ADR-002 (one forge model), ADR-022 (thread worktrees),
+ADR-056 (settling on merge) and ADR-257 (links). Ports t3code #4849, #53235, #41761, #54922, #30575 and #15036.
+
+**Problem.** A pull request could be read in rein but not acted on: with everything green, a person on a phone
+had to leave for the forge's site. And an agent could only get someone else's pull request as text, in a
+checkout of something else.
+
+### Decision
+
+- **Three requests, one flag.** `ForgePrActions` reads what the account can do, `ForgeActOnPr` does one thing
+  (merge, review, close, reopen, mark ready, resolve a thread) and `StartOnPullRequest` wraps a
+  `create_thread`. `hello.pr_actions` announces them, and a client offers nothing without it. The start is a
+  request of its own because an older daemon ignores an unknown field, and would then start the agent in the
+  project's own checkout.
+- **Every write names the head commit on the person's screen.** The forge checks it where its API can: a merge
+  everywhere but Bitbucket, an approval on GitLab, a review on GitHub, Gitea and Forgejo. For the rest the
+  daemon reads the head again right before the write, which leaves a gap of one request. A moved head is a
+  `conflict` that says new commits were pushed, and nothing is sent. The page also compares: while the forge
+  has a newer head than the page shows, it offers a reload and no action.
+- **What is offered comes from the forge.** Methods are what the repository and the base branch's rules leave;
+  permissions, token scopes, drafts, conflicts, checks and rules become one reason each
+  (`ForgeActionBlock`), which clients word. An action that makes no sense in the current state is left out;
+  one that is blocked stays, disabled, with its reason as text, since a phone has no tooltip. What a forge does
+  not tell beforehand (a fine-grained GitHub token's permissions, Bitbucket's conflicts) is offered, and the
+  forge's refusal is shown.
+- **rein never passes over a rule.** The daemon reads the same answer again before a merge and refuses a
+  blocked one, because an administrator's token would otherwise merge past GitHub's branch protection. Azure's
+  `bypassPolicy` is always sent as false.
+- **A merge takes a second click** in the same place, after a sentence that says what it does. A double click
+  is one click, and any change in between (the head, the method, a new reason) takes the first one back.
+  Closing asks the same way only where it is final (Bitbucket).
+- **A person's own act.** Both writes need the `approve` scope from a paired device, and no agent tool offers
+  them: an agent that may merge would turn "won't push without approval" into a sentence nobody can rely on.
+  Each attempt is one line in `forge-audit.jsonl` with the commit and its outcome (`done`, `refused`, or
+  `unknown` when the answer was lost), and one entry in the remote audit trail when it went through.
+- **An answer that was lost is looked up.** After a network failure during a merge the pull request is read
+  once more. If it is merged, that is the answer. The pull request read after any action is stored on its
+  thread links at once, so a merge settles its threads on the next sweep.
+- **A review comment that is not posted is a notice.** GitLab, Bitbucket and Azure DevOps take the verdict and
+  its text in two requests. When the second fails, the verdict counts, so the text stays in the box.
+- **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
+  (`refs/pull/N/head`, `refs/merge-requests/N/head`, else the source branch) with an explicit refspec into a
+  private ref, proves it is the commit the person saw, and makes `<prefix>/pr-N` there, or `pr-N-2` when that
+  name is taken. No local branch is read, reset or reused, whatever its name. A second start makes a second
+  worktree; the first thread is under **Linked threads**.
+- **A fork's code does not run by itself.** Its checkout runs no hook (with a relative `core.hooksPath` the hook
+  would be the fork's), no submodule update (its `.gitmodules` can name any address) and no `rein.json` setup.
+  The agent is told so, and its own commands ask as usual.
+
+### Consequences
+
+- Reading the actions is five to seven requests on GitHub, most answered with `304`. It happens when a pull
+  request opens, after an action, and when its checks change.
+- The branch of a started thread does not track the pull request. The agent is told to push to the pull
+  request's own branch by name; rein's git button would push a new branch.
+- Bitbucket Cloud and Azure DevOps have no ref for a fork's head, so a thread cannot start on one there.
+- GitLab's REST API cannot request changes, and Gitea's and Forgejo's cannot resolve threads. rein says so.
+- A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
+- A worktree brought back after its folder was removed (ADR-264) checks out like any other, a fork's too.
+
+**Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
+checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
+enables auto-merge or a merge queue (both act later, on commits nobody looked at); a confirmation dialog (the
+second click is in the same place and names the effect); agent tools for any of this.

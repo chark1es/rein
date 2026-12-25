@@ -611,6 +611,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         idempotent_actions: bool,
+        /// Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+        /// `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+        /// client offers none of them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pr_actions: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -1145,6 +1151,20 @@ pub enum ResponseBody {
     ForgeReviewCommentPosted {
         /// The new review comment.
         comment: crate::forge::ForgeReviewComment,
+    },
+    /// What the account can do on a pull request.
+    ForgePrActions {
+        /// The answer, read now.
+        actions: crate::forge::ForgePrActions,
+    },
+    /// An action on a pull request went through.
+    ForgePrActed {
+        /// The pull request after it; `None` when that read failed.
+        pr: Option<crate::forge::ForgePullRequest>,
+        /// Something the person should know about it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        notice: Option<crate::forge::ForgePrNotice>,
     },
     /// A pull request was opened.
     ForgePrOpened {
@@ -2781,8 +2801,11 @@ mod tests {
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
+                pr_actions,
                 ..
             } => {
+                // ... and cannot act on a pull request (ADR-266).
+                assert!(!pr_actions);
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
                 // ... and would refuse a repeated approval answer and stop

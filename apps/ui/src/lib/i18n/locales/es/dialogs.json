@@ -119,6 +119,10 @@
       "retry": "Reintentar",
       "local": "Empezar desde la rama local"
     },
+    "pull": {
+      "note": "Empieza en #{{number}}, {{title}}",
+      "remove": "Empezar sin esta pull request"
+    },
     "chooser": {
       "title": "Nuevo hilo en…",
       "description": "Elige el proyecto del nuevo hilo, empieza un chat sin proyecto o añade un proyecto.",

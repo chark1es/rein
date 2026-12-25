@@ -2,6 +2,7 @@ import { OPEN_PR_TIMEOUT_MS } from "@/features/git-actions/store";
 import type {
   ClientRequest,
   ForgeAccount,
+  ForgeActionBlock,
   ForgeAgentTarget,
   ForgeCapabilities,
   ForgeCapabilityEntry,
@@ -17,7 +18,11 @@ import type {
   ForgeHandoff,
   ForgeKind,
   ForgeMergeable,
+  ForgeMergeMethod,
+  ForgePrAction,
+  ForgePrActions,
   ForgePrFilter,
+  ForgePrNotice,
   ForgePrState,
   ForgePullRequest,
   ForgeRemote,
@@ -44,6 +49,9 @@ export type ForgeRequest = (
   request: ClientRequest,
   options?: { timeoutMs?: number },
 ) => Promise<ResponseBody>;
+
+/** Each is several forge requests, and a merge can take the forge a while. */
+export const PR_ACTION_TIMEOUT_MS = 90_000;
 
 export type ForgeAccounts = {
   accounts: ForgeAccount[];
@@ -153,6 +161,31 @@ export class ForgeApi {
       "forge_commits",
     );
     return response.commits;
+  }
+
+  /** What the account can do on the pull request now, and why not. */
+  async prActions(repo: ForgeRepoRef, number: number): Promise<ForgePrActions> {
+    const response = await this.call(
+      { type: "forge_pr_actions", account_id: null, repo, number },
+      "forge_pr_actions",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return response.actions;
+  }
+
+  /** Takes one action, only while the head is still `headSha`. */
+  async actOnPr(
+    repo: ForgeRepoRef,
+    number: number,
+    headSha: string,
+    action: ForgePrAction,
+  ): Promise<{ pr: ForgePullRequest | null; notice: ForgePrNotice | null }> {
+    const response = await this.call(
+      { type: "forge_act_on_pr", account_id: null, repo, number, head_sha: headSha, action },
+      "forge_pr_acted",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return { pr: response.pr, notice: response.notice ?? null };
   }
 
   /** Re-runs the failed checks; the answer is the refreshed checks snapshot. */
@@ -631,6 +664,35 @@ export function logCheck(checks: ForgeChecks): ForgeChecks["checks"][number] | n
 export function requiredMark(check: ForgeChecks["checks"][number]): string | null {
   if (check.expected === true) return i18n.t("pullRequests:requiredExpected");
   return check.required === true ? i18n.t("pullRequests:required") : null;
+}
+
+/** A merge method as the button that uses it says it. */
+export function mergeMethodLabel(method: ForgeMergeMethod): string {
+  return i18n.t(`pullRequests:actions.method.${method}`);
+}
+
+/** Why an action is unavailable, or `null` when there is nothing to say. */
+export function blockReason(
+  block: ForgeActionBlock | null,
+  words: { forge: string; base: string },
+): string | null {
+  if (block === null || block === "not_applicable") return null;
+  return i18n.t(`pullRequests:actions.block.${block}`, words);
+}
+
+/**
+ * What stands between a pull request and its merge. "The rules are not met"
+ * is all some forges say; the loaded checks can name the usual reason.
+ */
+export function mergeBlock(
+  actions: ForgePrActions,
+  checks: ForgeChecks | null,
+): ForgeActionBlock | null {
+  const block = actions.merge.block;
+  const waiting = checks?.checks.some(
+    (check) => check.required === true && !["success", "neutral", "skipped"].includes(check.status),
+  );
+  return block === "rules" && waiting ? "required_checks" : block;
 }
 
 /** First 7 characters of a commit id, the way forges abbreviate it. */

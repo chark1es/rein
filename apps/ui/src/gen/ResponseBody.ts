@@ -37,6 +37,8 @@ import type { ForgeIssue } from "./ForgeIssue";
 import type { ForgeIssueComment } from "./ForgeIssueComment";
 import type { ForgeIssueCommentPage } from "./ForgeIssueCommentPage";
 import type { ForgeIssueSummary } from "./ForgeIssueSummary";
+import type { ForgePrActions } from "./ForgePrActions";
+import type { ForgePrNotice } from "./ForgePrNotice";
 import type { ForgePrSummary } from "./ForgePrSummary";
 import type { ForgePullRequest } from "./ForgePullRequest";
 import type { ForgeRemote } from "./ForgeRemote";
@@ -520,7 +522,13 @@ thread_tail?: boolean,
  * omits it, and a client then never sends `once` or resends any of
  * them.
  */
-idempotent_actions?: boolean, } | { "type": "host_update", 
+idempotent_actions?: boolean, 
+/**
+ * Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+ * `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+ * client offers none of them.
+ */
+pr_actions?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1016,7 +1024,19 @@ comment: ForgeComment, } | { "type": "forge_review_comment_posted",
 /**
  * The new review comment.
  */
-comment: ForgeReviewComment, } | { "type": "forge_pr_opened", 
+comment: ForgeReviewComment, } | { "type": "forge_pr_actions", 
+/**
+ * The answer, read now.
+ */
+actions: ForgePrActions, } | { "type": "forge_pr_acted", 
+/**
+ * The pull request after it; `None` when that read failed.
+ */
+pr: ForgePullRequest | null, 
+/**
+ * Something the person should know about it.
+ */
+notice?: ForgePrNotice, } | { "type": "forge_pr_opened", 
 /**
  * The new PR.
  */

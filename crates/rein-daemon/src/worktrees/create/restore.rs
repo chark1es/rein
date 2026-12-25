@@ -507,6 +507,7 @@ fn restore_blocking(
             origin: start.as_ref(),
             submodules: submodules(&project_folder),
             moving: false,
+            foreign: false,
             restoring: true,
         },
         cancel,

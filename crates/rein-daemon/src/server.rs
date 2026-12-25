@@ -1744,7 +1744,16 @@ fn message_accepted(accepted: crate::threads::AcceptedMessage) -> ResponseBody {
     }
 }
 
-/// Creates a thread for a client's `create_thread`.
+/// The pull request a new thread starts on (ADR-266).
+struct StartOn {
+    account_id: Option<String>,
+    repo: rein_protocol::ForgeRepoRef,
+    number: u32,
+    head_sha: String,
+}
+
+/// Creates a thread for a client's `create_thread`, on its own or inside a
+/// `start_on_pull_request`.
 ///
 /// With a start id the create is idempotent (ADR-062): it runs once, in its
 /// own task, and every request with that id gets its outcome. Without one it
@@ -1754,6 +1763,24 @@ async fn create_thread_for_client(
     origin: &SessionOrigin,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
+    let (request, on) = match request {
+        ClientRequest::StartOnPullRequest {
+            account_id,
+            repo,
+            number,
+            head_sha,
+            thread,
+        } => (
+            *thread,
+            Some(StartOn {
+                account_id,
+                repo,
+                number,
+                head_sha,
+            }),
+        ),
+        other => (other, None),
+    };
     let ClientRequest::CreateThread {
         host,
         harness,
@@ -1773,7 +1800,7 @@ async fn create_thread_for_client(
     } = request
     else {
         return Err(ProtoError::plain(
-            ProtoErrorCode::Internal,
+            ProtoErrorCode::InvalidRequest,
             "not a create_thread request",
         ));
     };
@@ -1797,7 +1824,7 @@ async fn create_thread_for_client(
         start_id: start_id.clone(),
     };
     let Some(start_id) = start_id else {
-        return create_thread_recorded(state, origin, request, group)
+        return create_thread_recorded(state, origin, request, group, on)
             .await
             .map(|created| ResponseBody::ThreadCreated {
                 thread_id: created.thread_id,
@@ -1832,7 +1859,7 @@ async fn create_thread_for_client(
                 })
             },
             move || async move {
-                create_thread_recorded(&task_state, &task_origin, request, group)
+                create_thread_recorded(&task_state, &task_origin, request, group, on)
                     .await
                     .map(|created| crate::thread_starts::StartedThread {
                         thread_id: created.thread_id,
@@ -1886,26 +1913,32 @@ async fn create_thread_for_client(
 
 /// Creates the thread and does what a new thread needs on this daemon: its
 /// folder becomes an IDE root, a new worktree is tracked, and it is audited.
+/// One that starts on a pull request is linked to it.
 async fn create_thread_recorded(
     state: &AppState,
     origin: &SessionOrigin,
     request: crate::threads::NewThread,
     group: Option<rein_protocol::ThreadGroup>,
+    on: Option<StartOn>,
 ) -> Result<crate::threads::CreatedThread, ProtoError> {
     if let Some(group) = &group {
         group
             .check()
             .map_err(|message| ProtoError::new(ProtoErrorCode::InvalidRequest, message, ""))?;
     }
-    let requested_worktree = request
-        .worktree
-        .as_ref()
-        .is_some_and(rein_protocol::WorktreeRequest::is_requested);
-    let mut created = state
-        .manager
-        .create_thread(request)
-        .await
-        .map_err(crate::threads::ManagerError::into_proto)?;
+    let requested_worktree = on.is_some()
+        || request
+            .worktree
+            .as_ref()
+            .is_some_and(rein_protocol::WorktreeRequest::is_requested);
+    let mut created = match &on {
+        Some(on) => create_thread_on_pull_request(state, request, on).await?,
+        None => state
+            .manager
+            .create_thread(request)
+            .await
+            .map_err(crate::threads::ManagerError::into_proto)?,
+    };
     // **New thread in group** (ADR-145): the thread joins once it exists. A
     // join that fails leaves an ordinary thread, which is still the thread
     // the person asked for, so the start answers with it.
@@ -1944,8 +1977,53 @@ async fn create_thread_recorded(
         "thread.created",
         Some("thread"),
         Some(created.thread_id.as_ref()),
-        json!({"workspace": workspace_path}),
+        match &on {
+            Some(on) => json!({
+                "workspace": workspace_path,
+                "pull_request": format!("{}#{}", on.repo.full_name(), on.number),
+                "head": on.head_sha,
+            }),
+            None => json!({"workspace": workspace_path}),
+        },
     );
+    Ok(created)
+}
+
+/// Creates the thread in a new worktree at a pull request's head, tells the
+/// agent about the pull request after the person's words, and links the two.
+async fn create_thread_on_pull_request(
+    state: &AppState,
+    mut request: crate::threads::NewThread,
+    on: &StartOn,
+) -> Result<crate::threads::CreatedThread, ProtoError> {
+    let start = state
+        .forge
+        .prepare_pr_start(
+            &crate::threads::expand_home(&request.workspace_path),
+            on.account_id.as_deref(),
+            &on.repo,
+            on.number,
+            &on.head_sha,
+        )
+        .await
+        .map_err(crate::forge::ForgeServiceError::into_proto)?;
+    request.prompt = if request.prompt.trim().is_empty() {
+        start.context
+    } else {
+        format!("{}\n\n{}", request.prompt.trim_end(), start.context)
+    };
+    let created = state
+        .manager
+        .create_thread_on_pull_request(request, start.base)
+        .await
+        .map_err(crate::threads::ManagerError::into_proto)?;
+    if let Err(error) = state
+        .pr_links
+        .link_known(&created.thread_id, &start.account_id, &on.repo, on.number)
+        .await
+    {
+        tracing::warn!(%error, "could not link the pull request a thread started on");
+    }
     Ok(created)
 }
 
@@ -2404,6 +2482,21 @@ impl Connection {
             return None;
         }
 
+        if handlers::forge::defers_reply(&body) {
+            let state = self.state.clone();
+            let origin = self.origin.clone();
+            let tx = self.tx.clone();
+            let frame_limit = self.frame_limit();
+            tokio::spawn(async move {
+                let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
+                    Ok(body) => response_frame(id, body, frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = tx.send(Outbound::Text(frame)).await;
+            });
+            return None;
+        }
+
         // A dev-server watch waits for a scan, and a tunnel for a dial
         // (ADR-158); answer them from their own task.
         if handlers::local_servers::defers_reply(&body) {
@@ -2520,13 +2613,14 @@ impl Connection {
 
         // A start with a client start id answers from its own task: it may wait
         // minutes for a fetch, or join a start that is already running, and
-        // the connection keeps serving frames meanwhile.
+        // the connection keeps serving frames meanwhile. A start on a pull
+        // request always fetches.
         if matches!(
             &body,
             ClientRequest::CreateThread {
                 start_id: Some(_),
                 ..
-            }
+            } | ClientRequest::StartOnPullRequest { .. }
         ) {
             let state = self.state.clone();
             let origin = self.origin.clone();
@@ -2704,6 +2798,7 @@ impl Connection {
                             mcp_edits: true,
                             thread_tail: true,
                             idempotent_actions: true,
+                            pr_actions: true,
                         })
                     }
                 }
@@ -4799,6 +4894,9 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ForgeListChecks { .. } => "forge_list_checks",
         ClientRequest::ForgeListPrCommits { .. } => "forge_list_pr_commits",
         ClientRequest::ForgeRerunChecks { .. } => "forge_rerun_checks",
+        ClientRequest::ForgePrActions { .. } => "forge_pr_actions",
+        ClientRequest::ForgeActOnPr { .. } => "forge_act_on_pr",
+        ClientRequest::StartOnPullRequest { .. } => "start_on_pull_request",
         ClientRequest::ListFailoverOptions { .. } => "list_failover_options",
         ClientRequest::FailOver { .. } => "fail_over",
         ClientRequest::ForgeReply { .. } => "forge_reply",

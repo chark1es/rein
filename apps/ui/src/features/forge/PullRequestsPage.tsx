@@ -5,6 +5,7 @@ import {
   CircleXIcon,
   ExternalLinkIcon,
   EyeIcon,
+  FolderGit2Icon,
   GitMergeIcon,
   GitPullRequestClosedIcon,
   GitPullRequestDraftIcon,
@@ -15,7 +16,7 @@ import {
   MessageSquareTextIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
@@ -38,8 +39,16 @@ import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import {
+  type ActingOn,
+  actingName,
+  BlockReasons,
+  PrActionsPanel,
+  ReviewButtons,
+} from "@/features/forge/PrActions";
+import {
   accountForRepo,
   appendComment,
+  blockReason,
   checksLabel,
   ForgeApi,
   forgeLabel,
@@ -58,6 +67,7 @@ import {
   summaryChecksLabel,
 } from "@/features/forge/store";
 import { sameRepo } from "@/features/git-actions/logic";
+import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
   ForgeCapabilityEntry,
@@ -67,19 +77,31 @@ import type {
   ForgeCommits,
   ForgeDiffPage,
   ForgeFileDiff,
+  ForgePrAction,
+  ForgePrActions,
   ForgePrFilter,
   ForgePullRequest,
   ForgeRemote,
   ForgeRepoRef,
   ForgeReviewThread,
   PrLinkedThread,
+  Project,
+  ProtoErrorCode,
   ThreadSummary,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { glyphForThread } from "@/lib/agent";
+import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
-import { getClient, navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
+import {
+  getClient,
+  navigate,
+  openNewThread,
+  openThread,
+  pushToast,
+  useApp,
+} from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 
@@ -122,6 +144,40 @@ function repoFromQuery(): ForgeRepoRef | null {
     return null;
   }
   return { forge, base_url: base.replace(/\/$/, ""), owner, repo };
+}
+
+/** The errors that say an action was turned down, so nothing changed. */
+const REFUSALS: ReadonlySet<ProtoErrorCode> = new Set([
+  "conflict",
+  "forbidden",
+  "invalid_request",
+  "not_found",
+  "rate_limited",
+  "unauthorized",
+  "unsupported",
+]);
+
+/** How often the page asks again while the forge works out mergeability. */
+const CHECKING_RETRY_MS = 3_000;
+const CHECKING_RETRIES = 8;
+
+/**
+ * The folder a thread on this repository starts in: a project that is a
+ * checkout of it, else where the latest thread in it works.
+ */
+function startFolder(
+  repo: ForgeRepoRef,
+  projects: readonly Project[],
+  threads: readonly ThreadSummary[],
+): { host: string; workspace: string } | null {
+  const host = URL.canParse(repo.base_url) ? new URL(repo.base_url).host : "";
+  const name = `${host}/${repo.owner}/${repo.repo}`.toLowerCase();
+  const project = projects.find((item) => item.git && item.repo?.toLowerCase() === name);
+  if (project) return { host: project.host, workspace: project.path };
+  const thread = threads[0];
+  return thread
+    ? { host: thread.host, workspace: thread.project_path ?? thread.workspace_path }
+    : null;
 }
 
 /** What a thread is picked by: its title, then its branch. */
@@ -1099,8 +1155,21 @@ function PrDetail({
   const [handBusy, setHandBusy] = useState(false);
   const [linkedThreads, setLinkedThreads] = useState<PrLinkedThread[]>([]);
   const [chosenThreadId, setChosenThreadId] = useState<string | null>(null);
+  const [actions, setActions] = useState<ForgePrActions | null>(null);
+  const [actionsError, setActionsError] = useState<string | null>(null);
+  const [actionsNonce, setActionsNonce] = useState(0);
+  const [acting, setActing] = useState<ActingOn>(null);
+  const checkingTries = useRef(0);
+  const reviewWhy = useId();
 
   const account = accountForRepo(accounts, repo);
+  // An older daemon, or no account for the host: the page only reads.
+  const canAct = getClient().prActions === true && account !== undefined;
+  const projects = useProjects((value) => value.projects);
+  const startIn = useMemo(
+    () => startFolder(repo, projects, repoThreads),
+    [repo, projects, repoThreads],
+  );
   const drafts = useCommentDrafts(draftPlace(account?.account_id ?? "", "pull", repo, number));
   const commentDraft = drafts.read();
   const caps = capabilities.find((entry) => entry.forge === repo.forge)?.capabilities ?? null;
@@ -1263,6 +1332,37 @@ function PrDetail({
     };
   }, [repo, number, commitsNonce]);
 
+  // What the account can do depends on the head, the checks and the rules, so
+  // it is read again after anything that may change it.
+  useEffect(() => {
+    void actionsNonce;
+    void detailNonce;
+    if (!canAct) return;
+    let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    api()
+      .prActions(repo, number)
+      .then((result) => {
+        if (cancelled) return;
+        setActions(result);
+        setActionsError(null);
+        // GitHub works mergeability out only once someone asks.
+        if (result.merge.block !== "checking") {
+          checkingTries.current = 0;
+        } else if (checkingTries.current < CHECKING_RETRIES) {
+          checkingTries.current += 1;
+          retry = setTimeout(() => setActionsNonce((value) => value + 1), CHECKING_RETRY_MS);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setActionsError(errorMessage(cause));
+      });
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+    };
+  }, [repo, number, canAct, actionsNonce, detailNonce]);
+
   // Live checks: the daemon broadcasts a transient update when a watched PR's
   // checks change, so the side column never needs to poll. A real update is
   // also what recovers the Checks tab from a failed load.
@@ -1278,6 +1378,7 @@ function PrDetail({
         setChecks(event.checks);
         setChecksError(null);
         setChecksLoading(false);
+        setActionsNonce((value) => value + 1);
       }
     });
   }, [repo, number]);
@@ -1288,7 +1389,9 @@ function PrDetail({
   // connection keeps the PR watched.
   useEffect(() => {
     return getClient().onReady((info) => {
-      if (info.reconnected) setChecksNonce((value) => value + 1);
+      if (!info.reconnected) return;
+      setChecksNonce((value) => value + 1);
+      setActionsNonce((value) => value + 1);
     });
   }, []);
 
@@ -1298,6 +1401,80 @@ function PrDetail({
     setChecksNonce((value) => value + 1);
     setCommitsNonce((value) => value + 1);
     setDiffNonce((value) => value + 1);
+  };
+
+  /**
+   * Sends one action for the commit this page shows. The daemon refuses it
+   * when the head has moved; the next read of the actions then says so.
+   */
+  const act = async (action: ForgePrAction) => {
+    const seen = pr?.summary.head_sha;
+    if (!seen || acting !== null) return;
+    setActing(actingName(action));
+    try {
+      const { pr: after, notice } = await api().actOnPr(repo, number, seen, action);
+      // A newer head is not shown as if it had been looked at.
+      if (after?.summary.head_sha === seen) setPr(after);
+      if (action.type === "resolve_thread") {
+        setComments((current) =>
+          current
+            ? {
+                ...current,
+                threads: current.threads.map((thread) =>
+                  thread.thread_id === action.thread_id
+                    ? { ...thread, resolved: action.resolved }
+                    : thread,
+                ),
+              }
+            : current,
+        );
+        return;
+      }
+      if (action.type === "review" && action.body !== "") {
+        if (notice === "comment_not_posted") {
+          pushToast({
+            title: t("toast.reviewWithoutComment"),
+            description: t("toast.reviewWithoutCommentBody"),
+            variant: "info",
+          });
+          return;
+        }
+        // Words typed since it was sent stay.
+        if (drafts.read().trim() === action.body) drafts.write("");
+        setCommentsNonce((value) => value + 1);
+      }
+      pushToast({
+        title:
+          notice === "still_merging"
+            ? t("toast.stillMerging", { number, forge: forgeLabel(repo.forge) })
+            : t(`toast.acted.${action.type === "review" ? action.verdict : action.type}`, {
+                number,
+              }),
+        variant: "success",
+      });
+    } catch (cause) {
+      const refused = REFUSALS.has(toProtoError(cause).code);
+      pushToast({
+        title: t(refused ? "toast.actFailed" : "toast.actUnknown", { number }),
+        description: errorMessage(cause),
+        variant: "error",
+      });
+      // The answer was lost, not the action: show what the forge has now.
+      if (!refused) retryPage();
+    } finally {
+      setActing(null);
+      setActionsNonce((value) => value + 1);
+    }
+  };
+
+  const startOnPr = () => {
+    const seen = pr?.summary.head_sha;
+    if (!pr || !seen || !startIn) return;
+    openNewThread({
+      ...startIn,
+      carry: t("start.prompt"),
+      pull: { repo, number, headSha: seen, title: pr.summary.title },
+    });
   };
 
   const rerunFailed = async () => {
@@ -1562,6 +1739,13 @@ function PrDetail({
   const unresolved = comments?.threads.filter((thread) => !thread.resolved).length ?? 0;
   const passed = checks?.passed ?? 0;
   const total = checks?.total ?? 0;
+  const moved = actions !== null && actions.head_sha !== pr.summary.head_sha;
+  // Nothing is offered for commits the page does not show.
+  const offered = canAct && !moved ? actions : null;
+  const reasonWords = { forge: forgeLabel(repo.forge), base: pr.summary.base_branch };
+  const startBlock = offered
+    ? (blockReason(offered.start.block, reasonWords) ?? (startIn ? null : t("start.needsProject")))
+    : null;
 
   return (
     <main className="q-main" aria-label={t("detail.label")}>
@@ -1844,6 +2028,30 @@ function PrDetail({
                             <MessageSquareIcon className="q-icon s14" aria-hidden />
                             {t("conversation.reply")}
                           </button>
+                          {offered ? (
+                            <span
+                              title={
+                                blockReason(offered.resolve_threads.block, reasonWords) ?? undefined
+                              }
+                            >
+                              <button
+                                type="button"
+                                className="q-btn secondary"
+                                disabled={acting !== null || !offered.resolve_threads.available}
+                                onClick={() =>
+                                  void act({
+                                    type: "resolve_thread",
+                                    thread_id: thread.thread_id,
+                                    resolved: !thread.resolved,
+                                  })
+                                }
+                              >
+                                {thread.resolved
+                                  ? t("conversation.unresolve")
+                                  : t("conversation.resolve")}
+                              </button>
+                            </span>
+                          ) : null}
                           <button
                             type="button"
                             className="q-btn secondary"
@@ -1889,10 +2097,20 @@ function PrDetail({
                             {t("conversation.postsTo", { forge: forgeLabel(repo.forge) })}
                           </span>
                           <span className="grow" />
+                          {offered ? (
+                            <ReviewButtons
+                              actions={offered}
+                              acting={acting}
+                              disabled={commentBusy}
+                              body={commentDraft.trim()}
+                              why={reviewWhy}
+                              onAct={(action) => void act(action)}
+                            />
+                          ) : null}
                           <button
                             type="button"
                             className="q-btn primary"
-                            disabled={commentDraft.trim() === "" || commentBusy}
+                            disabled={commentDraft.trim() === "" || commentBusy || acting !== null}
                             onClick={() => void submitComment()}
                           >
                             <MessageSquareTextIcon className="q-icon s14" aria-hidden />
@@ -1900,6 +2118,13 @@ function PrDetail({
                           </button>
                         </div>
                       </div>
+                      {offered ? (
+                        <BlockReasons
+                          id={reviewWhy}
+                          pr={pr.summary}
+                          blocks={[offered.approve.block, offered.request_changes.block]}
+                        />
+                      ) : null}
                     </div>
                   </>
                 )}
@@ -2124,7 +2349,7 @@ function PrDetail({
           </div>
 
           <aside className="q-pr-side">
-            {mergeable || pr.labels.length > 0 ? (
+            {mergeable || pr.labels.length > 0 || canAct ? (
               <div className="q-side-sec">
                 {mergeable ? (
                   <h3>
@@ -2133,6 +2358,19 @@ function PrDetail({
                       {mergeable.label}
                     </span>
                   </h3>
+                ) : null}
+                {canAct ? (
+                  <PrActionsPanel
+                    pr={pr.summary}
+                    actions={actions}
+                    checks={checks}
+                    error={actionsError}
+                    moved={moved}
+                    acting={acting}
+                    onAct={(action) => void act(action)}
+                    onReload={retryPage}
+                    onRetry={() => setActionsNonce((value) => value + 1)}
+                  />
                 ) : null}
                 {pr.labels.length > 0 ? (
                   <div className="q-pr-labels">
@@ -2315,6 +2553,22 @@ function PrDetail({
                   {handoff === "general" ? t("conversation.handing") : t("side.handPr")}
                 </button>
               </div>
+              {offered && offered.start.block !== "not_applicable" ? (
+                <>
+                  <div className="mt-1">
+                    <button
+                      type="button"
+                      className="q-btn ghost"
+                      disabled={startBlock !== null}
+                      onClick={startOnPr}
+                    >
+                      <FolderGit2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("start.button")}
+                    </button>
+                  </div>
+                  <p className="q-pr-why">{startBlock ?? t("start.hint")}</p>
+                </>
+              ) : null}
             </div>
             {!account ? (
               <div className="q-side-sec" style={{ border: 0 }}>
