@@ -2490,7 +2490,7 @@ mod session_tests {
 
     fn exhausted() -> Value {
         json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
-            "primary":{"usedPercent":100,"resetsAt":4_102_444_800},"rateLimitReachedType":"primary"}}})
+            "primary":{"usedPercent":100,"resetsAt":4_102_444_800_i64},"rateLimitReachedType":"primary"}}})
     }
 
     fn limits(events: &[HarnessEvent]) -> Vec<Option<i64>> {
