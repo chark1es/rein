@@ -79,7 +79,8 @@ anything you pick meanwhile wins over the reread.
 ## Review comments
 
 Select a line in any diff mode. Shift-click or Shift+Arrow extends the range. Press `Enter` (or
-`c`) to write a comment; `Escape` closes it. Added lines are commented on the new side, removed
+`c`) to write a comment; `Escape` in its box, or Cancel, gives it up. `Escape` on a line closes only an
+empty one. Added lines are commented on the new side, removed
 lines on the old side, and a mixed range reports the side where it has line numbers.
 
 A comment sits inline under its line only while the pane shows the diff it was written on. It
@@ -99,9 +100,10 @@ stays inline when you switch between the two. The source names itself in the com
 that turn and is not drawn on another turn's diff. Comments for the same file but another scope (or
 on lines the diff does not show) are listed below the diff with the source each was written in,
 so nothing is silently moved to a line it never described. Edit or delete one in place. The pane
-header counts the thread's pending comments, so switching files or modes never hides one. Comments
-live in page memory for the thread; a reload clears them, while diff contents are always re-read
-from git.
+header counts the thread's pending comments, so switching files or modes never hides one. A comment you
+are still writing waits on its file and scope while you look at others, and so does an unsaved edit of a
+saved one. Comments live in page memory for the thread; a reload clears them, while diff contents are
+always re-read from git.
 
 **Send to agent** appends one plain-text context block per comment to the thread's composer draft:
 
@@ -113,7 +115,7 @@ Comment: Use the injected clock here.
 ```
 
 It writes the draft and nothing else. The composer shows the text, and nothing reaches the agent
-until you press Send. The comments then leave the pane.
+until you press Send. The comments then leave the pane. One whose edit is still open goes as the edit reads.
 
 ## Reading the pane
 

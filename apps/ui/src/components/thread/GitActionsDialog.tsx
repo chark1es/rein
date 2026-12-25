@@ -8,7 +8,7 @@ import {
   PenLineIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,14 +34,21 @@ import {
   clearCommitDraft,
   dropCommitMessage,
   editCommitDraft,
+  endGitAction,
   gitActionsApi,
+  gitThreadKey,
   type PullRequestText,
+  requestTo,
+  setGitStep,
   startCommitMessage,
+  startGitAction,
   useCommitDraft,
+  useGitStep,
 } from "@/features/git-actions/store";
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
+import { pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 /**
@@ -52,7 +59,20 @@ function shownError(error: string, t: (key: "git.failed") => string): string {
   return error === NO_MESSAGE ? t("git.failed") : error;
 }
 
-const forgeApi = () => new ForgeApi((request, options) => getClient().request(request, options));
+/**
+ * Whether a dialog is on screen, for an answer that outlives it: an error with
+ * no dialog left to show it is said in a toast instead of nowhere.
+ */
+function useShown(open: boolean): RefObject<boolean> {
+  const shown = useRef(open);
+  useEffect(() => {
+    shown.current = open;
+    return () => {
+      shown.current = false;
+    };
+  }, [open]);
+  return shown;
+}
 
 /**
  * One group of changes: its exact count and the paths the daemon sent. With
@@ -169,8 +189,13 @@ export function GitActionsDialog({
   /** Counts Generates; one left behind by closing the panel no longer reports here. */
   const generation = useRef(0);
 
-  const api = useMemo(gitActionsApi, []);
+  const machine = useApp((state) => state.focus);
+  const api = useMemo(() => gitActionsApi(machine), [machine]);
   const threadId = summary.thread_id;
+  const thread = gitThreadKey(summary);
+  // One git action per thread: also one started before this panel was here.
+  const running = useGitStep(thread) !== undefined;
+  const shown = useShown(open);
   // What was typed and chosen survives closing the panel; a commit clears it.
   const draft = useCommitDraft(threadId);
   const { message } = draft;
@@ -226,7 +251,20 @@ export function GitActionsDialog({
     }
   };
 
-  const commit = async (): Promise<boolean> => {
+  const failed = (step: "commit" | "push", cause: unknown) => {
+    const reason = describeError(cause);
+    if (shown.current) setError(reason);
+    else {
+      pushToast({
+        title: t(`gitButton.failed.${step}`),
+        description: shownError(reason, t),
+        variant: "error",
+      });
+    }
+  };
+
+  const commit = async () => {
+    if (!startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
     setBusy("commit");
     setError(null);
@@ -238,16 +276,16 @@ export function GitActionsDialog({
         title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
         variant: "success",
       });
-      return true;
     } catch (cause) {
-      setError(describeError(cause));
-      return false;
+      failed("commit", cause);
     } finally {
+      endGitAction(thread);
       setBusy(null);
     }
   };
 
   const push = async () => {
+    if (!startGitAction(thread, "pushing")) return;
     setBusy("push");
     setError(null);
     try {
@@ -258,8 +296,9 @@ export function GitActionsDialog({
         variant: "success",
       });
     } catch (cause) {
-      setError(describeError(cause));
+      failed("push", cause);
     } finally {
+      endGitAction(thread);
       setBusy(null);
     }
   };
@@ -267,9 +306,11 @@ export function GitActionsDialog({
   const commitAndPush = async () => {
     // One busy state for the whole pair: the button that started it says so
     // until both the commit and the push are done.
+    if (!startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
     setBusy("both");
     setError(null);
+    let step: "commit" | "push" = "commit";
     try {
       const committed = await api.commit(threadId, message, includeUnstaged, paths);
       setStatus(committed.status);
@@ -278,6 +319,8 @@ export function GitActionsDialog({
         title: t("git.committed", { commit: committed.short_commit, subject: committed.subject }),
         variant: "success",
       });
+      step = "push";
+      setGitStep(thread, "pushing");
       const pushed = await api.push(threadId, true);
       setStatus(pushed.status);
       pushToast({
@@ -285,8 +328,9 @@ export function GitActionsDialog({
         variant: "success",
       });
     } catch (cause) {
-      setError(describeError(cause));
+      failed(step, cause);
     } finally {
+      endGitAction(thread);
       setBusy(null);
     }
   };
@@ -295,11 +339,11 @@ export function GitActionsDialog({
   // is a real state, not a reason to fall back to the thread's old branch.
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
-  const canPush = busy === null && !loading && !detached && branch !== null;
+  const canPush = !running && !loading && !detached && branch !== null;
   const unchosen = selection?.unchosen ?? null;
   const canCommit =
     message.trim().length > 0 &&
-    busy === null &&
+    !running &&
     !loading &&
     !detached &&
     !selection?.none &&
@@ -582,7 +626,12 @@ export function CreatePullRequestDialog({
   onPushed?: () => void;
 }) {
   const { t } = useTranslation(["dialogs", "common"]);
-  const api = useMemo(gitActionsApi, []);
+  const machine = useApp((state) => state.focus);
+  const api = useMemo(() => gitActionsApi(machine), [machine]);
+  const forgeApi = useMemo(() => () => new ForgeApi(requestTo(machine)), [machine]);
+  const thread = gitThreadKey(summary);
+  const running = useGitStep(thread) !== undefined;
+  const shown = useShown(open);
   // Only a fresh open seeds the fields. A title that changes, or a status that
   // arrives, must not rewrite text the person is editing.
   // With a push target (every daemon that sends one), the request opens on
@@ -607,7 +656,7 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, forgeAnswer, target, hasCandidates]);
+  }, [open, forgeAnswer, target, hasCandidates, forgeApi]);
   const context: ForgeContext = forgeAnswer ?? asked ?? { kind: "loading" };
   /**
    * The destination is not confirmed: the status nominates a fork's main
@@ -631,25 +680,30 @@ export function CreatePullRequestDialog({
   const defaultBase = prBase ? (prBase.branch ?? "") : (status?.default_branch ?? "");
   const opening = useRef({ title: summary.title, base: defaultBase });
   opening.current = { title: summary.title, base: defaultBase };
-  const [title, setTitle] = useState(opening.current.title);
-  const [body, setBody] = useState("");
-  const [base, setBase] = useState(opening.current.base);
+  // What is typed or generated is kept until the request is open: closing the
+  // dialog, another thread or a failure loses none of it. A field nobody
+  // touched shows what the dialog opened with.
+  const place = ["pull-request", summary.host, summary.thread_id];
+  const written = useFormDraft(place);
+  const [seed, setSeed] = useState(opening.current);
+  const title = written.typed.title ?? seed.title;
+  const body = written.typed.body ?? "";
+  const base = written.typed.base ?? seed.base;
   const [draft, setDraft] = useState(false);
   const [repo, setRepo] = useState<ForgeRepoRef | null>(null);
   const [repoError, setRepoError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const inFlight = useRef(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [generationOff, setGenerationOff] = useState(false);
   /** No supported forge remote was found for the workspace. */
   const [noRemote, setNoRemote] = useState(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a fresh open is the trigger.
   useEffect(() => {
     if (!open) return;
-    setTitle(opening.current.title);
-    setBody("");
-    setBase(opening.current.base);
+    setSeed(opening.current);
+    dropEmptyFields(place, ["title", "base"]);
     setDraft(false);
     setError(null);
     setGenerationOff(false);
@@ -659,10 +713,11 @@ export function CreatePullRequestDialog({
   }, [open]);
 
   // The forge's answer can land after the dialog opened: the base it names
-  // replaces the seeded one (before anyone could have typed a base, since
-  // the dialog cannot open a request while it is still asking).
+  // replaces the seeded one, never one that was typed.
   useEffect(() => {
-    if (open && !confirming) setBase(opening.current.base);
+    if (open && !confirming) {
+      setSeed((current) => ({ ...current, base: opening.current.base }));
+    }
   }, [open, confirming]);
   const targetRepo = confirming ? null : (prBase?.repo ?? null);
   const hasTarget = target !== null;
@@ -695,9 +750,10 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming, confirmError]);
+  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming, confirmError, forgeApi]);
 
   const generate = async () => {
+    const before = written.read();
     setGenerating(true);
     setError(null);
     setGenerationOff(false);
@@ -711,8 +767,12 @@ export function CreatePullRequestDialog({
       if (!text.title && !text.body) {
         setGenerationOff(true);
       } else {
-        setTitle(text.title || title);
-        setBody(text.body);
+        // A field written in while the model worked keeps what was written.
+        const now = written.read();
+        written.type({
+          ...(text.title && now.title === before.title ? { title: text.title } : {}),
+          ...(now.body === before.body ? { body: text.body } : {}),
+        });
       }
     } catch (cause) {
       setError(describeError(cause));
@@ -722,8 +782,8 @@ export function CreatePullRequestDialog({
   };
 
   const create = async () => {
-    if (!repo || inFlight.current) return;
-    inFlight.current = true;
+    if (!repo || !startGitAction(thread, "opening_pr")) return;
+    const sent = written.read();
     setBusy(true);
     setError(null);
     try {
@@ -751,12 +811,21 @@ export function CreatePullRequestDialog({
         }),
         variant: "success",
       });
+      written.clear(sent);
       onPushed?.();
       onOpenChange(false);
     } catch (cause) {
-      setError(describeError(cause));
+      const reason = describeError(cause);
+      if (shown.current) setError(reason);
+      else {
+        pushToast({
+          title: t("gitButton.failed.pr"),
+          description: shownError(reason, t),
+          variant: "error",
+        });
+      }
     } finally {
-      inFlight.current = false;
+      endGitAction(thread);
       setBusy(false);
     }
   };
@@ -807,7 +876,7 @@ export function CreatePullRequestDialog({
               className="q-input"
               value={title}
               aria-label={t("pullRequest.titleLabel")}
-              onChange={(event) => setTitle(event.target.value)}
+              onChange={(event) => written.type({ title: event.target.value })}
             />
           </div>
 
@@ -818,7 +887,7 @@ export function CreatePullRequestDialog({
               rows={5}
               value={body}
               aria-label={t("pullRequest.descriptionLabel")}
-              onChange={(event) => setBody(event.target.value)}
+              onChange={(event) => written.type({ body: event.target.value })}
             />
           </label>
 
@@ -829,7 +898,7 @@ export function CreatePullRequestDialog({
                 className="q-input q-mono"
                 value={base}
                 aria-label={t("pullRequest.base")}
-                onChange={(event) => setBase(event.target.value)}
+                onChange={(event) => written.type({ base: event.target.value })}
               />
               <span className="s">
                 {status !== null && !defaultBase
@@ -868,7 +937,7 @@ export function CreatePullRequestDialog({
           </Button>
           <Button
             onClick={() => void create()}
-            disabled={busy || !repo || !title.trim() || !base.trim()}
+            disabled={running || !repo || !title.trim() || !base.trim()}
           >
             {busy ? t("pullRequest.opening") : t("pullRequest.open")}
           </Button>
@@ -899,6 +968,9 @@ export function GitDefaultBranchConfirmDialog({
   continueLabel: string;
   newBranch?: {
     suggested: string;
+    /** What was typed over the suggestion; the caller keeps it. */
+    typed: string | undefined;
+    onType: (name: string) => void;
     fieldLabel: string;
     actionLabel: string;
     note?: string;
@@ -907,12 +979,8 @@ export function GitDefaultBranchConfirmDialog({
   onCancel: () => void;
   onContinue: () => void;
 }) {
-  // `null` until the person types: the suggestion may arrive after the dialog.
-  const [typed, setTyped] = useState<string | null>(null);
-  useEffect(() => {
-    if (!open) setTyped(null);
-  }, [open]);
-  const name = (typed ?? newBranch?.suggested ?? "").trim();
+  // The suggestion may arrive after the dialog; a typed name stays.
+  const name = newBranch?.typed ?? newBranch?.suggested ?? "";
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
       <DialogContent>
@@ -926,11 +994,11 @@ export function GitDefaultBranchConfirmDialog({
               <span className="t">{newBranch.fieldLabel}</span>
               <input
                 className="q-input q-mono"
-                value={typed ?? newBranch.suggested}
+                value={name}
                 autoCapitalize="off"
                 autoCorrect="off"
                 spellCheck={false}
-                onChange={(event) => setTyped(event.target.value)}
+                onChange={(event) => newBranch.onType(event.target.value)}
               />
               {newBranch.note ? <span className="s">{newBranch.note}</span> : null}
             </label>
@@ -944,7 +1012,7 @@ export function GitDefaultBranchConfirmDialog({
             {continueLabel}
           </Button>
           {newBranch ? (
-            <Button onClick={() => newBranch.onCreate(name)} disabled={!name}>
+            <Button onClick={() => newBranch.onCreate(name.trim())} disabled={!name.trim()}>
               {newBranch.actionLabel}
             </Button>
           ) : null}

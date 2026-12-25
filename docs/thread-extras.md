@@ -86,7 +86,8 @@ folder and permissions. The thread keeps working meanwhile.
   below anything you had typed.
 - The panel shows the side chat's own turns (not the history it copied) as your **Tool calls in
   chat** choice below shows them: the device setting, or the side chat's own choice when you set one
-  after **Open as a thread**. A field under them replies in the side chat. **Open as a thread** shows
+  after **Open as a thread**. A field under them replies in the side chat; what you type there stays with
+  that side chat, and a question you have not asked yet stays with its thread. **Open as a thread** shows
   the whole side chat in the main view.
 - In a desktop window too narrow for the panel beside a readable thread, a side chat opens as its
   own screen instead, as on a phone.

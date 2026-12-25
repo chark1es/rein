@@ -15,8 +15,9 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
-import { sideChatStart } from "@/features/sideChats/sideChats";
+import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
 import type { Project, ThreadSummary } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
 import { sameFolder } from "@/lib/paths";
 import {
   openWhereStarted,
@@ -56,7 +57,9 @@ export function ThreadExtrasDialogs() {
       {moving && movingThread ? (
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
-      {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
+      {asking && askingThread ? (
+        <AskSideForm key={asking} id={asking} thread={askingThread} />
+      ) : null}
       {computer ? <ComputerMoveDialog key={computer} id={computer} /> : null}
       <ThreadGroupDialogs />
     </>
@@ -159,7 +162,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
 }
 
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
-function AskSideForm({ id }: { id: string }) {
+function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);
   const turns = useApp((state) => {
     const { key, threadId } = threadTarget(id, state);
@@ -168,11 +171,13 @@ function AskSideForm({ id }: { id: string }) {
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
   const nothingFinished = start === "none";
-  const [question, setQuestion] = useState("");
+  const written = useFormDraft(sideQuestion(thread));
+  const question = written.typed.text ?? "";
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
     if (nothingFinished || busy || !question.trim()) return;
+    const sent = written.read();
     setBusy(true);
     // The dialog can be closed while the side chat starts: a person who then
     // opened something else stays there.
@@ -183,6 +188,7 @@ function AskSideForm({ id }: { id: string }) {
     const sideChat = await startSideChat(id, start, question);
     setBusy(false);
     if (sideChat) {
+      written.clear(sent);
       closeSideChatAsk();
       openWhereStarted(
         mark,
@@ -219,7 +225,7 @@ function AskSideForm({ id }: { id: string }) {
               value={question}
               disabled={nothingFinished || busy}
               autoFocus
-              onChange={(event) => setQuestion(event.currentTarget.value)}
+              onChange={(event) => written.type({ text: event.currentTarget.value })}
               onKeyDown={(event) => {
                 // An IME's confirming Enter (Safari: keyCode 229) never submits.
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;

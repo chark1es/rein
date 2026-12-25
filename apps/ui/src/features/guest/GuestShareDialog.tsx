@@ -47,7 +47,12 @@ export function expiryText(expiresAt: string, now: number): string {
   return i18n.t("dialogs:guest.expiresAt", { date: formatDateTime(expiresAt) });
 }
 
+/** One thread's dialog: what is on its way for it never blocks another thread's. */
 export function GuestShareDialog() {
+  return <GuestShare key={useGuest().dialogThreadId ?? ""} />;
+}
+
+function GuestShare() {
   const { t } = useTranslation(["dialogs", "common"]);
   const threadId = useGuest().dialogThreadId;
   const sharing = useGuest().sharing[threadId ?? ""];

@@ -82,7 +82,9 @@
     "submit": "Abrir pull request",
     "submitting": "Abriendo…",
     "opened": "Se abrió {{repo}}#{{number}}.",
-    "failed": "No se abrió el pull request."
+    "failed": "No se abrió el pull request.",
+    "moved": "Este hilo ya no está en {{branch}}. Elige el hilo desde el que abrir; tu texto se conserva.",
+    "movedNoThread": "Este hilo ya no está en {{branch}} y ningún otro hilo puede abrir un pull request aquí. Tu texto se conserva."
   },
   "detail": {
     "label": "Pull request",
@@ -193,7 +195,8 @@
     "openThreadFirstBody": "El agente necesita un espacio de trabajo, un harness y un modelo para recibir el PR.",
     "handed": "Se pasó #{{number}} a {{title}}.",
     "handedBody": "El agente empieza con el contexto del PR y no subirá cambios sin aprobación.",
-    "handFailed": "No se pasó el PR a un agente."
+    "handFailed": "No se pasó el PR a un agente.",
+    "openThread": "Abrir hilo"
   },
   "linked": {
     "items": "Elementos vinculados",

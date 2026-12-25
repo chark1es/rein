@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 
 const renameThread = vi.hoisted(() => vi.fn(async () => true));
 
@@ -33,9 +34,28 @@ describe("RenameThreadDialog", () => {
   beforeEach(() => {
     renameThread.mockClear();
     renameThread.mockResolvedValue(true);
+    formDrafts.write(["rename", THREAD], null);
   });
 
   afterEach(cleanup);
+
+  it("keeps a typed name when the thread is left, and after a rename that failed", async () => {
+    const name = () => (screen.getByLabelText("Thread title") as HTMLInputElement).value;
+    const first = renderDialog("Fix the build");
+    fireEvent.change(screen.getByLabelText("Thread title"), { target: { value: "My own name" } });
+    first.unmount();
+    const second = renderDialog("Fix the build");
+    expect(name()).toBe("My own name");
+    renameThread.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(renameThread).toHaveBeenCalledWith(THREAD, "My own name"));
+    expect(name()).toBe("My own name");
+    // Cancel gives it up.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    second.unmount();
+    renderDialog("Fix the build");
+    expect(name()).toBe("Fix the build");
+  });
 
   it("keeps the draft when a generated title arrives while it is open", () => {
     const { rerender, onOpenChange } = renderDialog("Fix the build");

@@ -1666,6 +1666,17 @@ describe("the search panel (ADR-209)", () => {
     );
   });
 
+  it("leaves its chord to the terminal, which took it for its own find", async () => {
+    await mount();
+    const terminal = document.createElement("textarea");
+    document.body.append(terminal);
+    terminal.addEventListener("keydown", (event) => event.preventDefault());
+    fireEvent.keyDown(terminal, { key: "F", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeNull();
+    terminal.remove();
+  });
+
   it("leaves an Escape that something inside already took", async () => {
     await mount();
     fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true });

@@ -297,7 +297,13 @@
     },
     "pulled": "已从 {{upstream}} 拉取 {{branch}}。",
     "editMessage": "编辑提交信息",
-    "alreadyOpen": "{{ref}} 已经打开。"
+    "alreadyOpen": "{{ref}} 已经打开。",
+    "unfinished": {
+      "message": "“{{thread}}”需要填写提交信息才能继续。",
+      "details": "“{{thread}}”需要填写拉取请求标题才能继续。",
+      "untitled": "新对话",
+      "open": "打开线程"
+    }
   },
   "guest": {
     "title": "与访客共享",

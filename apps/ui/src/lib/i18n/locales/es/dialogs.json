@@ -309,7 +309,13 @@
     },
     "pulled": "Pull de {{branch}} desde {{upstream}} hecho.",
     "editMessage": "Editar mensaje",
-    "alreadyOpen": "{{ref}} ya está abierta."
+    "alreadyOpen": "{{ref}} ya está abierta.",
+    "unfinished": {
+      "message": "«{{thread}}» necesita un mensaje de commit para continuar.",
+      "details": "«{{thread}}» necesita un título de pull request para continuar.",
+      "untitled": "Nuevo hilo",
+      "open": "Abrir hilo"
+    }
   },
   "guest": {
     "title": "Compartir con un invitado",

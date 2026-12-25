@@ -352,7 +352,8 @@ export function IdePane() {
         save();
         return;
       }
-      if (mod && event.shiftKey && event.key.toLowerCase() === "f") {
+      // The terminal takes this chord for its own find while it has the focus.
+      if (mod && event.shiftKey && event.key.toLowerCase() === "f" && !event.defaultPrevented) {
         event.preventDefault();
         setPanel((current) => (current === "search" ? null : "search"));
         return;

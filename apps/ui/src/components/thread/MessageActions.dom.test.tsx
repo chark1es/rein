@@ -125,7 +125,7 @@ describe("ThreadCite", () => {
       <div><p id="mine">my own words</p></div>`;
     document.body.append(pane);
     const state = getState();
-    store.setState({ ...state, ui: { ...state.ui, composerRestore: null } });
+    store.setState({ ...state, ui: { ...state.ui, composerRestores: [] } });
   });
 
   afterEach(() => {
@@ -150,7 +150,7 @@ describe("ThreadCite", () => {
     select("reply", 4, 18);
     const quote = await screen.findByRole("button", { name: "Quote in composer" });
     fireEvent.click(quote);
-    expect(getState().ui.composerRestore).toMatchObject({
+    expect(getState().ui.composerRestores[0]).toMatchObject({
       threadId: "th_1",
       prompt: "> cache is cold\n\n",
     });
@@ -205,7 +205,7 @@ describe("ThreadCite", () => {
         document.dispatchEvent(new Event("selectionchange"));
       });
       fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
-      expect(getState().ui.composerRestore).toMatchObject({
+      expect(getState().ui.composerRestores[0]).toMatchObject({
         threadId: "th_1",
         prompt: "> cache is cold\n\n",
       });
@@ -261,7 +261,7 @@ describe("ThreadCite", () => {
       fireEvent.pointerUp(quote);
       fireEvent.pointerLeave(quote);
       fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
-      expect(getState().ui.composerRestore).toMatchObject({ prompt: "> cache is cold\n\n" });
+      expect(getState().ui.composerRestores[0]).toMatchObject({ prompt: "> cache is cold\n\n" });
     });
 
     it("comes back under the selection once a scroll settles", () => {

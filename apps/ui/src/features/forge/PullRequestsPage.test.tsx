@@ -12,6 +12,7 @@ import type {
   ThreadSummary,
 } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -22,6 +23,7 @@ const repo: ForgeRepoRef = {
 
 const mock = vi.hoisted(() => {
   const state = {
+    focus: null as string | null,
     threads: {} as Record<string, unknown>,
     connection: { status: "ready" },
     hosts: {},
@@ -170,11 +172,18 @@ const mock = vi.hoisted(() => {
       };
     }),
   };
-  return { state, client, defaultRequest, checksPayload };
+  return { state, client, defaultRequest, checksPayload, storeListeners: new Set<() => void>() };
 });
 
-vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
+vi.mock("@/lib/store/appStore", async () => ({
+  useApp: await import("react").then(({ useSyncExternalStore }) => {
+    const subscribe = (listener: () => void) => {
+      mock.storeListeners.add(listener);
+      return () => mock.storeListeners.delete(listener);
+    };
+    return (selector: (state: unknown) => unknown) =>
+      useSyncExternalStore(subscribe, () => selector(mock.state));
+  }),
   getClient: () => mock.client,
   resolvedTheme: () => "light",
   pushToast: vi.fn(),
@@ -717,6 +726,147 @@ describe("the thread a pull request goes to", () => {
     await act(async () => undefined);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" }).disabled).toBe(true);
     expect(screen.queryByRole("radio", { name: "This branch" })).toBeNull();
+  });
+});
+
+describe("a pull request being written", () => {
+  /** Where the text for one repository is kept. */
+  const place = (to: ForgeRepoRef) => ["open-pr", `${to.forge}:${to.base_url}:acme/${to.repo}`];
+  /** Changes what the store holds, and tells the page. */
+  const change = (state: Partial<typeof mock.state>) =>
+    act(() => {
+      Object.assign(mock.state, state);
+      for (const listener of [...mock.storeListeners]) listener();
+    });
+  const only = (...threads: Partial<ThreadSummary>[]) =>
+    change({ threads: Object.fromEntries(threads.map((item) => [item.thread_id, item])) });
+  const opened = (number: number, to: ForgeRepoRef = repo): ResponseBody =>
+    ({
+      type: "forge_pr_opened",
+      pr: { summary: { repo: to, number, title: "Opened", state: "open", head_branch: "a" } },
+    }) as unknown as ResponseBody;
+  const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" });
+  const title = () => screen.getByLabelText<HTMLInputElement>("Pull request title");
+  const body = () => screen.getByLabelText<HTMLTextAreaElement>("Pull request description");
+  const submit = () => screen.getByRole<HTMLButtonElement>("button", { name: "Open pull request" });
+  const type = (field: HTMLElement, value: string) =>
+    fireEvent.change(field, { target: { value } });
+  async function write(
+    threads: Partial<ThreadSummary>[],
+    answer?: Parameters<typeof withThreads>[1],
+  ) {
+    withThreads(threads, answer);
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    await act(async () => undefined);
+    fireEvent.click(button());
+    await screen.findByLabelText("Pull request title");
+    type(title(), "My title");
+    type(body(), "My description");
+  }
+  const a = (branch: string) => thread("A", { branch, last_activity: "2026-02-01T00:00:00Z" });
+  const b = thread("B", { branch: "feat/b", last_activity: "2026-01-01T00:00:00Z" });
+
+  afterEach(() => {
+    for (const to of [repo, other]) {
+      for (const { rest } of formDrafts.list(place(to))) {
+        formDrafts.write([...place(to), ...rest], null);
+      }
+    }
+    mock.state.connection = { status: "ready" };
+  });
+
+  it("stays with its thread and branch when the thread moves on, and opens nothing by itself", async () => {
+    await write([a("feat/a"), b]);
+    // The agent checks out another branch: the dialog never becomes B's.
+    only(a("trunk"), b);
+    expect(await screen.findByText(/no longer on feat\/a/)).toBeTruthy();
+    expect(submit().disabled).toBe(true);
+    expect(title().value).toBe("My title");
+    expect(body().value).toBe("My description");
+
+    fireEvent.click(screen.getByRole("combobox", { name: /^Thread/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /B/ }));
+    await screen.findByRole("heading", { name: "Open a pull request from feat/b" });
+    expect(title().value).toBe("My title");
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    expect(sent("forge_open_pr")).toMatchObject([
+      { thread_id: "B", title: "My title", body: "My description" },
+    ]);
+  });
+
+  it("keeps the dialog and the text when no thread is left", async () => {
+    await write([a("feat/a")]);
+    only();
+    expect(await screen.findByText(/no other thread can open/)).toBeTruthy();
+    expect(body().value).toBe("My description");
+    expect(submit().disabled).toBe(true);
+  });
+
+  it("is still there after a dropped connection", async () => {
+    await write([a("feat/a")]);
+    const answer = mock.client.request.getMockImplementation();
+    mock.client.request.mockImplementation(async () => {
+      throw new Error("daemon is not connected");
+    });
+    for (const status of ["degraded", "offline"]) {
+      change({ connection: { status } });
+      await act(async () => undefined);
+      expect(body().value).toBe("My description");
+      expect(submit().disabled).toBe(false);
+    }
+    if (answer) mock.client.request.mockImplementation(answer);
+    change({ connection: { status: "ready" } });
+    await act(async () => undefined);
+    expect(title().value).toBe("My title");
+  });
+
+  it("comes back when the dialog opens again, and goes once it is open", async () => {
+    let fail = true;
+    await write([a("feat/a")], (request) => {
+      if (request.type !== "forge_open_pr") return null;
+      if (fail) throw new Error("GitHub returned HTTP 502");
+      return opened(9);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(button());
+    expect(title().value).toBe("My title");
+    expect(body().value).toBe("My description");
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    await waitFor(() => expect(submit().disabled).toBe(false));
+    expect(body().value).toBe("My description");
+    fail = false;
+    fireEvent.click(submit());
+    await waitFor(() => expect(formDrafts.list(place(repo))).toEqual([]));
+  });
+
+  it("belongs to its repository, and a late answer opens nothing in the next one", async () => {
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    window.history.replaceState({}, "", "/");
+    await write(
+      [a("feat/a"), thread("G", { workspace_path: "/code/gadget", branch: "feat/g" })],
+      (request) => (request.type === "forge_open_pr" ? answered.then(() => opened(9, repo)) : null),
+    );
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(await screen.findByRole("combobox", { name: /^Repository/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /gadget/ }));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    expect(title().value).toBe("G");
+    expect(body().value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    await act(async () => answer());
+    expect(requestsOfType("forge_get_pr")).toBe(0);
+    expect(screen.queryByText("Opened")).toBeNull();
   });
 });
 

@@ -44,7 +44,8 @@
   "edit": {
     "title": "Editando un mensaje en cola",
     "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno",
-    "stashed": "El mensaje salió de la cola antes de que lo guardaras. Tu edición está guardada aparte."
+    "stashed": "El mensaje salió de la cola antes de que lo guardaras. Tu edición está guardada aparte.",
+    "stashedOther": "Tu edición sin guardar del otro mensaje está guardada aparte."
   },
   "attach": {
     "label": "Adjuntar archivos",

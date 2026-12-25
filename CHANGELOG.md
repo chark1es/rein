@@ -158,7 +158,15 @@ All notable changes to rein are recorded here. The format follows
 - **Typed answers are not lost.** Words written for an agent's question or plan stay when you close the
   sheet, leave the thread or reload, and join your draft if the turn ends first.
 - **An unsaved edit of a queued message opens again** after you visit another thread or reload. If the
-  message is gone and you have a draft, the edit is stashed.
+  message is gone and you have a draft, or you press Edit on another message, the edit is stashed. Adding
+  terminal output or a quote to the thread no longer replaces it.
+- **What you type in a form stays until it is sent.** A pull request's title and description, a new
+  branch's name, a new thread name, a side question or reply, and a review comment survive a closed dialog,
+  another thread or file, a dropped connection and a failed request.
+- **A dialog acts only on the thread it was opened for.** Git's push question, Open pull request, Link pull
+  request, Rename, Switch harness and the phone's approval sheet could carry over to the next thread or
+  approval. A commit, push and pull request you started goes on in its own thread, on its own computer,
+  and asks there if it needs you.
 - **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
 - **Dictation explains silence, and keeps what you said.** It says when nothing was heard or the
   microphone is muted, and keeps the screen on. When the microphone is muted partway, the words before

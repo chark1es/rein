@@ -242,7 +242,7 @@ export function RightPanel({
         </div>
 
         <TabsPanel value="changes">
-          <ChangesSection thread={thread} changes={changes} ide={ide} />
+          <ChangesSection key={thread.thread_id} thread={thread} changes={changes} ide={ide} />
         </TabsPanel>
         <TabsPanel value="files">
           <WorkspaceFiles
@@ -273,7 +273,7 @@ export function RightPanel({
           </Suspense>
         </TabsPanel>
         <TabsPanel value="side-chat">
-          <SideChatPanel thread={thread} />
+          <SideChatPanel key={thread.thread_id} thread={thread} />
         </TabsPanel>
         <TabsPanel value="device" className="flex min-h-0 flex-1 flex-col">
           {tab === "device" ? <DevicePanel thread={thread} /> : null}

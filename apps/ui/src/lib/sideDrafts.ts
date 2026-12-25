@@ -1,6 +1,7 @@
 /**
  * Unsent words that are not a thread's draft: a queued message open for
- * editing, and the answers typed for an agent's question or plan (ADR-260).
+ * editing, the answers typed for an agent's question or plan, and what is
+ * typed in a form about a thread (ADR-260).
  *
  * They follow the drafts' rules (`drafts.ts`): kept on this device per host
  * and thread, written soon after typing and when the page is hidden, dropped
@@ -228,3 +229,20 @@ export const queuedEdits = createSideDrafts<QueuedEdit>("rein.queued-edit.v1.", 
     ? { messageId: edit.messageId, originalText: edit.originalText, text: edit.text }
     : null;
 });
+
+/** What was typed in a form, by field; a field nobody typed in is not there. */
+export type FormDraft = Readonly<Record<string, string>>;
+
+/**
+ * Text typed in a form and not sent yet: by the form's name, then by what the
+ * form is about (its repository, host and thread). A dialog that closes, or a
+ * view that moves on, loses none of it; `useFormDraft` reads it.
+ */
+export const formDrafts = createSideDrafts<FormDraft>("rein.form-draft.v1.", (value) =>
+  value !== null &&
+  typeof value === "object" &&
+  !Array.isArray(value) &&
+  Object.values(value).every((text) => typeof text === "string")
+    ? (value as FormDraft)
+    : null,
+);

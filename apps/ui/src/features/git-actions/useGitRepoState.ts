@@ -197,10 +197,14 @@ export function useGitRepoState({
 
   const fetchedAt = useRef(0);
   const look = useCallback(async () => {
-    const now = await refresh(true);
+    const reading = refresh(true);
+    // Numbered before the wait: a status asked for since, or another thread,
+    // makes this one old, and an old one neither fetches nor is shown.
+    const seq = statusSeq.current;
+    const now = await reading;
+    if (seq !== statusSeq.current) return;
     if (!now?.can_pull || Date.now() - fetchedAt.current < FETCH_INTERVAL_MS) return;
     fetchedAt.current = Date.now();
-    const seq = statusSeq.current;
     try {
       const next = await git.fetch(threadId);
       // A status read since then may have missed the fetch: the next read
@@ -220,6 +224,9 @@ export function useGitRepoState({
     forgeKey.current = null;
     fetchedAt.current = 0;
     statusSeq.current++;
+    return () => {
+      statusSeq.current++;
+    };
   }, [threadId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `activity` is the trigger

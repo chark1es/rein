@@ -740,6 +740,10 @@ the chosen repository. A PR goes to the thread it is linked to, else to one on
 the PR's own branch; the person can pick any other thread of that repository,
 and none is assumed. **Open PR** offers the threads that are on another branch
 than the default one, and the base starts as the repository's default branch.
+Its dialog stays with the thread and branch it was opened from: when that thread
+changes branch or goes, Open waits until the person picks a thread again. The
+title, base and description are kept by repository and thread until the request
+is open, through a closed dialog, a failed open and a dropped connection.
 
 Writes (`reply`, `comment`, `open_pr`, and follow-up messages from
 `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
