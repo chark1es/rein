@@ -1198,7 +1198,39 @@
     "otherConnection": {
       "list": "This list belongs to another connection. Refresh it first."
     },
-    "clearReconciled": "The clear took longer than expected. The list shows what is left now."
+    "clearReconciled": "The clear took longer than expected. The list shows what is left now.",
+    "cleanup": {
+      "title": "Clean up finished worktrees",
+      "hint": "Once a day, removes the folder of a worktree rein made for a thread when every thread in it has been settled and unused for this long and its last commit is merged. The branch stays, and a new message in the thread checks it out again.",
+      "ignoredLost": "Files Git ignores, such as .env.local, node_modules and build output, are deleted with the folder and do not come back.",
+      "off": "Off",
+      "after_one": "After {{count}} day",
+      "after_other": "After {{count}} days",
+      "confirmTitle": "Clean up finished worktrees on {{computer}}?",
+      "confirm_one": "Folders of merged worktrees whose threads have been settled and unused for {{count}} day are deleted without asking. Files Git ignores, such as .env.local, are lost with them. Uncommitted changes always keep a worktree.",
+      "confirm_other": "Folders of merged worktrees whose threads have been settled and unused for {{count}} days are deleted without asking. Files Git ignores, such as .env.local, are lost with them. Uncommitted changes always keep a worktree.",
+      "turnOn": "Clean up",
+      "checked": "Last checked {{when}}.",
+      "notChecked": "Not checked yet. The first check starts within a few minutes.",
+      "removed_one": "Removed: {{count}} worktree",
+      "removed_other": "Removed: {{count}} worktrees",
+      "removedAt": "Removed {{when}}, branch kept",
+      "kept_one": "Kept: {{count}} worktree",
+      "kept_other": "Kept: {{count}} worktrees",
+      "reason": {
+        "notSettled": "Its thread is not settled",
+        "pinned": "Its thread is pinned",
+        "busy": "Its thread is working or waiting",
+        "scheduled": "A scheduled task runs there",
+        "usedRecently": "Used too recently",
+        "threadDeleted": "Its thread was deleted, so nothing could bring it back",
+        "notRestorable": "rein could not make sure it can bring it back",
+        "project": "It is, or holds, one of your projects",
+        "notMerged": "Its last commit is not known to be merged",
+        "mergeUnknown": "Its pull request could not be read",
+        "refused": "A check before the removal refused it"
+      }
+    }
   },
   "proxy": {
     "lead": "Routes harnesses on {{host}} through one endpoint with several credentials. Keys stay on {{host}}; this app only sees whether they exist.",

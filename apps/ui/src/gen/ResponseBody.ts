@@ -177,6 +177,7 @@ import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
 import type { WorkflowRunSummary } from "./WorkflowRunSummary";
 import type { WorkflowSettingsView } from "./WorkflowSettingsView";
+import type { WorktreeCleanupReport } from "./WorktreeCleanupReport";
 import type { WorktreeSettings } from "./WorktreeSettings";
 
 /**
@@ -1530,7 +1531,11 @@ worktrees: Array<TrackedWorktree>, } | { "type": "worktree_settings",
 /**
  * Current settings, as saved.
  */
-settings: WorktreeSettings, } | { "type": "thread_lifecycle_settings", 
+settings: WorktreeSettings, } | { "type": "worktree_cleanup", 
+/**
+ * The latest removals, and what the last check kept.
+ */
+report: WorktreeCleanupReport, } | { "type": "thread_lifecycle_settings", 
 /**
  * Current settings, as saved.
  */

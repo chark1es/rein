@@ -19919,6 +19919,66 @@ the thread's row); recreating a deleted branch without asking; `git worktree add
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
 
+## ADR-267: Worktrees of finished threads go by themselves, once a person asks for it
+
+**Status:** Accepted (2026-12-25). Extends ADR-022 (thread worktrees), ADR-208 (clearing through the
+trash) and ADR-264 (a removed worktree comes back), and uses the auto-settle facts of ADR-056. Ports
+t3code #11598, #15208 and #14847.
+
+**Problem.** Every thread worktree holds its own `node_modules` or `target`. They were removed one by one
+in Settings, **Clear all** leaves thread workspaces out on purpose, and nobody clears a folder they forgot.
+Since ADR-264 a removal can be undone, except for the files git ignores.
+
+### Decision
+
+- **Off, per computer.** `WorktreeSettings.cleanup.after_days` is `None` until a person picks a number of
+  days, and the app asks before turning it on or shortening the wait. The text says that ignored files are
+  lost. The daemon always sends `cleanup`; its absence says an older daemon, and the app then offers
+  nothing. A save without it, from an older app, keeps what is stored.
+- **Once a day, one worktree at a time.** The report's `checked_at` is on disk, so a restart does not
+  check again. Turning the setting off or changing it stops a check between two worktrees, and during a
+  removal.
+- **Only worktrees rein made for a thread**, by the record ADR-264 restores from. Not a person's own
+  worktree, not a subagent's checkout (ADR-250), not one an agent made.
+- **Every thread in the folder must be finished**: settled, not pinned, not snoozed, nothing running,
+  queued, waiting or moving, and not used for the chosen days. "Used" is the latest of its messages, its
+  turns, its settling and the last time a person opened it, because the auto-settle sweep dates
+  `settled_at` back. A schedule there, paused or not, and a project there keep the folder.
+- **It must be able to come back.** Every thread's record has to equal the branch and commit checked out
+  now. A deleted thread, a detached `HEAD` or a thread rein did not make the folder for keeps it.
+- **Merged is proven by a commit, not by a name.** Either a remote's default branch, as last fetched,
+  holds the last commit, or a pull request linked to one of the threads is merged and its head is exactly
+  that commit; a squash merge leaves no other trace. The forge is read then, not from the cached outcome.
+  A pushed branch is not a merged one, and a commit made after the merge keeps the worktree.
+- **The checks of a plain clear run too, without force**: uncommitted and untracked files, hidden files,
+  submodules, nested checkouts, an unfinished operation, a lock, a program working in the folder.
+- **The last look comes after the move.** The folder is held against a restore, everything is proven
+  again, and the folder moves aside (ADR-208), where nothing works in it any more. Then its `HEAD`, the
+  branch's commit, the threads and the setting are read once more, and only then does git forget it. Any
+  difference puts it back. A message sent meanwhile waits for the folder and then finds it, or brings it
+  back.
+- **No move, no removal.** A checkout outside rein's worktree folders, or whose trash is on another
+  drive, could only be deleted in place, with no last look and no way back. It stays.
+- **The branch is never deleted**, and nothing is fetched or pushed.
+- **Settings shows both sides**: the last 50 removals, and every worktree the last check kept with its
+  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`.
+
+### Consequences
+
+- A thread that committed nothing is "merged": its commit is the default branch's own.
+- A merge is seen when this computer fetched it, or when the pull request is linked to the thread. Work
+  merged into a local branch only is kept, and so is a squash merge on a forge that reports a short
+  commit id (Bitbucket Cloud).
+- A program that has the folder open without working in it, such as an editor started elsewhere, is not
+  seen. Its ignored files go too.
+- A check reads each linked pull request of the threads that passed everything before it, in the
+  background share of the rate limit.
+- A removal's folder is really deleted five minutes later, and not if something wrote to it.
+
+**Rejected.** On by default (it deletes files nobody can bring back); counting a pushed branch as merged;
+matching a pull request by branch name (the branch may have moved on); forcing past any refusal; deleting
+the branch as well; fetching during the check, which would touch the network for every project each day.
+
 ## ADR-268: A scheduled run waits behind the person's turn, once, and webhook tasks choose their deliveries
 
 **Status:** Accepted (2026-12-25). Amends ADR-078 (which runs queue behind a turn). Extends ADR-250 and

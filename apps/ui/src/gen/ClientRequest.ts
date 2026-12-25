@@ -2316,7 +2316,7 @@ bulk: boolean, } | { "type": "get_worktree_settings" } | { "type": "set_worktree
 /**
  * New settings for this machine.
  */
-settings: WorktreeSettings, } | { "type": "list_text_generators" } | { "type": "add_text_generator", 
+settings: WorktreeSettings, } | { "type": "get_worktree_cleanup" } | { "type": "list_text_generators" } | { "type": "add_text_generator", 
 /**
  * Generator to add.
  */

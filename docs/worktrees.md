@@ -320,8 +320,50 @@ That can take a long time for a big checkout; Settings then keeps the clear
 running until the daemon has finished, and shows what is left.
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
-Settings so you can clear it there afterwards. Clear it when its work is done.
+Settings so you can clear it there afterwards. Clear it when its work is done,
+or let rein do it ([below](#cleaning-up-by-itself)).
 The branch is kept, so commits stay reachable, and the thread can go on later.
+
+## Cleaning up by itself
+
+**Settings → Worktrees → Clean up finished worktrees** removes the worktrees of
+finished threads for you
+([ADR-267](decisions.md#adr-267-worktrees-of-finished-threads-go-by-themselves-once-a-person-asks-for-it)).
+It is off until you choose a number of days, separately for each computer. rein
+then looks once a day, and removes a worktree only when all of this holds:
+
+- rein made it for a thread, and that thread still exists;
+- every thread that works in the folder is settled, is not pinned or snoozed,
+  waits on nothing, and was not used for that many days. Opening a thread counts
+  as using it;
+- no scheduled task (a paused one too) and no project is in the folder;
+- nothing is uncommitted, untracked, staged, hidden from `git status` or half
+  done (a rebase, a merge), it holds no submodule and no other checkout, and no
+  program works in it;
+- its last commit is merged: the remote's default branch holds it, as this
+  computer last fetched it, or a pull request linked to the thread was merged
+  with exactly that commit as its head. The second also covers squash merges.
+
+**Files git ignores are deleted with the folder and do not come back**:
+`.env.local`, `node_modules`, build output. The branch is kept, and the next
+message in the thread checks it out again, as below.
+
+Whatever rein cannot make sure of keeps the worktree. The same page lists what
+was removed and, for each worktree that was kept, why. A few you may not expect:
+
+- **Not known to be merged**: the branch was pushed but not merged, it has a
+  commit from after the merge, it was merged only locally, or this computer has
+  not fetched since the merge and the pull request is not linked to the thread.
+  On Bitbucket Cloud a squash merge is not recognised. A clone whose
+  `refs/remotes/<remote>/HEAD` is missing has no known default branch;
+  `git remote set-head origin --auto` sets it.
+- **Could not make sure it can bring it back**: it is on no branch, or another
+  thread was opened in the folder that rein did not make it for.
+- **Outside the folders rein puts worktrees in now**: the location was changed
+  since. Remove it yourself in the list above.
+
+rein never forces a removal here, and never removes your own worktrees or a
+subagent's.
 
 ## Going on after the worktree was removed
 

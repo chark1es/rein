@@ -319,8 +319,9 @@ pub use workflows::{
     WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
 pub use worktrees::{
-    DEFAULT_BRANCH_PREFIX, SkippedWorktree, TrackedWorktree, WorktreeAccess, WorktreeOrigin,
-    WorktreeSettings, WorktreeStatus,
+    CleanedWorktree, DEFAULT_BRANCH_PREFIX, KeptWorktree, MAX_CLEANUP_DAYS, SkippedWorktree,
+    TrackedWorktree, WorktreeAccess, WorktreeCleanup, WorktreeCleanupReport, WorktreeKept,
+    WorktreeOrigin, WorktreeSettings, WorktreeStatus,
 };
 
 /// Version of the wire protocol implemented by this crate.

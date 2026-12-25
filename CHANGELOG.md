@@ -14,6 +14,12 @@ All notable changes to rein are recorded here. The format follows
 - **Share or save an image from the viewer.** On a phone it opens the system's share sheet, which includes
   Save Image. On a desktop, images an agent showed now have Download too.
 - **Take a photo while attaching on Android.** The attach button offers Take photo beside Photos and files.
+- **Finished worktrees can clean themselves up.** Settings → Worktrees → Clean up finished worktrees
+  removes the folder of a worktree rein made, once its threads have been settled and unused for the days
+  you choose and its last commit is merged, squash merges included. It is off by default and set per
+  computer. Files git ignores, such as `.env.local`, are lost with the folder; the branch stays, and a
+  message in the thread checks it out again. The page lists what was removed and why the rest was kept
+  (ADR-267).
 - **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
   to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
 - **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)
