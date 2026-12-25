@@ -151,28 +151,6 @@ export class NewThreadDraftSession {
     return this.snapshot();
   }
 
-  /**
-   * Whether a folder's slot has no saved draft. A keystroke may move the
-   * session to a folder whose slot is empty (there is nothing to replace), but
-   * never into a slot that already holds a draft the person is not looking at.
-   */
-  slotIsEmpty(workspace: string): boolean {
-    if (!this.host) return true;
-    const next = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
-    return this.store.readNewThreadDraftEntry(this.host, next).revision === null;
-  }
-
-  /**
-   * Puts another draft in the slot, all of it in one write. `choices` is asked
-   * for every time: a pull request left out is a start in another folder.
-   */
-  replaceDraft(text: string, choices: DraftChoices): NewThreadDraftSnapshot {
-    this.pickedMode = choices.pickedMode;
-    this.pull = choices.pull;
-    this.setText(text);
-    return this.snapshot();
-  }
-
   /** The user typed in the prompt box. */
   setText(text: string): void {
     this.text = text;
@@ -180,10 +158,10 @@ export class NewThreadDraftSession {
     this.revision = this.store.writeNewThreadDraft(this.host, this.workspace, text, this.choices());
   }
 
-  /** Keep a pick with the text, never overwriting a newer edit in another tab. */
+  /** Keep a pick with the draft, never overwriting a newer edit in another tab. */
   pickMode(mode: RuntimeMode): void {
     this.pickedMode = mode;
-    if (this.host && this.text) this.saveChoices();
+    if (this.host) this.saveChoices();
   }
 
   /** The pull request the thread starts on, or none any more: saved without text, too. */
@@ -195,22 +173,6 @@ export class NewThreadDraftSession {
   private saveChoices(): void {
     const current = this.store.readNewThreadDraftRevision(this.host, this.workspace);
     if (sameRevision(current, this.revision)) this.setText(this.text);
-  }
-
-  /**
-   * Resolves once the draft as it is now outlives the page, or the person has
-   * sent, stashed or emptied it (ADR-270). Never, while storage refuses it.
-   */
-  async kept(): Promise<void> {
-    if (!this.host || !this.revision) return new Promise(() => undefined);
-    return this.store.newThreadDraftKept(this.host, this.workspace, this.revision);
-  }
-
-  /** Whether a reload would find the draft's text. */
-  stored(): boolean {
-    return (
-      this.host !== "" && this.store.isNewThreadDraftStored(this.host, this.workspace, this.text)
-    );
   }
 
   /**
@@ -227,32 +189,6 @@ export class NewThreadDraftSession {
       slotWorkspace: this.workspace,
       revision: this.revision,
     };
-  }
-
-  /**
-   * The thread started. Clear the text's own slot only while it still holds
-   * the revision that was sent: if another tab saved newer text while Start
-   * waited, that text stays. Returns whether the slot was cleared, so the box
-   * is blanked only when the draft really went away.
-   */
-  clearSubmitted(submission: NewThreadDraftSubmission): boolean {
-    const cleared = this.store.clearNewThreadDraftIfRevision(
-      submission.host,
-      submission.slotWorkspace,
-      submission.revision,
-    );
-    if (!cleared) return false;
-    if (
-      this.host === submission.host &&
-      this.workspace === submission.slotWorkspace &&
-      this.text === submission.text
-    ) {
-      this.text = "";
-      this.pickedMode = undefined;
-      this.pull = undefined;
-      this.revision = null;
-    }
-    return true;
   }
 
   /**

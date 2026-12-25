@@ -22,7 +22,7 @@ import {
   writeActiveRemote,
 } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
-import { copyDraft } from "@/features/threads/draftGroupDrop";
+import { type CarriedDraft, copyDraft } from "@/features/threads/draftGroupDrop";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
   ActivePlacement,
@@ -1412,15 +1412,11 @@ export type NewThreadTarget = (
   /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
   project?: string;
   /**
-   * Text typed in the draft before it moved here, for an empty slot. The view
-   * puts it in the saved draft once (`takeDraftSeed`).
+   * The draft that moved here, or that **Work on this PR** (ADR-266) starts
+   * with. The view puts it in the slot once (`takeDraftSeed`): what a thread
+   * starts with is what the slot says, never this.
    */
-  carry?: string;
-  /**
-   * **Work on this PR** (ADR-266): put on the slot's saved draft in the same
-   * way. What the thread starts on is what that draft says, never this.
-   */
-  pull?: PullRequestStart;
+  carry?: CarriedDraft;
   /** The person asked for this draft: one that is in the slot goes to its stash. */
   aside?: true;
   /**
@@ -1563,10 +1559,7 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<
-    NewThreadTarget,
-    "places" | "project" | "carry" | "pull" | "group" | "groupSkipped"
-  > = {},
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group" | "groupSkipped"> = {},
 ): boolean {
   const rest = {
     machine: place.machine,
@@ -1575,7 +1568,6 @@ export function openNewThreadOn(
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
-    ...(extra.pull ? { pull: extra.pull } : {}),
   };
   const opened = openNewThread(
     place.workspace === undefined

@@ -8,6 +8,8 @@
  * text; nothing else about them reaches the agent.
  */
 import type { ThreadSummary } from "@/gen";
+import { installDraftFlushHandlers } from "@/lib/drafts";
+import { setFreeingSpares } from "@/lib/spareBytes";
 import type { ThreadLog } from "@/lib/store/projection";
 
 export type ThreadReference = {
@@ -241,32 +243,61 @@ export function parseReferences(raw: string | null): ComposerReference[] {
   }
 }
 
+function readStored(key: string): string | null {
+  try {
+    return storage()?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function readReferences(key: string): ComposerReference[] {
   const cached = memory.get(key);
   if (cached) return cached;
-  const stored = parseReferences(storage()?.getItem(key) ?? null);
+  const stored = parseReferences(readStored(key));
   const value = stored.length === 0 ? EMPTY : stored;
   memory.set(key, value);
   return value;
 }
 
-/** Keeps a draft's chips; false when they are in this page's memory alone. */
-export function writeReferences(key: string, references: readonly ComposerReference[]): boolean {
-  const value = references.length === 0 ? EMPTY : [...references];
-  memory.set(key, value);
-  let stored = value.length === 0;
+/** Lists storage did not take, tried again when the page is about to go. */
+const unstored = new Set<string>();
+
+function store(key: string, value: readonly ComposerReference[]): void {
+  unstored.delete(key);
   try {
-    const store = storage();
-    if (value.length === 0) store?.removeItem(key);
-    else if (store) {
-      store.setItem(key, JSON.stringify(value));
-      stored = true;
-    }
+    const place = storage();
+    if (value.length === 0) place?.removeItem(key);
+    else if (place) setFreeingSpares(place, key, JSON.stringify(value));
   } catch {
     // Storage full or blocked: the chips still hold for this session.
+    unstored.add(key);
   }
+}
+
+/** Keeps a draft's chips. */
+export function writeReferences(key: string, references: readonly ComposerReference[]): void {
+  const value = references.length === 0 ? EMPTY : [...references];
+  memory.set(key, value);
+  store(key, value);
   for (const listener of listeners.get(key) ?? []) listener();
-  return stored;
+}
+
+/** Whether a reload would find exactly `expected`. Writes what waits first. */
+export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
+  if (unstored.has(key)) store(key, readReferences(key));
+  const found = parseReferences(readStored(key));
+  return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
+}
+
+if (typeof window !== "undefined") {
+  installDraftFlushHandlers(
+    window,
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+    () => {
+      for (const key of [...unstored]) store(key, readReferences(key));
+    },
+  );
 }
 
 export function subscribeReferences(key: string, listener: Listener): () => void {
@@ -311,4 +342,5 @@ export function referenceMemorySizes(): { listeners: number; memory: number } {
 /** Test hook: forget what this module read. */
 export function resetReferenceMemory(): void {
   memory.clear();
+  unstored.clear();
 }

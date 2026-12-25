@@ -1,18 +1,27 @@
 /**
  * What a new-thread target no longer brings along: the group the person took
- * the draft out of (ADR-145), and the words and pull request the draft has
- * already taken over (ADR-266). A leaf module so the store can keep both when
+ * the draft out of (ADR-145), and the draft it brought, once the slot has
+ * taken it over (ADR-266). A leaf module so the store can keep both when
  * it copies a target (one it parks under a dialog) without importing
  * groups.ts, which imports the store.
  */
 import type { ThreadGroup } from "@/gen";
-import type { PullRequestStart } from "@/lib/pullStart";
+import type { ComposerReference } from "@/lib/composerReferences";
+import type { DraftChoices } from "@/lib/drafts";
+
+/** A draft as it goes to another slot. Files stay: an upload is one computer's. */
+export type CarriedDraft = DraftChoices & {
+  text: string;
+  references?: ComposerReference[];
+  /** How many files stay with the draft it was moved from. */
+  filesLeft?: number;
+};
 
 /**
  * What a target puts in its slot's saved draft, once. A draft that is there
  * already stays; with `aside` it goes to the stash first.
  */
-export type DraftSeed = { carry?: string; pull?: PullRequestStart; aside?: true };
+export type DraftSeed = { carry?: CarriedDraft; aside?: true };
 
 type GroupedDraft = DraftSeed & { group?: ThreadGroup; groupSkipped?: ThreadGroup };
 
@@ -42,7 +51,6 @@ export function takeDraftSeed(preset: DraftSeed): DraftSeed {
   taken.add(preset);
   return {
     ...(preset.carry ? { carry: preset.carry } : {}),
-    ...(preset.pull ? { pull: preset.pull } : {}),
     ...(preset.aside ? { aside: true } : {}),
   };
 }
@@ -56,7 +64,6 @@ export function copyDraft<T extends GroupedDraft>(preset: T, patch: Partial<T> =
   const copy = { ...preset, ...patch };
   if (taken.has(preset)) {
     delete copy.carry;
-    delete copy.pull;
     delete copy.aside;
   }
   if (!dropped.has(preset)) return copy;

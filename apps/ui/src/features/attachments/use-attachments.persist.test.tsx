@@ -226,7 +226,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       const file = new File([new Uint8Array(size)], name, { type: "text/plain" });
       const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
       waits[name] = false;
-      void hook.whenAttachmentKept(TRAY, key).then(() => {
+      void hook.whenAttachmentKept(key).then(() => {
         waits[name] = true;
       });
       return key;
@@ -247,39 +247,49 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(stored(TRAY)?.some((item) => item.blob?.id === ID)).toBe(true);
   });
 
-  it("keeps a source until a start in the background is answered", async () => {
+  it("keeps a source through every start until one is taken, or storage has the file", async () => {
     const hook = await load();
     daemon.commitAs = ID;
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
+    const settle = () => new Promise((resolve) => setTimeout(resolve));
+    const shared = async () => {
+      const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
+      const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      const done = vi.fn();
+      void hook.whenAttachmentKept(key).then(done);
+      await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+      return { key, done };
+    };
     try {
-      const start = async (end: (answered: (back: boolean) => void) => void) => {
-        const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
-        const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
-        const done = vi.fn();
-        void hook.whenAttachmentKept(TRAY, key).then(done);
-        await waitFor(() => expect(hook.committedAttachments(TRAY)).toHaveLength(1), SLOW);
-        const attachments = hook.committedAttachments(TRAY) ?? [];
-        const answered = hook.sendAttachmentsAway(TRAY, { keys: [key], attachments });
-        await new Promise((resolve) => setTimeout(resolve));
+      const { key, done } = await shared();
+      // Refused twice: the same item is back, and is waited for as before.
+      for (let start = 0; start < 2; start += 1) {
+        const files = hook.takeFiles(TRAY, [key]);
+        expect(hook.readTray(TRAY).keys).toEqual([]);
+        await settle();
         expect(done).not.toHaveBeenCalled();
-        end(answered);
-        await new Promise((resolve) => setTimeout(resolve));
-        return { done, attachments };
-      };
-      const sent = await start((answered) => answered(false));
-      expect(sent.done).toHaveBeenCalledOnce();
-
-      const refused = await start((answered) => {
-        hook.restoreAttachments(TRAY, sent.attachments);
-        answered(true);
-      });
-      expect(refused.done).not.toHaveBeenCalled();
+        files.unpack(TRAY);
+        expect(hook.readTray(TRAY).keys).toEqual([key]);
+        // It landed: a late answer takes nothing away.
+        files.safe();
+        await settle();
+        expect(done).not.toHaveBeenCalled();
+      }
       expect(hook.isTrayStored(TRAY)).toBe(false);
+      hook.takeFiles(TRAY, [key]).safe();
+      await settle();
+      expect(done).toHaveBeenCalledOnce();
+
+      const second = await shared();
+      hook.takeFiles(TRAY, [second.key]).unpack(TRAY);
       setItem.mockRestore();
-      expect(hook.isTrayStored(TRAY)).toBe(true);
-      await waitFor(() => expect(refused.done).toHaveBeenCalledOnce(), SLOW);
+      // The page is about to go, and storage takes it now.
+      window.dispatchEvent(new Event("pagehide"));
+      expect(stored(TRAY)?.map((item) => item.blob?.id)).toEqual([ID]);
+      await waitFor(() => expect(second.done).toHaveBeenCalledOnce(), SLOW);
+      hook.discardAttachmentDrafts(TRAY, [second.key]);
     } finally {
       setItem.mockRestore();
     }
@@ -380,7 +390,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     });
     await waitFor(() => expect(stored(TRAY)).toHaveLength(1), SLOW);
     act(() => {
-      latest?.clear();
+      hook.discardAttachmentDrafts(TRAY, latest?.tasks.map((task) => task.key) ?? []);
     });
     // No debounce: a reload right after the send must not bring it back.
     expect(stored(TRAY)).toBeNull();

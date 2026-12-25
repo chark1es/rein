@@ -85,6 +85,7 @@ describe("a new-thread draft's pull request (ADR-266)", () => {
 });
 
 describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
+  const SLOT = { scope: "new-thread", host: "host_a", target: "~/code" } as const;
   /** A storage that refuses writes while `full`. */
   function fillable() {
     const storage = memoryStorage();
@@ -99,7 +100,7 @@ describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
     const revision = store.writeNewThreadDraft("host_a", "~/code", text);
     if (!revision) throw new Error("no revision");
     const settled = vi.fn();
-    void store.newThreadDraftKept("host_a", "~/code", revision).then(settled);
+    void store.slots.kept(SLOT, revision).then(settled);
     return settled;
   }
   const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -149,7 +150,7 @@ describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
     const store = createDraftStore(storage);
     const settled = kept(store, "shared");
     const sent = store.readNewThreadDraftRevision("host_a", "~/code");
-    const answered = store.takeNewThreadDraftWaits("host_a", "~/code", sent);
+    const answered = store.slots.takeWaits(SLOT, sent);
     store.clearNewThreadDraftIfRevision("host_a", "~/code", sent);
     state.full = false;
     store.writeNewThreadDraft("host_a", "~/code", "the next task");
@@ -169,7 +170,7 @@ describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
     const first = kept(store, "first");
     const sent = store.readNewThreadDraftRevision("host_a", "~/code");
     const second = kept(store, "first\n\nsecond");
-    store.takeNewThreadDraftWaits("host_a", "~/code", sent)();
+    store.slots.takeWaits(SLOT, sent)();
     await tick();
     expect(first).toHaveBeenCalledOnce();
     expect(second).not.toHaveBeenCalled();
@@ -205,17 +206,43 @@ describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
     expect(settled).not.toHaveBeenCalled();
   });
 
-  it("knows whether a restart finds the text", () => {
+  it("knows whether a restart finds the words, the mode and the pull request as they are", () => {
     const { storage, state } = fillable();
     const store = createDraftStore(storage);
-    store.writeNewThreadDraft("host_a", "~/code", "words");
-    expect(store.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(false);
+    const draft = { text: "words", pickedMode: "plan" as const, pull: PULL };
+    store.slots.write(SLOT, draft);
+    expect(store.slots.isStored(SLOT, draft)).toBe(false);
     state.full = false;
-    expect(store.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(true);
-    expect(store.isNewThreadDraftStored("host_a", "~/code", "others")).toBe(false);
+    expect(store.slots.isStored(SLOT, draft)).toBe(true);
+    for (const other of [
+      { ...draft, text: "others" },
+      { ...draft, pickedMode: undefined },
+      { text: "words", pickedMode: "plan" as const },
+      { ...draft, pull: { ...PULL, headSha: "another" } },
+      { text: "" },
+    ]) {
+      expect(store.slots.isStored(SLOT, other as typeof draft)).toBe(false);
+    }
     const nowhere = createDraftStore(null);
-    nowhere.writeNewThreadDraft("host_a", "~/code", "words");
-    expect(nowhere.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(false);
+    nowhere.slots.write(SLOT, draft);
+    expect(nowhere.slots.isStored(SLOT, draft)).toBe(false);
+  });
+
+  it("does not take a missing pull request without words for a stored one", () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    expect(store.slots.isStored(SLOT, { text: "" })).toBe(true);
+    for (const draft of [
+      { text: "", pull: PULL },
+      { text: "", pickedMode: "plan" as const },
+    ]) {
+      state.full = true;
+      store.slots.write(SLOT, draft);
+      expect(store.slots.isStored(SLOT, draft)).toBe(false);
+      state.full = false;
+      expect(store.slots.isStored(SLOT, draft)).toBe(true);
+      expect(createDraftStore(storage).slots.read(SLOT)).toMatchObject(draft);
+    }
   });
 
   it("never settles when another tab's newer text took its place", async () => {

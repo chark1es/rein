@@ -115,7 +115,7 @@ async function place(share: Share, bridge: ShareInboxBridge): Promise<void> {
   parts.forEach((part, index) => {
     const key = keys[index];
     // Past the tray's limit, which its own toast says.
-    const kept = key === undefined ? Promise.resolve() : whenAttachmentKept(bound.trayKey, key);
+    const kept = key === undefined ? Promise.resolve() : whenAttachmentKept(key);
     // A failure leaves the copy with the shell, which offers it at the next start.
     void kept.then(part.done).catch(() => undefined);
   });

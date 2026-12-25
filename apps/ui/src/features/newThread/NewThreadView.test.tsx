@@ -35,7 +35,7 @@ const mock = vi.hoisted(() => {
         workspace?: string;
         chat?: boolean;
         auto?: true;
-        carry?: string;
+        carry?: unknown;
         aside?: true;
         machine?: string;
       } | null;
@@ -87,7 +87,6 @@ const mock = vi.hoisted(() => {
     onInputChange: () => undefined,
     remove: () => undefined,
     retry: () => undefined,
-    clear: () => undefined,
     restore: (_attachments: unknown[]) => undefined,
     /** What Start captures and confirms; null when the check found a file gone. */
     prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
@@ -96,7 +95,12 @@ const mock = vi.hoisted(() => {
   return {
     submissionOf,
     /** The front computer's client: one object, as the store keeps it. */
-    client: { request, prActions: true },
+    client: {
+      request,
+      prActions: true,
+      onBinary: () => () => undefined,
+      onStatus: () => () => undefined,
+    },
     /** The store's subscribers (window capture's chooser wait). */
     storeListeners: new Set<() => void>(),
     addAttachmentFiles: vi.fn((_tray: string, files: readonly File[], _client: unknown) =>
@@ -127,9 +131,8 @@ const mock = vi.hoisted(() => {
     height: 900,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
-    /** Every tray matcher the draft asked to clear. */
-    clearedTrays: [] as ((key: string) => boolean)[],
-    /** Every tray and file ids a finished start took its files out of. */
+    realTrays: false,
+    /** Every tray and file ids a draft's files were taken out of. */
     discarded: [] as { key: string; keys: readonly string[] }[],
   };
 });
@@ -237,26 +240,38 @@ vi.mock("@/features/voice/DictationButton", () => ({
   ),
 }));
 
-vi.mock("@/features/attachments/use-attachments", () => ({
-  // One tray stands in for all of them; it remembers which key it is showing.
-  useAttachmentDrafts: (key: string) => {
-    mock.trayKey = key;
-    return mock.attachments;
-  },
-  clearAttachmentDrafts: (match: (key: string) => boolean) => {
-    mock.clearedTrays.push(match);
-    if (match(mock.trayKey)) mock.attachments.clear();
-  },
-  discardAttachmentDrafts: (key: string, keys: readonly string[]) => {
-    mock.discarded.push({ key, keys });
-  },
-  sendAttachmentsAway: () => () => undefined,
-  committedAttachments: () => mock.attachments.attachments,
-  restoreAttachments: () => undefined,
-  isTrayStored: () => true,
-  useAttachShortcut: () => undefined,
-  addAttachmentFiles: mock.addAttachmentFiles,
-}));
+vi.mock("@/features/attachments/use-attachments", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/features/attachments/use-attachments")>();
+  const tray = {
+    // One tray stands in for all of them; it remembers which key it is showing.
+    useAttachmentDrafts: (key: string) => {
+      mock.trayKey = key;
+      return mock.attachments;
+    },
+    readTray: () => mock.submissionOf(mock.attachments.attachments),
+    takeFiles: (key: string, keys: readonly string[]) => {
+      mock.discarded.push({ key, keys });
+      return { unpack: () => undefined, safe: () => undefined };
+    },
+    restoreAttachments: () => undefined,
+    isTrayStored: () => true,
+    useAttachShortcut: () => undefined,
+    addAttachmentFiles: mock.addAttachmentFiles,
+    whenAttachmentKept: () => Promise.resolve(),
+  };
+  // The tests of whole drafts use the real trays.
+  return Object.fromEntries(
+    Object.entries(tray).map(([name, stand]) => [
+      name,
+      (...args: never[]) =>
+        (
+          (mock.realTrays ? real[name as keyof typeof real] : stand) as (
+            ...args: never[]
+          ) => unknown
+        )(...args),
+    ]),
+  );
+});
 
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { handleCaptureEvent, resetCaptureFlow } from "@/features/capture/flow";
@@ -265,6 +280,13 @@ import {
   registerCaptureSlot,
   resetCaptureSlots,
 } from "@/features/capture/target";
+import {
+  isDraftStored,
+  newThreadSlot,
+  putDraft,
+  readSlot,
+  takeDraft,
+} from "@/features/drafts/slot";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
 import {
@@ -290,7 +312,16 @@ import {
 } from "@/lib/drafts";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
-import { MAX_STASHES, parseStashes, pushStash, readStashes, stashKey } from "@/lib/promptStash";
+import {
+  type Draft,
+  MAX_STASHES,
+  parseStashes,
+  pushStash,
+  readStashes,
+  resetStashMemory,
+  stashKey,
+} from "@/lib/promptStash";
+import type { PullRequestStart } from "@/lib/pullStart";
 import { installPopupStubs } from "@/test/popups";
 import { chooserOpened, reportChooser } from "./chooserOutcome";
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
@@ -536,13 +567,11 @@ describe("NewThreadView drafts", () => {
     mock.startIds = true;
     mock.startCounter = 0;
     mock.running.clear();
-    mock.attachments.clear = () => undefined;
     mock.attachments.attachments = [];
     mock.attachments.prepareSubmit = async () => mock.submissionOf(mock.attachments.attachments);
     mock.attachments.blockedReason = null;
     mock.attachments.failed = false;
     mock.discarded = [];
-    mock.clearedTrays = [];
     mock.startError = { code: "conflict", message: "refused", hint: null };
     mock.closeNewThread.mockReset();
     mock.openNewThread.mockReset();
@@ -1369,7 +1398,7 @@ describe("NewThreadView drafts", () => {
       });
     });
 
-    it("keeps the destination pick when a full stash forces an append in another folder", async () => {
+    it("leaves another folder's newer draft and its pick alone when a full stash gets the refused one", async () => {
       const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
       for (let index = 0; index < MAX_STASHES; index += 1) {
         pushStash(key, { text: `kept ${index}`, attachments: [], references: [], at: index });
@@ -1393,8 +1422,13 @@ describe("NewThreadView drafts", () => {
       });
       await act(async () => finish(false));
       expect(readNewThreadDraftEntry("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toMatchObject({
-        text: "second task\n\nfirst task",
+        text: "second task",
         pickedMode: "plan",
+      });
+      expect(readStashes(key)).toHaveLength(MAX_STASHES + 1);
+      expect(readStashes(key).at(-1)).toMatchObject({
+        text: "first task",
+        pickedMode: "approval_required",
       });
     });
 
@@ -1416,7 +1450,11 @@ describe("NewThreadView drafts", () => {
       const moveTo = (hostId: string) => {
         mock.state.hosts = { [hostId]: host(hostId, hostId) };
         mock.state.localHostId = hostId;
-        mock.state.ui.newThreadPreset = { host: hostId, workspace: "/api", carry: "read first" };
+        mock.state.ui.newThreadPreset = {
+          host: hostId,
+          workspace: "/api",
+          carry: { text: "read first", pickedMode: "approval_required" },
+        };
         view.rerender(<NewThreadView />);
       };
       moveTo("host_b");
@@ -1985,8 +2023,6 @@ describe("NewThreadView drafts", () => {
           finish = resolve;
         }),
     );
-    const clear = vi.fn();
-    mock.attachments.clear = clear;
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
 
@@ -2006,7 +2042,6 @@ describe("NewThreadView drafts", () => {
     await waitFor(() =>
       expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(""),
     );
-    expect(clear).not.toHaveBeenCalled();
     // Only the tray the start came from is touched.
     expect(mock.discarded.map((entry) => entry.key)).toEqual([startedTray]);
   });
@@ -2028,8 +2063,6 @@ describe("NewThreadView drafts", () => {
       local_path: "",
     };
     mock.attachments.attachments = [sent];
-    const clear = vi.fn();
-    mock.attachments.clear = clear;
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
 
@@ -2047,7 +2080,6 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.discarded).toHaveLength(1));
     // The chip it sent, by its own item id; the one pasted later stays.
     expect(mock.discarded[0]).toEqual({ key: mock.trayKey, keys: ["att-0"] });
-    expect(clear).not.toHaveBeenCalled();
   });
 
   it("does not start when the check finds an attached file gone", async () => {
@@ -2691,7 +2723,11 @@ describe("NewThreadView drafts", () => {
       headSha: "abc1234",
       title: "Fix the widget",
     };
-    const preset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE, pull };
+    const preset = {
+      host: "host_a",
+      workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+      carry: { text: "", pull },
+    };
     mock.state.ui.newThreadPreset = preset;
 
     render(<NewThreadView />);
@@ -2750,8 +2786,7 @@ describe("NewThreadView drafts", () => {
       mock.state.ui.newThreadPreset = {
         host: "host_a",
         workspace: folder,
-        carry: "Look at this pull request.",
-        pull,
+        carry: { text: "Look at this pull request.", pull },
       } as never;
       await show();
       expect(note()).toBeTruthy();
@@ -2860,13 +2895,13 @@ describe("NewThreadView drafts", () => {
       const key = stashKey("new-thread", "host_a", folder);
       const mine = "My own instructions for 7.";
       /** Presses **Work on this PR** on #8, or moves a draft about it here. */
-      const bring = async (patch: Record<string, unknown> = {}) => {
+      const bring = async (patch: { aside?: true; pull?: PullRequestStart | undefined } = {}) => {
+        const { aside, ...rest } = patch;
         mock.state.ui.newThreadPreset = {
           host: "host_a",
           workspace: folder,
-          carry: "Look at 8.",
-          pull: other,
-          ...patch,
+          carry: { text: "Look at 8.", pull: other, ...rest },
+          ...(aside ? { aside } : {}),
         } as never;
         await show();
       };
@@ -2941,7 +2976,7 @@ describe("NewThreadView drafts", () => {
 
       it("stashes a refused start when the draft is for another one by then", async () => {
         const preset = { host: "host_a", workspace: folder };
-        mock.state.ui.newThreadPreset = { ...preset, carry: "Look at 7.", pull } as never;
+        mock.state.ui.newThreadPreset = { ...preset, carry: { text: "Look at 7.", pull } } as never;
         const view = render(<NewThreadView />);
         await waitFor(() => expect(textarea().value).toBe("Look at 7."));
         let finish: (started: boolean) => void = () => undefined;
@@ -2953,7 +2988,11 @@ describe("NewThreadView drafts", () => {
         );
         fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
         await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
-        mock.state.ui.newThreadPreset = { ...preset, pull: other, aside: true } as never;
+        mock.state.ui.newThreadPreset = {
+          ...preset,
+          carry: { text: "", pull: other },
+          aside: true,
+        } as never;
         view.rerender(<NewThreadView />);
         expect(stored()).toMatchObject({ text: "", pull: other });
         await act(async () => finish(false));
@@ -2981,8 +3020,7 @@ describe("NewThreadView drafts", () => {
       mock.state.ui.newThreadPreset = {
         host: "host_a",
         workspace: folder,
-        carry: "Look at this pull request.",
-        pull,
+        carry: { text: "Look at this pull request.", pull },
       } as never;
       const view = render(<NewThreadView />);
       expect(note()).toBeNull();
@@ -3861,37 +3899,23 @@ describe("NewThreadView drafts", () => {
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(mock.closeNewThread).not.toHaveBeenCalled();
-    mock.clearedTrays = [];
     // Another daemon: its host replaces this one.
     mock.state.hosts = { host_b: host("host_b", "orion") };
     mock.state.localHostId = "host_b";
     view.rerender(<NewThreadView />);
     await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
-    // The old host's draft keeps its attachments, like its text: nothing is
-    // cleared, so they come back when the draft is opened on that host.
-    expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_a", "/tmp/api")))).toBe(
-      false,
-    );
-    expect(mock.clearedTrays).toHaveLength(0);
+    // The old host's draft keeps its attachments, like its text: they come
+    // back when the draft is opened on that host.
+    expect(mock.discarded).toEqual([]);
   });
 
   it("keeps its uploads when the shell unmounts it (Back, navigating)", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
-    const clear = vi.fn();
-    const before = mock.attachments.clear;
-    mock.attachments.clear = clear;
-    try {
-      const view = render(<NewThreadView />);
-      await waitFor(() => expect(textarea().disabled).toBe(false));
-      clear.mockClear();
-      mock.clearedTrays = [];
-      view.unmount();
-      expect(clear).not.toHaveBeenCalled();
-      expect(mock.clearedTrays).toHaveLength(0);
-    } finally {
-      mock.attachments.clear = before;
-    }
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    view.unmount();
+    expect(mock.discarded).toEqual([]);
   });
 
   it("keeps the start screen's draft when the person picks another host", async () => {
@@ -4210,7 +4234,7 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("first task");
     });
 
-    it("puts a refused background start's chips back once each", async () => {
+    it("puts a refused background start's chips back, and mixes none with a chip added since", async () => {
       resetReferenceMemory();
       const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
       const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
@@ -4227,11 +4251,21 @@ describe("NewThreadView drafts", () => {
       fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(readReferences(key)).toEqual([]));
-      // The same thread is referenced again while the start runs.
-      act(() => writeReferences(key, [chip]));
       await act(async () => finish(false));
-      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(textarea().value).toBe("first task");
       expect(readReferences(key)).toEqual([chip]);
+
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      // The next task has a chip already while this one runs.
+      const next = { ...chip, threadId: "thr_b", title: "Beta" };
+      act(() => writeReferences(key, [next]));
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("");
+      expect(readReferences(key)).toEqual([next]);
+      expect(
+        readStashes(stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE)),
+      ).toMatchObject([{ text: "first task", references: [chip] }]);
     });
 
     it("starts with the chips there when the file check ends, not the ones the press rendered", async () => {
@@ -4269,7 +4303,7 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(readReferences(key)).toEqual([]));
     });
 
-    it("shows a refused recalled background start under the draft when the stash is full", async () => {
+    it("stashes a refused recalled background start beside the draft, in a full list too", async () => {
       earlierPrompt();
       const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
       for (let index = 0; index < MAX_STASHES; index += 1) {
@@ -4290,15 +4324,16 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(textarea().value).toBe("half-written idea"));
       await act(async () => finish(false));
-      // What the toast promises is what the box shows.
-      expect(textarea().value).toBe("half-written idea\n\nrun the tests");
+      expect(textarea().value).toBe("half-written idea");
       flushDrafts();
-      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
-        "half-written idea\n\nrun the tests",
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
+      expect(readStashes(key).at(-1)).toMatchObject({ text: "run the tests" });
+      expect(mock.pushToast).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: expect.stringContaining("in this draft's stash") }),
       );
     });
 
-    it("closes a recall opened while a refused background start lands under a full stash", async () => {
+    it("keeps a recall opened while a refused background start lands in a full stash", async () => {
       earlierPrompt();
       const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
       for (let index = 0; index < MAX_STASHES; index += 1) {
@@ -4320,13 +4355,10 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("run the tests");
 
       await act(async () => finish(false));
-      expect(textarea().value).toBe("next idea\n\nfirst task");
-      // Typing now edits the merged draft, never a recall that replaces it.
-      fireEvent.change(textarea(), { target: { value: "next idea\n\nfirst task, again" } });
+      expect(textarea().value).toBe("run the tests");
       flushDrafts();
-      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
-        "next idea\n\nfirst task, again",
-      );
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("next idea");
+      expect(readStashes(key).at(-1)).toMatchObject({ text: "first task" });
     });
 
     it("attaches files dropped on the draft", async () => {
@@ -4378,10 +4410,8 @@ describe("NewThreadView drafts", () => {
       const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
       writeReferences(refsKey, [chip]);
       const file = { id: "blob_draft", name: "draft.png", mime: "image/png", size: 4 };
-      const before = { files: mock.attachments.attachments, clear: mock.attachments.clear };
-      const clear = vi.fn();
+      const before = mock.attachments.attachments;
       mock.attachments.attachments = [file];
-      mock.attachments.clear = clear;
       try {
         await ready();
         fireEvent.change(textarea(), { target: { value: "half-written idea" } });
@@ -4390,15 +4420,14 @@ describe("NewThreadView drafts", () => {
         fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
 
         expect(textarea().value).toBe("half-written idea");
-        expect(clear).not.toHaveBeenCalled();
+        expect(mock.discarded).toEqual([]);
         expect(readReferences(refsKey)).toEqual([chip]);
         const [stashed] = readStashes(
           stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE),
         );
         expect(stashed).toMatchObject({ text: "run the tests", attachments: [], references: [] });
       } finally {
-        mock.attachments.attachments = before.files;
-        mock.attachments.clear = before.clear;
+        mock.attachments.attachments = before;
       }
     });
 
@@ -4456,6 +4485,262 @@ describe("NewThreadView drafts", () => {
       expect(requestComposerPicker("branch")).toBe(false);
     });
   });
+  /** Beside `features/drafts/slot.test.ts`: the same contents, through the view. */
+  describe("a whole draft on every path (ADR-270)", () => {
+    const folder = DEFAULT_NEW_THREAD_WORKSPACE;
+    const here = newThreadSlot("host_a", folder);
+    const key = stashKey("new-thread", "host_a", folder);
+    const pr = (number: number, headSha = `head${number}`) => ({
+      repo: {
+        forge: "github" as const,
+        base_url: "https://github.com",
+        owner: "acme",
+        repo: "widget",
+      },
+      number,
+      headSha,
+      title: `Pull ${number}`,
+    });
+    const file = (id: string) => ({
+      id: id.repeat(64),
+      name: `${id}.png`,
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    });
+    const chip = (id: string) => ({ kind: "thread" as const, threadId: id, host: "h", title: id });
+    const nothing: Draft = { text: "", attachments: [], references: [] };
+    const contents: Record<string, Draft> = {
+      "text only": { ...nothing, text: "words" },
+      "a pull request only": { ...nothing, pull: pr(7) },
+      "a file only": { ...nothing, attachments: [file("a")], pickedMode: "plan" },
+      "a chip only": { ...nothing, references: [chip("thr_a")] },
+      everything: {
+        text: "words",
+        pickedMode: "plan",
+        pull: pr(7),
+        attachments: [file("a")],
+        references: [chip("thr_a")],
+      },
+    };
+    const all = Object.entries(contents);
+    /** A pull request alone starts nothing. */
+    const startable = all.filter(([what]) => what !== "a pull request only");
+    const state = { full: false };
+    let quota: { mockRestore: () => void };
+    let answers: ((started: boolean) => void)[] = [];
+    const draft = () => readSlot(here).draft;
+    const stashed = () => readStashes(key).map(({ at: _at, receipt: _receipt, ...rest }) => rest);
+    const toasts = () => mock.pushToast.mock.calls.map(([toast]) => toast.title as string);
+    const show = async () => {
+      cleanup();
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+    };
+    const background = async () => {
+      const before = mock.createThread.mock.calls.length;
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(before + 1));
+    };
+    const answer = (started: boolean) => act(async () => answers.shift()?.(started));
+    const bring = async (carry: object, aside?: true) => {
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: folder,
+        carry,
+        ...(aside ? { aside } : {}),
+      };
+      await show();
+    };
+    const chord = () => act(async () => pressStash());
+    const pressStash = () =>
+      void fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+
+    beforeEach(() => {
+      mock.realTrays = true;
+      resetStashMemory();
+      resetReferenceMemory();
+      takeDraft(here, readSlot(here)).receipt.safe();
+      mock.client.prActions = true;
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.projects = [{ host: "host_a", path: folder, git: true }];
+      answers = [];
+      mock.createThread.mockImplementation(
+        () => new Promise((resolve) => void answers.push(resolve)),
+      );
+      state.full = false;
+      const setItem = Storage.prototype.setItem;
+      quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        name: string,
+        value: string,
+      ) {
+        if (state.full) throw new DOMException("full", "QuotaExceededError");
+        setItem.call(this, name, value);
+      });
+    });
+    afterEach(() => {
+      quota.mockRestore();
+      cleanup();
+      takeDraft(here, readSlot(here)).receipt.safe();
+      mock.realTrays = false;
+    });
+
+    it.each(startable)("%s: is there again after each refused start", async (_what, mine) => {
+      putDraft(here, mine);
+      await show();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await answer(false);
+      expect(draft()).toEqual(mine);
+      for (let start = 0; start < 2; start += 1) {
+        await background();
+        await answer(false);
+        expect(draft()).toEqual(mine);
+        expect(textarea().value).toBe(mine.text);
+      }
+      expect(isDraftStored(here, mine)).toBe(true);
+      await background();
+      await answer(true);
+      // The next task starts where this one did.
+      expect(draft()).toEqual({ ...nothing, ...(mine.pull ? { pull: mine.pull } : {}) });
+      const [first, , , last] = mock.createThread.mock.calls.map(([input]) => input);
+      for (const part of ["prompt", "pull", "attachments", "runtimeMode"]) {
+        expect(last?.[part], part).toEqual(first?.[part]);
+      }
+    });
+
+    it.each(startable)("%s: a refused start and a newer draft stay two", async (_what, mine) => {
+      for (const full of [false, true]) {
+        mock.pushToast.mockClear();
+        putDraft(here, mine);
+        await show();
+        await background();
+        // A local task now: the pull request it started on is taken out.
+        takeDraft(here, readSlot(here)).receipt.safe();
+        await show();
+        fireEvent.change(textarea(), { target: { value: "a newer task" } });
+        flushDrafts();
+        state.full = full;
+        await answer(false);
+        const newer = { ...nothing, text: "a newer task" };
+        expect(draft()).toEqual(newer);
+        expect(stashed()).toEqual([mine]);
+        expect(toasts().at(-1)).toContain("in this draft's stash");
+        await answer(true);
+        await background();
+        expect(mock.createThread.mock.lastCall?.[0]).not.toHaveProperty("pull");
+        await answer(true);
+        await chord();
+        expect(draft()).toEqual(mine);
+        state.full = false;
+        takeDraft(here, readSlot(here)).receipt.safe();
+      }
+    });
+
+    it("does not give a refused start's words to the same pull request's newer commit", async () => {
+      putDraft(here, contents.everything as Draft);
+      await show();
+      await background();
+      await bring({ text: "", pull: pr(7, "newer") }, true);
+      const newer = { ...nothing, pull: pr(7, "newer") };
+      expect(draft()).toEqual(newer);
+      state.full = true;
+      await answer(false);
+      expect(draft()).toEqual(newer);
+      expect(stashed()).toEqual([contents.everything]);
+    });
+
+    it.each(all)(
+      "%s: Work on this PR puts it in the stash, or changes nothing",
+      async (_, mine) => {
+        const next = { text: "Look at 8.", pull: pr(8) };
+        putDraft(here, mine);
+        expect(isDraftStored(here, mine)).toBe(true);
+        state.full = true;
+        await bring(next, true);
+        expect(draft()).toEqual(mine);
+        expect(toasts()).toEqual([expect.stringContaining("couldn't be stashed")]);
+        state.full = false;
+        await bring(next, true);
+        expect(draft()).toEqual({ ...nothing, ...next });
+        expect(stashed()).toEqual([mine]);
+      },
+    );
+
+    it.each(all)("%s: a draft that moves here leaves it alone", async (_what, mine) => {
+      putDraft(here, mine);
+      await bring({ text: "Look at 8.", pull: pr(8), filesLeft: 1 });
+      expect(draft()).toEqual(mine);
+      expect(stashed()).toEqual([]);
+      expect(toasts()).toEqual([expect.stringContaining("yours stayed on the other")]);
+      if (mine.pull && !mine.text) return;
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const sent = mock.createThread.mock.calls[0]?.[0];
+      expect(sent?.pull).toEqual(mine.pull);
+      expect(sent?.attachments).toEqual(mine.attachments);
+      expect(sent?.prompt).not.toContain("Look at 8.");
+      await answer(false);
+    });
+
+    it.each(all)("%s: moves here but for its files, and says so", async (_what, mine) => {
+      const { attachments, ...rest } = mine;
+      await bring({ ...rest, filesLeft: attachments.length });
+      expect(draft()).toEqual({ ...rest, attachments: [] });
+      const told = attachments.length > 0 ? [expect.stringContaining("Files don't move")] : [];
+      expect(toasts()).toEqual(told);
+    });
+
+    it.each(all)("%s: is stashed and comes back, also into a full storage", async (_what, mine) => {
+      putDraft(here, mine);
+      await show();
+      await chord();
+      expect(draft()).toEqual(nothing);
+      expect(stashed()).toEqual([mine]);
+      state.full = true;
+      await chord();
+      expect(draft()).toEqual(mine);
+      // A restart has it from the stash, the only place that is stored.
+      expect(parseStashes(window.localStorage.getItem(key))).toMatchObject([mine]);
+    });
+
+    it("sends a start saved before a reload, and takes its chips out of the draft too", async () => {
+      const mine = contents.everything as Draft;
+      putDraft(here, mine);
+      await show();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const saved = readPendingDraftStart("host_a", folder);
+      await answer(false);
+      if (saved) writePendingDraftStart(saved);
+      await show();
+      fireEvent.click(await screen.findByRole("button", { name: "Check on the earlier start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      await answer(true);
+      expect(draft()).toEqual(nothing);
+    });
+
+    it("replaces the button's own untouched prompt, and leaves one that is starting", async () => {
+      const prompt = "Look at this pull request.";
+      await bring({ text: prompt, pull: pr(7) }, true);
+      await bring({ text: prompt, pull: pr(8) }, true);
+      await bring({ text: prompt, pull: pr(8, "newer") }, true);
+      expect(draft()).toEqual({ ...nothing, text: prompt, pull: pr(8, "newer") });
+      expect(stashed()).toEqual([]);
+      expect(toasts()).toEqual([]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await bring({ text: prompt, pull: pr(9) }, true);
+      expect(draft().pull).toEqual(pr(8, "newer"));
+      expect(stashed()).toEqual([]);
+      expect(toasts()).toEqual([expect.stringContaining("still starting")]);
+      await answer(true);
+    });
+  });
+
   describe("a window capture with no draft on screen (ADR-154)", () => {
     /** Tells the store's subscribers that the state changed. */
     const changed = () => {
@@ -4661,25 +4946,34 @@ describe("NewThreadView drafts", () => {
         expect(afterAKill()).toEqual(["a note"]);
       });
 
-      it("wait on below newer text, and are given up when the stash takes them", async () => {
-        const start = async (after: () => void) => {
-          background();
-          await waitFor(() => expect(mock.createThread).toHaveBeenCalled());
-          fireEvent.change(textarea(), { target: { value: "newer" } });
-          after();
-          await act(async () => answer(false));
-          await settle();
-        };
-        await start(() => undefined);
-        expect(textarea().value).toBe("newer\n\na note");
+      it("wait on in a stash that storage does not take, and are given up when it does", async () => {
+        background();
+        await waitFor(() => expect(mock.createThread).toHaveBeenCalled());
+        fireEvent.change(textarea(), { target: { value: "newer" } });
+        await act(async () => answer(false));
+        await settle();
+        expect(textarea().value).toBe("newer");
+        expect(readStashes(key)).toMatchObject([{ text: "a note" }]);
+        expect(mock.pushToast).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            title: expect.stringContaining("in this draft's stash"),
+            description: expect.stringContaining("full or blocked"),
+          }),
+        );
         expect(done).not.toHaveBeenCalled();
-        mock.createThread.mockClear();
-        await start(() => {
-          state.full = false;
-        });
-        expect(done).toHaveBeenCalledOnce();
         flushDrafts();
-        expect(afterAKill()).toEqual(["newer", "newer\n\na note"]);
+        expect(afterAKill()).toEqual(["newer"]);
+        // Brought back into the box, they are as unsaved as before.
+        fireEvent.change(textarea(), { target: { value: "" } });
+        stash();
+        expect(textarea().value).toBe("a note");
+        await settle();
+        expect(done).not.toHaveBeenCalled();
+        state.full = false;
+        flushDrafts();
+        await settle();
+        expect(done).toHaveBeenCalledOnce();
+        expect(afterAKill()).toEqual(["a note"]);
       });
 
       it("are given up by the person who empties the box", async () => {

@@ -31,6 +31,20 @@ function submit(session: NewThreadDraftSession, folder: string): NewThreadDraftS
   return submission;
 }
 
+/** What a start that worked does to the words it sent (`features/drafts/slot.ts`). */
+function clearSubmitted(
+  store: ReturnType<typeof createDraftStore>,
+  session: NewThreadDraftSession,
+  { host, slotWorkspace, revision }: NewThreadDraftSubmission,
+): boolean {
+  const cleared = store.slots.clearIfRevision(
+    { scope: "new-thread", host, target: slotWorkspace },
+    revision,
+  );
+  session.reloadSlot();
+  return cleared;
+}
+
 describe("NewThreadDraftSession", () => {
   it("keeps a pick with saved text on its own computer and clears it on send", () => {
     const storage = memoryStorage();
@@ -40,11 +54,12 @@ describe("NewThreadDraftSession", () => {
     first.pickMode("approval_required");
     first.setText("review");
     store.flush();
-    const next = new NewThreadDraftSession(makeStore(storage));
+    const reopened = makeStore(storage);
+    const next = new NewThreadDraftSession(reopened);
     expect(next.adoptHost("host_a").pickedMode).toBe("approval_required");
     expect(next.selectHost("host_b").pickedMode).toBeUndefined();
     expect(next.selectHost("host_a").pickedMode).toBe("approval_required");
-    expect(next.clearSubmitted(submit(next, DEFAULT_NEW_THREAD_WORKSPACE))).toBe(true);
+    expect(clearSubmitted(reopened, next, submit(next, DEFAULT_NEW_THREAD_WORKSPACE))).toBe(true);
     expect(next.snapshot().pickedMode).toBeUndefined();
   });
 
@@ -269,7 +284,9 @@ describe("NewThreadDraftSession", () => {
     session.setText("start me");
     store.flush();
 
-    expect(session.clearSubmitted(submit(session, DEFAULT_NEW_THREAD_WORKSPACE))).toBe(true);
+    expect(clearSubmitted(store, session, submit(session, DEFAULT_NEW_THREAD_WORKSPACE))).toBe(
+      true,
+    );
 
     expect(session.snapshot().text).toBe("");
     expect(store.readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("");
@@ -285,7 +302,7 @@ describe("NewThreadDraftSession", () => {
     store.writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "newer from another tab");
     store.flush();
 
-    expect(session.clearSubmitted(submission)).toBe(false);
+    expect(clearSubmitted(store, session, submission)).toBe(false);
   });
 
   it("re-reads the visible slot when another writer changed it", () => {
@@ -320,7 +337,7 @@ describe("NewThreadDraftSession", () => {
     // Start does not swap the box to the other folder's draft.
     expect(session.snapshot().text).toBe("default work");
 
-    session.clearSubmitted(submission);
+    clearSubmitted(store, session, submission);
 
     expect(store.readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("");
     expect(store.readNewThreadDraft("host_a", "~/code/api")).toBe("");
@@ -336,7 +353,7 @@ describe("NewThreadDraftSession", () => {
     store.writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "newer from another tab");
     store.flush();
 
-    session.clearSubmitted(submission);
+    clearSubmitted(store, session, submission);
 
     expect(store.readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
       "newer from another tab",
@@ -355,7 +372,7 @@ describe("NewThreadDraftSession", () => {
     session.commitWorkspace("~/code/web");
     session.setText("web work");
     store.flush();
-    session.clearSubmitted(submission);
+    clearSubmitted(store, session, submission);
 
     expect(store.readNewThreadDraft("host_a", "~/code/api")).toBe("");
     expect(store.readNewThreadDraft("host_a", "~/code/web")).toBe("web work");

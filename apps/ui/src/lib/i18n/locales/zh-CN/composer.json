@@ -269,7 +269,8 @@
     "restoreTitle": "取回暂存的提示",
     "stashedCount": "已暂存 · {{count, number}}",
     "full": "这里已暂存 {{count, number}} 条提示。请先取回一条，再暂存新的。",
-    "failed": "无法暂存这条提示，它仍留在输入框中。"
+    "failed": "无法暂存这条提示，它仍留在输入框中。",
+    "held": "此设备的存储已满或不可用，因此关闭或重新加载 rein 后它就会丢失。"
   },
   "dictation": {
     "start": "语音输入",

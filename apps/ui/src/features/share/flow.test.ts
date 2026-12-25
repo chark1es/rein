@@ -21,7 +21,7 @@ const tray = vi.hoisted(() => ({
     files.slice(0, world.room).map((file) => file.name),
   ),
   whenAttachmentKept: vi.fn(
-    (_tray: string, key: string) =>
+    (key: string) =>
       new Promise<void>((resolve) => {
         world.keep.set(key, resolve);
       }),

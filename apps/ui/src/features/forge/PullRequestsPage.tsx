@@ -1644,8 +1644,10 @@ function PrDetail({
     if (!pr || !seen || !startIn) return;
     openNewThread({
       ...startIn,
-      carry: t("start.prompt"),
-      pull: { repo, number, headSha: seen, title: pr.summary.title },
+      carry: {
+        text: t("start.prompt"),
+        pull: { repo, number, headSha: seen, title: pr.summary.title },
+      },
       aside: true,
     });
   };

@@ -217,6 +217,15 @@ vi.mock("@/lib/store/appStore", () => ({
 
 vi.mock("@/features/attachments/use-attachments", () => ({
   useAttachmentDrafts: (tray: string) => mock.attachments(tray),
+  readTray: () => {
+    const files = mock.restoredAttachments;
+    return { keys: files.map((_, index) => `att-${index}`), attachments: [...files] };
+  },
+  takeFiles: (_tray: string, keys: string[]) => {
+    if (keys.length > 0) mock.clearTray();
+    return { unpack: () => undefined, safe: () => undefined };
+  },
+  restoreAttachments: (_tray: string, files: never[]) => mock.restoreAttachments(files),
   isTrayStored: () => true,
   useAttachShortcut: () => undefined,
 }));
