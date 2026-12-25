@@ -495,15 +495,19 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   When the child finishes or fails, the branch is kept so the parent can merge
   or inspect it, and the worktree is removed only if nothing in it can be lost.
   A worktree with uncommitted changes stays where it is, and so does one with
-  commits on no branch or an unfinished git operation, one git cannot read or
-  refuses to remove, and one that work the child started may still be using.
+  commits on no branch or an unfinished git operation, one with another repository
+  in it (a clone in an ignored folder, a submodule that was checked out), one git
+  cannot read or refuses to remove, and one that work the child started may still
+  be using.
   The child's result then says where the worktree is, which branch it is on now and
   why it was kept. When rein cannot confirm that the folder is the child's checkout,
-  the result says that instead, and lists no changed files. A
+  the result says that instead, and lists no changed files unless it is on the
+  child's branch. A
   follow-up works there again, and **Settings → Worktrees** lists it as orphaned,
   to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,
-  they delete the worktree and its branch, unless something still runs there.
+  they delete the worktree and its branch, unless something still runs there or
+  another repository is in it.
   A Stop or a cancel ends the wait for the child's background work, not always
   the work itself, so rein looks at what really runs: tasks the harness reports,
   whether the child marked them or not, commands left running, open terminals,
@@ -827,6 +831,13 @@ selection does no filesystem work at all.
 
 **Clearing rules.**
 
+- A row names one checkout, not just a path. Its `identity` is opaque and differs
+  for any two git registrations, also two at one path that rein marked neither of.
+  A skip carries it too. A client sends back the ones it showed as `seen`; a path
+  that another registration has by then is skipped (`may not be the worktree you
+  were shown…`, not forceable), before the clear starts, in prepare and right
+  before the removal. With `force`, a path that is not in `seen` is skipped the
+  same way, so an older client has to reload.
 - Active worktrees are never removed, even with `force`. Each target is handled
   in a fixed order: a blocking preflight (repository and main-worktree checks, a
   nested worktree, dirtiness, whether the checkout is still on its listed
@@ -863,7 +874,9 @@ selection does no filesystem work at all.
   it after the verification would put an async wait in front of the destructive
   call. And the nested-checkout scan is not re-run here for a checkout whose
   state did not flip: a whole tree walk would widen the window between the
-  activity check and the removal; it runs in prepare and on a state flip only. The live re-check collects every candidate —
+  activity check and the removal; it runs in prepare and on a state flip only.
+  Without `force`, ADR-264's check before every removal walks the folder once
+  more, after it was moved aside. The live re-check collects every candidate —
   the accessors the listing named, the accesses recorded for the path in the
   store, and every current thread (children and snoozed included) whose
   workspace is the entry or inside it — and then checks activity once, at the

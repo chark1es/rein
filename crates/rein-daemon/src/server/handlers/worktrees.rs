@@ -72,9 +72,12 @@ pub(in crate::server) async fn handle_deferred(
         ClientRequest::ListWorktrees => Ok(ResponseBody::Worktrees {
             worktrees: state.worktrees.list().await,
         }),
-        ClientRequest::ClearWorktrees { paths, force, bulk } => {
-            Ok(clear(state, paths, force, bulk).await)
-        }
+        ClientRequest::ClearWorktrees {
+            paths,
+            force,
+            bulk,
+            seen,
+        } => Ok(clear(state, paths, force, bulk, &seen).await),
         ClientRequest::SetWorktreeSettings { settings } => save(state, ticket, &settings).await,
         other => Err(crate::server::not_implemented(&other)),
     }
@@ -85,8 +88,9 @@ async fn clear(
     paths: Option<Vec<String>>,
     force: bool,
     bulk: bool,
+    seen: &std::collections::BTreeMap<String, String>,
 ) -> ResponseBody {
-    let outcome = state.worktrees.clear(paths, force, bulk).await;
+    let outcome = state.worktrees.clear(paths, force, bulk, seen).await;
     ResponseBody::WorktreesCleared {
         removed: outcome.removed,
         skipped: outcome.skipped,

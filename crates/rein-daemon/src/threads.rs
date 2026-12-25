@@ -11151,7 +11151,8 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
-            checkout: meta.checkout.clone(),
+            checkout: crate::worktrees::create::restore::Target::of(&meta)
+                .map(|target| target.record()),
             on_pull_request: meta.on_pull_request,
             provider_turns: Default::default(),
             queued: Vec::new(),
@@ -52053,6 +52054,45 @@ mod tests {
         }
     }
 
+    /// Waits until the running turn takes a steer, which is when a client
+    /// offers one.
+    ///
+    /// Output is not that sign: an agent can answer while its prompt is still
+    /// being written, and the daemon refuses a steer until that write is
+    /// accepted.
+    async fn wait_until_steerable(manager: &ThreadManager, thread_id: &ThreadId) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let summary = manager.thread_summary(thread_id).await.expect("summary");
+                if summary
+                    .turn_controls
+                    .is_some_and(|controls| controls.steer_ready)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the running turn takes a steer");
+    }
+
+    /// Waits until `steering` is held right before its write. A steer that is
+    /// answered first never gets there, and its answer says why.
+    async fn steer_reached_its_write(
+        pause: &DeliveryPause,
+        steering: &mut JoinHandle<Result<AcceptedMessage, ManagerError>>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = pause.checked.notified() => {}
+                answer = steering => panic!("the steer ended before its write: {answer:?}"),
+            }
+        })
+        .await
+        .expect("the steer neither reached its write nor ended");
+    }
+
     /// A failed or denied tool call is a result the agent reads and carries
     /// on from, as in T3: the thread keeps working, shows no failure and asks
     /// for nothing while its turn runs. The card itself still says so.
@@ -52605,6 +52645,7 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        wait_until_steerable(&manager, &created.thread_id).await;
 
         // Hold the steer after its `sending` claim is durable and before the
         // adapter sees the text.
@@ -52614,7 +52655,7 @@ mod tests {
             .deliver_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
-        let steering = tokio::spawn({
+        let mut steering = tokio::spawn({
             let manager = Arc::clone(&manager);
             let thread_id = created.thread_id.clone();
             let turn_id = created.turn_id.clone();
@@ -52630,9 +52671,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), pause.checked.notified())
-            .await
-            .expect("the steer reached its write");
+        steer_reached_its_write(&pause, &mut steering).await;
 
         // The turn settles while that write is still held.
         completion.release();
@@ -52768,6 +52807,7 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        wait_until_steerable(&manager, &created.thread_id).await;
         let queued = manager
             .send_message(&created.thread_id, "go left".into(), Vec::new())
             .await
@@ -53866,6 +53906,7 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        wait_until_steerable(&manager, &created.thread_id).await;
 
         // Hold the steer after its `sending` claim is durable and before the
         // adapter sees the text.
@@ -53875,7 +53916,7 @@ mod tests {
             .deliver_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
-        let steering = tokio::spawn({
+        let mut steering = tokio::spawn({
             let manager = Arc::clone(&manager);
             let thread_id = created.thread_id.clone();
             let turn_id = created.turn_id.clone();
@@ -53891,9 +53932,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), pause.checked.notified())
-            .await
-            .expect("the steer reached its write");
+        steer_reached_its_write(&pause, &mut steering).await;
 
         manager.interrupt(&created.thread_id).await.unwrap();
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
@@ -54548,6 +54587,7 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        wait_until_steerable(&manager, &created.thread_id).await;
         let queued = manager
             .send_message_for_work(
                 &created.thread_id,

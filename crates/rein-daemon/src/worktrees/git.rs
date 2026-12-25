@@ -3433,6 +3433,37 @@ pub fn registrations_in(
     }
 }
 
+/// The first worktree registered inside `path` in the repository `common`, with
+/// its folder there or not, from git's records alone. One that cannot be read
+/// may be it, so that is an error, after the same wait for one that is being
+/// written as in [`registrations_in`].
+pub(crate) fn registered_inside(
+    common: &Path,
+    path: &Path,
+    limit: Duration,
+) -> Result<Option<PathBuf>, String> {
+    let deadline = Instant::now() + limit;
+    let mut tries = 1;
+    loop {
+        let scan = admin_entries(common, deadline)?;
+        let inside = |listed: &Path| listed != path && listed.starts_with(path);
+        if let Some(entry) = scan.entries.iter().find(|entry| inside(&entry.listed)) {
+            return Ok(Some(entry.listed.clone()));
+        }
+        if scan.complete {
+            return Ok(None);
+        }
+        if scan.timed_out
+            || tries >= add::RECORD_TRIES
+            || !(add::registering(common) || scan.unread.iter().any(|admin| being_written(admin)))
+        {
+            return Err(super::INCOMPLETE_SNAPSHOT.to_owned());
+        }
+        tries += 1;
+        std::thread::sleep(add::RECORD_PAUSE);
+    }
+}
+
 /// How long ago a record can have changed and still be one that is being
 /// written: git needs moments, a loaded computer a little more.
 const RECORD_FRESH: Duration = Duration::from_secs(5);

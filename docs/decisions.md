@@ -19087,18 +19087,21 @@ computer failed at every slot for good.
    older daemon reading the record ends it `failed`, as it does any running child it does not continue.
 6. **A finished checkout is removed only when nothing in it can be lost.** The worktree goes only when it
    is the child's own, `git status` answers and is empty, no git operation is unfinished, its commit is on a
-   branch, and nothing started there may still run (ADR-264's one check before every delete).
-   `git worktree remove` then runs without `--force`, and its refusal keeps the checkout too. Otherwise it stays with its branch, and the result says where and why, and
-   which branch it is on now (the child may have left the one rein made): in the
-   error for `failed` and `budget_exceeded`, in the text for the others, so it reaches older parents and
-   other computers without a protocol change. rein does not commit for the child (hooks and identity make
-   that surprising); `spawn_subagent` tells the parent to ask for it.
+   branch, no other repository is in it, and nothing started there may still run (ADR-264's one check before
+   every delete). `git worktree remove` then runs without `--force`, and its refusal keeps the checkout too.
+   Otherwise it stays with its branch, and the result says where and why, and which branch it is on now (the
+   child may have left the one rein made): in the error for `failed` and `budget_exceeded`, in the text for
+   the others, so it reaches older parents and other computers without a protocol change. rein does not
+   commit for the child (hooks and identity make that surprising); `spawn_subagent` tells the parent to ask
+   for it.
    - **The child's checkout is known by a token, its id**, which rein writes into git's record of the
      worktree when it makes it or checks its branch out again. A place in the right folder of the right
      repository is no proof: a person can move the checkout away and put another worktree there.
    - **A folder rein cannot confirm as the child's checkout is reported too**, also when the child was
      cancelled, without a branch and with the reason: another worktree or something else is there. Its files
      are not read, so no changed files are listed, and saying nothing would read as "nothing was written".
+     One without a mark on the child's branch, as an older version made it, stays as well, but its changed
+     files and its branch are named.
    - **"May still run" is asked of what runs, not of what is waited for.** A Stop or a cancel ends the
      wait, and the harness goes on with the work, so a release keeps the facts and drops only the hold
      (`ThreadWaits::still_runs`): every task the live session reports, marked or not, its wake-up and
@@ -19109,10 +19112,11 @@ computer failed at every slot for good.
      any other program that works in it, such as one an earlier session of the child left. Whatever cannot
      be read counts as running: the table, a command line of a process that did not end, the folder. It is
      asked right before the checkout would go. A run that was stopped gives its work 2 s to end first.
-   - **Only a child none of whose turns completed is discarded**, and only when nothing may still run. `cancelled` and `budget_exceeded` then
-     delete the child's own worktree and the branch. Once a turn completed, in this run or an earlier one, its work was
-     handed over, and any end takes the path above. The record says so (`answered`, `#[serde(default)]`),
-     and the end of a run also reads the journal, which can be ahead of the supervisor.
+   - **Only a child none of whose turns completed is discarded**, and only when nothing may still run and
+     there is no sign of more than the child's own work (ADR-264). `cancelled` and `budget_exceeded` then
+     delete the child's own worktree and the branch. Once a turn completed, in this run or an earlier one, its
+     work was handed over, and any end takes the path above. The record says so (`answered`,
+     `#[serde(default)]`), and the end of a run also reads the journal, which can be ahead of the supervisor.
    - **Only the child's own registration is dropped**, never `git worktree prune`: another thread's stale
      registration is what ADR-264 restores its worktree from.
 7. **A fresh-session run counts waited work as overlap.** `send_message_fresh` refuses while the live
@@ -19654,7 +19658,8 @@ user agent names no browser, which some sign-in pages refuse.
   whether the file was saved: calling it failed would be wrong whenever the refused one's end was the one
   reported. A file that is saved after all still counts.
   The destination is a separate matter from the address. It stays reserved until that attempt's own end is
-  certain or its tab closes, since the engine may still write there and may not have made the file yet. An
+  certain or its tab closes, since the engine may still write there and may not have made the file yet. Names
+  that differ only in case, or in how an accent is written, count as the same one, as on most disks. An
   end that could be any of several attempts' is reported once and frees no destination. A tab keeps at most
   256 reserved; after that it downloads nothing more until it is closed.
   The view hears a name and an id, never a path, and `browser_show_download` takes only that id. On a Mac
@@ -19981,10 +19986,16 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
     create minted, which two things say together and neither alone. The claim of the thread's folder names
     the token of the last create there. And a token says when it was minted: after the thread was asked for,
     and before rein noted the new worktree in `worktrees.db`, which it did right after making it. A later
-    create in that folder has a later token, however soon it came, since the folder had to go first. (A thread
-  that moved here from another computer got its id right after its worktree, so its id says it.) The
-    start after the update writes that time into the row (`ThreadCheckout::minted`), and the thread's next
-    look the token;
+    create in that folder has a later token, however soon it came, since the folder had to go first. (A
+    thread that moved here from another computer got its id right after its worktree, so its id says it.)
+    The start after the update writes that time into the row (`ThreadCheckout::minted`), and the thread's
+    next look the token. It writes it before anything at that start can ask or send: ahead of interrupted
+    file rewinds, pull request watches, scheduled tasks and queued messages (`tell_older_threads`);
+  - **a fork or side chat from before the record**: by the record of the thread it was made from, or of the
+    one that was made from, while all of them work in the same folder. The same start copies it. When that
+    thread has left the folder there is no proof. Rein knows from the folder's claim that it once made a
+    worktree there, and does not let the fork in: its turn fails and names **Move to project…**. A fork
+    of a thread in a folder rein never made is none of this and goes on;
   - **another worktree at the thread's path as it is written**, in the recorded repository and on the
     recorded branch: checked out again by hand, or by another thread. The thread can go on there. Its files
     are not the ones the thread left, so earlier turns cannot be rewound in it. It gets a token if it has
@@ -19992,23 +20003,43 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   - **anything else is another worktree**, the same branch behind a link included. Its folder is not worked
     in, its branch not recorded, its registration not dropped. A file rewind and a move to another computer
     refuse as well.
-- **Delete: one check comes before every checkout that goes, forced or not** (`ownership::may_delete`).
-  Right before, all of this holds, and a look that fails counts against it:
-  - git's record still has the token of whoever it is deleted for, or, for a checkout a person picked in
-    Settings, the token it had when they picked it. A create or restore killed between git's registration
-    and the token is known by the claim, but only while there is no file in it: after that a person's own
-    checkout would look the same;
-  - git holds no lock on it;
-  - nothing runs in it;
-  - nothing in it could be lost. That is git's own check, with what git leaves out: files hidden from
-    `status`, files where a submodule belongs, commits on no branch, an unfinished operation. What rein's
-    own create or restore left half done may lack files, but each one there must be as git wrote it, and
-    every commit in a submodule its remote's. Only two are given up whole: the own checkout of a subagent
-    that was cancelled before it answered (ADR-250), and one a person confirmed with **Remove anyway**.
+- **Delete: rein removes nothing by itself while anything at all speaks against it.** One check comes right
+  before every checkout that goes (`ownership::may_delete`): a finished or cancelled subagent's, a create,
+  restore or move that failed, what a killed daemon left, and a clear. All of this holds:
+  - it is still the one that was looked at: git's record has the token of whoever it is deleted for, or, for
+    a checkout a person picked in Settings, the identity that they were shown (below). A create or restore
+    killed between git's registration and the token is known by the claim, but only while there is no file in
+    it: after that a person's own checkout would look the same;
+  - git holds no lock on it, and no program is seen to work in it. A process table, or a folder's programs,
+    that cannot be read counts as one. What the system hides of another user's process is not seen, and
+    Windows tells of no program by its folder, only that the folder is held;
+  - there is no sign of what git's own look does not find (`no_sign`): another repository or worktree
+    anywhere inside, in an ignored folder, bare, or only registered there, too; a submodule's repository,
+    in the folder or in git's record of the worktree, which keeps it when the folder is gone; a file git
+    was told not to look at (assume-unchanged, or skip-worktree and there: what a sparse checkout leaves out
+    hides nothing); an answer that cannot be read, or that does not come within 30 seconds;
+  - git finds no work in it: uncommitted files, files where a submodule belongs, commits on no branch, an
+    unfinished operation. What rein's own create or restore left half done may lack files, but each one
+    there must be as git wrote it. What a move wrote may be there when it is all of that and nothing else.
+    The own work of a subagent that was cancelled before it answered goes with it (ADR-250), and nothing
+    else does.
 
-  Everything else stays where it is, and whoever asked hears why. A registration whose folder is gone has
-  one way out as well (`ownership::forget`): exactly the one at the path, for its owner, without a lock or
-  work in it. An empty folder is removed with a call that fails on any other.
+  **A sign keeps the checkout; rein does not ask whether what it points at is safe elsewhere.** An earlier
+  version did, for a submodule's commits, and each look at it found another case it had missed. So a create
+  or restore that fails after a submodule was cloned leaves the checkout, and says where it is and with
+  which command it goes. Whoever asked always hears why something stayed.
+  - A registration whose folder is gone has one way out as well (`ownership::forget`), under the same rule:
+    exactly the one at the path, for its owner. All of that but git's own reads is asked once more at the last
+    moment, and that the folder is still gone. One that is back keeps it, for a forced clear too.
+  - An empty folder is removed with a call that fails on any other.
+- **Remove anyway gives up the checkout the person saw, whatever it holds, and no other.** Every row in
+  Settings carries an opaque identity of its registration (`TrackedWorktree.identity`): its place, the file
+  git writes into it once when it adds a worktree, and its token. So it differs for two worktrees at one path,
+  also when neither is rein's. It goes along with the refusal and the confirmation
+  (`SkippedWorktree.identity`, `ClearWorktrees.seen`), and is compared right before anything goes. A path
+  that another checkout has by then is skipped and to be looked at again, and so is a forced request that
+  names no identity, as an older app sends it. A lock, a running program and another checkout inside keep it
+  all the same.
 - **Only worktrees rein made.** A thread opened in a person's own linked worktree has no record and is
   left as it was. A subagent's checkout belongs to its supervisor (ADR-250).
 - **The session start restores it**, before the harness launches, outside every lock and before the
@@ -20026,9 +20057,9 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
     is refused, and the refusal names where;
   - `git worktree add` never gets `--force`, so git checks the same again.
 - **A stale registration is dropped only when it is the thread's and holds nothing.** A folder deleted by
-  hand leaves one. Its `HEAD` is newer than the thread's record, so it names the branch. A lock, staged changes, an operation in
-  progress or commits on no branch keep it, and the message gives the command that gives them up. There is
-  still no repository-wide prune.
+  hand leaves one. Its `HEAD` is newer than the thread's record, so it names the branch. A lock, staged
+  changes, an operation in progress, commits on no branch or a submodule's repository keep it, and the
+  message gives the command that gives them up. There is still no repository-wide prune.
 - **A deleted branch is a question, not a step.** Somebody deleted it, often after a merge. The turn fails
   and says so; **Recreate branch** makes it at the last commit the thread had, if the repository still
   holds it. The request names that commit, and any other is refused.
@@ -20045,8 +20076,11 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
     both the file and the command that gives it up. The startup sweep does the same;
   - a whole checkout: it stays, since a person may have worked in it since. Only what was never done in it
     is done: the checkout hook, if the branch is still the one checked out and nothing is in progress, and
-    submodules that were never checked out. One that was stays on the commit it is on, which may be
-    somebody's. On a fork's code none of it was owed, so none runs (ADR-266).
+    submodules that were never checked out, each by its name and not as a pattern. One that was stays on the
+    commit it is on, which may be somebody's. `--force` goes only to one that has its `.git` and no other
+    file, which git takes for made. A git that was killed there leaves its `index.lock`, and with it no
+    later one gets further: it is removed when nobody has it open and nothing runs in the checkout. On a fork's
+    code none of it was owed, so none runs (ADR-266).
 - **A restore records how far it got** (`ThreadCheckout::whole`): with its files, hook and submodules done,
   it owes only the project's setup. Letting an agent into the checkout ends the restore, and that is
   recorded before the session starts. From then on nothing is repeated there, not even a setup that a
@@ -20089,16 +20123,23 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   | A row from an older version whose claim or `worktrees.db` is gone (deleted, or restored from a backup), and whose worktree is on another branch than the recorded one or behind a link | Check out the thread's branch there; the refusal names it. Behind a link, or when the branch was never recorded, move the thread |
   | A thread whose folder another worktree has by now | Remove that one, or go on in the thread it belongs to |
   | A restore was killed, and a file was saved into the folder since, or it was locked | Move the file out, or unlock it, and send again; the refusal has the command |
-  | A submodule was cut short in a killed restore and holds files | Move them out and remove that folder; the next message checks it out |
+  | A submodule was cut short in a killed restore and holds files | Move them out and remove that folder; the next message checks it out, whatever lock git left |
+  | A worktree with submodules whose folder was deleted by hand | Their commits may be only in git's record of it. If nothing is needed, run the command the refusal names, and send again |
+  | A fork or side chat from an older version whose source has left the worktree | Move the fork to its project |
+  | **Remove anyway** in an app from before this version, or for a path another worktree has by now | Reload, look at the row again, then remove it |
   | The disk is full, so the restore cannot be recorded | Free space and send again |
   | A subagent that was running during the update to this version ends | Its worktree stays, also a clean one. Clear it in **Settings → Worktrees** |
   | A follow-up to such a subagent, on another branch than its own | Check out the branch the refusal names, or start a new subagent |
-  | A new worktree's setup fails after its hook made files git does not know | They stay, with the branch, and the error says where |
+  | A new worktree's setup fails after its hook made files git does not know, or after a submodule was cloned | It stays, with the branch, and the error says where and how to remove it |
+  | A subagent leaves a clone, or a checked out submodule, in its worktree | The worktree stays, and the result says why. Clear it in **Settings → Worktrees** |
 
 **Rejected.** Taking a token for an older row's because it is about as old as the thread (two threads made
 within minutes had one folder); refusing every older row on another branch than the recorded one (that is
 most of them: 2.9.1 kept no branch it made up itself); deleting whatever a killed restore left because
-nobody can have worked there (an editor can); moving it aside instead (the person looks for a file where they
+nobody can have worked there (an editor can); asking whether a nested repository's commits are on some remote,
+to delete it more often (a remote's branch can be gone, and there is always one more way to keep work);
+writing a token into every worktree a listing finds, to tell them apart (they are not rein's to write to);
+moving it aside instead (the person looks for a file where they
 saved it); a token kept in the subagent's record (its id is one, and cannot be lost); recording where the path led, and taking another place that holds the thread's branch for a
 move (an independent checkout of that branch looks the same); keeping the branch only in `worktrees.db` (a clear empties it, and it would not travel with
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a

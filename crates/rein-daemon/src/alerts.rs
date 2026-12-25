@@ -1208,8 +1208,8 @@ impl AgentAlertService {
 
     /// Publishes a held `completed` alert once its thread stops waiting with
     /// no new turn (ADR-078): the last wait was cleared or expired. A thread
-    /// the person settled or moved meanwhile says nothing, nor does a snoozed
-    /// one the phone does not show as working or waiting.
+    /// the person settled, moved or snoozed meanwhile says nothing, unless the
+    /// phone still shows it as working or waiting: that has to end.
     async fn release_deferred_finish(&self, summary: &ThreadSummary) {
         if summary.lifecycle.working || summary.active_turn_id.is_some() || is_waiting(summary) {
             return;
@@ -1237,13 +1237,13 @@ impl AgentAlertService {
         {
             return;
         }
-        if summary.placed_by_user
-            || summary.lifecycle.settled_override == Some(rein_protocol::SettledOverride::Settled)
-            || summary.agent_state != rein_protocol::AgentState::Done
-        {
+        if summary.agent_state != rein_protocol::AgentState::Done {
             return;
         }
-        if snoozed(summary, Utc::now()) && !self.phone_shows_live(&summary.thread_id).await {
+        let put_away = summary.placed_by_user
+            || summary.lifecycle.settled_override == Some(rein_protocol::SettledOverride::Settled)
+            || snoozed(summary, Utc::now());
+        if put_away && !self.phone_shows_live(&summary.thread_id).await {
             return;
         }
         let Some(thread) = self.alertable_thread(&summary.thread_id, false).await else {
@@ -2488,6 +2488,8 @@ mod tests {
         continues: std::sync::Mutex<Option<bool>>,
         /// The thread waits on something.
         waiting: std::sync::atomic::AtomicBool,
+        /// The person settled it, or put it into a section.
+        put_away: std::sync::atomic::AtomicBool,
     }
 
     impl Snoozable {
@@ -2505,7 +2507,9 @@ mod tests {
             } else if self.snoozed.load(std::sync::atomic::Ordering::SeqCst) {
                 snoozed_summary()
             } else {
-                finished_summary()
+                let mut finished = finished_summary();
+                finished.placed_by_user = self.put_away.load(std::sync::atomic::Ordering::SeqCst);
+                finished
             })
         }
 
@@ -2676,6 +2680,29 @@ mod tests {
         let service = started_on(dir.path(), &thread, &relay);
         assert!(service.end_what_a_restart_cut(false).await);
         assert_eq!(relay.states().await, told, "once");
+    }
+
+    /// The person put the thread away before the relay was back: the phone, which
+    /// shows it as working, hears of the end all the same. One it does not show
+    /// says nothing.
+    #[tokio::test]
+    async fn a_thread_put_away_still_ends_on_the_phone_that_shows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        relay.disconnect();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        thread
+            .put_away
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        relay.reconnect();
+        let told = [AgentAlertState::Working, AgentAlertState::Completed];
+        for _ in 0..2 {
+            let service = started_on(dir.path(), &thread, &relay);
+            assert!(service.end_what_a_restart_cut(false).await);
+            assert_eq!(relay.states().await, told);
+        }
     }
 
     /// A finish released after its wait is owed until the relay took it.

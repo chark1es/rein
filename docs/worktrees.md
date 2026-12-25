@@ -74,8 +74,9 @@ checkout never wait on a person or a dead connection (ADR-194):
 Several new worktrees that start from origin at once share one fetch of the
 branch instead of racing for its remote-tracking ref. If another create holds
 `.git/config.lock` during submodule registration, rein tries again shortly.
-If a submodule checkout fails, rein rolls back the new worktree so the agent
-doesn't start with an empty submodule.
+If a submodule checkout fails, the thread doesn't start, so the agent never
+finds an empty submodule. rein removes the new worktree, unless a submodule was
+cloned already: then it stays, and the error has the command that removes it.
 
 ### Slow checkouts
 
@@ -270,7 +271,8 @@ when the destination is gone or empty; a branch is deleted only when it is
 unregistered, not checked out, and still at the commit the create started from.
 
 Recovery deletes only what rein's create wrote. A checkout goes when every file in it
-is as git checked it out, nothing works in it and git holds no lock on it.
+is as git checked it out, no other repository or cloned submodule is in it, nothing
+works in it and git holds no lock on it.
 Otherwise it stays, with its branch and its record: move your files out, and the
 next start finishes. The same goes for a create that fails, for example in your
 checkout hook; its error says where the folder is and what is in it.
@@ -347,8 +349,14 @@ of the move and locks the worktree ("rein: clearing") until the registration is
 dropped, so nothing else can drop it meanwhile. A checkout a program is still
 working in (a terminal, an agent, a dev server) is reported as in use and
 nothing is touched. Without **Remove anyway**, git's own checks (uncommitted or
-untracked files, a populated submodule) run again on the moved folder, and a
-refusal puts it back.
+untracked files) run again on the moved folder, with a look for what git does not
+mention: a submodule's repository, a clone in an ignored folder, files git was
+told to skip. A refusal puts it back.
+
+**Remove anyway** removes the worktree you were shown. If another one is at that
+path by the time you confirm, it stays, and rein asks you to look again. An app
+from before this version can't say which one it showed, so its **Remove anyway**
+is refused until you reload it.
 
 The moved folder is deleted in the background five minutes later, or at once
 after **Remove anyway**, with no time limit. If anything was written into it after its last check, rein keeps it
@@ -454,8 +462,8 @@ rein only takes what is free. Otherwise the turn fails and the strip says why:
 - **Git still keeps work from the worktree.** A folder deleted by hand leaves
   git's registration, which rein drops for this one path. It does not when the
   registration is locked, or holds staged changes, a rebase or merge in
-  progress, or commits that are on no branch; the message has the command that
-  gives those up.
+  progress, commits that are on no branch, or a submodule's repository, whose
+  commits may be nowhere else; the message has the command that gives those up.
 - **The folder that held it is missing**, for a location outside rein's data
   folder: its drive may not be connected.
 - **The worktree was on no branch** (a detached `HEAD`), or rein does not know

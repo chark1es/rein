@@ -345,14 +345,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
               type="button"
               className="q-btn danger"
               disabled={busy || clearable.length === 0}
-              onClick={() =>
-                setConfirmAll(
-                  store.captureClear(
-                    clearable.map((row) => row.path),
-                    true,
-                  ),
-                )
-              }
+              onClick={() => setConfirmAll(store.captureClear(clearable, true))}
             >
               {t("worktrees.clearAll.button")}
             </button>
@@ -391,12 +384,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
                     className="q-btn secondary mt-2"
                     disabled={busy}
                     onClick={() =>
-                      setForcing(
-                        store.captureClear(
-                          forceable.map((item) => item.path),
-                          outcome?.bulk ?? false,
-                        ),
-                      )
+                      setForcing(store.captureClear(forceable, outcome?.bulk ?? false))
                     }
                   >
                     {t("worktrees.force.button")}
@@ -418,8 +406,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
                   row={row}
                   action={{
                     disabled: busy,
-                    onClick: () =>
-                      setRemoving({ row, confirmation: store.captureClear([row.path]) }),
+                    onClick: () => setRemoving({ row, confirmation: store.captureClear([row]) }),
                   }}
                 />
               ))
@@ -438,7 +425,13 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
         }}
         onConfirm={() => {
           if (confirmAll) {
-            void store.clearWorktrees(confirmAll.paths, false, confirmAll.client, confirmAll.bulk);
+            void store.clearWorktrees(
+              confirmAll.paths,
+              false,
+              confirmAll.client,
+              confirmAll.bulk,
+              confirmAll.seen,
+            );
           }
           setConfirmAll(null);
         }}
@@ -459,6 +452,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
               false,
               removing.confirmation.client,
               removing.confirmation.bulk,
+              removing.confirmation.seen,
             );
           }
           setRemoving(null);
@@ -475,7 +469,13 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
         }}
         onConfirm={() => {
           if (forcing) {
-            void store.clearWorktrees(forcing.paths, true, forcing.client, forcing.bulk);
+            void store.clearWorktrees(
+              forcing.paths,
+              true,
+              forcing.client,
+              forcing.bulk,
+              forcing.seen,
+            );
           }
           setForcing(null);
         }}

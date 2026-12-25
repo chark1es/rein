@@ -21,10 +21,12 @@
 
 use rein_protocol::{MissingWorktree, WorktreeRestore};
 
-use super::super::ownership::{Claimant, Minted, Standing, minted, unmade_submodules};
+use super::super::ownership::{
+    Claimant, Minted, Standing, minted, release_unmade, unmade_submodules,
+};
 use super::super::{
-    OPERATION_STATE, branch_in_progress, branch_tip, own_admin_dirs, verify_missing_registration,
-    verify_no_operation, verify_nothing_staged,
+    OPERATION_STATE, SUBMODULES, branch_in_progress, branch_tip, own_admin_dirs,
+    verify_missing_registration, verify_no_operation, verify_nothing_staged,
 };
 use super::*;
 use crate::journal::{ThreadCheckout, ThreadMeta, WorktreeIdentity};
@@ -166,7 +168,7 @@ impl Target {
     }
 
     /// The thread's record of this worktree.
-    fn record(&self) -> ThreadCheckout {
+    pub(crate) fn record(&self) -> ThreadCheckout {
         ThreadCheckout {
             path: self.path.display().to_string(),
             common_dir: self.common_dir.display().to_string(),
@@ -763,12 +765,21 @@ pub(super) fn init_unmade_submodules(
         return Ok(());
     }
     let nested = mode == rein_protocol::WorktreeSubmodules::Recursive;
-    let mut within: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-    for (checkout, name) in unmade_submodules(dest, nested)? {
-        within.entry(checkout).or_default().push(name);
+    let unmade = unmade_submodules(dest, nested)?;
+    if !unmade.is_empty()
+        && let Some(found) = git::checkout_at(dest)
+    {
+        release_unmade(&found.admin.join("modules"), dest)?;
     }
-    for (checkout, names) in within {
-        init_submodules(&checkout, mode, &names, cancel)?;
+    // Git takes one that has its `.git` for made. It has no other file, so
+    // only there nothing is lost to `--force`.
+    let mut within: std::collections::BTreeMap<(PathBuf, bool), Vec<PathBuf>> = Default::default();
+    for (checkout, name) in unmade {
+        let linked = checkout.join(&name).join(".git").symlink_metadata().is_ok();
+        within.entry((checkout, linked)).or_default().push(name);
+    }
+    for ((checkout, linked), names) in within {
+        init_submodules(&checkout, mode, &names, linked, cancel)?;
     }
     Ok(())
 }
@@ -875,6 +886,9 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
         verify_no_operation(&snapshot, &listed)
             .and_then(|()| verify_missing_registration(common, own))
             .map_err(|reason| holds_work(path, &reason))?;
+        if left.is_some_and(|(_, admin)| ownership::keeps_submodules(admin)) {
+            return Err(holds_work(path, SUBMODULES));
+        }
     }
     let Some(branch) = plan.branch.clone() else {
         return Err(match head {
@@ -992,7 +1006,7 @@ fn restore_blocking(
             &target.common_dir,
             &dest,
             &|admin, in_place| target.is_theirs(admin, in_place),
-            true,
+            Content::Discarded,
             &|_| Ok(()),
         )
         .map_err(|refusal| RestoreError::early(refusal.to_string()))?;

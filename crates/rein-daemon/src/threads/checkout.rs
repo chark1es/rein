@@ -9,8 +9,8 @@
 use rein_protocol::MissingWorktree;
 
 use super::*;
-use crate::worktrees::create::WorktreeCreator;
 use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, checked_out};
+use crate::worktrees::create::{WorktreeCreator, was_made_by_rein};
 use crate::worktrees::git;
 
 /// What a person can do when an agent cannot be started on a stranger's code.
@@ -114,6 +114,37 @@ impl ThreadManager {
         record.meta.checkout = Some(checkout);
         if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
             tracing::warn!(%thread_id, %error, "could not record when a thread's worktree was made");
+        }
+    }
+
+    /// Gives the forks and side chats from before the record the one of the
+    /// thread they were made from, and theirs in turn: they share its folder.
+    /// The files there are not theirs to rewind, so that stays its own.
+    pub(crate) async fn note_forked_checkouts(&self) {
+        let handles: Vec<ThreadHandle> =
+            self.inner.threads.lock().await.values().cloned().collect();
+        let mut forks = Vec::new();
+        for handle in handles {
+            let record = handle.lock().await;
+            if record.meta.checkout.is_none() && record.meta.forked_from.is_some() {
+                forks.push(record.meta.thread_id.clone());
+            }
+        }
+        for thread_id in forks {
+            let Origin::Recorded(checkout) = self.inner.origin_of(&thread_id).await else {
+                continue;
+            };
+            let Ok(handle) = self.inner.handle(&thread_id).await else {
+                continue;
+            };
+            let mut record = handle.lock().await;
+            if record.closed || record.meta.workspace_path != checkout.path {
+                continue;
+            }
+            record.meta.checkout = Some(checkout);
+            if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
+                tracing::warn!(%thread_id, %error, "could not record a fork's worktree");
+            }
         }
     }
 
@@ -293,7 +324,53 @@ impl ThreadManager {
     }
 }
 
+/// Whose folder a thread works in that rein recorded no worktree for.
+pub(super) enum Origin {
+    /// The one of the thread it was forked from, which rein made for that.
+    Recorded(crate::journal::ThreadCheckout),
+    /// Rein made a worktree there once, and nothing says that it was this one.
+    Unproven,
+    /// Not one rein made for it: the project, a chat's folder, or a checkout
+    /// that a person opened.
+    NotReins,
+}
+
 impl Inner {
+    /// Looks through the threads `thread_id` was forked from for the one whose
+    /// worktree it shares.
+    pub(super) async fn origin_of(&self, thread_id: &ThreadId) -> Origin {
+        let mut next = Some(thread_id.clone());
+        let mut folder = None;
+        let mut seen = HashSet::new();
+        while let Some(id) = next.take() {
+            let Ok(handle) = self.handle(&id).await else {
+                break;
+            };
+            let record = handle.lock().await;
+            let meta = &record.meta;
+            if !seen.insert(id)
+                || *folder.get_or_insert(meta.workspace_path.clone()) != meta.workspace_path
+            {
+                break;
+            }
+            if let Some(target) = Target::of(meta) {
+                return Origin::Recorded(target.record());
+            }
+            if meta.chat || meta.subagent_id.is_some() {
+                return Origin::NotReins;
+            }
+            match &meta.forked_from {
+                Some(origin) => next = Some(origin.thread_id.clone()),
+                None => return Origin::NotReins,
+            }
+        }
+        // The thread it was made from is gone or works elsewhere by now.
+        match folder {
+            Some(folder) if was_made_by_rein(Path::new(&folder)) => Origin::Unproven,
+            _ => Origin::NotReins,
+        }
+    }
+
     /// Makes sure a session starts in the thread's worktree, not in a folder
     /// that is gone or half checked out. `false` when it cannot: the turn has
     /// then failed with the reason.
@@ -334,7 +411,24 @@ impl Inner {
         if target.is_none() {
             // Another thread may be bringing this folder back.
             drop(creator.hold_folder(&path).await);
-            return true;
+            let thread_id = handle.lock().await.meta.thread_id.clone();
+            if !matches!(self.origin_of(&thread_id).await, Origin::Unproven) {
+                return true;
+            }
+            let message = format!(
+                "This thread was forked in a worktree rein made for another thread, which left it. rein cannot tell whether {} is still that worktree",
+                path.display()
+            );
+            let hint = "Move this thread to its project to go on there, or fork again from the other thread.";
+            self.fail_session(
+                handle.clone(),
+                Some(generation),
+                turn,
+                message,
+                Some(hint.into()),
+            )
+            .await;
+            return false;
         }
         let Err(error) = self
             .bring_worktree_back(creator, handle, &path, None, person_started, true)

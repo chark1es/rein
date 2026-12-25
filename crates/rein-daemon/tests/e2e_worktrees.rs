@@ -227,6 +227,7 @@ async fn a_settled_subagent_worktree_is_listed_and_cleared_over_the_wire() {
             paths: Some(vec![entry.path.clone()]),
             force: false,
             bulk: false,
+            seen: Default::default(),
         })
         .await
         .expect("clear worktrees");
@@ -379,6 +380,7 @@ async fn clearing_a_worktree_while_its_child_still_works_skips_it() {
             paths: Some(vec![entry.path.clone()]),
             force: false,
             bulk: false,
+            seen: Default::default(),
         })
         .await
         .expect("clear worktrees");
@@ -583,6 +585,7 @@ async fn a_thread_in_a_linked_checkout_of_a_bare_repository_is_tracked_and_its_s
             paths: Some(vec![entry.path.clone()]),
             force: false,
             bulk: false,
+            seen: Default::default(),
         })
         .await
         .expect("clear worktrees");

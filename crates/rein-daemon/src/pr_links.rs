@@ -1021,6 +1021,16 @@ impl PrLinkService {
         self.persist_watches().await;
     }
 
+    /// What each watcher was told so far, as a row that waits stores it.
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> Vec<String> {
+        let watches = self.lock_watches();
+        let watchers = watches.prs.values().flat_map(|pr| pr.watchers.values());
+        watchers
+            .map(|watch| serde_json::to_string(&watch.seen).expect("json"))
+            .collect()
+    }
+
     /// Writes the current watches, with their grants, to the journal.
     ///
     /// One snapshot replaces the previous one, so a watch that ended by any
@@ -3302,7 +3312,7 @@ impl crate::worktrees::cleanup::MergedWork for PrLinkService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
 
     use chrono::TimeZone;
@@ -7467,7 +7477,7 @@ mod tests {
         assert_eq!(service.watching_threads(&repo(), 7).len(), 1);
     }
 
-    fn wiremock_repo(server: &wiremock::MockServer) -> ForgeRepoRef {
+    pub(crate) fn wiremock_repo(server: &wiremock::MockServer) -> ForgeRepoRef {
         ForgeRepoRef {
             forge: rein_protocol::ForgeKind::GitHub,
             base_url: server.uri(),
@@ -7503,9 +7513,17 @@ mod tests {
     async fn forge_over(
         server: &wiremock::MockServer,
     ) -> (Arc<crate::forge::ForgeService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("forge data dir");
+        sign_in(dir.path(), server);
+        let forge = crate::forge::ForgeService::open(dir.path()).expect("forge service");
+        forge.shutdown();
+        (forge, dir)
+    }
+
+    /// Writes that account into the data folder `dir`.
+    pub(crate) fn sign_in(dir: &std::path::Path, server: &wiremock::MockServer) {
         use rein_protocol::{ForgeAccount, ForgeCredentialSource};
 
-        let dir = tempfile::tempdir().expect("forge data dir");
         let account = ForgeAccount {
             account_id: "acct_1".into(),
             forge: rein_protocol::ForgeKind::GitHub,
@@ -7517,38 +7535,35 @@ mod tests {
             created_at: Utc::now(),
         };
         std::fs::write(
-            dir.path().join(crate::forge::ACCOUNTS_FILE),
+            dir.join(crate::forge::ACCOUNTS_FILE),
             serde_json::to_vec(&vec![account]).expect("accounts"),
         )
         .expect("write accounts");
         std::fs::write(
-            dir.path().join(crate::forge::HOSTS_FILE),
+            dir.join(crate::forge::HOSTS_FILE),
             serde_json::to_vec(&serde_json::json!({
                 "hosts": [{"host": "github.com", "forge": "github", "base_url": server.uri()}]
             }))
             .expect("hosts"),
         )
         .expect("write hosts");
-        rein_transport::keys::write_secret_file(
-            &dir.path().join("forge-token-acct_1"),
-            b"test-token",
-        )
-        .expect("store the token");
-        let forge = crate::forge::ForgeService::open(dir.path()).expect("forge service");
-        forge.shutdown();
-        (forge, dir)
+        rein_transport::keys::write_secret_file(&dir.join("forge-token-acct_1"), b"test-token")
+            .expect("store the token");
     }
 
-    #[tokio::test]
-    async fn watch_reads_do_not_enrol_the_pr_in_the_checks_poller() {
+    /// Serves pull request 7 of [`wiremock_repo`], open or merged, with all that
+    /// a watch reads of it.
+    pub(crate) async fn serve_pr(server: &wiremock::MockServer, merged: bool) {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/pulls/7"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(pr_json("open", false)))
-            .mount(&server)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(pr_json(if merged { "closed" } else { "open" }, merged)),
+            )
+            .mount(server)
             .await;
         // The watch's full read: comments, reviews and checks. All of them
         // must succeed, or the watch never takes a baseline and a leak would
@@ -7561,7 +7576,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path(quiet))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-                .mount(&server)
+                .mount(server)
                 .await;
         }
         Mock::given(method("GET"))
@@ -7570,16 +7585,21 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"total_count": 0, "check_runs": []})),
             )
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/commits/sha-1/status"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"state": "success", "total_count": 0, "statuses": []}),
             ))
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
+    #[tokio::test]
+    async fn watch_reads_do_not_enrol_the_pr_in_the_checks_poller() {
+        let server = wiremock::MockServer::start().await;
+        serve_pr(&server, false).await;
         let (forge, _forge_dir) = forge_over(&server).await;
         let repo_ref = wiremock_repo(&server);
         let journal: Arc<dyn Journal> =

@@ -556,6 +556,9 @@ impl DaemonBuilder {
             .with_project_config(Arc::clone(&project_config)),
         );
         manager.set_worktree_creator(Arc::clone(&worktree_creator));
+        // What an older version left to tell whose a worktree is by. Interrupted
+        // rewinds, watches, scheduled tasks and queued messages all ask.
+        crate::worktrees::tell_older_threads(&manager, &self.config.data_dir).await;
 
         // File restore is a Labs feature, off by default. The store owns the
         // machine-wide choice; the manager enforces it and advertises it in
@@ -3248,6 +3251,165 @@ mod tests {
         task.await.expect("serve task").expect("serve");
         assert!(!serving.exists(), "a stopped one vouches for no port");
         wait_for(false).await;
+    }
+
+    /// The first start after an update from a version that recorded no worktree
+    /// token (ADR-264): a file rewind the old daemon died in is rolled back, and
+    /// a watch with news starts a turn in the thread's worktree at once. Both
+    /// know it for the thread's own by then.
+    #[tokio::test]
+    async fn an_older_threads_worktree_is_known_before_anything_at_startup_asks() {
+        use crate::pr_links::{StoredPrWatch, tests as pull_requests};
+
+        let data = tempfile::tempdir().expect("data");
+        let repo = tempfile::tempdir().expect("repo");
+        let git = |args: &[&str]| {
+            crate::worktrees::git::run(repo.path(), args)
+                .unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "wt@rein.invalid"]);
+        git(&["config", "user.name", "rein test"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").expect("readme");
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+        let server = wiremock::MockServer::start().await;
+        pull_requests::serve_pr(&server, false).await;
+        pull_requests::sign_in(data.path(), &server);
+        let pull_request = pull_requests::wiremock_repo(&server);
+
+        let start = async || {
+            let mut config = Config::with_data_dir(data.path());
+            config.tailscale = TailscaleMode::Off;
+            let harness = rein_harness::FakeHarness::new();
+            DaemonBuilder::new(config)
+                .without_title_agents()
+                .with_catalog(Arc::new(StaticHarnessCatalog::with(Arc::new(
+                    harness.with_kind(rein_protocol::HarnessKind::Codex),
+                ))))
+                .build()
+                .await
+                .expect("the daemon starts")
+        };
+        // How each turn of the thread ended, once `count` have.
+        let ended = async |daemon: &Daemon, thread_id: &rein_protocol::ThreadId, count: usize| {
+            for _ in 0..600 {
+                let events = daemon.manager.replay_global_since(0).await;
+                let ended: Vec<_> = events
+                    .expect("events")
+                    .iter()
+                    .filter(|wire| wire.thread_id == *thread_id)
+                    .filter_map(|wire| match &wire.event {
+                        rein_protocol::Event::TurnCompleted { status, .. } => Some(*status),
+                        _ => None,
+                    })
+                    .collect();
+                if ended.len() >= count {
+                    return ended;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("turn {count} never ended");
+        };
+        let stop = async |daemon: Daemon| {
+            daemon.pr_links.shutdown();
+            daemon.manager.shutdown().await;
+        };
+
+        let daemon = start().await;
+        daemon.manager.set_file_rewind_enabled(true);
+        let request = crate::threads::NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: daemon.manager.local_host(),
+            harness: rein_protocol::HarnessKind::Codex,
+            agent_id: None,
+            workspace_path: repo.path().display().to_string(),
+            model: "fake-model".into(),
+            prompt: "start".into(),
+            attachments: Vec::new(),
+            runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: Some(rein_protocol::WorktreeRequest::Generated(true)),
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        };
+        let created = daemon.manager.create_thread(request).await.expect("create");
+        let thread_id = created.thread_id;
+        ended(&daemon, &thread_id, 1).await;
+        let before = daemon.manager.thread_meta(&thread_id).await.expect("meta");
+        let path = PathBuf::from(&before.workspace_path);
+        // As the request handler does after every create, then as now.
+        daemon
+            .worktrees
+            .register_thread_worktree(&thread_id, &before.workspace_path)
+            .await;
+        // The agent is on a branch of its own by now.
+        crate::worktrees::git::run(&path, ["checkout", "-q", "-b", "mine"]).expect("switch");
+
+        let links = &daemon.pr_links;
+        links
+            .link(&thread_id, None, &pull_request, 7)
+            .await
+            .expect("link");
+        links
+            .watch(&thread_id, &pull_request, 7)
+            .await
+            .expect("watch");
+        let told = links.told().pop();
+        assert!(told.is_some());
+
+        // The old daemon died before the rewind was committed.
+        std::fs::write(path.join("README.md"), "after\n").expect("edit");
+        let prepared = crate::rewind::prepare_restore(
+            &daemon.fs.snapshots(),
+            &path,
+            &thread_id,
+            std::slice::from_ref(&created.turn_id),
+        )
+        .expect("prepare");
+        crate::rewind::apply_restore(&prepared).expect("apply");
+        drop(prepared);
+        let readme = || std::fs::read_to_string(path.join("README.md")).expect("readme");
+        assert_eq!(readme(), "hello\n");
+        stop(daemon).await;
+
+        // The rows as 2.9.1 wrote them, and news for the watch.
+        let database = Config::with_data_dir(data.path()).event_db_path();
+        let journal = crate::journal::SqliteJournal::connect(&database)
+            .await
+            .expect("journal");
+        let mut older = before.clone();
+        older.checkout = None;
+        journal.upsert_thread(&older).await.expect("row");
+        journal
+            .replace_pr_watches(&[StoredPrWatch {
+                thread_id: thread_id.clone(),
+                account_id: "acct_1".into(),
+                repo: pull_request.clone(),
+                number: 7,
+                grant: None,
+                watched_at: chrono::Utc::now(),
+                told,
+            }])
+            .await
+            .expect("watch");
+        drop(journal);
+        server.reset().await;
+        pull_requests::serve_pr(&server, true).await;
+
+        let daemon = start().await;
+        assert_eq!(readme(), "after\n", "the rewind is rolled back");
+        assert!(crate::rewind::pending_restore_ids(&daemon.fs.snapshots()).is_empty());
+        let ended = ended(&daemon, &thread_id, 2).await;
+        assert_eq!(ended[1], rein_protocol::TurnStatus::Completed);
+        let after = daemon.manager.thread_meta(&thread_id).await.expect("meta");
+        assert!(before.worktree_identity.is_some());
+        assert_eq!(after.worktree_identity, before.worktree_identity);
+        stop(daemon).await;
     }
 
     /// Stopping the daemon waits for a worktree rollback that has already

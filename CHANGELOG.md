@@ -110,7 +110,7 @@ All notable changes to rein are recorded here. The format follows
   the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
   restore that a crash interrupts is finished by the next message, without touching what you or an agent did
   there since. Threads from older versions go on in their worktrees, also after you moved the repository and
-  ran `git worktree repair`.
+  ran `git worktree repair`, and so do their forks and side chats.
 - **Mute finished turns on your phone.** Turn off **Finished turns** in Settings → Notifications on the
   phone, and it only alerts for approvals, questions, failures and limits. Your other phones keep their
   own choice. On Android, a muted finish quietly removes the thread's live notification or answered
@@ -354,13 +354,18 @@ All notable changes to rein are recorded here. The format follows
 - **A subagent's uncommitted work is no longer deleted.** When a subagent in its own worktree finished
   or failed without committing, its files were removed with the worktree. The worktree now stays, and
   the result says where it is and on which branch, also with commits on no branch or an unfinished rebase
-  or merge. Clean
+  or merge. A repository it cloned there keeps the worktree as well, also in a folder git ignores. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
   longer deletes its branch. While something the subagent started still runs, such as a dev server or a
   background agent, its worktree stays too, also after Stop. Another worktree you put in its place is never
   removed for it.
 - **A worktree rein could not finish setting up is only cleaned up when it holds nothing but what git put
-  there.** A file you or a hook made keeps it, and the error says where it is.
+  there.** A file you or a hook made keeps it, and so does a submodule that was cloned already. The error says
+  where it is and how to remove it.
+- **Remove anyway removes the worktree you were shown,** never another one that took its place while the
+  dialog was open. After this update, reload an app that is still open before you use it.
+- **A worktree's record in git is not dropped while it holds a submodule's repository,** whose commits may be
+  nowhere else. A thread whose worktree folder you deleted by hand says so and names the command.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
   due while the thread still waits on a background agent or a build is skipped.
 - **A scheduled task whose thread moved to another computer is paused with one failed run** instead of

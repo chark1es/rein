@@ -611,6 +611,8 @@ impl Inner {
         // or brings it back.
         let held = services.creator.hold_folder(&folder.recorded).await;
         let entry = TrackedWorktree {
+            // Read with the checks below, as git has it registered then.
+            identity: None,
             path: folder.real.display().to_string(),
             repo: repo.display().to_string(),
             branch: Some(work.branch.clone()),
@@ -626,9 +628,11 @@ impl Inner {
             first_seen: now,
             last_seen: now,
         };
-        let checked = entry.clone();
+        let mut checked = entry.clone();
         let (plan, mut prepared, commons) = tokio::task::spawn_blocking(move || {
             let commons = git::CommonDirs::default();
+            let (_, registrations) = snapshot(Path::new(&checked.repo), &commons)?;
+            checked.identity = row_identity(&registrations, Path::new(&checked.path));
             let plan = preflight(&checked, false, &commons)?;
             let prepared = prepare(&checked, false, &commons)?;
             Ok::<_, String>((plan, prepared, commons))

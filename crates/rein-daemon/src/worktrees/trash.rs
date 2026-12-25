@@ -672,7 +672,7 @@ fn scan(root: &Path, since: Option<SystemTime>) -> Option<String> {
 
 /// What tells one file from another at the same name: its device and inode.
 #[cfg(unix)]
-fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
+pub(crate) fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
     use std::os::unix::fs::MetadataExt;
     [meta.dev(), meta.ino()]
         .iter()
@@ -683,7 +683,7 @@ fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
 /// Without an inode to compare: its size and its creation and modification
 /// times, which a file renamed over another keeps from where it came from.
 #[cfg(not(unix))]
-fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
+pub(crate) fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
     let nanos = |at: io::Result<SystemTime>| at.ok().and_then(epoch_nanos).unwrap_or(0);
     [meta.len(), nanos(meta.created()), nanos(meta.modified())]
         .iter()

@@ -23,9 +23,18 @@ export type ClearOutcome = { removed: number; skipped: SkippedWorktree[]; bulk: 
 /**
  * The machine and the exact paths a destructive confirmation was opened for,
  * and whether it is a Clear all (`bulk`): the daemon then never removes a
- * thread workspace among those paths, as for a clear with no paths.
+ * thread workspace among those paths, as for a clear with no paths. `seen` has
+ * the identity of the checkout that was shown at each path.
  */
-export type ClearConfirmation = { client: ReinClient; paths: string[]; bulk: boolean };
+export type ClearConfirmation = {
+  client: ReinClient;
+  paths: string[];
+  bulk: boolean;
+  seen: Record<string, string>;
+};
+
+/** A row, or a refusal, that a confirmation is opened for. */
+type ShownWorktree = Pick<TrackedWorktree, "path" | "identity">;
 
 export type WorktreeState = {
   rows: TrackedWorktree[];
@@ -121,8 +130,8 @@ export const WORKTREE_SKIP_REASONS = {
     "has staged changes",
     "the registration could no longer be located",
   ],
-  /** `checkout is no longer on <branch>` — force removes the replacement. */
-  forceablePrefixes: ["checkout is no longer on"],
+  /** `checkout is no longer on <branch>`: force removes it on the branch it is on now. */
+  forceablePrefixes: ["checkout is no longer on", "contains a bare git repository at"],
   /**
    * `branch <name> has unmerged commits` and `branch <name> changed during the
    * clear` — the only branch skips force fixes.
@@ -149,6 +158,9 @@ export const WORKTREE_SKIP_REASONS = {
     "could not confirm the folder is this worktree's checkout",
     "could not record the clear",
     "the checkout was recreated during the clear",
+    "its folder is there again",
+    // Another checkout may be there than the one on screen.
+    "may not be the worktree you were shown",
     "not a registered worktree",
     "is a thread workspace",
     "has an enabled scheduled task",
@@ -360,13 +372,16 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
   }
 
   /**
-   * Captures the machine and the paths a confirmation will act on.
+   * Captures the machine and the worktrees a confirmation will act on: the paths,
+   * and which checkout was shown at each, since another can take its place.
    *
    * Taken when the dialog opens, so a refresh behind it cannot change what
    * Confirm removes, and a machine switch makes Confirm refuse instead.
    */
-  function captureClear(paths: string[], bulk = false): ClearConfirmation {
-    return { client: clientOf(), paths: [...paths], bulk };
+  function captureClear(shown: ShownWorktree[], bulk = false): ClearConfirmation {
+    const seen: Record<string, string> = {};
+    for (const { path, identity } of shown) if (identity) seen[path] = identity;
+    return { client: clientOf(), paths: shown.map(({ path }) => path), bulk, seen };
   }
 
   /** The last clear's result, only while it came from the client in use now. */
@@ -442,13 +457,16 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
    * if the machine changed since, the paths describe another host and the clear
    * is refused rather than sent. `bulk` marks a Clear all (or the forced retry
    * of its skips): the daemon applies the Clear all exclusions to the paths, so
-   * a row that became a thread workspace behind the dialog is left alone.
+   * a row that became a thread workspace behind the dialog is left alone. With
+   * `seen`, so is a path that another checkout has by now; the daemon forces
+   * nothing without it.
    */
   async function clearWorktrees(
     paths: string[],
     force = false,
     expectedClient?: ReinClient,
     bulk = false,
+    seen: Record<string, string> = {},
   ): Promise<void> {
     if (state.clearing) return;
     const client = clientOf();
@@ -463,7 +481,13 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     patch({ clearing: true, clearError: null, outcome: null, outcomeSource: null });
     try {
       const response = await client.request(
-        { type: "clear_worktrees", paths, force, bulk },
+        {
+          type: "clear_worktrees",
+          paths,
+          force,
+          bulk,
+          ...(Object.keys(seen).length > 0 ? { seen } : {}),
+        },
         { timeoutMs: CLEAR_TIMEOUT_MS },
       );
       if (clientOf() !== client) {
