@@ -758,7 +758,10 @@ is open, through a closed dialog, a failed open and a dropped connection.
 Writes (`reply`, `comment`, `open_pr`, every action on a pull request, and follow-up messages from
 `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file
-is local and append-only.
+is local and append-only. For an action on a pull request the metadata has the commit and the
+`outcome`: `done`, `refused`, `not_sent` (the forge was not reached), or `unknown` (it was sent and
+the answer was lost, so it may have gone through). `<data-dir>/remote-audit.jsonl` has the same
+for actions from another device, with that device.
 
 ## Acting on a pull request
 

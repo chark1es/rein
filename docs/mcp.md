@@ -65,7 +65,8 @@ Some hosted servers want you to sign in instead of taking a token. When one refu
 
 A sign-in waits ten minutes, and starting another ends it. rein renews it by itself. If the server stops
 accepting it, the row asks again. **Sign out** in the row forgets it on this computer; to end it on the
-server's side too, remove rein in that service's settings.
+server's side too, remove rein in that service's settings. If the keychain is locked, rein says that you are
+still signed in: unlock it and sign out again.
 
 - Every computer signs in for itself, also for a synced server. A shared server is signed in to on the
   computer that runs it, and the computers it is shared with need nothing.
@@ -168,7 +169,11 @@ specification of 2026-07-28 (`crates/rein-mcp/src/oauth.rs`):
 - **The answer.** `state` must match, and `iss` is checked before the code is sent or an error shown.
 - **Addresses are untrusted.** Everything a server names must be `https` and may be only as near as the
   server itself: one on the internet cannot send rein to an address in your network or on your computer,
-  also when a name resolves to one. Link-local addresses are always refused, and no redirect is followed.
+  also when a name resolves to one. Link-local and other special addresses are always refused, and no
+  redirect is followed.
+- **Proxies.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` apply to a sign-in as to every request,
+  and the proxy may be given by name and be anywhere. Behind one, a server with a name counts as being on
+  the internet. For a self-hosted server in your network, add it to `NO_PROXY`.
 - **Tokens** go only where the server's configured headers go, are cut out of its answers and errors, and
   are renewed about a minute before they expire. One renewal runs at a time, survives the call that
   started it, and is saved before it is used. After a 401 the token is renewed and the request sent once
@@ -262,7 +267,8 @@ is removed from a server or the server itself is removed.
 
 A sign-in (its tokens and rein's registration) is kept in the same store under
 `mcp/srv_<id>/oauth/grant`, in several entries because Windows limits their size. It is deleted when you
-sign out, remove the server, change its URL or give it an `Authorization` header. It never syncs.
+sign out, remove the server, change its URL, turn it into a local command or give it an `Authorization`
+header; if the store refuses, the server stays as it is. It never syncs.
 
 A value can also be a 1Password reference such as `op://Private/GitHub/token`. The reference is
 what is stored; the daemon reads the value with `op` only when the server starts or connects, and

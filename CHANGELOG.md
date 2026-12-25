@@ -184,6 +184,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Removing an MCP secret that could not be saved says so, and trying again works.** On computers without a
+  keychain, a failed write looked done until the next restart brought the value back.
 - **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft
   closes instead of leaving the thread or the app.
 - **A closed GitHub draft shows as closed**, not as a draft.

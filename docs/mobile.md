@@ -503,6 +503,8 @@ already there. Nothing is sent until you press Start.
 - rein takes images, text files, PDFs, archives (`zip`, `gz`, `tar`), JSON, XML, YAML and files of no known
   type, up to 50 MiB each and 100 MiB waiting at once. It says how many items it left out.
 - Text over 2,000 characters becomes a text file, like a long paste.
+- If the other app does not hand a file over within two minutes, rein goes on without it and says so. Later
+  shares do not wait for it.
 - With no computer connected, the share waits. It also survives the app being closed or killed: rein asks
   again at the next start, for what is not in a draft yet, for up to seven days.
 - Close the project list and you can pick again for ten seconds; then the share is dropped.
