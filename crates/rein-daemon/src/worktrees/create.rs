@@ -2091,7 +2091,7 @@ struct Adding<'a> {
     /// The token to mark the registration with.
     owner: String,
     moving: bool,
-    /// The commit is a fork's: the checkout runs no hook.
+    /// The commit is a fork's: the checkout is held ([`git::hold`]).
     foreign: bool,
     /// See [`PendingRecord::restoring`].
     restoring: bool,
@@ -2237,15 +2237,24 @@ fn add_claimed(
     // The checkout runs the project's post-checkout hook and LFS smudge, which
     // can legitimately take many minutes on a big repository: it has no
     // deadline but the leak guard, and a cancel ends it (ADR-208).
-    if !moving
-        && let Err(error) = {
-            tracing::info!(
-                path = %dest.display(),
-                "checking out the new worktree (with the project's checkout hook)"
-            );
-            checkout(&dest, &branch, foreign, cancel)
+    //
+    // A stranger's code is held from before its first file is there, so git
+    // runs nothing of it then or later (ADR-266).
+    let held = match &registration {
+        Some(admin) if foreign => git::hold(admin),
+        _ => Ok(()),
+    };
+    let populated = held.and_then(|()| {
+        if moving {
+            return Ok(());
         }
-    {
+        tracing::info!(
+            path = %dest.display(),
+            "checking out the new worktree (with the project's checkout hook)"
+        );
+        checkout(&dest, &branch, cancel)
+    });
+    if let Err(error) = populated {
         let created = CreatedWorktree {
             registration,
             owner: Some(owner),
@@ -2429,17 +2438,9 @@ fn init_submodules(
 /// this worktree does not have yet and fail (t3code #45839). They are checked
 /// out next, in the configured mode ([`init_submodules`]).
 ///
-/// A `foreign` checkout runs no hook ([`PullRequestBase::fork`]).
-fn checkout(
-    dest: &Path,
-    branch: &str,
-    foreign: bool,
-    cancel: &crate::process_tree::Cancel,
-) -> Result<(), String> {
+/// One whose code is held ([`git::hold`]) runs neither.
+fn checkout(dest: &Path, branch: &str, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
     let mut command = git::command_in(dest);
-    if foreign {
-        command.args(["-c", git::NO_HOOKS]);
-    }
     command.args([
         "-c",
         "submodule.recurse=false",

@@ -1,12 +1,7 @@
 use super::*;
 
 fn run(dir: &Path, args: &[&str]) {
-    let output = git::git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git");
+    let output = git::command_in(dir).args(args).output().expect("git");
     assert!(
         output.status.success(),
         "git {args:?}: {}",

@@ -796,6 +796,8 @@ pub struct StartSpec {
     pub native_fork_turn: Option<String>,
     /// Whether the daemon said rein named a level on the resumed conversation.
     pub effort_named: bool,
+    /// Whether the daemon said the code there is a stranger's.
+    pub foreign: bool,
 }
 
 /// The session startups one fake harness saw, in order.
@@ -2468,6 +2470,7 @@ impl Harness for FakeHarness {
                     native_fork: spec.native_fork,
                     native_fork_turn: spec.native_fork_turn.clone(),
                     effort_named: spec.effort_named,
+                    foreign: spec.foreign,
                 });
         }
         if let Some(settings) = &self.session_settings {
@@ -3903,6 +3906,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 /// A minimal spec for tests.
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
+        foreign: false,
         session_instructions: None,
         stable_instructions: None,
         prompt_suggestions: None,

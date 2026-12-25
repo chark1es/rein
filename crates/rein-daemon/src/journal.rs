@@ -475,6 +475,15 @@ impl ThreadMeta {
             .unwrap_or(self.on_pull_request)
     }
 
+    /// Whether a session or a command in the thread's folder has to do without
+    /// what the code there would configure or run: the thread's record says it
+    /// is a stranger's, or git's record of the checkout does. A few small
+    /// file reads.
+    pub fn works_on_foreign_code(&self) -> bool {
+        self.has_foreign_code()
+            || crate::worktrees::git::is_held(std::path::Path::new(&self.workspace_path))
+    }
+
     /// The person ran the setup of the code in the thread's folder.
     pub(crate) fn trust_code(&mut self) {
         match self.checkout.as_mut() {

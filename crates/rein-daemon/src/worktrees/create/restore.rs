@@ -706,6 +706,10 @@ fn finish_blocking(
     let dest = &target.path;
     tracing::info!(path = %dest.display(), "finishing a restore that was cut short");
     if target.foreign {
+        // Killed before it was, or put there by an older daemon.
+        if let Some(admin) = git::registration_of(dest) {
+            git::hold(&admin).map_err(RestoreError::early)?;
+        }
         git::refresh_new_checkout(dest, CREATE_TIMEOUT);
         return Ok(());
     }
@@ -716,7 +720,7 @@ fn finish_blocking(
             .iter()
             .all(|name| admin.join(name).symlink_metadata().is_err())
     {
-        checkout(dest, branch, false, cancel).map_err(RestoreError::early)?;
+        checkout(dest, branch, cancel).map_err(RestoreError::early)?;
     }
     let submodules = submodules(&project_folder(&target.common_dir));
     if submodules != rein_protocol::WorktreeSubmodules::None && dest.join(".gitmodules").is_file() {

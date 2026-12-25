@@ -1835,12 +1835,16 @@ struct ThreadSettings {
     model: String,
     reasoning_effort: Option<String>,
     fast: bool,
+    /// Whether the code is a stranger's, so that a session runs without the
+    /// project's own configuration (ADR-266).
+    foreign: bool,
 }
 
 impl ThreadSettings {
     /// The settings a thread's record currently holds.
     fn of(meta: &ThreadMeta) -> Self {
         Self {
+            foreign: meta.works_on_foreign_code(),
             runtime_mode: meta.runtime_mode,
             model: meta.model.clone(),
             reasoning_effort: meta.reasoning_effort.clone(),
@@ -6975,7 +6979,10 @@ impl ThreadRecord {
         let above_cap = ceiling.is_some_and(|ceiling| {
             started.runtime_mode.clamped_to(ceiling) != started.runtime_mode
         });
-        if self.waits.runs_waited_work(generation) && !above_cap {
+        // A session that obeys the project's configuration does not go on in
+        // code that turned out to be a stranger's.
+        let not_held = wanted.foreign && !started.foreign;
+        if self.waits.runs_waited_work(generation) && !above_cap && !not_held {
             return StaleSession::KeptForWork;
         }
         StaleSession::Replace(generation)
@@ -10221,15 +10228,18 @@ impl ThreadManager {
             (Some(pull), _) => pull.fork,
             (None, _) if in_worktree => self.starts_on_foreign_code(&request).await,
             // A subagent works on its parent's code, in a checkout of its own
-            // too, and what it starts works on that.
-            (None, Some(parent)) => match self.thread_meta(parent).await {
-                Some(parent) => {
-                    self.holds_foreign_code(Path::new(&parent.workspace_path))
-                        .await
-                }
-                None => false,
-            },
-            (None, None) => false,
+            // too, and what it starts works on that. One whose parent is on
+            // another computer, and a thread a person starts, work on what is
+            // in their folder.
+            (None, parent) => {
+                let parent = match parent {
+                    Some(parent) => self.thread_meta(parent).await,
+                    None => None,
+                };
+                let folder = parent.map(|parent| parent.workspace_path);
+                let folder = folder.as_ref().unwrap_or(&request.workspace_path);
+                self.holds_foreign_code(Path::new(folder)).await
+            }
         };
         let on_pull_request = foreign || pull.is_some();
         let runs_setup = request.parent_thread_id.is_none()
@@ -22553,6 +22563,28 @@ impl Inner {
         if !self.worktree_ready(&handle, generation).await {
             return;
         }
+        // Whose code is there, once it is there: a stranger's configures and
+        // runs nothing by itself (ADR-266).
+        let held = match self.held_environment(&handle).await {
+            Ok(held) => held,
+            Err(error) => {
+                let turn = {
+                    let mut record = handle.lock().await;
+                    let active = record.active.as_ref();
+                    let turn = active.map(|active| Arc::clone(&active.dispatch));
+                    if turn.is_none() && record.session.is_starting(generation) {
+                        record.session = SessionSlot::None;
+                    }
+                    turn
+                };
+                if let Some(turn) = turn {
+                    let hint = Some("Send the message again to retry".to_owned());
+                    self.fail_session(handle, Some(generation), turn, error, hint)
+                        .await;
+                }
+                return;
+            }
+        };
         // An update is replacing this harness's CLI: wait for it rather than
         // launch a missing or half-written binary (ADR-227). The permit is
         // held until the process has launched.
@@ -22656,7 +22688,11 @@ impl Inner {
                 .mcp
                 .get()
                 .and_then(|provider| provider.prepare(harness_kind, &record.meta.thread_id));
+            // Read again under the lock: a person may just have run the setup,
+            // and then the next turn gets a session that knows.
+            let foreign = held.is_some() || record.meta.works_on_foreign_code();
             let mut env_overrides = std::collections::BTreeMap::new();
+            env_overrides.extend(held.into_iter().flatten());
             let mcp_endpoint = injection.as_ref().map(|session| session.endpoint.clone());
             if let Some(session) = injection {
                 env_overrides.insert(rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(), session.token);
@@ -22748,6 +22784,7 @@ impl Inner {
                 .filter(|_| native_fork);
             let mut started_settings = ThreadSettings::of(&record.meta);
             started_settings.runtime_mode = runtime_mode;
+            started_settings.foreign = foreign;
             // Whether the provider conversation carries a level rein named:
             // a fresh one only when it opens with one; a resumed one keeps
             // what earlier sessions recorded (an older row, which named one
@@ -22761,6 +22798,7 @@ impl Inner {
             }
             let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
+                foreign,
                 prompt_suggestions: self.prompt_suggestion_gate(&record),
                 session_instructions: None,
                 stable_instructions: None,
@@ -22968,9 +23006,13 @@ impl Inner {
                     // dead id must not fail the next send too.
                     self.forget_gone_resume(&handle, generation).await;
                 }
-                let hint = reason
-                    .always_applies()
-                    .then(|| "Send the message again to start a fresh session".into());
+                let hint = if matches!(error, rein_harness::HarnessError::HeldCode { .. }) {
+                    Some(checkout::HELD_CODE_HINT.to_owned())
+                } else {
+                    reason
+                        .always_applies()
+                        .then(|| "Send the message again to start a fresh session".into())
+                };
                 self.fail_session(handle, Some(generation), turn, error.to_string(), hint)
                     .await;
                 return;
@@ -30770,6 +30812,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
     use rein_harness::HarnessError;
     match &error {
         HarnessError::NotDetected { .. }
+        | HarnessError::HeldCode { .. }
         | HarnessError::Spawn { .. }
         | HarnessError::Protocol { .. }
         | HarnessError::Unsupported { .. }
@@ -60018,6 +60061,7 @@ mod tests {
                 native_fork: false,
                 native_fork_turn: None,
                 effort_named: false,
+                foreign: false,
             }
         );
         let prompts = prompts.get();
@@ -60084,6 +60128,7 @@ mod tests {
                 native_fork_turn: None,
                 // The source never had a level named, and the fork copies that.
                 effort_named: false,
+                foreign: false,
             }
         );
         // The fork now owns its own conversation: the one native attempt is

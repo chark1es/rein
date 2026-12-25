@@ -189,6 +189,16 @@ pub enum NativeFork {
 pub struct SessionSpec {
     /// Absolute workspace path on the host.
     pub workspace: PathBuf,
+    /// Whether the code there is a stranger's, and the person has not said
+    /// that its setup may run (ADR-266).
+    ///
+    /// The project's own configuration of the harness (settings, hooks,
+    /// permission rules, plugins, MCP servers, commands, agents, environment)
+    /// must then have no effect, while the person's own keeps it. An adapter
+    /// that cannot promise that refuses the start with
+    /// [`HarnessError::HeldCode`]. Plain instruction files may be read: they
+    /// neither run nor allow anything.
+    pub foreign: bool,
     /// Model slug.
     pub model: String,
     /// Permission autonomy chosen when the thread was created (or last
@@ -881,6 +891,18 @@ pub enum HarnessError {
         harness: HarnessKind,
         /// What was wrong.
         message: String,
+    },
+    /// The folder holds a stranger's code, whose configuration this harness
+    /// would run or obey, and offers no way to leave out
+    /// ([`SessionSpec::foreign`]). Nothing was started.
+    #[error(
+        "{agent} was not started: it would run the hooks, plugins and MCP servers that this fork's branch brings, and it has no switch to leave them out"
+    )]
+    HeldCode {
+        /// Harness involved.
+        harness: HarnessKind,
+        /// The agent's name, as the person knows it.
+        agent: String,
     },
     /// The harness cannot perform the requested operation.
     #[error("{harness:?} does not support {feature}")]

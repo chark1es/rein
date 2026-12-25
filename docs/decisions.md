@@ -20148,9 +20148,36 @@ checkout of something else.
   private ref, proves it is the commit the person saw, and makes `<prefix>/pr-N` there, or `pr-N-2` when that
   name is taken. No local branch is read, reset or reused, whatever its name. A second start makes a second
   worktree; the first thread is under **Linked threads**.
-- **A fork's code does not run by itself.** Its checkout runs no hook (with a relative `core.hooksPath` the hook
-  would be the fork's), no submodule update (its `.gitmodules` can name any address) and no `rein.json` setup.
-  The agent is told so, and its own commands ask as usual.
+- **A fork's code neither runs nor configures anything by itself.** Until a person chooses otherwise, three
+  things hold. The agent is told so.
+  - *Its checkout is bare of side effects*: no hook, no submodule update (its `.gitmodules` can name any
+    address), no Git LFS download (nor can its `.lfsconfig`) and no `rein.json` setup.
+  - *No git of rein's runs a file of it.* With a relative `core.hooksPath`, which Husky sets, the hooks are the
+    fork's; the same goes for a filter or an ssh wrapper that is a script of the project. The checkout is marked
+    in git's own record of it (`rein-held`, beside the owner token), before its first file is written. Every git
+    the daemon runs in a folder comes from two constructors, and both look for the mark (`git/held.rs`). There
+    git gets no hooks, no filter but Git LFS (which cleans, but fetches nothing), and none of the person's own
+    commands that lead into the checkout; other commands of theirs stay. A config that cannot be read makes git
+    refuse. It covers the git button, too: a commit or push there runs no hook.
+  - *The harness does without the project's configuration*: settings, hooks, permission rules, plugins, MCP
+    servers, commands, agents and environment. `SessionSpec::foreign` says so for every start, since a thread,
+    a fork, a side chat, a subagent, a workflow and a schedule all start their sessions in one place. The person's own
+    configuration stays. The same git environment goes to the harness, for the git it and its agent start.
+- **Each harness by its own switch, or not at all.** Read in the harness's source or documentation, for the
+  versions named:
+
+  | Harness | What it reads from a project | How it is left out |
+  | --- | --- | --- |
+  | Claude Code 2.1.358 | `.claude/settings*.json` (hooks, allow rules, environment, plugins), skills, commands, agents, `CLAUDE.md`, `.mcp.json`; `-p` asks nobody about trust | `--setting-sources user`, `--strict-mcp-config` |
+  | Codex 0.180 | `.codex/` (config, hooks, rules, MCP servers, agents) of a trusted project. A linked worktree inherits its repository's trust, and the app server records trust by itself for a thread that may write | the checkout as `untrusted` in `-c projects=…`, which wins over both |
+  | OpenCode 2.2.6 to 2.6.7 | `opencode.json`, `.opencode`, `.claude`, `.agents` (plugins, MCP servers, agents, commands, skills), `AGENTS.md` | `OPENCODE_DISABLE_PROJECT_CONFIG` and the name it has since |
+  | Antigravity | `.agents` and its older names (hooks, MCP servers, plugins); without a terminal it runs them unasked | no switch known: not started |
+  | ACP agents | not known to rein | not started, unless the agent works in a folder of its own |
+
+  A harness that is not started says why, and what to do: pick another agent, or **Run setup**.
+- **Plain text may be read.** `AGENTS.md` and, in Codex, the project's skills reach the agent. They are
+  instructions from a stranger, as the code itself is, and every command they lead to asks as usual. A skill
+  cannot bring an MCP server along (`skill_mcp_dependency_install` is off).
 - **That holds for as long as the code is there, until a person chooses otherwise.** The thread's checkout
   record (ADR-264) has `foreign`, and one question, `ThreadMeta::has_foreign_code`, decides for every path:
   - a restore by the next message, by **Restore now** or by **Recreate branch**;
@@ -20165,12 +20192,15 @@ checkout of something else.
   request was the repository's own. Threads from before these fields never started on a pull request.
 - **Run setup is the way out.** The thread menu offers it while a setup is held back (`setup_held` in the git
   status, whose presence says the daemon serves `SetUpWorktree`), and asks first, since it is somebody
-  else's code. It needs the `terminal` scope, as running a project action does. It runs the checkout hook by
-  checking `HEAD` out in place, which changes no file and no branch, then the submodules, and then starts the
-  `rein.json` setup, which still needs its own approval (ADR-147). Then every thread of that worktree, told by
-  its token (ADR-264), is recorded as the project's own, for later restores too; one that only had the same
-  path keeps its hold. A folder that was gone comes back first, still without the three. When the hook or a submodule fails, nothing is recorded and it
-  can be chosen again. One action from the actions menu is that one command, and leaves the rest held back.
+  else's code; the question names the agent configuration. It needs the `terminal` scope, as running a project
+  action does. It runs the checkout hook with `git hook run`, and never a checkout: that would end a merge in
+  progress and forget its second parent. The index, `HEAD` and `MERGE_HEAD` stay as they are. Then come the
+  submodules, the Git LFS files and the `rein.json` setup, which still needs its own approval (ADR-147). Then
+  the mark goes, and every thread of that worktree, told by its token (ADR-264), is recorded as the project's
+  own, for later restores too; one that only had the same path keeps its hold. A session from before is replaced
+  at the next message. A folder that was gone comes back first, still held. When a step fails, nothing is
+  recorded and it can be chosen again. One action from the actions menu is that one command, and leaves the
+  rest held back.
 
 ### Consequences
 
@@ -20183,16 +20213,27 @@ checkout of something else.
 - A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
 - After **Run setup** the choice covers what the fork's branch gets later in that worktree, too: rein does not
   look at each commit.
-- The rule is about what rein starts by itself. A commit or push from the git button runs the repository's
-  hooks as git does, and so do the agent's own commands.
-- Once a fork's thread is deleted, nothing says any more whose code its folder or branch holds.
+- The rule is about what happens by itself. What the agent runs, the project's scripts included, runs once it
+  is allowed, and in full access mode nobody is asked.
+- While a checkout is held, the person's own hooks do not run in it either: a check they rely on before a
+  commit, or Git LFS' upload before a push. A push with new LFS files is then refused by most forges.
+- Claude Code and OpenCode do not read the project's instruction files there, since one switch covers all.
+- A file that another filter should have converted stays as it is in the repository after **Run setup**, until
+  git writes it again.
+- The mark outlives the thread. When the last thread with a record of the worktree is deleted, the folder
+  stays held and nothing offers **Run setup** for it any more. Its branch says nothing by then: a worktree made
+  on it from the project is the project's.
+- A worktree the agent makes by itself, outside its checkout, has no mark: rein's own git there is as usual.
+- The switches are other programs' promises. A new version of a harness that reads more needs a new look.
 
 **Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
 checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
 enables auto-merge or a merge queue (both act later, on commits nobody looked at); a confirmation dialog (the
 second click is in the same place and names the effect); agent tools for any of this; guessing a fork from the
 branch's name or its linked pull requests (a thread that opened its own pull request has both); approving the
-fork's `rein.json` as the way out (its content can equal the project's, while the scripts it calls differ).
+fork's `rein.json` as the way out (its content can equal the project's, while the scripts it calls differ);
+starting Antigravity when the checkout has no `.agents` folder (the next commit can bring one); turning off
+every filter (Git LFS files would read as changed).
 
 ## ADR-267: Worktrees of finished threads go by themselves, once a person asks for it
 

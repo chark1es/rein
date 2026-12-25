@@ -56,7 +56,9 @@ All notable changes to rein are recorded here. The format follows
 - **Start work on an existing pull request.** **Work on this PR** starts a thread at the pull request's
   commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
   and code from a fork runs nothing by itself, also when its worktree is restored, forked or moved to
-  another computer, until you choose Run setup in the thread's menu (ADR-266).
+  another computer, until you choose Run setup in the thread's menu. Until then git runs none of its hooks
+  and filters, and Claude Code, Codex and OpenCode start without the project's own settings, hooks, plugins
+  and MCP servers. Antigravity and ACP agents cannot leave those out, so they do not start there (ADR-266).
 - **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
   state shows on GitHub, Bitbucket and Azure DevOps.
 - **Hand one review conversation to an agent.** The button on a conversation now sends that

@@ -2328,7 +2328,7 @@ pub(crate) fn worktree_remove_within(
         args.push(OsStr::new("--force"));
     }
     args.push(path.as_os_str());
-    git::run_with_timeout(repo, args, limit).map(|_| ())
+    git::run_on_checkout(repo, path, args, limit).map(|_| ())
 }
 
 /// Refuses a clean checkout at `path` whose removal would still lose work: a

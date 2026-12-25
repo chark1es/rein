@@ -883,15 +883,36 @@ mod pull_request {
     const EVERYTHING: Ran = (true, true, true);
 
     /// A manager that makes worktrees in `data`, and what it set up.
-    async fn manager(host: &str, data: &Path) -> (ThreadManager, Arc<Setups>) {
-        let manager = open_test_manager(FakeHarness::new(), HostId::new(host)).await;
+    async fn manager(host: &str, data: &Path) -> (ThreadManager, Arc<Setups>, Sessions) {
+        let (harness, starts) = FakeHarness::new().with_session_starts();
+        let (harness, mcp) = harness.with_mcp_injection();
+        let manager = open_test_manager(harness, HostId::new(host)).await;
         manager.set_worktree_creator(Arc::new(WorktreeCreator::new(
             data.to_path_buf(),
             Arc::new(WorktreeSettingsStore::in_memory()),
         )));
         let setups = Arc::new(Setups::default());
         manager.set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
-        (manager, setups)
+        (manager, setups, Sessions(starts, mcp))
+    }
+
+    /// What the sessions of a manager were started with.
+    struct Sessions(rein_harness::SessionStarts, rein_harness::SessionMcp);
+
+    impl Sessions {
+        fn count(&self) -> usize {
+            self.0.get().len()
+        }
+
+        /// Whether the last one was told that the code is a stranger's, and
+        /// got the environment that holds git back.
+        fn last_is_held(&self) -> bool {
+            let told = self.0.get().last().expect("a session").foreign;
+            let env = self.1.get().last().expect("a session").env.clone();
+            assert_eq!(env.contains_key("GIT_CONFIG_COUNT"), told);
+            assert_eq!(env.contains_key("GIT_LFS_SKIP_SMUDGE"), told);
+            told
+        }
     }
 
     /// A clone of `upstream` whose hooks are the checkout's own.
@@ -899,13 +920,30 @@ mod pull_request {
         let (from, to) = (upstream.to_str().unwrap(), project.to_str().unwrap());
         git(upstream, &["clone", "-q", from, to]);
         git(project, &["config", "core.hooksPath", "hooks"]);
+        git(project, &["config", "user.email", "wt@rein.invalid"]);
+        git(project, &["config", "user.name", "rein test"]);
+        for command in ["clean", "smudge"] {
+            git(
+                project,
+                &["config", &format!("filter.own.{command}"), "./hooks/filter"],
+            );
+        }
     }
+
+    /// The hooks git runs by itself, and a filter, all the checkout's own.
+    const OWN: [&str; 4] = [
+        "filter",
+        "post-index-change",
+        "pre-commit",
+        "reference-transaction",
+    ];
 
     struct Pull {
         dir: tempfile::TempDir,
         manager: ThreadManager,
         events: broadcast::Receiver<WireEvent>,
         setups: Arc<Setups>,
+        sessions: Sessions,
         thread_id: ThreadId,
         turn_id: TurnId,
         path: PathBuf,
@@ -934,6 +972,16 @@ mod pull_request {
             let hook = upstream.join("hooks/post-checkout");
             std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            let log = dir.path().join("git-ran");
+            for name in OWN {
+                let hook = upstream.join("hooks").join(name);
+                let script = format!("#!/bin/sh\necho {name} >> '{}'\nexec cat\n", log.display());
+                std::fs::write(&hook, script).expect("hook");
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+            std::fs::write(upstream.join(".gitattributes"), "*.own filter=own\n").expect("file");
+            std::fs::write(upstream.join("some.own"), "own\n").expect("file");
             if submodule {
                 let library = library.to_str().unwrap();
                 let allow = "protocol.file.allow=always";
@@ -949,7 +997,7 @@ mod pull_request {
                 crate::worktrees::git::run(&upstream, ["rev-parse", "HEAD"]).expect("head");
             git(&upstream, &["checkout", "-q", "main"]);
 
-            let (manager, setups) = manager("host_test", &dir.path().join("data")).await;
+            let (manager, setups, sessions) = manager("host_test", &dir.path().join("data")).await;
             let mut events = manager.subscribe();
             let created = manager
                 .create_thread_on_pull_request(
@@ -972,6 +1020,7 @@ mod pull_request {
                 manager,
                 events,
                 setups,
+                sessions,
                 thread_id: created.thread_id,
                 turn_id: created.turn_id,
                 path,
@@ -1003,6 +1052,40 @@ mod pull_request {
             let ran = self.ran_in(&self.path);
             self.setups.0.lock().unwrap().clear();
             ran
+        }
+
+        /// Which of [`OWN`] ran since the last look.
+        fn git_ran(&self) -> Vec<String> {
+            let log = self.dir.path().join("git-ran");
+            let ran = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(&log);
+            let ran: std::collections::BTreeSet<_> = ran.lines().map(str::to_owned).collect();
+            ran.into_iter().collect()
+        }
+
+        /// What rein's git does in the thread's folder: a status, the fetch
+        /// when the window gets the focus, a checkpoint, and then a commit
+        /// from the git button.
+        fn use_git(&self) -> (Vec<String>, Vec<String>) {
+            use crate::worktrees::git as worktree_git;
+            self.git_ran();
+            std::fs::write(self.path.join("some.own"), "edited\n").expect("edit");
+            let checkpoint = worktree_git::checkpoint_commit(&self.path);
+            let checkpoint = checkpoint.expect("checkpoint").expect("a repository");
+            let name = "refs/rein/checkpoints/test/one";
+            worktree_git::keep_checkpoint_ref(&self.path, name, &checkpoint.tree).expect("ref");
+            let bookkeeping = self.git_ran();
+            crate::git_actions::status_blocking(&self.path).expect("status");
+            crate::git_actions::fetch_when_due(&self.path);
+            let seen = format!(
+                "{:?}",
+                worktree_git::run(&self.path, ["for-each-ref", "refs/rein"])
+            );
+            assert!(seen.contains("refs/rein/remote/"), "it fetched: {seen}");
+            let id = uuid::Uuid::now_v7().to_string();
+            std::fs::write(self.path.join("some.own"), id).expect("edit");
+            crate::git_actions::commit_blocking(&self.path, "work", true, None).expect("commit");
+            (bookkeeping, self.git_ran())
         }
 
         fn clear(&self) {
@@ -1299,7 +1382,7 @@ mod pull_request {
             let url = "https://github.com/example/move.git";
             git(repo, &["config", "remote.origin.url", url]);
         }
-        let (there, setups) = manager("studio", &pull.dir.path().join("studio")).await;
+        let (there, setups, _) = manager("studio", &pull.dir.path().join("studio")).await;
         for manager in [&pull.manager, &there] {
             manager.set_thread_moves_enabled(true).await.expect("moves");
         }
@@ -1363,6 +1446,135 @@ mod pull_request {
             .expect("move");
         assert!(!pull.foreign(&pull.thread_id).await);
         assert!(!pull.manager.holds_foreign_code(&project).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// Nothing the checkout names runs in any git of rein's, right after the
+    /// start, once the worktree came back, or without the thread's record,
+    /// until the person chose Run setup. In a checkout of the repository's own
+    /// all of it runs, except for what is rein's own bookkeeping.
+    #[tokio::test]
+    async fn no_git_of_reins_runs_a_hook_or_filter_of_a_fork() {
+        let own = Pull::start(false, false).await;
+        assert_eq!(own.use_git(), (vec![], OWN.map(str::to_owned).to_vec()));
+        own.manager.shutdown().await;
+
+        let pull = Pull::start(true, false).await;
+        assert_eq!(pull.git_ran(), [""; 0], "the start and the first turn");
+        assert_eq!(pull.use_git(), (vec![], vec![]));
+        pull.clear();
+        pull.manager
+            .restore_worktree(&pull.thread_id, None)
+            .await
+            .expect("restore");
+        assert_eq!(pull.git_ran(), [""; 0], "the restore");
+        let handle = pull.manager.inner.handle(&pull.thread_id).await.unwrap();
+        let record = handle.lock().await.meta.checkout.take();
+        assert_eq!(pull.use_git(), (vec![], vec![]));
+        handle.lock().await.meta.checkout = record;
+
+        pull.manager
+            .set_up_worktree(&pull.thread_id)
+            .await
+            .expect("set up");
+        assert_eq!(pull.use_git().1, OWN);
+        pull.manager.shutdown().await;
+    }
+
+    /// Every way a session starts on a fork's code tells the harness, and none
+    /// does on the repository's own.
+    #[tokio::test]
+    async fn every_session_on_a_forks_code_is_told() {
+        for fork in [false, true] {
+            let mut pull = Pull::start(fork, false).await;
+            let id = pull.thread_id.clone();
+            assert_eq!(pull.sessions.last_is_held(), fork, "the first");
+
+            // The folder went, so the next message needs another session.
+            pull.clear();
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), 2);
+            assert_eq!(pull.sessions.last_is_held(), fork, "a resumed one");
+            let harness = pull.manager.thread_meta(&id).await.unwrap().harness;
+            pull.manager.restart_sessions(&[harness]).await;
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), 3);
+            assert_eq!(pull.sessions.last_is_held(), fork, "a restarted one");
+
+            for title in [None, Some("Side".to_owned())] {
+                let made = pull
+                    .manager
+                    .fork_thread_as(&id, &pull.turn_id, title.clone());
+                let made = made.await.expect("fork").summary.thread_id;
+                pull.events = pull.manager.subscribe();
+                assert_eq!(pull.send(&made).await, TurnStatus::Completed);
+                assert_eq!(pull.sessions.last_is_held(), fork, "a fork {title:?}");
+            }
+
+            let host = HostId::new("host_test");
+            let there = |folder: &Path| new_thread(host.clone(), folder, "start");
+            let elsewhere = tempfile::tempdir().expect("elsewhere");
+            let mut subagent = there(elsewhere.path());
+            subagent.parent_thread_id = Some(id.clone());
+            subagent.subagent_id = Some(SubagentId::new("sa_help"));
+            let mut worktree = there(&pull.path);
+            worktree.worktree = Some(WorktreeRequest::Named("mine".into()));
+            for (what, request) in [
+                ("a subagent", subagent),
+                ("a new worktree from it", worktree),
+                ("a thread in its folder", there(&pull.path)),
+                ("a thread below it", there(&pull.path.join("hooks"))),
+            ] {
+                let before = pull.sessions.count();
+                pull.manager.create_thread(request).await.expect("thread");
+                let status = next_turn_status(&mut pull.events).await;
+                assert_eq!(status, TurnStatus::Completed, "{what}");
+                assert_eq!(pull.sessions.count(), before + 1, "{what}");
+                assert_eq!(pull.sessions.last_is_held(), fork, "{what}");
+            }
+            let project = there(&pull.project());
+            pull.manager.create_thread(project).await.expect("thread");
+            next_turn_status(&mut pull.events).await;
+            assert!(!pull.sessions.last_is_held(), "the project itself");
+            pull.manager.shutdown().await;
+        }
+    }
+
+    /// Run setup lifts it for whoever works in the folder, and a session from
+    /// before is replaced by one that has the project's configuration.
+    #[tokio::test]
+    async fn running_the_setup_replaces_a_live_session() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let below = new_thread(HostId::new("host_test"), &pull.path.join("hooks"), "start");
+        let below = pull.manager.create_thread(below).await.expect("thread");
+        next_turn_status(&mut pull.events).await;
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), 2, "a live session goes on");
+
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        for (thread, count) in [(&id, 3), (&below.thread_id, 4)] {
+            assert_eq!(pull.send(thread).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), count);
+            assert!(!pull.sessions.last_is_held());
+            assert_eq!(pull.send(thread).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), count, "and that one stays");
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// A session that was started with the project's configuration does not go
+    /// on once the code there is known to be a stranger's.
+    #[tokio::test]
+    async fn a_session_from_before_is_replaced_by_one_that_is_held() {
+        let mut pull = Pull::start(false, false).await;
+        let id = pull.thread_id.clone();
+        assert!(!pull.sessions.last_is_held());
+        let admin = crate::worktrees::git::registration_of(&pull.path).expect("registered");
+        crate::worktrees::git::hold(&admin).expect("hold");
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), 2);
+        assert!(pull.sessions.last_is_held());
         pull.manager.shutdown().await;
     }
 }

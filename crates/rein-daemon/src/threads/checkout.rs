@@ -11,6 +11,10 @@ use rein_protocol::MissingWorktree;
 use super::*;
 use crate::worktrees::create::WorktreeCreator;
 use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, checked_out};
+use crate::worktrees::git;
+
+/// What a person can do when an agent cannot be started on a stranger's code.
+pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or, if you trust this code, choose Run setup in the menu of the thread that started on the pull request and send the message again";
 
 /// Told that a thread's worktree is back at a path, so what forgot the folder
 /// (the IDE roots, Settings → Worktrees) learns it again. Must not wait.
@@ -123,8 +127,10 @@ impl ThreadManager {
     }
 
     /// Runs what a stranger's checkout was made without, for a person who
-    /// asked: its checkout hook, its submodules and its `rein.json` setup.
-    /// From then on the worktree is like any other. A step that fails leaves
+    /// asked: its checkout hook, its submodules, its Git LFS files and its
+    /// `rein.json` setup. From then on the worktree is like any other, and the
+    /// next turn of a thread in it starts a session that has the project's own
+    /// agent configuration ([`ThreadSettings::foreign`]). A step that fails leaves
     /// it held, so the person can try again.
     pub async fn set_up_worktree(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
@@ -186,10 +192,15 @@ impl ThreadManager {
     /// Whether `folder` is in a checkout whose code is a stranger's: a
     /// worktree made from it holds the same code (ADR-266).
     pub(crate) async fn holds_foreign_code(&self, folder: &Path) -> bool {
-        let folder = crate::worktrees::git::norm(folder);
-        self.inner.foreign_threads().await.iter().any(|meta| {
-            folder.starts_with(crate::worktrees::git::norm(Path::new(&meta.workspace_path)))
-        })
+        let folder = git::norm(folder);
+        if git::is_held(&folder) {
+            return true;
+        }
+        self.inner
+            .foreign_threads()
+            .await
+            .iter()
+            .any(|meta| folder.starts_with(git::norm(Path::new(&meta.workspace_path))))
     }
 
     /// Whether a new worktree for `request` starts at a stranger's commit:
@@ -217,7 +228,6 @@ impl ThreadManager {
         }
         let workspace = workspace.to_path_buf();
         let common = tokio::task::spawn_blocking(move || {
-            use crate::worktrees::git;
             git::common_dir(&workspace, git::observation_timeout())
         })
         .await;
@@ -284,6 +294,39 @@ impl Inner {
         self.fail_session(handle.clone(), Some(generation), turn, message, Some(hint))
             .await;
         false
+    }
+
+    /// What a session in the thread's folder gets in its environment when the
+    /// code there is a stranger's, `None` when it is not (ADR-266): no git it
+    /// or its agent starts runs a hook or a filter of the checkout either.
+    ///
+    /// The thread's own worktree is marked first, if it is not yet: a record
+    /// can say more than git's (a lost one counts as a stranger's code).
+    pub(super) async fn held_environment(
+        &self,
+        handle: &ThreadHandle,
+    ) -> Result<Option<Vec<(String, String)>>, String> {
+        let (folder, foreign, own) = {
+            let record = handle.lock().await;
+            let own = Target::of(&record.meta).filter(|target| target.foreign);
+            let folder = std::path::PathBuf::from(&record.meta.workspace_path);
+            (folder, record.meta.has_foreign_code(), own.is_some())
+        };
+        tokio::task::spawn_blocking(move || {
+            if !foreign && !git::is_held(&folder) {
+                return Ok(None);
+            }
+            if own
+                && !git::is_held(&folder)
+                && let Some(admin) = git::registration_of(&folder)
+            {
+                git::hold(&admin)?;
+            }
+            git::held_environment(&folder).map(Some)
+        })
+        .await
+        .map_err(|error| format!("could not look at the checkout: {error}"))?
+        .map_err(|error| format!("could not read this checkout's git config: {error}"))
     }
 
     /// Restores the thread's worktree at `path` unless it is there, finishes a
@@ -464,7 +507,7 @@ impl Inner {
             let mut record = handle.lock().await;
             let works_there = match Target::of(&record.meta) {
                 Some(other) => other.is_shared_with(target),
-                None => Path::new(&record.meta.workspace_path) == target.path,
+                None => Path::new(&record.meta.workspace_path).starts_with(&target.path),
             };
             if record.closed || !works_there || !change(&mut record) {
                 continue;

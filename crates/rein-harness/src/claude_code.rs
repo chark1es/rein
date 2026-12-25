@@ -2416,7 +2416,18 @@ fn session_args(
     if let Some(config) = mcp_config {
         args.push("--mcp-config".into());
         args.push(config.display().to_string());
+    }
+    // Without the flag Claude Code adds the project's `.mcp.json`.
+    if mcp_config.is_some() || spec.foreign {
         args.push("--strict-mcp-config".into());
+    }
+    // The project's settings, hooks, permission rules, plugins, skills,
+    // commands, agents and `CLAUDE.md` are its `project` and `local` sources:
+    // `-p` asks nobody whether to trust them, so a stranger's stay out
+    // (ADR-266). A CLI too old for the flag refuses to start.
+    if spec.foreign {
+        args.push("--setting-sources".into());
+        args.push("user".into());
     }
     if let Some(mode) = permission_mode(&spec.env_overrides, spec.runtime_mode) {
         args.push("--permission-mode".into());
@@ -2898,8 +2909,40 @@ mod tests {
         );
     }
 
+    /// A stranger's code (ADR-266): on a first start, a resume and a fork, the
+    /// project's settings and MCP servers stay out, and the person's stay.
+    /// Everything else, and every other thread, is as before.
+    #[test]
+    fn a_strangers_project_configures_nothing() {
+        let config = Path::new("/tmp/rein-mcp.json");
+        for (resume, fork) in [(None, false), (Some("s1"), false), (Some("s1"), true)] {
+            for mcp in [Some(config), None] {
+                let mut spec = spec(Path::new("/tmp"));
+                spec.resume_id = resume.map(str::to_owned);
+                spec.native_fork = fork;
+                let own = session_args(&spec, mcp, None);
+                assert!(!own.iter().any(|arg| arg == "--setting-sources"), "{own:?}");
+                let strict = own.iter().filter(|arg| *arg == "--strict-mcp-config");
+                assert_eq!(strict.count(), usize::from(mcp.is_some()));
+
+                spec.foreign = true;
+                let mut held = session_args(&spec, mcp, None);
+                let at = held.iter().position(|arg| arg == "--setting-sources");
+                let at = at.expect("the project's sources are left out");
+                assert_eq!(held[at + 1], "user");
+                assert!(held.iter().any(|arg| arg == "--strict-mcp-config"));
+                held.drain(at..at + 2);
+                if mcp.is_none() {
+                    held.retain(|arg| arg != "--strict-mcp-config");
+                }
+                assert_eq!(held, own);
+            }
+        }
+    }
+
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,

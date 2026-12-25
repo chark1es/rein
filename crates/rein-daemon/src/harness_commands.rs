@@ -58,7 +58,13 @@ impl HarnessCommandService {
     /// [`Self::list`] with whether the harness's own CLI has `/goal`
     /// (ADR-144), from the same read: the menu and a `/goal` the person
     /// sends always agree on who drives the goal.
+    ///
+    /// Claude Code does not have the project's commands and skills while the
+    /// code is a stranger's (ADR-266), so they are not listed there.
     pub async fn list_set(&self, harness: HarnessKind, workspace: Option<PathBuf>) -> CommandSet {
+        let workspace = workspace.filter(|folder| {
+            harness != HarnessKind::ClaudeCode || !crate::worktrees::git::is_held(folder)
+        });
         let key = (harness, workspace.clone());
         if let Some((at, set)) = self.lock().get(&key)
             && at.elapsed() < FRESH_FOR

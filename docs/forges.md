@@ -797,10 +797,12 @@ is linked to the thread.
 The branch does not track the pull request. The agent is told to push to the pull request's own
 branch by name; the git button would push the new branch instead.
 
-A pull request from a fork is somebody else's code: its checkout runs no git hook, checks out no
-submodules and runs no `rein.json` setup, now or when the worktree is restored later, until you choose
-**Run setup…** in the thread's menu ([worktrees.md](worktrees.md#code-from-a-fork)). Bitbucket Cloud and Azure DevOps offer no ref for a fork's
-commits, so there a thread cannot start on one.
+A pull request from a fork is somebody else's code. Its checkout runs no git hook or filter, checks out no
+submodules, downloads no Git LFS files and runs no `rein.json` setup, now or when the worktree is restored
+later. The agent starts without the configuration the branch brings, and Antigravity and ACP agents, which
+cannot leave it out, do not start there. All of that lasts until you choose **Run setup…** in the thread's
+menu ([worktrees.md](worktrees.md#code-from-a-fork)). Bitbucket Cloud and Azure DevOps offer no ref for a
+fork's commits, so there a thread cannot start on one.
 
 ## Thread links and watching
 

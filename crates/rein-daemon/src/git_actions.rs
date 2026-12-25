@@ -3191,7 +3191,7 @@ static FETCHES: std::sync::LazyLock<std::sync::Mutex<FetchSlots>> =
 /// default branch, unless that happened within [`fetch_wait`]. Requests that
 /// arrive together share one fetch: the later ones wait for it, then find it
 /// recent. Only branches the repository already tracks are asked for.
-fn fetch_when_due(workspace: &Path) {
+pub(crate) fn fetch_when_due(workspace: &Path) {
     let Some(branch) = current_branch(workspace) else {
         return;
     };
@@ -4448,13 +4448,11 @@ fn git_read_capped(
     max_bytes: usize,
 ) -> Result<(Vec<u8>, bool), GitActionError> {
     use std::process::Stdio;
-    let mut command = git::git_command();
+    let mut command = git::command_in(workspace);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index.path());
     }
     command
-        .arg("-C")
-        .arg(workspace)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
