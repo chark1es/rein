@@ -32,7 +32,6 @@ import type {
   ClientRequest,
   DroppedSetting,
   Event,
-  ForgeRepoRef,
   HarnessKind,
   HostId,
   HostSummary,
@@ -75,6 +74,7 @@ import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/in
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
+import type { PullRequestStart } from "@/lib/pullStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
@@ -1398,14 +1398,6 @@ export function closeShortcuts(): void {
  * thread already ran in), or a chat, which has no project and gets its own
  * new folder on the host.
  */
-/** The pull request a new thread starts on, at the commit the person saw. */
-export type PullRequestStart = {
-  repo: ForgeRepoRef;
-  number: number;
-  headSha: string;
-  title: string;
-};
-
 export type NewThreadTarget = (
   | { host: string; workspace: string; chat?: false }
   | { host: string; workspace?: undefined; chat: true }
@@ -1419,9 +1411,15 @@ export type NewThreadTarget = (
   places?: NewThreadPlace[];
   /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
   project?: string;
-  /** Text typed in the draft before it moved here, shown when this slot is empty. */
+  /**
+   * Text typed in the draft before it moved here, for an empty slot. The view
+   * puts it in the saved draft once (`takeDraftSeed`).
+   */
   carry?: string;
-  /** **Work on this PR** (ADR-266): the thread starts on this pull request. */
+  /**
+   * **Work on this PR** (ADR-266): put on the slot's saved draft in the same
+   * way. What the thread starts on is what that draft says, never this.
+   */
   pull?: PullRequestStart;
   /**
    * The computer the draft is for (ADR-134). `openNewThread` always sets it
@@ -1563,7 +1561,10 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group" | "groupSkipped"> = {},
+  extra: Pick<
+    NewThreadTarget,
+    "places" | "project" | "carry" | "pull" | "group" | "groupSkipped"
+  > = {},
 ): boolean {
   const rest = {
     machine: place.machine,
@@ -1572,6 +1573,7 @@ export function openNewThreadOn(
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
+    ...(extra.pull ? { pull: extra.pull } : {}),
   };
   const opened = openNewThread(
     place.workspace === undefined

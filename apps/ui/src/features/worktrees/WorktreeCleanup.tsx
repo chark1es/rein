@@ -4,6 +4,8 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
+import type { ProtoError, WorktreeCleanupReport } from "@/gen";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { formatRelativeTime } from "@/lib/i18n";
 import {
   cleanupDayOptions,
@@ -16,18 +18,54 @@ import { worktreeSettingsResource } from "./worktreeStore";
 
 const OFF = "off";
 
+/** How often the page looks for the first check's report. */
+const FIRST_CHECK_POLL_MS = 60_000;
+
 /**
  * Settings → Worktrees → Clean up finished worktrees (ADR-267): off until a
  * person chooses a number of days on this computer. A daemon too old for it
  * leaves it out of its settings, and nothing is offered.
  */
 export function WorktreeCleanup({ computer }: { computer: ScopeComputer }) {
-  const { t } = useTranslation(["settings", "common"]);
   const { value, saving, save } = useComputerSetting(worktreeSettingsResource, computer);
-  const [confirming, setConfirming] = useState<number | null>(null);
   if (!value?.cleanup) return null;
-  const days = value.cleanup.after_days;
-  const choose = (after_days: number | null) => void save({ cleanup: { after_days } });
+  return (
+    <CleanupSetting
+      computer={computer}
+      days={value.cleanup.after_days}
+      saving={saving}
+      onSave={(after_days) => save({ cleanup: { after_days } })}
+    />
+  );
+}
+
+function CleanupSetting({
+  computer,
+  days,
+  saving,
+  onSave,
+}: {
+  computer: ScopeComputer;
+  /** `null` while it is off. */
+  days: number | null;
+  saving: boolean;
+  onSave: (days: number | null) => Promise<boolean>;
+}) {
+  const { t } = useTranslation(["settings", "common"]);
+  const report = useComputerSetting(worktreeCleanupResource, computer);
+  const [confirming, setConfirming] = useState<number | null>(null);
+  /** The days the question is about, still said while it closes. */
+  const [asked, setAsked] = useState(1);
+  // The first check comes minutes after the setting: looked for until then.
+  useVisibleInterval(
+    report.reload,
+    FIRST_CHECK_POLL_MS,
+    days !== null && report.value !== null && !report.value.checked_at,
+  );
+  const choose = (next: number | null) =>
+    void onSave(next).then((saved) => {
+      if (saved) report.reload();
+    });
   return (
     <div className="q-group">
       <div className="q-field">
@@ -51,17 +89,19 @@ export function WorktreeCleanup({ computer }: { computer: ScopeComputer }) {
             onChange={(picked) => {
               const next = picked === OFF ? null : Number(picked);
               if (next === days) return;
-              if (cleanupNeedsConfirmation(days, next)) setConfirming(next);
-              else choose(next);
+              if (next !== null && cleanupNeedsConfirmation(days, next)) {
+                setAsked(next);
+                setConfirming(next);
+              } else choose(next);
             }}
           />
         </div>
       </div>
-      <CleanupReport computer={computer} on={days !== null} />
+      <CleanupReport report={report.value} error={report.error} on={days !== null} />
       <ConfirmDialog
         open={confirming !== null}
         title={t("worktrees.cleanup.confirmTitle", { computer: computer.name })}
-        description={t("worktrees.cleanup.confirm", { count: confirming ?? 0 })}
+        description={t("worktrees.cleanup.confirm", { count: asked })}
         confirmLabel={t("worktrees.cleanup.turnOn")}
         onOpenChange={(open) => {
           if (!open) setConfirming(null);
@@ -76,9 +116,16 @@ export function WorktreeCleanup({ computer }: { computer: ScopeComputer }) {
 }
 
 /** What was removed, and why the rest stays. */
-function CleanupReport({ computer, on }: { computer: ScopeComputer; on: boolean }) {
+function CleanupReport({
+  report,
+  error,
+  on,
+}: {
+  report: WorktreeCleanupReport | null;
+  error: ProtoError | null;
+  on: boolean;
+}) {
   const { t } = useTranslation(["settings", "common"]);
-  const { value: report, error } = useComputerSetting(worktreeCleanupResource, computer);
   if (error && on) {
     return (
       <p className="q-field-note" role="alert">

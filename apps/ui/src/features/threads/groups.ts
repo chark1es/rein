@@ -583,14 +583,14 @@ function openDraftGroup(state: AppState): ThreadGroup | null {
  */
 export function moveDraftTo(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "pull"> = {},
 ): boolean {
   return moveDraftWith(place, extra, openDraftGroup(getState()));
 }
 
 function moveDraftWith(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry">,
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "pull">,
   group: ThreadGroup | null,
 ): boolean {
   return openNewThreadOn(place, { ...extra, ...draftGroupTo(place.machine, getState(), group) });

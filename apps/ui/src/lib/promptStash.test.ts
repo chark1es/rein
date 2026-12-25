@@ -22,6 +22,19 @@ describe("prompt stash", () => {
     resetStashMemory();
   });
 
+  it("keeps a new-thread draft's pull request with its text", () => {
+    const key = stashKey("new-thread", "h", "~/code");
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "a", repo: "w" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    } as const;
+    expect(pushStash(key, { ...entry("look at it"), pull })).toBe(true);
+    resetStashMemory();
+    expect(popStash(key)).toMatchObject({ text: "look at it", pull });
+  });
+
   it("round-trips text, files and chips through storage", () => {
     const key = stashKey("thread", "h", "thr_1");
     const stash = {

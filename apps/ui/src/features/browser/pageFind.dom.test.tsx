@@ -134,6 +134,28 @@ describe("find on page (ADR-271)", () => {
     expect(asked.map((ask) => ask.fresh)).toEqual([true, true, true]);
   });
 
+  it("searches a page again once it is there, for a text asked while it loaded", async () => {
+    const { bridge, asked, answer, emit } = shell();
+    const { input } = open(bridge);
+    await emit({ kind: "loading", tab: "a", url: "https://example.com/" });
+    await type(input, "log");
+    // Windows only says that it began; the count comes as an event of its own.
+    await answer(null);
+    await emit({ kind: "loaded", tab: "a", url: "https://example.com/" } as TabEvent);
+    expect(asked).toEqual([
+      { text: "log", back: false, fresh: true },
+      { text: "log", back: false, fresh: true },
+    ]);
+    await answer(null);
+    await emit({ kind: "found", tab: "a", current: 1, total: 3 });
+    expect(screen.getByText("1 of 3")).toBeTruthy();
+    // With an empty bar a page loads undisturbed.
+    await type(input, "");
+    await answer(null);
+    await emit({ kind: "loaded", tab: "a", url: "https://example.com/" } as TabEvent);
+    expect(asked).toHaveLength(3);
+  });
+
   it("ends the search when the text or the bar goes, and only if there was one", async () => {
     const first = shell();
     const { input, onClose, view } = open(first.bridge);

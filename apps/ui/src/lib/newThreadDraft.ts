@@ -2,11 +2,13 @@ import type { HostId, RuntimeMode } from "@/gen";
 
 import {
   DEFAULT_NEW_THREAD_WORKSPACE,
+  type DraftChoices,
   type DraftRevision,
   type DraftStore,
   normalizeWorkspace,
   sameRevision,
 } from "./drafts";
+import type { PullRequestStart } from "./pullStart";
 
 /**
  * The New thread dialog's prompt box remembers text per host and folder.
@@ -20,11 +22,10 @@ import {
  * saved draft of its own: a keystroke never replaces another folder's draft.
  */
 
-export type NewThreadDraftSnapshot = {
+export type NewThreadDraftSnapshot = DraftChoices & {
   host: HostId | "";
   workspace: string;
   text: string;
-  pickedMode?: RuntimeMode;
 };
 
 /**
@@ -58,6 +59,7 @@ export class NewThreadDraftSession {
   private workspace: string;
   private text = "";
   private pickedMode: RuntimeMode | undefined;
+  private pull: PullRequestStart | undefined;
   /** The revision of the text on screen: loaded, or returned by the last write. */
   private revision: DraftRevision | null = null;
   private workspaceChosen: boolean;
@@ -76,7 +78,14 @@ export class NewThreadDraftSession {
       host: this.host,
       workspace: this.workspace,
       text: this.text,
+      ...this.choices(),
+    };
+  }
+
+  private choices(): DraftChoices {
+    return {
       ...(this.pickedMode ? { pickedMode: this.pickedMode } : {}),
+      ...(this.pull ? { pull: this.pull } : {}),
     };
   }
 
@@ -143,19 +152,23 @@ export class NewThreadDraftSession {
   }
 
   /**
-   * Whether a folder's slot has no saved text. A keystroke may move the
+   * Whether a folder's slot has no saved draft. A keystroke may move the
    * session to a folder whose slot is empty (there is nothing to replace), but
    * never into a slot that already holds a draft the person is not looking at.
    */
   slotIsEmpty(workspace: string): boolean {
     if (!this.host) return true;
     const next = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
-    return this.store.readNewThreadDraftEntry(this.host, next).text.length === 0;
+    return this.store.readNewThreadDraftEntry(this.host, next).revision === null;
   }
 
-  /** Putting a prompt aside or bringing it back replaces both fields in one write. */
-  replaceDraft(text: string, pickedMode?: RuntimeMode): NewThreadDraftSnapshot {
-    this.pickedMode = pickedMode;
+  /**
+   * Puts another draft in the slot, all of it in one write. `choices` is asked
+   * for every time: a pull request left out is a start in another folder.
+   */
+  replaceDraft(text: string, choices: DraftChoices): NewThreadDraftSnapshot {
+    this.pickedMode = choices.pickedMode;
+    this.pull = choices.pull;
     this.setText(text);
     return this.snapshot();
   }
@@ -164,20 +177,33 @@ export class NewThreadDraftSession {
   setText(text: string): void {
     this.text = text;
     if (!this.host) return;
-    this.revision = this.store.writeNewThreadDraft(
-      this.host,
-      this.workspace,
-      text,
-      this.pickedMode,
-    );
+    this.revision = this.store.writeNewThreadDraft(this.host, this.workspace, text, this.choices());
   }
 
   /** Keep a pick with the text, never overwriting a newer edit in another tab. */
   pickMode(mode: RuntimeMode): void {
     this.pickedMode = mode;
-    if (!this.host || !this.text) return;
+    if (this.host && this.text) this.saveChoices();
+  }
+
+  /** The pull request the thread starts on, or none any more: saved without text, too. */
+  setPull(pull: PullRequestStart | undefined): void {
+    this.pull = pull;
+    if (this.host) this.saveChoices();
+  }
+
+  private saveChoices(): void {
     const current = this.store.readNewThreadDraftRevision(this.host, this.workspace);
     if (sameRevision(current, this.revision)) this.setText(this.text);
+  }
+
+  /**
+   * Resolves once the draft as it is now outlives the page, or the person has
+   * sent or emptied it (ADR-270). Never, while storage refuses it.
+   */
+  async kept(): Promise<void> {
+    if (!this.host || !this.revision) return new Promise(() => undefined);
+    return this.store.newThreadDraftKept(this.host, this.workspace, this.revision);
   }
 
   /**
@@ -216,6 +242,7 @@ export class NewThreadDraftSession {
     ) {
       this.text = "";
       this.pickedMode = undefined;
+      this.pull = undefined;
       this.revision = null;
     }
     return true;
@@ -249,6 +276,7 @@ export class NewThreadDraftSession {
     const entry = this.store.readNewThreadDraftEntry(this.host, this.workspace);
     this.text = entry.text;
     this.pickedMode = entry.pickedMode;
+    this.pull = entry.pull;
     this.revision = entry.revision;
   }
 }

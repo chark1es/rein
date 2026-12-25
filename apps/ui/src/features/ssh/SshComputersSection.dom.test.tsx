@@ -32,11 +32,13 @@ vi.mock("@/lib/toast", () => ({
 
 const actions = vi.hoisted(() => ({
   pairAgain: vi.fn(async (_id: string, _password?: string): Promise<void> => undefined),
+  remove: vi.fn(async (_id: string) => ({ revoked: true })),
 }));
 
 vi.mock("./sshActions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./sshActions")>()),
   pairAgain: actions.pairAgain,
+  removeSshComputer: actions.remove,
 }));
 
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
@@ -47,6 +49,7 @@ import {
   type SshShell,
   setSshShellForTests,
 } from "@/lib/platform/sshShell";
+import { pauseBeforeConfirming } from "@/test/twoStep";
 import { SshComputersSection } from "./SshComputersSection";
 import { resetSshComputersForTests } from "./sshComputers";
 
@@ -153,6 +156,21 @@ describe("Settings → Hosts → Over SSH (ADR-142)", () => {
         description: "the computer did not finish the pairing in time",
       },
     ]);
+  });
+
+  it("removes on a second press after a pause, never on a double tap", async () => {
+    await show({ status: "online", error: null });
+    const tap = (name: string) =>
+      act(async () => {
+        fireEvent.click(screen.getByRole("button", { name }));
+      });
+    await tap("Remove");
+    expect(screen.getByRole("status").textContent).toContain("revokes this app");
+    await tap("Remove box?");
+    expect(actions.remove).not.toHaveBeenCalled();
+    await pauseBeforeConfirming();
+    await tap("Remove box?");
+    expect(actions.remove).toHaveBeenCalledExactlyOnceWith(ID);
   });
 
   const waiting: SshForwardState = { waiting: { retry_in_ms: 30_000, reason: "auth_needed" } };

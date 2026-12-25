@@ -67,6 +67,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
+import { takeDraftSeed } from "@/features/threads/draftGroupDrop";
 import {
   draftGroupOf,
   dropDraftGroup,
@@ -117,8 +118,10 @@ import {
   stashKey,
   useStashes,
 } from "@/lib/promptStash";
+import type { PullRequestStart } from "@/lib/pullStart";
 import {
   closeNewThread,
+  getClient,
   getState,
   newStartId,
   pushToast,
@@ -368,9 +371,8 @@ export function NewThreadView() {
   const ownGroup = groupDropped === preset ? null : draftGroupOf(preset);
   const draftGroup = ownGroup && groupsHere ? ownGroup : null;
   const skippedGroup = ownGroup && !groupsHere ? ownGroup : null;
-  // **Work on this PR** (ADR-266): the person can still start without it.
-  const [pullDropped, setPullDropped] = useState<object | null>(null);
-  const pull = pullDropped === preset ? null : (preset?.pull ?? null);
+  /** **Work on this PR** (ADR-266), as the saved draft on screen says. */
+  const [pull, setPull] = useState<PullRequestStart>();
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -458,6 +460,7 @@ export function NewThreadView() {
       setBoundHost(draft.host);
       setWorkspace(draft.workspace);
       setPickedMode(draft.pickedMode);
+      setPull(draft.pull);
       showText(draft.text);
     },
     [showText],
@@ -484,6 +487,7 @@ export function NewThreadView() {
       setBoundHost("");
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
       setPickedMode(undefined);
+      setPull(undefined);
       showText("");
       setEnvMode("local");
       setOriginError(null);
@@ -541,9 +545,27 @@ export function NewThreadView() {
   // Choosing another project while the draft is open moves the box to that
   // project's own saved text.
   useEffect(() => {
-    if (!open || !preset || appliedPreset.current === preset) return;
-    appliedPreset.current = preset;
+    if (!open || !preset) return;
     const session = draftSession();
+    // The computer picker moves the open draft in one transition (ADR-134),
+    // and **Work on this PR** opens one: what they bring goes into the slot's
+    // saved draft, once, as soon as there is a slot.
+    const seed = () => {
+      if (session.snapshot().host === "") return;
+      const { carry, pull: starts } = takeDraftSeed(preset);
+      // Words, and the pick that belongs to them, never over the slot's own.
+      if (carry && session.snapshot().text === "") {
+        if (pickedMode) session.pickMode(pickedMode);
+        session.setText(carry);
+      }
+      if (starts) session.setPull(starts);
+      if (carry || starts) showDraft(session.snapshot());
+    };
+    if (appliedPreset.current === preset) {
+      seed();
+      return;
+    }
+    appliedPreset.current = preset;
     if (hosts[preset.host]?.online && preset.host !== session.snapshot().host) {
       hostChosen.current = true;
       showDraft(session.selectHost(preset.host));
@@ -554,13 +576,7 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
-    // The computer picker moves the open prompt in one transition (ADR-134).
-    // Carry its explicit pick too, but never over a destination draft.
-    if (preset.carry && session.snapshot().text === "") {
-      if (pickedMode) session.pickMode(pickedMode);
-      session.setText(preset.carry);
-      showDraft(session.snapshot());
-    }
+    seed();
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
     if (!preset.auto) {
@@ -786,8 +802,15 @@ export function NewThreadView() {
       setEnvMode("local");
     }
   }, [gitProject]);
-  const worktree = pull !== null || (gitProject && envMode === "worktree");
+  const worktree = pull !== undefined || (gitProject && envMode === "worktree");
   const offline = connection !== "online";
+  // The draft keeps the pull request on a computer that cannot start on one,
+  // and does not start: without it, the agent would work in the project's own
+  // checkout.
+  const pullBlock =
+    pull && !offline && getClient().prActions !== true
+      ? t("newThread.pull.unsupported", { number: pull.number })
+      : null;
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
   const attachments = useAttachmentDrafts(newThreadTrayKey(boundHost, workspace), {
@@ -814,11 +837,13 @@ export function NewThreadView() {
       selection: preset,
       ready: captureReady,
       // Into the slot's own draft, not a recalled prompt the box may show.
+      // The answer settles once that draft can no longer lose it.
       addText: (text) => {
         const session = draftSession();
         const draft = session.snapshot();
         const written = draft.text.trimEnd();
-        showDraft(session.replaceDraft(written ? `${written}\n\n${text}` : text, draft.pickedMode));
+        showDraft(session.replaceDraft(written ? `${written}\n\n${text}` : text, draft));
+        return session.kept();
       },
     },
   );
@@ -983,6 +1008,7 @@ export function NewThreadView() {
   const disabledReason =
     (savedStart ? null : attachments.blockedReason) ??
     modeBlock ??
+    (savedStart ? null : pullBlock) ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -1041,6 +1067,7 @@ export function NewThreadView() {
         // revision that was sent: newer text from another tab survives.
         if (!submission.keepDraft && session.clearSubmitted(submission)) {
           setPickedMode(session.snapshot().pickedMode);
+          setPull(session.snapshot().pull);
         }
         const recalledNow = editorHistory.current.index;
         if (recalledNow < 0 || recalledNow === historyIndex) {
@@ -1106,7 +1133,7 @@ export function NewThreadView() {
       await resendSaved(savedStart);
       return;
     }
-    if (modeBlock !== null || attachments.blockedReason) return;
+    if (modeBlock !== null || pullBlock !== null || attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -1224,6 +1251,12 @@ export function NewThreadView() {
     const refsKey = draftReferencesKey(draft);
     settleStarted(draft, input.chat === true, sent.keys, historyIndex);
     clearSentReferences(refsKey, sentReferences);
+    // The next task starts where this one did, not in the project's checkout.
+    const next = sessionRef.current?.snapshot();
+    if (input.pull && next?.host === draft.host && next.workspace === draft.slotWorkspace) {
+      sessionRef.current?.setPull(input.pull);
+      setPull(input.pull);
+    }
     textareaRef.current?.focus();
     const result = await startThread({ ...input, fromDraft: true, background: true });
     if (result.ok) {
@@ -1252,7 +1285,13 @@ export function NewThreadView() {
       // A recall the person opened while the start was in flight is closed:
       // the box now shows the slot's own text, and a retry must start it as
       // the draft (cleared on success), not as a recall that keeps it.
-      showDraft(session.replaceDraft(draft.text, snapshot.pickedMode ?? pickedMode));
+      const mode = snapshot.pickedMode ?? pickedMode;
+      showDraft(
+        session.replaceDraft(draft.text, {
+          ...(mode ? { pickedMode: mode } : {}),
+          ...(input.pull ? { pull: input.pull } : {}),
+        }),
+      );
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       // The refused prompt is back in the box, so the offer to start it from
@@ -1264,6 +1303,7 @@ export function NewThreadView() {
     const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
       text: draft.text,
       ...(pickedMode ? { pickedMode } : {}),
+      ...(input.pull ? { pull: input.pull } : {}),
       attachments: sent.attachments ?? [],
       references: [...sentReferences],
       at: Date.now(),
@@ -1286,15 +1326,22 @@ export function NewThreadView() {
     // An append belongs to the destination draft. Only an empty slot takes
     // the refused prompt's choice along with its text.
     const mergedMode = existing ? stored.pickedMode : pickedMode;
+    // Its pull request goes along all the same, unless the draft has its own:
+    // words about one never start in the project's checkout.
+    const mergedPull = stored.pull ?? input.pull;
+    const choices = {
+      ...(mergedMode ? { pickedMode: mergedMode } : {}),
+      ...(mergedPull ? { pull: mergedPull } : {}),
+    };
     if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
       // The toast says the prompt is under the draft, so the box shows it,
       // after a recalled start too. A recall the person opened since is
       // closed: typing over it would replace the slot's text, and with it the
       // refused prompt the toast just promised was kept.
-      showDraft(session.replaceDraft(merged, mergedMode));
+      showDraft(session.replaceDraft(merged, choices));
       attachments.restore(sent.attachments ?? []);
     } else {
-      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, mergedMode);
+      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, choices);
     }
     writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
     pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
@@ -1321,6 +1368,7 @@ export function NewThreadView() {
       const kept = pushStash(draftStashKey, {
         text: prompt,
         ...(!recalled && pickedMode ? { pickedMode } : {}),
+        ...(!recalled && pull ? { pull } : {}),
         attachments: recalled ? [] : attachments.attachments,
         references: recalled ? [] : [...references],
         at: Date.now(),
@@ -1341,7 +1389,7 @@ export function NewThreadView() {
         // and chips untouched.
         showText(draftSession().snapshot().text);
       } else {
-        showDraft(draftSession().replaceDraft(""));
+        showDraft(draftSession().replaceDraft("", {}));
         attachments.clear();
         setReferences([]);
       }
@@ -1349,7 +1397,14 @@ export function NewThreadView() {
     }
     const saved = popStash(draftStashKey);
     if (!saved) return;
-    showDraft(draftSession().replaceDraft(saved.text, saved.pickedMode));
+    // A pull request this empty draft was given stays, unless the prompt has its own.
+    const starts = saved.pull ?? pull;
+    showDraft(
+      draftSession().replaceDraft(saved.text, {
+        ...(saved.pickedMode ? { pickedMode: saved.pickedMode } : {}),
+        ...(starts ? { pull: starts } : {}),
+      }),
+    );
     attachments.restore(saved.attachments);
     setReferences(saved.references);
     requestAnimationFrame(() => {
@@ -1778,7 +1833,13 @@ export function NewThreadView() {
       </label>
     ) : null;
   const machine = (
-    <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} phone={isPhone} />
+    <DraftMachineChip
+      preset={preset}
+      text={prompt}
+      pull={pull}
+      fallback={hostChip}
+      phone={isPhone}
+    />
   );
 
   // What T3 Code shows as banners: under the composer on a desktop, out of
@@ -1830,10 +1891,18 @@ export function NewThreadView() {
               aria-label={t("newThread.pull.remove")}
               title={t("newThread.pull.remove")}
               disabled={starting}
-              onClick={() => setPullDropped(preset)}
+              onClick={() => {
+                draftSession().setPull(undefined);
+                setPull(undefined);
+              }}
             >
               <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             </button>
+          </p>
+        ) : null}
+        {pullBlock ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-2">
+            {pullBlock}
           </p>
         ) : null}
         {draftGroup ? (

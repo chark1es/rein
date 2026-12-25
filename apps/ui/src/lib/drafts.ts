@@ -1,4 +1,5 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
+import { type PullRequestStart, parsePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { freeSpareBytes } from "./spareBytes";
 
@@ -63,12 +64,20 @@ export type DraftRevision = {
   nonce: string;
 };
 
-/** A value as stored: the text, its revision and when it was last touched. */
-export type StoredDraft = DraftRevision & {
-  text: string;
+/** What a new-thread draft holds beside its text. */
+export type DraftChoices = {
   /** Only a choice the person made for this new-thread draft. */
   pickedMode?: RuntimeMode;
+  /**
+   * The pull request the thread starts on (ADR-266). Part of the draft: its
+   * text is about it, and without it the thread would run in the project's own
+   * checkout. It holds a draft without text, too.
+   */
+  pull?: PullRequestStart;
 };
+
+/** A value as stored: the text, its revision and when it was last touched. */
+export type StoredDraft = DraftRevision & DraftChoices & { text: string };
 
 export type DraftTarget = {
   scope: DraftScope;
@@ -77,9 +86,8 @@ export type DraftTarget = {
 };
 
 /** One saved draft as this tab sees it. */
-export type DraftEntry = {
+export type DraftEntry = DraftChoices & {
   text: string;
-  pickedMode?: RuntimeMode;
   revision: DraftRevision | null;
 };
 
@@ -120,7 +128,8 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object") return null;
     const record = parsed as Record<string, unknown>;
-    if (typeof record.text !== "string" || record.text.length === 0) return null;
+    const pull = parsePullStart(record.pull);
+    if (typeof record.text !== "string" || (record.text.length === 0 && !pull)) return null;
     if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return null;
     // Values written before revisions carried a nonce are still drafts.
     const nonce = typeof record.nonce === "string" ? record.nonce : "";
@@ -129,6 +138,7 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
       updatedAt: record.updatedAt,
       nonce,
       ...(isRuntimeMode(record.pickedMode) ? { pickedMode: record.pickedMode } : {}),
+      ...(pull ? { pull } : {}),
     };
   } catch {
     return null;
@@ -144,6 +154,7 @@ function draftEntry(value: StoredDraft | null | undefined): DraftEntry {
     text: value?.text ?? "",
     revision: value ? revisionOf(value) : null,
     ...(value?.pickedMode ? { pickedMode: value.pickedMode } : {}),
+    ...(value?.pull ? { pull: value.pull } : {}),
   };
 }
 
@@ -314,6 +325,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const failedWrites = new Set<string>();
   /** Keys this tab removed, with the revision it meant to remove. */
   const pendingRemoves = new Map<string, DraftRevision>();
+  /** Callers of {@link newThreadKept} still waiting. */
+  let waits: { key: string; revision: DraftRevision; resolve: () => void }[] = [];
   let loaded = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -472,6 +485,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
           memory.set(key, read.value);
           pendingWrites.delete(key);
           failedWrites.delete(key);
+          // What this tab wrote is gone, and nobody gave it up.
+          waits = waits.filter((wait) => wait.key !== key);
           adopted(key, read.value);
           continue;
         }
@@ -481,6 +496,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         memory.set(key, value);
         pendingWrites.delete(key);
         failedWrites.delete(key);
+        settleWaits(key, revisionOf(value));
       } catch {
         // The value stays in memory and pending; it just must not hold a slot
         // in the cap, because storage never received it.
@@ -574,11 +590,11 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     host: string,
     target: string,
     text: string,
-    pickedMode?: RuntimeMode,
+    { pickedMode, pull }: DraftChoices = {},
   ): DraftRevision | null {
     load();
     const key = draftStorageKey(scope, host, target);
-    if (text.length === 0) {
+    if (text.length === 0 && !pull) {
       // Emptied: remove the slot. This persists any pending text first, so
       // the removal is guarded against the revision storage really holds.
       remove(scope, host, target);
@@ -611,6 +627,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     const value: StoredDraft = {
       text,
       ...(pickedMode ? { pickedMode } : {}),
+      ...(pull ? { pull } : {}),
       updatedAt: Math.max(now(), (base?.updatedAt ?? 0) + 1, previous + 1),
       nonce,
     };
@@ -667,6 +684,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     memory.delete(key);
     pendingWrites.delete(key);
     pendingRemoves.set(key, current);
+    settleWaits(key);
     flush();
     return true;
   }
@@ -736,9 +754,35 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     host: HostId,
     workspace: string,
     text: string,
-    pickedMode?: RuntimeMode,
+    choices?: DraftChoices,
   ): DraftRevision | null {
-    return write("new-thread", host, normalizeWorkspace(workspace), text, pickedMode);
+    return write("new-thread", host, normalizeWorkspace(workspace), text, choices);
+  }
+
+  /**
+   * Resolves once nothing can lose what was written as `revision`: storage
+   * has it, or the person sent or emptied that draft. Never, when another tab's
+   * newer text took its place, and not while storage refuses it; a later write
+   * that lands settles it.
+   */
+  function newThreadKept(host: HostId, workspace: string, revision: DraftRevision): Promise<void> {
+    const key = draftStorageKey("new-thread", host, normalizeWorkspace(workspace));
+    return new Promise((resolve) => {
+      waits.push({ key, revision, resolve });
+      flush();
+      const stored = storedRevision(key);
+      if (stored?.nonce === revision.nonce) settleWaits(key, stored);
+    });
+  }
+
+  /** This tab's text for `key` is stored up to `revision`, or the person gave it up. */
+  function settleWaits(key: string, revision?: DraftRevision): void {
+    waits = waits.filter((wait) => {
+      if (wait.key !== key) return true;
+      if (revision && isStrictlyNewerRevision(wait.revision, revision)) return true;
+      wait.resolve();
+      return false;
+    });
   }
 
   function clearNewThread(host: HostId, workspace: string): void {
@@ -825,6 +869,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     readNewThreadDraft: readNewThread,
     readNewThreadDraftEntry: readNewThreadEntry,
     writeNewThreadDraft: writeNewThread,
+    newThreadDraftKept: newThreadKept,
     clearNewThreadDraft: clearNewThread,
     readNewThreadDraftRevision: newThreadRevision,
     clearNewThreadDraftIfRevision: clearNewThreadIfRevision,

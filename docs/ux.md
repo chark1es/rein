@@ -709,6 +709,8 @@ the line.
 
 Name the consequence and the count; never “Are you sure?”.
 
+- One that asks in place, without a dialog, uses `useTwoStep` (`components/common/twoStep.tsx`, ADR-266): the
+  second press counts only after a pause, and a `TwoStepNote` says what it does.
 - Revoke: “Revoke **Pixel 9**? It loses access to 3 hosts immediately. Running turns continue on the hosts.”
 - Settle needs no confirmation: it is undoable for five seconds (“Settled 1 thread · Undo”), and the daemon refuses it with a reason while a turn runs or an approval waits.
 - Delete MCP: “Delete **playwright**? It stops on 5 targets. Running sessions keep the server until they end.”
