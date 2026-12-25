@@ -4199,6 +4199,35 @@ fn a_chosen_deletion_never_commits_the_file_that_replaced_it() {
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one");
 }
 
+/// `diff.ignoreSubmodules` hides a staged submodule from `git diff`, not from
+/// a commit: its deletion is protected like a file's, and a commit of the
+/// whole index counts it as staged outside the selection.
+#[test]
+fn an_ignored_submodule_still_counts_as_staged() {
+    let repo = Repo::new();
+    add_moved_gitlink(&repo);
+    repo.git(&["config", "diff.ignoreSubmodules", "all"]);
+    repo.git(&["add", "nested"]);
+    let head = repo.head();
+    repo.write("new.txt", "selected\n");
+    let mut selection = vec!["new.txt".to_owned()];
+    selection.extend(filler("z"));
+    let error = as_git((2, 24, 1), || {
+        commit_blocking(repo.path(), "Selected", true, Some(&selection))
+    })
+    .expect_err("the submodule would come along");
+    assert!(error.to_string().contains("git 2.24.1"), "{error:?}");
+    assert_eq!(repo.head(), head);
+
+    repo.git(&["rm", "-q", "-f", "--cached", "nested"]);
+    std::fs::remove_dir_all(repo.path().join("nested")).expect("remove");
+    repo.write("nested", "replaced\n");
+    let chosen = ["nested".to_owned()];
+    let error = commit_blocking(repo.path(), "Delete", false, Some(&chosen)).expect_err("refused");
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+    assert_eq!(repo.head(), head);
+}
+
 /// A branch that shares its name with a tag is read by its own name, so it is
 /// pushed, pinned and named correctly (t3code #24258).
 #[tokio::test]

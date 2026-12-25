@@ -13,9 +13,9 @@
 //! (`REIN_FIXTURE_STALL_STDIN`).
 //!
 //! Two more orderings cover a rate limit that only the exit report carries
-//! after the turn already ended: an answer, a closed stdout and only then the
-//! exit (`REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN`), and an idle close followed by
-//! the exit (`REIN_FIXTURE_LIMIT_EXIT_BETWEEN_TURNS`). The first answers with
+//! after the turn already ended: the reset, a closed stdin, an answer and at
+//! once the exit (`REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN`), and an idle close
+//! followed by the exit (`REIN_FIXTURE_LIMIT_EXIT_BETWEEN_TURNS`). The first answers with
 //! an ordinary newline-terminated frame, exactly as a real peer does, and
 //! `REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE` keeps the transport healthy until the
 //! prompt queued behind the turn reaches it, acts on that prompt without
@@ -443,6 +443,14 @@ fn main() {
                         ".agy-fixture-limit-after-turn-prompt-waiting",
                         ".agy-fixture-limit-after-turn-prompt-gate",
                     );
+                    // The queued prompt is promoted by this answer and must
+                    // find a dead pipe. Were stdin still open until the exit,
+                    // a daemon quick enough to write first would have its
+                    // prompt accepted, which is the other ordering
+                    // (`REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE`). The reset goes
+                    // out first: the daemon kills an agent it cannot write to.
+                    eprintln!("agy-fixture: rate limit reached, resets at 2099-12-01T00:00:00Z");
+                    close_stdin();
                 }
                 if text.contains("REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE") {
                     wait_for_gate(
@@ -495,14 +503,17 @@ fn main() {
                 }
                 if text.contains("REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN") {
                     // Answer this turn with an ordinary newline-terminated
-                    // frame and then exit at once with the reset on stderr. A
+                    // frame and then exit at once, the reset on stderr. A
                     // real peer does not close stdout first and wait: its exit
                     // closes the pipe, so the process can be reaped before the
                     // reader has drained the reply that is already in it. The
                     // reply must still be the turn's result, and the requeue of
                     // anything the completion promoted is what keeps the pause
                     // authoritative.
-                    eprintln!("agy-fixture: rate limit reached, resets at 2099-12-01T00:00:00Z");
+                    if text.contains("REIN_FIXTURE_LINGER") {
+                        // Alive until the daemon's failed write kills it.
+                        stall_forever();
+                    }
                     std::process::exit(7);
                 }
                 if text.contains("REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE") {
@@ -725,6 +736,17 @@ fn close_stdin_and_wait(diagnostic: Option<&str>) -> ! {
         Some(line) => eprintln!("{line}"),
         None => eprintln!("agy-fixture: closing stdin before the next prompt"),
     }
+    close_stdin();
+    if let Ok(cwd) = std::env::current_dir() {
+        let _ = std::fs::write(cwd.join(".agy-fixture-stdin-closed"), b"");
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Closes this process's own stdin, so the daemon's next write fails.
+fn close_stdin() {
     #[cfg(unix)]
     {
         // SAFETY: closing this process's own stdin descriptor is the point of
@@ -732,12 +754,6 @@ fn close_stdin_and_wait(diagnostic: Option<&str>) -> ! {
         unsafe {
             libc::close(0);
         }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let _ = std::fs::write(cwd.join(".agy-fixture-stdin-closed"), b"");
-    }
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 

@@ -165,8 +165,13 @@ impl LateSteer {
 async fn a_steer_declined_after_its_turn_ended_starts_the_next_turn() {
     let mut late = LateSteer::new().await;
     late.decline().await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while late.times_sent() == 0 {
+    // The turn starts while the steer's call still holds the session.
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let summary = late.manager.thread_summary(&late.thread_id).await.unwrap();
+            if let Some(turn_id) = summary.active_turn_id {
+                break turn_id;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -174,12 +179,23 @@ async fn a_steer_declined_after_its_turn_ended_starts_the_next_turn() {
     .expect("the declined steer started");
     let page = late.requeued().await;
     assert!(page.queued.is_empty(), "{page:?}");
+    // One write at a time: its prompt waits for that call to let go.
+    assert_eq!(late.times_sent(), 0);
 
     // The held call returns after that: it must not touch the new turn.
     late.answer().await.expect("the steer was answered");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while late.times_sent() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new turn's prompt was sent");
+    let page = late.requeued().await;
+    assert!(page.queued.is_empty(), "{page:?}");
     assert_eq!(late.times_sent(), 1);
     let summary = late.manager.thread_summary(&late.thread_id).await.unwrap();
-    assert!(summary.active_turn_id.is_some(), "its turn runs");
+    assert_eq!(summary.active_turn_id, Some(started), "its turn runs");
     late.manager.shutdown().await;
 }
 

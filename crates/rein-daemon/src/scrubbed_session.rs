@@ -66,10 +66,12 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
             harness,
             message,
             limit,
+            unsent,
         } => HarnessError::RateLimited {
             harness,
             message: scrub_text(message, guard),
             limit,
+            unsent,
         },
         HarnessError::Protocol { harness, message } => HarnessError::Protocol {
             harness,

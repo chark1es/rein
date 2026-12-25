@@ -1133,6 +1133,7 @@ impl HarnessSession for AcpSession {
                         harness,
                         message: detail,
                         limit,
+                        unsent: unwritten,
                     },
                     None => match mapped {
                         HarnessError::Transport { harness, .. } if unwritten => {

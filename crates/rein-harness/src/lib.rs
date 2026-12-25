@@ -868,6 +868,9 @@ pub enum HarnessError {
         /// The limit the adapter parsed, with its reset when the detail named
         /// one.
         limit: LimitSignal,
+        /// The prompt never reached the transport, as with
+        /// [`Self::NotSent`]. `false` when it may have.
+        unsent: bool,
     },
     /// The vendor protocol did not match what the adapter understands.
     #[error("{harness:?} protocol error: {message}")]
@@ -959,6 +962,15 @@ impl HarnessError {
             Self::RateLimited { limit, .. } => Some(limit),
             _ => None,
         }
+    }
+
+    /// Whether the text is known never to have reached the harness, so it can
+    /// be sent again without a risk of delivering it twice.
+    pub fn never_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotSent { .. } | Self::RateLimited { unsent: true, .. }
+        )
     }
 }
 
