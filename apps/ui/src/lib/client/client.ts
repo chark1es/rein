@@ -1295,6 +1295,8 @@ export class ReinClient {
   private fsDownloadSupported = false;
   /** Whether the daemon says how much space its history takes (`hello.journal_space`, ADR-263). */
   private journalSpaceSupported = false;
+  /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
+  private scheduleFiltersSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -1747,6 +1749,15 @@ export class ReinClient {
    */
   get journalSpace(): boolean {
     return this.journalSpaceSupported;
+  }
+
+  /**
+   * Whether the daemon last reached keeps a webhook task's filters (ADR-268).
+   * `false` before the first hello and for an older daemon, which would drop
+   * them and run the task for every delivery: none are offered there.
+   */
+  get scheduleFilters(): boolean {
+    return this.scheduleFiltersSupported;
   }
 
   /**
@@ -2384,6 +2395,7 @@ export class ReinClient {
       this.fsFindFilesSupported = hello.fs_find_files ?? false;
       this.fsDownloadSupported = hello.fs_download ?? false;
       this.journalSpaceSupported = hello.journal_space ?? false;
+      this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;

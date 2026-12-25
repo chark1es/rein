@@ -418,7 +418,7 @@
       },
       "continue_thread": {
         "label": "One thread, continuing",
-        "hint": "Later runs post into the same conversation."
+        "hint": "Later runs post into the same conversation. One that comes due while you use it waits for its turn."
       },
       "fresh_session": {
         "label": "One thread, fresh session",
@@ -482,6 +482,23 @@
       "placeholdersHint": "No value is left empty. A value is wrapped as untrusted request data.",
       "tunnel": "A public URL needs a tunnel to this daemon (the Connect relay carries the typed socket, not plain HTTP). Point Tailscale Funnel, Cloudflare Tunnel or another reverse proxy at this daemon's loopback port and keep the path."
     },
+    "filters": {
+      "title": "Filters",
+      "hint": "Only deliveries that match every filter start a run. Name a value like a placeholder, without the braces.",
+      "path": "Value of filter {{row}}",
+      "test": "Test of filter {{row}}",
+      "value": "Text of filter {{row}}",
+      "remove": "Remove filter {{row}}",
+      "add": "Add filter",
+      "ops": {
+        "equals": "is",
+        "not_equals": "is not",
+        "contains": "contains",
+        "exists": "exists"
+      },
+      "ignored_one": "{{count}} delivery did not match the filters. Last {{when}}: {{path}}",
+      "ignored_other": "{{count}} deliveries did not match the filters. Last {{when}}: {{path}}"
+    },
     "task": {
       "toggleFailed": "The task did not change.",
       "runFailed": "The run did not start.",
@@ -540,7 +557,9 @@
       "dateTime": "Choose a real date and time.",
       "intervalRange": "Choose between 1 and 10080 units.",
       "time": "Choose a real time of day.",
-      "weekday": "Choose at least one weekday."
+      "weekday": "Choose at least one weekday.",
+      "filterPath": "Filter {{row}}: name a value under body, headers or query, such as body.action.",
+      "filterValue": "Filter {{row}}: write the text to compare with."
     },
     "cron": {
       "fiveFields": "Use five fields: minute hour day-of-month month day-of-week.",

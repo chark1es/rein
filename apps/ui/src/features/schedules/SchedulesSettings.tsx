@@ -51,7 +51,7 @@ import { frameMachine, onScheduleFrame } from "@/lib/client/frames";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
-import { getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
+import { clientFor, getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
 import {
   effortLabel,
@@ -71,6 +71,7 @@ import {
   draftOf,
   effortKnown,
   emptyDraft,
+  filteredText,
   formatDateTime,
   frontSchedulesStore,
   localTimezone,
@@ -81,6 +82,7 @@ import {
   type ScheduleFormErrors,
   type ScheduleKind,
   type SchedulesStore,
+  savedFilters,
   scheduleKindLabel,
   unitLabel,
   validateDraft,
@@ -89,6 +91,7 @@ import {
   weekdayName,
   withKind,
 } from "./index";
+import { WebhookFilters } from "./WebhookFilters";
 
 /**
  * The computer whose tasks this part of the page shows (ADR-159): each
@@ -567,6 +570,9 @@ function ScheduleEditor({
   const agentPicksModel =
     agent?.installed === true && agent.models.length === 0 && agentNamesNoModels(catalog);
   const canSetEffort = schedules.useSchedules((state) => effortKnown(state.tasks));
+  // An older daemon would drop the filters and run for every delivery.
+  const canFilter =
+    draft.schedule.kind === "webhook" && clientFor(on?.key ?? null)?.scheduleFilters === true;
   // The levels the chosen model offers. A stored task's own level stays on
   // offer while it keeps its model, even before (or without) that list.
   const models = catalog?.models ?? [];
@@ -606,6 +612,7 @@ function ScheduleEditor({
             : modelToSend(model, modelPicked, isNativeList(catalog)),
       // Empty clears a level the task had; leaving it out would keep it.
       ...(canSetEffort ? { reasoning_effort: effort ?? "" } : {}),
+      ...(canFilter ? { webhook_filters: savedFilters(draft.webhook_filters ?? []) } : {}),
     };
     const found = validateDraft(current);
     // Choosing a harness that is not installed is refused; a stored task left
@@ -878,6 +885,13 @@ function ScheduleEditor({
         </div>
       </div>
 
+      {canFilter ? (
+        <WebhookFilters
+          filters={draft.webhook_filters ?? []}
+          error={errors.filters}
+          onChange={(webhook_filters) => patch({ webhook_filters })}
+        />
+      ) : null}
       {draft.schedule.kind === "webhook" ? <WebhookPanel task={task} /> : null}
 
       <div className="q-field">
@@ -984,6 +998,7 @@ function TaskRow({
   const busy = schedules.useSchedules((state) => state.saving);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const filtered = filteredText(task);
   const toggle = async () => {
     setError(null);
     const ok = await schedules.setScheduleEnabled(task.task_id, !task.enabled);
@@ -1008,6 +1023,7 @@ function TaskRow({
           {nextRunText(task)}
           {` · ${describeRun(task.last_run)}`}
         </div>
+        {filtered ? <div className="s">{filtered}</div> : null}
         {error ? (
           <div className="s" role="alert" style={{ color: "var(--danger)" }}>
             {error}

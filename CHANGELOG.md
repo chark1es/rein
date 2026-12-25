@@ -60,6 +60,9 @@ All notable changes to rein are recorded here. The format follows
 - **Choose the reasoning effort of a scheduled task.** Settings → Scheduled tasks offers the levels the
   task's model has, and Fast where the model has it. Leave the effort at Not set and a thread keeps its
   own level.
+- **Filters for webhook tasks.** Choose which deliveries start a run, such as `body.action` is `opened`,
+  so a GitHub hook no longer starts an agent for every label and push. Everything else is answered and
+  ignored, and the task shows how many. Needs this version on the computer that runs the task (ADR-268).
 - **Send terminal output to the agent.** Select it and choose **Add to chat**: it lands in the thread's
   draft as a code block.
 - **File positions in terminal output are links.** Click `src/app.ts:12:5` to open that line in the IDE.
@@ -107,6 +110,11 @@ All notable changes to rein are recorded here. The format follows
   does not deny. What you deny there, for all agents or for one, is refused in every mode, also
   when you add it while a thread runs. The other modes always ask before reading or writing outside
   the project folder.
+- **A scheduled task waits while you use its thread.** One that continues a thread was skipped until
+  its next slot when you happened to be chatting there. It now queues behind your turn, at most once,
+  and your turn keeps its own model (ADR-268).
+- **A skipped run says the real reason**, such as a usage limit or an approval waiting for you, instead
+  of always "The previous run is still working".
 - **A subagent finishes when the work it started does.** One that starts its own helper or background
   agent and ends its turn now shows as working, and the parent agent gets its final answer instead of
   "I started two helpers". Waiting counts against the subagent's time budget (15 minutes unless the

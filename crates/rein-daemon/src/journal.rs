@@ -608,6 +608,31 @@ pub struct StoredQueuedMessage {
     /// checked the run itself. Rows written before this field never do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaces_binding: bool,
+    /// The scheduled task whose run this message is (ADR-268), with what the
+    /// task asks its turn to run on. Rows written before this field, and
+    /// every other message, name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<ScheduledRun>,
+}
+
+/// One run of a scheduled task that continues a thread (ADR-268).
+///
+/// A run can wait behind somebody else's turn and messages, so it names its
+/// task, which keeps to one waiting run, and carries the task's model, effort
+/// and speed: the thread takes them when the run's own turn starts, and the
+/// work ahead of it runs as it was sent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledRun {
+    /// The task.
+    pub task_id: ScheduleTaskId,
+    /// The model the run asks for.
+    pub model: String,
+    /// The effort the task names; none leaves the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// The fast tier the task names; none leaves the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 /// One message taken from the queue to steer into a running turn.
@@ -2933,7 +2958,8 @@ impl SqliteJournal {
                 created_at     TEXT NOT NULL,
                 updated_at     TEXT NOT NULL,
                 reasoning_effort TEXT,
-                fast           INTEGER
+                fast           INTEGER,
+                webhook_filters TEXT
             )",
         )
         .execute(&self.pool)
@@ -2944,7 +2970,8 @@ impl SqliteJournal {
         // The spent marker now carries the slot's identity; a database from
         // before that column derives it from the stored schedule on read.
         // A task from before the effort and fast tier names neither (ADR-250);
-        // an older daemon ignores both columns.
+        // an older daemon ignores both columns. One from before filters has
+        // none (ADR-268).
         self.ensure_columns(
             "daemon_schedules",
             &[
@@ -2952,6 +2979,7 @@ impl SqliteJournal {
                 ("once_slot", "TEXT"),
                 ("reasoning_effort", "TEXT"),
                 ("fast", "INTEGER"),
+                ("webhook_filters", "TEXT"),
             ],
         )
         .await?;
@@ -5811,7 +5839,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    reasoning_effort, fast
+                    reasoning_effort, fast, webhook_filters
              FROM daemon_schedules ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -5833,7 +5861,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    reasoning_effort, fast
+                    reasoning_effort, fast, webhook_filters
              FROM daemon_schedules WHERE task_id = ?",
         )
         .bind(task_id.as_str())
@@ -6568,13 +6596,19 @@ async fn upsert_schedule_row(
     let destination = serde_json::to_string(&task.destination)?;
     let destination = destination.trim_matches('"').to_owned();
     let schedule_json = serde_json::to_string(&task.schedule)?;
+    let webhook_filters = task
+        .webhook_filters
+        .as_ref()
+        .filter(|filters| !filters.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_schedules
             (task_id, name, host, workspace_path, harness, agent_id, model,
              runtime_mode, prompt, schedule_json, timezone, destination, enabled,
              thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-             reasoning_effort, fast)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             reasoning_effort, fast, webhook_filters)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -6595,7 +6629,8 @@ async fn upsert_schedule_row(
             next_run_at = excluded.next_run_at,
             updated_at = excluded.updated_at,
             reasoning_effort = excluded.reasoning_effort,
-            fast = excluded.fast",
+            fast = excluded.fast,
+            webhook_filters = excluded.webhook_filters",
     )
     .bind(task.task_id.as_str())
     .bind(&task.name)
@@ -6619,6 +6654,7 @@ async fn upsert_schedule_row(
     .bind(task.updated_at.to_rfc3339())
     .bind(task.reasoning_effort.as_deref())
     .bind(task.fast.map(i64::from))
+    .bind(webhook_filters)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -6671,6 +6707,10 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
     });
     let once_consumed = once_consumed_slot.is_some();
     let timezone: String = row.try_get("timezone")?;
+    let webhook_filters = match row.try_get::<Option<String>, _>("webhook_filters")? {
+        Some(json) => serde_json::from_str(&json)?,
+        None => Vec::new(),
+    };
     Ok(ScheduleTask {
         task_id: ScheduleTaskId::new(task_id),
         name: row.try_get("name")?,
@@ -6684,6 +6724,8 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         runtime_mode: decode_enum(&runtime_mode, "daemon_schedules.runtime_mode")?,
         prompt: row.try_get("prompt")?,
         schedule,
+        webhook_filters: Some(webhook_filters),
+        webhook_filtered: None,
         timezone,
         destination: serde_json::from_str::<ScheduleDestination>(&format!("\"{destination}\""))
             .map_err(|error| {

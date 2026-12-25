@@ -484,6 +484,12 @@ fs_download?: boolean,
  */
 journal_space?: boolean, 
 /**
+ * Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+ * daemon omits it and would run the task for every delivery, so a
+ * client offers no filters there.
+ */
+schedule_filters?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.

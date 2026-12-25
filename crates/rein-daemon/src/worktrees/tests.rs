@@ -6807,6 +6807,7 @@ fn scheduled_draft(path: &Path) -> rein_protocol::ScheduleDraft {
             count: 1,
             unit: rein_protocol::IntervalUnit::Hours,
         },
+        webhook_filters: None,
         timezone: "UTC".into(),
         destination: rein_protocol::ScheduleDestination::ContinueThread,
         enabled: true,

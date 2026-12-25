@@ -264,9 +264,11 @@ pub use rewind::{
     PendingRewind, RewindMethod, RewindPlan, RewindSettings, RewoundPrompt, SessionRewind,
 };
 pub use schedules::{
-    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_PLACEHOLDERS, ScheduleDestination,
-    ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
-    WEBHOOK_RATE_LIMIT_PER_MINUTE, parse_once_date, parse_schedule_time,
+    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_FILTER_PATH_CHARS,
+    MAX_WEBHOOK_FILTER_VALUE_CHARS, MAX_WEBHOOK_FILTERS, MAX_WEBHOOK_PLACEHOLDERS,
+    ScheduleDestination, ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome,
+    ScheduleSpec, ScheduleTask, WEBHOOK_RATE_LIMIT_PER_MINUTE, WebhookFilter, WebhookFilterOp,
+    WebhookFiltered, parse_once_date, parse_schedule_time,
 };
 pub use secrets::{
     OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
