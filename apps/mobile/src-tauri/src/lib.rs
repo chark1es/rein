@@ -11,10 +11,12 @@
 //!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
-//! - `share_text`: the system share sheet for a reply (ADR-118);
+//! - `share_text` / `share_file`: the system share sheet for a reply
+//!   (ADR-118) or a picture (`share_file`, ADR-260);
 //! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
 //!   (ADR-118);
-//! - the Android back button, mapped onto WebView history in MainActivity;
+//! - the Android back button: MainActivity asks the page to close what is open
+//!   first (ADR-260), then walks the WebView's history;
 //! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
 //!   the web interface is downloaded and served from the next start, with the
 //!   built-in one as the fallback.
@@ -33,6 +35,7 @@ mod ota;
 #[path = "../../../desktop/src-tauri/src/port_forward.rs"]
 mod port_forward;
 mod preview;
+mod share_file;
 
 use std::sync::Arc;
 
@@ -862,6 +865,7 @@ pub fn run() {
             push_reconcile_live,
             push_take_pending_link,
             share_text,
+            share_file::share_file,
             glance_status,
             glance_sync,
             deep_link_current,
@@ -891,6 +895,7 @@ pub fn run() {
                 tauri::WebviewWindowBuilder::from_config(_app.handle(), &config)?.build()?;
             }
             spawn_automatic_ota_check(_app.handle());
+            share_file::clear_old_copies(_app.handle());
 
             // Warm-start deep links are pushed into the WebView as a DOM event
             // (and a Tauri event for future listeners) instead of relying on
