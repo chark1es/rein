@@ -36,7 +36,7 @@ fn token(dest: &Path) -> Result<&str, String> {
 }
 
 /// Adds the worktree at `dest` as `args` say, marks it as the child's, and then
-/// checks `branch` out in it.
+/// checks `branch` out in it. A failure leaves nothing of it, or what it says.
 ///
 /// Marked first: the checkout runs the project's hook, and what is at `dest` after
 /// that may be somebody else's. The child does not start in it then.
@@ -56,24 +56,19 @@ fn add(repo: &Path, dest: &Path, branch: &str, args: &[&OsStr]) -> Result<(), St
         tracing::warn!(path = %dest.display(), "a subagent's checkout has no mark, so it will stay");
     }
     let identity = ownership::identity(&made.admin);
-    let checkout = [
-        "-c",
-        "submodule.recurse=false",
-        "checkout",
-        "--quiet",
-        branch,
-    ];
-    let checked_out = git::run_with_timeout(dest, checkout, CREATE_TIMEOUT);
-    let still_there = git::checkout_at(dest).as_ref() == Some(&made)
-        && identity.is_some()
-        && ownership::identity(&made.admin) == identity;
-    if !still_there {
-        return Err(
-            "something else took its place while it was made, and was left as it is".into(),
-        );
-    }
-    checked_out.map(drop).map_err(|error| {
-        let removed = token(dest).map_err(Refusal::NotTheirs).and_then(|token| {
+    let still_there = || {
+        (git::checkout_at(dest).as_ref() == Some(&made)
+            && identity.is_some()
+            && ownership::identity(&made.admin) == identity)
+            .then_some(())
+            .ok_or("something else took its place while it was made, and was left as it is")
+            .map_err(str::to_owned)
+    };
+    let cancel = crate::process_tree::Cancel::new();
+    let made = git::populate_worktree(repo, dest, branch, &still_there, &cancel, CREATE_TIMEOUT);
+    still_there()?;
+    made.map_err(|error| {
+        let _ = token(dest).map_err(Refusal::NotTheirs).and_then(|token| {
             ownership::remove(&Removal {
                 path: dest,
                 common_dir: repo,
@@ -84,52 +79,59 @@ fn add(repo: &Path, dest: &Path, branch: &str, args: &[&OsStr]) -> Result<(), St
                 before: &|_| Ok(()),
             })
         });
-        if removed.is_err() {
-            note_left(repo, dest, branch);
-        }
         format!("{error}{}", crate::worktrees::create::still_listed(dest))
     })
 }
 
+/// Makes the folder that `dest` goes in.
+fn make_parent(dest: &Path) -> Result<(), String> {
+    let Some(parent) = dest.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "could not create the subagent worktree directory {}: {error}",
+            parent.display()
+        )
+    })
+}
+
 /// Has Settings list the checkout of a child that never started: rein keeps no
-/// other record of it.
-fn note_left(repo: &Path, dest: &Path, branch: &str) {
+/// other record of it. With `head`, `branch` was made for it at that commit.
+fn note_left(repo: &Path, dest: &Path, branch: &str, head: Option<&str>) {
     // `<data_dir>/subagents/<id>/worktree`
     if let (Some(data_dir), Ok(token)) = (dest.ancestors().nth(3), token(dest)) {
-        crate::worktrees::create::note_left_child(data_dir, repo, dest, branch, token);
+        crate::worktrees::create::note_left_child(data_dir, repo, dest, branch, head, token);
     }
 }
 
-/// Creates a worktree at `dest` on a new `branch` from `repo`'s `HEAD`.
+/// Creates a worktree at `dest` on a new `branch` from `repo`'s `HEAD`. When that
+/// fails, the branch goes again with the worktree.
 pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "could not create the subagent worktree directory {}: {error}",
-                parent.display()
-            )
-        })?;
-    }
-    add(
-        repo,
-        dest,
-        branch,
-        &["-b".as_ref(), branch.as_ref(), dest.as_os_str()],
-    )
-    .map_err(|error| format!("git worktree add failed for {}: {error}", dest.display()))
+    use crate::worktrees::{create, git};
+    make_parent(dest)?;
+    // One that is there already is somebody's.
+    let start = (!create::branch_exists(repo, branch))
+        .then(|| git::run_with_timeout(repo, ["rev-parse", "HEAD"], GIT_TIMEOUT).ok())
+        .flatten();
+    let new = ["-b".as_ref(), branch.as_ref(), dest.as_os_str()];
+    add(repo, dest, branch, &new).map_err(|error| {
+        let ours = git::checkout_at(dest)
+            .is_some_and(|found| ownership::token_of(&found.admin).as_deref() == token(dest).ok());
+        if ours {
+            note_left(repo, dest, branch, start.as_deref());
+        } else {
+            create::delete_created_branch(repo, dest, branch, start.as_deref());
+        }
+        format!("git worktree add failed for {}: {error}", dest.display())
+    })
 }
 
 /// Checks out the existing `branch` at `dest` again, for a follow-up to a
-/// child whose worktree was removed when it finished (its branch was kept).
+/// child whose worktree was removed when it finished (its branch was kept). What a
+/// failure leaves there is still the child's, and its record lists it.
 pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "could not create the subagent worktree directory {}: {error}",
-                parent.display()
-            )
-        })?;
-    }
+    make_parent(dest)?;
     // A folder deleted by hand leaves git's record of it, which refuses the
     // path. Only this child's own goes: another thread's may be what brings
     // its worktree back (ADR-264).
@@ -278,7 +280,7 @@ pub(crate) fn abandon(data_dir: &Path, repo: &Path, dest: &Path, branch: &str, d
         ownership::in_use(dest)
     });
     if discard && !matches!(removed, Ok(()) | Err(Refusal::NotTheirs(_))) {
-        note_left(repo, dest, branch);
+        note_left(repo, dest, branch, None);
     }
 }
 
@@ -1009,28 +1011,118 @@ mod tests {
         assert!(dest.join("a").exists(), "the checkout is left as it was");
     }
 
+    #[cfg(unix)]
+    fn post_checkout_hook(repo: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().expect("hooks")).expect("hooks");
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// The project's hook sees what `git worktree add` shows it: a new worktree, the
+    /// first time and when the child goes on, though rein marks it in between.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_hook_sees_a_new_worktree() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let log = data.path().join("log");
+        post_checkout_hook(
+            repo.path(),
+            &format!(
+                "echo \"$* $(pwd -P) ${{GIT_DIR-none}} ${{GIT_WORK_TREE-none}}\" >> '{}'",
+                log.display()
+            ),
+        );
+        let native = data.path().join("native");
+        git(
+            repo.path(),
+            &["worktree", "add", "-q", native.to_str().expect("utf-8")],
+        );
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        remove(data.path(), repo.path(), &dest, "rein/sa-one", false).expect("clean");
+        reattach(repo.path(), &dest, "rein/sa-one").expect("again");
+        let log = std::fs::read_to_string(&log).expect("the hook ran");
+        let [by_git, made, again] = log.lines().collect::<Vec<_>>()[..] else {
+            panic!("once each: {log}");
+        };
+        assert!(by_git.starts_with(&"0".repeat(40)), "{by_git}");
+        let real = |path: &Path| std::fs::canonicalize(path).expect("path");
+        let there = |path: &Path| real(path).display().to_string();
+        let expected = by_git.replace(&there(&native), &there(&dest));
+        assert_eq!([made, again], [expected.as_str(); 2]);
+    }
+
+    /// A start that fails leaves nothing, the branch it made included. What a
+    /// follow-up's failure leaves is the child's, so no start takes it away once
+    /// it is clean, and neither does one take what a thread works in by now.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_start_leaves_no_branch_and_a_failed_follow_up_no_note() {
+        use crate::worktrees::create::{branch_exists, left_behind, sweep_pending};
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        let branch = "rein/sa-one";
+        post_checkout_hook(repo.path(), "exit 1");
+        create(repo.path(), &dest, branch).expect_err("the hook fails");
+        assert!(!dest.exists() && !branch_exists(repo.path(), branch));
+        git(repo.path(), &["branch", branch]);
+        create(repo.path(), &dest, branch).expect_err("it is somebody's");
+        assert!(branch_exists(repo.path(), branch));
+        git(repo.path(), &["branch", "-D", branch]);
+
+        // A note goes with what it is about, and its branch.
+        post_checkout_hook(repo.path(), "echo mine > notes.md; exit 1");
+        create(repo.path(), &dest, branch).expect_err("the hook fails");
+        assert_eq!(left_behind(data.path()).len(), 1);
+        std::fs::remove_file(dest.join("notes.md")).expect("moved out");
+        assert_eq!(sweep_pending(data.path(), &[]), std::slice::from_ref(&dest));
+        assert!(!dest.exists() && !branch_exists(repo.path(), branch));
+        assert!(left_behind(data.path()).is_empty());
+
+        // The same, but a thread works there, or in a folder inside.
+        for inside in [&dest, &dest.join("src")] {
+            create(repo.path(), &dest, branch).expect_err("the hook fails");
+            std::fs::remove_file(dest.join("notes.md")).expect("clean");
+            let in_use = [inside.display().to_string()];
+            assert!(sweep_pending(data.path(), &in_use).is_empty());
+            assert!(dest.join("a").is_file() && left_behind(data.path()).is_empty());
+            super::super::worktree::remove(data.path(), repo.path(), &dest, branch, true, &|| {
+                false
+            })
+            .expect("remove");
+        }
+
+        git(repo.path(), &["branch", branch]);
+        reattach(repo.path(), &dest, branch).expect_err("the hook fails");
+        assert!(dest.join("notes.md").is_file());
+        assert!(left_behind(data.path()).is_empty(), "its record lists it");
+        std::fs::remove_file(dest.join("notes.md")).expect("clean");
+        assert!(sweep_pending(data.path(), &[]).is_empty());
+        assert!(dest.join("a").is_file());
+    }
+
     /// Another worktree that takes the child's place while its checkout hook runs
     /// does not get the child's mark, and the child does not start in it.
     #[cfg(unix)]
     #[test]
     fn what_takes_the_place_during_the_hook_is_not_the_childs() {
-        use std::os::unix::fs::PermissionsExt;
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         let moved = data.path().join("moved");
-        let hook = repo.path().join(".git/hooks/post-checkout");
-        std::fs::create_dir_all(hook.parent().expect("hooks")).expect("hooks");
         let script = format!(
-            "#!/bin/sh\nunset $(git rev-parse --local-env-vars)\ncd '{repo}' || exit 1\n\
+            "cd '{repo}' || exit 1\n\
              [ -e .git/swapped ] && exit 0\n: > .git/swapped\n\
-             git worktree move '{dest}' '{moved}' && git worktree add -q -b mine '{dest}'\n",
+             git worktree move '{dest}' '{moved}' && git worktree add -q -b mine '{dest}'",
             repo = repo.path().display(),
             dest = dest.display(),
             moved = moved.display()
         );
-        std::fs::write(&hook, script).expect("hook");
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        post_checkout_hook(repo.path(), &script);
         let error = create(repo.path(), &dest, "rein/sa-one").expect_err("not the child's");
         assert!(error.contains("took its place"), "{error}");
         let token_at = |path: &Path| {

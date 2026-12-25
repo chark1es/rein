@@ -504,6 +504,9 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   the result says that instead, and lists no changed files unless it is on the
   child's branch. A
   follow-up works there again, and **Settings → Worktrees** lists it as orphaned.
+  The project's `post-checkout` hook sees a new worktree each time one is made, as after
+  `git worktree add`. If it fails, the start fails and leaves neither the worktree nor its
+  branch, unless the hook made files git does not ignore: then **Settings → Worktrees** lists it.
   Removing it there names what is in it, such as a clone your build tool made, and
   **Remove anyway** then removes all of it. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,

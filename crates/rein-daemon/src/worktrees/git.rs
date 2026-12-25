@@ -18,11 +18,15 @@ mod add;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{CheckoutAt, add_worktree, checkout_at, common_of, names};
+pub(crate) use add::{
+    CheckoutAt, add_worktree, checkout_at, common_of, names, populate_worktree,
+    run_new_worktree_hook,
+};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{
-    IndexBackup, ReadIndex, Restore, content_changes, refresh_new_checkout, refreshed_index,
+    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
+    refreshed_index,
 };
 pub(crate) use repack::repack_fetched_objects_when_due;
 

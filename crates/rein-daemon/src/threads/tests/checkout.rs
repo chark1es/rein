@@ -982,6 +982,29 @@ async fn a_fork_without_proof_of_its_worktree_is_refused() {
     let known = fixture.meta(&forks[0]).await;
     assert_eq!(known.checkout.expect("proven").owner, owner);
     assert_eq!(fixture.meta(&forks[1]).await.checkout, None);
+
+    // Proven only as it leaves for another computer: what takes the folder while
+    // its files are read is seen all the same.
+    fixture.forget_checkout_of(&forks[0]).await;
+    let on = fixture.manager.set_thread_moves_enabled(true);
+    on.await.expect("on");
+    let attempt = rein_protocol::ComputerMove {
+        id: "move".into(),
+        computer: HostId::new("studio"),
+        name: "Studio".into(),
+        project_id: "project".into(),
+        phase: rein_protocol::MovePhase::Pending,
+    };
+    let begun = fixture.manager.begin_move(&forks[0], attempt);
+    begun.await.expect("begin");
+    let exported = fixture.manager.export_move(&forks[0]).await;
+    assert_eq!(exported.err(), None);
+    let checked = fixture.manager.check_moved_files(&forks[0]).await;
+    assert_eq!(checked, Ok(()));
+    git(fixture.repo.path(), &["worktree", "move", &at, &away]);
+    std::fs::create_dir(&fixture.path).expect("folder");
+    let checked = fixture.manager.check_moved_files(&forks[0]).await;
+    assert_eq!(checked, Err(rein_protocol::MoveFailure::Repository));
     fixture.manager.shutdown().await;
 }
 
@@ -1177,7 +1200,8 @@ impl WorktreeHook for Setups {
 
 /// A daemon killed at any step of a restore loses nothing: the next message
 /// has the branch git's dropped registration named, whole files with their
-/// submodules, and the setup, whether or not the startup sweep came first.
+/// submodules, and the setup, whether or not the startup sweep came first. Killed
+/// before the submodules, it waits for the person to finish them.
 #[tokio::test]
 async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
     let library = worktree_repo();
@@ -1223,6 +1247,23 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
                 );
             }
 
+            if step == "checked out" {
+                let reason = fixture.blocked().await;
+                let sessions = fixture.starts.get().len();
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                assert_eq!(fixture.starts.get().len(), sessions, "{case}");
+                assert_eq!(setups.count(), 0, "{case}");
+                assert!(!path.join("library/README.md").exists(), "{case}");
+                let command = format!(
+                    "`git -C {} -c {allow} submodule update --init --recursive -- library`",
+                    path.display()
+                );
+                assert!(reason.contains(&command), "{case}: {reason}");
+                let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+                git(&path, &update);
+                let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+                assert_eq!(missing, None, "{case}");
+            }
             assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
             let head = crate::worktrees::git::run(&path, ["symbolic-ref", "HEAD"]);
             assert_eq!(head.expect("HEAD"), "refs/heads/feat/y", "{case}");

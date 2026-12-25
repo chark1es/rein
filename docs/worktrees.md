@@ -216,7 +216,10 @@ place), so a crash leaves a complete record or the previous one, never half a
 JSON file. The record names the checkout, branch and a random owner token. rein
 then registers the worktree without checking it out, writes that token into the
 registration's admin dir, and only then populates the working tree. A crash in
-the checkout hook therefore leaves both the token and the record.
+the checkout hook therefore leaves both the token and the record. Your
+`post-checkout` hook still sees a new worktree, as after `git worktree add`: the
+null ref (all zeros) as its first argument, the commit, and `1`. The same goes for
+a subagent's worktree and one that is checked out again.
 
 If the daemon shuts down, it closes create admission, waits for every running
 create to adopt its checkout or start its rollback, and then waits for those
@@ -289,7 +292,7 @@ as for every tracked worktree:
 - an active session or a thread working in it prevents removal;
 - uncommitted changes prevent a plain clear;
 - a thread workspace is only removed when named explicitly, never by **Clear
-  all**.
+  all**. What a failed start left is no thread's, so **Clear all** takes it.
 
 A checkout inside rein's worktree folder (or its data folder) is removed by
 moving it whole into a `.rein-trash` folder beside the others first, and only
@@ -313,10 +316,11 @@ worktree has (`refs/worktree/…`), files git was told to skip. A refusal puts i
 and says what it found.
 
 **Remove anyway** removes the worktree you were shown with everything in it, also a clone
-your build tool made or another worktree inside. Only three things still stop it: a
-program that works there, a lock (on it or on a worktree inside), and the repository
-itself inside it. The branch a subagent worked on goes only while it is at the commit
-you were shown. If another one is at that
+your build tool made or another worktree inside. Only four things still stop it: a
+program that works there, a lock (on it or on a worktree inside), the repository
+itself inside it, and a worktree of another repository inside it, which that repository
+would go on listing. rein names that one, with the command that removes it there. The
+branch a subagent worked on goes only while it is at the commit you were shown. If another one is at that
 path by the time you confirm, it stays, and rein asks you to look again. An app
 from before this version can't say which one it showed, so its **Remove anyway**
 is refused until you reload it.
@@ -400,8 +404,18 @@ clears the half-made checkout and starts over, on the same branch. If you saved 
 file there meanwhile, or locked the worktree, it stays, and the message says what
 to move out or unlock first. If the daemon is killed later, the checkout stays with
 what you did in it since, and the next message does what was still missing: the
-checkout hook, submodules that were never checked out, and the setup actions. Once
-an agent has worked there, nothing is run again.
+checkout hook and the setup actions. Once an agent has worked there, nothing is run
+again.
+
+Submodules are the exception. If the daemon is killed before they were all checked out,
+rein changes nothing in the folder and starts no agent in it, since a half-made
+submodule can't be told from your own work. The message and the strip name the
+submodules and the command that finishes them, such as
+`git -C <worktree> submodule update --init --recursive -- vendor/lib`. Git skips a submodule
+that it began, so if the message names a folder or a lock file, move out what you need
+and delete that first. Then send your message again. Or go on with **Move to project…**, or choose
+**Remove anyway** in **Settings → Worktrees**: the next message then checks everything out
+from the start.
 
 ## Remote hosts
 
