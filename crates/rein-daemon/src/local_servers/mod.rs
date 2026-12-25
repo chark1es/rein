@@ -67,9 +67,10 @@ pub(crate) trait Probe: Send + Sync + 'static {
     fn processes(&self) -> std::io::Result<Vec<ProcessRow>>;
     /// The loopback and every-interface TCP listeners of `pids`.
     fn listening(&self, pids: &HashSet<u32>) -> std::io::Result<Vec<Listening>>;
-    /// The command lines of `pids` the system shows this user, read only
-    /// for processes that listen (ADR-203). A pid it cannot read is left out.
-    fn commands(&self, pids: &HashSet<u32>) -> HashMap<u32, String>;
+    /// The command lines of `pids` (ADR-203). A pid is left out once it has
+    /// ended, and on Windows also where the system does not show it. Any other
+    /// that cannot be read fails the read: it may be running anything.
+    fn commands(&self, pids: &HashSet<u32>) -> std::io::Result<HashMap<u32, String>>;
     /// `pid`'s start time in the unit a stop checks, or `None` when the OS
     /// will not say (ADR-203).
     fn identity(&self, pid: u32) -> Option<u64> {
@@ -560,24 +561,26 @@ impl LocalServerService {
     }
 
     /// Whether something may still run in `dir`, the folder of `threads`
-    /// (ADR-250): a command one of their agents left running, or one of their
-    /// terminals. With no process of theirs alive, whether any program works
-    /// in the folder, such as one that outlived its session. `None` when that
-    /// could not be read. This reads the process table itself: turning port
-    /// discovery off does not turn it off.
+    /// (ADR-250): a command one of their agents left running, one of their
+    /// terminals, or any other program that works in the folder, such as one
+    /// that outlived its session. `None` when that could not be read. This
+    /// reads the process table itself: turning port discovery off does not
+    /// turn it off.
     pub(crate) async fn works_in(&self, threads: &[ThreadId], dir: &Path) -> Option<bool> {
         let mut roots = (self.roots)().await;
         roots.retain(|root| threads.contains(&root.thread_id));
-        let Some(probe) = self.probe.clone() else {
-            return Some(false);
-        };
+        let probe = self.probe.clone()?;
         let workloads = Arc::clone(&self.workloads);
         let (dir, daemon_pid) = (dir.to_path_buf(), self.daemon_pid);
         let work = tokio::task::spawn_blocking(move || {
-            if roots.is_empty() {
-                return Ok(crate::worktrees::trash::in_use_by_process(&dir));
-            }
-            any_at_work(&*probe, &*workloads, &roots, daemon_pid)
+            std::io::Result::Ok(
+                any_at_work(&*probe, &*workloads, &roots, daemon_pid, &dir)?
+                // Windows only says that some program holds the folder, which
+                // a live harness does.
+                || (cfg!(windows)
+                    && roots.is_empty()
+                    && crate::worktrees::trash::in_use_by_process(&dir)),
+            )
         });
         match tokio::time::timeout(SCAN_TIMEOUT, work).await {
             Ok(Ok(Ok(works))) => Some(works),
@@ -792,13 +795,16 @@ impl crate::threads::AgentServers for LocalServerService {
 }
 
 /// Whether anything `roots` started, besides the harnesses' own programs,
-/// still runs (see [`scan::at_work`]).
+/// still runs (see [`scan::at_work`]), or anything else works in `dir`.
 fn any_at_work(
     probe: &dyn Probe,
     workloads: &dyn Workloads,
     roots: &[Root],
     daemon_pid: u32,
+    dir: &Path,
 ) -> std::io::Result<bool> {
+    // Before the table, so that whatever is in the folder is in it, too.
+    let inside = crate::worktrees::trash::processes_in(dir)?;
     let processes = probe.processes()?;
     let leaders: Vec<u32> = roots.iter().map(|root| root.pid).collect();
     let members = workloads.members(&leaders);
@@ -819,10 +825,24 @@ fn any_at_work(
             }
         }
     }
+    // A program an earlier session left is neither below a live one nor marked
+    // as its own. What `owners` has is judged below; a short git of rein's own
+    // is nobody's work.
+    let known = |pid: &u32| {
+        owners.contains_key(pid)
+            || leaders.contains(pid)
+            || harnesses.values().any(|harness| harness.contains(pid))
+            || processes.iter().any(|row| {
+                row.pid == *pid && row.ppid == daemon_pid && row.name.as_deref() == Some("git")
+            })
+    };
+    if !inside.iter().all(known) {
+        return Ok(true);
+    }
     if owners.is_empty() {
         return Ok(false);
     }
-    let commands = probe.commands(&owners.keys().copied().collect());
+    let commands = probe.commands(&owners.keys().copied().collect())?;
     Ok(!scan::at_work(&processes, &harnesses, &owners, &commands).is_empty())
 }
 
@@ -899,7 +919,7 @@ fn scan(
     let commands = if listeners.is_empty() {
         HashMap::new()
     } else {
-        probe.commands(&listeners)
+        probe.commands(&listeners).unwrap_or_default()
     };
     let helpers = scan::helpers(&processes, &harnesses, &owners, &commands);
     listening.retain(|socket| !helpers.contains(&socket.pid));
@@ -976,6 +996,8 @@ pub(crate) mod tests {
         pub(crate) reads: AtomicUsize,
         /// Scans fail while set.
         pub(crate) fail: AtomicBool,
+        /// Only the command lines cannot be read while set.
+        pub(crate) fail_commands: AtomicBool,
         /// Scans wait while set.
         pub(crate) paused: AtomicBool,
         /// Start times by pid; a pid not here asks the OS.
@@ -1005,14 +1027,18 @@ pub(crate) mod tests {
                 .collect())
         }
 
-        fn commands(&self, pids: &HashSet<u32>) -> HashMap<u32, String> {
-            self.commands
+        fn commands(&self, pids: &HashSet<u32>) -> std::io::Result<HashMap<u32, String>> {
+            if self.fail_commands.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("no command lines"));
+            }
+            Ok(self
+                .commands
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|(pid, _)| pids.contains(pid))
                 .map(|(pid, command)| (*pid, command.clone()))
-                .collect()
+                .collect())
         }
 
         fn identity(&self, pid: u32) -> Option<u64> {
@@ -1775,6 +1801,11 @@ pub(crate) mod tests {
         assert_eq!(service.works_in(&t2, dir.path()).await, Some(false));
         probe.fail.store(true, Ordering::SeqCst);
         assert_eq!(service.works_in(&t1, dir.path()).await, None);
+        probe.fail.store(false, Ordering::SeqCst);
+
+        // A shell whose command line cannot be read has not ended.
+        probe.fail_commands.store(true, Ordering::SeqCst);
+        assert_eq!(service.works_in(&t1, dir.path()).await, None);
     }
 
     /// A program that outlived its session is found by the folder it works in.
@@ -1792,9 +1823,30 @@ pub(crate) mod tests {
             .spawn()
             .unwrap();
         let works = service.works_in(&t1, folder.path()).await;
+        assert_eq!(works, Some(true));
+
+        // Nor does a new session hide it, which only has its own.
+        let probe = vite_probe(5173);
+        *probe.processes.lock().unwrap() = vec![ProcessRow {
+            pid: 100,
+            ppid: 1,
+            name: Some("claude".into()),
+            pgid: Some(100),
+            ..ProcessRow::default()
+        }];
+        *probe.commands.lock().unwrap() = HashMap::from([(100, "claude".to_owned())]);
+        let service = service_with(data.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        assert_eq!(service.works_in(&t1, folder.path()).await, Some(true));
+        // The session's own harness works in the folder, and is no work.
+        probe.processes.lock().unwrap()[0].pid = left.id();
+        let service = service_with(data.path(), probe, vec![root("t1", left.id())]);
+        assert_eq!(service.works_in(&t1, folder.path()).await, Some(false));
         left.kill().unwrap();
         left.wait().unwrap();
-        assert_eq!(works, Some(true));
+
+        // A folder that cannot be looked at is not known to be free.
+        let gone = folder.path().join("gone");
+        assert_eq!(service.works_in(&t1, &gone).await, None);
     }
 
     /// `opencode.cmd` on Windows: the session's process is `cmd.exe`, whose

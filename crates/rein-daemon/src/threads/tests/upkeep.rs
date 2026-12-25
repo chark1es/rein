@@ -283,6 +283,49 @@ async fn a_write_that_waits_for_the_rebuild_holds_nobody_else_up() {
     manager.shutdown().await;
 }
 
+/// A turn that starts after the look at the agents, and before the writes are
+/// held back, ends the rebuild before it began: its events would wait for all
+/// of it.
+#[tokio::test]
+async fn a_turn_that_starts_just_before_the_rebuild_goes_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_upkeep");
+    let journal: Arc<dyn Journal> = Arc::new(
+        SqliteJournal::connect(dir.path().join("events.db"))
+            .await
+            .expect("journal"),
+    );
+    // It never says that its turn ended.
+    let harness = FakeHarness::with_events(vec![reported(running_call("a.rs"))]);
+    let manager = open_test_manager_with_journal(harness, host.clone(), journal).await;
+    let mut events = manager.subscribe();
+
+    let writing = manager.inner.write_gate.pass().await;
+    let space = manager.reclaim_journal_space().await.expect("nobody works");
+    assert!(space.reclaiming);
+    manager
+        .create_thread(new_thread(host, dir.path(), "go"))
+        .await
+        .expect("create");
+    while !matches!(next_event(&mut events).await.event, Event::ToolCall { .. }) {}
+    drop(writing);
+
+    let mut space = space;
+    for _ in 0..500 {
+        space = manager.journal_space().await.expect("space");
+        if !space.reclaiming {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!space.reclaiming);
+    let failed = space.failed.expect("it says why");
+    assert!(failed.contains("agent"), "{failed}");
+    // And writes go on.
+    drop(manager.hold_writes().await);
+    manager.shutdown().await;
+}
+
 /// A daemon that stops during a rebuild does not wait for it.
 #[tokio::test]
 async fn a_shutdown_does_not_wait_for_a_rebuild() {

@@ -92,6 +92,12 @@ impl WriteGate {
         }
     }
 
+    /// Keeps the gate from closing, as a write under way does.
+    #[cfg(test)]
+    pub(super) async fn pass(self: &Arc<Self>) -> impl Sized + use<> {
+        self.enter().await
+    }
+
     /// Lets everybody through from now on, for a daemon that is stopping.
     pub(super) fn give_up(&self) {
         self.state().given_up = true;

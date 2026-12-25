@@ -56,7 +56,7 @@ impl Fixture {
         std::fs::write(created.path.join("work.txt"), "work\n").expect("work");
         run(&created.path, &["add", "."]);
         run(&created.path, &["commit", "-q", "-m", "work"]);
-        let checkout = checked_out(&created.path, None).expect("a linked worktree");
+        let checkout = checked_out(&created.path).expect("a linked worktree");
         let commit = checkout.head.clone().expect("head");
         Self {
             target: Target {
@@ -66,7 +66,8 @@ impl Fixture {
                 head: checkout.head,
                 owner: checkout.owner,
                 restoring: None,
-                made: None,
+                whole: false,
+                minted: None,
             },
             repo,
             data,
@@ -247,48 +248,6 @@ fn a_registration_that_still_holds_work_is_left_alone() {
     assert!(admin.join("index").is_file());
 }
 
-/// A row from before the token still knows the registration it was made with:
-/// not a later one of the same name, nor one another folder's create made.
-#[test]
-fn a_row_without_the_token_knows_its_own_registration() {
-    let mut fixture = Fixture::new();
-    let admin = worktree_gitdir(&fixture.target.path).expect("admin dir");
-    let owner = fixture.target.owner.take().expect("token");
-    let at = minted(&owner).expect("a time");
-    fixture.target.branch = None;
-    assert!(!fixture.target.is_own(), "nothing is known of it");
-
-    let made = |by| {
-        Some(Made {
-            admin: admin.clone(),
-            by,
-        })
-    };
-    fixture.target.made = made(at);
-    assert!(fixture.target.is_own());
-    fixture.target.made = made(at - 1);
-    assert!(!fixture.target.is_own(), "made after the thread");
-    fixture.target.made = Some(Made {
-        admin: admin.with_extension("other"),
-        by: at,
-    });
-    assert!(!fixture.target.is_own(), "git's name is another's");
-
-    fixture.target.made = made(at);
-    let folder = fixture.target.path.clone();
-    let (parent, name) = (folder.parent().unwrap(), folder.file_name().unwrap());
-    let claim = claim_path(
-        parent.parent().unwrap(),
-        parent.file_name().unwrap().to_str().unwrap(),
-        Path::new(name),
-    );
-    std::fs::write(claim, "another create").expect("claim");
-    assert!(
-        !fixture.target.is_own(),
-        "the folder's last create is another"
-    );
-}
-
 #[test]
 fn a_locked_registration_is_left_alone() {
     let fixture = Fixture::new();
@@ -330,11 +289,11 @@ fn a_commit_git_cannot_read_is_no_new_record() {
     )
     .expect("script");
     std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let failed = git::network_unix_tests::with_git(failing, || checked_out(path, None));
+    let failed = git::network_unix_tests::with_git(failing, || checked_out(path));
     assert_eq!(failed, None);
 
     run(path, &["checkout", "-q", "--orphan", "fresh"]);
-    let unborn = checked_out(path, None).expect("git answers");
+    let unborn = checked_out(path).expect("git answers");
     assert_eq!(unborn.branch.as_deref(), Some("fresh"));
     assert_eq!(unborn.head, None);
 }
@@ -384,11 +343,44 @@ fn a_restore_killed_before_its_checkout_is_swept() {
     assert!(fixture.target.is_missing());
     assert!(branch_exists(fixture.repo.path(), "feat/x"));
 
-    // One whose files are there is the thread's, whatever its record says.
-    let whole = fixture.restore(None).expect("again");
-    assert!(whole.record.is_some());
-    assert!(sweep_pending(fixture.data.path(), &in_use).is_empty());
-    fixture.assert_back();
+    // One whose files are there is the thread's, whatever its record says, and
+    // whether or not the thread is still there.
+    for in_use in [&in_use[..], &[]] {
+        let whole = fixture.restore(None).expect("again");
+        assert!(whole.record.is_some());
+        assert!(sweep_pending(fixture.data.path(), in_use).is_empty());
+        fixture.assert_back();
+        fixture.clear();
+    }
+}
+
+/// A restore that fails after its files were written goes only as far as it is
+/// rein's: what a person saved there meanwhile stays, and the error says where.
+#[cfg(unix)]
+#[test]
+fn a_failed_restore_leaves_what_a_person_saved_meanwhile() {
+    use std::os::unix::fs::PermissionsExt;
+    for saved in [false, true] {
+        let fixture = Fixture::new();
+        fixture.clear();
+        let hook = fixture.repo.path().join(".git/hooks/post-checkout");
+        let save = if saved {
+            "echo mine > notes.md"
+        } else {
+            "true"
+        };
+        std::fs::write(&hook, format!("#!/bin/sh\n{save}\nexit 1\n")).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let error = fixture.restore(None).expect_err("the hook fails");
+        let RestoreError::Failed { error, .. } = error else {
+            panic!("{error:?}");
+        };
+        let path = &fixture.target.path;
+        assert_eq!(path.join("notes.md").is_file(), saved, "{error}");
+        assert_eq!(path.exists(), saved, "{error}");
+        assert_eq!(error.contains("was left there"), saved, "{error}");
+        assert_eq!(error.contains("notes.md"), saved, "{error}");
+    }
 }
 
 /// Git gives a cleared worktree's record name to the next one of the same

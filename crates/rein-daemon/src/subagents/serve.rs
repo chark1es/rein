@@ -1151,7 +1151,7 @@ impl Inner {
                 {
                     let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+                        worktree::abandon(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }

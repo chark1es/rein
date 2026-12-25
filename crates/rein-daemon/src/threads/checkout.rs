@@ -29,42 +29,86 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return;
         };
-        let (target, identity) = {
-            let record = handle.lock().await;
-            let Some(target) = Target::of(&record.meta) else {
-                return;
-            };
-            (target, record.meta.worktree_identity.clone())
+        let Some(target) = Target::of(&handle.lock().await.meta) else {
+            return;
         };
         let path = target.path.clone();
-        let Ok(Some(mut checkout)) = tokio::task::spawn_blocking(move || {
+        let Ok(Some((mut checkout, identity))) = tokio::task::spawn_blocking(move || {
             // Another checkout's branch is not the one to bring back, and one
             // in the thread's place is recorded when the thread adopts it.
             if !target.is_own() {
                 return None;
             }
-            checked_out(&target.path, identity.as_ref())
+            let identity = crate::worktrees::git::linked_identity(&target.path)?;
+            Some((checked_out(&target.path)?, identity))
         })
         .await
         else {
             return;
         };
         let mut record = handle.lock().await;
-        // Still to be finished, whatever is checked out there meanwhile.
-        checkout.restoring = record
-            .meta
-            .checkout
-            .as_ref()
-            .and_then(|checkout| checkout.restoring.clone());
+        // Still to be finished, whatever is checked out there meanwhile. A
+        // setup alone is not owed any more: an agent was at work there, in a
+        // session that was kept for what it runs.
+        if let Some(recorded) = record.meta.checkout.as_ref().filter(|it| !it.whole) {
+            checkout.restoring = recorded.restoring.clone();
+        }
+        let identity = record.meta.worktree_identity.as_ref().map(|_| identity);
         if record.closed
             || Path::new(&record.meta.workspace_path) != path
-            || record.meta.checkout.as_ref() == Some(&checkout)
+            || (record.meta.checkout.as_ref() == Some(&checkout)
+                && record.meta.worktree_identity == identity)
         {
             return;
         }
         record.meta.checkout = Some(checkout);
+        // Its own one, in a repository that may have been moved since.
+        record.meta.worktree_identity = identity;
         if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
             tracing::warn!(%thread_id, %error, "could not record a thread's checkout");
+        }
+    }
+
+    /// Notes when the worktree of a thread from before its token was recorded
+    /// was made: rein noted it at `noted`, right after it made it at `path`
+    /// (ADR-264). `branch` is the one it was on then, where that is known to be
+    /// this thread's; a name the person gave counts first.
+    pub(crate) async fn note_minted(
+        &self,
+        thread_id: &ThreadId,
+        path: &str,
+        noted: DateTime<Utc>,
+        branch: Option<&str>,
+    ) {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return;
+        };
+        let mut record = handle.lock().await;
+        let meta = &record.meta;
+        let (Some(request), Some(identity)) = (&meta.worktree, &meta.worktree_identity) else {
+            return;
+        };
+        if record.closed
+            || meta.checkout.is_some()
+            || !request.is_requested()
+            || meta.workspace_path != path
+        {
+            return;
+        }
+        let named = request.branch().map(str::trim).filter(|it| !it.is_empty());
+        let checkout = crate::journal::ThreadCheckout {
+            path: path.to_owned(),
+            common_dir: identity.common_dir.clone(),
+            branch: named.or(branch).map(str::to_owned),
+            minted: Some(crate::worktrees::ownership::Minted {
+                from: meta.created_at.timestamp_millis(),
+                by: noted.timestamp_millis(),
+            }),
+            ..Default::default()
+        };
+        record.meta.checkout = Some(checkout);
+        if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
+            tracing::warn!(%thread_id, %error, "could not record when a thread's worktree was made");
         }
     }
 
@@ -99,7 +143,14 @@ impl ThreadManager {
             ));
         };
         self.inner
-            .bring_worktree_back(creator, &handle, &target.path, commit, person_started)
+            .bring_worktree_back(
+                creator,
+                &handle,
+                &target.path,
+                commit,
+                person_started,
+                false,
+            )
             .await
             .map_err(|error| {
                 let (message, hint) = error.explain();
@@ -155,7 +206,7 @@ impl Inner {
             return true;
         }
         let Err(error) = self
-            .bring_worktree_back(creator, handle, &path, None, person_started)
+            .bring_worktree_back(creator, handle, &path, None, person_started, true)
             .await
         else {
             return true;
@@ -170,6 +221,9 @@ impl Inner {
     /// restore that was cut short, and tells whoever has to know.
     /// `person_started` threads run the project's worktree setup again: what it
     /// installed went with the folder (ADR-147).
+    ///
+    /// With `for_agent`, an agent is let into the checkout next. From then on
+    /// nothing is repeated in it, so that is recorded first.
     async fn bring_worktree_back(
         self: &Arc<Self>,
         creator: &WorktreeCreator,
@@ -177,6 +231,7 @@ impl Inner {
         path: &Path,
         commit: Option<String>,
         person_started: bool,
+        for_agent: bool,
     ) -> Result<(), RestoreError> {
         let folder = creator.hold_folder(path).await;
         // Read under the hold: a thread that shares the folder may just have
@@ -189,27 +244,55 @@ impl Inner {
             return Ok(());
         };
         let begun = match creator.look(target.clone(), commit.clone()).await? {
-            Look::There => return Ok(()),
-            Look::Adopted(checkout) => {
-                self.update_checkouts(&target, |record| {
-                    record.linked_worktree = true;
-                    record.branch = checkout.branch.clone();
+            Look::There => {
+                if for_agent && target.whole {
+                    self.update_checkouts(&thread_id, &target, |record| {
+                        if let Some(checkout) = record.meta.checkout.as_mut() {
+                            checkout.restoring = None;
+                            checkout.whole = false;
+                        }
+                    })
+                    .await?;
+                }
+                return Ok(());
+            }
+            Look::Found(found) => {
+                let identity = if found.own {
+                    let path = target.path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::worktrees::git::linked_identity(&path)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
                     // The files there are not the ones the thread left.
-                    record.meta.worktree_identity = None;
-                    record.meta.checkout = Some(checkout.clone());
+                    None
+                };
+                self.update_checkouts(&thread_id, &target, |record| {
+                    record.linked_worktree = true;
+                    if !found.own {
+                        record.branch = found.checkout.branch.clone();
+                    }
+                    if record.meta.worktree_identity.is_some() {
+                        record.meta.worktree_identity = identity.clone();
+                    }
+                    record.meta.checkout = Some(found.checkout.clone());
                 })
-                .await;
+                .await?;
+                found.mark().await;
                 return Ok(());
             }
             Look::Begin(checkout) => checkout,
         };
         // Before anything changes: a daemon killed from here on still knows
         // the branch, which git's registration alone may have named, and whose
-        // the half-made checkout is.
-        self.update_checkouts(&target, |record| {
+        // the half-made checkout is. So a record that cannot be written stops
+        // it here, with nothing changed.
+        self.update_checkouts(&thread_id, &target, |record| {
             record.meta.checkout = Some(begun.clone());
         })
-        .await;
+        .await?;
         if let Err(error) = self.journal.sync().await {
             tracing::warn!(%thread_id, %error, "a worktree's restore may be forgotten if this computer loses power");
         }
@@ -223,17 +306,23 @@ impl Inner {
                 };
                 // Nothing is left of it, so there is nothing to go on from.
                 let gone = path.symlink_metadata().is_err();
-                self.update_checkouts(&target, |record| {
-                    if let Some(checkout) = record.meta.checkout.as_mut() {
-                        if branch.is_some() {
-                            checkout.branch = branch.clone();
+                let noted = self
+                    .update_checkouts(&thread_id, &target, |record| {
+                        if let Some(checkout) = record.meta.checkout.as_mut() {
+                            if branch.is_some() {
+                                checkout.branch = branch.clone();
+                            }
+                            if gone {
+                                checkout.restoring = None;
+                            }
                         }
-                        if gone {
-                            checkout.restoring = None;
-                        }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+                if noted.is_err() {
+                    // The record says that a restore began, and the next look
+                    // finds nothing of it.
+                    tracing::debug!(%thread_id, "a failed restore stays recorded as begun");
+                }
                 return Err(error);
             }
         };
@@ -244,10 +333,11 @@ impl Inner {
             identity,
         } = restored;
         let hook = self.worktree_hook.get().filter(|_| person_started).cloned();
-        if hook.is_none() {
+        if hook.is_none() || for_agent {
             checkout.restoring = None;
+            checkout.whole = false;
         }
-        self.update_checkouts(&target, |record| {
+        self.update_checkouts(&thread_id, &target, |record| {
             record.linked_worktree = true;
             record.branch = checkout.branch.clone();
             // A fork never had one: its files are not its own to restore.
@@ -256,7 +346,7 @@ impl Inner {
             }
             record.meta.checkout = Some(checkout.clone());
         })
-        .await;
+        .await?;
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), path.clone());
         }
@@ -269,13 +359,18 @@ impl Inner {
             let target = target.recorded(&checkout);
             tokio::spawn(async move {
                 hook.worktree_created(&thread_id, &path).await;
-                // A daemon killed before this runs the setup again.
-                inner
-                    .update_checkouts(&target, |record| {
+                if token.is_none() {
+                    return;
+                }
+                // A daemon killed before this runs the setup again, unless an
+                // agent was let in meanwhile.
+                let _ = inner
+                    .update_checkouts(&thread_id, &target, |record| {
                         if let Some(checkout) = record.meta.checkout.as_mut()
                             && checkout.restoring == token
                         {
                             checkout.restoring = None;
+                            checkout.whole = false;
                         }
                     })
                     .await;
@@ -287,23 +382,49 @@ impl Inner {
     /// Changes and records every thread whose worktree is `target`: forks and
     /// side chats share their source's. A thread that only had the same path
     /// keeps its own record.
+    ///
+    /// `first` is the one this is done for. A record that cannot be written
+    /// stays as it was, in memory too, and ends it with the reason: what
+    /// follows would rest on something a restart does not know.
     async fn update_checkouts(
         &self,
+        first: &ThreadId,
         target: &Target,
         change: impl Fn(&mut ThreadRecord) + Send + Sync,
-    ) {
-        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
-        for handle in handles {
+    ) -> Result<(), RestoreError> {
+        let mut handles: Vec<(String, ThreadHandle)> = {
+            let threads = self.threads.lock().await;
+            threads
+                .iter()
+                .map(|(id, handle)| (id.clone(), handle.clone()))
+                .collect()
+        };
+        handles.sort_by_key(|(id, _)| id != first.as_str());
+        for (thread_id, handle) in handles {
             let mut record = handle.lock().await;
             if record.closed
                 || !Target::of(&record.meta).is_some_and(|other| other.is_shared_with(target))
             {
                 continue;
             }
+            let before = (
+                record.linked_worktree,
+                record.branch.clone(),
+                record.meta.worktree_identity.clone(),
+                record.meta.checkout.clone(),
+            );
             change(&mut record);
             if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
-                tracing::warn!(thread_id = %record.meta.thread_id, %error, "could not record a thread's checkout");
+                (
+                    record.linked_worktree,
+                    record.branch,
+                    record.meta.worktree_identity,
+                    record.meta.checkout,
+                ) = before;
+                tracing::warn!(%thread_id, %error, "could not record a thread's checkout");
+                return Err(RestoreError::not_recorded(&error.to_string()));
             }
         }
+        Ok(())
     }
 }
