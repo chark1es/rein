@@ -6,7 +6,7 @@ import { describeError } from "@/features/git-actions/chain";
 import { type GitActionsApi, gitActionsApi } from "@/features/git-actions/store";
 import { openMoveThread, useThreadExtras } from "@/features/threads/extras";
 import type { MissingWorktree, ThreadSummary } from "@/gen";
-import { noteMissingWorktree, useMissingWorktree } from "./missingWorktree";
+import { noteWorktreeStatus, useMissingWorktree } from "./missingWorktree";
 
 /**
  * The strip above the composer of a thread whose worktree was removed
@@ -42,7 +42,7 @@ export function MissingWorktreeBar({
     git
       .status(threadId)
       .then((status) => {
-        if (current) noteMissingWorktree(threadId, status.missing_worktree ?? null);
+        if (current) noteWorktreeStatus(threadId, status);
       })
       .catch(() => {
         // Offline, or not a repository: there is nothing to say about it here.
@@ -65,12 +65,12 @@ export function MissingWorktreeBar({
     setError(null);
     try {
       const status = await git.restoreWorktree(threadId, commit);
-      noteMissingWorktree(threadId, status.missing_worktree ?? null);
+      noteWorktreeStatus(threadId, status);
     } catch (cause) {
       setError(describeError(cause));
       // What stopped it may have changed what the strip offers.
       const status = await git.status(threadId).catch(() => null);
-      if (status) noteMissingWorktree(threadId, status.missing_worktree ?? null);
+      if (status) noteWorktreeStatus(threadId, status);
     } finally {
       setRestoring(false);
     }

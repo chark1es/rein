@@ -667,6 +667,7 @@ impl Inner {
         record.meta.worktree = None;
         record.meta.worktree_identity = None;
         record.meta.checkout = None;
+        record.meta.on_pull_request = false;
         record.linked_worktree =
             crate::worktrees::git::is_linked_worktree(std::path::Path::new(project_path));
         record.branch = None;

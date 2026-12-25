@@ -49,6 +49,7 @@ impl ThreadManager {
             return;
         };
         let mut record = handle.lock().await;
+        let checkout = checkout.of_same_code(record.meta.checkout.as_ref());
         if record.closed
             || Path::new(&record.meta.workspace_path) != path
             || record.meta.checkout.as_ref() == Some(&checkout)
@@ -94,6 +95,7 @@ impl ThreadManager {
         self.inner
             .bring_worktree_back(creator, thread_id, target, commit, person_started)
             .await
+            .map(|_| ())
             .map_err(|error| {
                 let (message, hint) = error.explain();
                 ManagerError::Refused {
@@ -101,6 +103,125 @@ impl ThreadManager {
                     hint: Some(hint),
                 }
             })
+    }
+
+    /// Whether the setup of the thread's worktree is held back because the
+    /// code is a stranger's, so a person can choose to run it (ADR-266).
+    pub(crate) async fn setup_held(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        self.inner.worktrees.get().is_some()
+            && Target::of(&record.meta).is_some_and(|target| target.foreign)
+    }
+
+    /// Runs what a stranger's checkout was made without, for a person who
+    /// asked: its checkout hook, its submodules and its `rein.json` setup.
+    /// From then on the worktree is like any other. A step that fails leaves
+    /// it held, so the person can try again.
+    pub async fn set_up_worktree(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let (target, person_started) = {
+            let record = handle.lock().await;
+            record.check_move_open()?;
+            (
+                Target::of(&record.meta).filter(|target| target.foreign),
+                record.meta.parent_thread_id.is_none(),
+            )
+        };
+        let (Some(creator), Some(mut target)) = (self.inner.worktrees.get(), target) else {
+            return Err(ManagerError::InvalidRequest(
+                "no setup is held back in this thread's folder".into(),
+            ));
+        };
+        let refused = |(message, hint): (String, String)| ManagerError::Refused {
+            message,
+            hint: Some(hint),
+        };
+        let path = target.path.clone();
+        // A folder that is gone comes back with its setup, as any other does.
+        target.foreign = false;
+        let back = self
+            .inner
+            .bring_worktree_back(creator, thread_id, target, None, person_started)
+            .await
+            .map_err(|error| refused(error.explain()))?;
+        if !back {
+            let ran = creator.set_up(&path).await.map_err(|error| {
+                refused((
+                    format!("The setup of this thread's worktree failed: {error}"),
+                    "Choose Run setup again to retry.".to_owned(),
+                ))
+            })?;
+            if !ran {
+                return Err(ManagerError::Conflict(
+                    "this thread's worktree was removed meanwhile; try again".into(),
+                ));
+            }
+        }
+        // Whoever works in the folder works on the same code.
+        self.inner
+            .update_folder(&path, |record| {
+                let held = record.meta.has_foreign_code();
+                if held {
+                    record.meta.trust_code();
+                }
+                held
+            })
+            .await;
+        tracing::info!(%thread_id, path = %path.display(), "a person ran the setup of a fork's checkout");
+        if person_started && !back {
+            self.inner.run_worktree_setup(thread_id, path);
+        }
+        Ok(())
+    }
+
+    /// Whether `folder` is in a checkout whose code is a stranger's: a
+    /// worktree made from it holds the same code (ADR-266).
+    pub(crate) async fn holds_foreign_code(&self, folder: &Path) -> bool {
+        let folder = crate::worktrees::git::norm(folder);
+        self.inner.foreign_threads().await.iter().any(|meta| {
+            folder.starts_with(crate::worktrees::git::norm(Path::new(&meta.workspace_path)))
+        })
+    }
+
+    /// Whether a new worktree for `request` starts at a stranger's commit:
+    /// at the `HEAD` of a folder that holds one, or on a branch such a
+    /// thread's worktree had.
+    pub(super) async fn starts_on_foreign_code(&self, request: &NewThread) -> bool {
+        let workspace = Path::new(&request.workspace_path);
+        if !request.start_from_origin && self.holds_foreign_code(workspace).await {
+            return true;
+        }
+        let Some(branch) = request.worktree.as_ref().and_then(WorktreeRequest::branch) else {
+            return false;
+        };
+        let repositories: Vec<String> = self
+            .inner
+            .foreign_threads()
+            .await
+            .into_iter()
+            .filter_map(|meta| meta.checkout)
+            .filter(|checkout| checkout.branch.as_deref() == Some(branch.trim()))
+            .map(|checkout| checkout.common_dir)
+            .collect();
+        if repositories.is_empty() {
+            return false;
+        }
+        let workspace = workspace.to_path_buf();
+        let common = tokio::task::spawn_blocking(move || {
+            use crate::worktrees::git;
+            git::common_dir(&workspace, git::observation_timeout())
+        })
+        .await;
+        match common {
+            Ok(Ok(common)) => repositories
+                .iter()
+                .any(|repository| Path::new(repository) == common),
+            // Not a repository, or a git that did not answer.
+            _ => true,
+        }
     }
 }
 
@@ -162,7 +283,9 @@ impl Inner {
 
     /// Restores `target` unless its folder is there, and tells whoever has to
     /// know. `person_started` threads run the project's worktree setup again:
-    /// what it installed went with the folder (ADR-147).
+    /// what it installed went with the folder (ADR-147). A stranger's code
+    /// comes back as it was made, without it (ADR-266). Answers whether the
+    /// folder was brought back.
     async fn bring_worktree_back(
         &self,
         creator: &WorktreeCreator,
@@ -170,11 +293,12 @@ impl Inner {
         target: Target,
         commit: Option<String>,
         person_started: bool,
-    ) -> Result<(), RestoreError> {
+    ) -> Result<bool, RestoreError> {
         let path = target.path.clone();
+        let foreign = target.foreign;
         let restored = match creator.restore(target, commit).await {
             Ok(Some(restored)) => restored,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(error) => {
                 if let RestoreError::Failed {
                     branch: Some(branch),
@@ -210,13 +334,34 @@ impl Inner {
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), path.clone());
         }
-        if person_started && let Some(hook) = self.worktree_hook.get().cloned() {
-            let thread_id = thread_id.clone();
-            tokio::spawn(async move {
-                hook.worktree_created(&thread_id, &path).await;
-            });
+        if person_started && !foreign {
+            self.run_worktree_setup(thread_id, path);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Starts the project's worktree setup in `path`, without waiting for it.
+    fn run_worktree_setup(&self, thread_id: &ThreadId, path: std::path::PathBuf) {
+        let Some(hook) = self.worktree_hook.get().cloned() else {
+            return;
+        };
+        let thread_id = thread_id.clone();
+        tokio::spawn(async move {
+            hook.worktree_created(&thread_id, &path).await;
+        });
+    }
+
+    /// The threads whose folder holds a stranger's code.
+    async fn foreign_threads(&self) -> Vec<ThreadMeta> {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        let mut foreign = Vec::new();
+        for handle in handles {
+            let record = handle.lock().await;
+            if !record.closed && record.meta.has_foreign_code() {
+                foreign.push(record.meta.clone());
+            }
+        }
+        foreign
     }
 
     /// Changes and records every thread whose worktree is at `path`: forks and
@@ -226,16 +371,31 @@ impl Inner {
         path: &Path,
         change: impl Fn(&mut ThreadRecord) + Send + Sync,
     ) {
+        self.update_folder(path, |record| {
+            let shares = Target::of(&record.meta).is_some();
+            if shares {
+                change(record);
+            }
+            shares
+        })
+        .await;
+    }
+
+    /// Records every thread that works in `path` and that `change` changed.
+    async fn update_folder(
+        &self,
+        path: &Path,
+        change: impl Fn(&mut ThreadRecord) -> bool + Send + Sync,
+    ) {
         let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
         for handle in handles {
             let mut record = handle.lock().await;
             if record.closed
                 || Path::new(&record.meta.workspace_path) != path
-                || Target::of(&record.meta).is_none()
+                || !change(&mut record)
             {
                 continue;
             }
-            change(&mut record);
             if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                 tracing::warn!(thread_id = %record.meta.thread_id, %error, "could not record a thread's checkout");
             }

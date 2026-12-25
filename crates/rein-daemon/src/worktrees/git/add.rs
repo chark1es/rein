@@ -89,8 +89,26 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    add_worktree_of(repo, dest, args, limit, false)
+}
+
+/// [`add_worktree`]; the checkout of `foreign` code runs no hook (ADR-266).
+pub(crate) fn add_worktree_of<I, S>(
+    repo: &Path,
+    dest: &Path,
+    args: I,
+    limit: Duration,
+    foreign: bool,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let common = super::common_dir(repo, limit).unwrap_or_else(|_| super::norm(repo));
     let mut command = super::command(repo);
+    if foreign {
+        command.args(["-c", super::NO_HOOKS]);
+    }
     command.args(["worktree", "add"]).args(args);
     let turn = Turn::take(common.clone(), TURN);
     let ended = AtomicBool::new(false);

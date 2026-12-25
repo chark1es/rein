@@ -645,6 +645,16 @@
     "restoring": "Restoring…",
     "move": "Move to project…"
   },
+  "worktreeSetup": {
+    "menu": "Run setup…",
+    "held": "Not run: this code is from a fork",
+    "running": "Running setup…",
+    "title": "Run this fork’s setup?",
+    "body": "This code comes from somebody else’s fork. Its checkout hook, its submodules and the setup in its rein.json run on this computer, now and each time this worktree is checked out again. Actions that run when a thread settles do too.",
+    "run": "Run setup",
+    "done": "The fork’s setup ran",
+    "failed": "Couldn’t run the setup"
+  },
   "message": {
     "copy": "Copy message",
     "copied": "Copied",

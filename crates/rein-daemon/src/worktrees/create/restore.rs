@@ -30,6 +30,9 @@ pub(crate) struct Target {
     /// Where `path` led, and git's record of the checkout, as last recorded.
     location: Option<PathBuf>,
     admin: Option<PathBuf>,
+    /// The code is a stranger's: it comes back without running anything of it
+    /// (ADR-266).
+    pub(crate) foreign: bool,
 }
 
 impl Target {
@@ -53,6 +56,7 @@ impl Target {
                 head: checkout.head.clone(),
                 location: checkout.location.as_ref().map(PathBuf::from),
                 admin,
+                foreign: meta.has_foreign_code(),
             });
         }
         // A row from before the record: the repository is known, and the
@@ -72,6 +76,7 @@ impl Target {
             head: None,
             location: None,
             admin,
+            foreign: meta.has_foreign_code(),
         })
     }
 
@@ -146,6 +151,7 @@ pub(crate) fn checked_out(
         head,
         common_dir: now.common_dir,
         location: Some(location_of(path)),
+        foreign: None,
     })
 }
 
@@ -341,13 +347,18 @@ impl WorktreeCreator {
             // The thread has owned this path all along.
             created.keep();
             let identity = git::linked_identity(&created.path);
+            let checkout = checked_out(&created.path, None).unwrap_or(ThreadCheckout {
+                common_dir: target.common_dir.display().to_string(),
+                branch: Some(created.branch),
+                head: None,
+                location: Some(location_of(&created.path)),
+                foreign: None,
+            });
             Ok(Restored {
-                checkout: checked_out(&created.path, None).unwrap_or(ThreadCheckout {
-                    common_dir: target.common_dir.display().to_string(),
-                    branch: Some(created.branch),
-                    head: None,
-                    location: Some(location_of(&created.path)),
-                }),
+                checkout: ThreadCheckout {
+                    foreign: Some(target.foreign),
+                    ..checkout
+                },
                 identity,
                 path: created.path,
             })
@@ -584,9 +595,13 @@ fn restore_blocking(
             created_branch: start.is_some(),
             claim,
             origin: start.as_ref(),
-            submodules: submodules(&project_folder),
+            submodules: if target.foreign {
+                rein_protocol::WorktreeSubmodules::None
+            } else {
+                submodules(&project_folder)
+            },
             moving: false,
-            foreign: false,
+            foreign: target.foreign,
             restoring: true,
         },
         cancel,

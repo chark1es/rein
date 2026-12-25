@@ -372,6 +372,7 @@ pub async fn status_with_repo(
     if let Some(missing) = manager.missing_worktree(thread_id).await {
         return Ok(GitThreadStatus {
             missing_worktree: Some(missing),
+            setup_held: manager.setup_held(thread_id).await,
             ..GitThreadStatus::default()
         });
     }
@@ -390,6 +391,7 @@ async fn status_for(
 ) -> Result<GitThreadStatus, GitActionError> {
     let prefix = naming.branch_prefix.clone();
     let mut status = status_coalesced(workspace.clone(), naming).await?;
+    status.setup_held = manager.setup_held(thread_id).await;
     let title = manager
         .thread_summary(thread_id)
         .await
@@ -1339,9 +1341,10 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         default_branch,
         staged_renames,
         can_pull: true,
-        // Needs the thread's title and the settings (see [`status_for`]).
+        // These need the thread, and the settings (see [`status_for`]).
         suggested_branch: None,
         missing_worktree: None,
+        setup_held: false,
     })
 }
 

@@ -479,7 +479,9 @@ impl Inner {
             }
             let same_folder =
                 Target::of(&meta).is_some_and(|target| target.path == folder.recorded);
-            if !same_folder || meta.checkout.as_ref() != Some(&found) {
+            // Whose code it is does not matter to what comes back.
+            let expected = found.clone().of_same_code(meta.checkout.as_ref());
+            if !same_folder || meta.checkout.as_ref() != Some(&expected) {
                 return Err(not_there());
             }
             recorded = true;

@@ -41,6 +41,12 @@ pub(crate) struct Conversation {
     group: Option<rein_protocol::ThreadGroupRef>,
     pinned: bool,
     messages: Vec<crate::journal::ImportedMessage>,
+    /// The code is a stranger's, and nothing of it runs by itself there either
+    /// (ADR-266). An older computer has no thread like that to send.
+    #[serde(default)]
+    pub(crate) foreign: bool,
+    #[serde(default)]
+    on_pull_request: bool,
 }
 
 impl ThreadRecord {
@@ -282,6 +288,8 @@ impl ThreadManager {
                 group: meta.group.clone(),
                 pinned: record.state.pinned(),
                 messages,
+                foreign: meta.has_foreign_code(),
+                on_pull_request: meta.on_pull_request,
             },
         ))
     }
@@ -411,6 +419,7 @@ impl ThreadManager {
                 &request,
                 "",
                 WorktreeBase::Moved(snapshot.head.clone()),
+                conversation.foreign,
             )
             .await
             .map_err(|_| MoveFailure::Git)?;
@@ -432,6 +441,7 @@ impl ThreadManager {
             location: Some(crate::worktrees::create::restore::location_of(
                 std::path::Path::new(&workspace_path),
             )),
+            foreign: Some(conversation.foreign),
         };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
@@ -461,6 +471,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: Some(identity),
             checkout: Some(checkout),
+            on_pull_request: conversation.on_pull_request || conversation.foreign,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),

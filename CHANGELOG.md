@@ -55,7 +55,8 @@ All notable changes to rein are recorded here. The format follows
   arrived since you looked. Agents cannot use any of this (ADR-266).
 - **Start work on an existing pull request.** **Work on this PR** starts a thread at the pull request's
   commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
-  and code from a fork runs nothing by itself (ADR-266).
+  and code from a fork runs nothing by itself, also when its worktree is restored, forked or moved to
+  another computer, until you choose Run setup in the thread's menu (ADR-266).
 - **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
   state shows on GitHub, Bitbucket and Azure DevOps.
 - **Hand one review conversation to an agent.** The button on a conversation now sends that

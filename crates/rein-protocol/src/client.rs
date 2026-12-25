@@ -2300,6 +2300,16 @@ pub enum ClientRequest {
         #[ts(optional)]
         commit: Option<String>,
     },
+    /// Run the setup a fork's checkout was made without: its checkout hook,
+    /// its submodules and its `rein.json` setup (ADR-266).
+    ///
+    /// Answered with `GitStatus` once the hook and the submodules are done.
+    /// The worktree is like any other from then on. Sent only to a daemon
+    /// whose status says `setup_held`.
+    SetUpWorktree {
+        /// Thread whose worktree is set up.
+        thread_id: ThreadId,
+    },
     /// Write a commit message from the staged diff and recent subjects.
     ///
     /// The mode lives in Settings → Source control. Off returns an empty
@@ -3394,7 +3404,8 @@ impl ClientRequest {
             | Self::TerminalAck { .. }
             | Self::TerminalClose { .. }
             | Self::TerminalDetach { .. }
-            | Self::RunProjectAction { .. } => Terminal,
+            | Self::RunProjectAction { .. }
+            | Self::SetUpWorktree { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }
             | Self::FsFindFiles { .. }

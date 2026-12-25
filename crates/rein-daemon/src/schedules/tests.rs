@@ -3298,6 +3298,7 @@ fn idle_thread_meta(
         pending_rewind: None,
         worktree_identity: None,
         checkout: None,
+        on_pull_request: false,
         provider_turns: Default::default(),
         queued: Vec::new(),
         claimed: Vec::new(),

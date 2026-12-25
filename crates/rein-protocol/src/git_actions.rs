@@ -129,6 +129,12 @@ pub struct GitThreadStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub missing_worktree: Option<MissingWorktree>,
+    /// The thread's worktree holds a fork's code, and its hooks, submodules
+    /// and project setup have not run (ADR-266). It says this daemon serves
+    /// `SetUpWorktree`; absent (false) otherwise, and from an older one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub setup_held: bool,
 }
 
 /// A worktree rein made for a thread, whose folder was removed.

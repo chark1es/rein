@@ -122,6 +122,23 @@ pub struct ThreadCheckout {
     /// link put there later is noticed. `None` when it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Whether the code came from a fork's pull request, so nothing of it runs
+    /// by itself (ADR-266); `false` once the person ran its setup. `None` when
+    /// it was not recorded: ask [`ThreadMeta::has_foreign_code`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<bool>,
+}
+
+impl ThreadCheckout {
+    /// This checkout with whose code it is taken from `known`, which git
+    /// cannot tell.
+    #[must_use]
+    pub fn of_same_code(self, known: Option<&Self>) -> Self {
+        Self {
+            foreign: known.and_then(|known| known.foreign),
+            ..self
+        }
+    }
 }
 
 /// The provider's own id for one delivered prompt.
@@ -291,6 +308,10 @@ pub struct ThreadMeta {
     /// folder. `None` for a folder rein did not make, and for a row older than
     /// the field until its next turn ends or its worktree is cleared.
     pub checkout: Option<ThreadCheckout>,
+    /// The thread started on a pull request, or on code that came from one.
+    /// Kept apart from `checkout`, so that a record that is missing or cannot
+    /// be read counts as a stranger's code ([`Self::has_foreign_code`]).
+    pub on_pull_request: bool,
     /// The provider ids of each delivered prompt, keyed by the thread's turn.
     pub provider_turns: std::collections::BTreeMap<String, ProviderTurnRecord>,
 
@@ -433,6 +454,24 @@ pub struct ContinuedTurn {
 }
 
 impl ThreadMeta {
+    /// Whether the code in the thread's folder is a stranger's: no hook,
+    /// submodule or project setup of it runs until the person asks for it
+    /// (ADR-266). A pull request's thread whose record does not say counts.
+    pub fn has_foreign_code(&self) -> bool {
+        self.checkout
+            .as_ref()
+            .and_then(|checkout| checkout.foreign)
+            .unwrap_or(self.on_pull_request)
+    }
+
+    /// The person ran the setup of the code in the thread's folder.
+    pub(crate) fn trust_code(&mut self) {
+        match self.checkout.as_mut() {
+            Some(checkout) => checkout.foreign = Some(false),
+            None => self.on_pull_request = false,
+        }
+    }
+
     /// The original project when this conversation runs in a separate checkout.
     pub(crate) fn project_path(&self) -> Option<String> {
         self.imported
@@ -482,6 +521,7 @@ impl ThreadMeta {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -2591,7 +2631,8 @@ impl SqliteJournal {
                 goal_json      TEXT,
                 goal_controls_json TEXT,
                 instructions_json TEXT,
-                checkout_json  TEXT
+                checkout_json  TEXT,
+                on_pull_request INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&self.pool)
@@ -2638,6 +2679,7 @@ impl SqliteJournal {
                 ("goal_controls_json", "TEXT"),
                 ("instructions_json", "TEXT"),
                 ("checkout_json", "TEXT"),
+                ("on_pull_request", "INTEGER NOT NULL DEFAULT 0"),
             ],
         )
         .await?;
@@ -3415,6 +3457,7 @@ struct ThreadRowValues {
     goal_controls_json: Option<String>,
     instructions_json: Option<String>,
     checkout_json: Option<String>,
+    on_pull_request: i64,
 }
 
 impl ThreadRowValues {
@@ -3487,6 +3530,7 @@ impl ThreadRowValues {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            on_pull_request: i64::from(meta.on_pull_request),
         })
     }
 
@@ -3498,8 +3542,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -3542,7 +3586,8 @@ impl ThreadRowValues {
             goal_json = excluded.goal_json,
             goal_controls_json = excluded.goal_controls_json,
             instructions_json = excluded.instructions_json,
-            checkout_json = excluded.checkout_json",
+            checkout_json = excluded.checkout_json,
+            on_pull_request = excluded.on_pull_request",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -3588,6 +3633,7 @@ impl ThreadRowValues {
         .bind(&self.goal_controls_json)
         .bind(&self.instructions_json)
         .bind(&self.checkout_json)
+        .bind(self.on_pull_request)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -4254,7 +4300,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4410,6 +4456,7 @@ impl Journal for SqliteJournal {
                 checkout: row
                     .try_get::<Option<String>, _>("checkout_json")?
                     .and_then(|json| serde_json::from_str(&json).ok()),
+                on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0,
             });
         }
         // The table's rows are the current ones; an older daemon's map in the
@@ -6982,6 +7029,7 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
         "pending_rewind": meta.pending_rewind,
         "worktree_identity": meta.worktree_identity,
         "checkout": meta.checkout,
+        "on_pull_request": meta.on_pull_request,
         "provider_turns": meta.provider_turns,
     })
 }
@@ -7076,6 +7124,7 @@ mod tests {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -8855,9 +8904,46 @@ mod tests {
             branch: Some("feat/x".into()),
             head: Some("abc".into()),
             location: Some("/disk/worktrees/api/feat-x".into()),
+            foreign: Some(true),
         });
+        one.on_pull_request = true;
         journal.upsert_thread(&one).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap(), vec![one]);
+    }
+
+    /// Only a record that says so lets a pull request's thread run what its
+    /// code brings: one that is missing, unreadable, or from before the field
+    /// does not (ADR-266). Any other thread needs no record.
+    #[tokio::test]
+    async fn a_pull_request_thread_without_a_readable_record_holds_foreign_code() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut pull = meta("th_pull");
+        pull.on_pull_request = true;
+        journal.upsert_thread(&pull).await.unwrap();
+        journal.upsert_thread(&meta("th_own")).await.unwrap();
+        let before_the_field = r#"{"common_dir":"/code/api/.git","branch":"rein/pr-7"}"#;
+        for (json, foreign) in [
+            (None, true),
+            (Some("{"), true),
+            (Some(r#"{"common_dir":"/g","foreign":"maybe"}"#), true),
+            (Some(before_the_field), true),
+            (Some(r#"{"common_dir":"/g","foreign":true}"#), true),
+            (Some(r#"{"common_dir":"/g","foreign":false}"#), false),
+        ] {
+            sqlx::query("UPDATE daemon_threads SET checkout_json = ?")
+                .bind(json)
+                .execute(&journal.pool)
+                .await
+                .unwrap();
+            for meta in journal.list_threads().await.unwrap() {
+                let expected = match meta.on_pull_request {
+                    true => foreign,
+                    // A fork's checkout is one whoever works in it.
+                    false => json.is_some_and(|json| json.contains(r#""foreign":true"#)),
+                };
+                assert_eq!(meta.has_foreign_code(), expected, "{json:?}");
+            }
+        }
     }
 
     /// A fork's lineage is part of its row, so a restart shows where it came

@@ -4915,6 +4915,7 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::GitPull { .. } => "git_pull",
         ClientRequest::GitCreateBranch { .. } => "git_create_branch",
         ClientRequest::RestoreWorktree { .. } => "restore_worktree",
+        ClientRequest::SetUpWorktree { .. } => "set_up_worktree",
         ClientRequest::GenerateGitCommitMessage { .. } => "generate_git_commit_message",
         ClientRequest::GeneratePullRequestText { .. } => "generate_pull_request_text",
         ClientRequest::ForgeHandPrToAgent { .. } => "forge_hand_pr_to_agent",

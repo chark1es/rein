@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
-import { noteMissingWorktree } from "@/features/worktrees/missingWorktree";
+import { noteWorktreeStatus } from "@/features/worktrees/missingWorktree";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 import { describeError } from "./chain";
@@ -178,7 +178,7 @@ export function useGitRepoState({
         if (seq !== statusSeq.current) return next;
         setStatus(next);
         setStatusError(null);
-        noteMissingWorktree(threadId, next.missing_worktree ?? null);
+        noteWorktreeStatus(threadId, next);
         if (withForge || !sameKey(forgeKey.current, next)) void loadForge(next);
         return next;
       } catch (cause) {

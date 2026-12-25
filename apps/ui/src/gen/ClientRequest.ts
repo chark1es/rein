@@ -2092,7 +2092,11 @@ thread_id: ThreadId,
  * Make the deleted branch again at this commit, the one
  * `BranchGone` names.
  */
-commit?: string, } | { "type": "generate_git_commit_message", 
+commit?: string, } | { "type": "set_up_worktree", 
+/**
+ * Thread whose worktree is set up.
+ */
+thread_id: ThreadId, } | { "type": "generate_git_commit_message", 
 /**
  * Thread whose workspace the diff comes from.
  */

@@ -86,4 +86,10 @@ suggested_branch?: string,
  * The thread's worktree is gone (ADR-264); every other field is empty
  * then. Its presence says this daemon serves `RestoreWorktree`.
  */
-missing_worktree?: MissingWorktree, };
+missing_worktree?: MissingWorktree, 
+/**
+ * The thread's worktree holds a fork's code, and its hooks, submodules
+ * and project setup have not run (ADR-266). It says this daemon serves
+ * `SetUpWorktree`; absent (false) otherwise, and from an older one.
+ */
+setup_held?: boolean, };

@@ -9272,7 +9272,8 @@ impl ThreadManager {
     /// worktree runs `rein.json`'s setup, and so the only ones that run its
     /// settle actions (ADR-147). A subagent (shared or isolated), an outside
     /// agent's thread (never given a worktree), a chat and a thread opened in
-    /// a checkout rein did not make give `None`. In memory only: no git probe.
+    /// a checkout rein did not make give `None`, and so does a stranger's code
+    /// (ADR-266). In memory only: no git probe.
     pub async fn settle_actions_workspace(
         &self,
         thread_id: &ThreadId,
@@ -9286,7 +9287,7 @@ impl ThreadManager {
             .as_ref()
             .is_some_and(rein_protocol::WorktreeRequest::is_requested)
             && record.linked_worktree;
-        (person_started && in_new_worktree && !meta.chat)
+        (person_started && in_new_worktree && !meta.chat && !meta.has_foreign_code())
             .then(|| std::path::PathBuf::from(&meta.workspace_path))
     }
 
@@ -10150,10 +10151,29 @@ impl ThreadManager {
         // Only a thread a person started runs `rein.json`'s worktree setup
         // (ADR-147); a subagent's or an outside agent's never does, and
         // neither does one on a fork's code (ADR-266).
+        let in_worktree = request
+            .worktree
+            .as_ref()
+            .is_some_and(WorktreeRequest::is_requested);
+        let foreign = match (&pull, &request.parent_thread_id) {
+            (Some(pull), _) => pull.fork,
+            (None, _) if in_worktree => self.starts_on_foreign_code(&request).await,
+            // A subagent works on its parent's code, in a checkout of its own
+            // too, and what it starts works on that.
+            (None, Some(parent)) => match self.thread_meta(parent).await {
+                Some(parent) => {
+                    self.holds_foreign_code(Path::new(&parent.workspace_path))
+                        .await
+                }
+                None => false,
+            },
+            (None, None) => false,
+        };
+        let on_pull_request = foreign || pull.is_some();
         let runs_setup = request.parent_thread_id.is_none()
             && request.subagent_id.is_none()
             && grant.is_none()
-            && !pull.as_ref().is_some_and(|pull| pull.fork);
+            && !foreign;
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -10185,7 +10205,7 @@ impl ThreadManager {
                 ),
             };
             let created = creator
-                .create_for_thread_from(&request.workspace_path, worktree, &name, base)
+                .create_for_thread_from(&request.workspace_path, worktree, &name, base, foreign)
                 .await
                 .map_err(|error| match error {
                     crate::worktrees::create::CreateError::OriginUnavailable(message) => {
@@ -10255,6 +10275,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -10287,7 +10308,9 @@ impl ThreadManager {
                 location: Some(crate::worktrees::create::restore::location_of(
                     std::path::Path::new(&meta.workspace_path),
                 )),
+                foreign: Some(foreign),
             });
+        meta.on_pull_request = on_pull_request;
         let title_workspace = meta.workspace_path.clone();
 
         let mut record = ThreadRecord {
@@ -10564,6 +10587,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -11056,6 +11080,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: None,
             checkout: meta.checkout.clone(),
+            on_pull_request: meta.on_pull_request,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),

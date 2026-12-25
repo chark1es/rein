@@ -30,7 +30,8 @@ remote cannot be reached, nothing is created and the daemon answers
 **Start from local branch**.
 
 A thread can also start on an existing pull request, on a new branch at its head commit: see
-[forges.md](forges.md#work-on-this-pr).
+[forges.md](forges.md#work-on-this-pr). When that comes from a fork, nothing of it runs by itself: see
+[Code from a fork](#code-from-a-fork).
 
 The daemon creates the worktree before the first session starts, then makes
 that checkout the thread's workspace. Files,
@@ -274,6 +275,32 @@ started from. That combination is still indistinguishable from a person's own
 checkout on the same branch. The confusion lasts only while the folder's claim still names
 that create; the next create for the folder rewrites it.
 
+## Code from a fork
+
+A pull request from a fork is somebody else's code. rein checks it out without running a git hook,
+without its submodules and without the `rein.json` setup
+([ADR-266](decisions.md#adr-266-a-person-merges-reviews-and-starts-on-a-pull-request-from-rein-for-the-commit-they-saw)).
+The thread remembers that, so the same holds whenever that code is checked out later:
+
+- when a removed worktree comes back, with your next message, **Restore now** or **Recreate branch**;
+- in the thread's forks and side chats, which share its folder;
+- in a new worktree you start from inside that folder, or on the branch it was last on;
+- in the worktree of an isolated subagent;
+- after the thread moves to another computer. That computer needs a rein that knows the rule; until it
+  is updated, the move says so.
+
+`runOnSettle` actions do not run there either. If the thread's record is damaged or missing, a thread that
+started on a pull request counts as a fork's.
+
+**Run setup…** in the thread's menu runs what was held back, after asking: the checkout hook, the
+submodules, and then the `rein.json` setup if you approved that file. Your files and branch stay as they
+are. From then on the worktree is like any other, so its setup also runs when it is restored, and its settle
+actions run. If the hook or a submodule fails, nothing changes and you can choose it again. Running one
+action from the actions menu runs only that action.
+
+This is about what rein starts by itself. What you or the agent start, a commit with its hooks included,
+runs as usual.
+
 ## Tracking and clearing
 
 New thread worktrees appear in **Settings → Worktrees**, owned by their thread
@@ -379,7 +406,8 @@ in Settings, `git worktree remove`, or deleted by hand), the next message checks
 the same branch out at the same path before the agent starts. Submodules, the
 project's checkout hook and its `runOnWorktreeCreate` actions run as for a new
 worktree, since what they installed went with the folder; uncommitted changes
-do not come back. A strip above the composer says the worktree is gone, and
+do not come back. Code from a fork comes back [without any of that](#code-from-a-fork). A strip
+above the composer says the worktree is gone, and
 **Restore now** brings it back without a message
 ([ADR-264](decisions.md#adr-264-a-thread-whose-worktree-was-removed-gets-it-back-and-nobody-else-loses-anything)).
 

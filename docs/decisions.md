@@ -19860,7 +19860,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   worktree is made, after every turn, and once more just before a clear removes the folder. It is one
   nullable column added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
   ADR-220). A fork or side chat copies it, since it shares the folder. When git fails or runs out of
-  time, the record stays as it was.
+  time, the record stays as it was. It also says whether the code came from a fork's pull request, which
+  git cannot tell (ADR-266).
 - **Only worktrees rein made.** A thread opened in a person's own linked worktree has no record and is
   left as it was. A subagent's checkout belongs to its supervisor (ADR-250).
 - **The session start restores it**, before the harness launches, outside every lock and before the
@@ -19902,7 +19903,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 ### Consequences
 
 - Uncommitted changes and ignored files (`node_modules`, `.env.local`) do not come back. The setup actions
-  run again for that reason.
+  run again for that reason, except on a fork's code, which comes back as it was made: without hooks,
+  submodules or setup (ADR-266).
 - Worktree threads run a few short git reads after each turn, and write their row when the commit changed.
 - A thread cleared by an older version comes back only when the person had named its branch. A generated
   name was not kept, and rein does not guess it from the folder's name.
@@ -20028,6 +20030,25 @@ checkout of something else.
 - **A fork's code does not run by itself.** Its checkout runs no hook (with a relative `core.hooksPath` the hook
   would be the fork's), no submodule update (its `.gitmodules` can name any address) and no `rein.json` setup.
   The agent is told so, and its own commands ask as usual.
+- **That holds for as long as the code is there, until a person chooses otherwise.** The thread's checkout
+  record (ADR-264) has `foreign`, and one question, `ThreadMeta::has_foreign_code`, decides for every path:
+  - a restore by the next message, by **Restore now** or by **Recreate branch**;
+  - a thread fork and a side chat, which copy the record with the folder;
+  - a new worktree made from inside such a folder, or on the branch recorded for it;
+  - an isolated subagent's checkout, also when a follow-up checks it out again;
+  - a move to another computer, which carries the answer. An older computer would ignore it, so it is asked
+    first in a way only a newer one answers, and otherwise the move says to update rein there;
+  - `runOnSettle` actions, which run on their own as well.
+- **Not knowing counts as a fork.** `on_pull_request` is a column of its own beside the record. A thread that
+  has it and whose record is missing, cannot be read or does not say is held to the rule, even when the pull
+  request was the repository's own. Threads from before these fields never started on a pull request.
+- **Run setup is the way out.** The thread menu offers it while a setup is held back (`setup_held` in the git
+  status, whose presence says the daemon serves `SetUpWorktree`), and asks first, since it is somebody
+  else's code. It needs the `terminal` scope, as running a project action does. It runs the checkout hook by
+  checking `HEAD` out in place, which changes no file and no branch, then the submodules, and then starts the
+  `rein.json` setup, which still needs its own approval (ADR-147). Then every thread in the folder is recorded as
+  the project's own, for later restores too. When the hook or a submodule fails, nothing is recorded and it
+  can be chosen again. One action from the actions menu is that one command, and leaves the rest held back.
 
 ### Consequences
 
@@ -20038,13 +20059,18 @@ checkout of something else.
 - Bitbucket Cloud and Azure DevOps have no ref for a fork's head, so a thread cannot start on one there.
 - GitLab's REST API cannot request changes, and Gitea's and Forgejo's cannot resolve threads. rein says so.
 - A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
-- A worktree brought back after its folder was removed (ADR-264) checks out like any other, a fork's too. The
-  automatic cleanup (ADR-267) only removes one whose commit was merged.
+- After **Run setup** the choice covers what the fork's branch gets later in that worktree, too: rein does not
+  look at each commit.
+- The rule is about what rein starts by itself. A commit or push from the git button runs the repository's
+  hooks as git does, and so do the agent's own commands.
+- Once a fork's thread is deleted, nothing says any more whose code its folder or branch holds.
 
 **Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
 checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
 enables auto-merge or a merge queue (both act later, on commits nobody looked at); a confirmation dialog (the
-second click is in the same place and names the effect); agent tools for any of this.
+second click is in the same place and names the effect); agent tools for any of this; guessing a fork from the
+branch's name or its linked pull requests (a thread that opened its own pull request has both); approving the
+fork's `rein.json` as the way out (its content can equal the project's, while the scripts it calls differ).
 
 ## ADR-267: Worktrees of finished threads go by themselves, once a person asks for it
 

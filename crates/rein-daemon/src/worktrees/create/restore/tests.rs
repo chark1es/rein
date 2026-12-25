@@ -66,6 +66,7 @@ impl Fixture {
                 head: checkout.head,
                 location: checkout.location.map(PathBuf::from),
                 admin: None,
+                foreign: false,
             },
             repo,
             data,

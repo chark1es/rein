@@ -6,6 +6,7 @@
 //! it, and `git worktree add` never touches its index or working tree.
 
 pub(crate) mod restore;
+mod setup;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -154,6 +155,10 @@ pub struct ProjectWorktreeOptions {
     pub base_branch: Option<String>,
     /// How submodules are checked out.
     pub submodules: rein_protocol::WorktreeSubmodules,
+    /// The commit the worktree starts at is a stranger's, whatever the base
+    /// says: the project's checkout is, or the branch was a fork's. Its
+    /// checkout is held to [`PullRequestBase::fork`]'s rule.
+    pub foreign: bool,
 }
 
 impl ProjectWorktreeOptions {
@@ -163,6 +168,7 @@ impl ProjectWorktreeOptions {
         Self {
             base_branch: resolved.base_branch,
             submodules: resolved.submodules,
+            foreign: false,
         }
     }
 }
@@ -1542,19 +1548,20 @@ impl WorktreeCreator {
         request: &WorktreeRequest,
         prompt: &str,
     ) -> Result<CreatedWorktree, String> {
-        self.create_for_thread_from(workspace, request, prompt, WorktreeBase::Head)
+        self.create_for_thread_from(workspace, request, prompt, WorktreeBase::Head, false)
             .await
             .map_err(String::from)
     }
 
     /// Creates the requested worktree with its branch starting at `base`, off
-    /// the async runtime.
+    /// the async runtime. See [`ProjectWorktreeOptions::foreign`].
     pub async fn create_for_thread_from(
         &self,
         workspace: &str,
         request: &WorktreeRequest,
         prompt: &str,
         base: WorktreeBase,
+        foreign: bool,
     ) -> Result<CreatedWorktree, CreateError> {
         if lock(&self.pending.admission).closed {
             return Err(CreateError::Failed(
@@ -1573,9 +1580,10 @@ impl WorktreeCreator {
         let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
-            let options = project_config
+            let mut options = project_config
                 .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
                 .unwrap_or_default();
+            options.foreign = foreign;
             let created = create_blocking_cancellable(
                 &workspace,
                 &request,
@@ -1767,7 +1775,7 @@ pub(crate) fn create_blocking_cancellable(
 ) -> Result<CreatedWorktree, CreateError> {
     let base_branch = options.base_branch.as_deref();
     let moving = matches!(base, WorktreeBase::Moved(_));
-    let foreign = matches!(&base, WorktreeBase::PullRequest(pull) if pull.fork);
+    let foreign = options.foreign || matches!(&base, WorktreeBase::PullRequest(pull) if pull.fork);
     let mut fetched = None;
     let origin = match base {
         // Not a repository: reported by the create below, as for `Origin`.

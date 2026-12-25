@@ -93,7 +93,7 @@ pub struct PrStart {
 /// Tells the agent where its checkout stands. The branch is not named here:
 /// a branch name is somebody else's text, and the context quotes it.
 const PR_START_NOTE: &str = "This checkout is on a new local branch at the pull request's head commit. That branch does not track the pull request: to update the pull request, push to its own branch, named above, explicitly.";
-const FORK_START_NOTE: &str = "This checkout is on a new local branch at the pull request's head commit. The pull request comes from a fork: no hook, submodule or project setup of it has run, and its own branch is in the fork's repository.";
+const FORK_START_NOTE: &str = "This checkout is on a new local branch at the pull request's head commit. The pull request comes from a fork: no hook, submodule or project setup of it has run (the person can start that with Run setup in the thread's menu), and its own branch is in the fork's repository.";
 
 /// How an action is named in the audit trail, and what is kept of it.
 fn audit_action(action: &ForgePrAction) -> (&'static str, serde_json::Value) {

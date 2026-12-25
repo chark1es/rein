@@ -503,7 +503,8 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,
   they delete the worktree and its branch.
-  rein never commits for the child, so ask it to commit its work.
+  rein never commits for the child, so ask it to commit its work. When the parent works on
+  [code from a fork](worktrees.md#code-from-a-fork), the checkout runs no git hook.
 
 There is no automatic merge. A parent that wants the work uses the branch name
 shown in the subagent view.

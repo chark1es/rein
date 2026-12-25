@@ -23,6 +23,7 @@ import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { MissingWorktreeBar } from "@/features/worktrees/MissingWorktreeBar";
+import { RunSetupDialog } from "@/features/worktrees/RunSetup";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { canStopTurn, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -313,6 +314,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       {!moveReason ? (
         <>
           <MissingWorktreeBar summary={summary} readStatus={isPhone} />
+          <RunSetupDialog threadId={threadId} />
           <Composer summary={summary} />
         </>
       ) : null}
