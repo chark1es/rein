@@ -58,7 +58,9 @@ All notable changes to rein are recorded here. The format follows
   and code from a fork runs nothing by itself, also when its worktree is restored, forked or moved to
   another computer, until you choose Run setup in the thread's menu. Until then git runs none of its hooks
   and filters, and Claude Code, Codex and OpenCode start without the project's own settings, hooks, plugins
-  and MCP servers. Antigravity and ACP agents cannot leave those out, so they do not start there (ADR-266).
+  and MCP servers. Formatters and language servers that would run the fork's own packages are off, too.
+  Antigravity and ACP agents cannot leave those out, so they do not start there. A draft you already have
+  for the project goes to its stash first (ADR-266).
 - **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
   state shows on GitHub, Bitbucket and Azure DevOps.
 - **Hand one review conversation to an agent.** The button on a conversation now sends that
@@ -191,6 +193,8 @@ All notable changes to rein are recorded here. The format follows
 - **A follow-up to a subagent on another computer survives a dropped connection.** Sent right after the
   link came back, it could end at once with the earlier run's error, and the other computer then refused
   to run it.
+- **A prompt leaves the box only once its stash is stored.** With the browser's storage full, a stash was
+  kept for the window alone and lost with it. Now the prompt stays in the box, with a notice (ADR-270).
 - **Removing an MCP secret that could not be saved says so, and trying again works.** On computers without a
   keychain, a failed write looked done until the next restart brought the value back.
 - **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft

@@ -7156,7 +7156,8 @@ on screen and leaves the slot's stored draft alone, as a thread's composer does.
 chips per draft in local storage; `⌘S` in an empty composer restores the newest. Each draft keeps a
 list of up to 20 (T3 keeps 100 across all drafts): a second stash never replaces the first, and a
 full list refuses with a notice rather than dropping the oldest. Push and restore read storage at
-the moment they run, so another tab's stash is not overwritten.
+the moment they run, so another tab's stash is not overwritten. A stash counts only once storage has it
+(ADR-270).
 
 **Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
 Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,
@@ -20303,7 +20304,13 @@ checkout of something else.
   and there without text, too. It is not state of the view or of what opened it, so it goes where the draft
   goes: another layout, a reload, a draft parked under a dialog, the prompt stash, a start in the
   background that was refused, a move to another computer. **Work on this PR** puts it there once, and so
-  taking it out lasts. On a computer whose rein cannot start on one, the draft keeps it and Start waits: an
+  taking it out lasts.
+- **A prompt and its pull request are one.** Neither is ever put on a draft that has another half, and nothing
+  replaces a draft that is in use, be it only a pull request without words. A draft that moves to a computer with
+  one for that project stays where it was, and says so. **Work on this PR** and a stashed prompt about another
+  pull request put the draft that is there in the stash first, files and chips included. When the stash cannot
+  take it, nothing changes and rein says why. The same pull request at another commit is another one.
+- **A computer that cannot start on one waits.** Where rein is too old for it, the draft keeps it and Start waits: an
   agent never works in the person's own checkout because the pull request got lost.
 - **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
   (`refs/pull/N/head`, `refs/merge-requests/N/head`, else the source branch) with an explicit refspec into a
@@ -20317,10 +20324,17 @@ checkout of something else.
   - *No git of rein's runs a file of it.* With a relative `core.hooksPath`, which Husky sets, the hooks are the
     fork's; the same goes for a filter or an ssh wrapper that is a script of the project. The checkout is marked
     in git's own record of it (`rein-held`, beside the owner token), before its first file is written. Every git
-    the daemon runs in a folder comes from two constructors, and both look for the mark (`git/held.rs`). There
+    `rein-daemon` runs in a folder comes from two constructors, and both look for the mark (`git/held.rs`). There
     git gets no hooks, no filter but Git LFS (which cleans, but fetches nothing), and none of the person's own
     commands that lead into the checkout; other commands of theirs stay. A config that cannot be read makes git
-    refuse. It covers the git button, too: a commit or push there runs no hook.
+    refuse. The project keys of `rein-memory`, the remotes of `rein-forge` and the skill downloads of
+    `rein-skills` build their own git. They only ask for paths, commits and settings, or clone elsewhere, and
+    run nothing of a checkout. It covers the git button, too: a commit or push there runs no hook.
+  - *Only what the checkout names is taken away.* A command is read as git's shell reads it (`git/held_commands.rs`):
+    quotes, escapes, variables, `~`, and Windows and WSL paths. So a credential helper under `Program Files`
+    stays, and so does an interpreter with a script outside the checkout. What leads in is a relative path, a
+    path in the checkout, a runner such as `npx` or `make`, and what only the shell would know. In its place comes
+    git's own default, or a command that does nothing or fails.
   - *The harness does without the project's configuration*: settings, hooks, permission rules, plugins, MCP
     servers, commands, agents and environment. `SessionSpec::foreign` says so for every start, since a thread,
     a fork, a side chat, a subagent, a workflow and a schedule all start their sessions in one place. The person's own
@@ -20332,11 +20346,21 @@ checkout of something else.
   | --- | --- | --- |
   | Claude Code 2.1.358 | `.claude/settings*.json` (hooks, allow rules, environment, plugins), skills, commands, agents, `CLAUDE.md`, `.mcp.json`; `-p` asks nobody about trust | `--setting-sources user`, `--strict-mcp-config` |
   | Codex 0.180 | `.codex/` (config, hooks, rules, MCP servers, agents) of a trusted project. A linked worktree inherits its repository's trust, and the app server records trust by itself for a thread that may write | the checkout as `untrusted` in `-c projects=…`, which wins over both |
-  | OpenCode 2.2.6 to 2.6.7 | `opencode.json`, `.opencode`, `.claude`, `.agents` (plugins, MCP servers, agents, commands, skills), `AGENTS.md` | `OPENCODE_DISABLE_PROJECT_CONFIG` and the name it has since |
+  | OpenCode 2.2.6 to 2.6.7 | `opencode.json`, `.opencode`, `.claude`, `.agents` (plugins, MCP servers, agents, commands, skills), `AGENTS.md` | `OPENCODE_DISABLE_PROJECT_CONFIG` and the name it has since; formatters off, see below |
   | Antigravity | `.agents` and its older names (hooks, MCP servers, plugins); without a terminal it runs them unasked | no switch known: not started |
   | ACP agents | not known to rein | not started, unless the agent works in a folder of its own |
 
   A harness that is not started says why, and what to do: pick another agent, or **Run setup**.
+- **A tool of the person's that takes its program from the project is off, too.** Formatters and language servers
+  run after an edit and ask nobody, and they run the project's own Prettier, TypeScript or build scripts.
+  - OpenCode's formatters: `"formatter": false` in the configuration rein passes ranks above the person's files.
+    An organisation's managed settings rank above that, so rein also takes out the built-in part that reads the
+    setting (`-opencode.config.formatter`). These versions have no language servers, only the setting; rein
+    sends `"lsp": false` for the one that will.
+  - Claude Code's come with plugins, and it has no switch for them that leaves the agent its shell. rein turns
+    off each plugin that brings one, or cannot be looked into, with `--settings`; the others stay
+    (`claude_code/language_servers.rs`). One that an organisation's managed settings force on stays on.
+  - Codex has neither.
 - **Plain text may be read.** `AGENTS.md` and, in Codex, the project's skills reach the agent. They are
   instructions from a stranger, as the code itself is, and every command they lead to asks as usual. A skill
   cannot bring an MCP server along (`skill_mcp_dependency_install` is off).
@@ -20356,14 +20380,22 @@ checkout of something else.
   status, whose presence says the daemon serves `SetUpWorktree`), and asks first, since it is somebody
   else's code; the question names the agent configuration. It needs the `terminal` scope, as running a project
   action does. It runs the checkout hook with `git hook run`, and never a checkout: that would end a merge in
-  progress and forget its second parent. The index, `HEAD` and `MERGE_HEAD` stay as they are. Then come the
-  submodules that were never checked out and the Git LFS files. When that worked the mark goes, every thread
+  progress and forget its second parent. The index, `HEAD` and `MERGE_HEAD` stay as they are. A git before 2.36
+  has no `git hook`; there an alias finds the hook and runs it, so that git still sets its folder, environment and
+  shell. Then come the submodules that were never checked out and the Git LFS files, unless the person's git skips
+  those at a checkout. A look that fails (git did not answer whether there are LFS files) is a failed
+  step, never "nothing to do". When that worked the mark goes, every thread
   of that worktree, told by its token (ADR-264), is recorded as the project's own, for later restores too, and
   the `rein.json` setup starts, which still needs its own approval (ADR-147). A thread that only had the same
   path keeps its hold. A session from before is replaced
   at the next message. A folder that was gone comes back first, still held. When a step fails, nothing is
   recorded and it can be chosen again. One action from the actions menu is that one command, and leaves the
   rest held back.
+- **One setup per checkout, and one transition.** The hold on the folder covers the look at the record, the run,
+  the mark and the records. A second request while one runs is told so, and one that comes just after finds it
+  done. It goes on when the device that asked is gone. A session that starts meanwhile waits for the hold before
+  it reads whose code is there, so it cannot mark the checkout again. Should mark and record ever differ (a
+  daemon killed between the two), the checkout counts as held and **Run setup** is offered: either one is enough.
 
 ### Consequences
 
@@ -20388,6 +20420,9 @@ checkout of something else.
   stays held and nothing offers **Run setup** for it any more. Its branch says nothing by then: a worktree made
   on it from the project is the project's.
 - A worktree the agent makes by itself, outside its checkout, has no mark: rein's own git there is as usual.
+- The person's own hooks in a harness, and tools they start by other ways, stay. One that runs the project's
+  packages, such as a hook with `npx prettier`, runs the fork's.
+- With a language server plugin off, its skills and commands are missing in that thread, too.
 - The switches are other programs' promises. A new version of a harness that reads more needs a new look.
 
 **Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
@@ -20634,9 +20669,18 @@ not in the app, which trusted only the system's authorities.
   out, and frees its place. It cancels the request and closes the stream to let the thread go, and leaves
   a thread that still hangs to its call. The limit of five waiting shares bounds those: a share that ended
   this way waits for the person like any other.
-- **The inbox lets go last.** The page marks the words done once the draft with them is in the device's
-  storage (`newThreadDraftKept`), or the person sent or emptied it. In a full or blocked storage they are on
-  the screen alone, so the inbox keeps its copy until a later save lands. Each file is let go once the
+- **The inbox lets go last.** The page marks the words done, once, when they are durable elsewhere: the draft
+  (`newThreadDraftKept`) or its stash is in the device's storage, or the daemon took the start with them. Or when
+  the person empties the box. In a full or blocked storage they are on the screen alone, so the inbox keeps its
+  copy until a later save lands.
+- **The receipt goes with the words.** A start in the background empties the box before the daemon answers. Its
+  words then take their receipt along (`takeNewThreadDraftWaits`), so the next task's text does not settle it. A
+  refusal hands it to where the words go: the draft, below newer text, or the stash. Files do the same
+  (`sendAttachmentsAway`). A draft copied to another computer stays where it was, and so does its receipt. When
+  another tab's newer text takes the place of the words, nothing is acknowledged.
+- **A stash that is only in memory is no stash.** `pushStash` answers true when storage has it, and the box keeps
+  the prompt otherwise (this changes ADR-119, which kept it for the window). A prompt brought back leaves the
+  stash only when its draft is stored. Each file is let go once the
   tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
   after the upload). An app killed before that asks again at the next start, for what is left. A share
   nobody placed goes after seven days.

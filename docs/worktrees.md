@@ -287,18 +287,21 @@ configures anything by itself
   pointers) and runs no `rein.json` setup. `runOnSettle` actions do not run there either.
 - **Git** runs no hook and no filter there, neither for rein, the git button included, nor for the agent. Git
   LFS is the one filter that stays, and it downloads nothing. Commands in your own git config that point into the
-  checkout, such as an ssh wrapper at `./tools/ssh`, are replaced by git's defaults. Your own hooks do not run
+  checkout, such as an ssh wrapper at `./tools/ssh`, are replaced by git's defaults. Your own programs elsewhere
+  keep working, whatever is in their path. Your own hooks do not run
   either, so a push does not upload new LFS files.
 - **The agent** starts without the project's own configuration: its settings, hooks, permission rules,
   plugins, MCP servers, commands and agents. Yours stays.
 
 | Agent | On a fork's code |
 | --- | --- |
-| Claude Code | Reads your settings only. Leaves out `.claude`, `.mcp.json` and `CLAUDE.md`. |
+| Claude Code | Reads your settings only. Leaves out `.claude`, `.mcp.json` and `CLAUDE.md`. Your plugins with a language server are off: it would run the project's own packages and build scripts. |
 | Codex | Treats the checkout as untrusted: `.codex` has no effect. Reads `AGENTS.md` and the project's skills. |
-| OpenCode | Leaves out `opencode.json`, `.opencode`, `.claude`, `.agents` and `AGENTS.md`. |
+| OpenCode | Leaves out `opencode.json`, `.opencode`, `.claude`, `.agents` and `AGENTS.md`. Formatters are off, also when your own configuration turns them on. |
 | Antigravity | Does not start: it would run the hooks and MCP servers in `.agents`, and has no switch against it. |
 | ACP agents | Do not start, unless the agent is set up to work in a folder of its own: rein cannot know what they read. |
+
+Your own hooks in an agent stay. One that runs a tool of the project, such as `npx prettier`, runs the fork's.
 
 When an agent does not start, the thread says so. Pick another agent for it, or choose **Run setup…** first.
 
@@ -316,11 +319,12 @@ The worktree remembers all this, so it also holds later:
 If the thread's record is damaged or missing, a thread that started on a pull request counts as a fork's.
 
 **Run setup…** in the thread's menu runs what was held back, after asking: the checkout hook, the
-submodules, the Git LFS files, and then the `rein.json` setup if you approved that file. Your files, your
+submodules, the Git LFS files (unless your git skips them at a checkout), and then the `rein.json` setup if you approved that file. Your files, your
 branch and a merge you have not finished stay as they are. From then on the worktree is like any other. Git runs
 its hooks and filters, its setup also runs when it is restored, its settle actions run, and the project's agent
 configuration is active from your next message, in a new session of the same conversation. If a step fails,
-nothing changes and you can choose it again. Running one action from the actions menu runs only that action.
+nothing changes and you can choose it again; that includes a git that did not answer what there is to fetch. It
+runs once at a time: a second request meanwhile is told that it is running. Running one action from the actions menu runs only that action.
 
 ## Tracking and clearing
 
