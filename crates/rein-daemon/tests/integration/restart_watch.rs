@@ -11,7 +11,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -19,16 +18,13 @@ use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
 
+use crate::support::write_executable;
+
 fn sha256_hex(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-fn executable(path: &Path, body: &[u8]) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// An install whose update answers `--version` and then dies, with a
@@ -55,8 +51,8 @@ impl Install {
             dir.path().join("relaunched").display()
         )
         .into_bytes();
-        executable(&dir.path().join("reind"), &update);
-        executable(&dir.path().join("reind.previous"), &previous);
+        write_executable(&dir.path().join("reind"), &update);
+        write_executable(&dir.path().join("reind.previous"), &previous);
         Self {
             dir,
             update,

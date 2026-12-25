@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 const WAIT: Duration = Duration::from_secs(30);
-/// Memory's turn budget here: wide, like tests/memory.rs's functional one.
+/// Memory's turn budget here: wide, like tests/integration/memory.rs's functional one.
 const MEMORY_BUDGET: Duration = Duration::from_secs(5);
 const UPDATE: &str = "<rein_instructions_update fp=";
 const FALLBACK: &str = "<rein_instructions>\nFrom rein, not the user";
@@ -111,7 +111,7 @@ async fn boot_harnesses(
         .await
         .expect("build daemon");
     // Functional tests: a loaded machine must not race memory's 150 ms
-    // turn budget (tests/memory.rs widens it the same way).
+    // turn budget (tests/integration/memory.rs widens it the same way).
     daemon.memory().set_budget_for_tests(MEMORY_BUDGET);
     let manager = daemon.manager();
     let token = TokenStore::new(data_dir)
