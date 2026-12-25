@@ -30,4 +30,12 @@ registered: boolean,
  * will arrive when they cannot. Older relays omit it; unset means the
  * client falls back to `configured` (the Android answer).
  */
-platform_configured: boolean | null, };
+platform_configured: boolean | null, 
+/**
+ * Whether the caller's own device is alerted when a turn completes
+ * (ADR-269); `true` for one that is not registered.
+ *
+ * Older relays omit it: they cannot mute those alerts, so unset means
+ * every alert arrives whatever the phone asked for.
+ */
+finished: boolean | null, };

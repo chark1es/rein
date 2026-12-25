@@ -29,7 +29,9 @@ address.
    account did), and whether the Connect server has a push sender for this
    phone's platform. A status call that fails is reported as unknown, not as a
    missing sender.
-4. On Android you can also turn on **Show running agents as live
+4. To hear only when an agent needs you, turn off **Finished turns** under it.
+   See [Muting finished turns](#muting-finished-turns).
+5. On Android you can also turn on **Show running agents as live
    notifications**. It is a separate switch, off by default, for an ongoing
    notification that names a running thread, its project and what the agent is
    doing (Working, Waiting for approval, Asked a question). It still needs
@@ -75,6 +77,35 @@ once, so a phone an earlier version registered is removed too.
 On iOS the system, not the app, shows a suspended app's alert, so a signed-out
 iPhone that cannot reach Connect may still show alerts until the pending
 removal succeeds at the next sign-in. That case is listed under iOS limits.
+
+## Muting finished turns
+
+**Finished turns** is on by default and appears once **Device notifications** is
+on. Turned off, this phone gets no alert when a turn completes. Approvals,
+questions, failures, limits and new sign-ins still alert. The choice is this
+phone's own: your other phones keep theirs (ADR-269).
+
+Connect does the filtering, so a muted finish never wakes the phone:
+
+- When finishes and failures land together, the other phones get one **N agents
+  finished** alert. A phone that muted finishes gets the failures only.
+- A finish still waiting for another attempt when you mute them is dropped. A
+  waiting group that holds a failure still goes.
+- The choice travels with the phone's registration. If Connect cannot be
+  reached, the page says so, and the app sends the choice again the next time
+  it opens or comes back to the foreground.
+
+What a muted finish leaves behind: the alert it would have replaced. On Android,
+a finished agent's Live Update stays on screen until the app next receives that
+computer's thread list, usually when you open rein; the app then removes it, as
+it does after a Stop. Installed Android builds have no message that clears it
+silently. Without Live Updates, and on an iPhone, an answered **Needs approval**
+stays in the tray until you dismiss it or the thread alerts again.
+
+A Connect server from before this feature sends every alert. The switch then
+shows on, cannot be changed, and says the server has to be updated. An app from
+before it keeps getting every alert from a newer server. If a server is updated
+after you muted finishes elsewhere, the app tells it within a day.
 
 ## What leaves the daemon
 
@@ -160,8 +191,8 @@ Connect sends from a queue per account, so a slow push provider delays only that
 account's notifications, never Connect reading the machine's connection, and
 one delivery that fails outright does not stop the ones queued behind it.
 
-A turn stopped by the person has no alert, and a grouped finish names no
-thread. Every time the app receives the daemon's thread list, the first one
+A turn stopped by the person has no alert, a grouped finish names no thread,
+and a phone that muted finished turns is not told of one. Every time the app receives the daemon's thread list, the first one
 after a cold start included, it tells the phone which of that machine's threads
 are not running, and the phone removes their ongoing notifications. A thread
 the list does not name is left alone, since it may be running on another of
@@ -279,7 +310,8 @@ never land after a newer one. One request to FCM or APNs may take 10 seconds; a
 phone whose provider route hangs costs only its own alert, never another
 phone's (ADR-219). Just before each send Connect checks again that the phone is
 still on the account and not removed, that the computer the alert came from is
-still switched on, and that a newer state has not replaced the alert. A relay
+still switched on, that a newer state has not replaced the alert, and that the
+phone has not muted finished turns since. A relay
 only sends to phones on a platform it has credentials for; another relay with
 them sends the rest.
 
@@ -324,8 +356,8 @@ replaced. One whose time is up is deleted the next time a relay looks at the
 outbox, which is within 30 seconds while a relay runs, including one with no
 push credentials at all; a relay that is down deletes it when it starts again.
 
-Every alert is written for every registered phone, whichever senders the relay
-that received it has. A relay sends only the platforms it has credentials for
+Every alert is written for every registered phone that has not muted it,
+whichever senders the relay that received it has. A relay sends only the platforms it has credentials for
 and leaves the rest to another relay sharing the database, so a relay with only
 FCM never marks an iPhone's alert delivered with nothing written.
 

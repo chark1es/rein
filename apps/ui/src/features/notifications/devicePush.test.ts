@@ -28,6 +28,7 @@ function state(patch: Partial<DeviceAlertsState> = {}): DeviceAlertsState {
     enabled: false,
     registered: false,
     configured: true,
+    canMuteFinished: true,
     token: "token",
     error: null,
     ...patch,

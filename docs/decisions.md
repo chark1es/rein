@@ -19842,3 +19842,48 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
+
+## ADR-269: A phone can mute finished turns and keep every other alert
+
+**Status:** Accepted (2026-12-25). Extends ADR-051 and ADR-052 (phone alerts), ADR-053 (Live Updates),
+ADR-219 (the outbox) and ADR-221 (registration). Ports the idea of t3code #53147.
+
+**Problem.** A phone had one switch for all alerts. Somebody running many threads took a buzz for every
+finished turn or missed approvals. Android puts all alerts in one channel, so the system cannot split them
+either.
+
+### Decision
+
+- **The choice is the phone's and the relay applies it.** `PushDeviceRegistration.finished` is optional,
+  and unset means yes. It is stored in `push_devices.finished` (migration 0023, default true). The daemon
+  does not change: it reports a transition once, for all phones.
+- **Only `completed` is muted.** Failures, limits, approvals, questions, sign-ins and Android's `working`
+  frame always go.
+- **A mixed group is split for a muted phone.** Finishes and failures that land together are one "N agents
+  finished" alert. A muted phone gets an alert built from the failures alone. Each phone's outbox row
+  therefore carries its own thread key and transitions, and all rows of an alert are still written in the
+  transaction that marks the transitions delivered.
+- **The choice is checked again before a send**, beside the sign-in check. A waiting finish is dropped when
+  the phone muted finishes since. The sealed alert's own state decides, so the outbox needs no new column;
+  a group that holds a failure has the state `failed` and goes.
+- **The app clears the Live Update.** A muted finish sends nothing, so the entry stays until the app next
+  receives that computer's thread list and removes it, as after a Stop. The settings page says so. No frame
+  an installed Android build understands clears an entry without showing an alert.
+- **`ConnectPushStatus.finished` says the relay can do this.** An older relay omits it. The switch then
+  shows on, is disabled and names the reason, because every alert does arrive.
+- **The choice is part of the registration's fingerprint** (ADR-221), so a change is sent at once, and one
+  that failed is sent on the next visit.
+
+### Consequences
+
+- Between a muted finish and the next time the app is open, Android can show "Working" for an agent that is
+  done. Closing that gap takes a quiet frame that a later Android build handles, sent only to builds that
+  say they do.
+- An alert that the finish would have replaced, such as an answered "Needs approval", stays in the tray.
+- A relay from before this version that shares the database still sends every alert.
+
+**Rejected.** Sending the finish and letting the phone hide it (installed builds would show it, and iOS
+shows an alert without asking the app); withholding `working` from a muted phone (it would lose Live Updates
+altogether); a separate Android channel (needs a store build and does nothing for an iPhone); muting in the
+daemon (its setting covers all phones); a second alert for muted phones in its own transaction (a failure
+between the two would mark the transition delivered with one phone never told).

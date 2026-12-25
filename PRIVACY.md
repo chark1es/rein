@@ -54,7 +54,8 @@ If you sign in to the rein service, the relay keeps the following:
   identifiers and counts, not your prompts, files or terminal output.
 - **Phone alerts (only if you turn them on).** If you turn on Device
   notifications on your phone and turn on alerts on your computer, we store your
-  phone's push token, its platform, the app's package name and version. When an
+  phone's push token, its platform, the app's package name and version, and
+  whether you muted alerts for finished turns. When an
   agent finishes, fails, needs approval, asks a question, or (on Android)
   starts working, your computer sends us a short record: the thread's title, the
   project's folder name, the state, and an id. We pass the title, project name

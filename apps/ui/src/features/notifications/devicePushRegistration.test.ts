@@ -6,7 +6,12 @@ import type { ConnectClient } from "@/features/remote/connect";
 import { remoteStore } from "@/features/remote/remoteStore";
 import { setConnectClient } from "@/features/remote/session";
 
-import { REGISTRATION_REFRESH_MS, registerDeviceAlerts } from "./devicePush";
+import {
+  deviceFinishedAlertsEnabled,
+  REGISTRATION_REFRESH_MS,
+  registerDeviceAlerts,
+  setDeviceFinishedAlerts,
+} from "./devicePush";
 
 type Shell = { permission: string; token: string; appVersion: string };
 
@@ -205,5 +210,63 @@ describe("phone alert registration is sent only when something changed (ADR-221)
     await registerDeviceAlerts({ onlyIfChanged: true });
     await registerDeviceAlerts();
     expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("muting finished alerts (ADR-269)", () => {
+  it("asks for every alert until the person mutes finished ones", async () => {
+    stubShell();
+    signedIn();
+    const relay = connect();
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ finished: true }),
+    );
+  });
+
+  it("sends the choice at once, and an unchanged one not again", async () => {
+    stubShell();
+    signedIn();
+    const relay = connect();
+    await registerDeviceAlerts({ onlyIfChanged: true });
+
+    expect((await setDeviceFinishedAlerts(false)).error).toBeNull();
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ finished: false }),
+    );
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+
+    await setDeviceFinishedAlerts(true);
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ finished: true }),
+    );
+  });
+
+  it("keeps a choice Connect did not take, says why, and sends it on the next visit", async () => {
+    stubShell();
+    signedIn();
+    const relay = connect();
+    await registerDeviceAlerts({ onlyIfChanged: true });
+
+    relay.registerPushDevice.mockRejectedValueOnce(new Error("offline"));
+    expect((await setDeviceFinishedAlerts(false)).error).toBe("offline");
+    expect(deviceFinishedAlertsEnabled()).toBe(false);
+
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(3);
+    expect(relay.registerPushDevice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ finished: false }),
+    );
+  });
+
+  it("registers nothing while Device notifications are off", async () => {
+    stubShell();
+    remoteStore.setState({ ...remoteStore.getState(), phase: "signed_in" });
+    const relay = connect();
+    await setDeviceFinishedAlerts(false);
+    expect(relay.registerPushDevice).not.toHaveBeenCalled();
+    expect(deviceFinishedAlertsEnabled()).toBe(false);
   });
 });
