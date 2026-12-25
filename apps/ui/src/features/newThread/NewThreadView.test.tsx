@@ -4226,6 +4226,20 @@ describe("NewThreadView drafts", () => {
       expect(client).toBe(mock.client);
     });
 
+    it("takes a share's words under the draft's own, and starts nothing (ADR-270)", async () => {
+      writeNewThreadDraft("host_a", "~/site", "Fix this:");
+      Object.assign(mock.state.ui, {
+        newThreadOpen: true,
+        newThreadPreset: { host: "host_a", workspace: "~/site" },
+      });
+      render(<NewThreadView />);
+      await waitFor(() => expect(activeCaptureSlot()).toMatchObject({ ready: true }));
+      act(() => activeCaptureSlot()?.addText?.("https://x.dev"));
+      expect(readNewThreadDraft("host_a", "~/site")).toBe("Fix this:\n\nhttps://x.dev");
+      expect(screen.getByDisplayValue(/https:\/\/x\.dev/)).toBeTruthy();
+      expect(mock.createThread).not.toHaveBeenCalled();
+    });
+
     it("ignores a thread's composer that takes the screen while the chooser is open", async () => {
       const view = render(<NewThreadView />);
       const { ready } = await captureWithNoDraft(shell());
