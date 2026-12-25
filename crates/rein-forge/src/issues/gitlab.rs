@@ -15,8 +15,8 @@ use url::form_urlencoded;
 
 use super::state_from_closed;
 use crate::common::{
-    encode_project_path, optional_text, parse_datetime, parse_optional_datetime, text,
-    validate_repo,
+    encode_project_path, optional_deadline, optional_read, optional_text, parse_datetime,
+    parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::ForgeHttp;
@@ -244,31 +244,31 @@ async fn linked_pull_requests(
     repo: &ForgeRepoRef,
     number: u32,
 ) -> Vec<ForgeIssueLinkedPr> {
-    http.get_json(&format!(
-        "{project}/issues/{number}/related_merge_requests?per_page=20"
-    ))
-    .await
-    .map(|value| {
-        value
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let number = item["iid"].as_u64()? as u32;
-                        Some(ForgeIssueLinkedPr {
-                            number,
-                            title: text(item, "title"),
-                            state: Some(pr_state(item["state"].as_str())),
-                            web_url: optional_text(item, "web_url")
-                                .unwrap_or_else(|| repo.pr_web_url(number)),
+    let url = format!("{project}/issues/{number}/related_merge_requests?per_page=20");
+    optional_read(optional_deadline(), http.get_json(&url))
+        .await
+        .and_then(Result::ok)
+        .map(|value| {
+            value
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let number = item["iid"].as_u64()? as u32;
+                            Some(ForgeIssueLinkedPr {
+                                number,
+                                title: text(item, "title"),
+                                state: Some(pr_state(item["state"].as_str())),
+                                web_url: optional_text(item, "web_url")
+                                    .unwrap_or_else(|| repo.pr_web_url(number)),
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-    .unwrap_or_default()
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 async fn member_id(http: &ForgeHttp, project: &str, login: &str) -> Result<u64> {

@@ -870,9 +870,11 @@ impl OpenCodeParser {
             metadata,
             meta.started_at,
         );
-        call.output = call
-            .output
-            .map(|output| truncate_chars(output.trim(), OUTPUT_PREVIEW_CHARS));
+        let command = matches!(call.name.as_str(), "shell" | "bash");
+        call.output = call.output.map(|output| match command {
+            true => crate::command_output::preview(&output, None),
+            false => truncate_chars(output.trim(), OUTPUT_PREVIEW_CHARS),
+        });
         vec![HarnessEvent::ToolCall { tool_call: call }]
     }
 

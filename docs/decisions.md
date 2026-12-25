@@ -1947,7 +1947,8 @@ surface has no tool that stops a turn.
 
 A PR watch is work that outlives the daemon, so it is stored in the journal with its exact triple
 and restored on startup; a restart neither drops the watch nor recreates it without its grant. Its
-first read after a restart is the new baseline, so changes while rein was closed are not replayed.
+first read after a restart is the new baseline, so changes while rein was closed are not replayed
+(news that was already waiting for the thread is: ADR-257).
 The snapshot-and-write of the watch list is serialized: a persist that read the state before an
 unwatch cannot write after it, so a restart cannot resurrect a watch that was already removed.
 
@@ -19200,7 +19201,8 @@ file, and its generated images were dropped.
    numbers, yes/no values, hidden and conditional fields are such forms. t3code fails the turn
    there; telling the agent lets it ask in its reply.
 3. **A limit is decided by the turn's end,** as the Claude adapter does. A refusal being retried is
-   a `ProviderRetry`; its reset is kept and used only if the turn fails on a limit. There is no
+   a `ProviderRetry`; its reset is kept and used only if the turn fails on a limit, while it is still
+   ahead and, for Codex, until a snapshot of the same limit shows room again. There is no
    early pause for a long wait: OpenCode caps its own waits at 15 minutes. OpenCode's error type and
    status decide first; an overload behind a 429 and an empty balance (402) are not limits.
 4. **The mode answers for everything the person did not deny.** Full access allows what the config
@@ -19209,7 +19211,9 @@ file, and its generated images were dropped.
    deny. rein instead repeats the agent's own ordered rules in the session with the mode's answers in
    them, from the first rule the mode changes. A list counts only once OpenCode's plugin list names
    `opencode.config.agent`: a starting server shows its built-in agents before the config's rules are
-   in them. Unread rules fail towards asking, with a notice. `agent.updated` writes them again.
+   in them. Unread rules fail towards asking, with a notice. `agent.updated` writes them again, and
+   so does every new event stream, which may have missed one. A read after a change that keeps
+   failing for 10 seconds counts as unread too: the rules written before may undo a new deny.
    Checked in the source of OpenCode 2.2.6 and 2.6.7.
 5. **Each subagent session gets its own agent's rules,** when it starts, when it is continued as
    another agent, and on a mode switch, finished ones included since the agent can write to them
@@ -19307,6 +19311,9 @@ family shared one price, wrong by up to several times.
 1. **Off is this computer's switch.** `enabled: false` or `disabled: true` imports the server with
    its `by_machine` switch off for the importing computer: the switch on the server's row, so one
    click turns it on and the harness switches keep their meaning. `enabled` wins over `disabled`.
+   Claude Code writes neither. It lists what is off by name: `disabledMcpServers` of the project in
+   `.claude.json` (its `/mcp` switch) and, for `.mcp.json` servers, `disabledMcpjsonServers` in the
+   settings files. Both are read.
 2. **Variables are read at import, from the daemon's environment,** and the value goes to the secret
    store like any other. Each syntax is read only for the harness that has it. Resolving at every
    start was declined: it needs a new kind of stored secret that sync and older daemons would have
@@ -19490,7 +19497,12 @@ button were linked, while agents use `gh`.
   tool says it: already green, already failed, still running, or already merged and not watched.
 - **A busy thread keeps its baseline.** The poll applies nothing while a turn runs or a resume after a
   usage limit is armed, and the next one after it compares with what the agent last heard. That
-  yields the net change without editing queued messages, which a person may see and reorder. A
+  yields the net change without editing queued messages, which a person may see and reorder.
+  Watching again never drops what waits. An agent asks from inside a turn, so its thread is always
+  busy then: what the answer tells it (checks, conflicts, the PR's state) counts as told, reviews and
+  comments do not. The person's own request tells the agent nothing. A failed or paused read keeps the
+  baseline, and so does a wake that fails after the thread watched again. While news waits, the baseline is
+  stored with the watch (one nullable column, `ensure_columns`), so a restart does not lose it. A
   completed turn triggers that poll at once; an interrupted or failed one does not, so Stop is not
   followed by a new turn. Merge and close are delivered at once, because they end the watch.
   Messages waiting in a thread with no turn do not make it busy: a settlement starts the next one
@@ -19509,7 +19521,10 @@ button were linked, while agents use `gh`.
   a create really ran (not quoted, not in a heredoc body or a comment), and only then a URL on its
   own line counts. It works from the event stream after the fact, so it can neither delay nor fail a
   turn. Calls older than five minutes are ignored and handled ones are remembered in memory, so
-  neither a restart nor a fork brings back a link the person removed. No table is needed.
+  neither a restart nor a fork brings back a link the person removed. No table is needed. The row of
+  a tool call holds only the start and the end of a long output, so the adapters keep a line that is a
+  pull request's URL from the part they cut out. A link whose read fails is tried three more times,
+  since the call names the pull request only once.
 
 Rejected: asking agents in a prompt to call `link_pull_request` (spends context in every session and
 depends on the model); storing handled call ids (a migration, ADR-220); replacing queued watch

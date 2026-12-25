@@ -1779,7 +1779,18 @@ impl ClaudeStreamParser {
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let output = output_preview(block.get("content"));
+            // Claude cuts a very long output itself; what the command printed
+            // can still stand in the structured result.
+            let command = self
+                .tool_calls
+                .get(tool_use_id)
+                .is_some_and(|meta| matches!(meta.name.as_str(), "Bash" | "PowerShell"));
+            let output = output_text(block.get("content")).map(|text| match command {
+                true => {
+                    crate::command_output::preview(&text, frame.tool_use_result["stdout"].as_str())
+                }
+                false => truncate_chars(&text, OUTPUT_PREVIEW_CHARS),
+            });
             let full_output = full_output_text(block.get("content"));
             let auto_denied = output
                 .as_deref()
@@ -2072,24 +2083,11 @@ fn full_output_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn output_preview(content: Option<&Value>) -> Option<String> {
-    let content = content?;
-    let text = match content {
-        Value::Null => return None,
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(block_text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other.to_string(),
-    };
+/// [`full_output_text`], trimmed; `None` when it is blank.
+fn output_text(content: Option<&Value>) -> Option<String> {
+    let text = full_output_text(content)?;
     let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(truncate_chars(text, OUTPUT_PREVIEW_CHARS))
-    }
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn map_usage(raw: &UsageRaw, cost_micros: u64, duration_ms: u64) -> Usage {

@@ -472,6 +472,53 @@ async fn github_lists_read_past_pull_requests_when_search_is_refused() {
     }
 }
 
+/// Without search, a list that pull requests cut short is no end: a page with
+/// some issues has a next one, and an empty one says why it is empty.
+#[tokio::test]
+async fn github_lists_cut_short_without_search_do_not_look_complete() {
+    for (issues, readable) in [(3, true), (0, false)] {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let collection = "/api/v3/repos/acme/widget/issues";
+        let next = format!("<{base}{collection}?page=next>; rel=\"next\"");
+        let mut newest: Vec<Value> = (1..=issues).map(numbered_issue).collect();
+        newest.extend((101..=200).map(numbered_pr));
+        Mock::given(method("GET"))
+            .and(path(collection))
+            .and(query_param("page", "1"))
+            .respond_with(ok(json!(newest)).insert_header("link", next.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(collection))
+            .respond_with(
+                ok(json!((101..=200).map(numbered_pr).collect::<Vec<_>>()))
+                    .insert_header("link", next.as_str()),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&base, &token(), 600).unwrap();
+        let repo = repo(ForgeKind::GitHub, &base);
+        let first = client
+            .list_issues(&repo, ForgeIssueFilter::Open, 1, None)
+            .await;
+        assert_eq!(first.is_ok(), readable, "{first:?}");
+        if let Ok(page) = first {
+            assert_eq!(page.issues.len(), 3);
+            assert!(page.has_more, "the list goes on after the rows read");
+        }
+        let second = client
+            .list_issues(&repo, ForgeIssueFilter::Open, 2, None)
+            .await;
+        assert!(second.is_err(), "{second:?}");
+    }
+}
+
 #[tokio::test]
 async fn github_timeline_follows_a_cross_reference_on_the_second_page() {
     let server = MockServer::start().await;

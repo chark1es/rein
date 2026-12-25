@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use super::{labels, people, state_from_closed};
-use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
+use crate::common::{
+    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
+    validate_repo,
+};
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, next_link};
 
@@ -166,9 +169,16 @@ pub(crate) async fn list(
                     ) =>
             {
                 tracing::debug!(%error, "GitHub issue search failed; reading the collection");
-                collection_page(http, &repo_url, state, page, COLLECTION_PAGES)
-                    .await?
-                    .0
+                let (mut fetched, cut) =
+                    collection_page(http, &repo_url, state, page, COLLECTION_PAGES).await?;
+                // Pull requests filled what was read, and more rows follow:
+                // that is no end of the list. The page after this one, or this
+                // one when it holds nothing, says why it cannot be read.
+                if cut && fetched.values.is_empty() {
+                    return Err(error);
+                }
+                fetched.has_more |= cut;
+                fetched
             }
             searched => searched?,
         },
@@ -411,8 +421,8 @@ fn map_comment(value: &Value) -> Option<ForgeIssueComment> {
 /// GitHub pages the timeline with a `Link` header; one request only sees the
 /// first hundred events, so an older cross-reference would never appear. The
 /// walk stops after ten pages even if the server keeps advertising a next
-/// one, and a failed later page keeps the links already found. A next link must
-/// stay on the API's own origin: a GitHub Enterprise host or a proxy can name
+/// one, and a failed or slow later page keeps the links already found. A next
+/// link must stay on the API's own origin: a GitHub Enterprise host or a proxy can name
 /// another host, and following it would hand that host the account's
 /// Authorization header.
 const TIMELINE_PAGE_LIMIT: u32 = 10;
@@ -426,14 +436,15 @@ async fn linked_pull_requests(
     let mut linked: Vec<ForgeIssueLinkedPr> = Vec::new();
     let mut next = Some(format!("{repo_url}/issues/{number}/timeline?per_page=100"));
     let mut pages = 0;
+    let deadline = optional_deadline();
     while let Some(url) = next {
         if pages >= TIMELINE_PAGE_LIMIT {
             break;
         }
         pages += 1;
-        let response = match http.request(Method::GET, &url, None, false).await {
-            Ok(response) => response,
-            Err(_) => break,
+        let read = http.request(Method::GET, &url, None, false);
+        let Some(Ok(response)) = optional_read(deadline, read).await else {
+            break;
         };
         let following = next_link(&response.headers);
         let Ok(value) = http.json(response) else {

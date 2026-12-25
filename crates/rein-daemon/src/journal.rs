@@ -2877,6 +2877,9 @@ impl SqliteJournal {
         )
         .execute(&self.pool)
         .await?;
+        // What the watcher was told, while news waits for its thread.
+        self.ensure_columns("daemon_pr_watches", &[("told", "TEXT")])
+            .await?;
 
         // Issue links keep the scope as JSON so a future tracker does not need
         // a schema change; `scope_key` is the stable identity for conflicts.
@@ -5715,8 +5718,8 @@ impl Journal for SqliteJournal {
             sqlx::query(
                 "INSERT INTO daemon_pr_watches
                     (thread_id, account_id, forge, base_url, owner, repo, number,
-                     client_id, family, ceiling, watched_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     client_id, family, ceiling, watched_at, told)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(watch.thread_id.as_str())
             .bind(&watch.account_id)
@@ -5729,6 +5732,7 @@ impl Journal for SqliteJournal {
             .bind(watch.grant.as_ref().map(|grant| grant.family.as_str()))
             .bind(ceiling)
             .bind(watch.watched_at.to_rfc3339())
+            .bind(watch.told.as_deref())
             .execute(&mut *transaction)
             .await?;
         }
@@ -5739,7 +5743,7 @@ impl Journal for SqliteJournal {
     async fn pr_watches(&self) -> Result<Vec<StoredPrWatch>, JournalError> {
         let rows = sqlx::query(
             "SELECT thread_id, account_id, forge, base_url, owner, repo, number,
-                    client_id, family, ceiling, watched_at
+                    client_id, family, ceiling, watched_at, told
              FROM daemon_pr_watches ORDER BY watched_at ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -6878,6 +6882,7 @@ fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, Jour
                     "unparsable watched_at {watched_at:?} in daemon_pr_watches: {error}"
                 )))
             })?,
+        told: row.try_get("told")?,
     })
 }
 

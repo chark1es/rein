@@ -928,6 +928,15 @@ impl CodexSession {
                         shared.retry_params = Some(capacity::retry_params(&params));
                     }
                 }
+                // Nothing runs after a refusal: a Stop pressed during it
+                // needs no turn to interrupt. One pressed later finds
+                // `starting` and is owed to the turn this starts.
+                if self.interrupt_requested.load(Ordering::SeqCst) {
+                    return Err(HarnessError::NotSent {
+                        harness: self.kind,
+                        message: "stopped before sending the prompt".into(),
+                    });
+                }
                 let result = self.request("turn/start", params).await?;
                 (result, inband.then_some(InstructionsVia::Inband))
             }
