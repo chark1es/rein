@@ -87,6 +87,12 @@ pub struct TrackedWorktree {
     pub first_seen: DateTime<Utc>,
     /// When the daemon last saw it in use.
     pub last_seen: DateTime<Utc>,
+    /// Which checkout this row is about, for
+    /// [`crate::ClientRequest::ClearWorktrees`] to name: another one can take
+    /// its path. Opaque. `None` when the daemon could not tell, or is older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub identity: Option<String>,
 }
 
 /// This machine's settings for new thread worktrees.
@@ -129,4 +135,9 @@ pub struct SkippedWorktree {
     pub path: String,
     /// Human-readable reason.
     pub reason: String,
+    /// The [`TrackedWorktree::identity`] of the checkout the reason is about,
+    /// to be sent back with a request to remove it anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub identity: Option<String>,
 }

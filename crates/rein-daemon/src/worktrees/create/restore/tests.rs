@@ -414,3 +414,124 @@ fn a_link_with_the_recorded_identity_is_not_the_threads_worktree() {
     assert_eq!(git::linked_identity(path).as_ref(), Some(&recorded));
     assert_eq!(identity_now(Some(&fixture.target), path), None);
 }
+
+impl Fixture {
+    /// Adds the repository of `library` as a submodule at each of `paths`, in
+    /// the thread's worktree.
+    fn add_submodules(&self, library: &Path, paths: &[&str]) {
+        let url = library.to_str().expect("path");
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+        ];
+        for path in paths {
+            run(&self.target.path, &[&add[..], &[url, path]].concat());
+        }
+        run(&self.target.path, &["commit", "-q", "-m", "submodules"]);
+    }
+
+    fn admin(&self) -> PathBuf {
+        git::checkout_at(&self.target.path).expect("checkout").admin
+    }
+
+    fn finish(&self) -> Result<(), RestoreError> {
+        let target = Target {
+            restoring: self.target.owner.clone(),
+            ..self.target.clone()
+        };
+        finish_blocking(
+            &target,
+            |_| rein_protocol::WorktreeSubmodules::Recursive,
+            &crate::process_tree::Cancel::new(),
+        )
+    }
+}
+
+/// A commit in a submodule is only in the repository git keeps for it with the
+/// worktree's registration, also when the worktree's folder was deleted. So no
+/// restore drops that registration: it says how to give it up, and then goes on.
+#[test]
+fn a_registration_that_keeps_a_submodules_commit_is_left_alone() {
+    let fixture = Fixture::new();
+    let library = Fixture::new();
+    fixture.add_submodules(library.repo.path(), &["library"]);
+    let path = &fixture.target.path;
+    let inside = path.join("library");
+    run(
+        &inside,
+        &["config", "user.email", "restore@example.invalid"],
+    );
+    run(&inside, &["config", "user.name", "restore test"]);
+    run(&inside, &["checkout", "-q", "-b", "mine"]);
+    run(
+        &inside,
+        &["commit", "-q", "--allow-empty", "-m", "only here"],
+    );
+    let commit = read(&inside, &["rev-parse", "HEAD"]);
+    let kept = fixture.admin().join("modules/library");
+    std::fs::remove_dir_all(path).expect("deleted by hand");
+
+    let reason = fixture.blocked();
+    assert!(reason.contains("contains submodules"), "{reason}");
+    let command = format!("git worktree remove --force {}", path.display());
+    assert!(reason.contains(&command), "{reason}");
+    fixture.restore(None).expect_err("it is kept");
+    // Its own record names the folder that is gone.
+    let git_dir = format!("--git-dir={}", kept.display());
+    let bare = ["--work-tree=.", &git_dir, "rev-parse"];
+    let read_kept = |what: &str| read(fixture.repo.path(), &[&bare[..], &[what]].concat());
+    assert_eq!(read_kept("refs/heads/mine"), commit);
+    assert_eq!(read_kept(&format!("{commit}^{{commit}}")), commit);
+
+    fixture.clear();
+    assert_eq!(fixture.plan().restore, WorktreeRestore::Ready);
+}
+
+/// A restore that was cut short checks out just the submodules that never were,
+/// whatever pattern their names make, and whatever a killed git left of them. One
+/// with files in it is named first, and what the message says to do is enough.
+#[test]
+fn only_submodules_never_checked_out_are_finished() {
+    const UNMADE: &str = "lib[1]";
+    let library = Fixture::new();
+    for left in ["nothing", "gitfile", "files"] {
+        let fixture = Fixture::new();
+        fixture.add_submodules(library.repo.path(), &[UNMADE, "lib1"]);
+        let path = &fixture.target.path;
+        let (unmade, made) = (path.join(UNMADE), path.join("lib1"));
+        run(&made, &["config", "user.email", "restore@example.invalid"]);
+        run(&made, &["config", "user.name", "restore test"]);
+        run(&made, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        std::fs::write(made.join("a.txt"), "mine\n").expect("edit");
+        let head = read(&made, &["rev-parse", "HEAD"]);
+
+        let admin = fixture.admin().join("modules").join(UNMADE);
+        if left == "nothing" {
+            std::fs::remove_dir_all(&admin).expect("never cloned");
+            std::fs::remove_dir_all(&unmade).expect("remove");
+            std::fs::create_dir(&unmade).expect("as git leaves it");
+        } else {
+            std::fs::rename(admin.join("index"), admin.join("index.lock")).expect("killed");
+            if left == "gitfile" {
+                std::fs::remove_file(unmade.join("a.txt")).expect("remove");
+            }
+        }
+        if left == "files" {
+            let (error, _) = fixture.finish().expect_err("cut short").explain();
+            assert!(error.contains(&unmade.display().to_string()), "{error}");
+            assert!(unmade.join("a.txt").is_file(), "{error}");
+            std::fs::remove_dir_all(&unmade).expect("as the message says");
+        }
+        fixture
+            .finish()
+            .unwrap_or_else(|error| panic!("{left}: {error:?}"));
+        assert!(unmade.join("a.txt").is_file(), "{left}");
+        assert_eq!(read(&unmade, &["status", "--porcelain"]), "", "{left}");
+        let edited = std::fs::read_to_string(made.join("a.txt")).expect("read");
+        assert_eq!(edited, "mine\n", "{left}");
+        assert_eq!(read(&made, &["rev-parse", "HEAD"]), head, "{left}");
+    }
+}

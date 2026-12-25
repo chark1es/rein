@@ -59,4 +59,10 @@ first_seen: string,
 /**
  * When the daemon last saw it in use.
  */
-last_seen: string, };
+last_seen: string, 
+/**
+ * Which checkout this row is about, for
+ * [`crate::ClientRequest::ClearWorktrees`] to name: another one can take
+ * its path. Opaque. `None` when the daemon could not tell, or is older.
+ */
+identity?: string, };

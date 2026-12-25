@@ -148,7 +148,7 @@ describe("worktree store", () => {
     });
 
     // Clear all: the captured paths go out with `bulk: true`.
-    const all = captureClear(["/b", "/c"], true);
+    const all = captureClear([{ path: "/b" }, { path: "/c" }], true);
     expect(all.bulk).toBe(true);
     await clearWorktrees(all.paths, false, all.client, all.bulk);
     expect(request).toHaveBeenLastCalledWith(
@@ -159,7 +159,7 @@ describe("worktree store", () => {
     expect(outcome?.bulk).toBe(true);
 
     // The forced retry of Clear all's skips keeps `bulk`.
-    const retry = captureClear(["/c"], outcome?.bulk ?? false);
+    const retry = captureClear([{ path: "/c" }], outcome?.bulk ?? false);
     await clearWorktrees(retry.paths, true, retry.client, retry.bulk);
     expect(request).toHaveBeenLastCalledWith(
       { type: "clear_worktrees", paths: ["/c"], force: true, bulk: true },
@@ -167,7 +167,7 @@ describe("worktree store", () => {
     );
 
     // A per-row Remove is never bulk.
-    const one = captureClear(["/c"]);
+    const one = captureClear([{ path: "/c" }]);
     expect(one.bulk).toBe(false);
     await clearWorktrees(one.paths, false, one.client, one.bulk);
     expect(request).toHaveBeenLastCalledWith(
@@ -175,6 +175,41 @@ describe("worktree store", () => {
       { timeoutMs: 600_000 },
     );
     expect(getWorktreeState().outcome?.bulk).toBe(false);
+  });
+
+  it("names the checkout that was shown at each path, also in a forced retry", async () => {
+    request.mockResolvedValueOnce({
+      type: "worktrees",
+      worktrees: [row({ path: "/b", identity: "one" }), row({ path: "/c" })],
+    });
+    await loadWorktrees();
+    const first = captureClear(getWorktreeState().rows);
+    // Another checkout is at the path by the time the list is read again.
+    const refusal = "has uncommitted changes";
+    request.mockResolvedValue({
+      type: "worktrees_cleared",
+      removed: [],
+      skipped: [{ path: "/b", reason: refusal, identity: "one" }],
+      worktrees: [row({ path: "/b", identity: "two" })],
+    });
+    await clearWorktrees(first.paths, false, first.client, first.bulk, first.seen);
+    expect(request).toHaveBeenLastCalledWith(
+      {
+        type: "clear_worktrees",
+        paths: ["/b", "/c"],
+        force: false,
+        bulk: false,
+        seen: { "/b": "one" },
+      },
+      { timeoutMs: 600_000 },
+    );
+    const retry = captureClear(getWorktreeState().outcome?.skipped ?? []);
+    await clearWorktrees(retry.paths, true, retry.client, retry.bulk, retry.seen);
+    expect(request).toHaveBeenLastCalledWith(
+      { type: "clear_worktrees", paths: ["/b"], force: true, bulk: false, seen: { "/b": "one" } },
+      { timeoutMs: 600_000 },
+    );
+    expect(forceCanFix("may not be the worktree you were shown; reload this page")).toBe(false);
   });
 
   it("sends the explicit paths it is given, and force for a retry", async () => {
@@ -250,7 +285,7 @@ describe("worktree store", () => {
         answer = done;
       }),
     );
-    const all = captureClear(["/a", "/b"], true);
+    const all = captureClear([{ path: "/a" }, { path: "/b" }], true);
     const clearing = clearWorktrees(all.paths, false, all.client, all.bulk);
     // The first answer never came; an empty clear now waits behind the
     // daemon's clear lock, and no retry is offered meanwhile.
@@ -351,7 +386,7 @@ describe("worktree store", () => {
       worktrees: [row({ path: "/a" }), row({ path: "/b" })],
     });
     await loadWorktrees();
-    const confirmation = captureClear(["/a", "/b"]);
+    const confirmation = captureClear([{ path: "/a" }, { path: "/b" }]);
     expect(confirmation.client).toBe(clientA);
 
     // The machine switch rebuilds the client while the dialog is open.

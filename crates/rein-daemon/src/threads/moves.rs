@@ -253,6 +253,10 @@ impl ThreadManager {
                 .map_err(|_| MoveFailure::Busy)?
                 .map_err(|_| MoveFailure::Interrupted)?;
         }
+        let unproven = matches!(
+            self.inner.origin_of(id).await,
+            super::checkout::Origin::Unproven
+        );
         let record = handle.lock().await;
         if !record.can_depart() || !record.move_closed() {
             return Err(MoveFailure::Busy);
@@ -260,8 +264,9 @@ impl ThreadManager {
         let meta = &record.meta;
         // What stands in a removed worktree's place is not this thread's to
         // send (ADR-264).
-        if crate::worktrees::create::restore::Target::of(meta)
-            .is_some_and(|target| target.is_missing())
+        if unproven
+            || crate::worktrees::create::restore::Target::of(meta)
+                .is_some_and(|target| target.is_missing())
         {
             return Err(MoveFailure::Repository);
         }

@@ -2318,7 +2318,13 @@ force: boolean,
  * Clear all: apply the same exclusions as `paths: None` — never a
  * thread workspace — to the given paths.
  */
-bulk: boolean, } | { "type": "get_worktree_settings" } | { "type": "set_worktree_settings", 
+bulk: boolean, 
+/**
+ * The [`crate::TrackedWorktree::identity`] each path was shown with.
+ * A path that another checkout has by now is skipped. With `force`, so
+ * is one that is not named here.
+ */
+seen?: { [key in string]?: string }, } | { "type": "get_worktree_settings" } | { "type": "set_worktree_settings", 
 /**
  * New settings for this machine.
  */

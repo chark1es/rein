@@ -22,6 +22,9 @@ tauri-build = { version = "2.8.1", features = [] }
 [dependencies]
 dirs = "7.0.0"
 getrandom = "0.3.4"
+# Whether two names are one file on a disk that ignores case or how an accent
+# is written (ADR-259); already in the tree through url.
+icu_normalizer = { version = "2.1.1", default-features = false, features = ["compiled_data"] }
 keyring = { version = "4.2.0", features = ["v1"] }
 # Window capture encodes Windows' pixels to PNG (ADR-154).
 png = "0.18.1"

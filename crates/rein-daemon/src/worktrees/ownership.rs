@@ -8,20 +8,24 @@
 //!    checkout, and git gives a removed worktree's name to the next one called
 //!    the same. A checkout that merely stands at the path, on the branch, can be
 //!    gone on with; its files are not the ones that were left.
-//! 2. **Delete** ([`may_delete`]). A checkout goes only when, right before, the
-//!    token is still the one that was looked at, git holds no lock on it,
-//!    nothing runs in it, and nothing in it could be lost. A look that fails
-//!    counts against it. Whatever does not pass stays, with the reason.
+//! 2. **Delete** ([`may_delete`], and [`forget`] for a registration whose folder
+//!    is gone). Rein removes something by itself only when, right before, nothing
+//!    at all speaks against it: it is still the one that was looked at, git holds
+//!    no lock on it, nothing runs in it, git finds no work in it, and there is
+//!    [`no_sign`] of anything git would not say. Rein does not judge whether what
+//!    a sign points at is safe elsewhere. A look that fails is a sign too.
+//!    Whatever does not pass stays, with the reason.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
     HIDDEN_FILES, INCOMPLETE_SNAPSHOT, LOCKED, OPERATION_IN_PROGRESS, OPERATION_STATE, SUBMODULES,
-    UNCOMMITTED, any_ref_contains, drop_registration, exact_registration, git, own_admin_dirs,
-    trash, verify_missing_registration, verify_no_operation, verify_nothing_staged,
-    worktree_remove_within,
+    UNCOMMITTED, any_ref_contains, drop_registration, exact_registration, git, nested_checkout,
+    nested_scan_limit, own_admin_dirs, trash, verify_missing_registration, verify_no_operation,
+    verify_nothing_staged, worktree_remove_within,
 };
+use crate::thread_move_git::Snapshot;
 
 /// How long each git read here may take.
 const LIMIT: Duration = super::CLEAR_GIT_TIMEOUT;
@@ -60,6 +64,29 @@ pub(crate) fn mark(admin: &Path, token: &str) -> bool {
         tracing::warn!(%error, admin = %admin.display(), "could not mark a worktree registration");
     }
     written.is_ok()
+}
+
+/// What tells the registration `admin` from every other one, those included that
+/// had its name, folder or branch before or get them later, and whether or not
+/// rein made it. Opaque: it goes to a client with what a person is shown, and
+/// comes back with what they decide about that.
+///
+/// Git writes `commondir` once, when it adds a worktree, and never again.
+pub(crate) fn identity(admin: &Path) -> Option<String> {
+    let made = admin.join("commondir").symlink_metadata().ok()?;
+    let at = made.modified().ok()?;
+    let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let mut hash = blake3::Hasher::new();
+    hash.update(&trash::identity_bytes(&made));
+    hash.update(&at.to_le_bytes());
+    for text in [
+        admin.as_os_str().as_encoded_bytes(),
+        token_of(admin).unwrap_or_default().as_bytes(),
+    ] {
+        hash.update(&text.len().to_le_bytes());
+        hash.update(text);
+    }
+    Some(hash.finalize().to_hex().to_string())
 }
 
 /// When a thread's worktree was made, for a row from before its token was
@@ -205,23 +232,28 @@ pub(crate) enum Whose<'a> {
     /// git's registration and the token left one without, which is known by
     /// that while there is no file in it yet.
     Token { token: &'a str, claimed: bool },
-    /// A person picked it in Settings, when its registration had this token.
-    /// One rein did not make has none.
+    /// A person picked it in Settings, when its registration had this
+    /// [`identity`]. `None` when that could not be read then.
     Picked(Option<&'a str>),
 }
 
-/// What may go with a checkout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Content {
+/// What may go with a checkout. Only [`Content::GivenUp`] goes against a sign
+/// ([`no_sign`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Content<'a> {
     /// Nothing git would call work.
     Clean,
     /// Nothing but what rein's own unfinished create or restore put there:
-    /// files that are as git writes them, some of them maybe missing, and
-    /// submodules in the same state. With `ignored`, a file git ignores counts
-    /// as somebody's.
+    /// files that are as git writes them, some of them maybe missing. With
+    /// `ignored`, a file git ignores counts as somebody's.
     Unfinished { ignored: bool },
-    /// Whatever it holds: a cancelled subagent's own work, or what a person
-    /// confirmed to give up with **Remove anyway**.
+    /// The same, or all of what a move from another computer wrote there, which
+    /// is still on that computer.
+    Moved(&'a Snapshot),
+    /// Whatever git knows of: the own work of a subagent that was cancelled
+    /// before it answered, or what a restore just looked through.
+    Discarded,
+    /// All of it: a person confirmed that with **Remove anyway**.
     GivenUp,
 }
 
@@ -229,10 +261,12 @@ pub(crate) enum Content {
 pub(crate) struct Delete<'a> {
     /// Its registration.
     pub(crate) admin: &'a Path,
-    /// Where its files are.
+    /// Where git has it registered.
+    pub(crate) path: &'a Path,
+    /// Where its files are: there, unless rein moved it aside.
     pub(crate) folder: &'a Path,
     pub(crate) whose: Whose<'a>,
-    pub(crate) content: Content,
+    pub(crate) content: Content<'a>,
     /// Whether anything may run in it. A look that fails says yes.
     pub(crate) running: &'a dyn Fn() -> bool,
     /// Whether rein itself locked it for this removal.
@@ -242,13 +276,19 @@ pub(crate) struct Delete<'a> {
 /// **The one check before any checkout is deleted**, forced or not. Blocking.
 ///
 /// `Ok` says whether git's plain `worktree remove` would do it: not when files
-/// are missing or a submodule is checked out, which git counts as changes.
+/// are missing, which git counts as changes.
 pub(crate) fn may_delete(ask: &Delete<'_>) -> Result<bool, Refusal> {
     ask.still_theirs()?;
+    if !matches!(ask.content, Content::GivenUp) {
+        no_sign(ask.admin, ask.path, Some(ask.folder))?;
+    }
     let plain = match ask.content {
-        Content::GivenUp => false,
         Content::Clean => holds_nothing(ask.admin, ask.folder, None)?,
         Content::Unfinished { ignored } => holds_nothing(ask.admin, ask.folder, Some(ignored))?,
+        Content::Moved(written) => {
+            !written.is_all_of(ask.folder) && holds_nothing(ask.admin, ask.folder, Some(false))?
+        }
+        Content::Discarded | Content::GivenUp => false,
     };
     if (ask.running)() {
         return Err(Refusal::InUse);
@@ -256,6 +296,79 @@ pub(crate) fn may_delete(ask: &Delete<'_>) -> Result<bool, Refusal> {
     // The looks above took their time.
     ask.still_theirs()?;
     Ok(plain)
+}
+
+/// **The one look for a sign that a checkout holds something git's own checks
+/// do not see**, before anything goes that nobody gave up. `path` is where git
+/// has it registered, and `folder` where its files are; `None` when they are
+/// gone, and only the registration `admin` is to go.
+///
+/// A sign is a submodule's repository, which goes with the registration even
+/// when the submodule's folder is gone already; a file git was told not to look
+/// at; any other repository or worktree inside, in an ignored folder too; and
+/// whatever could not be read, or not in time.
+fn no_sign(admin: &Path, path: &Path, folder: Option<&Path>) -> Result<(), Refusal> {
+    let sign = |reason: String| Refusal::Holds {
+        reason,
+        files: Vec::new(),
+    };
+    if keeps_submodules(admin) {
+        return Err(sign(SUBMODULES.to_owned()));
+    }
+    let Some(folder) = folder else {
+        return Ok(());
+    };
+    if has_index(admin) {
+        let out = git::run_through(admin, folder, None, &["ls-files", "-v", "-z"], LIMIT)
+            .map_err(|error| unknown(folder, &error))?;
+        if git::hidden_in(&out, folder).is_some() {
+            return Err(sign(HIDDEN_FILES.to_owned()));
+        }
+    }
+    if let Some(inner) = nested_checkout(folder, None, nested_scan_limit()).map_err(sign)? {
+        let at = match inner.at.strip_prefix(folder) {
+            Ok(below) => path.join(below),
+            Err(_) => inner.at,
+        };
+        let what = if inner.bare {
+            "a bare git repository"
+        } else {
+            "another git checkout"
+        };
+        return Err(sign(format!("contains {what} at {}", at.display())));
+    }
+    // One whose own folder is away just now, too.
+    let common = git::common_of(admin).ok_or_else(|| sign(INCOMPLETE_SNAPSHOT.to_owned()))?;
+    match git::registered_inside(&common, &git::norm_listed(path), LIMIT).map_err(sign)? {
+        Some(inner) => Err(sign(format!(
+            "contains another worktree at {}",
+            inner.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether the registration `admin` holds the repository of a submodule. Its
+/// commits may be nowhere else.
+pub(crate) fn keeps_submodules(admin: &Path) -> bool {
+    match std::fs::read_dir(admin.join("modules")) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The refusal of a checkout that git could not look at.
+fn unknown(folder: &Path, error: &str) -> Refusal {
+    let reason = if git::timed_out(error) {
+        error
+    } else {
+        tracing::debug!(%error, folder = %folder.display(), "git could not look at a checkout to remove");
+        "could not check for uncommitted changes"
+    };
+    Refusal::Holds {
+        reason: reason.to_owned(),
+        files: Vec::new(),
+    }
 }
 
 impl Delete<'_> {
@@ -270,7 +383,7 @@ impl Delete<'_> {
                 Some(token) => token == wanted,
                 None => claimed && !has_index(self.admin) && only_gitfile(self.folder),
             },
-            Whose::Picked(picked) => self.admin.is_dir() && token.as_deref() == picked,
+            Whose::Picked(picked) => picked.is_some() && identity(self.admin).as_deref() == picked,
         };
         if !theirs {
             if let Whose::Token { claimed: true, .. } = self.whose
@@ -334,7 +447,7 @@ pub(crate) struct Removal<'a> {
     pub(crate) token: &'a str,
     /// See [`Whose::Token`].
     pub(crate) claimed: bool,
-    pub(crate) content: Content,
+    pub(crate) content: Content<'a>,
     pub(crate) running: &'a dyn Fn() -> bool,
     /// Runs once every check passed, before anything is deleted, with the
     /// registration that is about to go.
@@ -351,8 +464,7 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
             Some(token) => token == ask.token,
             None => ask.claimed && !has_index(admin),
         };
-        let given_up = ask.content == Content::GivenUp;
-        forget(ask.common_dir, path, &theirs, given_up, ask.before)
+        forget(ask.common_dir, path, &theirs, ask.content, ask.before)
     };
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return left_behind(),
@@ -370,6 +482,7 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
     };
     let delete = Delete {
         admin: &found.admin,
+        path,
         folder: path,
         whose: Whose::Token {
             token: ask.token,
@@ -394,6 +507,9 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
         }
         return drop_registration(&found.common, &git::norm_listed(path)).map_err(Refusal::Failed);
     }
+    // Git takes the folder a failed clone leaves for a submodule. This takes only
+    // an empty one.
+    let _ = std::fs::remove_dir(found.admin.join("modules"));
     worktree_remove_within(&found.common, path, !plain, REMOVE_LIMIT)
         .map_err(|error| Refusal::Failed(format!("git would not remove it: {error}")))
 }
@@ -404,14 +520,15 @@ fn failed(error: std::io::Error) -> Refusal {
 
 /// **The one way a registration is dropped** whose folder is gone: exactly the
 /// one at `path`, once `theirs` says so of it (its admin dir, and whether it
-/// names the path as it is written), and never a prune of the repository. A
-/// lock keeps it, and so does work it still holds, unless that is `settled`.
-/// Blocking.
+/// names the path as it is written), and never a prune of the repository. It
+/// obeys the same rule as a checkout ([`may_delete`]): a lock keeps it, and so
+/// does whatever `content` does not let go. A folder that is back keeps it
+/// always. All but git's own reads is asked again right before. Blocking.
 pub(crate) fn forget(
     common_dir: &Path,
     path: &Path,
     theirs: &dyn Fn(&Path, bool) -> bool,
-    settled: bool,
+    content: Content<'_>,
     before: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), Refusal> {
     let snapshot = git::registrations(common_dir).map_err(Refusal::Failed)?;
@@ -435,16 +552,25 @@ pub(crate) fn forget(
             "git has more than one worktree registered there".to_owned(),
         ));
     };
-    let is_theirs = || theirs(admin, git::names(admin, path) == Some(true));
-    if !is_theirs() {
-        return Err(Refusal::NotTheirs(
-            "git has another worktree registered there".to_owned(),
-        ));
-    }
-    if own.locked {
-        return Err(Refusal::Locked);
-    }
-    if !settled {
+    let may_go = || {
+        if !theirs(admin, git::names(admin, path) == Some(true)) {
+            return Err(Refusal::NotTheirs(
+                "git has another worktree registered there".to_owned(),
+            ));
+        }
+        if !is_gone(&admin.join("locked")) {
+            return Err(Refusal::Locked);
+        }
+        if !matches!(content, Content::GivenUp) {
+            no_sign(admin, path, None)?;
+        }
+        if !is_gone(path) {
+            return Err(Refusal::Failed("its folder is there again".to_owned()));
+        }
+        Ok(())
+    };
+    may_go()?;
+    if !matches!(content, Content::Discarded | Content::GivenUp) {
         verify_no_operation(&snapshot, &listed)
             .and_then(|()| verify_missing_registration(common_dir, own))
             .and_then(|()| verify_nothing_staged(&snapshot, &listed, own))
@@ -454,11 +580,7 @@ pub(crate) fn forget(
             })?;
     }
     before(admin).map_err(Refusal::Failed)?;
-    if !is_theirs() {
-        return Err(Refusal::NotTheirs(
-            "git's record of it is another worktree's now".to_owned(),
-        ));
-    }
+    may_go()?;
     drop_registration(common_dir, &listed).map_err(|error| {
         if error == LOCKED {
             Refusal::Locked
@@ -468,13 +590,18 @@ pub(crate) fn forget(
     })
 }
 
+/// Whether nothing at all is at `path`, for sure.
+fn is_gone(path: &Path) -> bool {
+    matches!(
+        path.symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Whether git wrote an index for the checkout `admin`: a checkout writes it
 /// last, so without one its files are not whole.
 pub(crate) fn has_index(admin: &Path) -> bool {
-    !matches!(
-        admin.join("index").symlink_metadata(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+    !is_gone(&admin.join("index"))
 }
 
 /// Whether `folder` holds its `.git` file and nothing else.
@@ -486,16 +613,16 @@ pub(crate) fn only_gitfile(folder: &Path) -> bool {
         })
 }
 
-/// Refuses a checkout that holds anything which would be lost with it.
+/// Refuses a checkout that holds what git would call work, for one with
+/// [`no_sign`] of anything else.
 ///
-/// With `unfinished` `None`, git's own check, with what it leaves out: a file
-/// hidden from `status`, one in the folder of a submodule that is not checked
-/// out, an unfinished operation, commits on no branch.
+/// With `unfinished` `None`, git's own check, with what it leaves out: files in
+/// the folder of a submodule that is not checked out, an unfinished operation,
+/// commits on no branch.
 ///
 /// With `unfinished`, the same for what rein's own create or restore left:
-/// files may be missing, and a submodule may be checked out if all of it came
-/// from its remote. A checkout without an index is compared with what git would
-/// have written. `Some(true)` counts ignored files, too.
+/// files may be missing. A checkout without an index is compared with what git
+/// would have written. `Some(true)` counts ignored files, too.
 ///
 /// `Ok` says whether git would call it clean as well.
 fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Result<bool, Refusal> {
@@ -503,21 +630,11 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
         reason: reason.to_owned(),
         files: Vec::new(),
     };
-    let unknown = |error: String| {
-        if git::timed_out(&error) {
-            holds(&error)
-        } else {
-            tracing::debug!(%error, folder = %folder.display(), "git could not look at a checkout to remove");
-            holds("could not check for uncommitted changes")
-        }
-    };
-    let started = OPERATION_STATE.iter().any(|name| {
-        !matches!(
-            admin.join(name).symlink_metadata(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-    });
-    if started {
+    let unknown = |error: String| unknown(folder, &error);
+    if OPERATION_STATE
+        .iter()
+        .any(|name| !is_gone(&admin.join(name)))
+    {
         return Err(holds(OPERATION_IN_PROGRESS));
     }
     let scratch;
@@ -537,39 +654,24 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
     let index = index.as_deref();
     let read = |args: &[&str]| git::run_through(admin, folder, index, args, LIMIT);
 
-    // First, since the status of a checkout that was moved aside cannot look into
-    // a submodule.
-    let mut submodules = false;
+    // Git looks into no submodule that is not checked out.
     let out = read(&["ls-files", "-s", "-z"]).map_err(unknown)?;
-    for (name, pinned) in git::pinned_submodules(&out) {
-        let inside = folder.join(&name);
-        match std::fs::read_dir(&inside) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    for (name, _) in git::pinned_submodules(&out) {
+        let empty = match std::fs::read_dir(folder.join(&name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(unknown(error.to_string())),
-            Ok(mut entries) => {
-                if inside.join(".git").symlink_metadata().is_ok() {
-                    submodules = true;
-                    if let Some(ignored) = unfinished {
-                        submodule_holds_nothing(&inside, &pinned, ignored)?;
-                    }
-                } else if entries.next().is_some() {
-                    // Git looks into no submodule that is not checked out.
-                    return Err(Refusal::Holds {
-                        reason: UNCOMMITTED.to_owned(),
-                        files: vec![name.display().to_string()],
-                    });
-                }
-            }
+            Ok(mut entries) => entries.next().is_none(),
+        };
+        if !empty {
+            return Err(Refusal::Holds {
+                reason: UNCOMMITTED.to_owned(),
+                files: vec![name.display().to_string()],
+            });
         }
-    }
-    submodules |= admin.join("modules").is_dir();
-    if submodules && unfinished.is_none() {
-        return Err(holds(SUBMODULES));
     }
 
     let mut status = vec!["status", "--porcelain", "-z", "--untracked-files=all"];
     if unfinished.is_some() {
-        // Submodules were looked at one by one above.
         status.push("--ignore-submodules=all");
         if !git::index_matches(admin, "HEAD", LIMIT).map_err(unknown)? {
             return Err(holds(super::STAGED_CHANGES));
@@ -604,12 +706,6 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
             files,
         });
     }
-    if index.is_none() {
-        let out = read(&["ls-files", "-v", "-z"]).map_err(unknown)?;
-        if git::hidden_in(&out, folder).is_some() {
-            return Err(holds(HIDDEN_FILES));
-        }
-    }
 
     if let git::Head::Detached(commit) = git::read_head(&admin.join("HEAD"))
         && let Some(common) = git::common_of(admin)
@@ -617,55 +713,7 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
     {
         return Err(holds("detached HEAD has commits on no branch"));
     }
-    Ok(index.is_none() && !missing && !submodules)
-}
-
-/// [`holds_nothing`] for a submodule in an unfinished checkout, pinned to
-/// `pinned`: every commit in it must be its remote's, too, since its own
-/// repository goes with the worktree.
-fn submodule_holds_nothing(folder: &Path, pinned: &str, ignored: bool) -> Result<(), Refusal> {
-    let within = |refusal: Refusal| match refusal {
-        Refusal::Holds { reason, files } => Refusal::Holds {
-            reason: format!("its submodule {} {reason}", folder.display()),
-            files,
-        },
-        other => other,
-    };
-    let lost = |reason: &str| {
-        within(Refusal::Holds {
-            reason: reason.to_owned(),
-            files: Vec::new(),
-        })
-    };
-    let Some(admin) = git::gitfile_target(&folder.join(".git")) else {
-        return Err(lost("is a repository of its own"));
-    };
-    if only_gitfile(folder) && !has_index(&admin) {
-        return Ok(());
-    }
-    let own = git::run_through(
-        &admin,
-        folder,
-        None,
-        &[
-            "rev-list",
-            "--ignore-missing",
-            "--max-count=1",
-            "HEAD",
-            "--all",
-            "--not",
-            "--remotes",
-            pinned,
-        ],
-        LIMIT,
-    )
-    .map_err(|error| lost(&format!("could not be read ({error})")))?;
-    if !own.trim_ascii().is_empty() {
-        return Err(lost("has commits of its own"));
-    }
-    holds_nothing(&admin, folder, Some(ignored))
-        .map(drop)
-        .map_err(within)
+    Ok(index.is_none() && !missing)
 }
 
 /// The submodules of the checkout at `folder` that were never checked out: each
@@ -706,6 +754,44 @@ pub(crate) fn unmade_submodules(
         }
     }
     Ok(unmade)
+}
+
+/// Removes the index lock of a git that was killed while it checked a submodule
+/// out, which would stop every later one, from the repositories in `modules`
+/// that never were checked out. Not one that a running git may hold: nobody has
+/// it open, and nothing runs in the checkout `folder`, where that git would.
+pub(crate) fn release_unmade(modules: &Path, folder: &Path) -> Result<(), String> {
+    let unread = |error: std::io::Error| format!("could not read {}: {error}", modules.display());
+    let entries = match std::fs::read_dir(modules) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(unread)?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        if !entry.file_type().map_err(unread)?.is_dir() {
+            continue;
+        }
+        let admin = entry.path();
+        if is_gone(&admin.join("HEAD")) {
+            // A submodule's name may have folders in it.
+            release_unmade(&admin, folder)?;
+            continue;
+        }
+        let lock = admin.join("index.lock");
+        if !has_index(&admin) && !is_gone(&lock) {
+            if in_use(&lock) || in_use(folder) {
+                return Err(format!(
+                    "git may still be at work on a submodule: {} is there, and a program is open in {}. Close it",
+                    lock.display(),
+                    folder.display()
+                ));
+            }
+            std::fs::remove_file(&lock)
+                .map_err(|error| format!("could not remove {}: {error}", lock.display()))?;
+        }
+        release_unmade(&admin.join("modules"), folder)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

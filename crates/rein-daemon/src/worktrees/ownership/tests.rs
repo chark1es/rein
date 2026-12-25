@@ -53,7 +53,7 @@ impl Fixture {
         path
     }
 
-    fn remove(&self, path: &Path, content: Content) -> Result<(), Refusal> {
+    fn remove(&self, path: &Path, content: Content<'_>) -> Result<(), Refusal> {
         remove(&Removal {
             path,
             common_dir: &self.repo,
@@ -82,7 +82,7 @@ fn admin(path: &Path) -> PathBuf {
     git::checkout_at(path).expect("a checkout").admin
 }
 
-const UNFINISHED: Content = Content::Unfinished { ignored: true };
+const UNFINISHED: Content<'static> = Content::Unfinished { ignored: true };
 
 /// What an interrupted checkout left goes when git could write all of it again,
 /// and stays with anything else in it.
@@ -186,9 +186,14 @@ fn a_whole_checkout_goes_only_when_git_calls_it_clean() {
 #[test]
 fn a_lock_a_program_and_a_missing_token_each_keep_a_checkout() {
     let fixture = Fixture::new();
-    for (index, content) in [UNFINISHED, Content::Clean, Content::GivenUp]
-        .into_iter()
-        .enumerate()
+    for (index, content) in [
+        UNFINISHED,
+        Content::Clean,
+        Content::Discarded,
+        Content::GivenUp,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let name = format!("kept-{index}");
         let path = fixture.whole(&name);
@@ -291,18 +296,103 @@ fn a_claim_proves_only_a_checkout_without_files() {
     assert!(path.join("a.txt").is_file());
 }
 
-/// Git calls a checkout clean that has files where a submodule belongs, and
-/// refuses one whose submodules rein itself checked out.
+/// A sign that a checkout holds what git's own look does not find keeps it and
+/// its registration, also for a cancelled subagent whose own work may go. Rein
+/// does not ask whether that is safe elsewhere. A person can give up all of it.
 #[test]
-fn submodules_are_looked_into() {
+fn any_sign_of_somebody_elses_work_keeps_a_checkout() {
+    let fixture = Fixture::new();
+    let library = Fixture::new();
+    let url = library.repo.to_str().expect("path");
+    let allow = "protocol.file.allow=always";
+    let clone = |path: &Path| {
+        std::fs::create_dir_all(path).expect("folder");
+        run(path, &["clone", "-q", url, "."]);
+    };
+    type Sign<'a> = &'a dyn Fn(&Path);
+    let signs: [(&str, &str, Sign<'_>); 8] = [
+        ("clone", "another git checkout at", &|path| {
+            clone(&path.join("scratch.log/deep/clone"));
+        }),
+        ("renamed", "a bare git repository at", &|path| {
+            clone(&path.join("clone.log"));
+            std::fs::rename(path.join("clone.log/.git"), path.join("kept.log")).expect("rename");
+            std::fs::remove_dir_all(path.join("clone.log")).expect("remove");
+        }),
+        ("worktree", "another git checkout at", &|path| {
+            let inside = path.join("nested.log");
+            let at = inside.to_str().expect("path");
+            run(&fixture.repo, &["worktree", "add", "-q", "--detach", at]);
+        }),
+        ("away", "another worktree at", &|path| {
+            let inside = path.join("nested.log");
+            let at = inside.to_str().expect("path");
+            run(&fixture.repo, &["worktree", "add", "-q", "--detach", at]);
+            run(&fixture.repo, &["worktree", "lock", at]);
+            std::fs::remove_dir_all(&inside).expect("its drive is away");
+        }),
+        ("submodule", "contains submodules", &|path| {
+            run(
+                path,
+                &["-c", allow, "submodule", "--quiet", "add", url, "lib"],
+            );
+            run(path, &["commit", "-q", "-m", "lib"]);
+        }),
+        ("submodule-gone", "contains submodules", &|path| {
+            run(
+                path,
+                &["-c", allow, "submodule", "--quiet", "add", url, "lib"],
+            );
+            run(path, &["commit", "-q", "-m", "lib"]);
+            run(path, &["submodule", "--quiet", "deinit", "--all"]);
+        }),
+        ("assumed", "files hidden from git status", &|path| {
+            run(path, &["update-index", "--assume-unchanged", "a.txt"]);
+        }),
+        ("skipped", "files hidden from git status", &|path| {
+            run(path, &["update-index", "--skip-worktree", "a.txt"]);
+        }),
+    ];
+    for (name, expected, sign) in signs {
+        let path = fixture.whole(name);
+        sign(&path);
+        for content in [
+            UNFINISHED,
+            Content::Unfinished { ignored: false },
+            Content::Clean,
+            Content::Discarded,
+        ] {
+            let refused = fixture.remove(&path, content).expect_err(name).to_string();
+            assert!(refused.contains(expected), "{name}: {refused}");
+        }
+        assert!(path.join("a.txt").is_file(), "{name}");
+        assert!(fixture.registered_at(&path), "{name}");
+        fixture.remove(&path, Content::GivenUp).expect(name);
+        fixture.assert_gone(&path);
+    }
+
+    // The look is bounded, and one that hits its bound is a sign too.
+    let path = fixture.whole("slow");
+    super::super::NESTED_SCAN_LIMIT.with(|limit| limit.set(Some(Duration::ZERO)));
+    let refused = fixture.remove(&path, Content::Clean);
+    super::super::NESTED_SCAN_LIMIT.with(|limit| limit.set(None));
+    assert!(matches!(refused, Err(Refusal::Holds { .. })), "{refused:?}");
+    // What a sparse checkout leaves out hides nothing.
+    run(&path, &["sparse-checkout", "set", "--no-cone", "/a.txt"]);
+    assert!(!path.join("b/c.txt").exists());
+    fixture.remove(&path, Content::Clean).expect("plain");
+    fixture.assert_gone(&path);
+}
+
+/// Git calls a checkout clean that has files where a submodule belongs.
+#[test]
+fn a_file_where_a_submodule_belongs_keeps_a_checkout() {
     let fixture = Fixture::new();
     let library = Fixture::new();
     let allow = "protocol.file.allow=always";
     let url = library.repo.to_str().expect("path");
-    run(
-        &fixture.repo,
-        &["-c", allow, "submodule", "--quiet", "add", url, "library"],
-    );
+    let add = ["-c", allow, "submodule", "--quiet", "add", url, "library"];
+    run(&fixture.repo, &add);
     run(&fixture.repo, &["commit", "-q", "-m", "library"]);
 
     let path = fixture.whole("unpopulated");
@@ -312,78 +402,141 @@ fn submodules_are_looked_into() {
         assert!(refused.to_string().contains("library"), "{refused}");
     }
     assert!(path.join("library/notes.md").is_file());
-
-    let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
-    let populated = |name: &str| {
-        let path = fixture.whole(name);
-        run(&path, &update);
-        path
-    };
-    let path = populated("populated");
-    assert!(unmade_submodules(&path, true).expect("read").is_empty());
-    // Cut short: some files of it are not there.
-    std::fs::remove_file(path.join("library/a.txt")).expect("remove");
-    fixture
-        .remove(&path, UNFINISHED)
-        .expect("all from its remote");
+    std::fs::remove_file(path.join("library/notes.md")).expect("moved out");
+    fixture.remove(&path, Content::Clean).expect("plain");
     fixture.assert_gone(&path);
 
-    let path = populated("edited");
-    std::fs::write(path.join("library/a.txt"), "mine").expect("file");
-    let refused = fixture.remove(&path, UNFINISHED).expect_err("an edit");
-    assert!(refused.to_string().contains("a.txt"), "{refused}");
-
-    let path = populated("committed");
-    let inside = path.join("library");
-    run(&inside, &["config", "user.email", "own@example.invalid"]);
-    run(&inside, &["config", "user.name", "own"]);
-    run(&inside, &["commit", "-q", "--allow-empty", "-m", "mine"]);
-    let refused = fixture.remove(&path, UNFINISHED).expect_err("a commit");
-    assert!(
-        refused.to_string().contains("commits of its own"),
-        "{refused}"
-    );
-    // It was checked out, so finishing a restore leaves it alone.
-    assert!(unmade_submodules(&path, true).expect("read").is_empty());
-
-    // One never checked out is made; one cut short with files in it is named.
+    // One never checked out is made; one cut short with files in it is named;
+    // one that was checked out is left alone.
     let path = fixture.whole("unmade");
     let unmade = vec![(path.clone(), PathBuf::from("library"))];
     assert_eq!(unmade_submodules(&path, true).expect("read"), unmade);
-    run(&path, &update);
+    run(
+        &path,
+        &["-c", allow, "submodule", "--quiet", "update", "--init"],
+    );
+    assert!(unmade_submodules(&path, true).expect("read").is_empty());
     let index = git::gitfile_target(&path.join("library/.git")).expect("its repository");
     std::fs::remove_file(index.join("index")).expect("as before its checkout");
     let error = unmade_submodules(&path, true).expect_err("cut short");
     assert!(error.contains("library"), "{error}");
 }
 
-/// Only the registration that was asked about is dropped, not against a lock,
-/// and not one whose folder is back.
+/// The lock of a git that was killed goes, only from a submodule that was never
+/// checked out, and not while a git that runs may hold it.
 #[test]
-fn a_registration_is_dropped_only_for_its_owner() {
+fn only_a_dead_gits_lock_on_an_unmade_submodule_is_removed() {
+    let fixture = Fixture::new();
+    let path = fixture.whole("locks");
+    let modules = admin(&path).join("modules");
+    let repository = |name: &str, made: bool| {
+        let at = modules.join(name);
+        std::fs::create_dir_all(&at).expect("folder");
+        std::fs::write(at.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(at.join("index.lock"), "").expect("lock");
+        if made {
+            std::fs::write(at.join("index"), "").expect("index");
+        }
+        at.join("index.lock")
+    };
+    let made = repository("made", true);
+    let unmade = repository("libs/unmade", false);
+    let nested = repository("made/modules/nested", false);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // As git runs: in the submodule's folder.
+        let mut git = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(path.join("b"))
+            .spawn()
+            .expect("sleep");
+        let refused = release_unmade(&modules, &path);
+        git.kill().expect("kill");
+        git.wait().expect("wait");
+        assert!(refused.expect_err("held").contains("index.lock"));
+        assert!(made.exists() && unmade.exists() && nested.exists());
+    }
+
+    release_unmade(&modules, &path).expect("nobody holds them");
+    assert!(made.exists() && !unmade.exists() && !nested.exists());
+    release_unmade(&fixture.beside("nowhere"), &path).expect("nothing there");
+}
+
+/// Only the registration that was asked about is dropped, not against a lock,
+/// not one that keeps a submodule's commits, and not one whose folder is back,
+/// however clean it is and however late it came.
+#[test]
+fn a_registration_is_dropped_only_for_its_owner_and_without_a_folder() {
     let fixture = Fixture::new();
     let path = fixture.whole("gone");
     let away = fixture.beside("away");
     std::fs::rename(&path, &away).expect("away");
     let theirs = |theirs: bool| move |_: &Path, _: bool| theirs;
-    let forget =
-        |yes: bool, settled: bool| forget(&fixture.repo, &path, &theirs(yes), settled, &|_| Ok(()));
-    assert!(matches!(forget(false, true), Err(Refusal::NotTheirs(_))));
+    let forget_with = |yes: bool, content: Content<'_>, before: &dyn Fn()| {
+        forget(&fixture.repo, &path, &theirs(yes), content, &|_| {
+            before();
+            Ok(())
+        })
+    };
+    let forget = |yes: bool, content: Content<'_>| forget_with(yes, content, &|| ());
+    let all = [Content::Clean, Content::Discarded, Content::GivenUp];
     let at = path.to_str().expect("path");
-    run(&fixture.repo, &["worktree", "lock", at]);
-    assert_eq!(forget(true, true), Err(Refusal::Locked));
-    run(&fixture.repo, &["worktree", "unlock", at]);
-    assert!(fixture.registered_at(&path));
+    let modules = admin_of(&fixture, &path).join("modules");
+    for content in all {
+        assert!(matches!(forget(false, content), Err(Refusal::NotTheirs(_))));
+        run(&fixture.repo, &["worktree", "lock", at]);
+        assert_eq!(forget(true, content), Err(Refusal::Locked));
+        run(&fixture.repo, &["worktree", "unlock", at]);
 
-    std::fs::rename(&away, &path).expect("back");
-    std::fs::write(path.join("a.txt"), "edited").expect("file");
-    assert!(forget(true, true).is_err(), "git finds the edit");
-    assert!(path.join("a.txt").is_file());
-    std::fs::rename(&path, &away).expect("away");
+        std::fs::rename(&away, &path).expect("back");
+        forget(true, content).expect_err("its folder is there");
+        std::fs::rename(&path, &away).expect("away");
+        let back = || std::fs::rename(&away, &path).expect("back");
+        forget_with(true, content, &back).expect_err("back at the last moment");
+        assert!(path.join("a.txt").is_file());
+        assert!(fixture.registered_at(&path));
+        std::fs::rename(&path, &away).expect("away");
+    }
+    std::fs::create_dir_all(modules.join("library")).expect("a submodule's");
+    for content in [Content::Clean, Content::Discarded] {
+        let refused = forget(true, content).expect_err("its commits");
+        assert!(refused.to_string().contains("submodules"), "{refused}");
+    }
+    assert!(modules.join("library").is_dir());
+    std::fs::remove_dir_all(&modules).expect("remove");
 
-    forget(true, false).expect("its own");
+    forget(true, Content::Clean).expect("its own");
     assert!(!fixture.registered_at(&path));
-    forget(false, false).expect("nothing is left to drop");
+    forget(false, Content::Clean).expect("nothing is left to drop");
+}
+
+/// The admin dir of the registration at `path`, whose folder may be gone.
+fn admin_of(fixture: &Fixture, path: &Path) -> PathBuf {
+    let snapshot = git::registrations(&fixture.repo).expect("list");
+    let admins = snapshot.admin_dirs(&git::norm_listed(path));
+    admins.expect("registered")[0].clone()
+}
+
+/// An identity is one registration's, whether or not rein marked it, and stays
+/// the same for as long as that is there.
+#[test]
+fn an_identity_is_one_registrations() {
+    let fixture = Fixture::new();
+    let path = fixture.beside("by-hand");
+    let at = path.to_str().expect("path");
+    let add = || run(&fixture.repo, &["worktree", "add", "-q", "--detach", at]);
+    let now = || identity(&admin(&path)).expect("an identity");
+    add();
+    let first = now();
+    std::fs::write(path.join("a.txt"), "work").expect("file");
+    run(&path, &["checkout", "-q", "-b", "by-hand"]);
+    run(&fixture.repo, &["worktree", "lock", at]);
+    run(&fixture.repo, &["worktree", "unlock", at]);
+    assert_eq!(now(), first);
+    run(&fixture.repo, &["worktree", "remove", "--force", at]);
+    add();
+    assert_ne!(now(), first);
 }
 
 /// A row without the token knows the one its own create minted: by the time,

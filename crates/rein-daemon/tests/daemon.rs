@@ -2827,6 +2827,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
             paths: Some(vec![summary.workspace_path.clone()]),
             force: false,
             bulk: false,
+            seen: Default::default(),
         })
         .await
         .expect("clear the worktree")
@@ -2900,6 +2901,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
             paths: Some(vec![summary.workspace_path.clone()]),
             force: false,
             bulk: false,
+            seen: Default::default(),
         })
         .await
         .expect("clear the checkout left by the deleted thread")
@@ -7312,6 +7314,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
             paths: None,
             force: false,
             bulk: true,
+            seen: Default::default(),
         })
         .await;
     let save = client

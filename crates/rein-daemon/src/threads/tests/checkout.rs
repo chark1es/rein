@@ -833,6 +833,122 @@ async fn a_fork_carries_its_source_s_worktree() {
     fixture.manager.shutdown().await;
 }
 
+/// Forks, a fork of a fork and a side chat from before the record share the
+/// worktree of the thread they were made from. After the update each knows that
+/// one, also when it is the first to go on there: it brings it back, and works
+/// in nothing else that is in its place.
+#[tokio::test]
+async fn an_older_versions_forks_know_their_source_s_worktree() {
+    let mut fixture = Fixture::new().await;
+    let source = fixture.thread_id.clone();
+    let fork = async |of: &ThreadId, title: Option<&str>| {
+        let turns = fixture.manager.inner.journal.read_journaled_turns(of).await;
+        let turn = turns.expect("turns").pop().expect("a turn").turn_id;
+        let title = title.map(str::to_owned);
+        let forked = fixture.manager.fork_thread_as(of, &turn, title).await;
+        forked.expect("fork").summary.thread_id
+    };
+    let first = fork(&source, None).await;
+    let nested = fork(&first, None).await;
+    let side = fork(&source, Some("aside")).await;
+    // Another thread's fork, in the project itself.
+    let host = HostId::new("host_test");
+    let plain = new_thread(host, fixture.repo.path(), "plain");
+    let plain = fixture.manager.create_thread(plain).await.expect("thread");
+    let done = settled_turn(&mut fixture.events, &plain.turn_id).await;
+    assert_eq!(done, TurnStatus::Completed);
+    let plain = fork(&plain.thread_id, None).await;
+    fixture.events = fixture.manager.subscribe();
+
+    for thread_id in [&first, &nested, &side] {
+        fixture.forget_checkout_of(thread_id).await;
+    }
+    fixture.update_older_row(&source, Utc::now()).await;
+    fixture.manager.note_forked_checkouts().await;
+    let record = fixture.meta(&source).await.checkout;
+    assert!(
+        record
+            .as_ref()
+            .is_some_and(|record| record.minted.is_some())
+    );
+    for thread_id in [&first, &nested, &side] {
+        let meta = fixture.meta(thread_id).await;
+        assert_eq!(meta.checkout, record);
+        assert_eq!(meta.worktree_identity, None, "not its files to rewind");
+    }
+    assert_eq!(fixture.meta(&plain).await.checkout, None);
+
+    let send = async |fixture: &mut Fixture, thread_id: &ThreadId| {
+        let sent = fixture
+            .manager
+            .send_message(thread_id, "go on".into(), Vec::new())
+            .await;
+        sent.expect("send");
+        next_turn_status(&mut fixture.events).await
+    };
+    assert_eq!(send(&mut fixture, &plain).await, TurnStatus::Completed);
+    // Another worktree in its place, then a folder that is no checkout.
+    fixture.clear();
+    let at = fixture.path.to_str().expect("path").to_owned();
+    let theirs = ["worktree", "add", "-q", "-b", "theirs", &at];
+    git(fixture.repo.path(), &theirs);
+    let started = fixture.starts.get().len();
+    for replaced in [false, true] {
+        if replaced {
+            fixture.clear();
+            std::fs::create_dir(&fixture.path).expect("folder");
+            std::fs::write(fixture.path.join("mine.txt"), "mine").expect("file");
+        }
+        for thread_id in [&first, &nested, &side] {
+            assert_eq!(send(&mut fixture, thread_id).await, TurnStatus::Failed);
+        }
+    }
+    assert_eq!(fixture.starts.get().len(), started, "nothing was started");
+    std::fs::remove_dir_all(&fixture.path).expect("remove");
+    assert_eq!(send(&mut fixture, &nested).await, TurnStatus::Completed);
+    assert!(fixture.path.join("work.txt").is_file());
+    fixture.manager.shutdown().await;
+}
+
+/// A fork whose source left the worktree before the update has nothing to know
+/// it by. It is not let into the folder, and hears what to do.
+#[tokio::test]
+async fn a_fork_without_proof_of_its_worktree_is_refused() {
+    let mut fixture = Fixture::new().await;
+    let forked = fixture
+        .manager
+        .fork_thread_as(&fixture.thread_id, &fixture.turn_id, None)
+        .await;
+    let fork = forked.expect("fork").summary.thread_id;
+    let project = fixture.repo.path().display().to_string();
+    fixture
+        .manager
+        .move_thread_to_project(&fixture.thread_id, &project)
+        .await
+        .expect("move");
+    fixture.forget_checkout_of(&fork).await;
+    fixture.manager.note_forked_checkouts().await;
+    assert_eq!(fixture.meta(&fork).await.checkout, None);
+    fixture.events = fixture.manager.subscribe();
+    let started = fixture.starts.get().len();
+    let send = async |fixture: &mut Fixture| {
+        let sent = fixture
+            .manager
+            .send_message(&fork, "go on".into(), Vec::new())
+            .await;
+        sent.expect("send");
+        next_turn_status(&mut fixture.events).await
+    };
+    assert_eq!(send(&mut fixture).await, TurnStatus::Failed);
+    assert_eq!(fixture.starts.get().len(), started, "nothing was started");
+
+    // The way on that the refusal names.
+    let moved = fixture.manager.move_thread_to_project(&fork, &project);
+    moved.await.expect("move");
+    assert_eq!(send(&mut fixture).await, TurnStatus::Completed);
+    fixture.manager.shutdown().await;
+}
+
 /// Counts the worktree setups it was asked for.
 #[derive(Default)]
 struct Setups(std::sync::atomic::AtomicUsize);
@@ -893,6 +1009,10 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
                 &["-c", allow, "submodule", "--quiet", "add", &url, "library"],
             );
             git(&path, &["commit", "-q", "-m", "library"]);
+            // As in a worktree the submodule was never checked out in: with its
+            // repository there, nothing would drop the registration.
+            let admin = crate::worktrees::git::checkout_at(&path).expect("checkout");
+            std::fs::remove_dir_all(admin.admin.join("modules")).expect("remove");
             std::fs::remove_dir_all(&path).expect("rm -rf");
 
             crate::worktrees::create::test_hooks::kill_at(path.clone(), step);
