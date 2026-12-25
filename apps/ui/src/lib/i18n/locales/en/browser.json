@@ -50,6 +50,7 @@
     "saving": "Saving {{name}}…",
     "saved": "Saved {{name}} to Downloads.",
     "failed": "{{name}} did not finish downloading.",
+    "unclear": "rein can't tell whether {{name}} finished downloading. Check your Downloads folder.",
     "refused": "{{name}} was not saved. A page can't download from an address this tab may not open or is still downloading from, or more than 8 files at once.",
     "refusedAgent": "The page tried to download {{name}}. Agents' tabs keep no files.",
     "show": "Show in folder"

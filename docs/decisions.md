@@ -19638,9 +19638,14 @@ user agent names no browser, which some sign-in pages refuse.
   only Windows adds the file, only for one that was saved. Two at once could swap their results, and with
   them the file **Show in folder** opens. A refused download ends as a failed one of the same address,
   which is counted, so it is not taken for the one still running. An engine may also say nothing of a
-  refused one, or say it late. So a failure that can be either's is not shown, the next event decides,
-  and when none comes within five seconds the address is free again, while a file that is saved after all
-  still counts.
+  refused one, or say it late. So a failure that can be either's is not shown and the next event decides.
+  When none comes within five seconds the address is free again, and the tab says that it cannot tell
+  whether the file was saved: calling it failed would be wrong whenever the refused one's end was the one
+  reported. A file that is saved after all still counts.
+  The destination is a separate matter from the address. It stays reserved until that attempt's own end is
+  certain or its tab closes, since the engine may still write there and may not have made the file yet. An
+  end that could be any of several attempts' is reported once and frees no destination. A tab keeps at most
+  256 reserved; after that it downloads nothing more until it is closed.
   The view hears a name and an id, never a path, and `browser_show_download` takes only that id. On a Mac
   the shell sets the quarantine mark itself, so Gatekeeper checks what is opened.
 - **The shell takes keys, not the page.** The view sends the chords it wants (`browser_keys`), resolved

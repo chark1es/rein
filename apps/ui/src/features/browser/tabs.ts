@@ -60,9 +60,10 @@ export type TabProblem =
  * What became of the last file the tab's page sent (ADR-259): a person's tab
  * saves it to the Downloads folder, an agent's refuses it. `name` is the
  * page's own choice, made safe by the shell; `id` finds the saved file again.
+ * `unclear`: the shell cannot tell whether it failed or still runs.
  */
 export type TabDownload = {
-  state: "saving" | "saved" | "failed" | "refused";
+  state: "saving" | "saved" | "failed" | "unclear" | "refused";
   name: string;
   id: number | null;
 };
