@@ -100,7 +100,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "harness setup broadcast",
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         move |broadcast: SetupBroadcast, _last| {
@@ -183,6 +183,8 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            answer_gate: Arc::default(),
+            answering: None,
             thread_watch: Arc::default(),
             setup_client: client,
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),

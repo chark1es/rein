@@ -768,7 +768,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "forge checks broadcast",
             topic: None,
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |update: ForgeChecksUpdate, last| {

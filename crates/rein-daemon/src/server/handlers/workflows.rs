@@ -126,7 +126,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "workflow broadcast",
             topic: Some(Topic::Workflows),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: WorkflowEvent, last: &AtomicU64| {

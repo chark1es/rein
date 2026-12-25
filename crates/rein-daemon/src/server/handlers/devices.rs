@@ -247,7 +247,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // Each frame carries the whole switch, so the next one makes
             // good a missed one.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |(settings, revision), _last| {
