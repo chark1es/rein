@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TrackedWorktree } from "@/gen";
+import type { TrackedWorktree, WorktreeAccess } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 
@@ -439,14 +439,22 @@ describe("worktree store", () => {
 
 describe("clearableWorktrees", () => {
   it("leaves thread workspaces and in-use worktrees out of Clear all", () => {
+    const access = {
+      thread_id: "th_1",
+      title: "Fix it",
+      working: false,
+      last_seen: "2026-11-20T10:30:00Z",
+    } as WorktreeAccess;
     const rows = [
       row({ path: "/a" }),
       row({ path: "/b", status: "orphaned" }),
-      row({ path: "/c", origin: "thread", owned: false }),
+      row({ path: "/c", origin: "thread", owned: false, accessed_by: [access] }),
       row({ path: "/d", status: "active" }),
       row({ path: "/e", origin: "harness", owned: false }),
+      // What a failed start left: no thread has it.
+      row({ path: "/f", origin: "thread", owned: false }),
     ];
-    expect(clearableWorktrees(rows).map((r) => r.path)).toEqual(["/a", "/b", "/e"]);
+    expect(clearableWorktrees(rows).map((r) => r.path)).toEqual(["/a", "/b", "/e", "/f"]);
   });
 });
 
@@ -472,8 +480,15 @@ describe("forceCanFix", () => {
     expect(forceCanFix("could not read the refs it has of its own")).toBe(true);
     expect(forceCanFix("could not read every worktree registration")).toBe(true);
     expect(forceCanFix("has a ref of its own: refs/worktree/keep")).toBe(true);
-    expect(forceCanFix("contains another git checkout at /code/api/.build/lib")).toBe(true);
-    expect(forceCanFix("contains another worktree at /code/api/.claude/child")).toBe(true);
+    for (const inside of [
+      "contains a bare git repository at /code/api/.build/lib.git",
+      "contains another git checkout at /code/api/.build/lib",
+      "contains another worktree at /code/api/.claude/child",
+    ]) {
+      expect(forceCanFix(inside, "one"), inside).toBe(true);
+      // An older daemon refuses these with force, too.
+      expect(forceCanFix(inside), inside).toBe(false);
+    }
     expect(forceCanFix("git timed out after 30s")).toBe(true);
     expect(forceCanFix("branch rein/sa-x changed during the clear")).toBe(true);
     expect(forceCanFix("contains submodules")).toBe(true);
@@ -487,6 +502,7 @@ describe("forceCanFix", () => {
       "not tracked",
       "checkout removed, but branch rein/sa-x could not be deleted: busy",
       "contains a locked worktree at /code/api/.claude/child; run `git worktree unlock /code/api/.claude/child` in the repository first",
+      "contains a worktree of another repository at /code/api/other; remove or move it there first: `git -C /code/other/.git worktree remove /code/api/other`",
       "contains the repository itself at /code/api/main; move that out first",
       "checkout removed, but branch rein/sa-x could not be checked: fatal: bad ref",
       "is the repository's main worktree",

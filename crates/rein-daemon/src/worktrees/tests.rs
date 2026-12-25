@@ -1690,6 +1690,30 @@ async fn a_repository_that_does_not_answer_holds_up_no_other_event() {
     assert_eq!(noted.head.as_deref(), Some(head.trim()));
 }
 
+/// A clear takes the worktrees inside along, so the threads there record the branch
+/// they are on by then, too.
+#[tokio::test]
+async fn a_thread_in_a_worktree_inside_records_its_branch_before_a_clear() {
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let request = Some(WorktreeRequest::Named("feat/x".into()));
+    let thread = start_thread_in(&threads, &fixture.repo, "start", request).await;
+    let meta = threads.thread_meta(&thread).await.expect("thread");
+    let inner = Path::new(&meta.workspace_path);
+    run(inner, &["checkout", "-q", "-b", "feat/y"]);
+    let outer = inner.parent().expect("the folder around it");
+    let outer = outer.to_str().expect("path");
+    tracker.inner.note_checkouts(outer).await;
+    let noted = threads.thread_meta(&thread).await;
+    let noted = noted.and_then(|meta| meta.checkout).expect("a checkout");
+    assert_eq!(noted.branch.as_deref(), Some("feat/y"));
+}
+
 #[test]
 fn a_thread_is_busy_only_when_it_can_write() {
     assert!(
@@ -5035,6 +5059,13 @@ fn clear_all_leaves_a_thread_workspace_alone_whatever_its_origin() {
     assert_eq!(selection.skipped[0].reason, "is a thread workspace");
     let mut thread_row = entries[0].clone();
     thread_row.origin = WorktreeOrigin::Thread;
+    thread_row.accessed_by = vec![WorktreeAccess {
+        thread_id: ThreadId::new("th_gone"),
+        title: String::new(),
+        subagent_id: None,
+        working: false,
+        last_seen: Utc::now(),
+    }];
     let thread_rows = vec![thread_row];
     let selection = select_entries(
         &thread_rows,
@@ -7829,6 +7860,66 @@ fn a_given_up_worktree_takes_the_ones_inside_unless_they_are_locked() {
     assert!(main.join(".git/HEAD").is_file());
 }
 
+/// Another repository's worktree inside is that repository's to give up: it would
+/// keep a record without a folder. It is named also behind an ordinary clone, which
+/// goes, in rein's folders and out of them.
+#[test]
+fn another_repositorys_worktree_inside_is_never_given_up() {
+    for in_place in [false, true] {
+        let fixture = Fixture::new();
+        ignore(&fixture, "nested/");
+        let outer = fixture.add_worktree("wt-outer", "outer");
+        // One a build made, with a worktree of its own in here: both go.
+        let clone = outer.join("nested/clone");
+        init_repo(&clone);
+        let of_clone = outer.join("nested/of-clone");
+        let at = of_clone.to_str().expect("path");
+        run(&clone, &["worktree", "add", "-q", "-b", "own", at]);
+        let other = git::norm(fixture.root.path()).join("other");
+        init_repo(&other);
+        let inner = outer.join("nested/inner");
+        let at = inner.to_str().expect("path");
+        run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+        std::fs::write(inner.join("mine.txt"), "mine").expect("edit");
+
+        let row = entry(&outer, &fixture.repo, Some("outer"), false);
+        let clear = |force| {
+            let commons = git::CommonDirs::default();
+            let plan = preflight(&row, force, &commons)?;
+            let prepared = prepare(&row, force, &commons)?;
+            let data = fixture.data_dir();
+            let roots = if in_place {
+                Vec::new()
+            } else {
+                fixture_trash_roots(&data)
+            };
+            execute(&row, force, &data, &roots, &plan, &prepared, &commons)
+        };
+        run(&other, &["worktree", "lock", at]);
+        for force in [false, true] {
+            let refused = clear(force).expect_err("locked there");
+            let named =
+                format!("contains a locked worktree at {at}; run `git worktree unlock {at}`");
+            assert!(refused.starts_with(&named), "{refused}");
+        }
+        run(&other, &["worktree", "unlock", at]);
+        for force in [false, true] {
+            let refused = clear(force).expect_err("registered there");
+            let named = format!("contains a worktree of another repository at {at}");
+            assert!(refused.starts_with(&named), "{refused}");
+            assert!(
+                refused.contains(&format!("worktree remove {at}")),
+                "{refused}"
+            );
+        }
+        assert!(inner.join("mine.txt").is_file() && clone.join(".git").is_dir());
+        run(&other, &["worktree", "remove", "--force", at]);
+        let outcome = clear(true);
+        assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+        assert!(!outer.exists() && !registered(&fixture.repo, &outer));
+    }
+}
+
 /// What a create that failed leaves is nobody's: no thread and no subagent has it.
 /// Settings lists it all the same, and it can be removed there.
 #[cfg(unix)]
@@ -7862,6 +7953,13 @@ async fn what_a_failed_create_leaves_is_listed_and_can_be_removed() {
 
     // A start finds the file still there, and lists them again.
     assert!(super::create::sweep_pending(&data, &[]).is_empty());
+    let leftovers = tracker.list().await;
+    assert!(
+        leftovers
+            .iter()
+            .all(|row| !super::thread_workspace(row, &[])),
+        "no thread keeps them from Clear all: {leftovers:?}"
+    );
     tracker.invalidate_listing();
     let rows = tracker.list().await;
     let branches: std::collections::BTreeSet<_> = rows

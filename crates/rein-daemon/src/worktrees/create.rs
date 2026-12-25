@@ -60,6 +60,9 @@ fn long_step_error(step: &str, error: String) -> String {
     }
 }
 
+/// The checkout of a new worktree, as an error names it.
+const CHECKOUT_STEP: &str = "the checkout (with the project's checkout hook)";
+
 /// How long asking the remote for its default branch, or fetching it, may
 /// take. A remote that cannot be reached usually fails much sooner.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1129,15 +1132,18 @@ fn new_pending_record(
 }
 
 /// Notes the checkout of a subagent that never started and could not be cleaned
-/// up. No record of the subagent is left to list it by.
+/// up. No record of the subagent is left to list it by. With `head`, `branch` was
+/// made for it at that commit, and goes with it.
 pub(crate) fn note_left_child(
     data_dir: &Path,
     repo: &Path,
     path: &Path,
     branch: &str,
+    head: Option<&str>,
     owner: &str,
 ) {
-    match new_pending_record(data_dir, repo, path, branch, false, None, owner, false) {
+    let made = head.is_some();
+    match new_pending_record(data_dir, repo, path, branch, made, head, owner, false) {
         Ok(mut record) => {
             record.data.child = true;
             record.save_left();
@@ -1269,7 +1275,17 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
             continue;
         };
         let path = git::norm(&record.path);
+        let used = || {
+            in_use
+                .iter()
+                .any(|used| path == *used || used.starts_with(&path))
+        };
         if record.child {
+            // A follow-up took it, or a person opened a thread in it.
+            if used() {
+                let _ = std::fs::remove_file(&record_file);
+                continue;
+            }
             let gone = crate::subagents::worktree::remove(
                 data_dir,
                 &record.repo,
@@ -1282,6 +1298,10 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
                 let _ = std::fs::remove_file(&record_file);
             }
             if gone.is_ok() {
+                if record.created_branch {
+                    let head = record.head.as_deref();
+                    delete_created_branch(&record.repo, &record.path, &record.branch, head);
+                }
                 swept.push(record.path);
             }
             continue;
@@ -1290,11 +1310,6 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
         // checkout now, so the record is finished, not swept. A half-written
         // restore is swept: the thread's next message starts it over, and an
         // agent must not find the files that were still missing.
-        let used = || {
-            in_use
-                .iter()
-                .any(|used| path == *used || used.starts_with(&path))
-        };
         if !record.restore_unfinished() && (record.restoring || used()) {
             let _ = std::fs::remove_file(&record_file);
             continue;
@@ -1346,7 +1361,7 @@ fn registered(repo: &Path, path: &Path) -> bool {
 }
 
 /// Whether `refs/heads/<branch>` exists in `repo`.
-fn branch_exists(repo: &Path, branch: &str) -> bool {
+pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
     let reference = format!("refs/heads/{branch}");
     super::git::run_with_timeout(
         repo,
@@ -1401,7 +1416,12 @@ fn branch_checked_out(repo: &Path, branch: &str) -> bool {
 /// at the last moment, so a checkout a retry registered for this branch in the
 /// meantime keeps it. Returns `true` when the branch step is finished: either
 /// the branch is gone, or it is no longer the ref this create made.
-fn delete_created_branch(repo: &Path, dest: &Path, branch: &str, head: Option<&str>) -> bool {
+pub(crate) fn delete_created_branch(
+    repo: &Path,
+    dest: &Path,
+    branch: &str,
+    head: Option<&str>,
+) -> bool {
     #[cfg(test)]
     test_hooks::before_branch_delete(dest);
     if registered(repo, dest) || branch_checked_out(repo, branch) {
@@ -2117,14 +2137,23 @@ fn add_claimed(
     //
     // The checkout runs the project's post-checkout hook and LFS smudge, which
     // can legitimately take many minutes on a big repository: it has no
-    // deadline but the leak guard, and a cancel ends it (ADR-208).
+    // deadline but the leak guard, and a cancel ends it (ADR-208). Submodules
+    // are checked out next, in the configured mode ([`init_submodules`]).
     if !moving
         && let Err(error) = {
             tracing::info!(
                 path = %dest.display(),
                 "checking out the new worktree (with the project's checkout hook)"
             );
-            checkout(&dest, &branch, cancel)
+            git::populate_worktree(
+                &created.repo,
+                &dest,
+                &branch,
+                &still_there,
+                cancel,
+                LONG_WRITE,
+            )
+            .map_err(|error| long_step_error(CHECKOUT_STEP, error))
         }
     {
         // The claim cannot be held while `rollback` takes it again.
@@ -2151,7 +2180,7 @@ fn add_claimed(
         && dest.join(".gitmodules").is_file()
         && let Err(error) = {
             tracing::info!(path = %dest.display(), "checking out the new worktree's submodules");
-            init_submodules(&dest, submodules, &[], false, cancel)
+            init_submodules(&dest, submodules, cancel)
         }
     {
         // The claim cannot be held while `rollback` takes it again.
@@ -2240,32 +2269,12 @@ fn clean_failed_add(
 /// A long write (ADR-208): clones and checkouts of big submodules (LFS
 /// included) take as long as they take. The network part is bounded by the
 /// stall limit, the rest only by the leak guard and `cancel`.
-///
-/// With `only`, just those, and with `force` as if nothing had ever been checked
-/// out in them: for ones that hold no file.
 fn init_submodules(
     dest: &Path,
     mode: rein_protocol::WorktreeSubmodules,
-    only: &[PathBuf],
-    force: bool,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<String, String> {
-    let mut args: Vec<std::ffi::OsString> = submodule_args(dest, mode)
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    if force {
-        args.push("--force".into());
-    }
-    if !only.is_empty() {
-        args.push("--".into());
-        // By its name alone: in a pattern, `lib[1]` is `lib1` as well.
-        args.extend(only.iter().map(|path| {
-            let mut literal = std::ffi::OsString::from(":(literal)");
-            literal.push(path);
-            literal
-        }));
-    }
+    let args = submodule_args(dest, mode);
     let default_ssh = git::uses_default_ssh(dest);
     git::run_long_write_command(
         || {
@@ -2279,27 +2288,6 @@ fn init_submodules(
     )
     .and_then(git::into_text)
     .map_err(|error| long_step_error("the submodule update", error))
-}
-
-/// `git checkout --quiet <branch>` in the new worktree: the step that runs
-/// the project's post-checkout hook and LFS smudge, as a long write.
-///
-/// Never into submodules: with `submodule.recurse=true` git would enter ones
-/// this worktree does not have yet and fail (t3code #45839). They are checked
-/// out next, in the configured mode ([`init_submodules`]).
-fn checkout(dest: &Path, branch: &str, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
-    let mut command = git::command_in(dest);
-    command.args([
-        "-c",
-        "submodule.recurse=false",
-        "checkout",
-        "--quiet",
-        branch,
-    ]);
-    git::run_long_write(&mut command, cancel, LONG_WRITE)
-        .and_then(git::into_text)
-        .map(|_| ())
-        .map_err(|error| long_step_error("the checkout (with the project's checkout hook)", error))
 }
 
 /// `git submodule update` with the local-path permission a checkout of a
@@ -4673,6 +4661,35 @@ exec git "$@"
     fn alive(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only checks that the pid exists.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A thread's new worktree is a new one for the project's checkout hook, too,
+    /// and its files and rein's mark are there by then.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_hook_sees_a_new_worktree() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let log = data.path().join("log");
+        post_checkout_hook(
+            repo.path(),
+            &format!(
+                "test -f README.md && test -f \"$(git rev-parse --absolute-git-dir)/rein-owner\" \\\n\
+                 && echo \"$1 $3 ${{GIT_DIR-none}}\" >> '{}'",
+                log.display()
+            ),
+        );
+        let created = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named("new/hook".into()),
+            "",
+            &settings(None),
+            data.path(),
+            None,
+        );
+        created.expect("create").keep();
+        let log = std::fs::read_to_string(&log).expect("the hook ran");
+        assert_eq!(log, format!("{} 1 none\n", "0".repeat(40)));
     }
 
     /// The project's post-checkout hook is not one of a create's short steps:

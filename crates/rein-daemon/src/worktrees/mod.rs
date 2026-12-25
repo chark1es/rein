@@ -416,10 +416,11 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
 
 /// Finishes the rollback of creates that never reached a thread.
 ///
-/// Runs before the tracker starts serving, so a checkout left by a shutdown is
-/// gone before anything can show it. A thread already using the checkout keeps
-/// it: the sweep drops that create's record without touching the worktree.
-async fn sweep_unfinished_creates(threads: &Arc<ThreadManager>, data_dir: &Path) {
+/// Runs once the threads are read, and before anything at startup can start a
+/// turn, a subagent's run or another create: a checkout that is in use, or about
+/// to be, is then the workspace of a thread that is known here. That thread keeps
+/// it: the sweep drops the record without touching the worktree.
+pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
     let in_use = threads.workspace_paths().await;
     let data_dir = data_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
@@ -450,7 +451,6 @@ impl WorktreeTracker {
         let store = WorktreeStore::connect(data_dir.join("worktrees.db"))
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
-        sweep_unfinished_creates(&threads, &data_dir).await;
         // Checkouts a clear moved aside before this daemon stopped (ADR-208).
         trash::sweep(std::slice::from_ref(&data_dir));
         Ok(Self::with_store(threads, subagents, data_dir, store))
@@ -465,7 +465,6 @@ impl WorktreeTracker {
         let store = WorktreeStore::in_memory()
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
-        sweep_unfinished_creates(&threads, &data_dir).await;
         Ok(Self::with_store(threads, subagents, data_dir, store))
     }
 
@@ -1349,8 +1348,8 @@ impl Inner {
         }
     }
 
-    /// Has every thread that works in the checkout at `path` record what is
-    /// checked out there.
+    /// Has every thread that works in the checkout at `path`, or in one inside it,
+    /// record what is checked out there.
     async fn note_checkouts(&self, path: &str) {
         let threads = self.threads.list_threads(&thread_filter()).await;
         let checkout = PathBuf::from(path);
@@ -1358,7 +1357,8 @@ impl Inner {
             threads
                 .into_iter()
                 .filter(|summary| {
-                    workspace_forms(Path::new(&summary.workspace_path)).contains(&checkout)
+                    let forms = workspace_forms(Path::new(&summary.workspace_path));
+                    workspace_inside(&forms, &checkout)
                 })
                 .map(|summary| summary.thread_id)
                 .collect::<Vec<_>>()
@@ -2120,7 +2120,8 @@ fn verify_no_operation(snapshot: &git::RegistrationSnapshot, path: &Path) -> Res
 ///
 /// With `force` a person gives up what is inside, too, once they were told that
 /// something is. Two things are never given up with it: a worktree inside that
-/// somebody locked, and the repository itself.
+/// somebody locked, and the repository itself. Nor is another repository's
+/// worktree ([`verify_no_foreign_worktree`]).
 fn verify_registered(
     snapshot: &git::RegistrationSnapshot,
     path: &Path,
@@ -2737,6 +2738,63 @@ fn nested_checkout(
     Ok(None)
 }
 
+/// Refuses a checkout with a worktree of another repository in it: that repository
+/// would keep a registration without a folder, and a lock there is somebody's word
+/// that it is still needed. `common`'s own are in its snapshot
+/// ([`verify_registered`]), and a repository that goes with `root`, a clone in it
+/// or one of its submodules, takes its worktrees along, unless one is locked.
+///
+/// Looks for all of `limit`. What it cannot read, or not in time, does not stop
+/// it: a person who gives everything up was told that, and has no other way.
+fn verify_no_foreign_worktree(root: &Path, common: &Path, limit: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    let record = git::checkout_at(root).map(|found| found.admin);
+    let goes_too = |repository: &Path| {
+        repository.starts_with(git::norm(root))
+            || record
+                .as_ref()
+                .is_some_and(|record| repository.starts_with(record))
+    };
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if dir == root || !entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let Some(found) = git::checkout_at(&dir) else {
+                continue;
+            };
+            if found.common == git::norm(common) {
+                continue;
+            }
+            let at = dir.display();
+            if found.admin.join("locked").symlink_metadata().is_ok() {
+                return Err(format!(
+                    "contains a locked worktree at {at}; run `git worktree unlock {at}` in its repository {} first",
+                    found.common.display()
+                ));
+            }
+            if !goes_too(&found.common) {
+                return Err(format!(
+                    "contains a worktree of another repository at {at}; remove or move it there first: `git -C {} worktree remove {at}`",
+                    found.common.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The reason for a checkout holding files git hides from `status`.
 const HIDDEN_FILES: &str = "has files hidden from git status";
 
@@ -2756,7 +2814,7 @@ const HIDDEN_FILES: &str = "has files hidden from git status";
 /// Without force, a registered checkout (existing or missing) must have no git
 /// operation in progress in its own admin dir (see [`verify_no_operation`]).
 ///
-/// `thorough` gates only the nested-checkout scan, a whole tree walk: it runs
+/// `thorough` gates only the nested-checkout scans, a whole tree walk each: they run
 /// in [`prepare`] and again on a state flip, never in the final pass before an
 /// unchanged checkout's removal, which must stay short. The hidden-file check
 /// is one `ls-files` and runs in every pass, as does the operation check.
@@ -2773,10 +2831,16 @@ fn verify_current(
     let repo = PathBuf::from(&entry.repo);
     if exists {
         verify_registered(snapshot, &path, &repo, common, force)?;
-        if thorough
-            && !force
-            && let Some(nested) = nested_checkout(&path, Some(common), nested_scan_limit())?
-        {
+        let nested = if thorough && !force {
+            nested_checkout(&path, Some(common), nested_scan_limit())?
+        } else {
+            None
+        };
+        // Named at once, before anybody is offered to give it up.
+        if nested.is_some() || (thorough && force) {
+            verify_no_foreign_worktree(&path, common, nested_scan_limit())?;
+        }
+        if let Some(nested) = nested {
             return Err(format!(
                 "contains another git checkout at {}",
                 nested.at.display()
@@ -3611,9 +3675,10 @@ fn trim_separator(path: &str) -> &str {
 /// thread's workspace (or its checkout's top level), or that holds one
 /// anywhere inside it, from the fresh listing, is left alone (see
 /// [`workspace_inside`]). Only an owned entry's own subagent child does not
-/// count (see [`own_child_threads`]).
+/// count (see [`own_child_threads`]). What a failed create left has no thread
+/// ([`create::left_behind`]).
 fn thread_workspace(entry: &TrackedWorktree, thread_workspaces: &[ThreadWorkspace]) -> bool {
-    if entry.origin == WorktreeOrigin::Thread {
+    if entry.origin == WorktreeOrigin::Thread && !entry.accessed_by.is_empty() {
         return true;
     }
     let path = Path::new(&entry.path);

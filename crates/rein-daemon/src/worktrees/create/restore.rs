@@ -10,8 +10,10 @@
 //! then does [`WorktreeCreator::restore`] change anything. The next look clears
 //! a checkout whose files are not whole, if nobody put anything into it since,
 //! and starts over. One whose files are whole stays, and only the steps that
-//! were never done in it are done: a hook, a submodule nobody checked out yet,
-//! or the setup if no agent was let into it.
+//! were never done in it are done: the hook, or the setup if no agent was let
+//! into it. Submodules that git did not finish are for the person to finish: rein
+//! says how, and lets nobody work there until they are
+//! ([`Target::verify_submodules`]).
 //!
 //! Nothing is taken from anyone: a path that exists is never written to, a
 //! branch checked out elsewhere stays there, and a registration that still
@@ -19,16 +21,17 @@
 //! says what is in the way. Whose a checkout is, and whether one may go, is for
 //! [`crate::worktrees::ownership`] to say.
 
-use rein_protocol::{MissingWorktree, WorktreeRestore};
+use rein_protocol::{MissingWorktree, WorktreeRestore, WorktreeSubmodules};
 
 use super::super::ownership::{
-    Claimant, Minted, Standing, made_at, minted, release_unmade, unmade_submodules,
+    Claimant, Minted, Standing, Unfinished, made_at, minted, unfinished_submodules,
 };
 use super::super::{
     OPERATION_STATE, branch_in_progress, branch_tip, own_admin_dirs, verify_missing_registration,
     verify_no_operation, verify_nothing_staged,
 };
 use super::*;
+
 use crate::journal::{ThreadCheckout, ThreadMeta, WorktreeIdentity};
 
 /// The worktree a thread recorded: what to check out, and where.
@@ -201,6 +204,14 @@ impl Target {
         }
     }
 
+    fn blocked(&self, reason: String) -> MissingWorktree {
+        MissingWorktree {
+            path: self.path.display().to_string(),
+            branch: self.branch.clone(),
+            restore: WorktreeRestore::Blocked { reason },
+        }
+    }
+
     /// Whether the checkout there is one that the restore `restoring` made and
     /// did not finish.
     fn is_unfinished(&self) -> bool {
@@ -208,6 +219,34 @@ impl Target {
             && self
                 .present()
                 .is_some_and(|(_, found)| ownership::token_of(&found.admin) == self.restoring)
+    }
+
+    /// Refuses a checkout whose restore was cut short before its submodules were
+    /// done: an agent would find empty folders that look like real ones. What a
+    /// killed git leaves of one cannot be told from what somebody does there
+    /// since, so rein changes nothing, and the error has the way on. `mode` says
+    /// how the project in a folder has its submodules checked out.
+    fn verify_submodules(
+        &self,
+        mode: impl FnOnce(&Path) -> WorktreeSubmodules,
+    ) -> Result<(), String> {
+        if self.whole || !self.is_unfinished() || !self.path.join(".gitmodules").is_file() {
+            return Ok(());
+        }
+        let mode = mode(&project_folder(&self.common_dir));
+        if mode == WorktreeSubmodules::None {
+            return Ok(());
+        }
+        let nested = mode == WorktreeSubmodules::Recursive;
+        let unfinished = unfinished_submodules(&self.path, nested)?;
+        if unfinished.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "that was cut short before its submodules were done, and rein leaves what is at {at} as it is. To finish it, {steps}. To start over, choose Remove anyway for it in Settings → Worktrees, which deletes everything in it",
+            at = self.path.display(),
+            steps = finishing(&unfinished, mode),
+        ))
     }
 
     /// Removes what the restore `token` left when it was killed before its
@@ -342,6 +381,60 @@ impl Target {
         Err(format!(
             "git has another worktree{on} registered at {at}, and its folder is missing too. If it is gone for good, run `git worktree remove {at}` in the repository"
         ))
+    }
+}
+
+/// What a person does to finish `unfinished` submodules. A plain update is enough
+/// once nothing is in git's way: with its `.git` there, git takes a submodule for
+/// made, and a lock or a repository that a killed git left stops the next one.
+fn finishing(unfinished: &[Unfinished], mode: WorktreeSubmodules) -> String {
+    let mut steps = String::new();
+    let in_the_way: Vec<String> = unfinished
+        .iter()
+        .flat_map(|submodule| &submodule.in_the_way)
+        .map(|path| quoted(&path.display().to_string()))
+        .collect();
+    if !in_the_way.is_empty() {
+        steps = format!(
+            "move out what you need from {all} and delete {what}, then ",
+            all = in_the_way.join(", "),
+            what = if in_the_way.len() == 1 { "it" } else { "them" },
+        );
+    }
+    // One in another that was made is made from there: from further out, git
+    // would put the outer one back on the commit it is pinned to.
+    let commands: Vec<String> = unfinished
+        .chunk_by(|one, next| one.within == next.within)
+        .map(|together| {
+            let within = &together[0].within;
+            let mut command = format!("git -C {}", quoted(&within.display().to_string()));
+            for arg in submodule_args(within, mode) {
+                command = format!("{command} {arg}");
+            }
+            command.push_str(" --");
+            for submodule in together {
+                let name = submodule.name.display().to_string();
+                // In a pattern, `lib[1]` is `lib1` as well.
+                let literal = name.starts_with(':') || name.contains(['*', '?', '[', '\\']);
+                let magic = if literal { ":(literal)" } else { "" };
+                command = format!("{command} {}", quoted(&format!("{magic}{name}")));
+            }
+            format!("`{command}`")
+        })
+        .collect();
+    format!("{steps}run {}", commands.join(" and "))
+}
+
+/// `text` as one word of a command that a person copies into a shell.
+fn quoted(text: &str) -> String {
+    let plain =
+        |c: char| c.is_alphanumeric() || "/._-+=:,@%".contains(c) || (cfg!(windows) && c == '\\');
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
@@ -632,14 +725,29 @@ impl WorktreeCreator {
         self.restoring.hold(path).await
     }
 
-    /// How `target` can come back; `None` while its checkout is there.
+    /// How the project in a folder has its submodules checked out.
+    fn submodules(&self) -> impl Fn(&Path) -> WorktreeSubmodules + Send + use<> {
+        let project_config = self.project_config.clone();
+        move |project| {
+            project_config
+                .as_ref()
+                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
+                .unwrap_or_default()
+        }
+    }
+
+    /// How `target` can come back; `None` while its checkout is there and can be
+    /// worked in.
     pub(crate) async fn missing(&self, target: Target) -> Option<MissingWorktree> {
         let path = target.path.clone();
         let data_dir = self.data_dir.clone();
+        let submodules = self.submodules();
         let missing = tokio::task::spawn_blocking(move || {
-            target
-                .is_missing()
-                .then(|| plan(&target, &data_dir).describe(&target))
+            if target.is_missing() {
+                return Some(plan(&target, &data_dir).describe(&target));
+            }
+            let unfinished = target.verify_submodules(submodules).err()?;
+            Some(target.blocked(unfinished))
         })
         .await
         .ok()??;
@@ -665,6 +773,7 @@ impl WorktreeCreator {
         commit: Option<String>,
     ) -> Result<Look, RestoreError> {
         let data_dir = self.data_dir.clone();
+        let submodules = self.submodules();
         // This daemon finished the checkout, and runs the setup now.
         let setting_up = target
             .restoring
@@ -673,13 +782,10 @@ impl WorktreeCreator {
         tokio::task::spawn_blocking(move || {
             if let Some(token) = target.restoring.as_ref().filter(|_| !setting_up) {
                 if !target.whole {
-                    target.clear_half_made(token).map_err(|reason| {
-                        RestoreError::Refused(MissingWorktree {
-                            path: target.path.display().to_string(),
-                            branch: target.branch.clone(),
-                            restore: WorktreeRestore::Blocked { reason },
-                        })
-                    })?;
+                    target
+                        .clear_half_made(token)
+                        .and_then(|()| target.verify_submodules(submodules))
+                        .map_err(|reason| RestoreError::Refused(target.blocked(reason)))?;
                 }
                 if target.is_unfinished() {
                     return Ok(Look::Begin(target.record()));
@@ -720,18 +826,13 @@ impl WorktreeCreator {
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         let data_dir = self.data_dir.clone();
-        let project_config = self.project_config.clone();
+        let submodules = self.submodules();
         let restored = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
-            let submodules = |project: &Path| {
-                project_config
-                    .map(|store| ProjectWorktreeOptions::resolve(&store, project).submodules)
-                    .unwrap_or_default()
-            };
             let created = if target.is_unfinished() {
-                finish_blocking(&target, submodules, &cancel)?;
+                finish_blocking(&target, &cancel)?;
                 None
             } else {
                 let created =
@@ -816,29 +917,18 @@ fn project_folder(common: &Path) -> PathBuf {
 }
 
 /// Does what a restore that was killed after its files were written still
-/// owed: the checkout hook, which may have been cut short, and the submodules
-/// nobody checked out yet. Nothing that somebody may have used since is
-/// touched: no agent was let in, but a person may have worked there.
-///
-/// So the hook is left out on another branch or in the middle of a merge, where
-/// git would refuse or change what they have; and a submodule that was checked
-/// out stays on whatever commit it is on.
+/// owed: the checkout hook, which may have been cut short. Nothing that somebody
+/// may have used since is touched: no agent was let in, but a person may have
+/// worked there. So the hook is left out on another branch or in the middle of a
+/// merge, which are theirs.
 fn finish_blocking(
     target: &Target,
-    submodules: impl FnOnce(&Path) -> rein_protocol::WorktreeSubmodules,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), RestoreError> {
     if target.whole {
         return Ok(());
     }
     let dest = &target.path;
-    // Each of git's steps takes its time, and somebody can put another checkout
-    // there meanwhile.
-    let still_there = || {
-        made_at(dest, target.restoring.as_deref().unwrap_or_default())
-            .map(drop)
-            .map_err(RestoreError::early)
-    };
     tracing::info!(path = %dest.display(), "finishing a restore that was cut short");
     if let Some((_, found)) = target.present()
         && let Some(branch) = &target.branch
@@ -847,33 +937,13 @@ fn finish_blocking(
             .iter()
             .all(|name| found.admin.join(name).symlink_metadata().is_err())
     {
-        checkout(dest, branch, cancel).map_err(RestoreError::early)?;
+        git::run_new_worktree_hook(&target.common_dir, dest, cancel, LONG_WRITE)
+            .map_err(|error| RestoreError::early(long_step_error(CHECKOUT_STEP, error)))?;
     }
     #[cfg(test)]
     test_hooks::killed(dest, "hook repeated").map_err(RestoreError::early)?;
-    still_there()?;
-    let submodules = submodules(&project_folder(&target.common_dir));
-    if submodules != rein_protocol::WorktreeSubmodules::None && dest.join(".gitmodules").is_file() {
-        let nested = submodules == rein_protocol::WorktreeSubmodules::Recursive;
-        let unmade = unmade_submodules(dest, nested).map_err(RestoreError::early)?;
-        for (checkout, name) in &unmade {
-            release_unmade(checkout, name, dest).map_err(RestoreError::early)?;
-        }
-        // Git takes one that has its `.git` for made. It has no other file, so
-        // only there nothing is lost to `--force`.
-        let mut within: std::collections::BTreeMap<(PathBuf, bool), Vec<PathBuf>> =
-            Default::default();
-        for (checkout, name) in unmade {
-            let linked = checkout.join(&name).join(".git").symlink_metadata().is_ok();
-            within.entry((checkout, linked)).or_default().push(name);
-        }
-        for ((checkout, linked), names) in within {
-            still_there()?;
-            init_submodules(&checkout, submodules, &names, linked, cancel)
-                .map_err(RestoreError::early)?;
-        }
-    }
-    still_there()?;
+    // A hook takes its time, and somebody can put another checkout there meanwhile.
+    made_at(dest, target.restoring.as_deref().unwrap_or_default()).map_err(RestoreError::early)?;
     git::refresh_new_checkout(dest, CREATE_TIMEOUT);
     Ok(())
 }
@@ -1053,7 +1123,7 @@ fn restore_blocking(
     target: &Target,
     commit: Option<&str>,
     data_dir: &Path,
-    submodules: impl FnOnce(&Path) -> rein_protocol::WorktreeSubmodules,
+    submodules: impl FnOnce(&Path) -> WorktreeSubmodules,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, RestoreError> {
     let refused = |plan: Plan| RestoreError::Refused(plan.describe(target));

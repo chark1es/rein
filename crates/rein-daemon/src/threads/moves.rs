@@ -253,10 +253,12 @@ impl ThreadManager {
                 .map_err(|_| MoveFailure::Busy)?
                 .map_err(|_| MoveFailure::Interrupted)?;
         }
-        let unproven = matches!(
-            self.inner.origin_of(id).await,
-            super::checkout::Origin::Unproven
-        );
+        let origin = self.inner.origin_of(id).await;
+        let unproven = matches!(origin, super::checkout::Origin::Unproven);
+        // The looks at the folder below, and after its files were read, go by it.
+        if let super::checkout::Origin::Recorded(checkout) = origin {
+            self.inner.record_origin(&handle, checkout).await;
+        }
         // What stands in a removed worktree's place is not this thread's to
         // send (ADR-264).
         if unproven || !self.inner.worktree_is_there(&handle).await {
