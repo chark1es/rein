@@ -38,7 +38,11 @@ import {
   waitForUploads,
 } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
-import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import {
+  isTrayStored,
+  useAttachmentDrafts,
+  useAttachShortcut,
+} from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
 import {
@@ -91,6 +95,7 @@ import {
   clearThreadDraftIfRevision,
   type DraftRevision,
   flushDrafts,
+  isThreadDraftStored,
   readThreadDraft,
   readThreadDraftEntry,
   subscribeDraftChanges,
@@ -1341,11 +1346,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       requestAnimationFrame(autosize);
       return;
     }
-    const saved = popStash(draftStashKey);
+    const saved = popStash(
+      draftStashKey,
+      (stash) => {
+        update(stash.text);
+        attachments.restore(stash.attachments);
+        setReferences(stash.references);
+      },
+      (stash) =>
+        writeReferences(draftRefsKey, stash.references) &&
+        isThreadDraftStored(summary.host, summary.thread_id, stash.text) &&
+        isTrayStored(trayKey),
+    );
     if (!saved) return;
-    update(saved.text);
-    attachments.restore(saved.attachments);
-    setReferences(saved.references);
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;

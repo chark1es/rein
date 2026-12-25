@@ -247,6 +247,44 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(stored(TRAY)?.some((item) => item.blob?.id === ID)).toBe(true);
   });
 
+  it("keeps a source until a start in the background is answered", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    try {
+      const start = async (end: (answered: (back: boolean) => void) => void) => {
+        const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
+        const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+        const done = vi.fn();
+        void hook.whenAttachmentKept(TRAY, key).then(done);
+        await waitFor(() => expect(hook.committedAttachments(TRAY)).toHaveLength(1), SLOW);
+        const attachments = hook.committedAttachments(TRAY) ?? [];
+        const answered = hook.sendAttachmentsAway(TRAY, { keys: [key], attachments });
+        await new Promise((resolve) => setTimeout(resolve));
+        expect(done).not.toHaveBeenCalled();
+        end(answered);
+        await new Promise((resolve) => setTimeout(resolve));
+        return { done, attachments };
+      };
+      const sent = await start((answered) => answered(false));
+      expect(sent.done).toHaveBeenCalledOnce();
+
+      const refused = await start((answered) => {
+        hook.restoreAttachments(TRAY, sent.attachments);
+        answered(true);
+      });
+      expect(refused.done).not.toHaveBeenCalled();
+      expect(hook.isTrayStored(TRAY)).toBe(false);
+      setItem.mockRestore();
+      expect(hook.isTrayStored(TRAY)).toBe(true);
+      await waitFor(() => expect(refused.done).toHaveBeenCalledOnce(), SLOW);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it("uploads, names and stores what an image was readied into", async () => {
     vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: () => {} }));
     const context = vi

@@ -35,7 +35,13 @@ import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import {
+  type AttachmentSubmission,
+  clearAttachmentDrafts,
+  committedAttachments,
   discardAttachmentDrafts,
+  isTrayStored,
+  restoreAttachments,
+  sendAttachmentsAway,
   useAttachmentDrafts,
   useAttachShortcut,
 } from "@/features/attachments/use-attachments";
@@ -110,6 +116,7 @@ import {
 } from "@/lib/pendingStarts";
 import { useBackLayer } from "@/lib/platform/backStack";
 import {
+  isEmptyStash,
   MAX_STASHES,
   popStash,
   pushStash,
@@ -118,7 +125,7 @@ import {
   stashKey,
   useStashes,
 } from "@/lib/promptStash";
-import type { PullRequestStart } from "@/lib/pullStart";
+import { type PullRequestStart, samePullStart } from "@/lib/pullStart";
 import {
   closeNewThread,
   getState,
@@ -292,6 +299,34 @@ function editableOutsideDraft(): boolean {
   if (!(active instanceof HTMLElement) || active === document.body) return false;
   if (active.closest("[data-testid=new-thread-view]")) return false;
   return active.isContentEditable || active.matches("input, textarea, select");
+}
+
+/** See `takeNewThreadDraftWaits`: who waits for the words this submission sends. */
+function takeDraftWaits(submission: PendingDraftStart["submission"]): () => void {
+  return drafts.takeNewThreadDraftWaits(
+    submission.host,
+    submission.slotWorkspace,
+    submission.revision,
+  );
+}
+
+/**
+ * Puts the whole draft of a slot in its stash, files and chips included, for
+ * another one the person asked for. "stays" when that would not have kept it:
+ * a full stash or storage, or a file that is not uploaded.
+ */
+function setDraftAside(draft: NewThreadDraftSnapshot): "empty" | "aside" | "stays" {
+  const tray = newThreadTrayKey(draft.host, draft.workspace);
+  const chips = referencesKey("new-thread", draft.host, draft.workspace);
+  const attachments = committedAttachments(tray);
+  if (!attachments) return "stays";
+  const { host: _host, workspace: _workspace, ...words } = draft;
+  const stash = { ...words, attachments, references: readReferences(chips), at: Date.now() };
+  if (isEmptyStash(stash)) return "empty";
+  if (!pushStash(stashKey("new-thread", draft.host, draft.workspace), stash)) return "stays";
+  clearAttachmentDrafts((key) => key === tray);
+  writeReferences(chips, []);
+  return "aside";
 }
 
 /** Where the thread runs: the project's own checkout, or a new worktree. */
@@ -551,15 +586,39 @@ export function NewThreadView() {
     // and **Work on this PR** opens one: what they bring goes into the slot's
     // saved draft, once, as soon as there is a slot.
     const seed = () => {
-      if (session.snapshot().host === "") return;
-      const { carry, pull: starts } = takeDraftSeed(preset);
-      // Words, and the pick that belongs to them, never over the slot's own.
-      if (carry && session.snapshot().text === "") {
-        if (pickedMode) session.pickMode(pickedMode);
-        session.setText(carry);
+      const held = session.snapshot();
+      if (held.host === "") return;
+      const { carry, pull: starts, aside } = takeDraftSeed(preset);
+      if (!carry && !starts) return;
+      // A prompt and its pull request are one (ADR-266): neither goes to a
+      // draft that is there already, or to its other half.
+      const samePull = samePullStart(held.pull, starts);
+      if (aside && samePull && held.text.trim()) return;
+      if (aside && !samePull) {
+        const kept = setDraftAside(held);
+        if (kept !== "empty") {
+          pushToast(
+            kept === "aside"
+              ? {
+                  variant: "info",
+                  title: t("newThread.pull.aside", { shortcut: shortcutText("composer.stash") }),
+                }
+              : { variant: "error", title: t("newThread.pull.notReplaced") },
+          );
+        }
+        if (kept === "stays") return;
+      } else if (held.text.trim() || (held.pull && !samePull)) {
+        pushToast({ variant: "info", title: t("newThread.moveKept") });
+        return;
       }
-      if (starts) session.setPull(starts);
-      if (carry || starts) showDraft(session.snapshot());
+      // The pick belongs to the words it was made for.
+      const mode = aside ? undefined : pickedMode;
+      showDraft(
+        session.replaceDraft(carry ?? "", {
+          ...(mode ? { pickedMode: mode } : {}),
+          ...(starts ? { pull: starts } : {}),
+        }),
+      );
     };
     if (appliedPreset.current === preset) {
       seed();
@@ -598,7 +657,7 @@ export function NewThreadView() {
       return;
     }
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode, t]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const hostDetecting = selectedHost?.harnesses_detecting === true;
@@ -1061,6 +1120,8 @@ export function NewThreadView() {
       sentKeys: readonly string[],
       historyIndex = -1,
     ) => {
+      // The words are with the daemon, also when newer ones took their place.
+      if (!submission.keepDraft) takeDraftWaits(submission)();
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
@@ -1244,11 +1305,16 @@ export function NewThreadView() {
   const startInBackground = async (
     input: PendingDraftStart["input"],
     draft: PendingDraftStart["submission"],
-    sent: { attachments: PendingDraftStart["input"]["attachments"]; keys: string[] },
+    sent: AttachmentSubmission,
     sentReferences: readonly ComposerReference[],
     historyIndex: number,
   ) => {
     const refsKey = draftReferencesKey(draft);
+    // Not sent before the daemon says so: whoever keeps a copy of the words or
+    // the files (a share, ADR-270) keeps it until then, or until they are
+    // stored where a refusal puts them.
+    const wordsSafe = draft.keepDraft ? () => undefined : takeDraftWaits(draft);
+    const answered = sendAttachmentsAway(newThreadTrayKey(draft.host, draft.slotWorkspace), sent);
     settleStarted(draft, input.chat === true, sent.keys, historyIndex);
     clearSentReferences(refsKey, sentReferences);
     // The next task starts where this one did, not in the project's checkout.
@@ -1260,6 +1326,8 @@ export function NewThreadView() {
     textareaRef.current?.focus();
     const result = await startThread({ ...input, fromDraft: true, background: true });
     if (result.ok) {
+      wordsSafe();
+      answered(false);
       pushToast({
         variant: "info",
         title: t("newThread.startedInBackground", {
@@ -1278,6 +1346,8 @@ export function NewThreadView() {
       snapshot.host === draft.host &&
       snapshot.workspace === draft.slotWorkspace &&
       snapshot.text.trim().length === 0 &&
+      // Another pull request put there meanwhile is a draft of its own.
+      (!snapshot.pull || samePullStart(snapshot.pull, input.pull)) &&
       // A recalled prompt left the slot's draft in storage; the box may be
       // showing the recall, but the slot is not free.
       !draft.keepDraft
@@ -1292,7 +1362,9 @@ export function NewThreadView() {
           ...(input.pull ? { pull: input.pull } : {}),
         }),
       );
-      attachments.restore(sent.attachments ?? []);
+      void session.kept().then(wordsSafe);
+      attachments.restore(sent.attachments);
+      answered(true);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       // The refused prompt is back in the box, so the offer to start it from
       // the local branch starts this prompt, as it does after a plain Start.
@@ -1304,11 +1376,13 @@ export function NewThreadView() {
       text: draft.text,
       ...(pickedMode ? { pickedMode } : {}),
       ...(input.pull ? { pull: input.pull } : {}),
-      attachments: sent.attachments ?? [],
+      attachments: sent.attachments,
       references: [...sentReferences],
       at: Date.now(),
     });
     if (kept) {
+      wordsSafe();
+      answered(false);
       pushToast({
         variant: "info",
         title: t("newThread.backgroundStashed", {
@@ -1318,11 +1392,16 @@ export function NewThreadView() {
       });
       return;
     }
-    // A full stash: the prompt goes under the slot's text instead, so it is
-    // never lost.
+    // A full stash or storage: the prompt goes under the slot's text instead,
+    // so it is never lost.
     const stored = drafts.readNewThreadDraftEntry(draft.host, draft.slotWorkspace);
     const existing = stored.text.trimEnd();
-    const merged = existing ? `${existing}\n\n${draft.text}` : draft.text;
+    // Below a draft about another pull request, the words name their own.
+    const words =
+      stored.pull && input.pull && !samePullStart(stored.pull, input.pull)
+        ? `${input.pull.repo.owner}/${input.pull.repo.repo}#${input.pull.number}: ${draft.text}`
+        : draft.text;
+    const merged = existing ? `${existing}\n\n${words}` : words;
     // An append belongs to the destination draft. Only an empty slot takes
     // the refused prompt's choice along with its text.
     const mergedMode = existing ? stored.pickedMode : pickedMode;
@@ -1339,12 +1418,27 @@ export function NewThreadView() {
       // closed: typing over it would replace the slot's text, and with it the
       // refused prompt the toast just promised was kept.
       showDraft(session.replaceDraft(merged, choices));
-      attachments.restore(sent.attachments ?? []);
+      void session.kept().then(wordsSafe);
+      attachments.restore(sent.attachments);
+      answered(true);
     } else {
-      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, choices);
+      const revision = drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, choices);
+      if (revision) {
+        void drafts.newThreadDraftKept(draft.host, draft.slotWorkspace, revision).then(wordsSafe);
+      }
+      restoreAttachments(newThreadTrayKey(draft.host, draft.slotWorkspace), sent.attachments);
+      answered(true);
     }
     writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
     pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
+  };
+
+  const sayNotStashed = (key: string) => {
+    const full = readStashes(key).length >= MAX_STASHES;
+    pushToast({
+      variant: "error",
+      title: full ? t("composer:stash.full", { count: MAX_STASHES }) : t("composer:stash.failed"),
+    });
   };
 
   /**
@@ -1375,13 +1469,7 @@ export function NewThreadView() {
       });
       // A full list, or a stash that can't be read back, leaves the draft as it was.
       if (!kept) {
-        const full = readStashes(draftStashKey).length >= MAX_STASHES;
-        pushToast({
-          variant: "error",
-          title: full
-            ? t("composer:stash.full", { count: MAX_STASHES })
-            : t("composer:stash.failed"),
-        });
+        sayNotStashed(draftStashKey);
         return;
       }
       if (recalled) {
@@ -1395,18 +1483,36 @@ export function NewThreadView() {
       }
       return;
     }
-    const saved = popStash(draftStashKey);
-    if (!saved) return;
-    // A pull request this empty draft was given stays, unless the prompt has its own.
-    const starts = saved.pull ?? pull;
-    showDraft(
-      draftSession().replaceDraft(saved.text, {
-        ...(saved.pickedMode ? { pickedMode: saved.pickedMode } : {}),
-        ...(starts ? { pull: starts } : {}),
-      }),
+    // A pull request this empty draft was given stays, unless the prompt has
+    // its own. Then it takes that prompt's place in the stash.
+    const next = readStashes(draftStashKey).at(-1);
+    if (pull && next?.pull && !samePullStart(pull, next.pull)) {
+      const swapped = { text: "", attachments: [], references: [], at: Date.now(), pull };
+      if (!pushStash(draftStashKey, swapped, { below: true })) {
+        sayNotStashed(draftStashKey);
+        return;
+      }
+    }
+    const session = draftSession();
+    const saved = popStash(
+      draftStashKey,
+      (stash) => {
+        const starts = stash.pull ?? pull;
+        showDraft(
+          session.replaceDraft(stash.text, {
+            ...(stash.pickedMode ? { pickedMode: stash.pickedMode } : {}),
+            ...(starts ? { pull: starts } : {}),
+          }),
+        );
+        attachments.restore(stash.attachments);
+        setReferences(stash.references);
+      },
+      (stash) =>
+        writeReferences(draftRefsKey, stash.references) &&
+        session.stored() &&
+        isTrayStored(newThreadTrayKey(boundHost, workspace)),
     );
-    attachments.restore(saved.attachments);
-    setReferences(saved.references);
+    if (!saved) return;
     requestAnimationFrame(() => {
       const element = textareaRef.current;
       if (!element) return;

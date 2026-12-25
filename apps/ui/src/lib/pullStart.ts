@@ -8,6 +8,19 @@ export type PullRequestStart = {
   title: string;
 };
 
+/** Whether two drafts are about the same pull request at the same commit. */
+export function samePullStart(a?: PullRequestStart, b?: PullRequestStart): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.number === b.number &&
+    a.headSha === b.headSha &&
+    a.repo.forge === b.repo.forge &&
+    a.repo.base_url === b.repo.base_url &&
+    a.repo.owner === b.repo.owner &&
+    a.repo.repo === b.repo.repo
+  );
+}
+
 const text = (value: unknown): value is string => typeof value === "string" && value !== "";
 
 /** A stored one, or undefined when it does not name a pull request. */

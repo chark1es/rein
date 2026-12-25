@@ -8,8 +8,11 @@
 import type { ThreadGroup } from "@/gen";
 import type { PullRequestStart } from "@/lib/pullStart";
 
-/** What a target puts in its slot's saved draft, once. */
-export type DraftSeed = { carry?: string; pull?: PullRequestStart };
+/**
+ * What a target puts in its slot's saved draft, once. A draft that is there
+ * already stays; with `aside` it goes to the stash first.
+ */
+export type DraftSeed = { carry?: string; pull?: PullRequestStart; aside?: true };
 
 type GroupedDraft = DraftSeed & { group?: ThreadGroup; groupSkipped?: ThreadGroup };
 
@@ -40,6 +43,7 @@ export function takeDraftSeed(preset: DraftSeed): DraftSeed {
   return {
     ...(preset.carry ? { carry: preset.carry } : {}),
     ...(preset.pull ? { pull: preset.pull } : {}),
+    ...(preset.aside ? { aside: true } : {}),
   };
 }
 
@@ -53,6 +57,7 @@ export function copyDraft<T extends GroupedDraft>(preset: T, patch: Partial<T> =
   if (taken.has(preset)) {
     delete copy.carry;
     delete copy.pull;
+    delete copy.aside;
   }
   if (!dropped.has(preset)) return copy;
   delete copy.group;

@@ -217,6 +217,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 vi.mock("@/features/attachments/use-attachments", () => ({
   useAttachmentDrafts: (tray: string) => mock.attachments(tray),
+  isTrayStored: () => true,
   useAttachShortcut: () => undefined,
 }));
 
@@ -3634,7 +3635,7 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
   });
 
-  it("keeps a stash this page can't save to storage, and brings it back", async () => {
+  it("keeps the prompt in the box when storage doesn't take the stash", async () => {
     const realSetItem = Storage.prototype.setItem;
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
       this: Storage,
@@ -3651,10 +3652,29 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
       const input = textarea();
       typeInto(input, "half a thought");
       fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
-      expect(input.value).toBe("");
-      expect(screen.getByRole("button", { name: "Bring back the stashed prompt" })).toBeTruthy();
+      expect(input.value).toBe("half a thought");
+      expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
+      flushDrafts();
+      expect(readThreadDraft(HOST, THREAD)).toBe("half a thought");
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it("keeps the stash's copy of a prompt whose draft storage doesn't take", async () => {
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "half a thought");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    try {
       fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
       expect(input.value).toBe("half a thought");
+      expect(readStashes(stashKey("thread", HOST, THREAD)).map((stash) => stash.text)).toEqual([
+        "half a thought",
+      ]);
     } finally {
       setItem.mockRestore();
     }

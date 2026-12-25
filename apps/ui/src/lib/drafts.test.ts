@@ -144,6 +144,80 @@ describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
     expect(settled).toHaveBeenCalledOnce();
   });
 
+  it("is not settled by what comes after words that left for a start", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    const answered = store.takeNewThreadDraftWaits("host_a", "~/code", sent);
+    store.clearNewThreadDraftIfRevision("host_a", "~/code", sent);
+    state.full = false;
+    store.writeNewThreadDraft("host_a", "~/code", "the next task");
+    store.flush();
+    store.clearNewThreadDraft("host_a", "~/code");
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+    answered();
+    answered();
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it("leaves words that came after the start to their own draft", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const first = kept(store, "first");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    const second = kept(store, "first\n\nsecond");
+    store.takeNewThreadDraftWaits("host_a", "~/code", sent)();
+    await tick();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+    state.full = false;
+    store.flush();
+    await tick();
+    expect(second).toHaveBeenCalledOnce();
+  });
+
+  it("settles when the person empties the box and leaves its pull request", async () => {
+    const { storage } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    store.writeNewThreadDraft("host_a", "~/code", "", { pull: PULL });
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it("is not settled by a send that another tab's text overtook", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    storage.data.set(
+      draftStorageKey("new-thread", "host_a", "~/code"),
+      JSON.stringify({ text: "theirs", updatedAt: Date.now() + 1000, nonce: "other" }),
+    );
+    expect(store.clearNewThreadDraftIfRevision("host_a", "~/code", sent)).toBe(false);
+    state.full = false;
+    store.writeNewThreadDraft("host_a", "~/code", "mine again");
+    store.flush();
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it("knows whether a restart finds the text", () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    store.writeNewThreadDraft("host_a", "~/code", "words");
+    expect(store.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(false);
+    state.full = false;
+    expect(store.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(true);
+    expect(store.isNewThreadDraftStored("host_a", "~/code", "others")).toBe(false);
+    const nowhere = createDraftStore(null);
+    nowhere.writeNewThreadDraft("host_a", "~/code", "words");
+    expect(nowhere.isNewThreadDraftStored("host_a", "~/code", "words")).toBe(false);
+  });
+
   it("never settles when another tab's newer text took its place", async () => {
     const { storage, state } = fillable();
     const store = createDraftStore(storage);

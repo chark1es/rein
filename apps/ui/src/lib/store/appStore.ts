@@ -1421,6 +1421,8 @@ export type NewThreadTarget = (
    * way. What the thread starts on is what that draft says, never this.
    */
   pull?: PullRequestStart;
+  /** The person asked for this draft: one that is in the slot goes to its stash. */
+  aside?: true;
   /**
    * The computer the draft is for (ADR-134). `openNewThread` always sets it
    * on the draft it opens; a caller may leave it out and let the host say.

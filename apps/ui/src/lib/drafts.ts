@@ -1,7 +1,7 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { type PullRequestStart, parsePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
-import { freeSpareBytes } from "./spareBytes";
+import { setFreeingSpares } from "./spareBytes";
 
 /**
  * Unsent composer text, kept on this device across reloads and restarts.
@@ -222,20 +222,6 @@ function readStored(storage: DraftStorage, key: string): StoredRead {
   return value ? { state: "ok", value } : { state: "corrupt" };
 }
 
-/**
- * Writes a value; when the quota refuses it, the spare file copies kept with
- * attachment trays are given up and the write tried once more. Draft text is
- * what a person typed: it outranks a copy of a file the daemon already has.
- */
-function setFreeingSpares(storage: DraftStorage, key: string, value: string): void {
-  try {
-    storage.setItem(key, value);
-  } catch (error) {
-    if (!freeSpareBytes(storage)) throw error;
-    storage.setItem(key, value);
-  }
-}
-
 function storageDraftKeys(storage: DraftStorage): string[] {
   try {
     const keys: string[] = [];
@@ -354,7 +340,10 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     if (!storage) {
       if (memory.size <= maxDrafts) return;
       const oldest = [...memory.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
-      for (const [key] of oldest.slice(0, memory.size - maxDrafts)) memory.delete(key);
+      for (const [key] of oldest.slice(0, memory.size - maxDrafts)) {
+        memory.delete(key);
+        dropWaits(key);
+      }
       return;
     }
     const entries: { key: string; updatedAt: number }[] = [];
@@ -485,8 +474,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
           memory.set(key, read.value);
           pendingWrites.delete(key);
           failedWrites.delete(key);
-          // What this tab wrote is gone, and nobody gave it up.
-          waits = waits.filter((wait) => wait.key !== key);
+          dropWaits(key);
           adopted(key, read.value);
           continue;
         }
@@ -634,6 +622,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     memory.set(key, value);
     pendingWrites.set(key, value);
     pendingRemoves.delete(key);
+    // Emptied by the person; only its pull request is left.
+    if (text.length === 0) settleWaits(key);
     schedule();
     return revisionOf(value);
   }
@@ -670,6 +660,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         if (pending !== undefined && sameRevision(revisionOf(pending), expected)) {
           pendingWrites.delete(key);
           memory.set(key, read.value);
+          dropWaits(key);
         }
         return false;
       }
@@ -761,7 +752,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
 
   /**
    * Resolves once nothing can lose what was written as `revision`: storage
-   * has it, or the person sent or emptied that draft. Never, when another tab's
+   * has it, or the person sent, stashed or emptied that draft. Never, when another tab's
    * newer text took its place, and not while storage refuses it; a later write
    * that lands settles it.
    */
@@ -773,6 +764,42 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       const stored = storedRevision(key);
       if (stored?.nonce === revision.nonce) settleWaits(key, stored);
     });
+  }
+
+  /**
+   * Takes the waits for what was written up to `revision` out of the slot,
+   * for words that leave it without being sent or stored yet (a start in the
+   * background): whatever the slot holds next says nothing about them. The
+   * answer settles them, once the words are sent or stored elsewhere.
+   */
+  function takeNewThreadWaits(
+    host: HostId,
+    workspace: string,
+    revision: DraftRevision | null,
+  ): () => void {
+    const key = draftStorageKey("new-thread", host, normalizeWorkspace(workspace));
+    const taken = waits.filter(
+      (wait) => wait.key === key && revision && !isStrictlyNewerRevision(wait.revision, revision),
+    );
+    waits = waits.filter((wait) => !taken.includes(wait));
+    return () => {
+      for (const wait of taken) wait.resolve();
+    };
+  }
+
+  /** What this tab wrote for `key` is gone, and nobody gave it up. */
+  function dropWaits(key: string): void {
+    waits = waits.filter((wait) => wait.key !== key);
+  }
+
+  /** Whether a reload would find `text` in the slot. Writes what waits first. */
+  function isStored(scope: DraftScope, host: string, target: string, text: string): boolean {
+    if (!storage) return false;
+    flush();
+    const read = readStored(storage, draftStorageKey(scope, host, target));
+    return text === ""
+      ? read.state !== "unreadable"
+      : read.state === "ok" && read.value.text === text;
   }
 
   /** This tab's text for `key` is stored up to `revision`, or the person gave it up. */
@@ -870,6 +897,11 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     readNewThreadDraftEntry: readNewThreadEntry,
     writeNewThreadDraft: writeNewThread,
     newThreadDraftKept: newThreadKept,
+    takeNewThreadDraftWaits: takeNewThreadWaits,
+    isThreadDraftStored: (host: HostId, threadId: ThreadId, text: string) =>
+      isStored("thread", host, threadId, text),
+    isNewThreadDraftStored: (host: HostId, workspace: string, text: string) =>
+      isStored("new-thread", host, normalizeWorkspace(workspace), text),
     clearNewThreadDraft: clearNewThread,
     readNewThreadDraftRevision: newThreadRevision,
     clearNewThreadDraftIfRevision: clearNewThreadIfRevision,
@@ -904,6 +936,7 @@ export const clearThreadDraftIfRevision = drafts.clearThreadDraftIfRevision;
 export const readNewThreadDraft = drafts.readNewThreadDraft;
 export const readNewThreadDraftEntry = drafts.readNewThreadDraftEntry;
 export const writeNewThreadDraft = drafts.writeNewThreadDraft;
+export const isThreadDraftStored = drafts.isThreadDraftStored;
 export const flushDrafts = drafts.flush;
 
 if (typeof window !== "undefined") {

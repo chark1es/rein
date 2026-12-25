@@ -1646,6 +1646,7 @@ function PrDetail({
       ...startIn,
       carry: t("start.prompt"),
       pull: { repo, number, headSha: seen, title: pr.summary.title },
+      aside: true,
     });
   };
 

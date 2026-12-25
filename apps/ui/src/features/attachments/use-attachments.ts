@@ -192,17 +192,79 @@ function settleKept(): void {
   for (const wait of [...keptWaits]) wait();
 }
 
+/**
+ * Items that left their tray with a start in the background, by item id: the
+ * committed file, and whether the refused start put it back (under a new id).
+ */
+const away = new Map<string, { file: string; back: boolean }>();
+
+/**
+ * Takes a background start's items out of the tray, before the daemon answers.
+ * Whoever waits for them to be kept waits for `answered`: they are safe
+ * elsewhere, or back in the tray.
+ */
+export function sendAttachmentsAway(
+  trayKey: string,
+  sent: AttachmentSubmission,
+): (back: boolean) => void {
+  if (keptWaits.size > 0) {
+    sent.keys.forEach((key, index) => {
+      const file = sent.attachments[index];
+      if (file) away.set(key, { file: file.id, back: false });
+    });
+  }
+  discardAttachmentDrafts(trayKey, sent.keys);
+  return (back) => {
+    for (const key of sent.keys) {
+      const item = away.get(key);
+      if (item && back) item.back = true;
+      else away.delete(key);
+    }
+    settleKept();
+  };
+}
+
 /** Whether a reload could not lose this item: it is stored, or there is nothing to lose. */
 function isKept(trayKey: string, itemKey: string): boolean {
-  const task = draftsByThread.get(trayKey)?.find((candidate) => candidate.key === itemKey);
+  const sent = away.get(itemKey);
+  if (sent && !sent.back) return false;
+  const task = draftsByThread
+    .get(trayKey)
+    ?.find(
+      (candidate) => candidate.key === itemKey || (sent && committedId(candidate) === sent.file),
+    );
   if (!task || task.invalid) return true;
-  return store.read(trayKey)?.items.some((item) => item.key === itemKey) ?? false;
+  return isStored(trayKey, task);
+}
+
+function isStored(trayKey: string, task: DraftTask): boolean {
+  return store.read(trayKey)?.items.some((item) => item.key === task.key) ?? false;
+}
+
+/** Whether a reload would find every file of the tray. Writes what waits first. */
+export function isTrayStored(trayKey: string): boolean {
+  const all = () =>
+    (draftsByThread.get(trayKey) ?? []).every(
+      (task) => task.invalid !== null || isStored(trayKey, task),
+    );
+  if (all()) return true;
+  persistNow(trayKey);
+  return all();
+}
+
+/** The tray's files when all of them are uploaded, for the stash; else null. */
+export function committedAttachments(trayKey: string): Attachment[] | null {
+  hydrate(trayKey);
+  const files = (draftsByThread.get(trayKey) ?? []).map((task) =>
+    task.invalid ? null : attachmentOf(task),
+  );
+  return files.every((file) => file !== null) ? files : null;
 }
 
 /**
  * Resolves once the tray no longer needs the file's source: storage has the
  * item (its bytes while small, else its reference once it is uploaded), or it
- * was sent or removed. A file whose upload keeps failing never gets there, so
+ * was sent, stashed or removed. A file whose upload keeps failing never gets there, so
  * its source (a share's copy on the phone, ADR-270) stays for the next start.
  */
 export function whenAttachmentKept(trayKey: string, itemKey: string): Promise<void> {
@@ -210,6 +272,7 @@ export function whenAttachmentKept(trayKey: string, itemKey: string): Promise<vo
     const check = () => {
       if (!isKept(trayKey, itemKey)) return;
       keptWaits.delete(check);
+      away.delete(itemKey);
       resolve();
     };
     keptWaits.add(check);
@@ -723,6 +786,27 @@ export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]
   notifyTrays();
 }
 
+/** Puts committed files back in a tray, mounted or not, without uploading them again. */
+export function restoreAttachments(trayKey: string, attachments: readonly Attachment[]): void {
+  hydrate(trayKey);
+  const current = draftsByThread.get(trayKey) ?? NO_TASKS;
+  const known = new Set(current.map(committedId));
+  const additions: DraftTask[] = [];
+  for (const attachment of attachments) {
+    if (known.has(attachment.id)) continue;
+    known.add(attachment.id);
+    // The rewound thread holds these files, so the daemon keeps them.
+    additions.push(restoredTask(attachment, Date.now()));
+  }
+  if (additions.length === 0) return;
+  // A rewind must never silently drop part of the prompt's attachments.
+  // Put every one back, even past the send limit: the person resolves
+  // the limit before sending, and the composer says how many to remove.
+  putTray(trayKey, [...current, ...additions]);
+  schedulePersist(trayKey);
+  notifyTrays();
+}
+
 /**
  * Loads a tray this session has not seen from storage. A committed file comes
  * back as a reference (checked against the daemon before it is trusted); one
@@ -979,31 +1063,8 @@ export function useAttachmentDrafts(
   );
 
   const restore = useCallback(
-    (attachments: Attachment[]) => {
-      if (attachments.length === 0) return;
-      setTasks((current) => {
-        const known = new Set(
-          current.flatMap((task) => {
-            if (task.restored) return [task.restored.id];
-            const blob = task.uploader.getSnapshot().blob;
-            return blob ? [blob.id] : [];
-          }),
-        );
-        const additions: DraftTask[] = [];
-        for (const attachment of attachments) {
-          if (known.has(attachment.id)) continue;
-          known.add(attachment.id);
-          // The rewound thread holds these files, so the daemon keeps them.
-          additions.push(restoredTask(attachment, Date.now()));
-        }
-        if (additions.length === 0) return current;
-        // A rewind must never silently drop part of the prompt's attachments.
-        // Put every one back, even past the send limit: the person resolves
-        // the limit before sending, and the composer says how many to remove.
-        return [...current, ...additions];
-      });
-    },
-    [setTasks],
+    (attachments: Attachment[]) => restoreAttachments(threadId, attachments),
+    [threadId],
   );
 
   const clear = useCallback(() => {

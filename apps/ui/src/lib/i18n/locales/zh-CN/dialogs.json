@@ -120,7 +120,9 @@
     "pull": {
       "note": "从 #{{number}} {{title}} 开始",
       "remove": "不使用此拉取请求",
-      "unsupported": "此电脑上的 rein 版本太旧，无法从拉取请求开始。请更新它，或不使用 #{{number}} 开始。"
+      "unsupported": "此电脑上的 rein 版本太旧，无法从拉取请求开始。请更新它，或不使用 #{{number}} 开始。",
+      "aside": "原来的草稿已放入暂存。在空草稿中按 {{shortcut}} 即可取回。",
+      "notReplaced": "此项目已有草稿，且无法暂存。请先启动或清空它，再重新选择处理此 PR。"
     },
     "chooser": {
       "title": "新对话位于…",
@@ -145,7 +147,8 @@
     },
     "startedInBackground": "已启动“{{title}}”。继续起草吧。",
     "backgroundStashed": "“{{title}}”未能启动，已放入此草稿的暂存。在空草稿中按 {{shortcut}} 即可取回。",
-    "backgroundAppended": "“{{title}}”未能启动。暂存已满，已放在此草稿文字的下方。"
+    "backgroundAppended": "“{{title}}”未能启动，也无法暂存，已放在此草稿文字的下方。",
+    "moveKept": "这里已有草稿，因此你的草稿留在了另一台电脑上。"
   },
   "git": {
     "failed": "git 操作未完成。",

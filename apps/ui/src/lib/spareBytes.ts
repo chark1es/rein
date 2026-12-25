@@ -135,6 +135,20 @@ export function freeSpareBytes(storage: QuotaStorage | null, keep?: string): boo
   return freed;
 }
 
+/**
+ * Writes a value; when the quota refuses it, the spare file copies kept with
+ * attachment trays are given up and the write tried once more. Draft text is
+ * what a person typed: it outranks a copy of a file the daemon already has.
+ */
+export function setFreeingSpares(storage: QuotaStorage, key: string, value: string): void {
+  try {
+    storage.setItem(key, value);
+  } catch (error) {
+    if (!freeSpareBytes(storage)) throw error;
+    storage.setItem(key, value);
+  }
+}
+
 const forgetListeners = new Set<() => void>();
 
 /** Runs when signing out forgets every spare copy: in-memory trays drop theirs too. */

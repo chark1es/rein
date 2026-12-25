@@ -4,17 +4,44 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment } from "@/gen";
 import {
   MAX_STASHES,
+  type PromptStash,
   parseStashes,
-  popStash,
   pushStash,
   readStashes,
   resetStashMemory,
   stashAction,
   stashKey,
+  popStash as takeStash,
 } from "@/lib/promptStash";
 
 const file = { id: "blob_1", name: "a.png", mime: "image/png", size: 10 } as Attachment;
 const entry = (text: string, at = 1) => ({ text, attachments: [], references: [], at });
+
+/** Brings the newest back into a draft that storage takes. */
+const popStash = (key: string) =>
+  takeStash(
+    key,
+    () => undefined,
+    () => true,
+  );
+
+/** Runs `run` while storage refuses to write what `refuses` names. */
+function whileFull(refuses: (key: string, value: string) => boolean, run: () => void): void {
+  const setItem = Storage.prototype.setItem;
+  const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key: string,
+    value: string,
+  ) {
+    if (refuses(key, value)) throw new DOMException("full", "QuotaExceededError");
+    setItem.call(this, key, value);
+  });
+  try {
+    run();
+  } finally {
+    quota.mockRestore();
+  }
+}
 
 describe("prompt stash", () => {
   beforeEach(() => {
@@ -101,27 +128,58 @@ describe("prompt stash", () => {
     ]);
   });
 
-  it("keeps a stash storage refuses for this page, and pops what this page holds", () => {
+  it("refuses a stash that storage does not take, and keeps the ones it has", () => {
     const key = stashKey("thread", "h", "thr_1");
     pushStash(key, entry("saved"));
-    const realSetItem = Storage.prototype.setItem;
-    const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-      this: Storage,
-      itemKey: string,
-      value: string,
-    ) {
-      if (itemKey === key) throw new DOMException("full", "QuotaExceededError");
-      realSetItem.call(this, itemKey, value);
+    whileFull(
+      () => true,
+      () => {
+        expect(pushStash(key, entry("unsaved"))).toBe(false);
+        expect(readStashes(key).map((stash) => stash.text)).toEqual(["saved"]);
+      },
+    );
+    const blocked = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
     });
     try {
-      expect(pushStash(key, entry("unsaved"))).toBe(true);
-      expect(readStashes(key).map((stash) => stash.text)).toEqual(["saved", "unsaved"]);
-      expect(popStash(key)?.text).toBe("unsaved");
-      expect(popStash(key)?.text).toBe("saved");
-      expect(popStash(key)).toBeNull();
+      expect(pushStash(key, entry("unsaved"))).toBe(false);
     } finally {
-      quota.mockRestore();
+      blocked.mockRestore();
     }
+    resetStashMemory();
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["saved"]);
+  });
+
+  it("keeps its copy of a prompt until the draft with it is stored", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("older"));
+    pushStash(key, entry("newest"));
+    const put = vi.fn();
+    const stored = vi.fn((_stash: PromptStash) => false);
+    expect(takeStash(key, put, stored)?.text).toBe("newest");
+    expect(put).toHaveBeenCalledOnce();
+    // A restart now has it in the stash.
+    resetStashMemory();
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["older", "newest"]);
+
+    stored.mockReturnValue(true);
+    takeStash(key, put, stored);
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["older"]);
+  });
+
+  it("puts one below the newest, and a pull request without words", () => {
+    const key = stashKey("new-thread", "h", "~/code");
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "a", repo: "w" },
+      number: 8,
+      headSha: "def5678",
+      title: "Other",
+    } as const;
+    pushStash(key, entry("newest"));
+    expect(pushStash(key, { ...entry(""), pull }, { below: true })).toBe(true);
+    resetStashMemory();
+    expect(popStash(key)?.text).toBe("newest");
+    expect(popStash(key)).toMatchObject({ text: "", pull });
   });
 
   it("refuses a stash it can't read back", () => {

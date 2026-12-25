@@ -122,7 +122,9 @@
     "pull": {
       "note": "Empieza en #{{number}}, {{title}}",
       "remove": "Empezar sin esta pull request",
-      "unsupported": "El rein de este ordenador es demasiado antiguo para empezar en una pull request. Actualízalo o empieza sin #{{number}}."
+      "unsupported": "El rein de este ordenador es demasiado antiguo para empezar en una pull request. Actualízalo o empieza sin #{{number}}.",
+      "aside": "El borrador que había aquí está guardado aparte. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
+      "notReplaced": "Este proyecto ya tiene un borrador y no se pudo guardar aparte. Inícialo o vacíalo y vuelve a elegir trabajar en este PR."
     },
     "chooser": {
       "title": "Nuevo hilo en…",
@@ -147,7 +149,8 @@
     },
     "startedInBackground": "Se inició «{{title}}». Sigue redactando.",
     "backgroundStashed": "«{{title}}» no se inició, así que está guardado aparte en este borrador. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
-    "backgroundAppended": "«{{title}}» no se inició. Lo guardado aparte está lleno, así que está debajo del texto de este borrador."
+    "backgroundAppended": "«{{title}}» no se inició ni se pudo guardar aparte, así que está debajo del texto de este borrador.",
+    "moveKept": "Aquí ya había un borrador, así que el tuyo se quedó en el otro ordenador."
   },
   "git": {
     "failed": "La acción de git no terminó.",

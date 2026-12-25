@@ -3,7 +3,7 @@
  * chips puts them aside; the same chord in an empty composer brings the newest
  * back. Each draft (a thread, or a new-thread slot) keeps a short list in this
  * device's storage, so it survives a reload and a second stash never replaces
- * the first (ADR-119).
+ * the first (ADR-119). What storage does not take is not stashed.
  *
  * Files are kept by their committed upload, so stashing never re-uploads.
  * The daemon still sweeps uploads nobody sent after its retention window; a
@@ -16,6 +16,7 @@ import { type ComposerReference, parseReferences } from "@/lib/composerReference
 import type { DraftChoices } from "@/lib/drafts";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
+import { setFreeingSpares } from "@/lib/spareBytes";
 
 /** Only new-thread drafts carry choices. */
 export type PromptStash = DraftChoices & {
@@ -35,15 +36,6 @@ export const MAX_STASHES = 20;
 const PREFIX = "rein.prompt-stash.v1.";
 const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
-/**
- * This page's copy of every list it wrote. Read instead of storage when the
- * browser keeps none (a private window) or when the last write to storage
- * failed (full or blocked), so a stash the page could not save still comes
- * back here.
- */
-const memory = new Map<string, string | null>();
-/** Keys whose last write to storage failed: memory holds their truth. */
-const unsaved = new Set<string>();
 /** The last parse of each key, so a render sees the same array until it changes. */
 const parsed = new Map<string, { raw: string | null; value: readonly PromptStash[] }>();
 
@@ -107,8 +99,11 @@ export function parseStashes(raw: string | null): PromptStash[] {
   }
 }
 
-export function isEmptyStash(stash: Pick<PromptStash, "text" | "attachments" | "references">) {
+export function isEmptyStash(
+  stash: Pick<PromptStash, "text" | "attachments" | "references" | "pull">,
+) {
   return (
+    !stash.pull &&
     stash.text.trim().length === 0 &&
     stash.attachments.length === 0 &&
     stash.references.length === 0
@@ -116,27 +111,10 @@ export function isEmptyStash(stash: Pick<PromptStash, "text" | "attachments" | "
 }
 
 function readRaw(key: string): string | null {
-  if (unsaved.has(key)) return memory.get(key) ?? null;
   try {
-    const store = storage();
-    if (store) return store.getItem(key);
+    return storage()?.getItem(key) ?? null;
   } catch {
-    // Fall back to this page's memory.
-  }
-  return memory.get(key) ?? null;
-}
-
-function writeRaw(key: string, raw: string | null): void {
-  memory.set(key, raw);
-  try {
-    const store = storage();
-    if (!store) return;
-    if (raw === null) store.removeItem(key);
-    else store.setItem(key, raw);
-    unsaved.delete(key);
-  } catch {
-    // Storage full or blocked: the list still holds for this page.
-    unsaved.add(key);
+    return null;
   }
 }
 
@@ -153,35 +131,55 @@ export function readStashes(key: string): readonly PromptStash[] {
   return value;
 }
 
-function write(key: string, entries: readonly PromptStash[]): void {
-  writeRaw(key, entries.length > 0 ? JSON.stringify({ entries }) : null);
+/** Stores the list; false when storage did not take it, and holds what it held. */
+function write(key: string, entries: readonly PromptStash[]): boolean {
+  try {
+    const store = storage();
+    if (!store) return false;
+    if (entries.length === 0) store.removeItem(key);
+    else setFreeingSpares(store, key, JSON.stringify({ entries }));
+  } catch {
+    return false;
+  }
   for (const listener of listeners.get(key) ?? []) listener();
+  return true;
 }
 
 /**
- * Puts a prompt aside. Returns false, keeping everything as it was, when it is
- * empty, the list is already full, or the stash can't be read back (so a
- * caller only clears the composer when the prompt is safe).
+ * Puts a prompt aside, below the newest one with `below`. True only when this
+ * device's storage has it, so a caller may then clear the composer. False,
+ * keeping everything as it was, when it is empty, the list is full, or
+ * storage refuses it: the page's memory alone would lose what a stored draft
+ * does not (ADR-270).
  */
-export function pushStash(key: string, stash: PromptStash): boolean {
+export function pushStash(key: string, stash: PromptStash, { below = false } = {}): boolean {
   if (isEmptyStash(stash)) return false;
   const entries = readStashes(key);
   if (entries.length >= MAX_STASHES) return false;
-  write(key, [...entries, stash]);
+  const at = below ? Math.max(0, entries.length - 1) : entries.length;
+  if (!write(key, [...entries.slice(0, at), stash, ...entries.slice(at)])) return false;
   const after = readStashes(key);
-  const newest = after[after.length - 1];
-  if (after.length === entries.length + 1 && newest && newest.text === stash.text) return true;
+  if (after.length === entries.length + 1 && after[at]?.text === stash.text) return true;
   // Not readable back: put the list back as it was.
   write(key, entries);
   return false;
 }
 
-/** Takes the newest stashed prompt out of the list. */
-export function popStash(key: string): PromptStash | null {
+/**
+ * Takes the newest stashed prompt out of the list. `put` shows it in the
+ * draft, and `stored` says whether that draft is in storage: until it is, the
+ * list keeps its copy, so a restart finds the prompt in one of the two.
+ */
+export function popStash(
+  key: string,
+  put: (stash: PromptStash) => void,
+  stored: (stash: PromptStash) => boolean,
+): PromptStash | null {
   const entries = readStashes(key);
   const newest = entries[entries.length - 1];
   if (!newest) return null;
-  write(key, entries.slice(0, -1));
+  put(newest);
+  if (stored(newest)) write(key, entries.slice(0, -1));
   return newest;
 }
 
@@ -231,7 +229,5 @@ export function stashAction(
 
 /** Test hook. */
 export function resetStashMemory(): void {
-  memory.clear();
-  unsaved.clear();
   parsed.clear();
 }

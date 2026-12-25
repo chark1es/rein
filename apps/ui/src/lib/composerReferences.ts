@@ -250,16 +250,23 @@ export function readReferences(key: string): ComposerReference[] {
   return value;
 }
 
-export function writeReferences(key: string, references: readonly ComposerReference[]): void {
+/** Keeps a draft's chips; false when they are in this page's memory alone. */
+export function writeReferences(key: string, references: readonly ComposerReference[]): boolean {
   const value = references.length === 0 ? EMPTY : [...references];
   memory.set(key, value);
+  let stored = value.length === 0;
   try {
-    if (value.length === 0) storage()?.removeItem(key);
-    else storage()?.setItem(key, JSON.stringify(value));
+    const store = storage();
+    if (value.length === 0) store?.removeItem(key);
+    else if (store) {
+      store.setItem(key, JSON.stringify(value));
+      stored = true;
+    }
   } catch {
     // Storage full or blocked: the chips still hold for this session.
   }
   for (const listener of listeners.get(key) ?? []) listener();
+  return stored;
 }
 
 export function subscribeReferences(key: string, listener: Listener): () => void {

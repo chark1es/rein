@@ -199,11 +199,18 @@ export class NewThreadDraftSession {
 
   /**
    * Resolves once the draft as it is now outlives the page, or the person has
-   * sent or emptied it (ADR-270). Never, while storage refuses it.
+   * sent, stashed or emptied it (ADR-270). Never, while storage refuses it.
    */
   async kept(): Promise<void> {
     if (!this.host || !this.revision) return new Promise(() => undefined);
     return this.store.newThreadDraftKept(this.host, this.workspace, this.revision);
+  }
+
+  /** Whether a reload would find the draft's text. */
+  stored(): boolean {
+    return (
+      this.host !== "" && this.store.isNewThreadDraftStored(this.host, this.workspace, this.text)
+    );
   }
 
   /**

@@ -1578,6 +1578,7 @@ describe("acting on a pull request", () => {
     expect(openNewThread).toHaveBeenCalledWith({
       host: "host_a",
       workspace: "/code/widget",
+      aside: true,
       carry: "Look at this pull request and tell me what it still needs.",
       pull: { repo, number: 7, headSha: "abc123", title: "Fix the widget" },
     });
