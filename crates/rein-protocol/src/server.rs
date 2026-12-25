@@ -1699,6 +1699,11 @@ pub enum ResponseBody {
         /// Current settings, as saved.
         settings: crate::WorktreeSettings,
     },
+    /// What the automatic worktree cleanup did (ADR-267).
+    WorktreeCleanup {
+        /// The latest removals, and what the last check kept.
+        report: crate::WorktreeCleanupReport,
+    },
     /// This machine's auto-settle settings (ADR-056).
     ThreadLifecycleSettings {
         /// Current settings, as saved.

@@ -108,6 +108,7 @@ import type {
   UsageReport,
   UsageSeries,
   UsageTotals,
+  WorktreeCleanupReport,
   WorktreeSettings,
 } from "@/gen";
 import { sameIds, trimModelId } from "@/lib/model-id";
@@ -2790,7 +2791,11 @@ class MockDaemon {
   private acpSpecs = new Map<string, AcpAgentSpec>();
   private harnessUpdating = new Set<HarnessKind>();
   private worktrees: TrackedWorktree[] = mockWorktrees();
-  private worktreeSettings: WorktreeSettings = { location: null, branch_prefix: "rein/" };
+  private worktreeSettings: WorktreeSettings = {
+    location: null,
+    branch_prefix: "rein/",
+    cleanup: { after_days: null },
+  };
   private proxyCatalogs = new Map<string, ProxyModelCatalog>();
   private networkAccess = { enabled: false };
   /** Devices paired directly; seeded so Settings shows a realistic list. */
@@ -2841,7 +2846,11 @@ class MockDaemon {
         this.resumePolicy = { ...this.resumePolicy, failover: false };
         // Its own worktree folder (a path there) and branch prefix, and its
         // own submodule default, so Worktrees and Projects show Mixed too.
-        this.worktreeSettings = { location: "/srv/worktrees", branch_prefix: "orion/" };
+        this.worktreeSettings = {
+          location: "/srv/worktrees",
+          branch_prefix: "orion/",
+          cleanup: { after_days: 14 },
+        };
         this.projectConfig.setDefaults({ submodules: "top_level" });
       }
     }
@@ -5553,6 +5562,12 @@ class MockDaemon {
         return;
       case "get_worktree_settings":
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
+        return;
+      case "get_worktree_cleanup":
+        this.ok(frame.id, {
+          type: "worktree_cleanup",
+          report: mockCleanupReport(this.worktreeSettings.cleanup?.after_days != null),
+        });
         return;
       case "set_worktree_settings":
         this.worktreeSettings = body.settings;
@@ -8413,6 +8428,39 @@ export function clearMockWorktrees(
     else removed.push(path);
   }
   return { removed, skipped };
+}
+
+/** What the automatic cleanup did (ADR-267): nothing yet while it is off. */
+function mockCleanupReport(on: boolean): WorktreeCleanupReport {
+  if (!on) return { checked_at: null, removed: [], kept: [] };
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const folder = "/home/you/.local/share/rein/worktrees/api";
+  return {
+    checked_at: ago(3),
+    removed: [
+      {
+        path: `${folder}/rein-fix-login-loop`,
+        branch: "rein/fix-login-loop",
+        title: "Fix the login loop",
+        removed_at: ago(3),
+      },
+    ],
+    kept: [
+      {
+        path: `${folder}/rein-rate-limits`,
+        branch: "rein/rate-limits",
+        title: "Rate limits per key",
+        reason: "not_merged",
+      },
+      {
+        path: `${folder}/rein-search-index`,
+        branch: "rein/search-index",
+        title: "Rebuild the search index",
+        reason: "refused",
+        detail: "has uncommitted changes",
+      },
+    ],
+  };
 }
 
 /** Why a clear leaves this worktree in place, or null when it can go. */

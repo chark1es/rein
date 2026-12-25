@@ -2719,6 +2719,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
             settings: rein_protocol::WorktreeSettings {
                 location: Some(location.path().to_string_lossy().into_owned()),
                 branch_prefix: "feat".into(),
+                ..rein_protocol::WorktreeSettings::default()
             },
         })
         .await

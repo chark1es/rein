@@ -1190,7 +1190,43 @@
     "otherConnection": {
       "list": "Esta lista pertenece a otra conexión. Actualízala primero."
     },
-    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora."
+    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora.",
+    "cleanup": {
+      "title": "Limpiar los worktrees terminados",
+      "hint": "Una vez al día, quita la carpeta de un worktree que rein creó para un hilo cuando todos sus hilos llevan este tiempo resueltos y sin usar y su último commit está fusionado. La rama se conserva, y un mensaje nuevo en el hilo la vuelve a extraer.",
+      "ignoredLost": "Los archivos que Git ignora, como .env.local, node_modules y los resultados de compilación, se eliminan con la carpeta y no vuelven.",
+      "off": "Desactivado",
+      "after_one": "Tras {{count}} día",
+      "after_many": "Tras {{count}} días",
+      "after_other": "Tras {{count}} días",
+      "confirmTitle": "¿Limpiar los worktrees terminados en {{computer}}?",
+      "confirm_one": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} día resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_many": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_other": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "turnOn": "Limpiar",
+      "checked": "Última comprobación: {{when}}.",
+      "notChecked": "Aún no se ha comprobado. La primera comprobación empieza en unos minutos.",
+      "removed_one": "Quitados: {{count}} worktree",
+      "removed_many": "Quitados: {{count}} worktrees",
+      "removed_other": "Quitados: {{count}} worktrees",
+      "removedAt": "Se quitó {{when}}; la rama se conserva",
+      "kept_one": "Conservados: {{count}} worktree",
+      "kept_many": "Conservados: {{count}} worktrees",
+      "kept_other": "Conservados: {{count}} worktrees",
+      "reason": {
+        "notSettled": "Su hilo no está resuelto",
+        "pinned": "Su hilo está fijado",
+        "busy": "Su hilo está trabajando o esperando",
+        "scheduled": "Una tarea programada se ejecuta ahí",
+        "usedRecently": "Se usó hace muy poco",
+        "threadDeleted": "Su hilo se eliminó, así que nada podría recuperarlo",
+        "notRestorable": "rein no pudo asegurarse de poder recuperarlo",
+        "project": "Es, o contiene, uno de tus proyectos",
+        "notMerged": "No consta que su último commit esté fusionado",
+        "mergeUnknown": "No se pudo leer su pull request",
+        "refused": "Una comprobación previa lo impidió"
+      }
+    }
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",

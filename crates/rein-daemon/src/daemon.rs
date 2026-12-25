@@ -1200,6 +1200,11 @@ impl DaemonBuilder {
         worktrees.set_settings(Arc::clone(&worktree_settings));
         worktrees.set_terminals(Arc::clone(&terminals));
         worktrees.start();
+        worktrees.start_cleanup(crate::worktrees::cleanup::CleanupServices {
+            creator: Arc::clone(&worktree_creator),
+            projects: Arc::clone(&projects),
+            merged: Arc::clone(&pr_links) as Arc<dyn crate::worktrees::cleanup::MergedWork>,
+        });
         // A worktree checked out again (ADR-264): its folder may have been
         // missing when the roots were authorised above, and the clear that
         // removed it forgot its row.

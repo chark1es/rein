@@ -214,6 +214,12 @@ impl WorktreeCreator {
         drop(self.restoring.hold(path).await);
     }
 
+    /// Keeps `path` from being checked out again, and the threads that would
+    /// ask for it waiting, while the guard is held (ADR-267).
+    pub(crate) async fn hold_folder(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        self.restoring.hold(path).await
+    }
+
     /// How `target` can come back; `None` while its folder exists.
     pub(crate) async fn missing(&self, target: Target) -> Option<MissingWorktree> {
         if !target.is_missing() {

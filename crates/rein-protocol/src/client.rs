@@ -2627,6 +2627,11 @@ pub enum ClientRequest {
         /// New settings for this machine.
         settings: crate::WorktreeSettings,
     },
+    /// What the automatic worktree cleanup removed and kept (ADR-267).
+    ///
+    /// Only for a daemon whose [`crate::WorktreeSettings`] carries `cleanup`.
+    /// Answered with [`crate::ResponseBody::WorktreeCleanup`].
+    GetWorktreeCleanup,
     // ------------------------------------------------------------------
     // Text generation: thread titles written by a model.
     // ------------------------------------------------------------------
@@ -3195,6 +3200,7 @@ impl ClientRequest {
             | Self::GetThreadQueue { .. }
             | Self::ListWorktrees
             | Self::GetWorktreeSettings
+            | Self::GetWorktreeCleanup
             | Self::RewindPlan { .. }
             | Self::GetRewindSettings
             | Self::GetCompactionSettings
@@ -4337,6 +4343,7 @@ mod tests {
             // Clearing deletes checkouts from disk.
             (ClientRequest::ListWorktrees, View),
             (ClientRequest::GetWorktreeSettings, View),
+            (ClientRequest::GetWorktreeCleanup, View),
             (
                 ClientRequest::ClearWorktrees {
                     paths: None,

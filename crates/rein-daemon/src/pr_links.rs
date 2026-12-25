@@ -3144,6 +3144,41 @@ impl crate::threads::LinkFactsSource for PrLinkService {
     }
 }
 
+/// The worktree cleanup asks which commits are merged (ADR-267). Read from the
+/// forge each time: the cached outcome does not hold the head.
+#[async_trait]
+impl crate::worktrees::cleanup::MergedWork for PrLinkService {
+    async fn merged_heads(&self, thread_id: &ThreadId) -> crate::worktrees::cleanup::MergedHeads {
+        let mut found = crate::worktrees::cleanup::MergedHeads::default();
+        let records = match self.records(thread_id).await {
+            Ok(records) => records,
+            Err(error) => {
+                found.unread = Some(error.to_string());
+                return found;
+            }
+        };
+        for record in records {
+            // Nobody waits for it, so it leaves the rate-limit reserve alone.
+            let read = rein_forge::background(self.source.get_pr(
+                &record.account_id,
+                &record.repo,
+                record.number,
+            ));
+            match read.await {
+                Ok(pull) if pull.summary.state == ForgePrState::Merged => {
+                    found.heads.extend(pull.summary.head_sha);
+                }
+                Ok(_) => {}
+                Err(PrSourceError::RateLimited { .. }) => {
+                    found.unread = Some("the forge's rate limit is reached".into());
+                }
+                Err(error) => found.unread = Some(error.message()),
+            }
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -5517,6 +5552,32 @@ mod tests {
         thread_id: &ThreadId,
     ) -> Option<PrLinkOutcome> {
         service.records(thread_id).await.expect("records")[0].outcome
+    }
+
+    #[tokio::test]
+    async fn only_a_merged_pull_request_gives_the_cleanup_its_head() {
+        use crate::worktrees::cleanup::MergedWork as _;
+
+        let (service, source, _sink) = service().await;
+        let thread_id = thread("th_merged_head");
+        assert_eq!(
+            service.merged_heads(&thread_id).await,
+            crate::worktrees::cleanup::MergedHeads::default()
+        );
+        link_at(&service, &thread_id, at(1)).await;
+        source.set(|mock| mock.pr.summary.head_sha = Some("sha-9".into()));
+        for state in [ForgePrState::Open, ForgePrState::Closed] {
+            set_pr(&source, state, Some(at(5)));
+            assert!(service.merged_heads(&thread_id).await.heads.is_empty());
+        }
+        set_pr(&source, ForgePrState::Merged, Some(at(5)));
+        let found = service.merged_heads(&thread_id).await;
+        assert_eq!(found.heads, ["sha-9"]);
+        assert_eq!(found.unread, None);
+        source.set(|mock| mock.error = Some(PrSourceError::Transient("offline".into())));
+        let found = service.merged_heads(&thread_id).await;
+        assert!(found.heads.is_empty());
+        assert_eq!(found.unread.as_deref(), Some("offline"));
     }
 
     #[tokio::test]
