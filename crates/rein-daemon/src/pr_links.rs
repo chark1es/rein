@@ -3177,7 +3177,10 @@ impl crate::worktrees::cleanup::MergedWork for PrLinkService {
                 Ok(pull) if pull.summary.state == ForgePrState::Merged => {
                     found.heads.extend(pull.summary.head_sha);
                 }
-                Ok(_) => {}
+                Ok(pull) if pull.summary.state == ForgePrState::Closed => {}
+                Ok(_) => {
+                    found.open = Some(format!("{}#{}", record.repo.full_name(), record.number));
+                }
                 Err(PrSourceError::RateLimited { .. }) => {
                     found.unread = Some("the forge's rate limit is reached".into());
                 }
@@ -5577,7 +5580,9 @@ mod tests {
         source.set(|mock| mock.pr.summary.head_sha = Some("sha-9".into()));
         for state in [ForgePrState::Open, ForgePrState::Closed] {
             set_pr(&source, state, Some(at(5)));
-            assert!(service.merged_heads(&thread_id).await.heads.is_empty());
+            let found = service.merged_heads(&thread_id).await;
+            assert!(found.heads.is_empty());
+            assert_eq!(found.open.is_some(), state == ForgePrState::Open);
         }
         set_pr(&source, ForgePrState::Merged, Some(at(5)));
         let found = service.merged_heads(&thread_id).await;

@@ -202,7 +202,8 @@ pub enum WorktreeKept {
     /// The folder is, or holds, one of the person's projects.
     Project,
     /// Its last commit is not in the remote's default branch, nor the head of
-    /// a merged pull request linked to its threads.
+    /// a merged pull request linked to its threads; or a linked one is still
+    /// open, which `detail` then names.
     NotMerged,
     /// A linked pull request could not be read.
     MergeUnknown,

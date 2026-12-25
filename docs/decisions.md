@@ -20038,7 +20038,8 @@ checkout of something else.
 - Bitbucket Cloud and Azure DevOps have no ref for a fork's head, so a thread cannot start on one there.
 - GitLab's REST API cannot request changes, and Gitea's and Forgejo's cannot resolve threads. rein says so.
 - A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
-- A worktree brought back after its folder was removed (ADR-264) checks out like any other, a fork's too.
+- A worktree brought back after its folder was removed (ADR-264) checks out like any other, a fork's too. The
+  automatic cleanup (ADR-267) only removes one whose commit was merged.
 
 **Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
 checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
@@ -20076,6 +20077,9 @@ Since ADR-264 a removal can be undone, except for the files git ignores.
   holds the last commit, or a pull request linked to one of the threads is merged and its head is exactly
   that commit; a squash merge leaves no other trace. The forge is read then, not from the cached outcome.
   A pushed branch is not a merged one, and a commit made after the merge keeps the worktree.
+- **An open pull request keeps its threads' worktree**, whatever the default branch holds, and so does a
+  linked one that cannot be read. A thread started on a pull request from the default branch to a release
+  branch (ADR-266) is at a merged commit from its first minute.
 - **The checks of a plain clear run too, without force**: uncommitted and untracked files, hidden files,
   submodules, nested checkouts, an unfinished operation, a lock, a program working in the folder.
 - **The last look comes after the move.** The folder is held against a restore, everything is proven

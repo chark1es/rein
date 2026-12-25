@@ -236,6 +236,29 @@ async fn a_squash_merge_counts_for_its_exact_head_only() {
     assert_eq!(report.removed.len(), 1, "{report:?}");
 }
 
+/// A thread on a pull request from the default branch to a release branch is at
+/// a commit the default branch holds (ADR-266).
+#[tokio::test]
+async fn an_open_pull_request_keeps_the_worktree_of_its_thread() {
+    let finished = Finished::new().await;
+    finished.merge();
+    finished.forge.0.lock().expect("lock").open = Some("acme/widget#7".into());
+    let report = finished.check(8).await;
+    assert!(finished.path.is_dir(), "{report:?}");
+    assert_eq!(report.kept[0].reason, WorktreeKept::NotMerged);
+    assert_eq!(
+        report.kept[0].detail.as_deref(),
+        Some("pull request acme/widget#7 is still open")
+    );
+
+    // Another one merged at the same commit changes nothing.
+    finished.squash(finished.head());
+    assert_eq!(finished.kept(10).await, WorktreeKept::NotMerged);
+
+    finished.forge.0.lock().expect("lock").open = None;
+    assert_eq!(finished.check(12).await.removed.len(), 1);
+}
+
 #[tokio::test]
 async fn nothing_happens_while_it_is_off_and_once_a_day_while_it_is_on() {
     let finished = Finished::new().await;
@@ -289,7 +312,11 @@ async fn work_that_would_be_lost_keeps_the_worktree() {
     assert_eq!(report.kept[0].reason, WorktreeKept::MergeUnknown);
     assert_eq!(report.kept[0].detail.as_deref(), Some("no answer"));
 
+    // In the default branch, but the pull request may still be open.
     finished.merge();
+    assert_eq!(finished.kept(9).await, WorktreeKept::MergeUnknown);
+    finished.forge.0.lock().expect("lock").unread = None;
+
     std::fs::write(finished.path.join("notes.txt"), "mine").expect("untracked");
     let report = finished.check(10).await;
     assert_eq!(report.kept[0].reason, WorktreeKept::Refused, "{report:?}");

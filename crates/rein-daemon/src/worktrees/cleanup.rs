@@ -10,7 +10,8 @@
 //! - the threads' records match what is checked out, so a message brings the
 //!   worktree back (ADR-264);
 //! - its last commit is in a remote's default branch, or is the exact head of
-//!   a linked pull request the forge reports merged;
+//!   a linked pull request the forge reports merged, and none of its threads'
+//!   linked pull requests is still open;
 //! - everything a plain clear checks ([`preflight`], [`prepare`],
 //!   [`execute`]), without force.
 //!
@@ -53,6 +54,8 @@ pub(super) type LastLook = Box<dyn Fn(&Path) -> Result<(), String> + Send>;
 pub struct MergedHeads {
     /// The head commits of the ones that merged.
     pub heads: Vec<String>,
+    /// One that is still open, as `owner/name#7`.
+    pub open: Option<String>,
     /// Why one of them could not be read.
     pub unread: Option<String>,
 }
@@ -488,6 +491,10 @@ impl Inner {
     }
 
     /// Whether the forge or the repository says `work` is merged.
+    ///
+    /// The linked pull requests are read even when the default branch holds the
+    /// commit: a thread started on one that goes from there to a release branch
+    /// (ADR-266) is at such a commit from its first minute.
     async fn merged_work(
         &self,
         services: &CleanupServices,
@@ -495,25 +502,34 @@ impl Inner {
         work: &Work,
         there: &[ThreadSummary],
     ) -> Result<Merged, Keep> {
-        if default_branch_holds(repo, work).await? {
-            return Ok(Merged::DefaultBranch);
-        }
+        let mut merged = false;
         let mut unread = None;
         for summary in there {
             let found = services.merged.merged_heads(&summary.thread_id).await;
-            if found.heads.contains(&work.head) {
-                return Ok(Merged::PullRequest);
+            if let Some(open) = found.open {
+                return Err(Keep {
+                    detail: Some(format!("pull request {open} is still open")),
+                    ..Keep::new(WorktreeKept::NotMerged, &summary.title)
+                });
             }
+            merged |= found.heads.contains(&work.head);
             unread = unread.or(found.unread);
         }
         let first = there.first().map_or("", |summary| summary.title.as_str());
-        Err(match unread {
-            Some(why) => Keep {
+        // One that could not be read may be open.
+        if let Some(why) = unread {
+            return Err(Keep {
                 detail: Some(why),
                 ..Keep::new(WorktreeKept::MergeUnknown, first)
-            },
-            None => Keep::new(WorktreeKept::NotMerged, first),
-        })
+            });
+        }
+        if merged {
+            return Ok(Merged::PullRequest);
+        }
+        if default_branch_holds(repo, work).await? {
+            return Ok(Merged::DefaultBranch);
+        }
+        Err(Keep::new(WorktreeKept::NotMerged, first))
     }
 
     /// Removes one worktree, or says why it stays.
