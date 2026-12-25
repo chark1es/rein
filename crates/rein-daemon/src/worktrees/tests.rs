@@ -1,6 +1,6 @@
 //! Worktree tracking tests over real temporary git repositories.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7864,11 +7864,11 @@ async fn what_a_failed_create_leaves_is_listed_and_can_be_removed() {
     assert!(super::create::sweep_pending(&data, &[]).is_empty());
     tracker.invalidate_listing();
     let rows = tracker.list().await;
-    let branches: BTreeSet<_> = rows
+    let branches: std::collections::BTreeSet<_> = rows
         .iter()
         .filter_map(|row| row.branch.as_deref())
         .collect();
-    let expected = BTreeSet::from(["feat/left", "rein/sa-left"]);
+    let expected = std::collections::BTreeSet::from(["feat/left", "rein/sa-left"]);
     assert_eq!(branches, expected, "{rows:?}");
     for row in &rows {
         let paths = Some(vec![row.path.clone()]);
