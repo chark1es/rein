@@ -13,6 +13,8 @@
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
 //! - `share_text` / `share_file`: the system share sheet for a reply
 //!   (ADR-118) or a picture (`share_file`, ADR-260);
+//! - `shared_*`: what other Android apps shared into rein (`share_inbox`,
+//!   ADR-270);
 //! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
 //!   (ADR-118);
 //! - the Android back button: MainActivity asks the page to close what is open
@@ -36,6 +38,7 @@ mod ota;
 mod port_forward;
 mod preview;
 mod share_file;
+mod share_inbox;
 
 use std::sync::Arc;
 
@@ -866,6 +869,10 @@ pub fn run() {
             push_take_pending_link,
             share_text,
             share_file::share_file,
+            share_inbox::shared_pending,
+            share_inbox::shared_read,
+            share_inbox::shared_done,
+            share_inbox::shared_discard,
             glance_status,
             glance_sync,
             deep_link_current,

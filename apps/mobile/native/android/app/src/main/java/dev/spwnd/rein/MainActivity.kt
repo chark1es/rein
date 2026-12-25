@@ -40,6 +40,22 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     watchNetwork()
+    if (ActivityRules.takesLaunchShare(restored = savedInstanceState != null)) takeShare(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (!ActivityRules.replaysOldIntent(intent.flags)) takeShare(intent)
+  }
+
+  /**
+   * Copies what another app shared, then tells the page (ADR-270). A page that
+   * is not listening yet finds it when it starts.
+   */
+  private fun takeShare(intent: Intent?) {
+    ShareIntake.take(this, intent) {
+      runOnUiThread { reinWebView?.evaluateJavascript(SHARE_RECEIVED_SCRIPT, null) }
+    }
   }
 
   /**
@@ -231,3 +247,6 @@ private const val MEMORY_TRIM_SCRIPT = "window.dispatchEvent(new Event('rein-mem
 
 /** `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`. */
 private const val NETWORK_CHANGED_SCRIPT = "window.dispatchEvent(new Event('rein-network-changed'));"
+
+/** `SHARE_RECEIVED_EVENT` in `apps/ui/src/lib/platform/shareInbox.ts`. */
+private const val SHARE_RECEIVED_SCRIPT = "window.dispatchEvent(new Event('rein-share-received'));"

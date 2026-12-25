@@ -224,6 +224,23 @@ name or a Tailscale/CGNAT address — and silently leave only the relay:
 candidate-URL builder, so a future "tighten the release policy" change fails a
 test instead of quietly breaking direct mobile access.
 
+## A rein-connect server behind a private CA
+
+The Android app trusts the certificate authorities you installed on the phone (Settings → Security →
+Encryption & credentials → Install a certificate), as well as the system's. A self-hosted
+rein-connect whose certificate comes from such an authority then works as it does in Chrome.
+
+Know what that costs. Whoever holds the key of an authority on your phone (an employer, a school, a
+debugging proxy) and controls its network can read and change what the app exchanges with rein-connect,
+**including your sign-in**, and could then point the phone at another computer in your account's name.
+It also turns off Android's certificate transparency check for this app. Agent sessions keep their own
+encryption, and a computer paired with `reind pair --direct` does not depend on rein-connect at all.
+Install only an authority you control, or use a certificate from a public one
+([ADR-270](decisions.md#adr-270-android-shares-land-in-a-draft-through-a-private-inbox-and-the-app-trusts-cas-the-person-installed)).
+
+On an iPhone, install the root as a profile and turn on full trust for it under Settings → General →
+About → Certificate Trust Settings. The app needs nothing else.
+
 ## Pairing
 
 **Add a computer** (home's empty state, or Settings → Hosts → **Add a computer**) offers three
@@ -476,6 +493,39 @@ Hosts) → Relay → `demo.example.com` → Use.
   there sees versions only. An update keeps going on its machine when the phone switches
   machines or leaves the page; if the phone's connection drops meanwhile, the row says it lost
   track of the update instead of spinning, and **Check again** reads where it stands.
+
+## Sharing into rein
+
+On Android, choose **rein** in another app's share sheet to start a thread with a link, some text, a
+screenshot or up to 10 files. rein asks which project it is for and puts it in that draft, under anything
+already there. Nothing is sent until you press Start.
+
+- rein takes images, text files, PDFs, archives (`zip`, `gz`, `tar`), JSON, XML, YAML and files of no known
+  type, up to 50 MiB each and 100 MiB waiting at once. It says how many items it left out.
+- Text over 2,000 characters becomes a text file, like a long paste.
+- With no computer connected, the share waits. It also survives the app being closed or killed: rein asks
+  again at the next start, for what is not in a draft yet, for up to seven days.
+- Close the project list and you can pick again for ten seconds; then the share is dropped.
+
+How it works: `MainActivity` hands `ACTION_SEND` and `ACTION_SEND_MULTIPLE` to `ShareIntake.kt`, which copies the
+streams into `ShareInbox.kt` and dispatches `rein-share-received`. The page reads the inbox with `shared_pending`
+and `shared_read`, and lets go with `shared_done` or `shared_discard` (`features/share/flow.ts`). To try it:
+
+```sh
+adb shell am start -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "https://example.com" dev.spwnd.rein
+```
+
+**iPhone: not yet.** The next step is a share extension, which is its own target with its own bundle id
+(`dev.spwnd.rein.share`). It needs:
+
+1. an App Group both the app and the extension belong to, for the inbox (an extension cannot write into
+   the app's own folder), added to both App IDs;
+2. an App Store provisioning profile for the extension, and new ones for the app, from the owner's Apple
+   account ([What TestFlight needs](#what-testflight-needs-from-the-owner)), with the CI secret that goes with it;
+3. the target itself, added after `tauri ios init` the way `scripts/mobile-ios-notifications.sh` adds the
+   notification extension, applying the same limits as `ShareRules`;
+4. the four `shared_*` commands answered on iOS too, and `shareInboxBridge()` opened to it.
 
 ## Agent alerts
 

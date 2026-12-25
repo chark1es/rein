@@ -806,7 +806,17 @@ export function NewThreadView() {
     open,
     !offline && Boolean(boundHost),
     offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
-    { selection: preset, ready: captureReady },
+    {
+      selection: preset,
+      ready: captureReady,
+      // Into the slot's own draft, not a recalled prompt the box may show.
+      addText: (text) => {
+        const session = draftSession();
+        const draft = session.snapshot();
+        const written = draft.text.trimEnd();
+        showDraft(session.replaceDraft(written ? `${written}\n\n${text}` : text, draft.pickedMode));
+      },
+    },
   );
   // Files dragged onto the draft attach, as in a thread's composer. Dropped
   // folders/Windows paths translate to WSL paths when targeting a WSL host.

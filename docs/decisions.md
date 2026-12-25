@@ -19842,3 +19842,71 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
+
+## ADR-270: Android shares land in a draft through a private inbox, and the app trusts CAs the person installed
+
+**Status:** Accepted (2026-12-25). Extends ADR-154 (the chooser wait), ADR-221 (replayed intents) and ADR-260 (the
+share sheet); amends the mobile note of ADR-010. Ports t3code #4021, #47252 and #25730. The owner approved
+the certificate change.
+
+**Problem.** A screenshot, link or log on the phone could not be sent to rein from another app. And a
+self-hosted rein-connect behind a private certificate authority worked in Chrome on an Android phone, but
+not in the app, which trusted only the system's authorities.
+
+### Decision: shares
+
+- **Everything in the intent is the other app's word.** Any app can send one, and can skip the manifest's
+  type filters by naming the activity. `ShareRules` therefore checks again: at most 10 files, 50 MiB each and
+  100 MiB in the inbox, five shares waiting, 256 Ki characters of text, and images, text, PDFs, archives and
+  plain data only. Sizes are counted while copying, never believed. Names are for display; files are
+  stored under numbers chosen here.
+- **Only another app's `content:` address is read.** `file:` and rein's own providers would hand rein its own
+  private files, because the read happens with rein's rights. The authority is compared without its
+  user-id prefix, and the system is asked who owns the provider. rein also leaves itself out of its own
+  share sheet.
+- **Copied at once, off the main thread, into `no_backup/share-inbox`.** The read grant ends with the
+  activity. A share is written as `<id>.part` and renamed when whole. One cut short by a kill keeps its
+  words and says its files are missing. Two copy threads and a two-minute limit keep an app that never
+  answers from stopping the next share.
+- **The inbox lets go last.** The page marks the words done once they are saved in the draft, and each file
+  once the tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
+  after the upload). An app killed before that asks again at the next start, for what is left. A share
+  nobody placed goes after seven days.
+- **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
+  window capture uses. The words go under what the draft holds. Nothing is sent. Closing the chooser
+  offers it again for ten seconds, then drops the share.
+- **A replay is not a share.** A launch from Recents (ADR-221) and an activity Android made again both carry
+  the intent that first opened the app, so a share is taken only from a fresh launch or `onNewIntent`.
+
+### Decision: certificates
+
+The release network config lists `user` beside `system`. The trade-off, plainly:
+
+- Whoever holds the key of an authority installed on the phone (an employer, a school, a debugging proxy,
+  someone who talked the person into installing one) and sits on its network path can read and change the
+  app's HTTPS to rein-connect, **sign-in tokens included**.
+- They can then do what ADR-097 says whoever controls the relay can: use the account, and give the phone
+  another key for one of its computers. Sessions stay end-to-end encrypted between the keys the two
+  sides hold. A computer paired directly (`reind pair --direct`) is not affected: its key came from
+  the QR code and rein-connect is not involved.
+- Naming `user` also turns off Android's certificate transparency check, on by default from Android 17, for
+  every host. A certificate wrongly issued by a public authority is no longer refused for that reason.
+- Interface updates are not affected. They use compiled-in roots and are signed (ADR-120).
+
+It needs no new permission, and Android itself warns when such an authority is installed. A
+`<domain-config>` cannot narrow it: the person types the server's address at run time.
+
+### Consequences
+
+- The native files change the phone's OTA fingerprint: both need a store build. An older shell has no inbox
+  and the page asks it nothing.
+- **iPhone is the next step for shares.** It needs a share extension target, an App Group and a provisioning
+  profile only the owner can make (docs/mobile.md). The page's side is ready for it. Certificates need
+  nothing there: iOS already trusts an installed root once the person turns on full trust for it.
+- Video and audio are not offered: the agents rein drives take pictures and files.
+- A share goes to a new thread's draft. Adding to an existing thread is left out until someone asks.
+
+**Rejected.** Handing the page the `content:` address (the grant dies with the activity, and the page would
+read it with rein's rights); keeping shares in the cache folder, which Android may empty; putting text
+straight into the last draft; forcing certificate transparency on, which refuses exactly the private
+certificates this is for; a switch in the app, since the config is fixed at build time.

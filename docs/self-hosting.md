@@ -282,6 +282,12 @@ Terminate TLS at a reverse proxy (Caddy, nginx, Traefik, a cloud load balancer) 
 both `/` and `/relay` to the same port. WebSocket upgrades need `Connection`/`Upgrade`
 forwarding; no other special routing is required.
 
+A certificate from a private certificate authority works once that authority is installed on each device.
+The Android app trusts authorities the person installed, which also lets whoever holds that authority's
+key intercept the app's sign-in; read
+[the trade-off](mobile.md#a-rein-connect-server-behind-a-private-ca) before you hand one out. A
+public certificate (Let's Encrypt, also by DNS challenge for a private address) avoids it.
+
 Set `public_base_url` to the externally visible HTTPS URL. If the proxy does not overwrite
 `X-Forwarded-For`, leave `REIN_CONNECT_TRUST_FORWARDED_FOR=false` so clients cannot spoof
 their source address and evade rate limits. When you trust it, set

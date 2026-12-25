@@ -7,6 +7,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Share into rein from other Android apps.** Pick rein in the share sheet for a link, text, a screenshot or
+  up to 10 files, then pick a project: it lands in a new thread's draft, and nothing is sent until you
+  press Start. A share waits while no computer is connected, and survives the app being closed. Needs
+  the new app from the store. iPhone comes later (ADR-270).
 - **Share or save an image from the viewer.** On a phone it opens the system's share sheet, which includes
   Save Image. On a desktop, images an agent showed now have Download too.
 - **Take a photo while attaching on Android.** The attach button offers Take photo beside Photos and files.
@@ -77,6 +81,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The Android app works with a self-hosted rein-connect behind a private certificate authority** that you
+  installed on the phone. Whoever holds such an authority's key can intercept the app's connection to
+  rein-connect, sign-in included, so install only one you control (ADR-270).
 - The Android app can be installed on tablets and Chromebooks without a rear camera or a microphone.
 - **Attach any file from the picker,** not only images, PDFs and text.
 - **Photos from a phone upload faster.** A picture larger than a model can use is fitted on the phone
